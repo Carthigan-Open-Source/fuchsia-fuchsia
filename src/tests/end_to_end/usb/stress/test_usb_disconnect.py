@@ -16,6 +16,7 @@ from honeydew.device_classes import android_device
 from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.typing import custom_types
 from mobly import asserts, signals, test_runner
+from usb_lib import battery_metrics
 from usb_lib.dwc3_irq_metrics import (
     Dwc3IrqSnapshot,
     assert_no_dwc3_unhandled_irq_storm,
@@ -271,6 +272,11 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             both.
         traffic_size_mb (int, optional): How many MiB `verify_traffic` moves
             over each function. Defaults to 5.
+        check_battery_status (bool, optional): Verify `core/battery_manager`
+            Inspect charge-source transitions (and Android `dumpsys battery`
+            powered state when ADB is enabled on an `AndroidDevice`) across
+            each disconnect cycle. Defaults to False so batteryless platforms
+            are unaffected.
         test_case_prefix (str, optional): Prefix of the generated test case
             names, which end in the iteration number. Defaults to
             "test_usb_disconnect".
@@ -285,6 +291,8 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
     _settle_sampler: _StratifiedDurationSampler | None = None
     _traffic_functions: list[str] = []
     _traffic_size_bytes: int = 0
+    _check_battery_status: bool = False
+    _last_battery_snapshot: battery_metrics.BatteryStatusSnapshot | None = None
 
     async def pre_run(self) -> None:
         """Mobly method used to generate the test cases at run time."""
@@ -332,6 +340,9 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
         self._traffic_functions = self._parse_traffic_functions()
         self._traffic_size_bytes = self._parse_traffic_size_bytes()
         _ = self._parse_bool_param("verify_no_irq_storm", default=True)
+        self._check_battery_status = self._parse_bool_param(
+            "check_battery_status", default=False
+        )
         if self._parse_bool_param("verify_traffic", default=False):
             if "adb" in self._traffic_functions:
                 if not isinstance(self.dut, android_device.AndroidDevice):
@@ -348,6 +359,22 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             # Confirm mDNS works before any disconnect, so that a failure in
             # an iteration can be attributed to the hotplug.
             self._verify_mdns_advertisement("baseline")
+        if self._check_battery_status:
+            # Initialize ADB on the main thread when available so worker
+            # threads never trigger ADB server recovery / SIGALRM setup.
+            if isinstance(self.dut, android_device.AndroidDevice):
+                try:
+                    _ = self.dut.adb
+                except (errors.NotSupportedError, errors.NotEnabledError):
+                    pass
+            # Confirm battery_manager reports connected power before any
+            # disconnect, so that a failure in an iteration can be attributed
+            # to the hotplug.
+            self._last_battery_snapshot = await asyncio.to_thread(
+                battery_metrics.assert_battery_connected,
+                self.dut,
+                phase="baseline",
+            )
 
     def _init_timing_rng(self) -> None:
         """Seeds the generator behind the random settle and dwell times."""
@@ -638,6 +665,32 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                 self.dut
             )
             pre_disconnect_dwc3_metrics = collect_dwc3_irq_metrics(self.dut)
+        pre_disconnect_battery_snapshot: (
+            battery_metrics.BatteryStatusSnapshot | None
+        )
+        if self._check_battery_status:
+            last_battery_snapshot = self._last_battery_snapshot
+            self._last_battery_snapshot = None
+            pre_disconnect_battery_snapshot = await asyncio.to_thread(
+                battery_metrics.collect_battery_status_with_retry,
+                self.dut,
+                phase=f"iteration {iteration} pre-disconnect",
+            )
+            if last_battery_snapshot is not None:
+                battery_metrics.assert_battery_status_unchanged(
+                    last_battery_snapshot,
+                    pre_disconnect_battery_snapshot,
+                    phase=f"iteration {iteration} pre-disconnect",
+                )
+            elif not pre_disconnect_battery_snapshot.is_connected:
+                asserts.fail(
+                    f"[iteration {iteration} pre-disconnect] "
+                    "expected connected charge_source, got "
+                    f"{pre_disconnect_battery_snapshot.charge_source!r} "
+                    f"(charge_status={pre_disconnect_battery_snapshot.charge_status!r})"
+                )
+        else:
+            pre_disconnect_battery_snapshot = None
         try:
             self.dut.usb.before_disconnect()
             if disconnect_method == _DISCONNECT_METHOD_RESET:
@@ -730,6 +783,17 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             assert_link_speed(
                 self.dut,
                 expected=expected_speed,
+                phase=f"iteration {iteration}",
+            )
+        if pre_disconnect_battery_snapshot is not None:
+            expected_transitions = battery_metrics.expected_battery_transitions(
+                power_hub, disconnect_method
+            )
+            self._last_battery_snapshot = await asyncio.to_thread(
+                battery_metrics.assert_battery_status_after_disconnect,
+                self.dut,
+                pre_disconnect_battery_snapshot,
+                expected_transitions=expected_transitions,
                 phase=f"iteration {iteration}",
             )
         if self._parse_bool_param("verify_traffic", default=False):

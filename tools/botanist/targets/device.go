@@ -472,6 +472,12 @@ var fastbootRetryBackoff = time.Second
 // placeInFastboot runs the dmc health-check command which attempts to recover
 // the device by placing it in fastboot.
 func (t *Device) placeInFastboot(ctx context.Context) error {
+	return PlaceInFastboot(ctx, t.Nodename())
+}
+
+// PlaceInFastboot resets DMS cached state and runs `dmc health-check` to
+// recover the target device into fastboot mode.
+func PlaceInFastboot(ctx context.Context, nodename string) error {
 	dmcPath := os.Getenv("DMC_PATH")
 	if dmcPath == "" {
 		return fmt.Errorf("DMC_PATH environment variable is not set")
@@ -480,13 +486,13 @@ func (t *Device) placeInFastboot(ctx context.Context) error {
 	resetCmdline := []string{
 		dmcPath,
 		"reset-devices",
-		t.Nodename(),
+		nodename,
 	}
 	// dmc health-check always outputs a JSON array to stdout by default.
 	cmdline := []string{
 		dmcPath,
 		"health-check",
-		t.Nodename(),
+		nodename,
 	}
 	// Run the dmc invocation and wait for the subprocess call to complete.
 	// This usually takes ~20 seconds.

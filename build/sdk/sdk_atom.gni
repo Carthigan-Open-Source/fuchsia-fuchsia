@@ -23,7 +23,6 @@ _types_not_requiring_compatibility = [
   # LINT.IfChange(non_compatibility_types)
   "bind_library",
   "companion_host_tool",
-  "dart_library",
   "data",
   "documentation",
   "experimental_python_e2e_test",

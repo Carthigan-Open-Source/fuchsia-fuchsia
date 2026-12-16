@@ -39,6 +39,10 @@ class ComponentOwner {
 
   virtual bool SkipInjectedOffers() const { return false; }
 
+  // Returns whether this owner currently holds a controller for a component created on its behalf.
+  // While this is true, the owner's moniker is considered in use.
+  virtual bool HasComponentController() const { return true; }
+
   virtual std::optional<zx::eventpair> TakeDictionary() { return std::nullopt; }
 };
 

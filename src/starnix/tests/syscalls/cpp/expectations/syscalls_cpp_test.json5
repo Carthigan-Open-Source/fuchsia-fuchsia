@@ -149,6 +149,20 @@
                 // lookup and write checks separately, allowing `CAP_DAC_READ_SEARCH` + a
                 // write-only ACL to create and unlink entries.
                 "PosixAcl/PosixAclTest.DirectoryCreateUnlinkWriteOnlyWithCapDacReadSearch/*",
+
+                // TODO(https://fxbug.dev/596903513): Starnix `truncate` unconditionally updates `st_mtim`
+                // and `st_ctim` even when truncating an already-0-byte `tracefs` file to size 0.
+                "TracefsTest.ZeroSizeTruncateDoesNotUpdateTimestamps",
+
+                // TODO(https://fxbug.dev/596903077): Starnix currently drains writes to `trace_marker`
+                // even when `tracing_on` is `0` and returns the payload length instead of failing
+                // with `EBADF`.
+                "TracefsTest.DisabledTraceMarkerWriteReturnsEbadf",
+
+                // TODO(https://fxbug.dev/596903514): `SimpleDirectory` uses
+                // `fs_node_impl_dir_readonly!()`, which rejects `utimensat`
+                // (`CheckAccessReason::ChangeTimestamps`) with `EROFS`.
+                "TracefsTest.DirectoryUtimensatUpdatesCtime",
             ],
         },
     ],

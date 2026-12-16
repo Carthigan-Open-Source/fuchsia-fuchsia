@@ -1928,14 +1928,18 @@ fn test_set_port_type_source_teardown_holds_error_recovery_for_t_error_recovery(
     assert!(!h.tcpc.is_vbus_discharge_armed());
     h.tcpc.assert_event_count(|e| matches!(e, CallbackEvent::Vsafe0v { .. }), 0);
 
-    // 3. Updating `set_port_type` again mid-`ErrorRecovery` applies the latest `PortType` when
-    // `ErrorRecovery` expires.
+    // 3. Updating `set_port_type` again mid-`ErrorRecovery` retains the caller's wake lease and
+    // applies the latest `PortType` when `ErrorRecovery` expires.
+    let (lease2, observer2) = zx::EventPair::create();
     let tcpc = Arc::clone(&h.tcpc);
-    h.run(async move { tcpc.set_port_type(PortType::Drp(TryRole::None), None).await }).unwrap();
+    h.run(async move { tcpc.set_port_type(PortType::Drp(TryRole::None), Some(lease2)).await })
+        .unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
     assert_eq!(h.tcpc.port_type(), PortType::Drp(TryRole::None));
+    assert!(!is_lease_closed(&observer2));
     h.tcpc.set_cc(OPEN);
     h.advance_to_expiry(ERROR_RECOVERY);
+    assert!(is_lease_closed(&observer2));
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::DRP_RD));
     assert!(h.tcpc.hw().toggling);

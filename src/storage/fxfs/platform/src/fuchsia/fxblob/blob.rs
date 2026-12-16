@@ -19,19 +19,18 @@ use fxfs::object_store::{
     ObjectValue, StoreObjectHandle,
 };
 use fxfs_macros::ToWeakNode;
-use mapping::Extent as MappingExtent;
+use mapping::{Extent as MappingExtent, ExtentsBuilder};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The size and extent mappings for a blob's data and merkle attributes.
 ///
-/// Each `MappingExtent` maps a logical byte range to a physical device offset.
-/// Extents are sorted by logical offset and non-overlapping.
+/// Extents are validated, coalesced, sorted by logical offset, and non-overlapping.
 pub struct BlobMappingInfo {
     pub uncompressed_size: u64,
     pub stored_size: u64,
-    pub data: Vec<MappingExtent>,
-    pub merkle: Vec<MappingExtent>,
+    pub data: ExtentsBuilder,
+    pub merkle: ExtentsBuilder,
 }
 
 // When the top bit of the open count is set, it means the file has been deleted and when the count
@@ -71,9 +70,8 @@ impl FxBlob {
         let object_id = self.handle.object_id();
         let mut stored_size = None;
         let mut blob_metadata_attr = BlobMetadataAttr::Absent;
-        // TODO(https://fxbug.dev/535489428): Remove use of vec here.
-        let mut data = Vec::new();
-        let mut merkle = Vec::new();
+        let mut data = ExtentsBuilder::new(0);
+        let mut merkle = ExtentsBuilder::new(0);
 
         {
             let tree = self.handle.store().tree();
@@ -119,10 +117,11 @@ impl FxBlob {
                         ObjectValue::Extent(ExtentValue::Some { device_offset, .. }) => {
                             let dest =
                                 if *attr_id == AttributeId::DATA { &mut data } else { &mut merkle };
-                            dest.push(
+                            let mapping_extent =
                                 MappingExtent::try_new(extent.0.clone(), Some(*device_offset))
-                                    .map_err(|_| anyhow!(FxfsError::Inconsistent))?,
-                            );
+                                    .map_err(|e| anyhow!(FxfsError::Inconsistent).context(e))?;
+                            dest.push(&mapping_extent)
+                                .map_err(|e| anyhow!(FxfsError::Inconsistent).context(e))?;
                         }
                         ObjectValue::Extent(ExtentValue::None) => {}
                         _ => bail!(FxfsError::Inconsistent),
@@ -603,7 +602,7 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
-    async fn test_get_mapping_info_rejects_inconsistent_blob_metadata_extents() {
+    async fn test_get_mapping_info_rejects_inconsistent_extents() {
         let fixture = new_blob_fixture().await;
 
         // `BlobMetadataAttribute` with empty `BLOB_METADATA` extents must fail with
@@ -774,6 +773,73 @@ mod tests {
                 Mutation::replace_or_insert_object(data_attr_key, orig_data_attr),
             );
             txn.commit().await.expect("commit failed");
+        }
+
+        // Non-contiguous DATA extents (a logical gap) must fail immediately in
+        // `get_mapping_info` with `FxfsError::Inconsistent` while preserving the underlying
+        // validation error context.
+        {
+            let data = vec![0x44u8; 4096];
+            let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            let store = handle.store();
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let orig_info = blob.get_mapping_info(hash).await.expect("get_mapping_info failed");
+            let dev_offset = orig_info
+                .data
+                .iter()
+                .next()
+                .expect("expected initial data extent")
+                .device_offset()
+                .expect("expected non-sparse device offset");
+
+            // Insert a gapped extent at 8192..12288 (leaving 4096..8192 unmapped).
+            let gapped_key = ObjectKey::extent(handle.object_id(), AttributeId::DATA, 8192..12288);
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    gapped_key.clone(),
+                    ObjectValue::Extent(ExtentValue::new_raw(dev_offset, 0)),
+                ),
+            );
+            txn.commit().await.expect("commit gapped extent failed");
+
+            let err = blob
+                .get_mapping_info(hash)
+                .await
+                .err()
+                .expect("get_mapping_info should fail for non-contiguous data extents");
+            assert!(FxfsError::Inconsistent.matches(&err));
+            assert!(
+                err.to_string().contains("Extents must be contiguous"),
+                "expected validation context in error: {err:#}"
+            );
+
+            // Remove the gapped extent so teardown fsck stays clean.
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    gapped_key,
+                    ObjectValue::Extent(ExtentValue::deleted_extent()),
+                ),
+            );
+            txn.commit().await.expect("cleanup gapped extent failed");
         }
 
         fixture.close().await;

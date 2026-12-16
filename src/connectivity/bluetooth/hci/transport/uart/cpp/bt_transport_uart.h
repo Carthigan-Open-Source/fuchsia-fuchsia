@@ -31,7 +31,7 @@
 namespace bt_transport_uart {
 
 // HCI UART packet indicators
-// Core Spec v6.0, Vol 4, Part A, Sec. 2
+// Core Spec v6.0, Vol 4, Part A, Section 2
 enum BtHciPacketIndicator : uint8_t {
   kHciNone = 0,
   kHciCommand = 1,

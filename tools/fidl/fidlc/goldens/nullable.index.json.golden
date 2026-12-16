@@ -470,6 +470,47 @@
   "unions": [
     {
       "is_anonymous": false,
+      "identifier": "test.nullable/RecursiveUnion",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "data": "RecursiveUnion",
+        "start_offset": 1301,
+        "end_offset": 1315
+      },
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "value",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "value",
+            "start_offset": 1342,
+            "end_offset": 1347
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "children",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "children",
+            "start_offset": 1362,
+            "end_offset": 1370
+          },
+          "type": {
+            "kind": "vector"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
       "identifier": "test.nullable/SimpleUnion",
       "location": {
         "is_virtual": false,
@@ -539,6 +580,45 @@
       ]
     },
     {
+      "is_anonymous": false,
+      "identifier": "test.nullable/RecursiveNode",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "data": "RecursiveNode",
+        "start_offset": 1189,
+        "end_offset": 1202
+      },
+      "members": [
+        {
+          "name": "value",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "value",
+            "start_offset": 1218,
+            "end_offset": 1223
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "next",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "next",
+            "start_offset": 1235,
+            "end_offset": 1239
+          },
+          "type": {
+            "kind": "identifier"
+          }
+        }
+      ]
+    },
+    {
       "is_anonymous": true,
       "identifier": "test.nullable/SimpleProtocolAddRequest",
       "members": [
@@ -585,6 +665,84 @@
           },
           "type": {
             "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.nullable/StructWithNullableBoundedString",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "data": "StructWithNullableBoundedString",
+        "start_offset": 889,
+        "end_offset": 920
+      },
+      "members": [
+        {
+          "name": "bounded",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "bounded",
+            "start_offset": 936,
+            "end_offset": 943
+          },
+          "type": {
+            "kind": "string"
+          }
+        },
+        {
+          "name": "max_bounded",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "max_bounded",
+            "start_offset": 971,
+            "end_offset": 982
+          },
+          "type": {
+            "kind": "string"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.nullable/StructWithNullableBoundedVector",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "data": "StructWithNullableBoundedVector",
+        "start_offset": 1016,
+        "end_offset": 1047
+      },
+      "members": [
+        {
+          "name": "bounded",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "bounded",
+            "start_offset": 1063,
+            "end_offset": 1070
+          },
+          "type": {
+            "kind": "vector"
+          }
+        },
+        {
+          "name": "max_bounded",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "data": "max_bounded",
+            "start_offset": 1105,
+            "end_offset": 1116
+          },
+          "type": {
+            "kind": "vector"
           }
         }
       ]

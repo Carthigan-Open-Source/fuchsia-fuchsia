@@ -13,6 +13,7 @@
         environ: [
             "MUTABLE_STORAGE=/data",
             "RUST_BACKTRACE=full",
+            "TEST_REQUIRE_PRIVILEGES=1",
         ],
     },
     use: [

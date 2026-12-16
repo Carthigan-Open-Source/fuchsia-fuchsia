@@ -33,7 +33,8 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rust_proto_library("pprof_proto") {
-  sources = [ "//third_party/perfetto/protos/third_party/pprof/profile.proto" ]
+  sources =
+      [ "//third_party/perfetto/src/protos/third_party/pprof/profile.proto" ]
   packages = [ "perfetto.third_party.perftools.profiles" ]
 }
 

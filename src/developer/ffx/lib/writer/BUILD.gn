@@ -60,6 +60,14 @@ if (is_host) {
       "//src/lib/fuchsia",
     ]
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/connectivity/network/net-cli/ffx:*",
+      "//src/connectivity/network/testing/network-test-realm/ffx:*",
+      "//src/developer/ffx/*",
+      "//src/lib/diagnostics/hierarchy/rust:*",
+      "//vendor/google/*",
+    ]
     with_unit_tests = true
     deps = [
       "//src/developer/ffx/lib/fho:lib",

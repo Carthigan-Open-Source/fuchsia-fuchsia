@@ -21,6 +21,7 @@
 #include "fault_test.h"
 #include "fault_test_suite.h"
 #include "src/lib/fxl/strings/split_string.h"
+#include "src/lib/fxl/strings/string_printf.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
@@ -247,6 +248,36 @@ TEST(TmpfsTest, SizeMountOptionValidation) {
                 SyscallResultIsErrno(EINVAL))
         << "mount(tmpfs, " << option << ") unexpectedly succeeded";
   }
+}
+
+TEST(TmpfsTest, OpenTmpfileInRemovedDirSucceedsAndLinksIntoLiveDir) {
+  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "need CAP_SYS_ADMIN to mount tmpfs";
+  }
+
+  test_helper::ScopedTempDir temp_dir;
+  auto mount_result = test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, "");
+  ASSERT_THAT(mount_result, SyscallResultIsOk());
+
+  const std::string live_path = temp_dir.path() + "/live";
+  const std::string dead_path = temp_dir.path() + "/dead";
+  ASSERT_THAT(mkdir(live_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dead_path.c_str(), 0755), SyscallSucceeds());
+
+  fbl::unique_fd live_fd(open(live_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(live_fd.get(), SyscallSucceeds());
+  fbl::unique_fd dead_fd(open(dead_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dead_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(rmdir(dead_path.c_str()), SyscallSucceeds());
+
+  // Creating an unnamed O_TMPFILE via "." in the removed tmpfs directory succeeds and can be
+  // linked into a live directory on the same mount.
+  fbl::unique_fd tmpfile_fd(openat(dead_fd.get(), ".", O_TMPFILE | O_RDWR, 0600));
+  ASSERT_THAT(tmpfile_fd.get(), SyscallSucceeds());
+
+  const std::string proc_fd_path = fxl::StringPrintf("/proc/self/fd/%d", tmpfile_fd.get());
+  EXPECT_THAT(linkat(AT_FDCWD, proc_fd_path.c_str(), live_fd.get(), "live_link", AT_SYMLINK_FOLLOW),
+              SyscallSucceeds());
 }
 
 }  // namespace

@@ -36,7 +36,7 @@ group("tests_no_e2e") {
     "location:tests",
     "lowpan:tests",
     "network:tests",
-    "nfc:tests",
+    "nfc/drivers:tests",
     "openthread:tests",
     "overnet:tests_no_e2e",
     "policy:tests",

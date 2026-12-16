@@ -1,0 +1,115 @@
+{
+  "name": "test.multifile",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/multi_file/a.test.fidl",
+      "data": "test.multifile",
+      "start_offset": 173,
+      "end_offset": 187
+    },
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/multi_file/b.test.fidl",
+      "data": "test.multifile",
+      "start_offset": 173,
+      "end_offset": 187
+    },
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/multi_file/overview.test.fidl",
+      "data": "test.multifile",
+      "start_offset": 214,
+      "end_offset": 228
+    }
+  ],
+  "using_declarations": [],
+  "dependencies": [],
+  "dependency_identifiers": [],
+  "consts": [
+    {
+      "identifier": "test.multifile/MAX_ITEMS",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/multi_file/a.test.fidl",
+        "data": "MAX_ITEMS",
+        "start_offset": 196,
+        "end_offset": 205
+      },
+      "value": {
+        "type": "literal"
+      }
+    }
+  ],
+  "enums": [],
+  "unions": [],
+  "tables": [],
+  "structs": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.multifile/StructA",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/multi_file/a.test.fidl",
+        "data": "StructA",
+        "start_offset": 224,
+        "end_offset": 231
+      },
+      "members": [
+        {
+          "name": "id",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/multi_file/a.test.fidl",
+            "data": "id",
+            "start_offset": 247,
+            "end_offset": 249
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/multi_file/a.test.fidl",
+            "data": "b",
+            "start_offset": 262,
+            "end_offset": 263
+          },
+          "type": {
+            "kind": "identifier"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.multifile/StructB",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/multi_file/b.test.fidl",
+        "data": "StructB",
+        "start_offset": 195,
+        "end_offset": 202
+      },
+      "members": [
+        {
+          "name": "items",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/multi_file/b.test.fidl",
+            "data": "items",
+            "start_offset": 218,
+            "end_offset": 223
+          },
+          "type": {
+            "kind": "vector"
+          }
+        }
+      ]
+    }
+  ],
+  "protocols": []
+}

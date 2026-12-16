@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.ui.composition.internal/cpp/wire.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/fidl/cpp/wire/server.h>
-#include <lib/fpromise/sequencer.h>
 #include <lib/zx/eventpair.h>
 
 #include <deque>
@@ -87,9 +86,6 @@ class ScreenCapture : public fidl::WireServer<fuchsia_ui_composition_internal::S
   // TODO(https://fxbug.dev/42055515): If we make ScreenCapture multi-threaded, this will need to be
   // a mutex.
   bool render_frame_in_progress_ = false;
-
-  // Serializes `Configure()` import tasks so pipelined calls run one at a time.
-  fpromise::sequencer configure_sequencer_;
 
   GetRenderables get_renderables_;
 

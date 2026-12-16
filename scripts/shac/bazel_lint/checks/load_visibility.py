@@ -72,6 +72,13 @@ class LoadVisibilityCheck(BazelCheck):
     name = "bazel_load_visibility"
     file_kinds = frozenset({FileKind.BZL})
     policy_exempt_globs = (
+        # General-purpose C/C++ wrapper macros and host OS constraints are also
+        # loaded by Fuchsia-owned BUILD.bazel files for third-party projects
+        # exposed as separate Bazel repositories.
+        "build/bazel/platforms/constraints.bzl",
+        "build/bazel/rules/cc/fx_cc_binary.bzl",
+        "build/bazel/rules/cc/fx_cc_library.bzl",
+        "build/bazel/rules/cc/fx_cc_shared_library.bzl",
         # Files in the Bazel SDK's rules directories are loaded by external
         # repositories and SDK users.
         "build/bazel_sdk/bazel_rules_fuchsia/**",

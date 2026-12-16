@@ -437,7 +437,11 @@ directory specified by `fx status`.**
   - Use `--logpath` to change the output path of the log.
 - **Test artifacts are not streamed off of the device.**
   - Use `--artifact-output-directory` (`--outdir`) to specify a directory where
-  artifacts may be streamed in the `ffx test` output format.
+  artifacts may be streamed in the `ffx test` output format. By default,
+  artifacts are written to a timestamped subdirectory under the specified
+  directory; use `fx test --prev artifact-path` to print the path from the
+  previous run, or pass `--no-timestamp-artifacts` to write directly to the
+  specified directory.
 - **Debug printing is suppressed.**
   - Use `--verbose` (`-v`) to print debug information to the console.
   This data is *extremely* verbose, and is only useful to debug `fx

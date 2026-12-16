@@ -4,12 +4,15 @@
 
 # Project configuration for Pigweed ghish (`fx gh`).
 # Commit this file so all contributors and agents share project defaults.
-# Local overrides can be set via `git config --local ghish.<section>.<key> <val>`.
+# Personal preferences (such as auth.mode) live in ~/.config/ghish/config.toml.
 
 [ci]
+buildbucket_project = "fuchsia"
 local_presubmit_hint = "fx lint"
 
 [issue]
+host = "issues.fuchsia.dev"
+default_component = 1360843
 trailer_format = "Bug: {id}"
 
 [worktree]

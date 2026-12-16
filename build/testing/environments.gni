@@ -19,6 +19,7 @@ device_types = {
   atlas = "Atlas"
   crosvm = "crosvm"
   gce = "GCE"
+  hickory = "Hickory"
   iris = "Iris"
   kola = "Kola"
   lilac = "Lilac"
@@ -323,6 +324,23 @@ _all_named_host_envs += [
     env = linux_env
   },
 ]
+
+# TODO(https://fxbug.dev/592303262): Add `hickory_env` to
+# `_all_named_fuchsia_envs` once Hickory testbeds move from `fuchsia.dev.tests`
+# to `fuchsia.tests`.
+hickory_env = {
+  dimensions = {
+    device_type = device_types.hickory
+  }
+}
+
+# Hickory testbeds currently staged in the dev Swarming pool.
+hickory_dev_env = {
+  dimensions = {
+    device_type = device_types.hickory
+    pool = "fuchsia.dev.tests"
+  }
+}
 
 iris_env = {
   dimensions = {

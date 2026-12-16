@@ -7,6 +7,7 @@ import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/rust/rustc_test.gni")
 import("//build/testing/test_spec.gni")
+import("//sdk/lib/c/experimental.gni")
 
 group("remote-control") {
   testonly = true
@@ -78,6 +79,9 @@ rustc_library("lib") {
     "//src/lib/fuchsia",
   ]
 
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  test_deps += experimental_libc_deps
+
   sources = [
     "src/host_identifier.rs",
     "src/http.rs",
@@ -108,6 +112,9 @@ rustc_binary("bin") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 
   test_deps = [
     "//sdk/fidl/fuchsia.hardware.vsock:fuchsia.hardware.vsock_rust",
@@ -141,6 +148,9 @@ fuchsia_test_package("remote-control-lib-tests") {
       max_severity = "ERROR"
     }
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_unittest_package("remote-control-bin-tests") {
@@ -150,6 +160,9 @@ fuchsia_unittest_package("remote-control-bin-tests") {
       max_severity = "ERROR"
     }
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_component("remote-control-component") {
@@ -167,6 +180,9 @@ fuchsia_package("remote-control-package") {
     "//src/developer/remote-control/identify-host:bin",
     "//src/developer/remote-control/runner:bin",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_package_archive("remote-control-archive") {

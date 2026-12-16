@@ -109,9 +109,13 @@ func (v *Validator) Run(ctx context.Context, in <-chan pipeline.ClassifiedFile) 
 									"  - Project: %s\n"+
 									"  - File: %s\n\n"+
 									"Remediation:\n"+
-									"  If this file is an exception, allow it by running:\n"+
-									"    fx check-licenses policy add -bug BUG_ID AllLicenseTextsMustBeRecognized %s\n\n"+
+									"  1. Obtain OSRB approval BEFORE adding a policy exception or uploading a CL.\n"+
+									"     File an OSRB request (component 1477857):\n"+
+									"       https://issuetracker.google.com/issues/new?component=1477857&template=1911599\n"+
+									"  2. Once OSRB approves, allow it by running (do NOT pass a feature/bringup bug):\n"+
+									"       fx check-licenses policy add -bug OSRB_BUG_ID AllLicenseTextsMustBeRecognized %s\n\n"+
 									"Documentation:\n"+
+									"  https://fuchsia.dev/fuchsia-src/contribute/governance/policy/osrb-process\n"+
 									"  https://fuchsia.dev/fuchsia-src/contribute/governance/policy/open-source-licensing-policies",
 								relProjRoot, relPath, relPath),
 						}
@@ -220,9 +224,15 @@ func (v *Validator) Run(ctx context.Context, in <-chan pipeline.ClassifiedFile) 
 										"  - File: %s\n"+
 										"  - License Pattern: %s (%s)\n\n"+
 										"Remediation:\n"+
-										"  To allow this project to use this license, run:\n"+
-										"    fx check-licenses allowlist add -bug BUG_ID %s %s\n\n"+
+										"  1. Obtain OSRB approval BEFORE adding an allowlist entry or uploading a CL.\n"+
+										"     File an OSRB request (component 1477857):\n"+
+										"       https://issuetracker.google.com/issues/new?component=1477857&template=1911599\n"+
+										"  2. Once OSRB approves, record the approved OSRB bug ID (do NOT pass a\n"+
+										"     feature/bringup bug or manually create allowlist files without OSRB\n"+
+										"     approval):\n"+
+										"       fx check-licenses allowlist add -bug OSRB_BUG_ID %s %s\n\n"+
 										"Documentation:\n"+
+										"  https://fuchsia.dev/fuchsia-src/contribute/governance/policy/osrb-process\n"+
 										"  https://fuchsia.dev/fuchsia-src/contribute/governance/policy/open-source-licensing-policies",
 									match.SPDXID, relProjRoot, relPath, match.SPDXID, match.MatchType, match.SPDXID, relProjRoot),
 							}
@@ -264,10 +274,13 @@ func (v *Validator) Run(ctx context.Context, in <-chan pipeline.ClassifiedFile) 
 								"  - Requirement: Every third-party project must contain a license file.\n\n"+
 								"Remediation:\n"+
 								"  Add a LICENSE file to the project, or if this project legitimately has no license file:\n"+
-								"    1. Omit 'License' and 'License File' from its README.fuchsia (do not point 'License File' to a non-existent file).\n"+
-								"    2. Allow the project by running (replace BUG_ID with your tracking bug):\n"+
-								"         fx check-licenses policy add -bug BUG_ID AllProjectsMustHaveALicense %s\n\n"+
+								"    1. Obtain OSRB approval BEFORE adding a policy exception or uploading a CL:\n"+
+								"         https://issuetracker.google.com/issues/new?component=1477857&template=1911599\n"+
+								"    2. Omit 'License' and 'License File' from its README.fuchsia (do not point 'License File' to a non-existent file).\n"+
+								"    3. Once OSRB approves, allow the project by running (do NOT pass a feature/bringup bug):\n"+
+								"         fx check-licenses policy add -bug OSRB_BUG_ID AllProjectsMustHaveALicense %s\n\n"+
 								"Documentation:\n"+
+								"  https://fuchsia.dev/fuchsia-src/contribute/governance/policy/osrb-process\n"+
 								"  https://fuchsia.dev/fuchsia-src/contribute/governance/policy/open-source-licensing-policies",
 							relProjRoot, relProjRoot),
 					}
@@ -305,8 +318,8 @@ func (v *Validator) Run(ctx context.Context, in <-chan pipeline.ClassifiedFile) 
 								"    - Or allow an exception by running:\n"+
 								"        fx check-licenses policy add -bug BUG_ID AllProjectsMustHaveAReadme %s\n"+
 								"  Note: If the project does not ship with a license file, omit 'License' and 'License File'\n"+
-								"  from README.fuchsia and also run:\n"+
-								"        fx check-licenses policy add -bug BUG_ID AllProjectsMustHaveALicense %s\n\n"+
+								"  from README.fuchsia, obtain OSRB approval (component 1477857), and also run:\n"+
+								"        fx check-licenses policy add -bug OSRB_BUG_ID AllProjectsMustHaveALicense %s\n\n"+
 								"Documentation:\n"+
 								"  https://fuchsia.dev/fuchsia-src/development/source_code/third-party-metadata",
 							relProjRoot, relProjRoot, virtualReadmeDir, relProjRoot, relProjRoot, relProjRoot),

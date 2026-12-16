@@ -3,20 +3,23 @@
 // found in the LICENSE file.
 
 //! Source VBUS failure, `AttachWait.SRC` discharge bound, `ErrorRecovery`, stuck-source
-//! self-disable, `retry_source_attach`, and bounded self-disable recovery tests.
+//! self-disable, `retry_source_attach`, and `EnableHold` cut-before-hold tests.
 
 use super::*;
 
 /// Discharge bound used across the fake-time timeout tests.
 const DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(300);
-const RECOVERY_INITIAL_DELAY: zx::BootDuration = zx::BootDuration::from_millis(25);
-const RECOVERY_MID_DELAY: zx::BootDuration = zx::BootDuration::from_millis(50);
-const RECOVERY_MAX_DELAY: zx::BootDuration = zx::BootDuration::from_millis(100);
-const RECOVERY_MAX_ATTEMPTS: u8 = 3;
+const T_ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(100);
+const PARTIAL_HOLD_DELAY: zx::BootDuration = zx::BootDuration::from_millis(25);
 
-/// Short 3-attempt bounded recovery schedule used across the fake-time recovery tests.
-fn recovery_config() -> RecoveryConfig {
-    RecoveryConfig::new(RECOVERY_INITIAL_DELAY, RECOVERY_MAX_DELAY, RECOVERY_MAX_ATTEMPTS)
+/// Builds a fake-time harness with zero debounce delays and `T_ERROR_RECOVERY`.
+fn hold_harness() -> FakeTimeHarness {
+    FakeTimeHarness::new(OPEN, |port| {
+        port.with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(T_ERROR_RECOVERY)
+            .with_discharge_timeout(DISCHARGE_TIMEOUT)
+    })
 }
 
 /// Verifies that when VBUS does not reach `vSafe0V` within the discharge bound in `AttachWait.SRC`,
@@ -820,175 +823,6 @@ async fn test_source_supply_lost_holds_partner_for_retry() {
     assert!(tcpc.is_vbus_source_enabled());
 }
 
-/// Verifies that opt-in `RecoveryConfig` retries a `VbusSourceStuck` self-disable with bounded
-/// exponential backoff (`25ms -> 50ms -> 100ms`), cuts VBUS, bleeds residual VBUS, and
-/// re-enables the port when cutting succeeds, and stops retrying after `max_attempts`.
-#[fuchsia::test(logging = false)]
-fn test_self_disable_recovery_vbus_source_stuck_backoff_and_exhaustion() {
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(zx::BootDuration::ZERO)
-            .with_discharge_timeout(zx::BootDuration::INFINITE)
-            .with_self_disable_recovery(recovery_config())
-    });
-    h.sync(None).unwrap();
-
-    // 1. Stuck VBUS on detach enters `Disabled` (`VbusSourceStuck`), backs off 25ms -> 50ms ->
-    // 100ms, then cuts VBUS, bleeds residual VBUS, and re-enables once cutting succeeds.
-    h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    h.tcpc.set_vsafe0v(false);
-    h.cc_alert(OPEN, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
-    assert!(h.tcpc.is_vbus_source_enabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-
-    // Attempts 1 (25ms) and 2 (50ms) still fail to cut VBUS.
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
-    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-
-    // Attempt 3 (100ms) succeeds: cuts VBUS, arms discharge, and re-enables into `Unattached.SNK`.
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.advance_to_expiry(RECOVERY_MAX_DELAY);
-    assert!(!h.tcpc.is_disabled());
-    assert!(!h.tcpc.is_vbus_source_enabled());
-    assert!(h.tcpc.is_vbus_discharge_armed());
-    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(h.tcpc.pending_timer(), "none");
-
-    h.tcpc.set_vsafe0v(true);
-    h.vbus_alert(None).unwrap();
-    assert!(!h.tcpc.is_vbus_discharge_armed());
-    assert!(h.tcpc.hw().toggling);
-
-    // 2. If cutting keeps failing through `max_attempts` (3), retries stop without looping.
-    h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    h.cc_alert(OPEN, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
-
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
-    h.advance_to_expiry(RECOVERY_MAX_DELAY);
-    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
-    assert!(h.tcpc.is_vbus_source_enabled());
-    assert_eq!(h.tcpc.pending_timer(), "none");
-    assert!(!h.advance(RECOVERY_MAX_DELAY));
-
-    // Explicit `set_enabled(true)` still recovers after automatic retries are exhausted.
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
-    assert!(!h.tcpc.is_disabled());
-    assert!(!h.tcpc.is_vbus_source_enabled());
-}
-
-/// Verifies that `DisableOrigin::Client` takes precedence over `VbusSourceStuck` recovery:
-/// (a) a client `set_enabled(false)` whose VBUS cut fails retries cutting VBUS and arms discharge
-/// without re-enabling the port, and (b) an active recovery timer does not make `is_busy()` true
-/// or block `wait_for_debounce()`.
-#[fuchsia::test(logging = false)]
-fn test_self_disable_recovery_client_disable_precedence_and_non_blocking_wait() {
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(zx::BootDuration::ZERO)
-            .with_discharge_timeout(DISCHARGE_TIMEOUT)
-            .with_self_disable_recovery(RecoveryConfig::DEFAULT)
-    });
-    h.sync(None).unwrap();
-
-    // (a) `set_enabled(false)` with stuck VBUS cuts VBUS via recovery without re-enabling.
-    h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    h.tcpc.set_vsafe0v(false);
-    let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
-    assert!(h.tcpc.is_disabled());
-    assert!(h.tcpc.is_vbus_source_enabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-
-    // (b) `recovery_timer` does not mark `is_busy()` or block `wait_for_debounce()`.
-    assert!(!h.tcpc.is_busy());
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(async move { tcpc.wait_for_debounce().await });
-
-    h.advance_to_expiry(RecoveryConfig::DEFAULT.initial_delay);
-    assert!(h.tcpc.is_disabled());
-    assert!(h.tcpc.is_vbus_source_enabled());
-
-    h.tcpc.clear_events();
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.advance_to_expiry(RecoveryConfig::DEFAULT.initial_delay * 2);
-    assert!(h.tcpc.is_disabled());
-    assert!(!h.tcpc.is_vbus_source_enabled());
-    assert!(h.tcpc.is_vbus_discharge_armed());
-    assert_eq!(h.tcpc.pending_timer(), "discharge_timeout");
-    h.tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortEnabling { .. }), 0);
-}
-
-/// Verifies that `RecoveryConfig::DEFAULT` clamps backoff at `max_delay` (`25 -> 50 -> 100 -> 200
-/// -> 200ms`), retains wake leases across `VbusSourceStuck` recovery retries until completion,
-/// and reschedules recovery when `enable_port`'s `ROLE_CONTROL` restore fails.
-#[fuchsia::test(logging = false)]
-fn test_self_disable_recovery_max_delay_clamp_wake_lease_and_enable_retry() {
-    const STEP_1: zx::BootDuration = zx::BootDuration::from_millis(25);
-    const STEP_2: zx::BootDuration = zx::BootDuration::from_millis(50);
-    const STEP_3: zx::BootDuration = zx::BootDuration::from_millis(100);
-    const CLAMPED_MAX: zx::BootDuration = zx::BootDuration::from_millis(200);
-
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(zx::BootDuration::ZERO)
-            .with_discharge_timeout(DISCHARGE_TIMEOUT)
-            .with_self_disable_recovery(RecoveryConfig::DEFAULT)
-    });
-    h.sync(None).unwrap();
-
-    // Stuck VBUS holds a duplicated wake lease across all 5 backoff steps (clamping attempts 4
-    // and 5 at `200ms`), reschedules when `enable_port` fails `ROLE_CONTROL` after VBUS cuts on
-    // attempt 4, and releases the lease once attempt 5 finishes re-enabling.
-    h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    let (lease, peer) = zx::EventPair::create();
-    h.cc_alert(OPEN, Some(lease)).unwrap();
-    assert!(h.tcpc.is_disabled());
-    assert!(!is_lease_closed(&peer));
-
-    h.advance_to_expiry(STEP_1);
-    h.advance_to_expiry(STEP_2);
-    h.advance_to_expiry(STEP_3);
-    assert!(h.tcpc.is_disabled());
-
-    // Attempt 4 clamps `25ms << 3 = 200ms` to `max_delay` (200ms); VBUS cuts, but `enable_port`
-    // fails `ROLE_CONTROL`, rescheduling attempt 5 (also clamped to `200ms` instead of `400ms`).
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.tcpc.hw().faults.role_write = Fault::Always;
-    h.advance_to_expiry(CLAMPED_MAX);
-    assert!(h.tcpc.is_disabled());
-    assert!(!h.tcpc.is_vbus_source_enabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-    assert!(!is_lease_closed(&peer));
-
-    h.tcpc.hw().faults.role_write = Fault::Ok;
-    h.advance_to_expiry(CLAMPED_MAX);
-    assert!(!h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert!(is_lease_closed(&peer));
-}
-
 /// Verifies that (1) a failed `write_vbus_discharge(false)` during an `AttachWait.SRC` discharge
 /// timeout re-arms one follow-up timeout bound so `Unattached.SNK` does not stay blocked in
 /// `DisarmFailed` forever, and (2) a second consecutive `AttachWait.SRC` timeout holds the Sink
@@ -1076,7 +910,7 @@ async fn test_retry_source_attach_ignores_failed_disable_hold() {
 
 /// Verifies that negative `RecoveryConfig` delays clamp cleanly to `0ms`.
 #[test]
-fn test_self_disable_recovery_clamps_negative_delays() {
+fn test_recovery_config_clamps_negative_delays() {
     let clamped = RecoveryConfig::new(
         zx::BootDuration::from_millis(-10),
         zx::BootDuration::from_millis(-20),
@@ -1087,64 +921,16 @@ fn test_self_disable_recovery_clamps_negative_delays() {
     assert_eq!(clamped.delay_for_attempt(3), None);
 }
 
-/// Verifies that repeated fault/disable calls during stuck-source backoff keep the remaining
-/// attempt budget, and a `Look4Connection` failure after `enable_port` does not reschedule.
+/// Verifies that client `set_enabled(false)` failing both `FORCE_OPEN` and VBUS cut leaves
+/// `ROLE_CONTROL` unsynced, and a follow-up VBUS alert cuts stuck VBUS, arms discharge, and
+/// resyncs `FORCE_OPEN` while staying `Disabled`.
 #[fuchsia::test(logging = false)]
-fn test_self_disable_recovery_retries_keep_budget_and_look4connection_failure_stays_enabled() {
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_self_disable_recovery(recovery_config()));
-    h.sync(None).unwrap();
-    h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    h.cc_alert(OPEN, None).unwrap();
-    assert!(h.tcpc.is_disabled());
-    assert!(h.tcpc.is_vbus_source_enabled());
-
-    // Advance attempt 1 (25ms); attempt 2 (50ms) is now armed. Repeating `handle_vbus_fault` and
-    // `set_enabled(false)` must leave attempt 2 at 50ms intact rather than resetting to 25ms.
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.handle_vbus_fault(None).await }).is_err());
-    let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
-    h.advance_to_expiry(RECOVERY_MAX_DELAY);
-    assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "none");
-
-    // Further fault or disable calls while exhausted remain bounded and do not re-arm timers.
-    let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.handle_vbus_fault(None).await }).is_err());
-    let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
-    assert_eq!(h.tcpc.pending_timer(), "none");
-
-    // Re-trigger stuck source, allow VBUS cut + `ROLE_CONTROL` on attempt 1, fail only
-    // `Look4Connection`: port must stay enabled with `is_detection_pending() == true` and no
-    // recovery timer.
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
-    h.cc_alert(SRC_CC1, None).unwrap();
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    h.cc_alert(OPEN, None).unwrap();
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.tcpc.hw().faults.look_for_connection = Fault::Always;
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    assert!(!h.tcpc.is_disabled());
-    assert!(!h.tcpc.is_vbus_source_enabled());
-    assert!(h.tcpc.is_detection_pending());
-    assert_eq!(h.tcpc.pending_timer(), "none");
-}
-
-/// Verifies that client `set_enabled(false)` failing both `FORCE_OPEN` and VBUS cut keeps
-/// `DisableOrigin::Client` so recovery stops stuck VBUS without auto-re-enabling the port, and
-/// marks `ROLE_CONTROL` unsynced until the follow-up alert/recovery resyncs `FORCE_OPEN`.
-#[fuchsia::test(logging = false)]
-fn test_client_disable_force_open_and_cut_failure_preserves_client_origin() {
+fn test_client_disable_force_open_and_cut_failure_recovers_on_vbus_alert() {
     let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_discharge_timeout(DISCHARGE_TIMEOUT).with_self_disable_recovery(recovery_config())
+        port.with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
+            .with_discharge_timeout(DISCHARGE_TIMEOUT)
     });
     h.sync(None).unwrap();
     h.cc_alert(SRC_CC1, None).unwrap();
@@ -1160,16 +946,12 @@ fn test_client_disable_force_open_and_cut_failure_preserves_client_origin() {
     assert!(!h.tcpc.is_role_control_synced());
     assert_eq!(h.tcpc.role_control(), None);
     assert_eq!(h.tcpc.telemetry().disable_failure_count, 2);
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    assert!(h.tcpc.is_disabled());
-    assert!(h.tcpc.is_vbus_source_enabled());
+    assert_eq!(h.tcpc.pending_timer(), "none");
 
     h.tcpc.hw().faults.source_disable = Fault::Ok;
     h.tcpc.hw().faults.role_write = Fault::Ok;
     h.tcpc.clear_events();
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
+    h.vbus_alert(None).unwrap();
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(h.tcpc.is_vbus_discharge_armed());
@@ -1250,31 +1032,27 @@ fn test_attach_wait_src_disarm_retry_reentry_full_window_and_single_count() {
 }
 
 /// Verifies that `recover_from_reset` while already `Disabled` with stuck VBUS (not confirmed off
-/// before reset) increments `vbus_source_stuck_count` and schedules `VbusSourceStuck` recovery
-/// while preserving `Client` disable intent.
+/// before reset) avoids double-counting `vbus_source_stuck_count`, keeps the port disabled, and
+/// recovers on a later alert or `set_enabled(true)`.
 #[fuchsia::test(logging = false)]
-fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery() {
+fn test_recover_from_reset_while_disabled_with_stuck_source_retries_cut_on_alert() {
     let mut h = FakeTimeHarness::new(OPEN, |port| {
         port.with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_error_recovery(zx::BootDuration::ZERO)
             .with_discharge_timeout(DISCHARGE_TIMEOUT)
-            .with_self_disable_recovery(recovery_config())
     });
     h.sync(None).unwrap();
 
-    // 1. Client `set_enabled(false)` leaves VBUS stuck (`Enabled`), recovery exhausts, and a later
-    // controller reset still retries cutting VBUS without re-enabling the port (`Client` origin).
+    // 1. Client `set_enabled(false)` leaves VBUS stuck (`Enabled`); a controller reset retries the
+    // cut without double-counting `vbus_source_stuck_count`, and a later VBUS alert stops it
+    // while keeping the port disabled.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     h.tcpc.hw().faults.source_disable = Fault::Always;
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
     assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
-    h.advance_to_expiry(RECOVERY_MAX_DELAY);
-    assert_eq!(h.tcpc.pending_timer(), "none");
 
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
@@ -1288,8 +1066,8 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery()
     assert!(h.tcpc.is_disabled());
     assert_eq!(h.tcpc.pending_timer(), "none");
 
-    // 2. `VbusSourceStuck` self-disable keeps pending recovery across a controller reset and
-    // auto-re-enables once VBUS cuts.
+    // 2. `VbusSourceStuck` self-disable preserves `vbus_source_stuck_count` across a reset and
+    // recovers cleanly on `set_enabled(true)`.
     h.tcpc.set_cc(OPEN);
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
@@ -1297,15 +1075,16 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery()
     h.tcpc.hw().faults.source_disable = Fault::Always;
     h.cc_alert(OPEN, None).unwrap();
     assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
+    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 2);
 
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
     assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
+    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 2);
 
     h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(!h.tcpc.is_disabled());
 }
@@ -1582,115 +1361,303 @@ fn test_supply_lost_bulk_discharge_timeout_and_cancellation() {
     }
 }
 
-/// Verifies that transitioning from `BackoffKind::SelfDisable` to `BackoffKind::Detection` when
-/// re-enabling hits a `Look4Connection` failure resets the attempt budget (starting `Detection`
-/// at attempt 1's initial delay instead of carrying over `SelfDisable`'s attempts) and releases
-/// the `SelfDisable` wake lease at the handoff.
+/// Verifies that `set_enabled(true)` cuts a stuck VBUS source *before* entering `EnableHold`:
+/// while VBUS cannot be stopped it fails immediately without entering `EnableHold`, once VBUS stops
+/// it cuts VBUS and bleeds residual rail immediately before holding for `tErrorRecovery`, and
+/// cancelling `EnableHold` via `set_enabled(false)` or scope cancellation releases the wake lease.
 #[fuchsia::test(logging = false)]
-fn test_self_disable_to_detection_retry_handoff_resets_budget_and_releases_lease() {
-    const DET_INITIAL_DELAY: zx::BootDuration = zx::BootDuration::from_millis(10);
-    const DET_MAX_DELAY: zx::BootDuration = zx::BootDuration::from_millis(40);
-    const DET_MAX_ATTEMPTS: u8 = 2;
+fn test_client_enable_cuts_stuck_vbus_before_enable_hold() {
+    const REMAINING_HOLD: zx::BootDuration =
+        zx::BootDuration::from_nanos(T_ERROR_RECOVERY.into_nanos() - PARTIAL_HOLD_DELAY.into_nanos());
 
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(zx::BootDuration::ZERO)
-            .with_discharge_timeout(DISCHARGE_TIMEOUT)
-            .with_self_disable_recovery(recovery_config())
-            .with_detection_retry(RecoveryConfig::new(
-                DET_INITIAL_DELAY,
-                DET_MAX_DELAY,
-                DET_MAX_ATTEMPTS,
-            ))
-    });
+    // 1. Stuck VBUS rejects `set_enabled(true)` immediately without entering `EnableHold`;
+    // clearing the fault cuts VBUS before entering `EnableHold` and completes after `tErrorRecovery`.
+    let mut h = hold_harness();
+    h.sync(None).unwrap();
+    h.cc_alert(SRC_CC1, None).unwrap();
+    h.tcpc.hw().faults.source_disable = Fault::Always;
+    h.cc_alert(OPEN, None).unwrap();
+    assert!(h.tcpc.is_disabled());
+    assert!(h.tcpc.is_vbus_source_enabled());
+    assert_eq!(h.tcpc.telemetry().enable_failure_count, 0);
+
+    h.advance(PARTIAL_HOLD_DELAY);
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(h.run(async move { tcpc.set_enabled(true, None).await }).is_err());
+    assert!(h.tcpc.is_disabled());
+    assert!(h.tcpc.is_vbus_source_enabled());
+    assert_eq!(h.tcpc.pending_timer(), "none");
+    assert_eq!(h.tcpc.telemetry().enable_failure_count, 1);
+
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    let (lease, peer) = zx::EventPair::create();
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut enable_fut = std::pin::pin!(tcpc.set_enabled(true, Some(lease)));
+    assert!(h.exec.run_until_stalled(&mut enable_fut).is_pending());
+    h.flush();
+    assert!(!h.tcpc.is_vbus_source_enabled());
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert_eq!(h.tcpc.pending_timer(), "error_recovery");
+    assert!(!is_lease_closed(&peer));
+
+    h.advance_to_expiry(REMAINING_HOLD);
+    assert!(matches!(h.exec.run_until_stalled(&mut enable_fut), Poll::Ready(Ok(()))));
+    assert!(!h.tcpc.is_disabled());
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!is_lease_closed(&peer));
+
+    // Reaching `vSafe0V` disarms the residual discharge timer and releases the forwarded lease.
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(None).unwrap();
+    assert!(!h.tcpc.is_vbus_discharge_armed());
+    assert!(is_lease_closed(&peer));
+
+    // 2. Cancelling `EnableHold` via `set_enabled(false)` after cutting VBUS drops the caller
+    // wake lease immediately.
+    h.cc_alert(SRC_CC1, None).unwrap();
+    h.tcpc.hw().faults.source_disable = Fault::Always;
+    h.cc_alert(OPEN, None).unwrap();
+
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    let (lease2, peer2) = zx::EventPair::create();
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut enable_fut = std::pin::pin!(tcpc.set_enabled(true, Some(lease2)));
+    assert!(h.exec.run_until_stalled(&mut enable_fut).is_pending());
+    h.flush();
+    assert!(!h.tcpc.is_vbus_source_enabled());
+    assert_eq!(h.tcpc.pending_timer(), "error_recovery");
+    assert!(!is_lease_closed(&peer2));
+
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+    assert!(matches!(h.exec.run_until_stalled(&mut enable_fut), Poll::Ready(Err(_))));
+    assert!(h.tcpc.is_disabled());
+    assert_eq!(h.tcpc.pending_timer(), "none");
+    assert!(is_lease_closed(&peer2));
+
+    // 3. Cancelling `port.scope` while idle during `EnableHold` releases its wake lease.
+    let (lease3, peer3) = zx::EventPair::create();
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut enable_fut = std::pin::pin!(tcpc.set_enabled(true, Some(lease3)));
+    assert!(h.exec.run_until_stalled(&mut enable_fut).is_pending());
+    h.flush();
+    assert_eq!(h.tcpc.pending_timer(), "error_recovery");
+    assert!(!is_lease_closed(&peer3));
+
+    h.cancel_scope();
+    assert!(is_lease_closed(&peer3));
+}
+
+/// Verifies that a lease-less `set_enabled(true, None)` arriving mid-`EnableHold` preserves the
+/// earlier caller's wake lease on `enable_hold_timer`, and completes with that rescued lease if
+/// executed right as `tErrorRecovery` elapses.
+#[fuchsia::test(logging = false)]
+fn test_enable_hold_keeps_client_lease_mid_hold() {
+    let mut h = hold_harness();
     h.sync(None).unwrap();
 
     h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    h.tcpc.set_vsafe0v(false);
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+    assert!(h.tcpc.is_vbus_discharge_armed());
 
-    // Attempt 1 fails to cut VBUS, advancing `SelfDisable` to attempt 2 while holding `lease`.
-    h.tcpc.hw().faults.source_disable = Fault::Always;
-    let (lease, peer) = zx::EventPair::create();
-    h.cc_alert(OPEN, Some(lease)).unwrap();
-    assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-    assert!(!is_lease_closed(&peer));
+    let (client_lease, client_peer) = zx::EventPair::create();
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut enable_hold = std::pin::pin!(tcpc.set_enabled(true, Some(client_lease)));
+    assert!(h.exec.run_until_stalled(&mut enable_hold).is_pending());
+    assert_eq!(h.tcpc.pending_timer(), "error_recovery");
+    assert!(!is_lease_closed(&client_peer));
 
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
-    assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-    assert!(!is_lease_closed(&peer));
+    // A lease-less `set_enabled(true, None)` while `EnableHold` is active must not overwrite
+    // `client_lease` on `enable_hold_timer`.
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut second_hold = std::pin::pin!(tcpc.set_enabled(true, None));
+    assert!(h.exec.run_until_stalled(&mut second_hold).is_pending());
+    assert!(!is_lease_closed(&client_peer));
 
-    // Attempt 2 cuts VBUS and writes `ROLE_CONTROL`, but `Look4Connection` fails: the port exits
-    // `Disabled`, releases the `SelfDisable` wake lease, and arms `Detection` at attempt 1's
-    // `DET_INITIAL_DELAY` (not a carried-over attempt 3 delay).
-    h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.tcpc.hw().faults.look_for_connection = Fault::Always;
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
+    // Pause a VBUS alert while `EnableHold` is still pending, queue `set_enabled(true, None)`
+    // before `tErrorRecovery` elapses, then advance fake time past `tErrorRecovery` so
+    // `set_enabled(true, None)` executes first and completes with the rescued client lease.
+    h.tcpc.set_vsafe0v(true);
+    let tcpc = Arc::clone(&h.tcpc);
+    let (vbus_hold, vbus_started) = h.run(tcpc.vsafe0v_read_gate().arm());
+    let mut paused_vbus = std::pin::pin!(h.tcpc.handle_vbus_change(None));
+    assert!(h.exec.run_until_stalled(&mut paused_vbus).is_pending());
+    assert!(h.exec.run_until_stalled(&mut std::pin::pin!(vbus_started)).is_ready());
+
+    h.tcpc.clear_events();
+    let mut second_enable = std::pin::pin!(h.tcpc.set_enabled(true, None));
+    assert!(h.exec.run_until_stalled(&mut second_enable).is_pending());
+
+    h.exec.set_fake_time(
+        h.exec.now() + fasync::MonotonicDuration::from_nanos(T_ERROR_RECOVERY.into_nanos()),
+    );
+    drop(vbus_hold);
+    assert_matches!(h.exec.run_until_stalled(&mut paused_vbus), Poll::Ready(Ok(())));
+    assert_matches!(h.exec.run_until_stalled(&mut second_enable), Poll::Ready(Ok(())));
+    assert!(matches!(h.exec.run_until_stalled(&mut enable_hold), Poll::Ready(Ok(()))));
+    assert!(matches!(h.exec.run_until_stalled(&mut second_hold), Poll::Ready(Ok(()))));
     assert!(!h.tcpc.is_disabled());
-    assert!(h.tcpc.is_detection_pending());
-    assert!(is_lease_closed(&peer));
-    assert_eq!(h.tcpc.pending_timer(), "detection_retry");
-
-    // Advancing `DET_INITIAL_DELAY` fires attempt 1 of `Detection`, clearing detection pending.
-    h.tcpc.hw().faults.look_for_connection = Fault::Ok;
-    h.advance_to_expiry(DET_INITIAL_DELAY);
-    assert!(!h.tcpc.is_detection_pending());
-    assert_eq!(h.tcpc.pending_timer(), "none");
+    assert!(h.tcpc.events().contains(&CallbackEvent::PortEnabling { lease: true }));
+    assert!(is_lease_closed(&client_peer));
     h.cancel_scope();
 }
 
-/// Verifies that when stuck-source self-disable recovery succeeds in cutting VBUS before
-/// `tErrorRecovery` elapses, `SelfDisable` backoff pauses without firing during `EnableHold`
-/// (keeping the wake lease and preserving attempt count) and resumes at attempt 2 if the enable
-/// after the hold fails.
+/// Verifies that a pre-sync boot-source cut failure (triggered via `set_enabled(true)`,
+/// `handle_vbus_change`, `sync_initial_state`, or `recover_from_reset`) rejects `EnableHold`,
+/// updates stuck-source Inspect/telemetry state, and recovers cleanly via `set_enabled(false)` once
+/// the fault clears.
 #[fuchsia::test(logging = false)]
-fn test_self_disable_recovery_pauses_during_enable_hold() {
-    const STEP_REMAINING: zx::BootDuration = zx::BootDuration::from_nanos(
-        crate::port::DEFAULT_T_ERROR_RECOVERY.into_nanos() - RECOVERY_INITIAL_DELAY.into_nanos(),
-    );
+fn test_pre_sync_boot_source_cut_failure_blocks_enable_hold() {
+    #[derive(Clone, Copy)]
+    enum BootCutTrigger {
+        EnablePort,
+        VbusAlert,
+        InitialSync,
+        RecoverFromReset,
+    }
 
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(crate::port::DEFAULT_T_ERROR_RECOVERY)
-            .with_discharge_timeout(DISCHARGE_TIMEOUT)
-            .with_self_disable_recovery(recovery_config())
-    });
+    for trigger in [
+        BootCutTrigger::EnablePort,
+        BootCutTrigger::VbusAlert,
+        BootCutTrigger::InitialSync,
+        BootCutTrigger::RecoverFromReset,
+    ] {
+        let mut h = hold_harness();
+        let tcpc = Arc::clone(&h.tcpc);
+        h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+
+        h.tcpc.hw().faults.source_disable = Fault::Always;
+        match trigger {
+            BootCutTrigger::EnablePort => {
+                let tcpc = Arc::clone(&h.tcpc);
+                assert!(h.run(async move { tcpc.set_enabled(true, None).await }).is_err());
+                assert_eq!(h.tcpc.telemetry().enable_failure_count, 1);
+            }
+            BootCutTrigger::VbusAlert => assert!(h.vbus_alert(None).is_err()),
+            BootCutTrigger::InitialSync => assert!(h.sync(None).is_err()),
+            BootCutTrigger::RecoverFromReset => {
+                let tcpc = Arc::clone(&h.tcpc);
+                assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
+            }
+        }
+        assert!(h.tcpc.is_disabled());
+        assert!(h.tcpc.is_vbus_source_enabled());
+        assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
+        let inspector = fuchsia_inspect::Inspector::default();
+        h.tcpc.record_typec_inspect(inspector.root());
+        h.run(async {
+            assert_data_tree!(inspector, root: contains {
+                disabled_reason: "vbus_source_stuck",
+            });
+        });
+        assert_eq!(h.tcpc.pending_timer(), "none");
+
+        h.tcpc.hw().faults.source_disable = Fault::Ok;
+        let tcpc = Arc::clone(&h.tcpc);
+        h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+        assert!(h.tcpc.is_disabled());
+        assert!(!h.tcpc.is_vbus_source_enabled());
+        assert_eq!(h.tcpc.pending_timer(), "none");
+        h.cancel_scope();
+    }
+}
+
+/// Verifies that `recover_from_reset(None)` during `EnableHold` with VBUS confirmed off refreshes
+/// `EnableHold` for a full `tErrorRecovery` window while preserving `enable_hold_timer`'s wake
+/// lease, then completes re-enabling cleanly once refreshed `tErrorRecovery` elapses.
+#[fuchsia::test(logging = false)]
+fn test_reset_during_enable_hold_refreshes_hold_and_preserves_lease() {
+    let mut h = hold_harness();
     h.sync(None).unwrap();
 
-    h.cc_alert(SRC_CC1, None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.hw().faults.source_disable = Fault::Always;
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+
     let (lease, peer) = zx::EventPair::create();
-    h.cc_alert(OPEN, Some(lease)).unwrap();
-    assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut enable_fut = std::pin::pin!(tcpc.set_enabled(true, Some(lease)));
+    assert!(h.exec.run_until_stalled(&mut enable_fut).is_pending());
+    h.flush();
+    assert_eq!(h.tcpc.pending_timer(), "error_recovery");
     assert!(!is_lease_closed(&peer));
 
-    // Attempt 1 cuts VBUS while `tErrorRecovery` still remains, parking in `EnableHold`
-    // (`"error_recovery"`) with `SelfDisable` backoff disarmed and `lease` retained.
+    // `recover_from_reset(None)` with VBUS confirmed off refreshes `EnableHold` and keeps `lease`.
+    assert!(!h.advance(PARTIAL_HOLD_DELAY));
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.recover_from_reset(None).await }).unwrap();
+    assert_eq!(h.tcpc.pending_timer(), "error_recovery");
+    assert!(!is_lease_closed(&peer));
+
+    // `EnableHold` waits the full refreshed `T_ERROR_RECOVERY`, then finishes enabling cleanly.
+    assert!(!h.advance(T_ERROR_RECOVERY - PARTIAL_HOLD_DELAY));
+    assert!(h.exec.run_until_stalled(&mut enable_fut).is_pending());
+    h.advance_to_expiry(PARTIAL_HOLD_DELAY);
+    assert!(matches!(h.exec.run_until_stalled(&mut enable_fut), Poll::Ready(Ok(()))));
+    assert!(!h.tcpc.is_disabled());
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(is_lease_closed(&peer));
+    h.cancel_scope();
+}
+
+/// Verifies that calling `set_enabled(true)` while enabled-but-unsynced with a failing boot
+/// VBUS-source cut self-disables (`VbusSourceStuck`) and increments `enable_failure_count` and
+/// `vbus_source_stuck_count`, and that retrying `set_enabled(true)` once the fault clears cuts
+/// VBUS before entering `EnableHold` and completes after `tErrorRecovery`.
+#[fuchsia::test(logging = false)]
+fn test_enabled_unsynced_enable_boot_source_cut_failure_self_disables() {
+    let mut h = hold_harness();
+    // Fail `Look4Connection` on an early `set_port_type` so the enabled port enters
+    // `RoleSync::DetectionPending` while `vbus_source` is still `SourceState::Unknown`.
+    h.tcpc.hw().faults.look_for_connection = Fault::Always;
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(
+        h.run(async move { tcpc.set_port_type(PortType::Drp(TryRole::Sink), None).await }).is_err()
+    );
+    assert!(h.tcpc.is_detection_pending());
+    assert!(!h.tcpc.is_disabled());
+    let enable_failures_before = h.tcpc.telemetry().enable_failure_count;
+
+    h.tcpc.hw().faults.look_for_connection = Fault::Ok;
+    h.tcpc.hw().faults.source_disable = Fault::Always;
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(h.run(async move { tcpc.set_enabled(true, None).await }).is_err());
+
+    assert!(h.tcpc.is_disabled());
+    assert!(h.tcpc.is_vbus_source_enabled());
+    assert_eq!(h.tcpc.telemetry().enable_failure_count, enable_failures_before + 1);
+    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
+    let inspector = fuchsia_inspect::Inspector::default();
+    h.tcpc.record_typec_inspect(inspector.root());
+    h.run(async {
+        assert_data_tree!(inspector, root: contains {
+            disabled_reason: "vbus_source_stuck",
+        });
+    });
+    assert!(matches!(
+        h.tcpc.events().last(),
+        Some(CallbackEvent::PortDisabled { reason: DisableReason::VbusSourceStuck { .. }, .. })
+    ));
+    assert_eq!(h.tcpc.pending_timer(), "none");
+
     h.tcpc.hw().faults.source_disable = Fault::Ok;
-    h.tcpc.hw().faults.role_write = Fault::Always;
-    h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
+    let (lease, peer) = zx::EventPair::create();
+    let tcpc = Arc::clone(&h.tcpc);
+    let mut enable_fut = std::pin::pin!(tcpc.set_enabled(true, Some(lease)));
+    assert!(h.exec.run_until_stalled(&mut enable_fut).is_pending());
+    h.flush();
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.pending_timer(), "error_recovery");
-    assert!(h.tcpc.port.state.lock().runner.backoff.active_kind().is_none());
     assert!(!is_lease_closed(&peer));
 
-    // When `EnableHold` expires and `ROLE_CONTROL` fails, backoff resumes at attempt 2's
-    // `RECOVERY_MID_DELAY` (50ms) rather than restarting at attempt 1 (25ms), still holding `lease`.
-    h.advance_to_expiry(STEP_REMAINING);
-    assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.pending_timer(), "self_disable_recovery");
-    assert!(!is_lease_closed(&peer));
-
-    h.tcpc.hw().faults.role_write = Fault::Ok;
-    h.advance_to_expiry(RECOVERY_MID_DELAY);
+    h.advance_to_expiry(T_ERROR_RECOVERY);
+    assert!(matches!(h.exec.run_until_stalled(&mut enable_fut), Poll::Ready(Ok(()))));
     assert!(!h.tcpc.is_disabled());
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(h.tcpc.pending_timer(), "none");
     assert!(is_lease_closed(&peer));
     h.cancel_scope();
 }

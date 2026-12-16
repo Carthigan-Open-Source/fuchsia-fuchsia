@@ -18,6 +18,7 @@ _FOOTERS = [
     "Depends-On",
     "Depends-on",
     "Multiply",
+    "No-Test-Exoneration",
     "Renamed-Tests",
     "Run-All-Tests",
     "Skipped-Dual-Tests",

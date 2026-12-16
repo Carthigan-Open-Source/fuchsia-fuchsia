@@ -143,6 +143,7 @@ rustc_test(
         "//third_party/rust_crates/vendor:ansi_term",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:maplit",
+        "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",
         "//third_party/rust_crates/vendor:zstd",
     ],

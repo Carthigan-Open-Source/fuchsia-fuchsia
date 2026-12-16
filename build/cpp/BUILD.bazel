@@ -33,7 +33,6 @@ build_flags(
         "//src/devices/nand/drivers/ram-nand:__pkg__",
         "//src/devices/power/drivers/aml-pwm-regulator:__pkg__",
         "//src/devices/registers/drivers/registers:__pkg__",
-        "//src/devices/serial/drivers/ftdi:__pkg__",
         "//src/devices/tee/drivers/optee:__pkg__",
         "//src/devices/tests/ddk-fallback-test-v2:__pkg__",
         "//src/devices/tests/devfs:__pkg__",

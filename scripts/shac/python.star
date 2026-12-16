@@ -4,7 +4,7 @@
 
 """SHAC checks for Python files."""
 
-load("./common.star", "FORMATTER_MSG", "cipd_platform_name", "get_fuchsia_dir", "os_exec")
+load("./common.star", "FORMATTER_MSG", "cipd_platform_name", "get_fuchsia_dir", "get_subrepo_prefix", "os_exec")
 
 def _python_format(ctx):
     """Formats Python code using autoflake, isort and black on a Python code base.
@@ -113,14 +113,21 @@ def _ruff_lint(ctx):
 
     Ruff is configured by the [tool.ruff] section of //pyproject.toml.
 
-    Findings are warnings for now, while existing findings are cleaned up.
+    Findings on lines the change adds or modifies (including every line of a
+    new file) are errors, so new code can't add findings. Findings on other
+    lines are warnings while existing findings are cleaned up, so nobody is
+    blocked by code they didn't write. Outside the Fuchsia root (in nested
+    repositories) all findings are warnings.
 
     Args:
       ctx: A ctx instance.
     """
-    py_files = ctx.scm.affected_files(glob = ["*.py", "*.pyi"]).keys()
+    affected = ctx.scm.affected_files(glob = ["*.py", "*.pyi"])
+    py_files = affected.keys()
     if not py_files:
         return
+
+    enforce_changed_lines = not get_subrepo_prefix(ctx)
 
     fuchsia_dir = get_fuchsia_dir(ctx)
     ruff = "%s/prebuilt/third_party/ruff/%s/bin/ruff" % (
@@ -156,6 +163,7 @@ def _ruff_lint(ctx):
 
     root = ctx.scm.root + "/"
     file_lines = {}
+    changed_lines = {}
     for diag in diagnostics:
         filepath = diag["filename"].removeprefix(root)
         if filepath not in file_lines:
@@ -174,12 +182,40 @@ def _ruff_lint(ctx):
             end = edit["end_location"]
             replacements = [edit["content"]]
 
-        msg = "%s: %s" % (diag.get("code") or "syntax-error", diag["message"])
+        code = diag.get("code") or "syntax-error"
+        msg = "%s: %s" % (code, diag["message"])
         if diag.get("url"):
             msg += "\n\nSee %s" % diag["url"]
 
+        # Like bazel_lint's unchanged_lines_warning_only mode: a finding is an
+        # error if its span overlaps a line the change adds or modifies.
+        # Syntax and I/O errors apply to the whole file (and can be reported
+        # past the last line), so they're errors in any file the change
+        # touches; untouched files (e.g. with `shac check --all`) stay
+        # warnings.
+        is_file_error = code in ("invalid-syntax", "syntax-error", "E902")
+        is_error = False
+        meta = affected.get(filepath)
+        if enforce_changed_lines and meta:
+            if is_file_error:
+                is_error = bool(meta.action)
+            else:
+                if filepath not in changed_lines:
+                    changed_lines[filepath] = {
+                        num: True
+                        for num, _ in meta.affected_lines(changed_only = True)
+                    }
+                is_error = any([
+                    n in changed_lines[filepath]
+                    for n in range(diag["location"]["row"], diag["end_location"]["row"] + 1)
+                ])
+
+        # Ruff doesn't accept `# noqa` for syntax and I/O errors.
+        if is_error and not is_file_error:
+            msg += "\n\nThis is an error because it's on a line this change adds or modifies. If the code is intentional, add `# noqa: %s` with a reason." % code
+
         ctx.emit.finding(
-            level = "warning",
+            level = "error" if is_error else "warning",
             message = msg,
             filepath = filepath,
             line = start["row"],

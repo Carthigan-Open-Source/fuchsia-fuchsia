@@ -13,6 +13,7 @@ from unittest import mock
 from honeydew import affordances_capable, errors
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
+from honeydew.transports.ffx import ffx as ffx_interface
 from honeydew.transports.ffx import ffx_impl, ffx_with_monitor
 from honeydew.transports.ffx.types import MonitorTargetInfo
 from honeydew.typing import custom_types
@@ -110,12 +111,133 @@ class FfxWithMonitorTests(unittest.TestCase):
                 return_value=False,
                 autospec=True,
             ),
-            self.assertRaises(ffx_errors.FfxMonitorNotRunningError),
+            self.assertRaises(ffx_errors.FfxMonitorNotRunningError) as cm,
         ):
             ffx_with_monitor.FFXWithMonitor(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=_INPUT_ARGS["ffx_config_data"],
             )
+        self.assertIsInstance(cm.exception, ffx_errors.FfxConnectionError)
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor, "check_connection", autospec=True
+    )
+    def test_init_uses_default_timeout(
+        self,
+        mock_check_connection: mock.Mock,
+    ) -> None:
+        """Verify FFXWithMonitor() uses DEFAULT_INIT_TIMEOUT_SECS via FfxImpl.__init__()."""
+        ffx_obj = ffx_with_monitor.FFXWithMonitor(
+            target_name=_INPUT_ARGS["target_query"],
+            config_data=_INPUT_ARGS["ffx_config_data"],
+        )
+        mock_check_connection.assert_called_once_with(
+            ffx_obj, timeout=ffx_interface.DEFAULT_INIT_TIMEOUT_SECS
+        )
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
+    )
+    def test_check_connection_default_unbounded(
+        self,
+        mock_check_running_monitor: mock.Mock,
+        mock_wait_for_rcs_connection: mock.Mock,
+    ) -> None:
+        """Verify check_connection() forwards None when timeout is omitted."""
+        self.ffx_monitor_obj.check_connection()
+        mock_check_running_monitor.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=None
+        )
+        mock_wait_for_rcs_connection.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=None
+        )
+
+    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
+    )
+    def test_check_connection_budgets_remaining_timeout(
+        self,
+        mock_check_running_monitor: mock.Mock,
+        mock_wait_for_rcs_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify check_connection() subtracts monitor check time before waiting for RCS."""
+        mock_time.monotonic.side_effect = (50.0, 53.0)
+        self.ffx_monitor_obj.check_connection(timeout=20.0)
+        mock_check_running_monitor.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=20.0
+        )
+        mock_wait_for_rcs_connection.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=17.0
+        )
+
+    @parameterized.expand(
+        [
+            ("monitor_returned_true_at_deadline", True),
+            ("monitor_returned_false_on_timeout", False),
+        ]
+    )
+    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_check_running_monitor",
+        autospec=True,
+    )
+    def test_check_connection_monitor_timeout_expired(
+        self,
+        _name: str,
+        monitor_running: bool,
+        mock_check_running_monitor: mock.Mock,
+        mock_wait_for_rcs_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify check_connection() raises FfxTimeoutError when monitor check exhausts budget."""
+        mock_check_running_monitor.return_value = monitor_running
+        mock_time.monotonic.side_effect = (50.0, 70.0)
+        with self.assertRaisesRegex(
+            ffx_errors.FfxTimeoutError,
+            rf"20\.0s.*{_TARGET_NAME}",
+        ):
+            self.ffx_monitor_obj.check_connection(timeout=20.0)
+        mock_check_running_monitor.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=20.0
+        )
+        mock_wait_for_rcs_connection.assert_not_called()
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_check_running_monitor",
+        autospec=True,
+    )
+    def test_check_connection_non_positive_timeout_fails_fast(
+        self, mock_check_running_monitor: mock.Mock
+    ) -> None:
+        """Verify check_connection(timeout=0) fails fast before checking monitor."""
+        with self.assertRaises(ValueError):
+            self.ffx_monitor_obj.check_connection(timeout=0)
+        mock_check_running_monitor.assert_not_called()
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
@@ -541,6 +663,17 @@ class FfxWithMonitorTests(unittest.TestCase):
             ],
         )
         mock_run.assert_called_once()
+
+    def test_set_available_guards_operations(self) -> None:
+        """Verify set_available(False) raises NotEnabledError on FFXWithMonitor operations."""
+        try:
+            self.ffx_monitor_obj.set_available(False)
+            with self.assertRaises(errors.NotEnabledError):
+                self.ffx_monitor_obj.check_connection()
+            with self.assertRaises(errors.NotEnabledError):
+                self.ffx_monitor_obj.wait_for_rcs_connection()
+        finally:
+            self.ffx_monitor_obj.set_available(True)
 
 
 if __name__ == "__main__":

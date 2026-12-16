@@ -379,6 +379,23 @@ class _ScanDepsCommandTransformer(object):
                     yield tok
                 continue
 
+            if handle_optarg == "-Z":
+                handle_optarg = None
+                if tok.startswith("temps-dir="):
+                    continue
+                yield "-Z"
+                yield tok
+                continue
+
+            if tok.startswith("-Ztemps-dir="):
+                # Dep-only scanning does not generate CGU temporaries; dropping
+                # -Ztemps-dir avoids creating an unused local directory.
+                continue
+
+            if tok == "-Z":
+                handle_optarg = tok
+                continue
+
             # Replace the first --emit encountered in the original command tokens
             if tok.startswith("--emit"):
                 if self._replaced_emit:
@@ -413,6 +430,9 @@ class _ScanDepsCommandTransformer(object):
 
             # else
             yield tok
+
+        if handle_optarg == "-Z":
+            yield "-Z"
 
     def _transform_rspfile_arg(self, prefix: str, orig_rspfile: Path) -> str:
         """Transform the contents of a @rspfile into a new one.

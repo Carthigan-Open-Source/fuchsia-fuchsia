@@ -26,6 +26,7 @@ rustc_library(
         "//src/bringup/bin/netsvc/test/integration:__pkg__",
         "//src/connectivity:__subpackages__",
         "//src/developer/ffx/lib/mdns_discovery:__pkg__",
+        "//src/developer/ffx/tools/tether:__pkg__",
         "//src/lib/mdns/rust:__pkg__",
         "//src/lib/network:__subpackages__",
     ],

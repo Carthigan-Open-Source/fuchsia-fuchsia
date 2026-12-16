@@ -11,9 +11,10 @@ namespace usb_fastboot_function {
 
 namespace ffunction = fuchsia_hardware_usb_function;
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
+namespace fendpoint = fuchsia_hardware_usb_endpoint;
 
 namespace {
-size_t CalculateRxHeaderLength(size_t data_size) {
+size_t CalculateRxHeaderLength(size_t data_size, size_t max_request_size) {
   // Adjusts USB RX request length to bypass zero-length-packet. Upstream fastboot implementation
   // doesn't send zero-length packet when download completes. This causes host side driver to stall
   // if size of download data happens to be multiples of USB max packet size but not multiples of
@@ -22,10 +23,19 @@ size_t CalculateRxHeaderLength(size_t data_size) {
   // this driver immediately. But if the host sends another 10 bytes of data, the driver will
   // receive a single packet of size (512/1024/1536 + 10) bytes. Thus we adjust the value of bulk
   // request based on the expected amount of data to receive. The size is required to be multiples
-  // of kPacketSize. Thus we adjust it to be the smaller between kBulkRequestSize and the round
-  // up value of `data_size' w.r.t kPacketSize. For example, if we are expecting exactly 512
+  // of kPacketSize. Thus we adjust it to be the smaller between `max_request_size` and the round
+  // up value of `data_size` w.r.t kPacketSize. For example, if we are expecting exactly 512
   // bytes of data, the following will give 512 exactly.
-  return std::min(kBulkRequestSize, ZX_ROUNDUP(data_size, kPacketSize));
+  return std::min(max_request_size, ZX_ROUNDUP(data_size, kPacketSize));
+}
+
+size_t ProbeBulkRequestSize(fidl::UnownedClientEnd<fendpoint::Endpoint> endpoint_client) {
+  fidl::Result info_result = fidl::Call(endpoint_client)->GetInfo();
+  if (info_result.is_ok() && info_result->info().Which() == fendpoint::EndpointInfo::Tag::kBulk &&
+      info_result->info().bulk()->supports_scatter_gather().value_or(false)) {
+    return kScatterGatherBulkRequestSize;
+  }
+  return kBulkRequestSize;
 }
 
 // Returns true if the given FIDL error represents an expected transport teardown or
@@ -63,7 +73,7 @@ void UsbFastbootFunction::QueueTx() {
       break;
     }
 
-    const size_t tx_size = std::min(kBulkRequestSize, total_to_send_ - queued_tx_size_);
+    const size_t tx_size = std::min(bulk_in_request_size_, total_to_send_ - queued_tx_size_);
     // Pooled requests retain the `BufferRegion::size` from their previous send, and
     // `CachedCopyTo` will not write past it. Clear buffer bounds so a longer reply is
     // not truncated to an earlier shorter reply's length.
@@ -71,7 +81,7 @@ void UsbFastbootFunction::QueueTx() {
     zx::result<std::vector<size_t>> actual =
         req->CachedCopyTo(0, static_cast<uint8_t*>(send_vmo_.start()) + queued_tx_size_, tx_size,
                           bulk_in_ep_.GetMapped());
-    if (actual.is_error() || actual->size() != 1) {
+    if (actual.is_error() || actual->size() != 1 || (*actual)[0] != tx_size) {
       fdf::error("QueueTx: CachedCopyTo failed: {}", actual.status_string());
       CleanUpTx(actual.is_error() ? actual.status_value() : ZX_ERR_INTERNAL,
                 std::move(req.value()));
@@ -206,7 +216,8 @@ void UsbFastbootFunction::QueueRx() {
 
     ZX_ASSERT((*req)->data()->size() == 1);
     req->reset_buffers(bulk_out_ep_.GetMapped());
-    const size_t rx_size = CalculateRxHeaderLength(requested_size_ - queued_rx_size_);
+    const size_t rx_size =
+        CalculateRxHeaderLength(requested_size_ - queued_rx_size_, bulk_out_request_size_);
     (*req)->data()->at(0).size(rx_size);  // Each request has one buffer.
     if (auto status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped()); status != ZX_OK) {
       fdf::error("QueueRx: CacheFlushInvalidate failed: {}", zx_status_get_string(status));
@@ -376,12 +387,26 @@ zx_status_t UsbFastbootFunction::DisableEndpoints() {
       }
     }
   }
-  endpoints_enabled_ = false;
+  endpoints_enabled_ = (status != ZX_OK);
   configured_ = false;
   return status;
 }
 
 zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
+  if (endpoints_enabled_ && configured_) {
+    return ZX_OK;
+  }
+  if (endpoints_enabled_ && !configured_) {
+    if (zx_status_t status = DisableEndpoints(); status != ZX_OK) {
+      return status;
+    }
+  }
+  if (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_ || !bulk_out_ep_.client().is_valid() ||
+      !bulk_in_ep_.client().is_valid()) {
+    fdf::error("Cannot configure fastboot while endpoint is dead or invalid");
+    return (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_) ? ZX_ERR_PEER_CLOSED
+                                                               : ZX_ERR_INTERNAL;
+  }
   std::vector<uint8_t> configured_eps;
   for (const auto* ep_desc : {&descriptors_.bulk_out_ep, &descriptors_.bulk_in_ep}) {
     fuchsia_hardware_usb_function::EndpointConfiguration ep_config;
@@ -395,14 +420,16 @@ zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
         function_->ConfigureEndpoint({ep_desc->b_endpoint_address, std::move(ep_config)});
     if (result.is_error()) {
       fdf::error("ConfigureEndpoint failed: {}", result.error_value().FormatDescription());
+      bool rollback_failed = false;
       for (uint8_t ep_addr : configured_eps) {
         fidl::Result disable_res = function_->DisableEndpoint({ep_addr});
         if (disable_res.is_error() && !IsExpectedFidlDisconnect(disable_res.error_value())) {
           fdf::warn("Rollback DisableEndpoint {} failed: {}", static_cast<uint32_t>(ep_addr),
                     disable_res.error_value().FormatDescription());
+          rollback_failed = true;
         }
       }
-      endpoints_enabled_ = false;
+      endpoints_enabled_ = rollback_failed;
       configured_ = false;
       return result.error_value().is_framework_error()
                  ? result.error_value().framework_error().status()
@@ -411,6 +438,26 @@ zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
     configured_eps.push_back(ep_desc->b_endpoint_address);
   }
   endpoints_enabled_ = true;
+
+  auto rollback = [&] {
+    (void)DisableEndpoints();
+    (void)bulk_out_ep_.DeleteFreeRequests();
+    (void)bulk_in_ep_.DeleteFreeRequests();
+  };
+
+  if (bulk_out_ep_.GetTotalCount() == 0 &&
+      bulk_out_ep_.AddRequests(kMaxRequestCount, bulk_out_request_size_) != kMaxRequestCount) {
+    fdf::error("Failed to allocate RX requests");
+    rollback();
+    return ZX_ERR_NO_MEMORY;
+  }
+  if (bulk_in_ep_.GetTotalCount() == 0 &&
+      bulk_in_ep_.AddRequests(kMaxRequestCount, bulk_in_request_size_) != kMaxRequestCount) {
+    fdf::error("Failed to allocate TX requests");
+    rollback();
+    return ZX_ERR_NO_MEMORY;
+  }
+
   configured_ = true;
 
   return ZX_OK;
@@ -530,25 +577,33 @@ zx::result<> UsbFastbootFunction::Start(fdf::DriverContext context) {
   descriptors_.bulk_out_ep.b_endpoint_address = response.endpoint_addrs()[0];
   descriptors_.bulk_in_ep.b_endpoint_address = response.endpoint_addrs()[1];
 
+  bulk_out_request_size_ = ProbeBulkRequestSize(bulk_out_endpoints->client.borrow());
+  bulk_in_request_size_ = ProbeBulkRequestSize(bulk_in_endpoints->client.borrow());
+  fdf::info("USB fastboot bulk request sizes: out={}, in={}", bulk_out_request_size_,
+            bulk_in_request_size_);
+
   zx_status_t status = bulk_out_ep_.Init(std::move(bulk_out_endpoints->client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("bulk_out_ep_.Init failed: {}", zx_status_get_string(status));
     return zx::error(status);
   }
+  bulk_out_ep_.SetOnUnbind([this] {
+    bulk_out_endpoint_dead_ = true;
+    bulk_out_cancelled_ = true;
+    CancelActiveTransfers();
+    CheckTeardownComplete();
+  });
   status = bulk_in_ep_.Init(std::move(bulk_in_endpoints->client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("bulk_in_ep_.Init failed: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-
-  if (bulk_out_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
-    fdf::error("Failed to allocate RX requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
-  if (bulk_in_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
-    fdf::error("Failed to allocate TX requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
+  bulk_in_ep_.SetOnUnbind([this] {
+    bulk_in_endpoint_dead_ = true;
+    bulk_in_cancelled_ = true;
+    CancelActiveTransfers();
+    CheckTeardownComplete();
+  });
 
   auto serve_result = outgoing()->AddService<fuchsia_hardware_fastboot::Service>(
       fuchsia_hardware_fastboot::Service::InstanceHandler({
@@ -612,8 +667,10 @@ void UsbFastbootFunction::CheckTeardownComplete() {
     return;
   }
 
-  const bool bulk_in_ready = bulk_in_cancelled_ && bulk_in_ep_.RequestsFull();
-  const bool bulk_out_ready = bulk_out_cancelled_ && bulk_out_ep_.RequestsFull();
+  const bool bulk_in_ready =
+      bulk_in_endpoint_dead_ || (bulk_in_cancelled_ && bulk_in_ep_.RequestsFull());
+  const bool bulk_out_ready =
+      bulk_out_endpoint_dead_ || (bulk_out_cancelled_ && bulk_out_ep_.RequestsFull());
 
   if (!bulk_in_ready || !bulk_out_ready) {
     return;
@@ -623,6 +680,8 @@ void UsbFastbootFunction::CheckTeardownComplete() {
   if (endpoints_enabled_) {
     disable_status = DisableEndpoints();
   }
+  (void)bulk_out_ep_.DeleteFreeRequests();
+  (void)bulk_in_ep_.DeleteFreeRequests();
 
   if (set_configured_completer_.has_value()) {
     auto completer = std::move(*set_configured_completer_);
@@ -638,6 +697,10 @@ void UsbFastbootFunction::CheckTeardownComplete() {
   }
 
   if (stop_completer_.has_value()) {
+    bulk_out_ep_.SetOnUnbind(nullptr);
+    bulk_in_ep_.SetOnUnbind(nullptr);
+    bulk_in_ep_.Close();
+    bulk_out_ep_.Close();
     auto completer = std::move(*stop_completer_);
     stop_completer_.reset();
     completer(zx::ok());
@@ -648,7 +711,7 @@ void UsbFastbootFunction::CancelEndpointRequests() {
   bulk_in_cancelled_ = false;
   bulk_out_cancelled_ = false;
 
-  if (!bulk_in_ep_.client().is_valid()) {
+  if (bulk_in_endpoint_dead_ || !bulk_in_ep_.client().is_valid()) {
     bulk_in_cancelled_ = true;
   } else {
     bulk_in_ep_->CancelAll().Then(
@@ -661,7 +724,7 @@ void UsbFastbootFunction::CancelEndpointRequests() {
         });
   }
 
-  if (!bulk_out_ep_.client().is_valid()) {
+  if (bulk_out_endpoint_dead_ || !bulk_out_ep_.client().is_valid()) {
     bulk_out_cancelled_ = true;
   } else {
     bulk_out_ep_->CancelAll().Then(

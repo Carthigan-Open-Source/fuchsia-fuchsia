@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::num::NonZeroU16;
 
+use fuchsia_rcu::RcuDroppable;
 use selinux_policy_derive::{HasName, HasPolicyId, Parse, Serialize, Validate};
 
 use super::bitmap::{IdSet, IdSetBuilder, IdSpan};
@@ -59,7 +60,7 @@ impl CategorySpan {
 
 /// Security level in Multi-Level Security (MLS), consisting of a sensitivity and a set of
 /// categories.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Parse, Serialize, Validate)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Parse, RcuDroppable, Serialize, Validate)]
 pub struct MlsLevel {
     sensitivity: SensitivityId,
     categories: CategorySet,
@@ -182,7 +183,7 @@ fn intersect_categories(left: &MlsLevel, right: &MlsLevel) -> CategorySet {
 ///
 /// Ranges whose high level equals their low level are normalized to omit `high`, ensuring that
 /// equivalent single-level ranges compare and serialize identically.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, RcuDroppable)]
 pub struct MlsRange {
     low: MlsLevel,
     high: Option<MlsLevel>,

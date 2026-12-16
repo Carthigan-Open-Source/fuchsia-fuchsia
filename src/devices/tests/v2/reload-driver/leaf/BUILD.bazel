@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "leaf-dml",
+    dml = "meta/leaf.dml",
+    driver_name = "leaf",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "leaf.bindbc",
+    dml = ":leaf-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
+    ],
+)
+
+cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["leaf_driver.cc"],
+    output_name = "reload_test_leaf_driver",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/tests/v2/reload-driver:driver_helpers",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":leaf-dml",
+    visibility = [
+        "//src/devices/tests/v2/reload-driver:__pkg__",
+        "//src/devices/tests/v2/replace-driver:__pkg__",
+    ],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)

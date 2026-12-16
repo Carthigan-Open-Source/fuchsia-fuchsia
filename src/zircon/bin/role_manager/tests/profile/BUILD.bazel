@@ -1,0 +1,137 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "profile",
+    srcs = ["profile.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.scheduler.deprecated:fuchsia.scheduler.deprecated_cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/scheduler/cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "profile_packaged",
+    testonly = True,
+    binary = ":profile",
+    binary_name = "profile-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "profile-test_manifest",
+    testonly = True,
+    component_name = "profile-test-pkg",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/profile-test.cml",
+)
+
+fx_test_component(
+    name = "profile-test_component",
+    compiled_manifest = ":profile-test_manifest",
+    test_type = "system",
+    deps = [":profile_packaged"],
+)
+
+fx_package(
+    name = "profile-test-pkg.package",
+    package_name = "profile-test-pkg",
+    testonly = True,
+    test_components = [":profile-test_component"],
+)
+
+fx_test(
+    name = "profile-test-pkg",
+    package = ":profile-test-pkg.package",
+)
+
+fx_cc_test_binary(
+    name = "profile-config",
+    srcs = ["profile-config.cc"],
+    deps = [
+        "//sdk/lib/async-testing",
+        "//src/zircon/bin/role_manager:config",
+        "//src/zircon/bin/role_manager:role",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+resource(
+    name = "profile-config-files",
+    testonly = True,
+    srcs = [
+        "config/bad.extension",
+        "config/board-test.profiles",
+        "config/bringup-test.profiles",
+        "config/core-test.profiles",
+        "config/error-test.profiles",
+        "config/invalid-test.profiles",
+        "config/product-test.profiles",
+    ],
+    outputs = ["data/{{source_file_part}}"],
+)
+
+fx_packaged_binary(
+    name = "profile-config_packaged",
+    testonly = True,
+    binary = ":profile-config",
+    binary_name = "profile-config-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "profile-config-test_manifest",
+    testonly = True,
+    component_name = "profile-config-test-pkg",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/profile-config-test.cml",
+)
+
+fx_test_component(
+    name = "profile-config-test_component",
+    compiled_manifest = ":profile-config-test_manifest",
+    deps = [
+        ":profile-config-files",
+        ":profile-config_packaged",
+    ],
+)
+
+fx_package(
+    name = "profile-config-test-pkg.package",
+    package_name = "profile-config-test-pkg",
+    testonly = True,
+    test_components = [":profile-config-test_component"],
+)
+
+fx_test(
+    name = "profile-config-test-pkg",
+    package = ":profile-config-test-pkg.package",
+)

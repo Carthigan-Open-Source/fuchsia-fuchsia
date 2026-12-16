@@ -8,16 +8,27 @@ use ::routing::bedrock::sandbox_construction::ComponentSandbox;
 use ::routing::component_instance::ComponentInstanceInterface;
 use capability_source::CapabilitySource;
 use cm_types::RelativePath;
+use fidl::endpoints::{ClientEnd, ServerEnd};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_runtime::RouteRequest;
 use fidl_fuchsia_sys2 as fsys;
 use futures::future::BoxFuture;
-use futures::{FutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use log::{error, warn};
+use measure_tape_for_route_report::Measurable;
 use moniker::{ExtendedMoniker, Moniker};
 use router_error::RouterError;
 use runtime_capabilities::{Capability, Dictionary, WeakInstanceToken};
 use std::sync::Arc;
+use zx::sys::ZX_CHANNEL_MAX_MSG_BYTES;
+
+// Number of bytes the header of a vector occupies in a fidl message.
+// TODO(https://fxbug.dev/42181010): This should be a constant in a FIDL library.
+const FIDL_VECTOR_HEADER_BYTES: usize = 16;
+
+// Number of bytes the header of a fidl message occupies.
+// TODO(https://fxbug.dev/42181010): This should be a constant in a FIDL library.
+const FIDL_HEADER_BYTES: usize = 16;
 
 pub fn serve(
     server_end: zx::Channel,
@@ -43,10 +54,25 @@ async fn serve_inner(mut stream: fsys::RouteValidatorRequestStream, source: Weak
                         warn!(error:% = e; "RouteValidator failed to send Validate response");
                     }
                 }
+                fsys::RouteValidatorRequest::ValidateRoutes { moniker, responder } => {
+                    let result = validate_routes(&source, &moniker).await;
+                    if let Err(e) = responder.send(result) {
+                        warn!(error:% = e; "RouteValidator failed to send ValidateRoutes response");
+                    }
+                }
                 fsys::RouteValidatorRequest::Route { moniker, targets, responder } => {
                     let result = route(&source, &moniker, targets).await;
                     if let Err(e) = responder.send(result.as_deref().map_err(|e| *e)) {
                         warn!(error:% = e; "RouteValidator failed to send Route response");
+                    }
+                }
+                fsys::RouteValidatorRequest::RouteCapabilities { moniker, targets, responder } => {
+                    let result = route_capabilities(&source, &moniker, targets).await;
+                    if let Err(e) = responder.send(result) {
+                        warn!(
+                            error:% = e;
+                            "RouteValidator failed to send RouteCapabilities response"
+                        );
                     }
                 }
             }
@@ -56,6 +82,73 @@ async fn serve_inner(mut stream: fsys::RouteValidatorRequestStream, source: Weak
     .await;
     if let Err(e) = &res {
         warn!(error:% = e; "RouteValidator server failed");
+    }
+}
+
+async fn validate_routes(
+    scope: &WeakComponentInstance,
+    moniker_str: &str,
+) -> Result<ClientEnd<fsys::RouteReportIteratorMarker>, fcomponent::Error> {
+    let reports = validate(scope, moniker_str).await?;
+    let scope = scope.upgrade().map_err(|_| fcomponent::Error::InstanceNotFound)?;
+    let (client_end, server_end) =
+        fidl::endpoints::create_endpoints::<fsys::RouteReportIteratorMarker>();
+    scope.execution_scope.spawn(serve_route_report_iterator(server_end, reports));
+    Ok(client_end)
+}
+
+async fn route_capabilities(
+    scope: &WeakComponentInstance,
+    moniker_str: &str,
+    targets: Vec<fsys::RouteTarget>,
+) -> Result<ClientEnd<fsys::RouteReportIteratorMarker>, fsys::RouteValidatorError> {
+    let reports = route(scope, moniker_str, targets).await?;
+    let scope = scope.upgrade().map_err(|_| fsys::RouteValidatorError::InstanceNotFound)?;
+    let (client_end, server_end) =
+        fidl::endpoints::create_endpoints::<fsys::RouteReportIteratorMarker>();
+    scope.execution_scope.spawn(serve_route_report_iterator(server_end, reports));
+    Ok(client_end)
+}
+
+async fn serve_route_report_iterator(
+    server_end: ServerEnd<fsys::RouteReportIteratorMarker>,
+    reports: Vec<fsys::RouteReport>,
+) {
+    let mut remaining_reports = &reports[..];
+    let mut stream: fsys::RouteReportIteratorRequestStream = server_end.into_stream();
+    while let Some(Ok(fsys::RouteReportIteratorRequest::Next { responder })) = stream.next().await {
+        let mut bytes_used: usize = FIDL_HEADER_BYTES + FIDL_VECTOR_HEADER_BYTES;
+        let mut report_count = 0;
+
+        // Determine how many report objects can be sent in a single FIDL message.
+        for report in remaining_reports {
+            bytes_used += report.measure().num_bytes;
+            if bytes_used > ZX_CHANNEL_MAX_MSG_BYTES as usize {
+                break;
+            }
+            report_count += 1;
+        }
+
+        let result = responder.send(&remaining_reports[..report_count]);
+        remaining_reports = &remaining_reports[report_count..];
+        if let Err(error) = result {
+            warn!(error:?; "RouteValidator encountered error sending report batch");
+            break;
+        }
+
+        if report_count == 0 {
+            // Either all the data was sent, or the next report is too large to fit in a FIDL
+            // message on its own. Either way, the empty batch that was just sent tells the client
+            // that iteration is complete, so close the iterator.
+            if let Some(report) = remaining_reports.first() {
+                warn!(
+                    capability:? = report.capability, num_dropped:% = remaining_reports.len();
+                    "RouteValidator dropped route reports because the next report is too large \
+                    to fit in a FIDL message"
+                );
+            }
+            break;
+        }
     }
 }
 
@@ -1486,5 +1579,74 @@ mod tests {
                 ..
             } if s == "svc/a"
         );
+    }
+
+    async fn drain_route_report_iterator(
+        iterator: ClientEnd<fsys::RouteReportIteratorMarker>,
+    ) -> (Vec<fsys::RouteReport>, usize) {
+        let iterator = iterator.into_proxy();
+        let mut results = vec![];
+        let mut batch_count = 0;
+        loop {
+            let mut batch = iterator.next().await.unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            batch_count += 1;
+            results.append(&mut batch);
+        }
+        (results, batch_count)
+    }
+
+    #[fuchsia::test]
+    async fn validate_routes_large_component_exceeding_channel_limit() {
+        let mut root_builder = ComponentDeclBuilder::new_empty_component();
+        for i in 0..800 {
+            let name = format!("fuchsia.test.large.Protocol{i:04}");
+            root_builder = root_builder
+                .protocol_default(&name)
+                .expose(ExposeBuilder::protocol().name(&name).source(ExposeSource::Self_));
+        }
+
+        let components = vec![("root", root_builder.build())];
+        let test = TestEnvironmentBuilder::new().set_components(components).build().await;
+        let validator = route_validator(&test).await;
+
+        test.model.start().await;
+
+        let iterator = validator
+            .validate_routes(".")
+            .await
+            .expect("validate_routes FIDL call should succeed")
+            .expect("validate_routes should succeed");
+        let (results, batch_count) = drain_route_report_iterator(iterator).await;
+        assert_eq!(results.len(), 800);
+        assert!(batch_count > 1, "expected multiple batches, got {batch_count}");
+    }
+
+    #[fuchsia::test]
+    async fn route_capabilities_large_component_exceeding_channel_limit() {
+        let mut root_builder = ComponentDeclBuilder::new_empty_component();
+        for i in 0..800 {
+            let name = format!("fuchsia.test.large.Protocol{i:04}");
+            root_builder = root_builder
+                .protocol_default(&name)
+                .expose(ExposeBuilder::protocol().name(&name).source(ExposeSource::Self_));
+        }
+
+        let components = vec![("root", root_builder.build())];
+        let test = TestEnvironmentBuilder::new().set_components(components).build().await;
+        let validator = route_validator(&test).await;
+
+        test.model.start().await;
+
+        let iterator = validator
+            .route_capabilities(".", &[])
+            .await
+            .expect("route_capabilities FIDL call should succeed")
+            .expect("route_capabilities should succeed");
+        let (results, batch_count) = drain_route_report_iterator(iterator).await;
+        assert_eq!(results.len(), 800);
+        assert!(batch_count > 1, "expected multiple batches, got {batch_count}");
     }
 }

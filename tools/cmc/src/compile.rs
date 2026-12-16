@@ -647,6 +647,124 @@ mod tests {
                 ..Default::default()
             },
         },
+        test_compile_offer_service_dedup => {
+            input = json!({
+                "offer": [
+                    {
+                        "service": "my.service.Service",
+                        "from": [ "#coll", "#logger" ],
+                        "to": "#netstack",
+                    },
+                    {
+                        "service": "my.service.Service",
+                        "from": "#logger",
+                        "to": "#netstack",
+                    },
+                    {
+                        "service": [ "my.service.Service", "my.service.Service2" ],
+                        "from": "#logger",
+                        "to": "#netstack",
+                    },
+                ],
+                "children": [
+                    {
+                        "name": "logger",
+                        "url": "fuchsia-pkg://logger.cm"
+                    },
+                    {
+                        "name": "netstack",
+                        "url": "fuchsia-pkg://netstack.cm"
+                    },
+                ],
+                "collections": [
+                    {
+                        "name": "coll",
+                        "durability": "transient",
+                    },
+                ],
+            }),
+            output = fdecl::Component {
+                offers: Some(vec![
+                    fdecl::Offer::Service (
+                        fdecl::OfferService {
+                            source: Some(fdecl::Ref::Collection(fdecl::CollectionRef { name: "coll".to_string() })),
+                            source_name: Some("my.service.Service".to_string()),
+                            target: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "netstack".to_string(),
+                                collection: None,
+                            })),
+                            target_name: Some("my.service.Service".to_string()),
+                            availability: Some(fdecl::Availability::Required),
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            ..Default::default()
+                        }
+                    ),
+                    fdecl::Offer::Service (
+                        fdecl::OfferService {
+                            source: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "logger".to_string(),
+                                collection: None,
+                            })),
+                            source_name: Some("my.service.Service".to_string()),
+                            target: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "netstack".to_string(),
+                                collection: None,
+                            })),
+                            target_name: Some("my.service.Service".to_string()),
+                            availability: Some(fdecl::Availability::Required),
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            ..Default::default()
+                        }
+                    ),
+                    fdecl::Offer::Service (
+                        fdecl::OfferService {
+                            source: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "logger".to_string(),
+                                collection: None,
+                            })),
+                            source_name: Some("my.service.Service2".to_string()),
+                            target: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "netstack".to_string(),
+                                collection: None,
+                            })),
+                            target_name: Some("my.service.Service2".to_string()),
+                            availability: Some(fdecl::Availability::Required),
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            ..Default::default()
+                        }
+                    ),
+                ]),
+                children: Some(vec![
+                    fdecl::Child {
+                        name: Some("logger".to_string()),
+                        url: Some("fuchsia-pkg://logger.cm".to_string()),
+                        startup: Some(fdecl::StartupMode::Lazy),
+                        environment: None,
+                        on_terminate: None,
+                        ..Default::default()
+                    },
+                    fdecl::Child {
+                        name: Some("netstack".to_string()),
+                        url: Some("fuchsia-pkg://netstack.cm".to_string()),
+                        startup: Some(fdecl::StartupMode::Lazy),
+                        environment: None,
+                        on_terminate: None,
+                        ..Default::default()
+                    }
+                ]),
+                collections: Some(vec![
+                    fdecl::Collection {
+                        name: Some("coll".to_string()),
+                        durability: Some(fdecl::Durability::Transient),
+                        environment: None,
+                        allowed_offers: None,
+                        allow_long_names: None,
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+        },
         test_compile_expose_service => {
             input = json!({
                 "expose": [
@@ -805,6 +923,98 @@ mod tests {
                         allow_long_names: None,
                         ..Default::default()
                     }
+                ]),
+                ..Default::default()
+            },
+        },
+
+        test_compile_expose_service_dedup => {
+            input = json!({
+                "expose": [
+                    {
+                        "service": "my.service.Service",
+                        "from": [ "#coll", "#logger" ],
+                    },
+                    {
+                        "service": "my.service.Service",
+                        "from": "#logger",
+                    },
+                    {
+                        "service": [ "my.service.Service", "my.service.Service2" ],
+                        "from": "#logger",
+                    },
+                ],
+                "children": [
+                    {
+                        "name": "logger",
+                        "url": "fuchsia-pkg://logger.cm"
+                    },
+                ],
+                "collections": [
+                    {
+                        "name": "coll",
+                        "durability": "transient",
+                    },
+                ],
+            }),
+            output = fdecl::Component {
+                exposes: Some(vec![
+                    fdecl::Expose::Service (
+                        fdecl::ExposeService {
+                            source: Some(fdecl::Ref::Collection(fdecl::CollectionRef { name: "coll".to_string() })),
+                            source_name: Some("my.service.Service".to_string()),
+                            target_name: Some("my.service.Service".to_string()),
+                            target: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            availability: Some(fdecl::Availability::Required),
+                            ..Default::default()
+                        }
+                    ),
+                    fdecl::Expose::Service (
+                        fdecl::ExposeService {
+                            source: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "logger".to_string(),
+                                collection: None,
+                            })),
+                            source_name: Some("my.service.Service".to_string()),
+                            target_name: Some("my.service.Service".to_string()),
+                            target: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            availability: Some(fdecl::Availability::Required),
+                            ..Default::default()
+                        }
+                    ),
+                    fdecl::Expose::Service (
+                        fdecl::ExposeService {
+                            source: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "logger".to_string(),
+                                collection: None,
+                            })),
+                            source_name: Some("my.service.Service2".to_string()),
+                            target_name: Some("my.service.Service2".to_string()),
+                            target: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            availability: Some(fdecl::Availability::Required),
+                            ..Default::default()
+                        }
+                    ),
+                ]),
+                children: Some(vec![
+                    fdecl::Child {
+                        name: Some("logger".to_string()),
+                        url: Some("fuchsia-pkg://logger.cm".to_string()),
+                        startup: Some(fdecl::StartupMode::Lazy),
+                        environment: None,
+                        on_terminate: None,
+                        ..Default::default()
+                    },
+                ]),
+                collections: Some(vec![
+                    fdecl::Collection {
+                        name: Some("coll".to_string()),
+                        durability: Some(fdecl::Durability::Transient),
+                        environment: None,
+                        allowed_offers: None,
+                        allow_long_names: None,
+                        ..Default::default()
+                    },
                 ]),
                 ..Default::default()
             },
@@ -1500,6 +1710,72 @@ mod tests {
             result,
             Err(Error::ValidateContexts { err, .. })
                 if err == "\"/svc/myservice\" is a duplicate \"use\" target service"
+        );
+    }
+
+    #[test]
+    fn test_compile_offer_service_conflicting_duplicates() {
+        let tmp_dir = TempDir::new().unwrap();
+        let in_path = tmp_dir.path().join("test.cml");
+        let out_path = tmp_dir.path().join("test.cm");
+        let result = compile_test(
+            in_path,
+            out_path,
+            None,
+            json!({
+                "offer": [
+                    { "service": "myservice", "from": "#logger", "to": "#netstack" },
+                    {
+                        "service": "myservice",
+                        "from": "#logger",
+                        "to": "#netstack",
+                        "availability": "optional",
+                    },
+                ],
+                "children": [
+                    { "name": "logger", "url": "fuchsia-pkg://logger.cm" },
+                    { "name": "netstack", "url": "fuchsia-pkg://netstack.cm" },
+                ],
+            }),
+            default_component_decl(),
+            &FeatureSet::empty(),
+        );
+        // These offers have different availabilities, so they should conflict instead of being
+        // deduplicated.
+        assert_matches!(
+            result,
+            Err(err) if err.to_string() == "All sources that feed into an aggregation operation \
+                should have the same availability. Got [ \"required\", \"optional\" ]."
+        );
+    }
+
+    #[test]
+    fn test_compile_expose_service_conflicting_duplicates() {
+        let tmp_dir = TempDir::new().unwrap();
+        let in_path = tmp_dir.path().join("test.cml");
+        let out_path = tmp_dir.path().join("test.cm");
+        let result = compile_test(
+            in_path,
+            out_path,
+            None,
+            json!({
+                "expose": [
+                    { "service": "myservice", "from": "#logger" },
+                    { "service": "myservice", "from": "#logger", "availability": "optional" },
+                ],
+                "children": [
+                    { "name": "logger", "url": "fuchsia-pkg://logger.cm" },
+                ],
+            }),
+            default_component_decl(),
+            &FeatureSet::empty(),
+        );
+        // These exposes have different availabilities, so they should conflict instead of being
+        // deduplicated.
+        assert_matches!(
+            result,
+            Err(err) if err.to_string() == "All sources that feed into an aggregation operation \
+                should have the same availability. Got [ \"required\", \"optional\" ]."
         );
     }
 

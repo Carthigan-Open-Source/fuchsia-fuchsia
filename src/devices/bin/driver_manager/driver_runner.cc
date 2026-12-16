@@ -335,7 +335,8 @@ DriverRunner::DriverRunner(
     std::optional<DynamicLinkerArgs> dynamic_linker_args,
     std::optional<fidl::ClientEnd<fuchsia_power_system::CpuElementManager>> cpu_element_mgr,
     bool wait_for_storage_token_from_driver_,
-    std::optional<fidl::ClientEnd<fpower::Admin>> statecontrol_admin)
+    std::optional<fidl::ClientEnd<fpower::Admin>> statecontrol_admin,
+    bool wait_for_suspending_token)
     : driver_index_(std::move(driver_index), dispatcher),
       loader_service_factory_(std::move(loader_service_factory)),
       dictionary_util_(std::move(capabilities), dispatcher),
@@ -386,9 +387,9 @@ DriverRunner::DriverRunner(
         fidl::Client<fpower::Admin>(std::move(statecontrol_admin.value()), dispatcher_);
   }
 
-  power_manager_ = std::make_unique<PowerManager>(dispatcher_, std::move(topology_client),
-                                                  std::move(cpu_element_mgr),
-                                                  wait_for_storage_token_from_driver_, root_node_);
+  power_manager_ = std::make_unique<PowerManager>(
+      dispatcher_, std::move(topology_client), std::move(cpu_element_mgr),
+      wait_for_storage_token_from_driver_, root_node_, wait_for_suspending_token);
 }
 
 // fidl::WireServer<fuchsia_driver_token::Debug>

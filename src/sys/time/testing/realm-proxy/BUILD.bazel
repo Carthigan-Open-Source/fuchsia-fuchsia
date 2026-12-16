@@ -87,4 +87,5 @@ fx_package(
         "//src/sys/time/testing:timekeeper_with_fake_time",
         "//src/sys/time/testing/dev_time_source:component",
     ],
+    visibility = ["//src/sys/time:__subpackages__"],
 )

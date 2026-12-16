@@ -12,7 +12,7 @@ static constexpr char kPcmMimeType[] = "audio/pcm";
 static constexpr uint8_t kPcmBitsPerSample = 16;
 
 // The implementations are based off of the CVSD codec algorithm defined in
-// Bluetooth Core Spec v5.3, Vol 2, Part B Sec 9.2.
+// Bluetooth Core Spec v5.3, Vol 2, Part B, Section 9.2.
 int16_t SingleDecode(CvsdParams* params, const uint8_t& compressed_bit) {
   UpdateCvsdParams(params, compressed_bit);
 

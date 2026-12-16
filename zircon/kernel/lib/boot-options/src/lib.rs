@@ -526,6 +526,17 @@ pub struct BootOptions {
     #[option("kernel.lockup-detector.heartbeat-period-ms", default = 1000)]
     pub lockup_detector_heartbeat_period_ms: u64,
 
+    /// The maximum amount of time to wait to acquire a suspect CPU's scheduler queue
+    /// lock when dumping lockup diagnostics before skipping the scheduler dump.
+    ///
+    /// Kept separate from `kernel.lockup-detector.diagnostic-query-timeout-ms`, which
+    /// governs fatal cross-CPU context queries (and may be raised far higher to avoid
+    /// query timeouts).
+    ///
+    /// When 0, only a single non-blocking acquisition attempt is made.
+    #[option("kernel.lockup-detector.scheduler-dump-timeout-ms", default = 10)]
+    pub lockup_detector_scheduler_dump_timeout_ms: u64,
+
     /// This option enables verbose logging from the memory limit library.
     #[option("kernel.memory-limit-dbg", default = true)]
     pub memory_limit_dbg: bool,
@@ -890,6 +901,21 @@ pub struct BootOptions {
     /// performance during system boot until userspace updates limits.
     #[option("kernel.power.boot-boost", default = true)]
     pub power_boot_boost: bool,
+
+    /// When enabled, the kernel idle/power thread selects deep processor and domain
+    /// idle states from the registered energy model (for example, one registered by a
+    /// platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
+    /// PSCI CPU_SUSPEND idle states are supported; states that stop the local
+    /// architectural timer are skipped.
+    #[option("kernel.power.cpu-idle")]
+    pub power_cpu_idle: bool,
+
+    /// Minimum duration, in microseconds, that a power domain's clamped demand must remain
+    /// below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
+    /// explicit rate limit changes still take effect immediately. Set to 0 to disable down-scale
+    /// hysteresis. Values above 100000 (100 ms) are clamped to 100000.
+    #[option("kernel.power.opp-down-hysteresis-us", default = 500)]
+    pub power_opp_down_hysteresis_us: u64,
 
     /// Controls whether platform CPU power drivers register the energy model and enable
     /// runtime processor power management (RPPM) by the kernel scheduler.

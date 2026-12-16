@@ -54,6 +54,7 @@ rustc_library("net-types") {
     ":*",
     "//src/bringup/bin/netsvc/test/integration:*",
     "//src/connectivity/*",
+    "//src/developer/ffx/tools/tether:*",
     "//src/lib/network/*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/modules/procfs:*",

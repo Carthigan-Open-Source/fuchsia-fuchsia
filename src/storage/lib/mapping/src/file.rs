@@ -2105,9 +2105,8 @@ pub fn is_cancelled(error: &Error) -> bool {
 }
 
 /// Reads blob metadata asynchronously from `metadata_extents` using `service`, invoking `callback`
-/// with `Ok(DecodedBlobMetadata)` on success or `Err(zx::Status)` on I/O or metadata corruption.
-///
-/// If the operation is canceled (`ZX_ERR_CANCELED`), `callback` is dropped without being invoked.
+/// with `Ok(DecodedBlobMetadata)` on success or `Err(zx::Status)` on cancellation, I/O error, or
+/// metadata corruption.
 pub fn read_blob_metadata(
     service: &(impl BlockService + ?Sized),
     metadata_extents: &Extents,
@@ -2155,12 +2154,12 @@ fn read_blob_metadata_boxed(
         let buffer = match res {
             Ok(buffer) => buffer,
             Err(error) => {
-                let status = extract_status(&error);
-                if status != Some(zx::Status::CANCELED) {
+                let status = extract_status(&error).unwrap_or(zx::Status::IO);
+                if status != zx::Status::CANCELED {
                     log::error!(error:?; "Failed to read metadata blocks");
-                    if let Some(cb) = callback.take() {
-                        cb(Err(status.unwrap_or(zx::Status::IO)));
-                    }
+                }
+                if let Some(cb) = callback.take() {
+                    cb(Err(status));
                 }
                 return ControlFlow::Break(());
             }
@@ -2227,28 +2226,41 @@ struct LoadingFileGuard<S: BlockService + ?Sized + 'static, D: DeliveryHandler> 
     generation: u64,
     committed: bool,
     slot_guard: Arc<SlotGuard<RawMappingCommand>>,
+    registration: Option<D::BlobRegistration>,
 }
 
 impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> LoadingFileGuard<S, D> {
+    /// Begins loading `key` and, when `max_leaf_bytes` is `Some` and the entry requires initial
+    /// verifier registration, reserves delivery-queue space via `prepare_register_blob`.
     fn new(
         files: Arc<Files<S, D>>,
         key: u64,
         slot_guard: Arc<SlotGuard<RawMappingCommand>>,
-    ) -> (Self, bool) {
+        max_leaf_bytes: Option<usize>,
+    ) -> Result<Self, Error> {
         let (generation, needs_registration) =
             files.begin_loading_with_slot_guard(key, Some(&slot_guard));
-        (Self { files, key, generation, committed: false, slot_guard }, needs_registration)
+        let mut guard =
+            Self { files, key, generation, committed: false, slot_guard, registration: None };
+        if needs_registration && let Some(max_leaf_bytes) = max_leaf_bytes {
+            match guard.files.prepare_register_blob(key, max_leaf_bytes) {
+                Ok(registration) => guard.registration = Some(registration),
+                Err(err) => {
+                    if !is_cancelled(&err) {
+                        guard.fail(status_from_error(&err, zx::Status::BAD_STATE));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(guard)
     }
 
     /// Commits `registration` (on initial load of a root blob) and stores the loaded file in the
     /// registry if `self.generation` is still current.
-    fn commit(
-        mut self,
-        file: Arc<File>,
-        registration: Option<D::BlobRegistration>,
-        merkle_leaves: &[[u8; 32]],
-    ) {
+    fn commit(mut self, file: Arc<File>, merkle_leaves: &[[u8; 32]]) {
         self.committed = true;
+        let registration = self.registration.take();
         self.files.commit_loading(self.key, self.generation, file, registration, merkle_leaves);
     }
 
@@ -2256,12 +2268,18 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> LoadingFileGuard<S,
     /// `self.generation` is still current.
     fn fail(mut self, status: zx::Status) {
         self.committed = true;
+
+        // Release any pre-allocated delivery payload before notifying the verifier.
+        drop(self.registration.take());
         self.files.fail_loading(self.key, self.generation, status);
     }
 }
 
 impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Drop for LoadingFileGuard<S, D> {
     fn drop(&mut self) {
+        // Release any pre-allocated delivery payload before aborting (which may unregister the
+        // file with the downstream verifier).
+        drop(self.registration.take());
         if !self.committed {
             self.files.abort_loading(self.key, self.generation);
         }
@@ -2485,24 +2503,15 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                     // We use `metadata_extents.logical_len()` as a conservative upper bound for
                     // `max_leaf_bytes`: the on-disk metadata stores the uncompressed Merkle leaves
                     // plus headers and (when compressed) seek offsets.
-                    let (guard, needs_registration) =
-                        LoadingFileGuard::new(files.clone(), key, slot_guard);
-                    let registration = if needs_registration {
-                        match files.prepare_register_blob(key, max_leaf_bytes) {
-                            Ok(registration) => Some(registration),
-                            Err(err) => {
-                                if !is_cancelled(&err) {
-                                    guard.fail(status_from_error(&err, zx::Status::BAD_STATE));
-                                }
-                                return Err(err);
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                    let guard = LoadingFileGuard::new(
+                        files.clone(),
+                        key,
+                        slot_guard,
+                        Some(max_leaf_bytes),
+                    )?;
                     if max_leaf_bytes == 0 {
                         let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
-                        guard.commit(file, registration, &[]);
+                        guard.commit(file, &[]);
                     } else {
                         let service = files.service().clone();
                         let guarded_service = GuardedBlockService::new(
@@ -2521,12 +2530,10 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                                         uncompressed_size,
                                         metadata.compression_info.into(),
                                     ));
-                                    guard.commit(file, registration, &metadata.merkle_leaves);
+                                    guard.commit(file, &metadata.merkle_leaves);
                                 }
+                                Err(zx::Status::CANCELED) => {}
                                 Err(status) => {
-                                    // Release any pre-allocated delivery payload before notifying
-                                    // the verifier.
-                                    drop(registration);
                                     guard.fail(status);
                                 }
                             },
@@ -2594,7 +2601,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 }
             };
 
-            let (guard, _) = LoadingFileGuard::new(files.clone(), key, slot_guard);
+            let guard = LoadingFileGuard::new(files.clone(), key, slot_guard, None)?;
             let service = files.service().clone();
             let guarded_service =
                 GuardedBlockService::new(service.as_ref(), Arc::clone(&guard.slot_guard));
@@ -2607,8 +2614,9 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 move |res| match res {
                     Ok(transform) => {
                         let file = Arc::new(File::new(data_extents, stored_size, transform));
-                        guard.commit(file, None, &[]);
+                        guard.commit(file, &[]);
                     }
+                    Err(zx::Status::CANCELED) => {}
                     Err(status) => {
                         guard.fail(status);
                     }
@@ -3433,14 +3441,14 @@ pub mod tests {
         service.wait_and_trigger_sync();
         assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::NO_SPACE));
 
-        // `CANCELED` must drop the callback without invoking it.
+        // `CANCELED` must be reported to the callback without logging an error.
         service.fail_at_offset_with_status(0, zx::Status::CANCELED);
         let (tx, rx) = std::sync::mpsc::channel();
         read_blob_metadata(service.as_ref(), &metadata_extents, 1200, 1200, move |res| {
             let _ = tx.send(res);
         });
         service.wait_and_trigger_sync();
-        assert!(rx.recv().is_err(), "callback should be dropped on CANCELED");
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::CANCELED));
     }
 
     #[fuchsia::test]
@@ -6356,6 +6364,7 @@ pub mod tests {
 
     struct TrackingRegistration {
         registered_alignments: Arc<Mutex<Vec<usize>>>,
+        lifecycle_events: Arc<Mutex<Vec<&'static str>>>,
         fail_commit: bool,
     }
 
@@ -6369,9 +6378,16 @@ pub mod tests {
         }
     }
 
+    impl Drop for TrackingRegistration {
+        fn drop(&mut self) {
+            self.lifecycle_events.lock().push("drop_registration");
+        }
+    }
+
     #[derive(Default)]
     struct TrackingDeliveryHandler {
         registered_alignments: Arc<Mutex<Vec<usize>>>,
+        lifecycle_events: Arc<Mutex<Vec<&'static str>>>,
         prepared_registrations: AtomicUsize,
         fail_next_registration_commit: AtomicBool,
         unregister_count: AtomicUsize,
@@ -6413,6 +6429,7 @@ pub mod tests {
             self.prepared_registrations.fetch_add(1, Ordering::SeqCst);
             Ok(TrackingRegistration {
                 registered_alignments: Arc::clone(&self.registered_alignments),
+                lifecycle_events: Arc::clone(&self.lifecycle_events),
                 fail_commit: self.fail_next_registration_commit.swap(false, Ordering::SeqCst),
             })
         }
@@ -6429,6 +6446,7 @@ pub mod tests {
         }
 
         fn unregister_file(&self, _key: u64) {
+            self.lifecycle_events.lock().push("unregister_file");
             self.unregister_count.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -7940,6 +7958,7 @@ pub mod tests {
         assert_eq!(parent_files.failed_status(parent_key), None);
         assert!(handler.failed_blobs.lock().is_empty());
         assert_eq!(handler.unregister_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*handler.lifecycle_events.lock(), vec!["drop_registration", "unregister_file"]);
         assert!(!child_files.is_loading(child_key));
         assert_eq!(child_files.failed_status(child_key), None);
         assert!(child_files.state.lock().pending_children.is_empty());

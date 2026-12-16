@@ -43,6 +43,12 @@ std::ostream& fidl::ostream::Formatter<::test_aliases::ExampleOfUseOfAliases>::F
   os << " = " << fidl::ostream::Formatted<::zx::channel>(value.field_of_client_end()) << ", ";
   os << "field_of_nullable_client_end";
   os << " = " << fidl::ostream::Formatted<::zx::channel>(value.field_of_nullable_client_end()) << ", ";
+  os << "field_of_nullable_string";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::string>>(value.field_of_nullable_string()) << ", ";
+  os << "field_of_nullable_vec";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::vector<::std::string>>>(value.field_of_nullable_vec()) << ", ";
+  os << "field_of_nullable_bounded_vec";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::vector<::std::string>>>(value.field_of_nullable_bounded_vec()) << ", ";
   os << "}";
   return os;
 }

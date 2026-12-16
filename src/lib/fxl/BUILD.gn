@@ -99,6 +99,7 @@ source_set("string_printf") {
     ":*",
     "//src/lib/files:*",
     "//src/lib/uuid:*",
+    "//src/media/audio/audio_core/test/api:*",
     "//src/media/audio/audio_core/testing/integration:*",
   ]
   public_deps = [ ":common" ]

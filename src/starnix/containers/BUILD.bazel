@@ -40,6 +40,7 @@ linux_resource(
     src = "//src/starnix/containers/default_init",
     dest = "data/init",
     visibility = [
+        "//src/starnix/build:__pkg__",
         "//src/starnix/containers:__subpackages__",
         "//src/starnix/kernel:__pkg__",
         "//src/starnix/tests/selinux/userspace:__pkg__",

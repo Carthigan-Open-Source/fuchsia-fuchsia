@@ -112,6 +112,7 @@ template("golden_go_proto") {
     _golden_name = "${_name}_pb_go_diff"
 
     _golden_go_proto_file(_golden_name) {
+      forward_variables_from(invoker, [ "testonly" ])
       golden = "${_dir}/${_output}"
       candidate = "${_proto_dir}/${golden}"
       deps = [ ":${_proto_name}" ]
@@ -128,6 +129,7 @@ template("golden_go_proto") {
     _golden_name = "${_target_name}_desc_pb_diff"
 
     golden_files(_golden_name) {
+      forward_variables_from(invoker, [ "testonly" ])
       binary = true
       comparisons = [
         {
@@ -142,6 +144,11 @@ template("golden_go_proto") {
   }
 
   group(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "testonly",
+                             "visibility",
+                           ])
     public_deps = [ ":${_proto_name}" ] + _goldens
   }
 }

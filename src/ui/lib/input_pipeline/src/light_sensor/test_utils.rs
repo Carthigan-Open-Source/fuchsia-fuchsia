@@ -4,7 +4,7 @@
 
 use fidl::endpoints::{Proxy, ServerEnd};
 use fidl_fuchsia_settings::{
-    LightGroup as LightGroupFidl, LightMarker, LightProxy, LightRequestStream,
+    LightGroup as LightGroupFidl, LightWatcherMarker, LightWatcherProxy, LightWatcherRequestStream,
 };
 use fidl_fuchsia_ui_brightness::{ControlMarker, ControlProxy, ControlRequestStream};
 use fuchsia_async as fasync;
@@ -16,7 +16,7 @@ pub(crate) fn close_enough(left: f32, right: f32) -> bool {
 
 /// Common data used for setting up tests.
 pub(crate) struct SetupData {
-    pub(crate) light: (LightProxy, LightRequestStream),
+    pub(crate) light: (LightWatcherProxy, LightWatcherRequestStream),
     pub(crate) control: (ControlProxy, ControlRequestStream),
     pub(crate) light_groups: Vec<LightGroupFidl>,
 }
@@ -28,10 +28,10 @@ pub(crate) const LED2_NAME: &str = "led2";
 pub(crate) fn setup_proxies_and_data() -> SetupData {
     // Create light proxy and request stream.
     let (proxy, server) = zx::Channel::create();
-    let light_requests = ServerEnd::<LightMarker>::new(server).into_stream();
+    let light_requests = ServerEnd::<LightWatcherMarker>::new(server).into_stream();
 
     let channel = fasync::Channel::from_channel(proxy);
-    let light_proxy = LightProxy::from_channel(channel);
+    let light_proxy = LightWatcherProxy::from_channel(channel);
 
     // Create control proxy and request stream.
     let (proxy, server) = zx::Channel::create();

@@ -2,10 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-package(
-    default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"],
-    default_visibility = ["//visibility:public"],
-)
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"])
 
 # These are the headers for the firmware API.  To avoid circular dependencies, these do not depend
 # on anything in iwlwifi other than platform/.
@@ -54,6 +53,7 @@ cc_library(
         "img.h",
     ],
     include_prefix = "third_party/iwlwifi/fw",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:__subpackages__"],
     deps = [
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform",
     ],
@@ -76,6 +76,11 @@ cc_library(
         "runtime.h",
     ],
     include_prefix = "third_party/iwlwifi/fw",
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/pcie:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__",
+    ],
     deps = [
         ":api",
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:core",

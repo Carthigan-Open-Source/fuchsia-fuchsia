@@ -64,7 +64,7 @@ use starnix_uapi::{
     XATTR_USER_PREFIX, errno, error, fsverity_descriptor, gid_t, ino_t, statx, statx_timestamp,
     timespec, uapi, uid_t,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +138,14 @@ atomic_bitflags! {
         /// Cleared and initialized automatically by [`FsNode::new_internal`]; callers of
         /// [`FsNode::new_uncached`] or [`FileSystem::create_node_with_flags`] should not pass it.
         const DONT_CACHE_POSIX_ACL = 1 << 5;
+
+        /// VFS-managed flag indicating that this directory node has been removed from its
+        /// filesystem (for example, by `rmdir(2)` or by being overwritten in `rename(2)`) and
+        /// cannot hold or accept children.
+        ///
+        /// Cleared automatically by [`FsNode::new_internal`]; callers of [`FsNode::new_uncached`]
+        /// or [`FileSystem::create_node_with_flags`] should not pass it.
+        const IS_DEAD_DIR = 1 << 6;
     }
 }
 
@@ -152,10 +160,9 @@ pub struct FsNode {
     /// [`FileSystem::timestamp_policy`] at node creation and immutable thereafter.
     timestamp_policy: TimestampPolicy,
 
-    /// Copy of `info.mode` that can be read without taking the `info` lock. Every path that
-    /// changes `info.mode` must update it through `sync_cached_mode`. Used for lock-free file type
-    /// checks.
-    cached_mode: AtomicU32,
+    /// Immutable file type (`FileMode::IFMT`) captured from `info.mode` at node creation.
+    /// Used for lock-free file type checks.
+    file_type: FileMode,
 
     /// The FsNodeOps for this FsNode.
     ///
@@ -689,9 +696,9 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     ///
     /// Implementations that override this method instead of delegating to
     /// [`FsNode::default_check_access_impl`] must still enforce mandatory access control via
-    /// [`security::fs_node_permission`] (except when bypassing it for owner/`CAP_FOWNER` or
-    /// explicit-timestamp `CheckAccessReason::ChangeTimestamps` checks, where
-    /// [`FsNode::update_attributes`] enforces [`security::check_fs_node_setattr_access`]).
+    /// [`security::fs_node_permission`] (except for `CheckAccessReason::ChangeTimestamps`, where
+    /// [`FsNode::update_atime_mtime`] and [`FsNode::update_attributes`] enforce
+    /// [`security::check_fs_node_setattr_access`]).
     fn check_access(
         &self,
         node: &FsNode,
@@ -870,9 +877,11 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// Performs filesystem-specific access checks before `current_task` updates attributes
     /// indicated by `has` on `node` (including size changes via truncation).
     ///
-    /// Called by [`FsNode::check_setattr_access`] after the LSM check on `node` itself. Layered
-    /// filesystems (such as OverlayFS) override this to also verify access on the underlying node
-    /// before privilege bits are cleared or the operation mutates the node.
+    /// Called by [`FsNode::check_setattr_access`] after the LSM check on `node` itself (and by
+    /// [`FsNode::update_attributes`] after the caller's [`security::check_fs_node_setattr_access`]
+    /// check, DAC/capability checks, and seal checks). Layered filesystems (such as OverlayFS)
+    /// override this to also verify access on the underlying node before privilege bits are
+    /// cleared or the operation mutates the node.
     ///
     /// When called from [`FsNode::update_attributes`], `node.info` is write-locked by the caller,
     /// so implementations must not lock `node.info`.
@@ -922,6 +931,10 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// File systems that keep the FsNodeInfo up-to-date do not need to
     /// override this function.
     ///
+    /// Implementations must preserve `info.mode.fmt()` (`FileMode::IFMT`) after
+    /// node creation; violating this triggers a debug assertion in
+    /// [`FsNode::fetch_and_refresh_info_with_flags`].
+    ///
     /// Return a read guard for the updated information.
     fn fetch_and_refresh_info<'a>(
         &self,
@@ -960,10 +973,14 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         Ok(())
     }
 
-    /// Pre-check invoked under the `FsNode::info` write lock before validating or applying
-    /// attribute updates in [`FsNode::update_attributes`] (for example, to reject updates on a
-    /// bad FUSE inode with `EIO` even when no cached attribute fields change or permission checks
-    /// would fail).
+    /// Pre-check invoked before validating or applying attribute updates in
+    /// [`FsNode::update_attributes`] and [`FsNode::update_atime_mtime`] (for example, to reject
+    /// updates on a bad FUSE inode with `EIO` even when no cached attribute fields change or
+    /// permission checks would fail).
+    ///
+    /// Callers may invoke this either while holding the `FsNode::info` write lock (as in
+    /// [`FsNode::update_attributes`]) or without holding `FsNode::info` (as in
+    /// [`FsNode::update_atime_mtime`]), so implementations must not lock `node.info`.
     fn validate_update_attributes(&self) -> Result<(), Errno> {
         Ok(())
     }
@@ -1455,6 +1472,12 @@ impl FsNodeOps for SpecialNode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallerSetattrCheck {
+    Required,
+    AlreadyChecked,
+}
+
 impl FsNode {
     /// Returns true if the `fs_node` is private to the `Kernel`/`FileSystem`, in which
     /// case both MAC and DAC checks should be skipped.
@@ -1513,7 +1536,8 @@ impl FsNode {
             FsNodeFlags::NO_ACCESS_ACL
                 | FsNodeFlags::NO_DEFAULT_ACL
                 | FsNodeFlags::HAS_POSIX_ACL_CACHE
-                | FsNodeFlags::DONT_CACHE_POSIX_ACL,
+                | FsNodeFlags::DONT_CACHE_POSIX_ACL
+                | FsNodeFlags::IS_DEAD_DIR,
         );
         if !fs.supports_posix_acl() || flags.contains(FsNodeFlags::IS_PRIVATE) || info.mode.is_lnk()
         {
@@ -1537,8 +1561,8 @@ impl FsNode {
             }
         }
 
-        let is_blk = info.mode.is_blk();
-        let cached_mode = AtomicU32::new(info.mode.bits());
+        let file_type = info.mode.fmt();
+        let is_blk = file_type.is_blk();
         let fs_lockdep_type = fs.fs_lockdep_type();
         let info_lock = match fs_lockdep_type {
             FsLockDepType::Normal => DynamicLockDepRwLock::new::<FsNodeInfoLevel>(info),
@@ -1559,7 +1583,7 @@ impl FsNode {
             ino,
             flags: flags.into(),
             timestamp_policy: fs.timestamp_policy(),
-            cached_mode,
+            file_type,
             ops,
             fs: Arc::downgrade(fs),
             info: info_lock,
@@ -2216,16 +2240,19 @@ impl FsNode {
         Ok(child.clone())
     }
 
-    pub fn unlink(
+    /// Checks parent write access (including its LSM permission check) and sticky-bit ownership
+    /// restrictions for removing `child` named `name` from this directory.
+    ///
+    /// Callers must have already verified search permission on `self` (when looking up `child`)
+    /// and acquired a mount write guard via [`MountInfo::try_add_writer`]. Both `self`'s and
+    /// `child`'s `FsNodeInfo` locks are released before returning.
+    pub(super) fn check_unlink_access(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
-        let _mount_write_guard = mount.try_add_writer()?;
-        // The user must be able to write to the directory; search permission was already
-        // verified when looking up `child`.
         self.check_access(
             current_task,
             mount,
@@ -2233,14 +2260,26 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Name(name),
         )?;
-        {
-            let parent_info = self.info();
-            // Safe because we acquire the parent directory lock first, and then the child lock
-            // inside check_sticky_bit. This parent -> child acquisition follows the
-            // hierarchical lock ordering.
-            let _token = allow_subclass();
-            self.check_sticky_bit(current_task, child, &parent_info)?;
-        }
+        let parent_info = self.info();
+        // Safe because we acquire the parent directory lock first, and then the child lock
+        // inside check_sticky_bit. This parent -> child acquisition follows the
+        // hierarchical lock ordering.
+        let _token = allow_subclass();
+        self.check_sticky_bit(current_task, child, &parent_info)
+    }
+
+    /// Runs the unlink/rmdir LSM hook, removes `child` named `name` from this directory via
+    /// [`FsNodeOps::unlink`], and updates `self`'s timestamps.
+    ///
+    /// Callers must hold a mount write guard from [`MountInfo::try_add_writer`], have passed
+    /// [`Self::check_unlink_access`], have validated the entry type against the requested
+    /// [`UnlinkKind`], and have verified that `child`'s directory entry is not a mountpoint.
+    pub(super) fn unlink_checked(
+        &self,
+        current_task: &CurrentTask,
+        name: &FsStr,
+        child: &FsNodeHandle,
+    ) -> Result<(), Errno> {
         if child.is_dir() {
             security::check_fs_node_rmdir_access(current_task, self, child, name)?;
         } else {
@@ -2546,29 +2585,37 @@ impl FsNode {
         let (snapshot, cached_acl) = self.capture_access_snapshot(&info, needs_acl);
         std::mem::drop(info);
         if let CheckAccessReason::ChangeTimestamps { now } = reason {
-            // To set the timestamps to the current time the caller must either have write access to
-            // the file, be the file owner, or hold the CAP_DAC_OVERRIDE or CAP_FOWNER capability.
-            // To set the timestamps to other values the caller must either be the file owner or hold
-            // the CAP_FOWNER capability.
+            // To set the timestamps to the current time the caller must either be the file owner,
+            // hold `CAP_FOWNER`, or have discretionary write access (including `CAP_DAC_OVERRIDE`);
+            // SELinux `write` is enforced once by `FsNode::update_attributes` via
+            // `check_fs_node_setattr_access`.
+            // To set the timestamps to other values the caller must either be the file owner or
+            // hold `CAP_FOWNER` (SELinux `setattr` is enforced beforehand by
+            // `FsNode::update_atime_mtime`).
             if fsuid == snapshot.uid {
                 return Ok(());
             }
-            if now {
-                if security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
-                    return Ok(());
-                }
-            } else {
-                security::check_task_capable(current_task, CAP_FOWNER)?;
+            let cap_result = security::check_task_capable(current_task, CAP_FOWNER);
+            if cap_result.is_ok() || !now {
+                return cap_result;
+            }
+            let (snapshot, acl) =
+                self.resolve_access_posix_acl(current_task, snapshot, cached_acl, needs_acl)?;
+            if fsuid == snapshot.uid {
                 return Ok(());
             }
+            return check_access(
+                self,
+                current_task,
+                permission_flags,
+                snapshot.uid,
+                snapshot.gid,
+                snapshot.mode,
+                acl.as_deref(),
+            );
         }
         let (snapshot, acl) =
             self.resolve_access_posix_acl(current_task, snapshot, cached_acl, needs_acl)?;
-        if matches!(reason, CheckAccessReason::ChangeTimestamps { now: true })
-            && fsuid == snapshot.uid
-        {
-            return Ok(());
-        }
         check_access(
             self,
             current_task,
@@ -2766,6 +2813,14 @@ impl FsNode {
     /// Passing [`FsNodeAttrFlags::empty`] or [`FsNodeAttrFlags::FORCE`] alone still returns early
     /// if `info` is unchanged.
     ///
+    /// When `requested` is non-empty and omits [`FsNodeAttrFlags::FORCE`], the caller's
+    /// [`security::check_fs_node_setattr_access`] hook runs *before* `mutator` on `requested` (so
+    /// caller MAC checks precede DAC, capability, and `SealFlags::NO_EXEC` checks), while
+    /// backing/layered filesystem checks ([`FsNodeOps::check_setattr_access`], such as OverlayFS
+    /// mounter checks) run *after* `mutator` and `SealFlags::NO_EXEC` on the diffed flags. When
+    /// `requested` is empty, both checks run after `mutator` and `SealFlags::NO_EXEC` on the
+    /// diffed flags.
+    ///
     /// Preconditions on `requested`:
     /// - [`FsNodeAttrFlags::SIZE`] is disallowed.
     /// - [`FsNodeAttrFlags::TIMES_NOW`] requires both [`FsNodeAttrFlags::TIME_ACCESS`] and
@@ -2783,7 +2838,9 @@ impl FsNode {
     /// # Panics
     ///
     /// Panics if `mutator` modifies `info.time_status_change`, which is managed by this method
-    /// (updated locally only when `!self.fs_manages_timestamps()`).
+    /// (updated locally only when `!self.fs_manages_timestamps()`). In debug builds, also panics
+    /// if `mutator` changes `info.mode.fmt()` (`FileMode::IFMT`), which is immutable after node
+    /// creation.
     ///
     /// # Errors
     ///
@@ -2803,38 +2860,100 @@ impl FsNode {
         self.update_attributes_internal(
             current_task,
             requested,
+            |_| FsNodeAttrFlags::empty(),
             /* kill_priv = */ false,
+            CallerSetattrCheck::Required,
+            security::Auditable::None,
             mutator,
         )
     }
 
-    fn update_attributes_internal<F>(
+    fn update_attributes_internal<P, F>(
         &self,
         current_task: &CurrentTask,
         requested: FsNodeAttrFlags,
+        precheck_flags: P,
         kill_priv: bool,
+        caller_check: CallerSetattrCheck,
+        audit_context: security::Auditable<'_>,
         mutator: F,
     ) -> Result<(), Errno>
     where
+        P: FnOnce(&FsNodeInfo) -> FsNodeAttrFlags,
         F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
     {
         const BOTH_TIMES: FsNodeAttrFlags =
             FsNodeAttrFlags::TIME_ACCESS.union(FsNodeAttrFlags::TIME_MODIFY);
+        const CURRENT_TIME_TOUCH: FsNodeAttrFlags =
+            BOTH_TIMES.union(FsNodeAttrFlags::TIMES_NOW);
+        let requires_setattr_permission = |flags: FsNodeAttrFlags| {
+            let has_explicit_time_update = flags.intersects(BOTH_TIMES)
+                && !flags.contains(CURRENT_TIME_TOUCH);
+            flags.intersects(
+                FsNodeAttrFlags::MODE
+                    | FsNodeAttrFlags::UID
+                    | FsNodeAttrFlags::GID
+                    | FsNodeAttrFlags::CASEFOLD,
+            ) || has_explicit_time_update
+        };
         debug_assert!(!requested.contains(FsNodeAttrFlags::SIZE));
         debug_assert!(
             !requested.contains(FsNodeAttrFlags::TIMES_NOW) || requested.contains(BOTH_TIMES),
             "TIMES_NOW requires both TIME_ACCESS and TIME_MODIFY"
         );
+        let force = requested.contains(FsNodeAttrFlags::FORCE);
+        let requested_attrs = requested.difference(FsNodeAttrFlags::FORCE);
+        debug_assert!(
+            !force || caller_check == CallerSetattrCheck::Required,
+            "FORCE cannot be combined with CallerSetattrCheck::AlreadyChecked"
+        );
+        debug_assert!(
+            caller_check == CallerSetattrCheck::Required || !requested_attrs.is_empty(),
+            "CallerSetattrCheck::AlreadyChecked requires non-empty requested attributes"
+        );
+
         let mut info = self.info.write();
         self.ops().validate_update_attributes()?;
+
+        if requested_attrs.contains(FsNodeAttrFlags::CASEFOLD) && !self.fs().has_casefold_support()
+        {
+            return error!(ENOTSUP);
+        }
+
+        // Run the caller's `check_fs_node_setattr_access` hook before `mutator` (which evaluates
+        // DAC and capability checks) and `check_no_exec_seal` to match Linux ordering so denied
+        // callers fail with `EACCES` instead of `EPERM` or spurious capability AVCs, while keeping
+        // backing/layered filesystem checks (`FsNodeOps::check_setattr_access`, such as OverlayFS
+        // mounter checks) after caller DAC and `check_no_exec_seal` checks.
+        let prechecked_flags = if force {
+            None
+        } else if caller_check == CallerSetattrCheck::AlreadyChecked {
+            Some(requested_attrs)
+        } else {
+            let flags = precheck_flags(&info) | requested_attrs;
+            if !flags.is_empty() {
+                security::check_fs_node_setattr_access(
+                    current_task,
+                    self,
+                    flags,
+                    None,
+                    audit_context,
+                )?;
+                Some(flags)
+            } else {
+                None
+            }
+        };
+
         let mut new_info = info.clone();
         mutator(&mut new_info)?;
 
         self.check_no_exec_seal(info.mode, new_info.mode)?;
 
-        // `mutator`s should not update the attribute change time, which is managed by this API.
+        // `mutator`s should not update the attribute change time, which is managed by this API,
+        // or the file type (`FileMode::IFMT`), which is immutable after node creation.
         assert_eq!(info.time_status_change, new_info.time_status_change);
-        let requested_attrs = requested.difference(FsNodeAttrFlags::FORCE);
+        debug_assert_eq!(self.file_type, new_info.mode.fmt());
         if *info == new_info && requested_attrs.is_empty() {
             debug_assert!(!kill_priv);
             return Ok(());
@@ -2860,9 +2979,21 @@ impl FsNode {
         if persisted.contains(FsNodeAttrFlags::CASEFOLD) && !self.fs().has_casefold_support() {
             return error!(ENOTSUP);
         }
-        let force = requested.contains(FsNodeAttrFlags::FORCE);
         if !force {
-            self.check_setattr_access(current_task, persisted, None, security::Auditable::None)?;
+            let caller_checked = prechecked_flags.is_some_and(|prechecked| {
+                requires_setattr_permission(prechecked) || !requires_setattr_permission(persisted)
+            });
+            if caller_checked {
+                self.ops().check_setattr_access(
+                    self,
+                    current_task,
+                    persisted,
+                    None,
+                    audit_context,
+                )?;
+            } else {
+                self.check_setattr_access(current_task, persisted, None, audit_context)?;
+            }
         }
 
         // Advance `time_status_change` strictly past `info.time_status_change` for
@@ -2913,7 +3044,6 @@ impl FsNode {
         } else {
             self.update_has_no_privileges(&info);
         }
-        self.sync_cached_mode(info.mode);
         Ok(())
     }
 
@@ -2958,21 +3088,38 @@ impl FsNode {
         //
         //   When the owner or group of an executable file is changed (by any user),
         //   all capability sets for the file are cleared.
-        self.update_attributes_internal(current_task, flags, /* kill_priv = */ true, |info| {
-            apply_chown(current_task, info, owner, group)
-        })
+        self.update_attributes_internal(
+            current_task,
+            flags,
+            |info| {
+                if owner.is_none()
+                    && group.is_none()
+                    && info.mode.is_reg()
+                    && info.mode.intersects(FileMode::ISUID | FileMode::ISGID)
+                {
+                    FsNodeAttrFlags::MODE
+                } else {
+                    FsNodeAttrFlags::empty()
+                }
+            },
+            /* kill_priv = */ true,
+            CallerSetattrCheck::Required,
+            security::Auditable::None,
+            |info| apply_chown(current_task, info, owner, group),
+        )
     }
 
     /// Validates and applies a combination of POSIX attribute updates (`chown`, `chmod`, and/or
     /// explicit `utimens`) to this node.
     ///
     /// Rejects sentinel IDs (`owner == Some(u32::MAX)` or `group == Some(u32::MAX)`) with `EINVAL`
-    /// before checking read-only mounts. Enforces read-only mounts, DAC/ownership and capability
-    /// checks (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`), `SealFlags::NO_EXEC`, SELinux `setattr`
-    /// checks (including for no-op updates matching current values), backing filesystem
-    /// persistence, and privilege bit clearing. When `update.mode` is `Some(_)`, only
-    /// [`FileMode::PERMISSIONS`] bits are updated and the node's [`FileMode::IFMT`] file-type bits
-    /// are preserved.
+    /// before checking read-only mounts. Enforces read-only mounts, the caller's SELinux `setattr`
+    /// check (including for no-op updates matching current values, evaluated before DAC/capability
+    /// and seal checks), DAC/ownership and capability checks (`CAP_CHOWN`, `CAP_FOWNER`,
+    /// `CAP_FSETID`), `SealFlags::NO_EXEC`, layered-filesystem access checks (such as OverlayFS
+    /// mounter checks), backing filesystem persistence, and privilege bit clearing. When
+    /// `update.mode` is `Some(_)`, only [`FileMode::PERMISSIONS`] bits are updated and the node's
+    /// [`FileMode::IFMT`] file-type bits are preserved.
     ///
     /// Updates to `owner`, `group`, `mode`, `atime`, and `mtime` are validated and persisted
     /// together (rolling back on error), with `security.capability` cleared before persisting
@@ -3011,7 +3158,10 @@ impl FsNode {
         self.update_attributes_internal(
             current_task,
             requested,
+            |_| FsNodeAttrFlags::empty(),
             /* kill_priv = */ changing_owner,
+            CallerSetattrCheck::Required,
+            security::Auditable::None,
             |info| {
                 // Security-critical ordering: run `apply_chown` on the cloned `FsNodeInfo` before
                 // `check_owner_or_fowner` and `apply_chmod_unchecked`. This prevents an owner with
@@ -3054,60 +3204,45 @@ impl FsNode {
         });
     }
 
-    /// Returns the lock-free copy of `info.mode` maintained by `sync_cached_mode`.
-    ///
-    /// Callers outside the `info` lock should rely only on the immutable `FileMode::IFMT`
-    /// file-type bits. Permission and set-ID bits in this cache are unsynchronized and may be
-    /// unrefreshed, so callers inspecting them must go through `info()` or
-    /// `fetch_and_refresh_info()`.
+    /// Returns the immutable file type (`FileMode::IFMT`) of this node without taking `info`.
     #[inline]
-    pub(super) fn cached_file_mode(&self) -> FileMode {
-        FileMode::from_bits(self.cached_mode.load(Ordering::Relaxed))
-    }
-
-    /// Updates the lock-free copy of the mode. `update_info` and `update_attributes` call this
-    /// already; `FsNodeOps` that write `info` directly must call it with the new `info.mode`.
-    #[inline]
-    pub fn sync_cached_mode(&self, mode: FileMode) {
-        let bits = mode.bits();
-        if self.cached_mode.load(Ordering::Relaxed) != bits {
-            self.cached_mode.store(bits, Ordering::Relaxed);
-        }
+    pub(super) fn file_type(&self) -> FileMode {
+        self.file_type
     }
 
     /// Whether this node is a regular file.
     pub fn is_reg(&self) -> bool {
-        self.cached_file_mode().is_reg()
+        self.file_type.is_reg()
     }
 
     /// Whether this node is a block device.
     pub fn is_blk(&self) -> bool {
-        self.cached_file_mode().is_blk()
+        self.file_type.is_blk()
     }
 
     /// Whether this node is a directory.
     pub fn is_dir(&self) -> bool {
-        self.cached_file_mode().is_dir()
+        self.file_type.is_dir()
     }
 
     /// Whether this node is a socket.
     pub fn is_sock(&self) -> bool {
-        self.cached_file_mode().is_sock()
+        self.file_type.is_sock()
     }
 
     /// Whether this node is a FIFO.
     pub fn is_fifo(&self) -> bool {
-        self.cached_file_mode().is_fifo()
+        self.file_type.is_fifo()
     }
 
     /// Whether this node is a symbolic link.
     pub fn is_lnk(&self) -> bool {
-        self.cached_file_mode().is_lnk()
+        self.file_type.is_lnk()
     }
 
     /// Whether this node is a special file (device, FIFO, or socket).
     pub fn is_special(&self) -> bool {
-        self.cached_file_mode().is_special()
+        self.file_type.is_special()
     }
 
     pub fn dev(&self) -> DeviceId {
@@ -3477,10 +3612,16 @@ impl FsNode {
     ) -> Result<LockDepReadGuard<'_, FsNodeInfo>, Errno> {
         let info = self.ops().fetch_and_refresh_info(self, current_task, &self.info, flags)?;
         self.update_has_no_privileges(&info);
-        self.sync_cached_mode(info.mode);
+        debug_assert_eq!(self.file_type, info.mode.fmt());
         Ok(info)
     }
 
+    /// Updates this node's [`FsNodeInfo`] while holding the `info` write lock.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, panics if `mutator` changes `info.mode.fmt()` (`FileMode::IFMT`), which
+    /// is immutable after node creation.
     pub fn update_info<F, T>(&self, mutator: F) -> T
     where
         F: FnOnce(&mut LockDepWriteGuard<'_, FsNodeInfo>) -> T,
@@ -3488,13 +3629,24 @@ impl FsNode {
         let mut info = self.info.write();
         let result = mutator(&mut info);
         self.update_has_no_privileges(&info);
-        self.sync_cached_mode(info.mode);
+        debug_assert_eq!(self.file_type, info.mode.fmt());
         result
     }
 
     /// Returns `true` if [`FsNodeFlags::HAS_NO_PRIVILEGES`] is set on this node.
     pub fn has_no_privileges(&self) -> bool {
         self.flags.load(Ordering::Acquire).contains(FsNodeFlags::HAS_NO_PRIVILEGES)
+    }
+
+    /// Marks this directory node as removed from its filesystem.
+    pub(super) fn mark_dead_dir(&self) {
+        debug_assert!(self.is_dir());
+        self.flags.fetch_or(FsNodeFlags::IS_DEAD_DIR, Ordering::Release);
+    }
+
+    /// Returns `true` if this node is a directory that has been removed from its filesystem.
+    pub fn is_dead_dir(&self) -> bool {
+        self.flags.load(Ordering::Acquire).contains(FsNodeFlags::IS_DEAD_DIR)
     }
 
     /// Sets [`FsNodeFlags::HAS_NO_PRIVILEGES`] if `self.info()` does not have `S_ISUID` or
@@ -3662,25 +3814,52 @@ impl FsNode {
         // If the filesystem is read-only, this always fails.
         let _mount_write_guard = mount.try_add_writer()?;
 
+        if matches!((atime, mtime), (TimeUpdateType::Omit, TimeUpdateType::Omit)) {
+            return Ok(());
+        }
+
         let now = matches!((atime, mtime), (TimeUpdateType::Now, TimeUpdateType::Now));
+        let audit_context = security::Auditable::Location(std::panic::Location::caller());
+
+        let mut flags = FsNodeAttrFlags::empty();
+        flags.set(FsNodeAttrFlags::TIME_ACCESS, atime != TimeUpdateType::Omit);
+        flags.set(FsNodeAttrFlags::TIME_MODIFY, mtime != TimeUpdateType::Omit);
+        flags.set(FsNodeAttrFlags::TIMES_NOW, now);
+
+        let caller_check = if !now {
+            // For explicit timestamp updates (including setting only one of `atime`/`mtime` to
+            // `UTIME_NOW`), enforce the caller's SELinux `setattr` check before DAC ownership /
+            // `CAP_FOWNER` checks and backing/layered filesystem checks.
+            self.ops().validate_update_attributes()?;
+            security::check_fs_node_setattr_access(current_task, self, flags, None, audit_context)?;
+            CallerSetattrCheck::AlreadyChecked
+        } else {
+            // For current-time updates (`NULL` or `[UTIME_NOW, UTIME_NOW]`), check ownership /
+            // `CAP_FOWNER` and discretionary write access first; SELinux `write` is then enforced
+            // once by `update_attributes_internal` via `check_fs_node_setattr_access`.
+            CallerSetattrCheck::Required
+        };
+
         self.check_access(
             current_task,
             mount,
             Access::WRITE,
             CheckAccessReason::ChangeTimestamps { now },
-            security::Auditable::Location(std::panic::Location::caller()),
+            audit_context,
         )?;
 
-        if !matches!((atime, mtime), (TimeUpdateType::Omit, TimeUpdateType::Omit)) {
-            let mut flags = FsNodeAttrFlags::empty();
-            flags.set(FsNodeAttrFlags::TIME_ACCESS, atime != TimeUpdateType::Omit);
-            flags.set(FsNodeAttrFlags::TIME_MODIFY, mtime != TimeUpdateType::Omit);
-            flags.set(FsNodeAttrFlags::TIMES_NOW, now);
-            // This function is called by `utimensat(2)` to update the access and modification
-            // times. Use `update_attributes()` to forward updates to filesystems that manage
-            // timestamps, preserve attribute checks and `st_ctime` updates when timestamps match
-            // cached values, and distinguish current-time updates from explicit updates.
-            self.update_attributes(current_task, flags, |info| {
+        // This function is called by `utimensat(2)` to update the access and modification
+        // times. Use `update_attributes_internal()` to forward updates to filesystems that manage
+        // timestamps, preserve attribute checks and `st_ctime` updates when timestamps match
+        // cached values, and distinguish current-time updates from explicit updates.
+        self.update_attributes_internal(
+            current_task,
+            flags,
+            |_| FsNodeAttrFlags::empty(),
+            /* kill_priv = */ false,
+            caller_check,
+            audit_context,
+            |info| {
                 let now = utc::utc_now();
                 let get_time = |time: TimeUpdateType| match time {
                     TimeUpdateType::Now => Some(now),
@@ -3694,9 +3873,8 @@ impl FsNode {
                     info.time_modify = time;
                 }
                 Ok(())
-            })?;
-        }
-        Ok(())
+            },
+        )
     }
 
     /// The key used to identify this node in the file system's node cache.
@@ -3937,7 +4115,7 @@ mod tests {
     };
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use zerocopy::IntoBytes;
 
     fn make_v2_file_cap(cap: Capabilities) -> vfs_cap_data {
@@ -3985,13 +4163,14 @@ mod tests {
             let created = current_task
                 .fs()
                 .root()
-                .create_node(&current_task, "zero".into(), FileMode::IFCHR, DeviceId::ZERO)
+                .create_node(&current_task, "sock".into(), mode!(IFSOCK, 0o600), DeviceId::NONE)
                 .expect("create_node");
             let node = &created.entry.node;
-            assert!(!node.is_sock());
+            assert_eq!(node.file_type(), FileMode::IFSOCK);
+            assert!(node.is_sock());
             assert!(!node.is_reg());
             node.update_info(|info| {
-                info.mode = FileMode::IFSOCK;
+                info.chmod(FileMode::from_bits(0o640));
                 info.size = 1;
                 info.blocks = 2;
                 info.blksize = 4;
@@ -4003,11 +4182,9 @@ mod tests {
                 info.time_modify = UtcInstant::from_nanos(3);
                 info.rdev = DeviceId::new(13, 13);
             });
-            assert!(node.is_sock());
-            assert!(!node.is_reg());
             let stat = node.stat(&current_task).expect("stat");
 
-            assert_eq!(stat.st_mode, FileMode::IFSOCK.bits());
+            assert_eq!(stat.st_mode, mode!(IFSOCK, 0o640).bits());
             assert_eq!(stat.st_size, 1);
             assert_eq!(stat.st_blksize, 4);
             assert_eq!(stat.st_blocks, 2);
@@ -4023,9 +4200,8 @@ mod tests {
             assert_eq!(stat.st_rdev, DeviceId::new(13, 13).bits());
 
             node.chmod(&current_task, &created.mount, FileMode::from_bits(0o755)).expect("chmod");
-            assert_eq!(node.cached_file_mode(), FileMode::IFSOCK | FileMode::from_bits(0o755));
-            assert!(node.is_sock());
-            assert!(!node.is_reg());
+            assert_eq!(node.info().mode, mode!(IFSOCK, 0o755));
+            assert_eq!(node.file_type(), FileMode::IFSOCK);
         })
         .await;
     }
@@ -4637,7 +4813,7 @@ mod tests {
             .expect("create skip_write fs");
             let skip_write_node = FsNode::new_uncached(
                 1,
-                MemoryRegularNode::new().expect("memory regular node"),
+                MemoryRegularNode::new(current_task.kernel()).expect("memory regular node"),
                 &skip_write_fs,
                 FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
                 FsNodeFlags::empty(),
@@ -6232,7 +6408,6 @@ mod tests {
             assert_eq!(info.uid, 1000);
             assert_eq!(info.gid, 1000);
             assert_eq!(info.mode, mode!(IFREG, 0o644));
-            assert_eq!(fixture.node.cached_file_mode(), mode!(IFREG, 0o644));
             assert_eq!(info.time_access, initial_atime);
             assert_eq!(info.time_modify, initial_mtime);
             assert_eq!(info.time_status_change, initial_ctime);
@@ -6353,6 +6528,88 @@ mod tests {
             )
             .expect("permissive chmod");
             assert_eq!(node.info().mode, mode!(IFREG, 0o600));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_attributes_checks_selinux_before_dac() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let policy_bytes =
+                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
+                    .to_vec();
+            security_server.set_enforcing(false);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+            let root = current_task.fs().root();
+            let node = &root
+                .create_node(
+                    current_task,
+                    "selinux_order".into(),
+                    mode!(IFREG, 0o4755),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry
+                .node;
+            let mount = &root.mount;
+
+            node.update_info(|info| {
+                info.uid = 1;
+                info.gid = 1;
+                info.mode = mode!(IFREG, 0o4755);
+            });
+
+            let mut non_owner_creds = Credentials::with_ids(1000, 1000);
+            non_owner_creds.cap_effective = Capabilities::empty();
+
+            security_server.set_enforcing(true);
+            current_task.set_creds(non_owner_creds);
+
+            // Unprivileged non-owner lacking `file { setattr }` gets `EACCES` (not `EPERM`)
+            // across combined and `atime`-only `set_attributes` calls.
+            assert_eq!(
+                node.set_attributes(
+                    current_task,
+                    mount,
+                    FsNodeAttributesUpdate {
+                        owner: Some(2),
+                        mode: Some(FileMode::from_bits(0o600)),
+                        atime: Some(UtcInstant::from_nanos(2000)),
+                        ..Default::default()
+                    },
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                node.set_attributes(
+                    current_task,
+                    mount,
+                    FsNodeAttributesUpdate {
+                        atime: Some(UtcInstant::from_nanos(2000)),
+                        ..Default::default()
+                    },
+                ),
+                error!(EACCES)
+            );
+
+            // Control: in permissive mode, SELinux passes and DAC returns `EPERM`.
+            security_server.set_enforcing(false);
+            assert_eq!(
+                node.set_attributes(
+                    current_task,
+                    mount,
+                    FsNodeAttributesUpdate {
+                        owner: Some(2),
+                        mode: Some(FileMode::from_bits(0o600)),
+                        ..Default::default()
+                    },
+                ),
+                error!(EPERM)
+            );
+            assert_eq!(node.info().uid, 1);
+            assert_eq!(node.info().gid, 1);
+            assert_eq!(node.info().mode, mode!(IFREG, 0o4755));
         })
         .await;
     }

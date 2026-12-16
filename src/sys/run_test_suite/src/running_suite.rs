@@ -71,6 +71,11 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
     };
     let mut suite_finish_timestamp = Timestamp::Unknown;
     let mut outcome = Outcome::Passed;
+    let mut suite_timed_out = false;
+    let mut suite_did_not_finish = false;
+    let mut suite_internal_error = false;
+    let mut any_case_timed_out = false;
+    let mut any_case_errored = false;
 
     // This future collects results by handling test manager events arriving via `event_stream`.
     // The state of individual cases is tracked in `test_cases`, and the state of the suite is
@@ -186,6 +191,15 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
                             )?;
                             match &entry.lifecycle {
                                 Lifecycle::Started => {
+                                    match result {
+                                        ftest_manager::TestCaseResult::TimedOut => {
+                                            any_case_timed_out = true;
+                                        }
+                                        ftest_manager::TestCaseResult::Error => {
+                                            any_case_errored = true;
+                                        }
+                                        _ => (),
+                                    }
                                     // TODO(https://fxbug.dev/42159975): Record per-case runtime once we have an
                                     // accurate way to measure it.
                                     entry.reporter.stopped(&result.into(), Timestamp::Unknown)?;
@@ -271,13 +285,20 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
                                     ftest_manager::SuiteResult::Finished => Outcome::Passed,
                                     ftest_manager::SuiteResult::Failed => Outcome::Failed,
                                     ftest_manager::SuiteResult::DidNotFinish => {
+                                        suite_did_not_finish = true;
                                         Outcome::Inconclusive
                                     }
-                                    ftest_manager::SuiteResult::TimedOut
-                                    | ftest_manager::SuiteResult::Stopped => Outcome::Timedout,
-                                    ftest_manager::SuiteResult::InternalError => Outcome::error(
-                                        UnexpectedEventError::InternalErrorSuiteResult,
-                                    ),
+                                    ftest_manager::SuiteResult::TimedOut => {
+                                        suite_timed_out = true;
+                                        Outcome::Timedout
+                                    }
+                                    ftest_manager::SuiteResult::Stopped => Outcome::Timedout,
+                                    ftest_manager::SuiteResult::InternalError => {
+                                        suite_internal_error = true;
+                                        Outcome::error(
+                                            UnexpectedEventError::InternalErrorSuiteResult,
+                                        )
+                                    }
                                     r => {
                                         return Err(
                                             UnexpectedEventError::UnrecognizedSuiteResult {
@@ -365,12 +386,11 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
             Ok(Ok(())) => None,
             // Collection completed with an error. Return early from this function with an
             // `ExtendedOutcome` that wraps the error.
-            Ok(Err(e)) => return Ok(ExtendedOutcome {
-                outcome: Outcome::Error { origin: Arc::new(e) },
+            Ok(Err(e)) => {
                 // We regard setup as having succeeded if the `SuiteStarted` event was received.
                 // If it was not received, the suite's lifecycle will be `Found`.
-                setup_succeeded: Some(suite_state.lifecycle != Lifecycle::Found),
-                teardown_succeeded: if suite_state.lifecycle == Lifecycle::Stopped {
+                let setup_succeeded = Some(suite_state.lifecycle != Lifecycle::Found);
+                let teardown_succeeded = if suite_state.lifecycle == Lifecycle::Stopped {
                     // The suite stopped normally, but we're bailing for some reason. Teardown
                     // failed, because we're not completing the rest of the teardown steps below.
                     Some(false)
@@ -378,8 +398,14 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
                     // `setup_succeeded` is false, so we don't report a definite
                     // `teardown_succeeded`.
                     None
-                },
-            }),
+                };
+                suite_reporter.set_lifecycle_outcomes(setup_succeeded, teardown_succeeded);
+                return Ok(ExtendedOutcome {
+                    outcome: Outcome::Error { origin: Arc::new(e) },
+                    setup_succeeded,
+                    teardown_succeeded,
+                });
+            }
             // Collection was cancelled or timed out. Note that `Cancelled` here is the
             // error type returned by `or_cancelled` and does not indicate that collection
             // was necessarily cancelled (it may have timed out). `outcome` here will be
@@ -390,8 +416,16 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
     // Finish collecting artifacts and report errors.
     info!("Awaiting case artifacts");
     let mut unfinished_test_case_names = vec![];
+    let mut artifacts_timed_out = false;
 
-    let mut teardown_succeeded = true;
+    let any_case_running =
+        test_cases.values().any(|test_case| test_case.lifecycle == Lifecycle::Started);
+    // Best effort: if `CaseStarted` is received late, a hang inside a test case is reported as a
+    // teardown failure.
+    let timed_out_outside_of_cases = !any_case_running
+        && ((suite_timed_out && !any_case_timed_out)
+            || (suite_state.lifecycle == Lifecycle::Started
+                && matches!(&early_termination_outcome, Some(Outcome::Timedout))));
 
     // Here we examine all the test cases that were found. Note that `lifecycle` pertains to
     // the specific case, whereas `early_termination_outcome` is the same value across all
@@ -427,22 +461,22 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
         // Wait for all artifacts to be collected for this case.
         let finish_artifacts_fut = FuturesUnordered::from_iter(artifact_tasks)
             .map(|result| match result {
-                Err(e) => {
-                    error!("Failed to collect artifact for {}: {:?}", name, e);
-                    teardown_succeeded = false;
-                }
+                Err(e) => error!("Failed to collect artifact for {}: {:?}", name, e),
                 Ok(Some(_log_result)) => warn!("Unexpectedly got log results for a test case"),
                 Ok(None) => (),
             })
             .collect::<()>();
-        if let Err(Cancelled(_)) = finish_artifacts_fut.or_cancelled(kill_fut.clone()).await {
+        if let Err(Cancelled(early)) = finish_artifacts_fut.or_cancelled(kill_fut.clone()).await {
             warn!("Stopped polling artifacts for {} due to timeout or cancellation", name);
-            teardown_succeeded = false;
+            if matches!(early, Outcome::Timedout) {
+                artifacts_timed_out = true;
+            }
         }
 
         reporter.finished()?;
     }
-    if !unfinished_test_case_names.is_empty() {
+    let any_case_unfinished = !unfinished_test_case_names.is_empty();
+    if any_case_unfinished {
         outcome = Outcome::error(UnexpectedEventError::CasesDidNotFinish {
             cases: unfinished_test_case_names,
         });
@@ -469,14 +503,10 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
     }
 
     let restricted_logs_present = AtomicBool::new(false);
-    let all_artifacts_finished = AtomicBool::new(true);
     let finish_artifacts_fut = FuturesUnordered::from_iter(suite_state.artifact_tasks)
         .then(|result| async {
             match result {
-                Err(e) => {
-                    error!("Failed to collect artifact for suite: {:?}", e);
-                    all_artifacts_finished.store(false, Ordering::Relaxed);
-                }
+                Err(e) => error!("Failed to collect artifact for suite: {:?}", e),
                 Ok(Some(log_result)) => match log_result {
                     diagnostics::LogCollectionOutcome::Error { restricted_logs } => {
                         restricted_logs_present.store(true, Ordering::Relaxed);
@@ -486,14 +516,12 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
                             Ok(artifact) => artifact,
                             Err(e) => {
                                 warn!("Error creating artifact to report restricted logs: {:?}", e);
-                                all_artifacts_finished.store(false, Ordering::Relaxed);
                                 return;
                             }
                         };
                         for log in restricted_logs.iter() {
                             if let Err(e) = writeln!(log_artifact, "{}", log) {
                                 warn!("Error recording restricted logs: {:?}", e);
-                                all_artifacts_finished.store(false, Ordering::Relaxed);
                                 return;
                             }
                         }
@@ -505,31 +533,46 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
         })
         .collect::<()>();
 
-    if let Err(Cancelled(_)) = finish_artifacts_fut.or_cancelled(kill_fut).await {
+    if let Err(Cancelled(early)) = finish_artifacts_fut.or_cancelled(kill_fut).await {
         warn!("Stopped polling artifacts due to timeout");
-        teardown_succeeded = false;
+        if matches!(early, Outcome::Timedout) {
+            artifacts_timed_out = true;
+        }
     }
-    if restricted_logs_present.into_inner() && matches!(outcome, Outcome::Passed) {
-        outcome = Outcome::Failed;
+    let restricted_logs = restricted_logs_present.into_inner();
+    if matches!(outcome, Outcome::Passed) {
+        if artifacts_timed_out {
+            outcome = Outcome::Timedout;
+        } else if restricted_logs {
+            outcome = Outcome::Failed;
+        }
     }
 
-    teardown_succeeded &= all_artifacts_finished.into_inner();
+    // We regard setup as having succeeded if the `SuiteStarted` event was received.
+    // If it was not received, the suite's lifecycle will be `Found`.
+    let setup_succeeded = Some(suite_state.lifecycle != Lifecycle::Found);
+    let stopped_abnormally = suite_did_not_finish || any_case_unfinished;
+    let case_interrupted = any_case_errored || any_case_running;
+    // Restricted logs are checked after cases finish, artifact timeouts can indicate a lingering
+    // component, an internal error means the suite did not complete cleanly, and an abnormal stop
+    // without an errored or still-running case indicates a crash outside cases.
+    let post_case_failure = restricted_logs
+        || artifacts_timed_out
+        || suite_internal_error
+        || (stopped_abnormally && !case_interrupted);
 
+    let teardown_succeeded = match suite_state.lifecycle {
+        _ if timed_out_outside_of_cases => Some(false),
+        Lifecycle::Stopped if post_case_failure => Some(false),
+        Lifecycle::Stopped if stopped_abnormally => None,
+        Lifecycle::Stopped => Some(true),
+        _ => None,
+    };
+
+    suite_reporter.set_lifecycle_outcomes(setup_succeeded, teardown_succeeded);
     suite_reporter.stopped(&outcome.clone().into(), suite_finish_timestamp)?;
 
-    Ok(ExtendedOutcome {
-        outcome: outcome,
-        // We regard setup as having succeeded if the `SuiteStarted` event was received.
-        // If it was not received, the suite's lifecycle will be `Found`.
-        setup_succeeded: Some(suite_state.lifecycle != Lifecycle::Found),
-        teardown_succeeded: if suite_state.lifecycle == Lifecycle::Stopped {
-            Some(teardown_succeeded)
-        } else {
-            // `setup_succeeded` is false, so we don't report a definite
-            // `teardown_succeeded`.
-            None
-        },
-    })
+    Ok(ExtendedOutcome { outcome, setup_succeeded, teardown_succeeded })
 }
 
 type EventStream =
@@ -1422,6 +1465,316 @@ mod test {
     }
 
     #[fuchsia::test]
+    async fn collect_events_restricted_logs_fail_teardown() {
+        for (name, case_result, suite_result) in [
+            (
+                "passing case",
+                ftest_manager::TestCaseResult::Passed,
+                ftest_manager::SuiteResult::Finished,
+            ),
+            (
+                "failing case",
+                ftest_manager::TestCaseResult::Failed,
+                ftest_manager::SuiteResult::Failed,
+            ),
+        ] {
+            let log = diagnostics_data::LogsDataBuilder::new(diagnostics_data::BuilderArgs {
+                moniker: diagnostics_data::ExtendedMoniker::parse_str("test/moniker").unwrap(),
+                timestamp: diagnostics_data::Timestamp::from_nanos(0),
+                component_url: Some("test-url".into()),
+                severity: Severity::Error,
+            })
+            .set_message("my error log")
+            .build();
+            let (syslog_write, syslog_read) = fidl::Socket::create_stream();
+            let log_json = serde_json::to_vec(&log).expect("serialize log");
+            assert_eq!(syslog_write.write(&log_json).expect("write log"), log_json.len());
+            // Close the socket so that log collection finishes.
+            drop(syslog_write);
+
+            let all_events = vec![
+                suite_started_event(0),
+                event_from_details(
+                    50,
+                    ftest_manager::EventDetails::SuiteArtifactGenerated(
+                        ftest_manager::SuiteArtifactGeneratedEventDetails {
+                            artifact: Some(ftest_manager::Artifact::Log(
+                                ftest_manager::Syslog::Stream(syslog_read),
+                            )),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                case_found_event(100, 0, "my_test_case"),
+                case_started_event(200, 0),
+                case_stopped_event(300, 0, case_result),
+                case_finished_event(400, 0),
+                suite_stopped_event(500, suite_result),
+            ];
+
+            let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+            let test_fut = async move {
+                let reporter = output::InMemoryReporter::new();
+                let run_reporter = output::RunReporter::new(reporter.clone());
+                let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+                let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                    proxy,
+                    max_severity_logs: Some(Severity::Warn),
+                    timeout: None,
+                    timeout_grace: std::time::Duration::ZERO,
+                    max_pipelined: None,
+                    no_cases_equals_success: None,
+                })
+                .await;
+                assert_eq!(
+                    run_suite_and_collect_logs(
+                        suite,
+                        &suite_reporter,
+                        diagnostics::LogDisplayConfiguration::default(),
+                        futures::future::pending()
+                    )
+                    .await
+                    .expect("collect results"),
+                    ExtendedOutcome {
+                        outcome: Outcome::Failed,
+                        setup_succeeded: Some(true),
+                        teardown_succeeded: Some(false),
+                    },
+                    "{name}"
+                );
+                suite_reporter.finished().expect("Reporter finished");
+
+                let reports = reporter.get_reports();
+                let suite = reports.iter().find(|report| report.id == EntityId::Suite).unwrap();
+                assert_eq!(suite.report.setup_succeeded, Some(true), "{name}");
+                assert_eq!(suite.report.teardown_succeeded, Some(false), "{name}");
+                assert!(
+                    suite
+                        .report
+                        .artifacts
+                        .iter()
+                        .any(|(artifact_type, _)| *artifact_type == ArtifactType::RestrictedLog),
+                    "{name}: restricted log artifact not reported"
+                );
+            };
+
+            futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_timed_out_outside_of_cases_fails_teardown() {
+        for (name, hang, all_events) in [
+            (
+                "kill timeout after cases finished",
+                true,
+                vec![
+                    suite_started_event(0),
+                    case_found_event(100, 0, "my_test_case"),
+                    case_started_event(200, 0),
+                    case_stopped_event(300, 0, ftest_manager::TestCaseResult::Passed),
+                    case_finished_event(400, 0),
+                ],
+            ),
+            (
+                "kill timeout with only an unstarted case",
+                true,
+                vec![suite_started_event(0), case_found_event(100, 0, "unstarted_case")],
+            ),
+            (
+                "suite stopped timed out after cases finished",
+                false,
+                vec![
+                    suite_started_event(0),
+                    case_found_event(100, 0, "my_test_case"),
+                    case_started_event(200, 0),
+                    case_stopped_event(300, 0, ftest_manager::TestCaseResult::Passed),
+                    case_finished_event(400, 0),
+                    suite_stopped_event(500, ftest_manager::SuiteResult::TimedOut),
+                ],
+            ),
+            (
+                "suite stopped timed out with not-run case",
+                false,
+                vec![
+                    suite_started_event(0),
+                    case_found_event(100, 0, "not_run_case"),
+                    case_not_run_event(200, 0, "not_run_case"),
+                    suite_stopped_event(300, ftest_manager::SuiteResult::TimedOut),
+                ],
+            ),
+            (
+                "suite stopped timed out before any case",
+                false,
+                vec![
+                    suite_started_event(0),
+                    suite_stopped_event(100, ftest_manager::SuiteResult::TimedOut),
+                ],
+            ),
+        ] {
+            let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+            let test_fut = async move {
+                let reporter = output::InMemoryReporter::new();
+                let run_reporter = output::RunReporter::new(reporter.clone());
+                let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+                let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                    proxy,
+                    max_severity_logs: None,
+                    timeout: hang.then_some(std::time::Duration::from_secs(2)),
+                    timeout_grace: std::time::Duration::ZERO,
+                    max_pipelined: None,
+                    no_cases_equals_success: None,
+                })
+                .await;
+                assert_eq!(
+                    run_suite_and_collect_logs(
+                        suite,
+                        &suite_reporter,
+                        diagnostics::LogDisplayConfiguration::default(),
+                        futures::future::pending()
+                    )
+                    .await
+                    .expect("collect results"),
+                    ExtendedOutcome {
+                        outcome: Outcome::Timedout,
+                        setup_succeeded: Some(true),
+                        teardown_succeeded: Some(false),
+                    },
+                    "{name}"
+                );
+                suite_reporter.finished().expect("Reporter finished");
+
+                let reports = reporter.get_reports();
+                let suite = reports.iter().find(|report| report.id == EntityId::Suite).unwrap();
+                assert_eq!(suite.report.setup_succeeded, Some(true), "{name}");
+                assert_eq!(suite.report.teardown_succeeded, Some(false), "{name}");
+            };
+
+            if hang {
+                futures::future::join(serve_all_events_then_hang(stream, all_events), test_fut)
+                    .await;
+            } else {
+                futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_hanging_artifacts_after_suite_stopped_fails_teardown() {
+        let (_syslog_write, syslog_read) = fidl::Socket::create_stream();
+        let (_stdout_write, stdout_read) = fidl::Socket::create_stream();
+        let (_failed_syslog_write, failed_syslog_read) = fidl::Socket::create_stream();
+        for (name, all_events, expected_outcome, expected_reported_outcome) in [
+            (
+                "hanging suite syslog",
+                vec![
+                    suite_started_event(0),
+                    event_from_details(
+                        50,
+                        ftest_manager::EventDetails::SuiteArtifactGenerated(
+                            ftest_manager::SuiteArtifactGeneratedEventDetails {
+                                artifact: Some(ftest_manager::Artifact::Log(
+                                    ftest_manager::Syslog::Stream(syslog_read),
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                    case_found_event(100, 0, "my_test_case"),
+                    case_started_event(200, 0),
+                    case_stopped_event(300, 0, ftest_manager::TestCaseResult::Passed),
+                    case_finished_event(400, 0),
+                    suite_stopped_event(500, ftest_manager::SuiteResult::Finished),
+                ],
+                Outcome::Timedout,
+                output::ReportedOutcome::Timedout,
+            ),
+            (
+                "hanging case stdout",
+                vec![
+                    suite_started_event(0),
+                    case_found_event(100, 0, "my_test_case"),
+                    case_started_event(200, 0),
+                    case_stdout_event(250, 0, stdout_read),
+                    case_stopped_event(300, 0, ftest_manager::TestCaseResult::Passed),
+                    case_finished_event(400, 0),
+                    suite_stopped_event(500, ftest_manager::SuiteResult::Finished),
+                ],
+                Outcome::Timedout,
+                output::ReportedOutcome::Timedout,
+            ),
+            (
+                "hanging suite syslog after failed suite",
+                vec![
+                    suite_started_event(0),
+                    event_from_details(
+                        50,
+                        ftest_manager::EventDetails::SuiteArtifactGenerated(
+                            ftest_manager::SuiteArtifactGeneratedEventDetails {
+                                artifact: Some(ftest_manager::Artifact::Log(
+                                    ftest_manager::Syslog::Stream(failed_syslog_read),
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                    case_found_event(100, 0, "my_test_case"),
+                    case_started_event(200, 0),
+                    case_stopped_event(300, 0, ftest_manager::TestCaseResult::Failed),
+                    case_finished_event(400, 0),
+                    suite_stopped_event(500, ftest_manager::SuiteResult::Failed),
+                ],
+                Outcome::Failed,
+                output::ReportedOutcome::Failed,
+            ),
+        ] {
+            let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+            let test_fut = async move {
+                let reporter = output::InMemoryReporter::new();
+                let run_reporter = output::RunReporter::new(reporter.clone());
+                let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+                let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                    proxy,
+                    max_severity_logs: None,
+                    timeout: Some(std::time::Duration::from_secs(2)),
+                    timeout_grace: std::time::Duration::ZERO,
+                    max_pipelined: None,
+                    no_cases_equals_success: None,
+                })
+                .await;
+                assert_eq!(
+                    run_suite_and_collect_logs(
+                        suite,
+                        &suite_reporter,
+                        diagnostics::LogDisplayConfiguration::default(),
+                        futures::future::pending()
+                    )
+                    .await
+                    .expect("collect results"),
+                    ExtendedOutcome {
+                        outcome: expected_outcome,
+                        setup_succeeded: Some(true),
+                        teardown_succeeded: Some(false),
+                    },
+                    "{name}"
+                );
+                suite_reporter.finished().expect("Reporter finished");
+
+                let reports = reporter.get_reports();
+                let suite = reports.iter().find(|report| report.id == EntityId::Suite).unwrap();
+                assert_eq!(suite.report.outcome, Some(expected_reported_outcome), "{name}");
+                assert_eq!(suite.report.setup_succeeded, Some(true), "{name}");
+                assert_eq!(suite.report.teardown_succeeded, Some(false), "{name}");
+            };
+
+            futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+        }
+    }
+
+    #[fuchsia::test]
     async fn collect_events_suite_failed() {
         let all_events = vec![
             suite_started_event(0),
@@ -1518,9 +1871,12 @@ mod test {
                     futures::future::pending()
                 )
                 .await
-                .expect("collect results")
-                .outcome,
-                Outcome::Inconclusive,
+                .expect("collect results"),
+                ExtendedOutcome {
+                    outcome: Outcome::Inconclusive,
+                    setup_succeeded: Some(true),
+                    teardown_succeeded: Some(false),
+                },
             );
             suite_reporter.finished().expect("Reporter finished");
 
@@ -1573,7 +1929,56 @@ mod test {
                 ExtendedOutcome {
                     outcome: Outcome::Inconclusive,
                     setup_succeeded: Some(true),
-                    teardown_succeeded: Some(true),
+                    teardown_succeeded: Some(false),
+                }
+            );
+            suite_reporter.finished().expect("Reporter finished");
+        };
+
+        futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_suite_did_not_finish_with_errored_case() {
+        let all_events = vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "errored_case"),
+            case_started_event(200, 0),
+            case_stopped_event(300, 0, ftest_manager::TestCaseResult::Error),
+            case_finished_event(400, 0),
+            case_found_event(450, 1, "not_run_case"),
+            case_not_run_event(500, 1, "not_run_case"),
+            suite_stopped_event(600, ftest_manager::SuiteResult::DidNotFinish),
+        ];
+
+        let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+        let test_fut = async move {
+            let reporter = output::InMemoryReporter::new();
+            let run_reporter = output::RunReporter::new(reporter.clone());
+            let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+            let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                proxy,
+                max_severity_logs: None,
+                timeout: None,
+                timeout_grace: std::time::Duration::ZERO,
+                max_pipelined: None,
+                no_cases_equals_success: None,
+            })
+            .await;
+            assert_eq!(
+                run_suite_and_collect_logs(
+                    suite,
+                    &suite_reporter,
+                    diagnostics::LogDisplayConfiguration::default(),
+                    futures::future::pending()
+                )
+                .await
+                .expect("collect results"),
+                ExtendedOutcome {
+                    outcome: Outcome::Inconclusive,
+                    setup_succeeded: Some(true),
+                    teardown_succeeded: None,
                 }
             );
             suite_reporter.finished().expect("Reporter finished");
@@ -1663,7 +2068,7 @@ mod test {
                 ExtendedOutcome {
                     outcome: Outcome::error(UnexpectedEventError::InternalErrorSuiteResult),
                     setup_succeeded: Some(true),
-                    teardown_succeeded: Some(true),
+                    teardown_succeeded: Some(false),
                 }
             );
             suite_reporter.finished().expect("Reporter finished");
@@ -1710,7 +2115,7 @@ mod test {
                         cases: vec!["my_test_case".to_string()],
                     }),
                     setup_succeeded: Some(true),
-                    teardown_succeeded: Some(true),
+                    teardown_succeeded: None,
                 }
             );
             suite_reporter.finished().expect("Reporter finished");
@@ -1756,7 +2161,7 @@ mod test {
                         cases: vec!["never_started".to_string()],
                     }),
                     setup_succeeded: Some(true),
-                    teardown_succeeded: Some(true),
+                    teardown_succeeded: Some(false),
                 }
             );
             suite_reporter.finished().expect("Reporter finished");

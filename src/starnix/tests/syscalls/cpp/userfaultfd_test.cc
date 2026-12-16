@@ -37,6 +37,10 @@
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
+#ifndef MADV_FREE
+#define MADV_FREE 8
+#endif
+
 #ifndef MREMAP_DONTUNMAP
 #define MREMAP_DONTUNMAP 4
 #endif
@@ -1099,9 +1103,10 @@ TEST(UffdTest, PopulatedMremapDontUnmapResetsSource) {
 }
 #endif
 
-struct SigbusCopyState {
+struct SigbusFaultState {
   std::atomic<int> uffd_fd{-1};
   std::atomic<uintptr_t> payload{0};
+  std::atomic<bool> zero_page{false};
   std::atomic<size_t> page_size{0};
   std::atomic<int> count{0};
   std::atomic<uintptr_t> last_addr{0};
@@ -1109,50 +1114,65 @@ struct SigbusCopyState {
 
 static_assert(std::atomic<int>::is_always_lock_free);
 static_assert(std::atomic<uintptr_t>::is_always_lock_free);
+static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<size_t>::is_always_lock_free);
 
-SigbusCopyState g_sigbus_copy_state;
+SigbusFaultState g_sigbus_fault_state;
 
-void ResetSigbusCopyState(int uffd_fd, uintptr_t payload) {
-  g_sigbus_copy_state.uffd_fd.store(uffd_fd, std::memory_order_relaxed);
-  g_sigbus_copy_state.payload.store(payload, std::memory_order_relaxed);
-  g_sigbus_copy_state.count.store(0, std::memory_order_relaxed);
-  g_sigbus_copy_state.last_addr.store(0, std::memory_order_relaxed);
+void ResetSigbusFaultState(int uffd_fd, uintptr_t payload, bool zero_page = false) {
+  g_sigbus_fault_state.uffd_fd.store(uffd_fd, std::memory_order_relaxed);
+  g_sigbus_fault_state.payload.store(payload, std::memory_order_relaxed);
+  g_sigbus_fault_state.zero_page.store(zero_page, std::memory_order_relaxed);
+  g_sigbus_fault_state.count.store(0, std::memory_order_relaxed);
+  g_sigbus_fault_state.last_addr.store(0, std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_release);
 }
 
-void HandleSigbusCopy(int /*sig*/, siginfo_t *info, void * /*context*/) {
+void HandleSigbusFault(int /*sig*/, siginfo_t *info, void * /*context*/) {
   std::atomic_signal_fence(std::memory_order_acquire);
-  const int uffd_fd = g_sigbus_copy_state.uffd_fd.load(std::memory_order_relaxed);
-  const size_t ps = g_sigbus_copy_state.page_size.load(std::memory_order_relaxed);
-  const uintptr_t payload = g_sigbus_copy_state.payload.load(std::memory_order_relaxed);
-  if (uffd_fd < 0 || ps == 0 || payload == 0 || info == nullptr) {
+  const int uffd_fd = g_sigbus_fault_state.uffd_fd.load(std::memory_order_relaxed);
+  const size_t ps = g_sigbus_fault_state.page_size.load(std::memory_order_relaxed);
+  const uintptr_t payload = g_sigbus_fault_state.payload.load(std::memory_order_relaxed);
+  const bool zero_page = g_sigbus_fault_state.zero_page.load(std::memory_order_relaxed);
+  if (uffd_fd < 0 || ps == 0 || (!zero_page && payload == 0) || info == nullptr) {
     _exit(1);
   }
   uintptr_t fault_page = reinterpret_cast<uintptr_t>(info->si_addr) & ~(ps - 1);
-  g_sigbus_copy_state.last_addr.store(fault_page, std::memory_order_relaxed);
-  g_sigbus_copy_state.count.store(g_sigbus_copy_state.count.load(std::memory_order_relaxed) + 1,
-                                  std::memory_order_relaxed);
-  uffdio_copy copy{
-      .dst = fault_page,
-      .src = payload,
-      .len = ps,
-      .mode = 0,
-      .copy = 0,
-  };
-  if (ioctl(uffd_fd, UFFDIO_COPY, &copy) != 0) {
-    _exit(1);
+  g_sigbus_fault_state.last_addr.store(fault_page, std::memory_order_relaxed);
+  g_sigbus_fault_state.count.store(g_sigbus_fault_state.count.load(std::memory_order_relaxed) + 1,
+                                   std::memory_order_relaxed);
+  if (zero_page) {
+    uffdio_zeropage zeropage{
+        .range = {.start = fault_page, .len = ps},
+        .mode = 0,
+        .zeropage = 0,
+    };
+    if (ioctl(uffd_fd, UFFDIO_ZEROPAGE, &zeropage) != 0) {
+      _exit(1);
+    }
+  } else {
+    uffdio_copy copy{
+        .dst = fault_page,
+        .src = payload,
+        .len = ps,
+        .mode = 0,
+        .copy = 0,
+    };
+    if (ioctl(uffd_fd, UFFDIO_COPY, &copy) != 0) {
+      _exit(1);
+    }
   }
   std::atomic_signal_fence(std::memory_order_release);
 }
 
-void InstallSigbusCopyHandler(size_t page_size) {
-  g_sigbus_copy_state.page_size.store(page_size, std::memory_order_relaxed);
-  ResetSigbusCopyState(-1, 0);
+void InstallSigbusFaultHandler(size_t page_size, int uffd_fd = -1, uintptr_t payload = 0,
+                               bool zero_page = false) {
+  g_sigbus_fault_state.page_size.store(page_size, std::memory_order_relaxed);
+  ResetSigbusFaultState(uffd_fd, payload, zero_page);
 
   struct sigaction act = {};
   act.sa_flags = SA_SIGINFO | SA_RESTART;
-  act.sa_sigaction = HandleSigbusCopy;
+  act.sa_sigaction = HandleSigbusFault;
   SAFE_SYSCALL(sigaction(SIGBUS, &act, nullptr));
 }
 
@@ -1174,7 +1194,7 @@ TEST(UffdTest, MremapGrowInPlacePreservesUffdRegistration) {
     uffd_a.api(UFFD_FEATURE_SIGBUS);
     uffd_b.api(UFFD_FEATURE_SIGBUS);
 
-    ASSERT_NO_FATAL_FAILURE(InstallSigbusCopyHandler(page_size));
+    ASSERT_NO_FATAL_FAILURE(InstallSigbusFaultHandler(page_size));
 
     // Single-UFFD in-place growth: grown page must remain UFFD-registered and trap until populated.
     void *base =
@@ -1193,11 +1213,11 @@ TEST(UffdTest, MremapGrowInPlacePreservesUffdRegistration) {
     EXPECT_EQ(reinterpret_cast<volatile char *>(base)[0], 'A');
     EXPECT_THAT(uffd_a.zero_one_page(start), SyscallFailsWithErrno(EEXIST));
 
-    ResetSigbusCopyState(uffd_a.fd(), reinterpret_cast<uintptr_t>(payload_b.mapping()));
+    ResetSigbusFaultState(uffd_a.fd(), reinterpret_cast<uintptr_t>(payload_b.mapping()));
     EXPECT_EQ(reinterpret_cast<volatile char *>(base)[page_size], 'B');
     std::atomic_signal_fence(std::memory_order_acquire);
-    EXPECT_EQ(g_sigbus_copy_state.count.load(std::memory_order_relaxed), 1);
-    EXPECT_EQ(g_sigbus_copy_state.last_addr.load(std::memory_order_relaxed), start + page_size);
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(g_sigbus_fault_state.last_addr.load(std::memory_order_relaxed), start + page_size);
 
     // Coalesced multi-UFFD range: growing across both UFFDs fails with `EFAULT`, whereas growing
     // only the trailing `uffd_b` page succeeds in place and registers the new page with `uffd_b`.
@@ -1220,12 +1240,144 @@ TEST(UffdTest, MremapGrowInPlacePreservesUffdRegistration) {
     void *page1 = static_cast<char *>(multi) + page_size;
     ASSERT_EQ(mremap(page1, page_size, 2 * page_size, /*flags=*/0), page1) << strerror(errno);
 
-    ResetSigbusCopyState(uffd_b.fd(), reinterpret_cast<uintptr_t>(payload_b.mapping()));
+    ResetSigbusFaultState(uffd_b.fd(), reinterpret_cast<uintptr_t>(payload_b.mapping()));
     EXPECT_EQ(reinterpret_cast<volatile char *>(multi)[2 * page_size], 'B');
     std::atomic_signal_fence(std::memory_order_acquire);
-    EXPECT_EQ(g_sigbus_copy_state.count.load(std::memory_order_relaxed), 1);
-    EXPECT_EQ(g_sigbus_copy_state.last_addr.load(std::memory_order_relaxed),
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(g_sigbus_fault_state.last_addr.load(std::memory_order_relaxed),
               multi_start + 2 * page_size);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(UffdTest, MadviseDontNeedResetsUffdPages) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([] {
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+    auto payload_a = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    auto payload_b = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    auto payload_c = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    memset(payload_a.mapping(), 'A', page_size);
+    memset(payload_b.mapping(), 'B', page_size);
+    memset(payload_c.mapping(), 'C', page_size);
+
+    UffdWrapper uffd_a;
+    UffdWrapper uffd_b;
+    uffd_a.api(UFFD_FEATURE_SIGBUS);
+    uffd_b.api(UFFD_FEATURE_SIGBUS);
+
+    ASSERT_NO_FATAL_FAILURE(InstallSigbusFaultHandler(page_size));
+
+    // Single UFFD: partial `MADV_DONTNEED` resets only page 1; full resets both pages.
+    auto single = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE));
+    uintptr_t start = reinterpret_cast<uintptr_t>(single.mapping());
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.register_range(start, 2 * page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.copy_one_page(reinterpret_cast<uintptr_t>(payload_a.mapping()), start));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.copy_one_page(reinterpret_cast<uintptr_t>(payload_b.mapping()), start + page_size));
+
+    ASSERT_THAT(
+        madvise(static_cast<char *>(single.mapping()) + page_size, page_size, MADV_DONTNEED),
+        SyscallSucceeds());
+
+    ResetSigbusFaultState(uffd_a.fd(), reinterpret_cast<uintptr_t>(payload_c.mapping()));
+    // Page 0 remains populated with 'A' and must not fault.
+    EXPECT_EQ(reinterpret_cast<volatile char *>(single.mapping())[0], 'A');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 0);
+    EXPECT_THAT(uffd_a.zero_one_page(start), SyscallFailsWithErrno(EEXIST));
+
+    // Page 1 must fault via `SIGBUS` and accept repopulation with 'C'.
+    EXPECT_EQ(reinterpret_cast<volatile char *>(single.mapping())[page_size], 'C');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(g_sigbus_fault_state.last_addr.load(std::memory_order_relaxed), start + page_size);
+
+    // Full-range `MADV_DONTNEED` resets both pages.
+    ASSERT_THAT(madvise(single.mapping(), 2 * page_size, MADV_DONTNEED), SyscallSucceeds());
+    ResetSigbusFaultState(uffd_a.fd(), reinterpret_cast<uintptr_t>(payload_c.mapping()));
+    EXPECT_EQ(reinterpret_cast<volatile char *>(single.mapping())[0], 'C');
+    EXPECT_EQ(reinterpret_cast<volatile char *>(single.mapping())[page_size], 'C');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 2);
+
+    // Multi-UFFD coalesced range: `MADV_DONTNEED` resets each page in its own `userfaultfd`
+    // without cross-registering pages.
+    auto multi = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE));
+    uintptr_t multi_start = reinterpret_cast<uintptr_t>(multi.mapping());
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.register_range(multi_start, page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_b.register_range(multi_start + page_size, page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.copy_one_page(reinterpret_cast<uintptr_t>(payload_a.mapping()), multi_start));
+    ASSERT_NO_FATAL_FAILURE(uffd_b.copy_one_page(reinterpret_cast<uintptr_t>(payload_b.mapping()),
+                                                 multi_start + page_size));
+
+    ASSERT_THAT(madvise(multi.mapping(), 2 * page_size, MADV_DONTNEED), SyscallSucceeds());
+
+    ResetSigbusFaultState(uffd_a.fd(), reinterpret_cast<uintptr_t>(payload_c.mapping()));
+    EXPECT_EQ(reinterpret_cast<volatile char *>(multi.mapping())[0], 'C');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 1);
+
+    ResetSigbusFaultState(uffd_b.fd(), reinterpret_cast<uintptr_t>(payload_a.mapping()));
+    EXPECT_EQ(reinterpret_cast<volatile char *>(multi.mapping())[page_size], 'A');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_fault_state.count.load(std::memory_order_relaxed), 1);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(UffdTest, MadviseFreeOnPopulatedUffdPage) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([] {
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    auto payload = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    memset(payload.mapping(), 'F', page_size);
+
+    auto map = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    uintptr_t start = reinterpret_cast<uintptr_t>(map.mapping());
+
+    UffdWrapper uffd;
+    uffd.api(UFFD_FEATURE_SIGBUS);
+    ASSERT_NO_FATAL_FAILURE(uffd.register_range(start, page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd.copy_one_page(reinterpret_cast<uintptr_t>(payload.mapping()), start));
+
+    ASSERT_NO_FATAL_FAILURE(InstallSigbusFaultHandler(page_size, uffd.fd(), 0, /*zero_page=*/true));
+
+    ASSERT_THAT(madvise(map.mapping(), page_size, MADV_FREE), SyscallSucceeds());
+    char value = reinterpret_cast<volatile char *>(map.mapping())[0];
+    std::atomic_signal_fence(std::memory_order_acquire);
+    const int fault_count = g_sigbus_fault_state.count.load(std::memory_order_relaxed);
+    if (test_helper::IsStarnix()) {
+      // TODO(https://fxbug.dev/411748419): Starnix eagerly zeroes on `MADV_FREE`, so it must also
+      // reset UFFD state and trap until lazy reclamation is implemented.
+      EXPECT_EQ(fault_count, 1);
+      EXPECT_EQ(value, '\0');
+    } else {
+      // Linux reclaims `MADV_FREE` pages lazily under memory pressure: either the page stayed
+      // populated ('F', no fault) or it was reclaimed and refaulted via `SIGBUS` ('\0', 1 fault).
+      if (fault_count == 0) {
+        EXPECT_EQ(value, 'F');
+      } else {
+        EXPECT_EQ(fault_count, 1);
+        EXPECT_EQ(value, '\0');
+      }
+    }
   });
   ASSERT_TRUE(helper.WaitForChildren());
 }

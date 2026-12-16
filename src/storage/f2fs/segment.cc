@@ -79,45 +79,45 @@ static void SegInfoFromRawSit(SegmentEntry &segment_entry, SitEntry &raw_sit) {
   CloneBits<RawBitmapHeap>(segment_entry.ckpt_valid_map, raw_sit.valid_map, 0,
                            GetBitSize(kSitVBlockMapSize));
   segment_entry.type = GetSitType(raw_sit);
-  segment_entry.mtime = LeToCpu(uint64_t{raw_sit.mtime});
+  segment_entry.mtime = uint64_t{raw_sit.mtime};
 }
 
 static void SegInfoToRawSit(SegmentEntry &segment_entry, SitEntry &raw_sit) {
   uint16_t raw_vblocks =
       static_cast<uint16_t>(segment_entry.type << kSitVblocksShift) | segment_entry.valid_blocks;
-  raw_sit.vblocks = CpuToLe(raw_vblocks);
+  raw_sit.vblocks = raw_vblocks;
   CloneBits<RawBitmapHeap>(raw_sit.valid_map, segment_entry.cur_valid_map, 0,
                            GetBitSize(kSitVBlockMapSize));
   CloneBits<RawBitmapHeap>(segment_entry.ckpt_valid_map, raw_sit.valid_map, 0,
                            GetBitSize(kSitVBlockMapSize));
   segment_entry.ckpt_valid_blocks = segment_entry.valid_blocks;
   segment_entry.ckpt_invalid_blocks = kDefaultBlocksPerSegment - segment_entry.ckpt_valid_blocks;
-  raw_sit.mtime = CpuToLe(static_cast<uint64_t>(segment_entry.mtime));
+  raw_sit.mtime = segment_entry.mtime;
 }
 
 int UpdateNatsInCursum(SummaryBlock &raw_summary, int i) {
   int n_nats = NatsInCursum(raw_summary);
-  raw_summary.n_nats = CpuToLe(safemath::checked_cast<uint16_t>(n_nats + i));
+  raw_summary.n_nats = safemath::checked_cast<uint16_t>(n_nats + i);
   return n_nats;
 }
 
 static int UpdateSitsInCursum(SummaryBlock &raw_summary, int i) {
   int n_sits = SitsInCursum(raw_summary);
-  raw_summary.n_sits = CpuToLe(safemath::checked_cast<uint16_t>(n_sits + i));
+  raw_summary.n_sits = safemath::checked_cast<uint16_t>(n_sits + i);
   return n_sits;
 }
 
 int LookupJournalInCursum(SummaryBlock &sum, JournalType type, uint32_t val, int alloc) {
   if (type == JournalType::kNatJournal) {
     for (int i = 0; i < NatsInCursum(sum); ++i) {
-      if (LeToCpu(NidInJournal(sum, i)) == val)
+      if (NidInJournal(sum, i) == val)
         return i;
     }
     if (alloc && NatsInCursum(sum) < static_cast<int>(kNatJournalEntries))
       return UpdateNatsInCursum(sum, 1);
   } else if (type == JournalType::kSitJournal) {
     for (int i = 0; i < SitsInCursum(sum); ++i) {
-      if (LeToCpu(SegnoInJournal(sum, i)) == val)
+      if (SegnoInJournal(sum, i) == val)
         return i;
     }
     if (alloc && SitsInCursum(sum) < static_cast<int>(kSitJournalEntries))
@@ -334,25 +334,11 @@ bool SegmentManager::NeedInplaceUpdate(bool is_dir) {
 }
 
 // Summary block is always treated as invalid block
-void SegmentManager::CheckBlockCount(uint32_t segno, SitEntry &raw_sit) {
-  int valid_blocks = 0;
-
-  // check segment usage
-  ZX_ASSERT(!(GetSitVblocks(raw_sit) > superblock_info_.GetBlocksPerSeg()));
-
-  // check segment type
-  ZX_ASSERT(IsValidSegmentType(GetSitType(raw_sit)));
+void SegmentManager::CheckBlockCount(uint32_t segno, const SitEntry &raw_sit) {
+  ZX_ASSERT(raw_sit.IsValid(superblock_info_.GetBlocksPerSeg()));
 
   // check boundary of a given segment number
   ZX_ASSERT(IsValidSegmentNumber(segno));
-
-  // check bitmap with valid block count
-  PageBitmap bits(raw_sit.valid_map, kSitVBlockMapSizeInBit);
-  for (uint32_t i = 0; i < superblock_info_.GetBlocksPerSeg(); ++i) {
-    if (bits.Test(ToMsbFirst(i)))
-      ++valid_blocks;
-  }
-  ZX_ASSERT(GetSitVblocks(raw_sit) == valid_blocks);
 }
 
 pgoff_t SegmentManager::CurrentSitAddr(uint32_t start) {
@@ -393,12 +379,11 @@ uint64_t SegmentManager::GetMtime() const {
 }
 
 block_t SegmentManager::StartSumBlock() const {
-  return superblock_info_.StartCpAddr() +
-         LeToCpu(superblock_info_.GetCheckpoint().cp_pack_start_sum);
+  return superblock_info_.StartCpAddr() + superblock_info_.GetCheckpoint().cp_pack_start_sum;
 }
 
 block_t SegmentManager::SumBlkAddr(int base, int type) const {
-  uint32_t total_blocks = LeToCpu(superblock_info_.GetCheckpoint().cp_pack_total_block_count);
+  uint32_t total_blocks = superblock_info_.GetCheckpoint().cp_pack_total_block_count;
   ZX_ASSERT(total_blocks >= static_cast<uint32_t>(base + 1));
   return superblock_info_.StartCpAddr() + total_blocks - (base + 1) + type;
 }
@@ -849,7 +834,7 @@ void SegmentManager::ResetCurseg(CursegType type, bool modified) {
 void SegmentManager::NewCurseg(CursegType type, bool new_sec) {
   CursegInfo *curseg = CURSEG_I(type);
   uint32_t segno = curseg->segno;
-  WriteSumPage(&curseg->sum_blk, GetSumBlock(curseg->segno));
+  WriteSumPage(curseg->sum_blk.get(), GetSumBlock(curseg->segno));
   GetNewSegment(&segno, new_sec);
   curseg->next_segno = segno;
   ResetCurseg(type, 1);
@@ -884,7 +869,7 @@ void SegmentManager::ChangeCurseg(CursegType type, bool reuse) {
   CursegInfo *curseg = CURSEG_I(type);
   uint32_t new_segno = curseg->next_segno;
 
-  WriteSumPage(&curseg->sum_blk, GetSumBlock(curseg->segno));
+  WriteSumPage(curseg->sum_blk.get(), GetSumBlock(curseg->segno));
   SetTestAndInuse(new_segno);
 
   {
@@ -1044,14 +1029,14 @@ zx_status_t SegmentManager::ReadCompactedSummaries() {
   // Step 1: restore nat cache
   CursegInfo *seg_i = CURSEG_I(CursegType::kCursegHotData);
   page->Read(&seg_i->sum_blk->n_nats, 0, kSumJournalSize);
-  if (NatsInCursum(*seg_i->sum_blk) > static_cast<int>(kNatJournalEntries)) {
+  if (!seg_i->sum_blk->HasValidNatJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
   // Step 2: restore sit cache
   seg_i = CURSEG_I(CursegType::kCursegColdData);
   page->Read(&seg_i->sum_blk->n_sits, kSumJournalSize, kSumJournalSize);
-  if (SitsInCursum(*seg_i->sum_blk) > static_cast<int>(kSitJournalEntries)) {
+  if (!seg_i->sum_blk->HasValidSitJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
   offset = 2 * kSumJournalSize;
@@ -1063,11 +1048,8 @@ zx_status_t SegmentManager::ReadCompactedSummaries() {
     uint32_t segno;
 
     seg_i = CURSEG_I(static_cast<CursegType>(i));
-    segno = LeToCpu(ckpt.cur_data_segno[i]);
-    blk_off = LeToCpu(ckpt.cur_data_blkoff[i]);
-    if (!IsValidSegmentNumber(segno) || blk_off >= superblock_info_.GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
+    segno = ckpt.cur_data_segno[i];
+    blk_off = ckpt.cur_data_blkoff[i];
     seg_i->next_segno = segno;
     ResetCurseg(static_cast<CursegType>(i), 0);
     seg_i->alloc_type = static_cast<AllocType>(ckpt.alloc_type[i]);
@@ -1102,22 +1084,16 @@ zx_status_t SegmentManager::ReadNormalSummaries(int type) {
 
   // get segment number and block addr
   if (IsDataSeg(static_cast<CursegType>(type))) {
-    segno = LeToCpu(ckpt.cur_data_segno[type]);
-    blk_off = LeToCpu(ckpt.cur_data_blkoff[type - static_cast<int>(CursegType::kCursegHotData)]);
-    if (!IsValidSegmentNumber(segno) || blk_off >= superblock_info_.GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
+    segno = ckpt.cur_data_segno[type];
+    blk_off = ckpt.cur_data_blkoff[type - std::to_underlying(CursegType::kCursegHotData)];
     if (superblock_info_.TestCpFlags(CpFlag::kCpUmountFlag)) {
       blk_addr = SumBlkAddr(kNrCursegType, type);
     } else {
       blk_addr = SumBlkAddr(kNrCursegDataType, type);
     }
   } else {
-    segno = LeToCpu(ckpt.cur_node_segno[type - static_cast<int>(CursegType::kCursegHotNode)]);
-    blk_off = LeToCpu(ckpt.cur_node_blkoff[type - static_cast<int>(CursegType::kCursegHotNode)]);
-    if (!IsValidSegmentNumber(segno) || blk_off >= superblock_info_.GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
+    segno = ckpt.cur_node_segno[type - std::to_underlying(CursegType::kCursegHotNode)];
+    blk_off = ckpt.cur_node_blkoff[type - std::to_underlying(CursegType::kCursegHotNode)];
     if (superblock_info_.TestCpFlags(CpFlag::kCpUmountFlag)) {
       blk_addr = SumBlkAddr(kNrCursegNodeType, type - static_cast<int>(CursegType::kCursegHotNode));
     } else {
@@ -1152,11 +1128,11 @@ zx_status_t SegmentManager::ReadNormalSummaries(int type) {
     new_page->Read(curseg->sum_blk.get());
 
     if (type == static_cast<int>(CursegType::kCursegHotData) &&
-        NatsInCursum(*curseg->sum_blk) > static_cast<int>(kNatJournalEntries)) {
+        !curseg->sum_blk->HasValidNatJournal()) {
       return ZX_ERR_OUT_OF_RANGE;
     }
     if (type == static_cast<int>(CursegType::kCursegColdData) &&
-        SitsInCursum(*curseg->sum_blk) > static_cast<int>(kSitJournalEntries)) {
+        !curseg->sum_blk->HasValidSitJournal()) {
       return ZX_ERR_OUT_OF_RANGE;
     }
 
@@ -1262,7 +1238,7 @@ void SegmentManager::WriteNormalSummaries(block_t blkaddr, CursegType type) {
   for (int i = static_cast<int>(type); i < end; ++i) {
     CursegInfo *sum = CURSEG_I(static_cast<CursegType>(i));
     std::lock_guard curseg_lock(sum->curseg_mutex);
-    WriteSumPage(&sum->sum_blk, blkaddr + (i - static_cast<int>(type)));
+    WriteSumPage(sum->sum_blk.get(), blkaddr + (i - static_cast<int>(type)));
   }
 }
 
@@ -1322,7 +1298,7 @@ zx::result<LockedPage> SegmentManager::GetNextSitPage(uint32_t start) {
 
 bool SegmentManager::FlushSitsInJournal() {
   CursegInfo *curseg = CURSEG_I(CursegType::kCursegColdData);
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
 
   // If the journal area in the current summary is full of sit entries,
   // all the sit entries will be flushed. Otherwise the sit entries
@@ -1330,7 +1306,7 @@ bool SegmentManager::FlushSitsInJournal() {
   if ((SitsInCursum(*sum) + sit_info_->dirty_sentries) > static_cast<int>(kSitJournalEntries)) {
     for (int i = SitsInCursum(*sum) - 1; i >= 0; --i) {
       uint32_t segno;
-      segno = LeToCpu(SegnoInJournal(*sum, i));
+      segno = SegnoInJournal(*sum, i);
       MarkSitEntryDirty(segno);
     }
     UpdateSitsInCursum(*sum, -SitsInCursum(*sum));
@@ -1379,7 +1355,7 @@ zx_status_t SegmentManager::FlushSitEntries() {
       }
 
       if (offset >= 0) {
-        SetSegnoInJournal(sum, offset, CpuToLe(segno));
+        SetSegnoInJournal(sum, offset, segno);
         SegInfoToRawSit(segment_entry, SitInJournal(sum, offset));
       } else {
         if (!page || (start > segno) || (segno > end)) {
@@ -1456,7 +1432,7 @@ zx_status_t SegmentManager::BuildSitInfo() {
 
   uint32_t bitmap_size = superblock_info_.GetSitBitmapSize();
   // get information related with SIT
-  sit_segs = LeToCpu(raw_super.segment_count_sit) >> 1;
+  sit_segs = raw_super.segment_count_sit / 2;
 
   // setup SIT bitmap from ckeckpoint pack
   sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size));
@@ -1464,12 +1440,12 @@ zx_status_t SegmentManager::BuildSitInfo() {
 
   auto cur_time = time(nullptr);
 
-  sit_i->sit_base_addr = LeToCpu(raw_super.sit_blkaddr);
+  sit_i->sit_base_addr = raw_super.sit_blkaddr;
   sit_i->sit_blocks = sit_segs << superblock_info_.GetLogBlocksPerSeg();
-  sit_i->written_valid_blocks = LeToCpu(safemath::checked_cast<block_t>(ckpt.valid_block_count));
+  sit_i->written_valid_blocks = safemath::checked_cast<block_t>(ckpt.valid_block_count.get());
   sit_i->bitmap_size = bitmap_size;
   sit_i->dirty_sentries = 0;
-  sit_i->elapsed_time = LeToCpu(superblock_info_.GetCheckpoint().elapsed_time);
+  sit_i->elapsed_time = superblock_info_.GetCheckpoint().elapsed_time;
   sit_i->mounted_time = cur_time;
   return ZX_OK;
 }
@@ -1510,7 +1486,7 @@ zx_status_t SegmentManager::BuildCurseg() {
 
 zx_status_t SegmentManager::BuildSitEntries() {
   CursegInfo *curseg = CURSEG_I(CursegType::kCursegColdData);
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
 
   std::lock_guard sentry_lock(sentry_lock_);
   for (uint32_t start = 0; start < TotalSegs(); ++start) {
@@ -1521,7 +1497,7 @@ zx_status_t SegmentManager::BuildSitEntries() {
     {
       std::lock_guard curseg_lock(curseg->curseg_mutex);
       for (int i = 0; i < SitsInCursum(*sum); ++i) {
-        if (LeToCpu(SegnoInJournal(*sum, i)) == start) {
+        if (SegnoInJournal(*sum, i) == start) {
           sit = SitInJournal(*sum, i);
           got_it = true;
           break;
@@ -1607,13 +1583,13 @@ zx_status_t SegmentManager::BuildSegmentManager() {
   const Superblock &raw_super = superblock_info_.GetSuperblock();
   const Checkpoint &ckpt = superblock_info_.GetCheckpoint();
 
-  seg0_blkaddr_ = LeToCpu(raw_super.segment0_blkaddr);
-  main_blkaddr_ = LeToCpu(raw_super.main_blkaddr);
-  segment_count_ = LeToCpu(raw_super.segment_count);
-  reserved_segments_ = LeToCpu(ckpt.rsvd_segment_count);
-  ovp_segments_ = LeToCpu(ckpt.overprov_segment_count);
-  main_segments_ = LeToCpu(raw_super.segment_count_main);
-  ssa_blkaddr_ = LeToCpu(raw_super.ssa_blkaddr);
+  seg0_blkaddr_ = raw_super.segment0_blkaddr;
+  main_blkaddr_ = raw_super.main_blkaddr;
+  segment_count_ = raw_super.segment_count;
+  reserved_segments_ = ckpt.rsvd_segment_count;
+  ovp_segments_ = ckpt.overprov_segment_count;
+  main_segments_ = raw_super.segment_count_main;
+  ssa_blkaddr_ = raw_super.ssa_blkaddr;
 
   if (zx_status_t ret = BuildSitInfo(); ret != ZX_OK) {
     return ret;

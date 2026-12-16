@@ -5,8 +5,8 @@
                 "bug": "b/585200385",
                 "description": "Migrated from legacy _config.json",
                 "paths": [
-                    "third_party/perfetto/infra/ci/frontend/static/third_party",
-                    "third_party/perfetto/protos/third_party"
+                    "third_party/perfetto/src/infra/ci/frontend/static/third_party",
+                    "third_party/perfetto/src/protos/third_party"
                 ]
             }
         ]

@@ -1,0 +1,221 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Unified `#![no_std]` `#![forbid(unsafe_code)]` Rust crate assembler (`Crate`)."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/vx:lean_binary.bzl", "lean_binary")
+load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Crate.lean",
+        "CrateTest.lean",
+        "crate_host_compile_test.rs",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
+    name = "crate",
+    src = "Crate.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/async_client",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/async_client:plan",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/persist",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/server",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/server:plan",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/sync_client",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/sync_client:transport",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/types",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/types:classify",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_binary(
+    name = "crate_test_bin",
+    testonly = True,
+    src = "CrateTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":crate",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+host_test(
+    name = "crate_test",
+    size = "small",
+    binary = ":crate_test_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+genrule(
+    name = "fidl_echo_unified_src",
+    testonly = True,
+    srcs = ["//examples/components/routing/fidl:echo"],
+    outs = ["fidl_echo.rs"],
+    cmd = "$(execpath :crate_test_bin) --render-echo-deny-warnings $(execpath //examples/components/routing/fidl:echo) $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":crate_test_bin"],
+)
+
+genrule(
+    name = "fidl_sample_unified_src",
+    testonly = True,
+    outs = ["fidl_sample_unified.rs"],
+    cmd = "$(execpath :crate_test_bin) --render-sample-deny-warnings $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":crate_test_bin"],
+)
+
+genrule(
+    name = "fidl_decl_persist_src",
+    testonly = True,
+    srcs = [
+        "//sdk/fidl/fuchsia.component.decl",
+        "//sdk/fidl/fuchsia.data",
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.unknown",
+        "//sdk/fidl/fuchsia.url",
+    ],
+    outs = ["fidl_decl_persist.rs"],
+    cmd = " ".join([
+        "$(execpath :crate_test_bin)",
+        "--render-decl-persist-deny-warnings",
+        "$(execpath //sdk/fidl/fuchsia.component.decl)",
+        "$(execpath //sdk/fidl/fuchsia.data)",
+        "$(execpath //sdk/fidl/fuchsia.io)",
+        "$(execpath //sdk/fidl/fuchsia.unknown)",
+        "$(execpath //sdk/fidl/fuchsia.url)",
+        "$@",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":crate_test_bin"],
+)
+
+genrule(
+    name = "fidl_ui_activity_unified_src",
+    testonly = True,
+    srcs = [
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.scheduler",
+        "//sdk/fidl/fuchsia.ui.activity",
+        "//sdk/fidl/fuchsia.unknown",
+    ],
+    outs = ["fidl_ui_activity.rs"],
+    cmd = " ".join([
+        "$(execpath :crate_test_bin)",
+        "--check-real-result-aliases-and-render-ui-activity",
+        "$(execpath //sdk/fidl/fuchsia.scheduler)",
+        "$(execpath //sdk/fidl/fuchsia.io)",
+        "$(execpath //sdk/fidl/fuchsia.unknown)",
+        "$(execpath //sdk/fidl/fuchsia.ui.activity)",
+        "$@",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":crate_test_bin"],
+)
+
+_UNIFIED_VX_DEPS = [
+    "//sdk/vx/curry:curry_abi",
+    "//sdk/vx/vx_fidl",
+    "//sdk/vx/vx_fidl:vx_fidl_async_client",
+    "//sdk/vx/vx_fidl:vx_fidl_codec",
+    "//sdk/vx/vx_fidl_wire",
+    "//sdk/vx/vx_fidl_wire:vx_fidl_persist",
+    "//sdk/vx/vx_fidl_wire:vx_fidl_walk",
+    "//sdk/vx/vx_types",
+    "//sdk/vx/vx_zx",
+]
+
+vx_rust_library(
+    name = "fidl_echo_rlib",
+    testonly = True,
+    srcs = [":fidl_echo_unified_src"],
+    crate_name = "fidl_echo",
+    crate_root = ":fidl_echo_unified_src",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = _UNIFIED_VX_DEPS,
+)
+
+vx_rust_library(
+    name = "fidl_sample_unified_rlib",
+    testonly = True,
+    srcs = [":fidl_sample_unified_src"],
+    crate_name = "fidl_sample_unified",
+    crate_root = ":fidl_sample_unified_src",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = _UNIFIED_VX_DEPS,
+)
+
+vx_rust_library(
+    name = "fidl_decl_persist_rlib",
+    testonly = True,
+    srcs = [":fidl_decl_persist_src"],
+    crate_name = "fidl_decl_persist",
+    crate_root = ":fidl_decl_persist_src",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = _UNIFIED_VX_DEPS,
+)
+
+vx_rust_library(
+    name = "fidl_ui_activity_rlib",
+    testonly = True,
+    srcs = [":fidl_ui_activity_unified_src"],
+    crate_name = "fidl_ui_activity",
+    crate_root = ":fidl_ui_activity_unified_src",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = _UNIFIED_VX_DEPS,
+)
+
+rustc_test(
+    name = "crate_host_compile_test_bin",
+    srcs = ["crate_host_compile_test.rs"],
+    crate_root = "crate_host_compile_test.rs",
+    edition = "2024",
+    rustc_flags = ["-Aunused_crate_dependencies"],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _UNIFIED_VX_DEPS + [
+        ":fidl_decl_persist_rlib",
+        ":fidl_echo_rlib",
+        ":fidl_sample_unified_rlib",
+        ":fidl_ui_activity_rlib",
+    ],
+)
+
+host_test(
+    name = "crate_host_compile_test",
+    binary = ":crate_host_compile_test_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

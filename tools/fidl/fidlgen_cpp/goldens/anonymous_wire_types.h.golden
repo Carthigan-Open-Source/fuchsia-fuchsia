@@ -46,15 +46,27 @@ struct SomeProtocolSomeMethodRequest;
 
 struct SomeProtocolSomeMethodResponse;
 
+struct StructWithOptionalInlineUnion;
+
 class FunctionApplication;
 
 class TableMember;
+
+class LeafTable;
+
+class SomeProtocolDeeplyNestedRequest;
 
 class Expression;
 
 class UnionMember;
 
 class SomeProtocolSomeMethodResult;
+
+class InnerChoice;
+
+class OuterChoice;
+
+class OptUnion;
 
 struct TableData {
   uint8_t data = {};
@@ -65,6 +77,7 @@ struct SomeProtocolSomeMethodResponse {
 
   ::test_anonymous::wire::BitsMember bits_member = {};
 };
+
 }  // namespace wire
 }  // namespace test_anonymous
 
@@ -468,6 +481,321 @@ class ::fidl::WireTableExternalBuilder<::test_anonymous::wire::TableMember> fina
   using Base::Base;
   WireTableExternalBuilder(::fidl::WireTableFrame<::test_anonymous::wire::TableMember>* frame);
 };
+
+template <>
+class ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>;
+template <>
+class ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>;
+
+template <>
+struct ::fidl::WireTableFrame<::test_anonymous::wire::LeafTable> final {
+ public:
+  WireTableFrame() = default;
+  // In its intended usage, WireTableFrame will be referenced by an ObjectView.
+  // If the ObjectView is assigned before a move or copy, then it will reference
+  // the old invalid object. Because this is unsafe, copies are disallowed and
+  // moves are only allowed by friend classes that operate safely.
+  WireTableFrame(const WireTableFrame&) = delete;
+  WireTableFrame& operator=(const WireTableFrame&) = delete;
+
+ private:
+  WireTableFrame(WireTableFrame&&) noexcept = default;
+  WireTableFrame& operator=(WireTableFrame&&) noexcept = default;
+
+  bool HasUnknownData() const;
+  uint64_t ComputeMaxOrdinal() const;
+  ::fidl::Envelope<uint32_t> val_;
+
+  friend class ::test_anonymous::wire::LeafTable;
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>>;
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>>;
+};
+
+namespace test_anonymous {
+namespace wire {
+
+class LeafTable {
+ public:
+  LeafTable() = default;
+  LeafTable(const LeafTable& other) noexcept = default;
+  LeafTable& operator=(const LeafTable& other) noexcept = default;
+  LeafTable(LeafTable&& other) noexcept = default;
+  LeafTable& operator=(LeafTable&& other) noexcept = default;
+
+  ~LeafTable() = default;
+
+  // Returns whether no field is set.
+  bool IsEmpty() const;
+
+  // Returns whether the table references unknown fields.
+  bool HasUnknownData() const;
+
+  // Return a builder that by defaults allocates of an arena.
+  static ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable> Builder(::fidl::AnyArena& arena);
+
+  // Return a builder that relies on explicitly allocating |fidl::ObjectView|s.
+  static ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable> ExternalBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>> frame);
+
+  [[nodiscard]] uint32_t& val() const;
+  [[nodiscard]] bool has_val() const;
+#if defined(FIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES) || false
+ public:
+#else   // !defined(FIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES)
+ private:
+#endif  // FIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES
+
+  LeafTable& set_val(uint32_t elem);
+
+  LeafTable& clear_val();
+
+  explicit LeafTable(::fidl::AnyArena& allocator);
+  // This constructor allows a user controlled allocation (not using a Arena).
+  // It should only be used when performance is key.
+  // As soon as the frame is given to the table, it must not be used directly or for another table.
+  explicit LeafTable(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>&& frame);
+
+  void Allocate(::fidl::AnyArena& allocator);
+  void Init(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>&& frame_ptr);
+
+ private:
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>>;
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>>;
+
+  uint64_t max_ordinal_ = 0;
+  ::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>> frame_ptr_;
+};
+}  // namespace wire
+}  // namespace test_anonymous
+
+template <typename BuilderImpl>
+class ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl> {
+ protected:
+  // |Wrapper_Ignore_Me_| wraps a |fidl::ObjectView<T>| and reduces its
+  // priority in overload resolution. When the user writes `{}` as the
+  // setter argument, that would default construct the field instead of
+  // constructing a NULL object view.
+  template <typename U>
+  struct Wrapper_Ignore_Me_ {
+    Wrapper_Ignore_Me_(U v) : value(v) {}
+    U value;
+  };
+
+ public:
+  // Build and return the table. The builder should not be used after this.
+  ::test_anonymous::wire::LeafTable Build();
+  [[nodiscard]] bool has_val() const;
+
+  // Clears the val field.
+  //
+  // This method should be used sparingly, such as only during tests, as it has
+  // O(number_of_fields) complexity.
+  void clear_val();
+
+  // Getter for val.
+  //
+
+  [[nodiscard]] uint32_t& val() const;
+
+  // Setter for val.
+  //
+
+  BuilderImpl& val(uint32_t elem);
+
+ protected:
+  WireTableBaseBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>&& frame);
+
+ private:
+  ::test_anonymous::wire::LeafTable table_;
+};
+
+template <>
+class ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable> final : public ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>> {
+  using Base = ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>>;
+
+ public:
+ private:
+  friend class ::test_anonymous::wire::LeafTable;
+  WireTableBuilder(::fidl::AnyArena& arena);
+
+  [[maybe_unused]] std::reference_wrapper<::fidl::AnyArena> arena_;
+};
+
+template <>
+class ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable> final : public ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>> {
+  using Base = ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>>;
+
+ private:
+  friend class ::test_anonymous::wire::LeafTable;
+  using Base::Base;
+  WireTableExternalBuilder(::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>* frame);
+};
+
+template <>
+class ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>;
+template <>
+class ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>;
+
+template <>
+struct ::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> final {
+ public:
+  WireTableFrame() = default;
+  // In its intended usage, WireTableFrame will be referenced by an ObjectView.
+  // If the ObjectView is assigned before a move or copy, then it will reference
+  // the old invalid object. Because this is unsafe, copies are disallowed and
+  // moves are only allowed by friend classes that operate safely.
+  WireTableFrame(const WireTableFrame&) = delete;
+  WireTableFrame& operator=(const WireTableFrame&) = delete;
+
+ private:
+  WireTableFrame(WireTableFrame&&) noexcept = default;
+  WireTableFrame& operator=(WireTableFrame&&) noexcept = default;
+
+  bool HasUnknownData() const;
+  uint64_t ComputeMaxOrdinal() const;
+  ::fidl::Envelope<::test_anonymous::wire::OuterChoice> outer_;
+
+  friend class ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest;
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+};
+
+namespace test_anonymous {
+namespace wire {
+
+class SomeProtocolDeeplyNestedRequest {
+ public:
+  using Outer = test_anonymous::wire::OuterChoice;
+  SomeProtocolDeeplyNestedRequest() = default;
+  SomeProtocolDeeplyNestedRequest(const SomeProtocolDeeplyNestedRequest& other) noexcept = default;
+  SomeProtocolDeeplyNestedRequest& operator=(const SomeProtocolDeeplyNestedRequest& other) noexcept = default;
+  SomeProtocolDeeplyNestedRequest(SomeProtocolDeeplyNestedRequest&& other) noexcept = default;
+  SomeProtocolDeeplyNestedRequest& operator=(SomeProtocolDeeplyNestedRequest&& other) noexcept = default;
+
+  ~SomeProtocolDeeplyNestedRequest() = default;
+
+  // Returns whether no field is set.
+  bool IsEmpty() const;
+
+  // Returns whether the table references unknown fields.
+  bool HasUnknownData() const;
+
+  // Return a builder that by defaults allocates of an arena.
+  static ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> Builder(::fidl::AnyArena& arena);
+
+  // Return a builder that relies on explicitly allocating |fidl::ObjectView|s.
+  static ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> ExternalBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>> frame);
+
+  [[nodiscard]] ::test_anonymous::wire::OuterChoice& outer() const;
+  [[nodiscard]] bool has_outer() const;
+#if defined(FIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES) || false
+ public:
+#else   // !defined(FIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES)
+ private:
+#endif  // FIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES
+
+  SomeProtocolDeeplyNestedRequest& set_outer(::fidl::ObjectView<::test_anonymous::wire::OuterChoice> elem);
+  SomeProtocolDeeplyNestedRequest& set_outer(std::nullptr_t);
+  template <typename... Args>
+  SomeProtocolDeeplyNestedRequest& set_outer(::fidl::AnyArena& allocator, Args&&... args) {
+    return set_outer(
+        ::fidl::ObjectView<::test_anonymous::wire::OuterChoice>(allocator, std::forward<Args>(args)...));
+  }
+
+  SomeProtocolDeeplyNestedRequest& clear_outer();
+
+  explicit SomeProtocolDeeplyNestedRequest(::fidl::AnyArena& allocator);
+  // This constructor allows a user controlled allocation (not using a Arena).
+  // It should only be used when performance is key.
+  // As soon as the frame is given to the table, it must not be used directly or for another table.
+  explicit SomeProtocolDeeplyNestedRequest(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>&& frame);
+
+  void Allocate(::fidl::AnyArena& allocator);
+  void Init(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>&& frame_ptr);
+
+ private:
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+  friend ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+
+  uint64_t max_ordinal_ = 0;
+  ::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>> frame_ptr_;
+};
+}  // namespace wire
+}  // namespace test_anonymous
+
+template <typename BuilderImpl>
+class ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl> {
+ protected:
+  // |Wrapper_Ignore_Me_| wraps a |fidl::ObjectView<T>| and reduces its
+  // priority in overload resolution. When the user writes `{}` as the
+  // setter argument, that would default construct the field instead of
+  // constructing a NULL object view.
+  template <typename U>
+  struct Wrapper_Ignore_Me_ {
+    Wrapper_Ignore_Me_(U v) : value(v) {}
+    U value;
+  };
+
+ public:
+  // Build and return the table. The builder should not be used after this.
+  ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest Build();
+  [[nodiscard]] bool has_outer() const;
+
+  // Clears the outer field.
+  //
+  // This method should be used sparingly, such as only during tests, as it has
+  // O(number_of_fields) complexity.
+  void clear_outer();
+
+  // Getter for outer.
+  //
+
+  [[nodiscard]] ::test_anonymous::wire::OuterChoice& outer() const;
+
+  // Setter for outer.
+  //
+
+  BuilderImpl& outer(Wrapper_Ignore_Me_<::fidl::ObjectView<::test_anonymous::wire::OuterChoice>> elem);
+
+ protected:
+  WireTableBaseBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>&& frame);
+
+ private:
+  ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest table_;
+};
+
+template <>
+class ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> final : public ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>> {
+  using Base = ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+
+ public:
+  using Base::outer;
+
+  template <
+      typename First = ::test_anonymous::wire::OuterChoice,
+      typename... Args,
+      std::enable_if_t<!std::is_same_v<cpp20::remove_cvref_t<First>, fidl::ObjectView<::test_anonymous::wire::OuterChoice>>, int> = 0>
+  ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>& outer(First&& first, Args&&... args_) {
+    fidl::ObjectView<::test_anonymous::wire::OuterChoice> view_(arena_.get(), std::forward<First>(first), std::forward<Args>(args_)...);
+    outer(Base::Wrapper_Ignore_Me_<fidl::ObjectView<::test_anonymous::wire::OuterChoice>>(view_));
+    return *this;
+  }
+
+ private:
+  friend class ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest;
+  WireTableBuilder(::fidl::AnyArena& arena);
+
+  [[maybe_unused]] std::reference_wrapper<::fidl::AnyArena> arena_;
+};
+
+template <>
+class ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> final : public ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>> {
+  using Base = ::fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+
+ private:
+  friend class ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest;
+  using Base::Base;
+  WireTableExternalBuilder(::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>* frame);
+};
 namespace test_anonymous {
 namespace wire {
 
@@ -644,6 +972,157 @@ class SomeProtocolSomeMethodResult {
   ::fidl::UntypedEnvelope envelope_;
 };
 
+class InnerChoice {
+ public:
+  using Leaf = test_anonymous::wire::LeafTable;
+
+  InnerChoice();
+
+  InnerChoice(const InnerChoice&) = default;
+  InnerChoice& operator=(const InnerChoice&) = default;
+  InnerChoice(InnerChoice&&) = default;
+  InnerChoice& operator=(InnerChoice&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kLeaf = 1,  // 0x1
+    _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
+  };
+  bool IsUnknown() const {
+    return Which() == ::test_anonymous::wire::InnerChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+
+  bool has_invalid_tag() const;
+
+  bool is_leaf() const;
+
+  static InnerChoice WithLeaf(::fidl::ObjectView<::test_anonymous::wire::LeafTable> val);
+
+  template <typename... Args>
+  static InnerChoice WithLeaf(::fidl::AnyArena& allocator, Args&&... args) {
+    return WithLeaf(::fidl::ObjectView<::test_anonymous::wire::LeafTable>(allocator,
+                                                                          std::forward<Args>(args)...));
+  }
+
+  ::test_anonymous::wire::LeafTable& leaf();
+
+  const ::test_anonymous::wire::LeafTable& leaf() const;
+
+  ::test_anonymous::wire::InnerChoice::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kLeaf = 1,  // 0x1
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_anonymous::wire::InnerChoice::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
+class OuterChoice {
+ public:
+  using Inner = test_anonymous::wire::InnerChoice;
+
+  OuterChoice();
+
+  OuterChoice(const OuterChoice&) = default;
+  OuterChoice& operator=(const OuterChoice&) = default;
+  OuterChoice(OuterChoice&&) = default;
+  OuterChoice& operator=(OuterChoice&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kInner = 1,  // 0x1
+    _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
+  };
+  bool IsUnknown() const {
+    return Which() == ::test_anonymous::wire::OuterChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+
+  bool has_invalid_tag() const;
+
+  bool is_inner() const;
+
+  static OuterChoice WithInner(::fidl::ObjectView<::test_anonymous::wire::InnerChoice> val);
+
+  template <typename... Args>
+  static OuterChoice WithInner(::fidl::AnyArena& allocator, Args&&... args) {
+    return WithInner(::fidl::ObjectView<::test_anonymous::wire::InnerChoice>(allocator,
+                                                                             std::forward<Args>(args)...));
+  }
+
+  ::test_anonymous::wire::InnerChoice& inner();
+
+  const ::test_anonymous::wire::InnerChoice& inner() const;
+
+  ::test_anonymous::wire::OuterChoice::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kInner = 1,  // 0x1
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_anonymous::wire::OuterChoice::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
+class OptUnion {
+ public:
+  OptUnion();
+
+  OptUnion(const OptUnion&) = default;
+  OptUnion& operator=(const OptUnion&) = default;
+  OptUnion(OptUnion&&) = default;
+  OptUnion& operator=(OptUnion&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kA = 1,  // 0x1
+    kB = 2,  // 0x2
+  };
+
+  bool has_invalid_tag() const;
+
+  bool is_a() const;
+
+  static OptUnion WithA(uint32_t val);
+
+  uint32_t& a();
+
+  const uint32_t& a() const;
+
+  bool is_b() const;
+
+  static OptUnion WithB(::fidl::ObjectView<::fidl::StringView> val);
+
+  template <typename... Args>
+  static OptUnion WithB(::fidl::AnyArena& allocator, Args&&... args) {
+    return WithB(::fidl::ObjectView<::fidl::StringView>(allocator,
+                                                        std::forward<Args>(args)...));
+  }
+
+  ::fidl::StringView& b();
+
+  const ::fidl::StringView& b() const;
+
+  ::test_anonymous::wire::OptUnion::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kA = 1,  // 0x1
+    kB = 2,  // 0x2
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_anonymous::wire::OptUnion::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
 struct OverrideTest {
   using Op = test_anonymous::wire::Op;
 
@@ -661,6 +1140,12 @@ struct SomeProtocolSomeMethodRequest {
   ::test_anonymous::wire::UnionMember union_member = {};
 
   ::test_anonymous::wire::TableMember table_member = {};
+};
+
+struct StructWithOptionalInlineUnion {
+  using OptUnion = test_anonymous::wire::OptUnion;
+
+  ::fidl::WireOptional<::test_anonymous::wire::OptUnion> opt_union = {};
 };
 
 }  // namespace wire
@@ -830,6 +1315,38 @@ struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSo
 };
 
 template <>
+struct TypeTraits<::test_anonymous::wire::StructWithOptionalInlineUnion> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 2;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_anonymous::wire::StructWithOptionalInlineUnion> : public std::true_type {};
+template <>
+struct IsWire<::test_anonymous::wire::StructWithOptionalInlineUnion> : public std::true_type {};
+template <>
+struct IsStruct<::test_anonymous::wire::StructWithOptionalInlineUnion> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::WireOptional<::test_anonymous::wire::OptUnion>, fidl::internal::WireCodingConstraintUnion<true>, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_anonymous::wire::StructWithOptionalInlineUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_anonymous::wire::StructWithOptionalInlineUnion* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
 struct TypeTraits<::test_anonymous::wire::FunctionApplication> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 4294967295;
@@ -884,6 +1401,64 @@ struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::TableMember, :
   static constexpr bool kIsMemcpyCompatible = false;
 
   static void Encode(internal::WireEncoder* encoder, ::test_anonymous::wire::TableMember* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_anonymous::wire::LeafTable> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 2;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 8;
+  static constexpr bool kHasFlexibleEnvelope = true;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_anonymous::wire::LeafTable> : public std::true_type {};
+template <>
+struct IsWire<::test_anonymous::wire::LeafTable> : public std::true_type {};
+template <>
+struct IsTable<::test_anonymous::wire::LeafTable> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : ::fidl::internal::WireTableCodingTraitsBase<IsRecursive> {
+  using Base = ::fidl::internal::WireTableCodingTraitsBase<IsRecursive>;
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_anonymous::wire::LeafTable* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 6;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 64;
+  static constexpr bool kHasFlexibleEnvelope = true;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> : public std::true_type {};
+template <>
+struct IsWire<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> : public std::true_type {};
+template <>
+struct IsTable<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : ::fidl::internal::WireTableCodingTraitsBase<IsRecursive> {
+  using Base = ::fidl::internal::WireTableCodingTraitsBase<IsRecursive>;
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
   static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };
 
@@ -985,6 +1560,105 @@ struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSo
 template <bool IsRecursive>
 struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSomeMethodResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
     : public ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSomeMethodResult, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_anonymous::wire::InnerChoice> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 3;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 24;
+  static constexpr bool kHasFlexibleEnvelope = true;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_anonymous::wire::InnerChoice> : public std::true_type {};
+template <>
+struct IsWire<::test_anonymous::wire::InnerChoice> : public std::true_type {};
+template <>
+struct IsUnion<::test_anonymous::wire::InnerChoice> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_anonymous::wire::InnerChoice* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_anonymous::wire::OuterChoice> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 4;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 40;
+  static constexpr bool kHasFlexibleEnvelope = true;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_anonymous::wire::OuterChoice> : public std::true_type {};
+template <>
+struct IsWire<::test_anonymous::wire::OuterChoice> : public std::true_type {};
+template <>
+struct IsUnion<::test_anonymous::wire::OuterChoice> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_anonymous::wire::OuterChoice* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_anonymous::wire::OptUnion> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 2;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_anonymous::wire::OptUnion> : public std::true_type {};
+template <>
+struct IsWire<::test_anonymous::wire::OptUnion> : public std::true_type {};
+template <>
+struct IsUnion<::test_anonymous::wire::OptUnion> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_anonymous::wire::OptUnion* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
 
 #pragma clang diagnostic pop
 

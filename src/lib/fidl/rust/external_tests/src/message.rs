@@ -5,12 +5,12 @@
 //! This file tests FIDL's transaction message encoding/decoding API.
 
 use fidl_message::{
-    decode_message, decode_response_flexible, decode_response_flexible_result,
-    decode_response_strict_result, decode_transaction_header, encode_message,
-    encode_response_flexible, encode_response_flexible_unknown, encode_response_result,
-    DynamicFlags, MaybeUnknown, TransactionHeader,
+    DynamicFlags, MaybeUnknown, TransactionHeader, decode_message, decode_response_flexible,
+    decode_response_flexible_result, decode_response_strict_result, decode_transaction_header,
+    encode_message, encode_response_flexible, encode_response_flexible_unknown,
+    encode_response_result,
 };
-use fidl_test_external::{Coordinate, ValueRecord};
+use fidl_test_external_common::{Coordinate, ValueRecord};
 
 #[test]
 fn encode_decode_message_empty() {

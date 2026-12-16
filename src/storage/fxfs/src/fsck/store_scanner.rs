@@ -14,8 +14,8 @@ use crate::object_store::object_record::EncryptedCasefoldChild;
 use crate::object_store::{
     AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, ExtendedAttributeValue, Extent,
     ExtentMode, ExtentValue, FSCRYPT_KEY_ID, FsverityMetadata, MAX_INLINE_SYMLINK_SIZE,
-    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectValue, ProjectId,
-    ProjectProperty, RootDigest, VOLUME_DATA_KEY_ID,
+    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectValue,
+    PosixAttributes, PosixOwner, ProjectId, ProjectProperty, RootDigest, VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
 use anyhow::{Error, bail};
@@ -54,6 +54,8 @@ struct ScannedAttributes {
     stored_allocated_size: u64,
     // The project ID assigned to this object, if any.
     project_id: Option<ProjectId>,
+    // The POSIX attributes assigned to this object, if any.
+    posix_attributes: Option<PosixAttributes>,
     // The allocated size of the object (computed by summing up the extents for the file).
     observed_allocated_size: u64,
     // The object is in the graveyard which means extents beyond the end of the file are allowed.
@@ -311,6 +313,7 @@ struct ScannedStore<'a> {
     /// Wrapping key IDs whose `Crypt::unwrap_key` returned `UNAVAILABLE` during this scan,
     /// avoiding redundant unwrap attempts across directories sharing an unloaded key.
     unavailable_wrapping_keys: HashSet<WrappingKeyId>,
+    posix_owner_usages: UsageTracker<PosixOwner>,
 }
 
 struct CurrentObject {
@@ -342,6 +345,7 @@ impl<'a> ScannedStore<'a> {
             project_usages: UsageTracker::new(),
             casefold_dir_cipher: None,
             unavailable_wrapping_keys: HashSet::default(),
+            posix_owner_usages: UsageTracker::new(),
         }
     }
 
@@ -390,6 +394,7 @@ impl<'a> ScannedStore<'a> {
                                     tombstoned_attributes: Vec::new(),
                                     stored_allocated_size: *legacy_allocated_size,
                                     project_id: attributes.project_id,
+                                    posix_attributes: attributes.posix_attributes,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -429,6 +434,7 @@ impl<'a> ScannedStore<'a> {
                                     tombstoned_attributes: Vec::new(),
                                     stored_allocated_size: *legacy_allocated_size,
                                     project_id: attributes.project_id,
+                                    posix_attributes: attributes.posix_attributes,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -444,6 +450,18 @@ impl<'a> ScannedStore<'a> {
                             self.fsck.error(FsckError::ProjectOnGraveyard(
                                 self.store_id,
                                 project_id,
+                                key.object_id,
+                            ))?;
+                        }
+                        if let Some(posix_attributes) = attributes.posix_attributes {
+                            self.fsck.error(FsckError::PosixOwnerOnGraveyard(
+                                self.store_id,
+                                PosixOwner::User(posix_attributes.uid),
+                                key.object_id,
+                            ))?;
+                            self.fsck.error(FsckError::PosixOwnerOnGraveyard(
+                                self.store_id,
+                                PosixOwner::Group(posix_attributes.gid),
                                 key.object_id,
                             ))?;
                         }
@@ -476,6 +494,7 @@ impl<'a> ScannedStore<'a> {
                                     tombstoned_attributes: Vec::new(),
                                     stored_allocated_size: *legacy_allocated_size,
                                     project_id: attributes.project_id,
+                                    posix_attributes: attributes.posix_attributes,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -512,6 +531,7 @@ impl<'a> ScannedStore<'a> {
                                     tombstoned_attributes: Vec::new(),
                                     stored_allocated_size: *legacy_allocated_size,
                                     project_id: attributes.project_id,
+                                    posix_attributes: attributes.posix_attributes,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -542,6 +562,7 @@ impl<'a> ScannedStore<'a> {
                                     tombstoned_attributes: Vec::new(),
                                     stored_allocated_size: *legacy_allocated_size,
                                     project_id: attributes.project_id,
+                                    posix_attributes: attributes.posix_attributes,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -628,6 +649,14 @@ impl<'a> ScannedStore<'a> {
                                 }
                             }
                         }
+                    } else if matches!(
+                        self.objects.get(&key.object_id),
+                        Some(ScannedObject::Tombstone)
+                    ) {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
+                            self.store_id,
+                            key.object_id,
+                        ))?;
                     } else {
                         self.fsck
                             .warning(FsckWarning::OrphanedKeys(self.store_id, key.object_id))?;
@@ -894,38 +923,31 @@ impl<'a> ScannedStore<'a> {
             }
             ObjectKeyData::ExtendedAttribute { .. } => match value {
                 ObjectValue::None => {}
-                ObjectValue::ExtendedAttribute(ExtendedAttributeValue::Inline(_)) => {
-                    if self.objects.get(&key.object_id).is_none() {
+                ObjectValue::ExtendedAttribute(xattr) => match self.objects.get_mut(&key.object_id)
+                {
+                    Some(
+                        ScannedObject::File(ScannedFile { attributes, .. })
+                        | ScannedObject::Directory(ScannedDir { attributes, .. })
+                        | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
+                    ) => {
+                        if let ExtendedAttributeValue::AttributeId(id) = xattr {
+                            attributes.extended_attributes.push(*id);
+                        }
+                    }
+                    Some(ScannedObject::Graveyard) => { /* NOP */ }
+                    Some(ScannedObject::Tombstone) => {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
+                            self.store_id,
+                            key.object_id,
+                        ))?;
+                    }
+                    None => {
                         self.fsck.warning(FsckWarning::OrphanedExtendedAttributeRecord(
                             self.store_id,
                             key.object_id,
                         ))?;
                     }
-                }
-                ObjectValue::ExtendedAttribute(ExtendedAttributeValue::AttributeId(id)) => {
-                    match self.objects.get_mut(&key.object_id) {
-                        Some(
-                            ScannedObject::File(ScannedFile { attributes, .. })
-                            | ScannedObject::Directory(ScannedDir { attributes, .. })
-                            | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
-                        ) => {
-                            attributes.extended_attributes.push(*id);
-                        }
-                        Some(ScannedObject::Graveyard) => { /* NOP */ }
-                        Some(ScannedObject::Tombstone) => {
-                            self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                self.store_id,
-                                key.object_id,
-                            ))?;
-                        }
-                        None => {
-                            self.fsck.warning(FsckWarning::OrphanedExtendedAttributeRecord(
-                                self.store_id,
-                                key.object_id,
-                            ))?;
-                        }
-                    }
-                }
+                },
                 _ => {
                     self.fsck.error(FsckError::MalformedObjectRecord(
                         self.store_id,
@@ -984,17 +1006,16 @@ impl<'a> ScannedStore<'a> {
                         owner,
                     ))?;
                 }
-                match value {
-                    ObjectValue::None | ObjectValue::BytesAndNodes(..) => {}
-                    _ => {
-                        // TODO(https://fxbug.dev/562121082): Add full fsck analysis for user/group
-                        // quota.
-                        self.fsck.error(FsckError::MalformedObjectRecord(
-                            self.store_id,
-                            key.into(),
-                            value.into(),
-                        ))?;
-                    }
+                if !self.posix_owner_usages.record_stored(
+                    self.root_dir_id == key.object_id,
+                    owner,
+                    value,
+                ) {
+                    self.fsck.error(FsckError::MalformedObjectRecord(
+                        self.store_id,
+                        key.into(),
+                        value.into(),
+                    ))?;
                 }
             }
         }
@@ -1817,7 +1838,18 @@ pub(super) async fn scan_store(
                 attributes.stored_allocated_size,
             );
         }
-        // TODO(https://fxbug.dev/562121082): Accumulate Owner (user/group) usage here.
+        if let Some(posix_attributes) = attributes.posix_attributes {
+            scanned.posix_owner_usages.add_node(
+                PosixOwner::User(posix_attributes.uid),
+                object_id,
+                attributes.stored_allocated_size,
+            );
+            scanned.posix_owner_usages.add_node(
+                PosixOwner::Group(posix_attributes.gid),
+                object_id,
+                attributes.stored_allocated_size,
+            );
+        }
     }
 
     scanned.project_usages.verify(
@@ -1830,7 +1862,15 @@ pub(super) async fn scan_store(
         },
     )?;
 
-    // TODO(https://fxbug.dev/562121082): Verify Owner (user/group) usage here.
+    scanned.posix_owner_usages.verify(
+        fsck,
+        |owner, stored, actual| {
+            FsckWarning::PosixOwnerUsageInconsistent(store_id, owner, stored, actual)
+        },
+        |owner, object_id, size| {
+            FsckWarning::PosixOwnerUsageOverflow(store_id, owner, object_id, size)
+        },
+    )?;
 
     // Add a reference for files in the graveyard (which acts as the file's parent until it is
     // purged, leaving only the Object record in the original store and no links to the file).

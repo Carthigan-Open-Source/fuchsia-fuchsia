@@ -16,6 +16,16 @@ void fidl::internal::NaturalCodingTraits<::test_versions::Bits, ::fidl::internal
   *value = *decoder->template GetPtr<::test_versions::Bits>(offset);
 }
 
+void fidl::internal::NaturalCodingTraits<::test_versions::ReplacementEnum, ::fidl::internal::NaturalCodingConstraintEmpty>::Encode(
+    fidl::internal::NaturalEncoder* encoder, ::test_versions::ReplacementEnum* value, size_t offset, size_t recursion_depth) {
+  *encoder->template GetPtr<::test_versions::ReplacementEnum>(offset) = *value;
+}
+
+void fidl::internal::NaturalCodingTraits<::test_versions::ReplacementEnum, ::fidl::internal::NaturalCodingConstraintEmpty>::Decode(
+    fidl::internal::NaturalDecoder* decoder, ::test_versions::ReplacementEnum* value, size_t offset, size_t recursion_depth) {
+  *value = *decoder->template GetPtr<::test_versions::ReplacementEnum>(offset);
+}
+
 void fidl::internal::NaturalCodingTraits<::test_versions::Enum, ::fidl::internal::NaturalCodingConstraintEmpty>::Encode(
     fidl::internal::NaturalEncoder* encoder, ::test_versions::Enum* value, size_t offset, size_t recursion_depth) {
   *encoder->template GetPtr<::test_versions::Enum>(offset) = *value;
@@ -54,7 +64,7 @@ uint32_t& ::test_versions::Struct::x() {
 ::test_versions::Table::Table(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : Table(Storage_{}) {}
 
 bool test_versions::Table::IsEmpty() const {
-  return !(storage_.x.has_value());
+  return !(storage_.x.has_value() || storage_.replaced_field.has_value());
 }
 const std::optional<uint32_t>& test_versions::Table::x() const {
   return storage_.x;
@@ -66,6 +76,18 @@ const std::optional<uint32_t>& test_versions::Table::x() const {
 
 ::test_versions::Table& test_versions::Table::x(std::optional<uint32_t> value) {
   storage_.x = std::move(value);
+  return *this;
+}
+const std::optional<uint64_t>& test_versions::Table::replaced_field() const {
+  return storage_.replaced_field;
+}
+
+::std::optional<uint64_t>& test_versions::Table::replaced_field() {
+  return storage_.replaced_field;
+}
+
+::test_versions::Table& test_versions::Table::replaced_field(std::optional<uint64_t> value) {
+  storage_.replaced_field = std::move(value);
   return *this;
 }
 
@@ -93,6 +115,8 @@ size_t test_versions::Union::TagToIndex(::fidl::internal::NaturalDecoder* decode
   switch (tag) {
     case ::test_versions::Union::Tag::kX:
       return 1;
+    case ::test_versions::Union::Tag::kRenamedY:
+      return 2;
     default: {
       return 0;
     }
@@ -103,6 +127,8 @@ std::optional<::test_versions::Union::Tag> test_versions::Union::IndexToTag(size
   switch (index) {
     case 1:
       return ::test_versions::Union::Tag::kX;
+    case 2:
+      return ::test_versions::Union::Tag::kRenamedY;
     default:
       return ::test_versions::Union::Tag::_do_not_handle_this__write_a_default_case_instead;
   }
@@ -127,6 +153,24 @@ const ::fidl::internal::UnionMemberView<1, ::test_versions::Union::Storage_> tes
 
 ::test_versions::Union& test_versions::Union::x(uint32_t value) {
   storage_->emplace<1>(std::move(value));
+  return *this;
+}
+::test_versions::Union test_versions::Union::WithRenamedY(uint32_t val) {
+  return Union(std::make_shared<Storage_>(
+      std::in_place_index_t<2>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<2, ::test_versions::Union::Storage_> test_versions::Union::renamed_y() const {
+  return ::fidl::internal::UnionMemberView<2, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<2, ::test_versions::Union::Storage_> test_versions::Union::renamed_y() {
+  return ::fidl::internal::UnionMemberView<2, Storage_>(storage_);
+}
+
+::test_versions::Union& test_versions::Union::renamed_y(uint32_t value) {
+  storage_->emplace<2>(std::move(value));
   return *this;
 }
 

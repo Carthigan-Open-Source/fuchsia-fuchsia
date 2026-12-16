@@ -242,6 +242,14 @@ foreach(fs,
       # system GPT (b/579569526).
       iris_env,
     ]
+    if (fs == "fxblob") {
+      # Nelson and Sherlock smart display builders run on FVM, which does not
+      # support the Mapper protocol required for driver-paged Fxblob benchmarks.
+      excluded_environments += [
+        nelson_env,
+        sherlock_env,
+      ]
+    }
   }
 }
 

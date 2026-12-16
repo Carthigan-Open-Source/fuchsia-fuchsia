@@ -992,8 +992,8 @@ mod tests {
     use crate::fuchsia::pager::{PageInRange, PagerBacked};
     use crate::fuchsia::symlink::FxSymlink;
     use crate::fuchsia::testing::{
-        TestFixture, TestFixtureOptions, close_file_checked, open_dir_checked, open_file,
-        open_file_checked,
+        TestFixture, TestFixtureOptions, close_dir_checked, close_file_checked, open_dir_checked,
+        open_file, open_file_checked,
     };
     use crate::fuchsia::volume::READ_AHEAD_SIZE;
     use anyhow::format_err;
@@ -1011,7 +1011,7 @@ mod tests {
     use fxfs::object_store::transaction::{
         LockKey, Options, TRANSACTION_MAX_JOURNAL_USAGE, lock_keys,
     };
-    use fxfs::object_store::{Timestamp, journal};
+    use fxfs::object_store::{AttributeId, Timestamp, journal};
     use fxfs_crypto::WrappingKeyId;
     use rand::{RngExt as _, rng};
     use std::pin::pin;
@@ -6341,6 +6341,260 @@ mod tests {
             drop(unflushed_shrink_fx_file);
             close_file_checked(unflushed_shrink_file).await;
         }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fsverity_corrupt_merkle_lazy_load_and_unlink() {
+        const PAYLOAD_LEN: usize = 16384;
+        let (object_id, reused_device) = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+            let file = open_file_checked(
+                &root,
+                "foo",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+
+            let payload = vec![0x5Au8; PAYLOAD_LEN];
+            file::write(&file, &payload).await.expect("write failed");
+            file.enable_verity(&fio::VerificationOptions {
+                hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                salt: Some(vec![1, 2, 3, 4]),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .expect("enable_verity failed");
+
+            let (_, attrs) = file
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes failed");
+            let object_id = attrs.id.expect("id");
+            close_file_checked(file).await;
+
+            let cached = fixture
+                .volume()
+                .volume()
+                .cache()
+                .get_file(object_id)
+                .expect("cached FxFile missing");
+            let handle = cached.handle().uncached_handle();
+            let mut merkle =
+                handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().expect("merkle");
+            merkle[0] = merkle[0].wrapping_add(1);
+            handle
+                .write_attr(AttributeId::FSVERITY_MERKLE, &*merkle)
+                .await
+                .expect("corrupt write_attr failed");
+            drop(cached);
+
+            (object_id, fixture.close().await)
+        };
+
+        let fixture = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+
+        let file = open_file_checked(
+            &root,
+            "foo",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+
+        let (_, attrs) = file
+            .get_attributes(
+                fio::NodeAttributesQuery::VERITY_ENABLED
+                    | fio::NodeAttributesQuery::ABILITIES
+                    | fio::NodeAttributesQuery::CONTENT_SIZE,
+            )
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_attributes metadata failed");
+        assert_eq!(attrs.verity_enabled, Some(true));
+        assert!(!attrs.abilities.expect("abilities").contains(fio::Operations::WRITE_BYTES));
+        assert_eq!(attrs.content_size, Some(PAYLOAD_LEN as u64));
+
+        let err = file
+            .get_attributes(fio::NodeAttributesQuery::OPTIONS | fio::NodeAttributesQuery::ROOT_HASH)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect_err("get_attributes descriptor must fail on corrupt merkle");
+        assert_eq!(err, Status::IO_DATA_INTEGRITY);
+
+        let err = file
+            .read(fio::MAX_BUF)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect_err("read must fail on corrupt merkle");
+        assert_eq!(err, Status::IO_DATA_INTEGRITY);
+
+        close_file_checked(file).await;
+        fixture.volume().volume().clear_caches();
+        assert!(!fixture.volume().volume().cache().contains_key(object_id));
+        root.unlink("foo", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("unlink of corrupt verity file must succeed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fsverity_locked_fscrypt_file_lazy_load() {
+        let payload = vec![0x3Cu8; 16384];
+        let expected_options = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![7, 8, 9]),
+            ..Default::default()
+        };
+
+        let (expected_root, reused_device) = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+            let crypt = fixture.crypt().unwrap();
+
+            let encrypted_dir = open_dir_checked(
+                &root,
+                "encrypted_dir",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::Flags::PROTOCOL_DIRECTORY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                fio::Options::default(),
+            )
+            .await;
+            crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).unwrap();
+            encrypted_dir
+                .update_attributes(&fio::MutableNodeAttributes {
+                    encryption_policy: Some(fio::FscryptPolicy {
+                        key_identifier: WRAPPING_KEY_ID,
+                        flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("update_attributes wire call failed")
+                .map_err(Status::err_from_raw)
+                .expect("update_attributes failed");
+
+            let file = open_file_checked(
+                &encrypted_dir,
+                "foo",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            file::write(&file, &payload).await.expect("write failed");
+            file.enable_verity(&expected_options)
+                .await
+                .expect("FIDL call failed")
+                .expect("enable_verity failed");
+            let (_, attrs) = file
+                .get_attributes(fio::NodeAttributesQuery::ROOT_HASH)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes failed");
+            let expected_root = attrs.root_hash.expect("root_hash");
+
+            close_file_checked(file).await;
+            close_dir_checked(encrypted_dir).await;
+            (expected_root, fixture.close().await)
+        };
+
+        // Reopen with a fresh `CryptBase` (without `WRAPPING_KEY_ID`) and cold `NodeCache`.
+        let fixture = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+        let crypt = fixture.crypt().unwrap();
+
+        let encrypted_dir = open_dir_checked(
+            &root,
+            "encrypted_dir",
+            fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+            fio::Options::default(),
+        )
+        .await;
+        let entries = fuchsia_fs::directory::readdir(&encrypted_dir).await.expect("readdir failed");
+        assert_eq!(entries.len(), 1);
+        assert_ne!(entries[0].name, "foo");
+
+        let file = open_file_checked(
+            &encrypted_dir,
+            &entries[0].name,
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &fio::Options::default(),
+        )
+        .await;
+
+        let (_, attrs) = file
+            .get_attributes(
+                fio::NodeAttributesQuery::VERITY_ENABLED
+                    | fio::NodeAttributesQuery::ABILITIES
+                    | fio::NodeAttributesQuery::CONTENT_SIZE,
+            )
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_attributes metadata while locked failed");
+        assert_eq!(attrs.verity_enabled, Some(true));
+        assert!(!attrs.abilities.expect("abilities").contains(fio::Operations::WRITE_BYTES));
+        assert_eq!(attrs.content_size, Some(payload.len() as u64));
+
+        let err = file
+            .get_attributes(fio::NodeAttributesQuery::OPTIONS | fio::NodeAttributesQuery::ROOT_HASH)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect_err("get_attributes descriptor while locked must fail");
+        assert_eq!(err, Status::ACCESS_DENIED);
+
+        let err = file
+            .read_at(fio::MAX_BUF, 0)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect_err("read while locked must fail");
+        assert_eq!(err, Status::BAD_STATE);
+
+        // Unlock without reopening and read first so the pager path exercises lazy loading before
+        // `get_attributes(OPTIONS | ROOT_HASH)`.
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).unwrap();
+        assert_eq!(file::read(&file).await.expect("read after unlock failed"), payload);
+        let (_, attrs) = file
+            .get_attributes(fio::NodeAttributesQuery::OPTIONS | fio::NodeAttributesQuery::ROOT_HASH)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_attributes descriptor after unlock failed");
+        assert_eq!(attrs.options, Some(expected_options));
+        assert_eq!(attrs.root_hash, Some(expected_root));
+
+        close_file_checked(file).await;
+        close_dir_checked(encrypted_dir).await;
         fixture.close().await;
     }
 }

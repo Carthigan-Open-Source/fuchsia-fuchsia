@@ -214,3 +214,26 @@ if (is_fuchsia) {
     ]
   }
 }
+if (is_fuchsia) {
+  source_set("zxdump") {
+    sources = [ "zxdump.cc" ]
+    public = [ "zxdump.h" ]
+    deps = [
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback_data:constants",
+      "//src/developer/forensics/utils:errors",
+      "//src/developer/forensics/utils:vmo",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/feedback/*",
+    ]
+    public_deps = [
+      ":attachments",
+      "//sdk/lib/async",
+      "//sdk/lib/fit-promise",
+      "//sdk/lib/sys/cpp",
+      "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp",
+    ]
+  }
+}

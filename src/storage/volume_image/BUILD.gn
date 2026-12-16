@@ -93,22 +93,35 @@ fuchsia_unittest_component("storage-volume-image-adapter-test-component") {
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:tests migrate
 fuchsia_unittest_component("storage-volume-image-utils-test-component") {
-  deps = [ ":storage-volume-image-utils-test" ]
+  deps = [
+    ":storage-volume-image-utils-test",
+    "adapter:adapter-test-images",
+  ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-test-images, //src/storage/volume_image/adapter:adapter-tests, //src/storage/volume_image/ftl:integration-tests, //src/storage/volume_image/ftl:tests migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:integration-tests, //src/storage/volume_image/ftl:tests migrate
 fuchsia_test_package("storage-volume-image-tests") {
   test_components = [
     ":storage-volume-image-test-component",
-    ":storage-volume-image-adapter-test-component",
     ":storage-volume-image-integration-test-component",
     ":storage-volume-image-utils-test-component",
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-test-images, //src/storage/volume_image/adapter:adapter-tests migrate
+fuchsia_test_package("storage-volume-image-adapter-tests") {
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+  test_components = [ ":storage-volume-image-adapter-test-component" ]
+}
+
 group("tests") {
   testonly = true
   deps = [
+    ":storage-volume-image-adapter-tests",
     ":storage-volume-image-integration-test($host_toolchain)",
     ":storage-volume-image-test($host_toolchain)",
     ":storage-volume-image-tests",

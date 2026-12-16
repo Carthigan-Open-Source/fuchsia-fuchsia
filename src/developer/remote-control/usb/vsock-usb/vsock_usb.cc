@@ -137,6 +137,14 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
              KV("status", zx_status_get_string(status)));
     return zx::error(status);
   }
+  bulk_out_ep_.SetOnUnbind([this] {
+    bulk_out_endpoint_dead_ = true;
+    bulk_out_cancelled_ = true;
+    CheckUnconfigureComplete();
+    if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
+      ShutdownComplete();
+    }
+  });
 
   status = bulk_in_ep_.Init(std::move(bulk_in_endpoints->client), dispatcher());
   if (status != ZX_OK) {
@@ -144,17 +152,14 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
              KV("status", zx_status_get_string(status)));
     return zx::error(status);
   }
-
-  auto actual = bulk_in_ep_.AddRequests(kRequestPoolSize, kMtu);
-  if (actual != kRequestPoolSize) {
-    FDF_SLOG(ERROR, "Could not allocate all requests for IN endpoint",
-             KV("wanted", kRequestPoolSize), KV("got", actual));
-  }
-  actual = bulk_out_ep_.AddRequests(kRequestPoolSize, kMtu);
-  if (actual != kRequestPoolSize) {
-    FDF_SLOG(ERROR, "Could not allocate all requests for OUT endpoint",
-             KV("wanted", kRequestPoolSize), KV("got", actual));
-  }
+  bulk_in_ep_.SetOnUnbind([this] {
+    bulk_in_endpoint_dead_ = true;
+    bulk_in_cancelled_ = true;
+    CheckUnconfigureComplete();
+    if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
+      ShutdownComplete();
+    }
+  });
 
   zx::result iface_endpoints =
       fidl::CreateEndpoints<fuchsia_hardware_usb_function::UsbFunctionInterface>();
@@ -236,7 +241,10 @@ void VsockUsb::Control(ControlRequest& request, ControlCompleter::Sync& complete
 
   if (setup.bm_request_type() == kStandardEndpointOut &&
       setup.b_request() == fdescriptor::StandardRequest::kClearFeature &&
-      setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt)) {
+      setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt) &&
+      w_length == 0 && request.write().empty() &&
+      (w_index == 0 || w_index == 0x80 ||
+       (endpoints_configured_ && (w_index == BulkInAddress() || w_index == BulkOutAddress())))) {
     FDF_LOG(INFO, "clearing endpoint-halt");
     completer.Reply(zx::ok(std::vector<uint8_t>{}));
     return;
@@ -259,6 +267,18 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
     return ZX_OK;
   }
 
+  if (pending_endpoint_disable_) {
+    if (zx_status_t status = DisableEndpoints(); status != ZX_OK) {
+      return status;
+    }
+  }
+  if (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_ || !bulk_out_ep_.client().is_valid() ||
+      !bulk_in_ep_.client().is_valid()) {
+    FDF_LOG(ERROR, "Cannot configure vsock endpoints while endpoint is dead or invalid");
+    return (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_) ? ZX_ERR_PEER_CLOSED
+                                                               : ZX_ERR_INTERNAL;
+  }
+
   for (auto* ep_desc : {&descriptors_.in_ep, &descriptors_.out_ep}) {
     fuchsia_hardware_usb_function::EndpointConfiguration ep_config;
     fuchsia_hardware_usb_function::EndpointDescriptor desc;
@@ -272,7 +292,11 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
       FDF_SLOG(ERROR, "ConfigureEndpoint failed",
                KV("status", result.error_value().FormatDescription()));
       if (ep_desc == &descriptors_.out_ep) {
-        (void)function_->DisableEndpoint({descriptors_.in_ep.b_endpoint_address});
+        fidl::Result disable_res =
+            function_->DisableEndpoint({descriptors_.in_ep.b_endpoint_address});
+        if (disable_res.is_error() && !IsExpectedFidlDisconnect(disable_res.error_value())) {
+          pending_endpoint_disable_ = true;
+        }
       }
       return result.error_value().is_framework_error()
                  ? result.error_value().framework_error().status()
@@ -280,27 +304,53 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
     }
   }
 
+  ZX_DEBUG_ASSERT(bulk_in_ep_.GetTotalCount() == 0);
+  if (const size_t actual = bulk_in_ep_.AddRequests(kRequestPoolSize, kMtu); actual == 0) {
+    FDF_SLOG(ERROR, "Could not allocate any requests for IN endpoint",
+             KV("wanted", kRequestPoolSize));
+    (void)DisableAndUnpinEndpoints();
+    return ZX_ERR_NO_RESOURCES;
+  } else if (actual < kRequestPoolSize) {
+    FDF_SLOG(WARNING, "Allocated partial request pool for IN endpoint",
+             KV("wanted", kRequestPoolSize), KV("got", actual));
+  }
+  ZX_DEBUG_ASSERT(bulk_out_ep_.GetTotalCount() == 0);
+  if (const size_t actual = bulk_out_ep_.AddRequests(kRequestPoolSize, kMtu); actual == 0) {
+    FDF_SLOG(ERROR, "Could not allocate any requests for OUT endpoint",
+             KV("wanted", kRequestPoolSize));
+    (void)DisableAndUnpinEndpoints();
+    return ZX_ERR_NO_RESOURCES;
+  } else if (actual < kRequestPoolSize) {
+    FDF_SLOG(WARNING, "Allocated partial request pool for OUT endpoint",
+             KV("wanted", kRequestPoolSize), KV("got", actual));
+  }
+
   endpoints_configured_ = true;
   zx_status_t status = StartSocketSession();
-  if (status == ZX_OK) {
-    bulk_out_inspect_.SetCancelled(false);
-    bulk_in_inspect_.SetCancelled(false);
+  if (status != ZX_OK) {
+    endpoints_configured_ = false;
+    state_ = Unconfigured();
+    SyncInspectState();
+    (void)DisableAndUnpinEndpoints();
+    return status;
   }
-  return status;
+  bulk_out_inspect_.SetCancelled(false);
+  bulk_in_inspect_.SetCancelled(false);
+  return ZX_OK;
 }
 
 zx_status_t VsockUsb::StartSocketSession() {
   FDF_LOG(TRACE, "Setting state to Running");
   zx::socket socket;
-  peer_socket_ = zx::socket();
+  zx::socket peer_socket;
 
-  zx_status_t status = zx::socket::create(ZX_SOCKET_DATAGRAM, &socket, &peer_socket_.value());
+  zx_status_t status = zx::socket::create(ZX_SOCKET_DATAGRAM, &socket, &peer_socket);
   if (status != ZX_OK) {
     // There are two errors that can happen here: a kernel out of memory condition which the docs
     // say we shouldn't try to handle, and invalid arguments, which should be impossible.
     FDF_SLOG(FATAL, "Failed to create socket", KV("status", zx_status_get_string(status)));
   }
-  state_ = Running(std::move(socket), this);
+  state_ = Running(std::move(socket), std::move(peer_socket), this);
   SyncInspectState();
   HandleSocketAvailable();
   ProcessReadsFromSocket();
@@ -379,13 +429,21 @@ zx_status_t VsockUsb::DisableEndpoints() {
       }
     }
   }
+  pending_endpoint_disable_ = (first_error != ZX_OK);
   return first_error;
+}
+
+zx_status_t VsockUsb::DisableAndUnpinEndpoints() {
+  zx_status_t status = DisableEndpoints();
+  (void)bulk_out_ep_.DeleteFreeRequests();
+  (void)bulk_in_ep_.DeleteFreeRequests();
+  return status;
 }
 
 void VsockUsb::CancelAllEndpoints() {
   bulk_out_cancelled_ = false;
   bulk_in_cancelled_ = false;
-  if (bulk_out_ep_.client().is_valid()) {
+  if (!bulk_out_endpoint_dead_ && bulk_out_ep_.client().is_valid()) {
     bulk_out_ep_->CancelAll().Then([this](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
       bulk_out_cancelled_ = true;
       bulk_out_inspect_.OnCancelAllComplete();
@@ -409,7 +467,7 @@ void VsockUsb::CancelAllEndpoints() {
     bulk_out_cancelled_ = true;
     bulk_out_inspect_.SetCancelled(true);
   }
-  if (bulk_in_ep_.client().is_valid()) {
+  if (!bulk_in_endpoint_dead_ && bulk_in_ep_.client().is_valid()) {
     bulk_in_ep_->CancelAll().Then([this](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
       bulk_in_cancelled_ = true;
       bulk_in_inspect_.OnCancelAllComplete();
@@ -442,7 +500,7 @@ void VsockUsb::CheckUnconfigureComplete() {
   if (!bulk_out_cancelled_ || !bulk_in_cancelled_ || HasPendingRequests()) {
     return;
   }
-  zx_status_t status = DisableEndpoints();
+  zx_status_t status = DisableAndUnpinEndpoints();
   function_inspect_.RecordEvent("DisableEndpoints complete");
   function_inspect_.OnUnconfigureComplete();
   auto completer = std::move(*unconfigure_completer_);
@@ -504,6 +562,10 @@ void VsockUsb::SetConfigured(SetConfiguredRequest& request,
   }
 
   if (!endpoints_configured_) {
+    if (!unconfigure_completer_.has_value() && pending_endpoint_disable_) {
+      completer.Reply(zx::make_result(DisableEndpoints()));
+      return;
+    }
     completer.Reply(zx::ok());
     return;
   }
@@ -716,7 +778,8 @@ void VsockUsb::SetCallback(fuchsia_hardware_vsockbridge::wire::UsbSetCallbackReq
                                                   callback_ = std::nullopt;
                                                 }
                                               })));
-  if (endpoints_configured_ && !peer_socket_.has_value() &&
+  auto* running = std::get_if<Running>(&state_);
+  if (endpoints_configured_ && (!running || !running->has_peer_socket()) &&
       !std::holds_alternative<ShuttingDown>(state_)) {
     zx_status_t status = StartSocketSession();
     if (status != ZX_OK) {
@@ -736,14 +799,14 @@ void VsockUsb::HandleSocketAvailable() {
     return;
   }
 
-  if (!peer_socket_) {
+  auto* running = std::get_if<Running>(&state_);
+  if (!running || !running->has_peer_socket()) {
     FDF_LOG(TRACE, "No peer socket created yet, deferring socket callback");
     return;
   }
 
   FDF_LOG(TRACE, "Callback set and peer socket available, sending socket to callback");
-  (*callback_)(std::move(*peer_socket_));
-  peer_socket_ = std::nullopt;
+  (*callback_)(*running->TakePeerSocket());
 }
 
 void VsockUsb::Callback::operator()(zx::socket socket) {
@@ -765,9 +828,7 @@ void VsockUsb::Callback::operator()(zx::socket socket) {
       });
 }
 
-VsockUsb::State VsockUsb::Unconfigured::ReceiveData(uint8_t*, size_t len,
-                                                    std::optional<zx::socket>*,
-                                                    VsockUsb* owner) && {
+VsockUsb::State VsockUsb::Unconfigured::ReceiveData(uint8_t*, size_t len, VsockUsb* owner) && {
   if (owner->endpoints_configured_) {
     FDF_SLOG(DEBUG, "Dropped incoming data (no client socket connected)", KV("bytes", len));
   } else {
@@ -776,16 +837,12 @@ VsockUsb::State VsockUsb::Unconfigured::ReceiveData(uint8_t*, size_t len,
   return std::move(*this);
 }
 
-VsockUsb::State VsockUsb::ShuttingDown::ReceiveData(uint8_t*, size_t len,
-                                                    std::optional<zx::socket>*,
-                                                    VsockUsb* owner) && {
+VsockUsb::State VsockUsb::ShuttingDown::ReceiveData(uint8_t*, size_t len, VsockUsb* owner) && {
   FDF_SLOG(WARNING, "Dropped incoming data (device shutting down)", KV("bytes", len));
   return std::move(*this);
 }
 
-VsockUsb::State VsockUsb::Running::ReceiveData(uint8_t* data, size_t len,
-                                               std::optional<zx::socket>* peer_socket,
-                                               VsockUsb* owner) && {
+VsockUsb::State VsockUsb::Running::ReceiveData(uint8_t* data, size_t len, VsockUsb* owner) && {
   FDF_LOG(TRACE, "Running::ReceiveData(%zu)", len);
 
   if (len == 0) {
@@ -837,14 +894,13 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
     ZX_ASSERT(!bulk_out_ep_.RequestsFull());
     bulk_out_ep_.PutRequest(std::move(request));
     bulk_out_inspect_.UpdateRxQueue(bulk_out_ep_.GetInFlightCount());
-    CheckUnconfigureComplete();
-    if (std::holds_alternative<ShuttingDown>(state_)) {
-      if (!HasPendingRequests()) {
-        ShutdownComplete();
-      }
-    } else {
+    if (!std::holds_alternative<ShuttingDown>(state_)) {
       state_ = Unconfigured();
       SyncInspectState();
+    }
+    CheckUnconfigureComplete();
+    if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
+      ShutdownComplete();
     }
     return;
   }
@@ -878,8 +934,7 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
         const size_t old_index = state_.index();
         std::visit(
             [this, data, data_length](auto&& state) {
-              state_ = std::forward<decltype(state)>(state).ReceiveData(data, data_length,
-                                                                        &peer_socket_, this);
+              state_ = std::forward<decltype(state)>(state).ReceiveData(data, data_length, this);
             },
             std::move(state_));
         if (state_.index() != old_index) {
@@ -984,14 +1039,24 @@ void VsockUsb::ShutdownComplete() {
       return;
     }
     if (unconfigure_completer_.has_value()) {
-      (void)DisableEndpoints();
+      (void)DisableAndUnpinEndpoints();
+      endpoints_configured_ = false;
       function_inspect_.RecordEvent("DisableEndpoints complete");
       function_inspect_.OnUnconfigureComplete();
       unconfigure_completer_->Reply(zx::ok());
       unconfigure_completer_.reset();
     } else {
+      if (endpoints_configured_) {
+        (void)DisableAndUnpinEndpoints();
+        endpoints_configured_ = false;
+      } else {
+        (void)bulk_out_ep_.DeleteFreeRequests();
+        (void)bulk_in_ep_.DeleteFreeRequests();
+      }
       function_inspect_.SetConfigured(false);
     }
+    bulk_in_ep_.SetOnUnbind(nullptr);
+    bulk_out_ep_.SetOnUnbind(nullptr);
     bulk_in_ep_.Close();
     bulk_out_ep_.Close();
     state->FinishWithCallback();

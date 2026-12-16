@@ -2,12 +2,78 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//src/fonts/build:fonts.bzl", "font_asset_provider")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
+# Hermetic font server.
+
+fx_packaged_binary(
+    name = "font_provider_packaged_bin",
+    binary = "//src/fonts:font_provider",
+    binary_name = "font_provider",
+)
+
+fx_component_manifest(
+    name = "server.manifest",
+    component_name = "font-server",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/fonts:meta/fonts.cml",
+    ],
+    manifest = "meta/font-server.cml",
+)
+
+# Only packaged into :server.package (bridged to GN via bazel_fuchsia_package);
+# bazel2gn also does not unwrap cross-package fx_packaged_binary deps.
+# @bazel2gn:skip
+fx_component(
+    name = "server.component",
+    compiled_manifest = ":server.manifest",
+    deps = [":font_provider_packaged_bin"],
+)
+
+fx_package(
+    name = "server.package",
+    package_name = "font-server",
+    components = [":server.component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Top level fonts provider component.
+
+fx_component_manifest(
+    name = "provider.manifest",
+    component_name = "fonts",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+    ],
+    manifest = "meta/fonts.cml",
+)
+
+# Only packaged into :provider.package (bridged to GN via bazel_fuchsia_package).
+# @bazel2gn:skip
+fx_component(
+    name = "provider.component",
+    compiled_manifest = ":provider.manifest",
+)
+
+fx_package(
+    name = "provider.package",
+    package_name = "fonts",
+    components = [":provider.component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # Hermetic asset provider.
 fx_component_manifest(
     name = "asset-provider.manifest",
@@ -21,15 +87,18 @@ fx_component_manifest(
 
 # Font asset provider definitions.
 # Expect to have one for each font collection in //src/fonts/collections.
+# Custom Bazel-only macro (no GN callers remain).
+# @bazel2gn:skip
 font_asset_provider(
     name = "open-fonts-collection",
     visibility = ["//products/terminal:__pkg__"],
     deps = ["//src/fonts/collections:open-fonts-collection"],
 )
 
+# Custom Bazel-only macro (no GN callers remain).
+# @bazel2gn:skip
 font_asset_provider(
     name = "small-open-fonts-collection",
     visibility = ["//products/core:__pkg__"],
     deps = ["//src/fonts/collections:small-open-fonts-collection"],
 )
-# LINT.ThenChange(BUILD.gn)

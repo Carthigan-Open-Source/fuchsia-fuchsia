@@ -8,15 +8,17 @@ use fidl_fuchsia_bluetooth_avrcp::{
     PeerManagerMarker, PeerManagerProxy, TargetAvcError, TargetHandlerMarker, TargetHandlerRequest,
     TargetHandlerRequestStream, TargetPassthroughError,
 };
+use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
 use fuchsia_inspect::{self as inspect, NumericProperty, Property};
 use fuchsia_inspect_contrib::nodes::{BoundedListNode, NodeTimeExt};
 use fuchsia_inspect_derive::{AttachError, Inspect};
-use futures::TryStreamExt;
+use futures::{FutureExt, StreamExt, future};
 use log::{trace, warn};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::pin::pin;
 use std::sync::Arc;
 
 use crate::media::media_sessions::{MediaSessions, NotificationRegistration};
@@ -226,7 +228,7 @@ async fn handle_target_request(
                 pos_change_interval,
                 responder,
             )? {
-                NotificationRegistration::Accepted(_) => {}
+                NotificationRegistration::Accepted => {}
                 NotificationRegistration::Rejected => inspect.record_rejected(),
             }
         }
@@ -249,21 +251,44 @@ async fn handle_target_request(
     Ok(())
 }
 
-/// Process and fulfill incoming TargetHandler requests.
+/// Process incoming TargetHandler requests and drive the next notification deadline timer.
 pub(crate) async fn handle_target_requests(
     mut target_request_stream: TargetHandlerRequestStream,
     media_sessions: Arc<MediaSessions>,
     inspect: &mut AvrcpHandlerInspect,
 ) -> Result<(), anyhow::Error> {
-    while let Some(req) = target_request_stream.try_next().await? {
-        let fut = handle_target_request(req, media_sessions.clone(), inspect);
-        if let Err(e) = fut.await {
-            inspect.record_fidl_error();
-            warn!("Error handling request: {:?}", e);
+    // Only `handle_target_request` inserts notification deadlines. Media session and battery
+    // updates can only delay or clear `desired_deadline`, so at most one stale timer stays armed
+    // until the next request, its expiry (which calls `update_notification_responders` and
+    // re-arms if needed), stream close, or future drop.
+    let mut next_timeout = pin!(future::Fuse::terminated());
+    let mut current_deadline: Option<fasync::MonotonicInstant> = None;
+    loop {
+        let desired_deadline = media_sessions.next_notification_deadline();
+        if desired_deadline != current_deadline {
+            current_deadline = desired_deadline;
+            next_timeout.set(match desired_deadline {
+                Some(deadline) => fasync::Timer::new(deadline).fuse(),
+                None => future::Fuse::terminated(),
+            });
+        }
+
+        futures::select! {
+            req = target_request_stream.next() => {
+                let Some(req) = req.transpose()? else {
+                    return Err(anyhow!("AVRCP TargetHandler dropped."));
+                };
+                if let Err(e) = handle_target_request(req, media_sessions.clone(), inspect).await {
+                    inspect.record_fidl_error();
+                    warn!("Error handling request: {:?}", e);
+                }
+            }
+            () = next_timeout => {
+                current_deadline = None;
+                media_sessions.update_notification_responders();
+            }
         }
     }
-
-    Err(anyhow!("AVRCP TargetHandler dropped."))
 }
 
 /// Register a `TargetHandler` with `avrcp_svc` and handle incoming requests until the stream
@@ -301,6 +326,8 @@ mod tests {
     use super::*;
 
     use crate::media::media_state::MEDIA_SESSION_ADDRESSED_PLAYER_ID;
+    use crate::media::media_state::tests::create_player_status;
+    use crate::types::MAX_NOTIFICATION_EVENT_QUEUE_SIZE;
     use assert_matches::assert_matches;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::create_proxy_and_stream;
@@ -309,13 +336,13 @@ mod tests {
         PeerManagerRequest, PlaybackStatus, PlayerApplicationSettings, RepeatStatusMode, ScanMode,
         ShuffleMode,
     };
-    use fidl_fuchsia_media_sessions2::{DiscoveryMarker, SessionInfoDelta, SessionsWatcherMarker};
-    use fuchsia_async as fasync;
+    use fidl_fuchsia_media as fidl_media_types;
+    use fidl_fuchsia_media_sessions2::{
+        DiscoveryMarker, PlayerState, PlayerStatus, SessionInfoDelta, SessionsWatcherMarker,
+    };
     use fuchsia_inspect::Inspector;
     use fuchsia_inspect_derive::WithInspect;
-    use futures::StreamExt;
     use futures::task::Poll;
-    use std::pin::pin;
 
     #[fuchsia::test]
     fn inspect_registration_lifecycle() {
@@ -669,5 +696,197 @@ mod tests {
                 },
             }
         });
+    }
+
+    #[fuchsia::test]
+    fn track_pos_changed_drives_single_timer_in_loop() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let mut now = fasync::MonotonicInstant::from_nanos(555_555_555);
+        exec.set_fake_time(now);
+
+        let media_sessions = Arc::new(MediaSessions::create());
+        let mut inspect = AvrcpHandlerInspect::default();
+        let (discovery, _discovery_stream) = create_proxy_and_stream::<DiscoveryMarker>();
+        let (watcher_proxy, watcher_stream) = create_proxy_and_stream::<SessionsWatcherMarker>();
+        let mut watch_media_fut =
+            pin!(media_sessions.watch_media_sessions(discovery, watcher_stream));
+        let (target_proxy, target_stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        let mut handler_fut =
+            pin!(handle_target_requests(target_stream, media_sessions.clone(), &mut inspect));
+        assert_matches!(exec.run_until_stalled(&mut watch_media_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+
+        fn send_session_update<F: std::future::Future<Output = Result<(), anyhow::Error>>>(
+            exec: &mut fasync::TestExecutor,
+            watcher_proxy: &fidl_fuchsia_media_sessions2::SessionsWatcherProxy,
+            watch_media_fut: &mut std::pin::Pin<&mut F>,
+            delta: &SessionInfoDelta,
+        ) {
+            let mut update_fut = pin!(watcher_proxy.session_updated(1, delta));
+            assert_matches!(exec.run_until_stalled(watch_media_fut), Poll::Pending);
+            assert_matches!(exec.run_until_stalled(&mut update_fut), Poll::Ready(Ok(())));
+        }
+        let playing_delta =
+            SessionInfoDelta { player_status: Some(create_player_status()), ..Default::default() };
+        send_session_update(&mut exec, &watcher_proxy, &mut watch_media_fut, &playing_delta);
+
+        // Repeated large-interval registrations reuse one timer without retaining earlier
+        // deadlines.
+        let max_interval = zx::MonotonicDuration::from_seconds(i64::from(u32::MAX));
+        for _ in 0..5 {
+            let mut result_fut = target_proxy.watch_notification(
+                NotificationEvent::TrackPosChanged,
+                &Notification::default(),
+                u32::MAX,
+            );
+            assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+            assert_eq!(fasync::TestExecutor::next_timer(), Some(now + max_interval));
+
+            now += zx::MonotonicDuration::from_millis(1);
+            exec.set_fake_time(now);
+            media_sessions.update_notification_responders();
+            assert_matches!(exec.run_until_stalled(&mut result_fut), Poll::Ready(Ok(Ok(_))));
+        }
+
+        // An unrelated request disarms the single timer once no deadlines remain.
+        let mut events_fut = target_proxy.get_events_supported();
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut events_fut), Poll::Ready(Ok(Ok(_))));
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+
+        // A shorter deadline supersedes a longer one, and evicting it restores the longer one.
+        let mut long_fut = target_proxy.watch_notification(
+            NotificationEvent::TrackPosChanged,
+            &Notification::default(),
+            u32::MAX,
+        );
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(now + max_interval));
+        let mut short_fut = target_proxy.watch_notification(
+            NotificationEvent::TrackPosChanged,
+            &Notification::default(),
+            10,
+        );
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_eq!(
+            fasync::TestExecutor::next_timer(),
+            Some(now + zx::MonotonicDuration::from_seconds(10))
+        );
+        let mut queued_futs: Vec<_> = (0..MAX_NOTIFICATION_EVENT_QUEUE_SIZE)
+            .map(|_| {
+                let fut = target_proxy.watch_notification(
+                    NotificationEvent::TrackPosChanged,
+                    &Notification::default(),
+                    u32::MAX,
+                );
+                assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+                fut
+            })
+            .collect();
+        assert_matches!(exec.run_until_stalled(&mut long_fut), Poll::Ready(Ok(Ok(_))));
+        assert_matches!(exec.run_until_stalled(&mut short_fut), Poll::Ready(Ok(Ok(_))));
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(now + max_interval));
+
+        // Removing the session clears queued responders; the next request disarms the timer.
+        let mut remove_fut = pin!(watcher_proxy.session_removed(1));
+        assert_matches!(exec.run_until_stalled(&mut watch_media_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut remove_fut), Poll::Ready(Ok(())));
+        for fut in &mut queued_futs {
+            assert_matches!(
+                exec.run_until_stalled(fut),
+                Poll::Ready(Ok(Err(TargetAvcError::RejectedAddressedPlayerChanged)))
+            );
+        }
+        let mut events_fut = target_proxy.get_events_supported();
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut events_fut), Poll::Ready(Ok(Ok(_))));
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+
+        // Early timer wakeup before `now` reaches the deadline re-arms it; expiry resolves it.
+        send_session_update(&mut exec, &watcher_proxy, &mut watch_media_fut, &playing_delta);
+        let deadline = now + zx::MonotonicDuration::from_seconds(10);
+        let mut expire_fut = target_proxy.watch_notification(
+            NotificationEvent::TrackPosChanged,
+            &Notification::default(),
+            10,
+        );
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_eq!(exec.wake_next_timer(), Some(deadline));
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut expire_fut), Poll::Pending);
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(deadline));
+
+        now = deadline;
+        exec.set_fake_time(now);
+        assert!(exec.wake_expired_timers());
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_matches!(
+            exec.run_until_stalled(&mut expire_fut),
+            Poll::Ready(Ok(Ok(Notification { pos: Some(10_060), .. })))
+        );
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+
+        // Stale timer firing after external removal is a no-op and clears the timer.
+        let stale_deadline = now + zx::MonotonicDuration::from_seconds(10);
+        let mut stale_fut = target_proxy.watch_notification(
+            NotificationEvent::TrackPosChanged,
+            &Notification::default(),
+            10,
+        );
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        let mut remove_fut = pin!(watcher_proxy.session_removed(1));
+        assert_matches!(exec.run_until_stalled(&mut watch_media_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut remove_fut), Poll::Ready(Ok(())));
+        assert_matches!(
+            exec.run_until_stalled(&mut stale_fut),
+            Poll::Ready(Ok(Err(TargetAvcError::RejectedAddressedPlayerChanged)))
+        );
+        now = stale_deadline;
+        exec.set_fake_time(now);
+        assert!(exec.wake_expired_timers());
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+
+        // Zero-deadline registration resolves immediately without disturbing a parked timer, and
+        // dropping the client stream exits immediately and unregisters the timer.
+        let fast_delta = SessionInfoDelta {
+            player_status: Some(PlayerStatus {
+                player_state: Some(PlayerState::Playing),
+                timeline_function: Some(fidl_media_types::TimelineFunction {
+                    subject_time: 0,
+                    reference_time: now.into_nanos(),
+                    subject_delta: u32::MAX,
+                    reference_delta: 1,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        send_session_update(&mut exec, &watcher_proxy, &mut watch_media_fut, &fast_delta);
+        let mut later_fut = target_proxy.watch_notification(
+            NotificationEvent::TrackPosChanged,
+            &Notification::default(),
+            u32::MAX,
+        );
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        let later_deadline = fasync::TestExecutor::next_timer().expect("timer armed");
+        assert!(later_deadline > now);
+        let mut immediate_fut = target_proxy.watch_notification(
+            NotificationEvent::TrackPosChanged,
+            &Notification::default(),
+            1,
+        );
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut immediate_fut), Poll::Ready(Ok(Ok(_))));
+        assert_matches!(exec.run_until_stalled(&mut later_fut), Poll::Pending);
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(later_deadline));
+
+        // Drop `later_fut` alongside `target_proxy` because a pending `QueryResponseFut` retains
+        // the underlying client channel handle.
+        drop(later_fut);
+        drop(target_proxy);
+        assert_matches!(exec.run_until_stalled(&mut handler_fut), Poll::Ready(Err(_)));
+        assert_eq!(None, fasync::TestExecutor::next_timer());
     }
 }

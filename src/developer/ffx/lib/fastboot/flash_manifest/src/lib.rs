@@ -74,6 +74,8 @@ pub struct ManifestParams {
     pub stream_max_chunk_bytes: Option<u64>,
     /// Base names (without any slot suffix) of partitions not to flash.
     pub skip_partitions: Vec<String>,
+    /// Keep user data by flashing the Fxfs image to the `blob` target of userspace fastboot.
+    pub no_wipe: bool,
 }
 
 impl Default for ManifestParams {
@@ -92,6 +94,7 @@ impl Default for ManifestParams {
             streaming_flash: true,
             stream_max_chunk_bytes: None,
             skip_partitions: vec![],
+            no_wipe: false,
         }
     }
 }
@@ -215,6 +218,30 @@ impl FlashManifestVersion {
     }
 
     pub fn from_product_bundle(product_bundle: &ProductBundle) -> Result<Self, FlashManifestError> {
+        let (v3, _) = Self::v3_from_product_bundle(product_bundle)?;
+        let ProductBundle::V2(product_bundle) = product_bundle;
+        // For backwards compatibility create a V3 manifest if possible, only use V4 if the PB
+        // contains the SSH key upload method which didn't exist in V3. This will allow older
+        // versions of FFX to use this flash manifest as long as it didn't use V4-only features.
+        let ret = match &product_bundle.partitions.ssh_key_upload_method {
+            Some(ssh_key_upload_method) => Self::V4(FlashManifestV4 {
+                v3,
+                ssh_key_upload_method: Some(ssh_key_upload_method.clone()),
+            }),
+            None => Self::V3(v3),
+        };
+        log::debug!("Created FlashManifest: {:#?}", ret);
+        Ok(ret)
+    }
+
+    /// Builds the v3 flash manifest for `product_bundle` and returns the partition name mapped to
+    /// its Fxfs sparse image, if any.
+    ///
+    /// Returns `None` for the partition name when no Fxfs sparse image is mapped, even if the
+    /// board's partitions config declares an Fxfs partition.
+    pub fn v3_from_product_bundle(
+        product_bundle: &ProductBundle,
+    ) -> Result<(FlashManifestV3, Option<String>), FlashManifestError> {
         match product_bundle {
             ProductBundle::V2(product_bundle) => Self::from_product_bundle_v2(product_bundle),
         }
@@ -222,7 +249,7 @@ impl FlashManifestVersion {
 
     fn from_product_bundle_v2(
         product_bundle: &ProductBundleV2,
-    ) -> Result<Self, FlashManifestError> {
+    ) -> Result<(FlashManifestV3, Option<String>), FlashManifestError> {
         log::debug!("Begin loading flash manifest from ProductBundleV2: {:#?}", product_bundle);
         // Copy the unlock credentials from the partitions config to the flash manifest.
         let mut credentials = vec![];
@@ -289,6 +316,14 @@ impl FlashManifestVersion {
                 .map_err(|e| FlashManifestError::PartitionMapper(e.to_string()))?;
         }
 
+        let fxfs_partition =
+            image_map.map().into_iter().find_map(|PartitionAndImage { partition, .. }| {
+                match partition {
+                    assembly_partitions_config::Partition::Fxfs { name, .. } => Some(name),
+                    _ => None,
+                }
+            });
+
         // Define the flashable "products".
         let mut products = vec![];
         products.push(Product {
@@ -329,20 +364,7 @@ impl FlashManifestVersion {
             products,
         };
 
-        // For backwards compatibility create a V3 manifest if possible, only use V4 if the PB
-        // contains the SSH key upload method which didn't exist in V3. This will allow older
-        // versions of FFX to use this flash manifest as long as it didn't use V4-only features.
-        let ret = match &product_bundle.partitions.ssh_key_upload_method {
-            Some(ssh_key_upload_method) => Self::V4(FlashManifestV4 {
-                v3,
-                ssh_key_upload_method: Some(ssh_key_upload_method.clone()),
-            }),
-            None => Self::V3(v3),
-        };
-
-        log::debug!("Created FlashManifest: {:#?}", ret);
-
-        Ok(ret)
+        Ok((v3, fxfs_partition))
     }
 }
 
@@ -364,4 +386,79 @@ fn get_mapped_partitions(image_map: &PartitionImageMapper, _is_recovery: bool) -
             condition: None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use serde_json::json;
+
+    #[fuchsia::test]
+    fn test_v3_from_product_bundle_fxfs_partition_sparse() {
+        let pb_v2: ProductBundleV2 = serde_json::from_value(json!({
+            "product_name": "test",
+            "product_version": "0.1",
+            "sdk_version": "0.1",
+            "release_info": null,
+            "partitions": {
+                "hardware_revision": "board",
+                "bootstrap_partitions": [],
+                "bootloader_partitions": [],
+                "partitions": [
+                    { "type": "Fxfs", "name": "super" }
+                ],
+                "unlock_credentials": []
+            },
+            "system_a": [
+                {
+                    "type": "blk",
+                    "name": "fxfs.fastboot",
+                    "path": "fxfs.sparse.blk",
+                    "contents": {
+                        "packages": { "base": [], "cache": [] },
+                        "maximum_contents_size": null
+                    }
+                }
+            ]
+        }))
+        .expect("parse product bundle");
+        let pb = ProductBundle::V2(pb_v2);
+
+        let (_, fxfs_partition) =
+            FlashManifestVersion::v3_from_product_bundle(&pb).expect("v3_from_product_bundle");
+        assert_eq!(fxfs_partition, Some("super".into()));
+    }
+
+    #[fuchsia::test]
+    fn test_v3_from_product_bundle_fxfs_partition_only_fvm_returns_none() {
+        let pb_v2: ProductBundleV2 = serde_json::from_value(json!({
+            "product_name": "test",
+            "product_version": "0.1",
+            "sdk_version": "0.1",
+            "release_info": null,
+            "partitions": {
+                "hardware_revision": "board",
+                "bootstrap_partitions": [],
+                "bootloader_partitions": [],
+                "partitions": [
+                    { "type": "FVM", "name": "fvm" },
+                    { "type": "Fxfs", "name": "super" }
+                ],
+                "unlock_credentials": []
+            },
+            "system_a": [
+                {
+                    "type": "blk",
+                    "name": "fvm.fastboot",
+                    "path": "fvm.fastboot.blk"
+                }
+            ]
+        }))
+        .expect("parse product bundle");
+        let pb = ProductBundle::V2(pb_v2);
+
+        let (_, fxfs_partition) =
+            FlashManifestVersion::v3_from_product_bundle(&pb).expect("v3_from_product_bundle");
+        assert_eq!(fxfs_partition, None);
+    }
 }

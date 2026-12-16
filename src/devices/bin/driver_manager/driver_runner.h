@@ -98,7 +98,8 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
                    cpu_element_mgr = std::nullopt,
                bool wait_for_storage_token = false,
                std::optional<fidl::ClientEnd<fuchsia_hardware_power_statecontrol::Admin>>
-                   statecontrol_admin = std::nullopt);
+                   statecontrol_admin = std::nullopt,
+               bool wait_for_suspending_token = false);
 
   // fidl::WireServer<fuchsia_driver_framework::CompositeNodeManager> interface
   void AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& completer) override;

@@ -382,11 +382,12 @@ impl Pipe {
         while consumed > 0 {
             let mut message =
                 self.messages.read_message().expect("pipe messages shrunk during splice read");
-            if let Some(remaining) = MessageData::split_off(&mut message.data, consumed) {
-                self.messages.write_front(remaining.into());
+            let message_len = message.len();
+            if message.data.consume(consumed) {
+                self.messages.write_front(message);
                 break;
             }
-            consumed -= message.len();
+            consumed -= message_len;
         }
         if bytes_read > 0 {
             self.notify_write_space(was_writable);
@@ -425,7 +426,7 @@ pub fn new_pipe(current_task: &CurrentTask) -> Result<(FileHandle, FileHandle), 
     let write_file = FileObject::new(
         current_task,
         Box::new(write_ops),
-        read_file.name.to_passive(),
+        read_file.name.clone(),
         OpenFlags::WRONLY,
     )?;
 
@@ -573,6 +574,10 @@ impl FileOps for PipeFileObject {
             result?;
         }
         Ok(bytes_written)
+    }
+
+    fn supports_epoll(&self) -> bool {
+        true
     }
 
     fn wait_async(
@@ -3353,6 +3358,66 @@ mod tests {
                 .expect("F_SETPIPE_SZ grows capacity");
             assert_eq!(grown, (page_size * 8).into());
             assert_eq!(writer_join().unwrap(), 4);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_pipe_consume_advances_in_place_for_owned_and_vmspliced() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let pipe = Pipe::new(*PAGE_SIZE as usize * 4);
+
+            // Queue an owned buffer followed by a vmspliced payload.
+            let owned = vec![0xAAu8; 32];
+            let owned_base_ptr = owned.as_ptr();
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(*PAGE_SIZE).unwrap()));
+            let vmspliced_bytes: Vec<u8> = (0u8..24).collect();
+            memory.write(&vmspliced_bytes, 0).unwrap();
+            let payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: vmspliced_bytes.len(),
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            let payload_ptr = Arc::as_ptr(&payload);
+
+            {
+                let mut locked = pipe.lock();
+                locked.messages.write_message(PipeMessageData::from(owned).into());
+                locked.messages.write_message(PipeMessageData::Vmspliced(payload).into());
+            }
+
+            // Partially consume the owned message in place without reallocating its backing buffer.
+            {
+                let mut locked = pipe.lock();
+                locked.consume(12);
+                assert_eq!(locked.messages.len(), 20 + 24);
+                let front_ptr = locked.messages.peek_queue().front().unwrap().data.ptr().unwrap();
+                assert_eq!(front_ptr, owned_base_ptr.wrapping_add(12));
+            }
+
+            // Consume across the owned message boundary and partway into the vmspliced payload
+            // without allocating or re-registering a split payload.
+            {
+                let mut locked = pipe.lock();
+                locked.consume(20 + 8);
+                assert_eq!(locked.messages.len(), 16);
+                match &locked.messages.peek_queue().front().unwrap().data {
+                    PipeMessageData::Vmspliced(remaining) => {
+                        assert_eq!(Arc::as_ptr(remaining), payload_ptr);
+                    }
+                    other => panic!("expected vmspliced tail, got {other:?}"),
+                }
+                let mut out = VecOutputBuffer::new(16);
+                let info = locked.messages.read_stream(&mut out).unwrap().0;
+                assert_eq!(info.bytes_read, 16);
+                assert_eq!(out.data(), &vmspliced_bytes[8..]);
+            }
         })
         .await;
     }

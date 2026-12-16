@@ -13,7 +13,7 @@ Description:
 
   The version of pydantic is generally pinned to the version that is compatible with pydantic_core,
   which is provided as a Python wheel via CIPD:
-  https://chrome-infra-packages.appspot.com/p/infra/python/wheels/pydantic_core.
+  https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/3pp/python/wheels/pydantic_core-cp314.
 
   This package is pinned to a particular version in //manifests/third_party/pylibs/requirements.in and
   then running //manifests/third_party/pylibs/update-pylibs.sh. pydantic_core must then also be

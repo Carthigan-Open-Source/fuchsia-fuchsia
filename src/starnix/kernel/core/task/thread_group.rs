@@ -28,7 +28,7 @@ use starnix_lifecycle::{AtomicCounter, DropNotifier};
 use starnix_logging::{SyscallLogFilter, log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepRwLock, LockGuarded, TaskCredsLock, TaskExecUpdateLock, ThreadGroupLimits,
-    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, allow_subclass,
+    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, allow_subclass, assert_lock_level,
 };
 use starnix_task_command::TaskCommand;
 use starnix_types::ownership::{OwnedRef, Releasable};
@@ -896,6 +896,16 @@ impl ThreadGroup {
         let mut task_state = current_task.write();
         task_state.set_exiting(exit_status);
         task_state.force_wake_for_exit();
+    }
+
+    /// Marks `task` as exiting with `exit_status`, and if no running tasks remain in this
+    /// thread group, transitions the thread group to [`ThreadGroupLifecycleState::Exiting`]
+    /// under the same thread-group write lock.
+    pub fn mark_task_exiting(&self, task: &Task, exit_status: ExitStatus) {
+        debug_assert!(std::ptr::eq(Arc::as_ptr(task.thread_group()), self));
+        let mut state = self.write();
+        task.write().set_exiting(exit_status);
+        state.set_exiting_if_no_running_tasks(task);
     }
 
     /// Links this newly created thread group to `parent` and adds it to `parent`'s children set.
@@ -2007,6 +2017,12 @@ impl ThreadGroup {
     }
 
     pub fn is_any_signal_allowed_by_mask(&self, mask: SigSet) -> bool {
+        // Assert lock ordering upfront so LockDep catches callers holding higher-level locks even
+        // when the queue is empty.
+        assert_lock_level::<ThreadGroupPendingSignalsLock>();
+        if !self.has_pending_signals.load(Ordering::Relaxed) {
+            return false;
+        }
         self.pending_signals.lock().is_any_allowed_by_mask(mask)
     }
 
@@ -2244,6 +2260,39 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             .lifecycle_state
             .write(self)
             .update(ThreadGroupLifecycleState::Exiting(exit_status));
+    }
+
+    /// Returns whether any member task other than `excluded_tid` (if given) is still running
+    /// and not yet marked exiting.
+    fn has_running_tasks_excluding(&self, excluded_tid: Option<&Pid>) -> bool {
+        self.tasks
+            .iter()
+            .filter(|info| excluded_tid.is_none_or(|tid| &info.tid != tid))
+            .filter_map(|info| info.tid.get_task().ok())
+            .any(|task| !task.is_exitted() && task.is_running())
+    }
+
+    /// Returns whether any member task other than `task` is still running and not yet marked
+    /// exiting.
+    pub(crate) fn has_other_running_tasks(&self, task: &Task) -> bool {
+        self.has_running_tasks_excluding(Some(&task.tid))
+    }
+
+    /// Transitions the thread group to [`ThreadGroupLifecycleState::Exiting`] if it is still
+    /// running and none of its member tasks are still running.
+    ///
+    /// Serializes last-thread exit (`SYS_exit`) against concurrent `SIGKILL` delivery so that a
+    /// `SIGKILL` arriving after the last thread commits to exiting cannot overwrite its exit
+    /// status.
+    pub(crate) fn set_exiting_if_no_running_tasks(&mut self, exiting_task: &Task) {
+        if self.base.is_running()
+            && !self.tasks.is_empty()
+            && !self.has_running_tasks_excluding(None)
+        {
+            if let Some(exit_status) = exiting_task.exit_status() {
+                self.set_exiting(exit_status);
+            }
+        }
     }
 
     /// Transitions the thread group to [`ThreadGroupLifecycleState::Exiting`] as a result of its
@@ -3351,6 +3400,90 @@ mod test {
     }
 
     #[::fuchsia::test]
+    async fn test_sigkill_does_not_override_last_thread_exit_status() {
+        spawn_kernel_and_run(async |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_tg = Arc::clone(child.thread_group());
+
+            child_tg.mark_task_exiting(&child, ExitStatus::Exit(0));
+            assert_eq!(
+                *child_tg.lifecycle_state(),
+                ThreadGroupLifecycleState::Exiting(ExitStatus::Exit(0))
+            );
+
+            assert_eq!(child_tg.send_signal_unchecked(current_task, SIGKILL.into()), Ok(()));
+            assert_eq!(
+                *child_tg.lifecycle_state(),
+                ThreadGroupLifecycleState::Exiting(ExitStatus::Exit(0))
+            );
+            assert_eq!(child_tg.exit_status(), Some(ExitStatus::Exit(0)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sigkill_overrides_non_last_thread_exit_status() {
+        spawn_kernel_and_run(async |current_task| {
+            let clone_thread_flags = (CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) as u64;
+            let leader = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let sibling = leader.clone_task_for_test(clone_thread_flags, None);
+            let child_tg = Arc::clone(leader.thread_group());
+
+            // Exiting only the leader while another thread is still running must keep the
+            // thread group running so a subsequent SIGKILL terminates the process.
+            child_tg.mark_task_exiting(&leader, ExitStatus::Exit(0));
+            assert!(child_tg.is_running());
+            assert!(leader.is_exitted());
+            assert!(!sibling.is_exitted());
+
+            assert_eq!(child_tg.send_signal_unchecked(current_task, SIGKILL.into()), Ok(()));
+            assert_eq!(
+                *child_tg.lifecycle_state(),
+                ThreadGroupLifecycleState::Exiting(ExitStatus::Kill(SIGKILL))
+            );
+            assert!(sibling.is_exitted());
+            std::mem::drop(sibling);
+            std::mem::drop(leader);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sigkill_does_not_override_multithreaded_last_thread_exit_status() {
+        spawn_kernel_and_run(async |current_task| {
+            let clone_thread_flags = (CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) as u64;
+            let leader = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let sibling = leader.clone_task_for_test(clone_thread_flags, None);
+            let child_tg = Arc::clone(leader.thread_group());
+
+            // Mark the leader exiting while keeping it in `tasks`, then exit the remaining
+            // sibling. Once no running tasks remain, the thread group must transition to `Exiting`
+            // and resist a subsequent SIGKILL.
+            assert!(child_tg.read().has_other_running_tasks(&leader));
+            child_tg.mark_task_exiting(&leader, ExitStatus::Exit(1));
+            assert!(child_tg.is_running());
+            assert_eq!(child_tg.read().tasks_count(), 2);
+            assert!(!child_tg.read().has_other_running_tasks(&sibling));
+
+            child_tg.mark_task_exiting(&sibling, ExitStatus::Exit(42));
+            assert_eq!(
+                *child_tg.lifecycle_state(),
+                ThreadGroupLifecycleState::Exiting(ExitStatus::Exit(42))
+            );
+
+            assert_eq!(child_tg.send_signal_unchecked(current_task, SIGKILL.into()), Ok(()));
+            assert_eq!(
+                *child_tg.lifecycle_state(),
+                ThreadGroupLifecycleState::Exiting(ExitStatus::Exit(42))
+            );
+            assert_eq!(child_tg.exit_status(), Some(ExitStatus::Exit(42)));
+            std::mem::drop(sibling);
+            std::mem::drop(leader);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_setgpid() {
         spawn_kernel_and_run(async |current_task| {
             assert_eq!(current_task.thread_group().setsid(), error!(EPERM));
@@ -3444,15 +3577,6 @@ mod test {
             let pg1 = child_task1.thread_group().pgid();
             let pg2 = child_task2.thread_group().pgid();
             assert_eq!(pg1, pg2);
-
-            assert_eq!(
-                crate::task::syscalls::sys_setpgid(&current_task, child_task1.pid.id, -1),
-                error!(EINVAL)
-            );
-            assert_eq!(
-                crate::task::syscalls::sys_setpgid(&current_task, child_task1.pid.id, 255),
-                error!(EPERM)
-            );
         })
         .await;
     }

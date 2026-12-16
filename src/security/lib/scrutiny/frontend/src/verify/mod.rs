@@ -124,10 +124,11 @@ mod tests {
     use fidl_fuchsia_component_decl_common as fdecl;
     use fidl_fuchsia_component_internal_common as component_internal;
     use fidl_fuchsia_io_common as fio;
-    use maplit::hashset;
+    use maplit::{hashmap, hashset};
     use routing::component_instance::ComponentInstanceInterface;
     use scrutiny_collection::core::{
-        Component, Components, CoreDataDeps, Manifest, ManifestData, Manifests,
+        Component, Components, CoreDataDeps, Manifest, ManifestData, Manifests, Package, Packages,
+        Subpackage, Subpackages,
     };
     use scrutiny_collection::model::DataModel;
     use scrutiny_collection::v2_component_model::V2ComponentModel;
@@ -255,6 +256,8 @@ mod tests {
         let root_manifest = make_v2_manifest(root_id, new_component_decl(vec![]))?;
         let deps = hashset! { CORE_DEP_STR.to_string().into() };
         model.set(Components::new(vec![root_component]))?;
+        model.set(Packages::default())?;
+        model.set(Subpackages::default())?;
         model.set(Manifests::new(vec![root_manifest]))?;
         model
             .set(Zbi { ..zbi(root_component_url, component_id_index_path, component_id_index) })?;
@@ -284,6 +287,8 @@ mod tests {
         }
 
         model.set(Components::new(components))?;
+        model.set(Packages::default())?;
+        model.set(Subpackages::default())?;
         model.set(Zbi { ..zbi(None, None, component_id_index::Index::default()) })?;
         model.set(Manifests::new(manifests))?;
         model.set(CoreDataDeps { deps: hashset! { CORE_DEP_STR.to_string().into() } })?;
@@ -1524,6 +1529,159 @@ mod tests {
         )
         .expect("allowlisted eager child and lazy-parent eager child should pass");
         assert!(passing_results.eager_startup_errors.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_capability_routing_subpackage_catches_broken_use() -> Result<()> {
+        let model = data_model();
+        let parent_hash = fuchsia_merkle::Hash::from([0x11; 32]);
+        let sub_hash = fuchsia_merkle::Hash::from([0x22; 32]);
+        let parent_unpinned_url = "fuchsia-pkg://fuchsia.com/parent#meta/parent.cm";
+        let parent_pinned_url =
+            format!("fuchsia-pkg://fuchsia.com/parent/0?hash={parent_hash}#meta/parent.cm");
+
+        let root_decl = new_component_decl(vec![new_child_decl("parent", parent_unpinned_url)]);
+        let parent_decl = new_component_decl(vec![new_child_decl("sub", "subpkg#meta/sub.cm")]);
+        let sub_decl = new_component_with_capabilities(
+            vec![UseDecl::Protocol(new_use_protocol_decl(
+                UseSource::Parent,
+                "fuchsia.missing.Protocol".parse().unwrap(),
+            ))],
+            vec![],
+            vec![],
+            vec![],
+        );
+
+        let sub_manifest_data = make_v2_manifest(2, sub_decl)?.manifest;
+        model.set(Components::new(vec![
+            make_v2_component(0, DEFAULT_ROOT_URL.as_str()),
+            make_v2_component(1, &parent_pinned_url),
+        ]))?;
+        model.set(Manifests::new(vec![
+            make_v2_manifest(0, root_decl)?,
+            make_v2_manifest(1, parent_decl)?,
+        ]))?;
+        model.set(Packages::new(vec![Package {
+            name: "parent".parse::<fuchsia_url::PackageName>().unwrap(),
+            variant: None,
+            merkle: parent_hash,
+            contents: HashMap::new(),
+            meta: HashMap::new(),
+            subpackages: hashmap! {
+                "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+            },
+        }]))?;
+        model.set(Subpackages::new(
+            hashmap! {
+                sub_hash => Subpackage {
+                    merkle: sub_hash,
+                    contents: HashMap::new(),
+                    meta: HashMap::new(),
+                    subpackages: HashMap::new(),
+                    manifests: hashmap! {
+                        "meta/sub.cm".to_string() => sub_manifest_data,
+                    },
+                },
+            },
+            HashMap::new(),
+        ))?;
+        model.set(Zbi { ..zbi(None, None, component_id_index::Index::default()) })?;
+        model.set(CoreDataDeps { deps: hashset! { CORE_DEP_STR.to_string().into() } })?;
+
+        V2ComponentModelDataCollector::new().collect(model.clone())?;
+
+        let results = CapabilityRouteController::get_results(
+            model,
+            HashSet::from([CapabilityTypeName::Protocol]),
+            &ResponseLevel::Error,
+        )?;
+        assert_eq!(results.results.len(), 1);
+        let errors = &results.results[0].results.errors;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].using_node, Moniker::parse_str("parent/sub").unwrap());
+        assert_eq!(errors[0].capability, Some("fuchsia.missing.Protocol".parse().unwrap()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_component_model_collector_fails_closed_on_missing_subpackage() -> Result<()> {
+        let model = data_model();
+        let parent_hash = fuchsia_merkle::Hash::from([0x33; 32]);
+        let parent_unpinned_url = "fuchsia-pkg://fuchsia.com/parent#meta/parent.cm";
+        let parent_pinned_url =
+            format!("fuchsia-pkg://fuchsia.com/parent/0?hash={parent_hash}#meta/parent.cm");
+
+        let root_decl = new_component_decl(vec![new_child_decl("parent", parent_unpinned_url)]);
+        let parent_decl =
+            new_component_decl(vec![new_child_decl("missing", "missing-sub#meta/missing.cm")]);
+
+        model.set(Components::new(vec![
+            make_v2_component(0, DEFAULT_ROOT_URL.as_str()),
+            make_v2_component(1, &parent_pinned_url),
+        ]))?;
+        model.set(Manifests::new(vec![
+            make_v2_manifest(0, root_decl)?,
+            make_v2_manifest(1, parent_decl)?,
+        ]))?;
+        model.set(Packages::new(vec![Package {
+            name: "parent".parse::<fuchsia_url::PackageName>().unwrap(),
+            variant: None,
+            merkle: parent_hash,
+            contents: HashMap::new(),
+            meta: HashMap::new(),
+            subpackages: HashMap::new(),
+        }]))?;
+        model.set(Subpackages::default())?;
+        model.set(Zbi { ..zbi(None, None, component_id_index::Index::default()) })?;
+        model.set(CoreDataDeps { deps: hashset! { CORE_DEP_STR.to_string().into() } })?;
+
+        let err = V2ComponentModelDataCollector::new()
+            .collect(model)
+            .expect_err("missing subpackage must fail closed");
+        assert!(err.to_string().contains("missing-sub"), "unexpected error: {err:#}");
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_v2_component_model_collector_fails_closed_on_malformed_subpackage_url() -> Result<()> {
+        let model = data_model();
+        let parent_hash = fuchsia_merkle::Hash::from([0x44; 32]);
+        let parent_unpinned_url = "fuchsia-pkg://fuchsia.com/parent#meta/parent.cm";
+        let parent_pinned_url =
+            format!("fuchsia-pkg://fuchsia.com/parent/0?hash={parent_hash}#meta/parent.cm");
+
+        let root_decl = new_component_decl(vec![new_child_decl("parent", parent_unpinned_url)]);
+        let parent_decl =
+            new_component_decl(vec![new_child_decl("bad", "bad subpkg#meta/child.cm")]);
+
+        model.set(Components::new(vec![
+            make_v2_component(0, DEFAULT_ROOT_URL.as_str()),
+            make_v2_component(1, &parent_pinned_url),
+        ]))?;
+        model.set(Manifests::new(vec![
+            make_v2_manifest(0, root_decl)?,
+            make_v2_manifest(1, parent_decl)?,
+        ]))?;
+        model.set(Packages::new(vec![Package {
+            name: "parent".parse::<fuchsia_url::PackageName>().unwrap(),
+            variant: None,
+            merkle: parent_hash,
+            contents: HashMap::new(),
+            meta: HashMap::new(),
+            subpackages: HashMap::new(),
+        }]))?;
+        model.set(Subpackages::default())?;
+        model.set(Zbi { ..zbi(None, None, component_id_index::Index::default()) })?;
+        model.set(CoreDataDeps { deps: hashset! { CORE_DEP_STR.to_string().into() } })?;
+
+        let err = V2ComponentModelDataCollector::new()
+            .collect(model)
+            .expect_err("malformed relative subpackage URL must fail closed");
+        assert!(err.to_string().contains("bad subpkg#meta/child.cm"), "unexpected error: {err:#}");
 
         Ok(())
     }

@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# A helper library that defines a memory area not covered by any symbol.
+fx_cc_shared_library(
+    name = "no_symbol_area",
+    srcs = ["no_symbol_area.c"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+rustc_binary(
+    name = "print_fn_ptr_bin",
+    srcs = ["print_fn_ptr.rs"],
+    crate_root = "print_fn_ptr.rs",
+    edition = "2024",
+    link_deps = [":no_symbol_area"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/developer/ffx/lib/symbolize/test-utils:symbolize_test_utils",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_packaged_binary(
+    name = "print_fn_ptr_bin_packaged",
+    binary = ":print_fn_ptr_bin",
+    binary_name = "print_fn_ptr_bin",
+)
+
+fx_component_manifest(
+    name = "print_fn_ptr_manifest",
+    testonly = True,
+    component_name = "print_fn_ptr",
+    manifest = "meta/print_fn_ptr.cml",
+)
+
+fx_component(
+    name = "print_fn_ptr",
+    testonly = True,
+    compiled_manifest = ":print_fn_ptr_manifest",
+    deps = [":print_fn_ptr_bin_packaged"],
+)

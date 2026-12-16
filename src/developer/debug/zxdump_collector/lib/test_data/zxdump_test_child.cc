@@ -7,7 +7,9 @@
 // prints their addresses on stdout, and echoes stdin bytes to stdout so tests can verify the child
 // resumed after a dump.
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -52,6 +54,21 @@ int main() {
         reinterpret_cast<volatile uint64_t*>(static_cast<char*>(sparse) + kSparseMagicOffset);
     *sparse_magic = kMagic;
     std::println("zxdump_test_child: sparse_addr={:#x}", reinterpret_cast<uintptr_t>(sparse_magic));
+  }
+
+  // Map our own executable binary as a raw non-executable read-only file mapping so tests can
+  // verify that raw ELF file mmaps are excluded while the real loaded executable is kept.
+  int self_fd = open("/pkg/bin/zxdump_test_child", O_RDONLY);
+  if (self_fd >= 0) {
+    struct stat st = {};
+    if (fstat(self_fd, &st) == 0 && st.st_size > 0) {
+      void* raw_elf =
+          mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, self_fd, 0);
+      if (raw_elf != MAP_FAILED) {
+        std::println("zxdump_test_child: raw_elf_addr={:#x}", reinterpret_cast<uintptr_t>(raw_elf));
+      }
+    }
+    close(self_fd);
   }
   std::println("zxdump_test_child: magic_addr={:#x}", reinterpret_cast<uintptr_t>(&g_magic));
   fflush(stdout);

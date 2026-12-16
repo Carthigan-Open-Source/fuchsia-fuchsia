@@ -32,6 +32,13 @@ struct ::fidl::internal::NaturalMethodTypes<::test_anonymous::SomeProtocol::Some
 };
 
 template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_anonymous::SomeProtocol::DeeplyNested> {
+  using Request = ::test_anonymous::SomeProtocolDeeplyNestedRequest;
+
+  using Completer = fidl::Completer<>;
+};
+
+template <>
 class ::fidl::Response<::test_anonymous::SomeProtocol::SomeMethod> final : public ::fit::result<::test_anonymous::SomeProtocolSomeMethodError, ::test_anonymous::SomeProtocolSomeMethodResponse> {
  public:
   using ::fit::result<::test_anonymous::SomeProtocolSomeMethodError, ::test_anonymous::SomeProtocolSomeMethodResponse>::result;
@@ -60,6 +67,8 @@ class ::fidl::internal::NaturalClientImpl<::test_anonymous::SomeProtocol> final 
  public:
   using NaturalClientBase::NaturalClientBase;
   ::fidl::internal::NaturalThenable<::test_anonymous::SomeProtocol::SomeMethod> SomeMethod(const ::fidl::Request<::test_anonymous::SomeProtocol::SomeMethod>& request) const;
+
+  ::fit::result<::fidl::OneWayError> DeeplyNested(const ::fidl::Request<::test_anonymous::SomeProtocol::DeeplyNested>& request) const;
 };
 
 template <>
@@ -70,6 +79,11 @@ class ::fidl::internal::NaturalSyncClientImpl<::test_anonymous::SomeProtocol> fi
 
   ::fidl::Result<::test_anonymous::SomeProtocol::SomeMethod> SomeMethod(const ::fidl::Request<::test_anonymous::SomeProtocol::SomeMethod>& request);
   // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+  ::fit::result<::fidl::OneWayError> DeeplyNested(const ::fidl::Request<::test_anonymous::SomeProtocol::DeeplyNested>& request);
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 
  private:
   ::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol> _client_end() const;
@@ -146,6 +160,12 @@ class ::fidl::Server<::test_anonymous::SomeProtocol> : public ::fidl::internal::
 
   virtual void SomeMethod(SomeMethodRequest& request,
                           SomeMethodCompleter::Sync& completer) = 0;
+
+  using DeeplyNestedRequest = ::fidl::Request<::test_anonymous::SomeProtocol::DeeplyNested>;
+  using DeeplyNestedCompleter = ::fidl::internal::NaturalCompleter<::test_anonymous::SomeProtocol::DeeplyNested>;
+
+  virtual void DeeplyNested(DeeplyNestedRequest& request,
+                            DeeplyNestedCompleter::Sync& completer) = 0;
 
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.

@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Proof and live-JSON tests for `//tools/fidl/fidlgen_curry/verify`."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_binary.bzl", "lean_test")
+load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_proof_test(
+    name = "verify_proof_test",
+    size = "small",
+    src = "VerifyProofTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+        "//tools/fidl/fidlgen_curry/verify:layout_check",
+        "//tools/fidl/fidlgen_curry/verify:lower_soundness",
+        "//tools/fidl/fidlgen_curry/verify:real_ir_data",
+        "//tools/fidl/fidlgen_curry/verify:sha256",
+    ],
+)
+
+lean_test(
+    name = "live_json_test",
+    size = "small",
+    src = "LiveJsonTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+        "//tools/fidl/fidlgen_curry/verify:layout_check",
+        "//tools/fidl/fidlgen_curry/verify:real_ir_data",
+        "//tools/fidl/fidlgen_curry/verify:sha256",
+    ],
+)

@@ -95,10 +95,7 @@ class Renderer {
   // dimensions on `token`.
   //
   // Registrations are keyed by `(collection_id, usage)`. The promise resolves to an error if that
-  // pair is already registered. Destroying the returned promise before it resolves cancels the
-  // import so no registration is left behind, and implementations must allow the promise to be
-  // polled with a `fpromise::context` whose `executor()` is `nullptr` (used during synchronous
-  // cancellation checks).
+  // pair is already registered.
   virtual fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,

@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
@@ -13,15 +23,42 @@ rustc_binary(
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate_name = "mapped_clock_benchmarks",
     edition = "2024",
-    # TODO(https://fxbug.dev/570694755): rustc_binary.bzl defaults lint_config
-    # to clippy_warn_production even when testonly = True, whereas GN
-    # rustc_artifact.gni skips clippy_warn_production on testonly targets.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     deps = [
         "//sdk/rust/zx",
         "//src/developer/fuchsia-criterion",
         "//src/lib/fuchsia-runtime",
         "//src/lib/mapped-clock:lib",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "mapped_clock_benchmarks",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "mapped_clock_benchmarks",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/benchmarks.cml",
+)
+
+fx_component(
+    name = "component",
+    testonly = True,
+    compiled_manifest = ":component_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "mapped_clock_benchmarks",
+    testonly = True,
+    components = [":component"],
 )

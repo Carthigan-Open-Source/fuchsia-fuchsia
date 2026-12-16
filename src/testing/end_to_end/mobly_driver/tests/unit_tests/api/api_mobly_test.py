@@ -4,9 +4,12 @@
 """Unit tests for Mobly driver's api_mobly.py."""
 
 import json
+import os
+import tempfile
 import unittest
 from tempfile import NamedTemporaryFile
 from typing import Any
+from unittest import mock
 
 from mobly import config_parser, keys
 from mobly_driver.api import api_mobly
@@ -823,3 +826,71 @@ class ApiMoblyTest(unittest.TestCase):
         """Test case for exceptions in testbed config generation"""
         with self.assertRaises(api_mobly.ApiException):
             api_mobly.get_config_with_test_params(config_dict, {})
+
+    def test_new_testbed_config_unwritable_shared_data(self) -> None:
+        """An unwritable shared_data falls back to the run's output directory."""
+        with tempfile.TemporaryDirectory() as root:
+            shared_data = os.path.join(root, "botanist_shared")
+            output_path = os.path.join(root, "output")
+            os.makedirs(shared_data)
+            os.makedirs(output_path)
+
+            def access(path: str, mode: int) -> bool:
+                return path != shared_data
+
+            controllers = [
+                {
+                    "type": "FuchsiaDevice",
+                    "nodename": "fuchsia_abcd",
+                    "shared_data": shared_data,
+                }
+            ]
+            with mock.patch.object(
+                api_mobly, "os", autospec=True, spec_set=True
+            ) as mock_os:
+                mock_os.path = os.path
+                mock_os.W_OK = os.W_OK
+                mock_os.access.side_effect = access
+                config_obj = api_mobly.new_testbed_config(
+                    testbed_name="tb_name",
+                    output_path=output_path,
+                    honeydew_config=_HONEYDEW_CONFIG,
+                    mobly_controllers=controllers,
+                    test_params_dict={},
+                    botanist_honeydew_map={},
+                )
+            device = config_obj["TestBeds"][0]["Controllers"]["FuchsiaDevice"][
+                0
+            ]
+            self.assertEqual(
+                device["honeydew_config"]["transports"]["ffx"]["shared_data"],
+                os.path.join(output_path, "shared_data"),
+            )
+
+    @mock.patch.object(api_mobly, "os", autospec=True, spec_set=True)
+    def test_new_testbed_config_raises_without_writable_shared_data(
+        self, mock_os: mock.Mock
+    ) -> None:
+        """Without a writable shared_data or output path, there's no registry
+        directory for this run, so config generation fails instead of falling
+        back to a directory shared with other runs."""
+        mock_os.path = os.path
+        mock_os.W_OK = os.W_OK
+        mock_os.access.return_value = False
+        controllers = [
+            {
+                "type": "FuchsiaDevice",
+                "nodename": "fuchsia_abcd",
+                "shared_data": "/unwritable/shared_data",
+            }
+        ]
+        with self.assertRaises(api_mobly.ApiException):
+            api_mobly.new_testbed_config(
+                testbed_name="tb_name",
+                output_path="/unwritable/output",
+                honeydew_config=_HONEYDEW_CONFIG,
+                mobly_controllers=controllers,
+                test_params_dict={},
+                botanist_honeydew_map={},
+            )
+        mock_os.access.assert_called()

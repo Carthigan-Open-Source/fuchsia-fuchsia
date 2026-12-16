@@ -179,7 +179,8 @@ int main(int argc, char** argv) {
               .power_suspend_enabled = config.power_suspend_enabled(),
           }},
           std::move(topology_client), std::nullopt, std::move(cpu_element_mgr),
-          wait_for_storage_token, std::move(statecontrol_admin));
+          wait_for_storage_token, std::move(statecontrol_admin),
+          config.wait_for_suspending_token());
   // Setup devfs.
   std::shared_ptr<driver_manager::Devfs> devfs;
   driver_runner->root_node()->SetupDevfsForRootNode(devfs);

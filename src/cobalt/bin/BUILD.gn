@@ -4,6 +4,7 @@
 
 import("//build/components.gni")
 import("//build/fuzz.gni")
+import("//sdk/lib/c/experimental.gni")
 import("//third_party/cobalt/metrics_registry.gni")
 
 # Generates the global_metrics_registry.pb file.
@@ -133,6 +134,9 @@ fuchsia_test_package("cobalt_tests") {
       max_severity = "ERROR"
     }
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_test_component("cobalt-testapp") {
@@ -162,6 +166,9 @@ fuchsia_test_package("cobalt-manual-tests") {
       max_severity = "ERROR"
     }
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_test_component("cobalt_testapp_for_prober_do_not_run_manually") {
@@ -205,6 +212,9 @@ fuchsia_test_package("cobalt_tests_do_not_run_manually") {
       max_severity = "ERROR"
     }
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_fuzzer_component("logger-factory-fuzzer-component") {

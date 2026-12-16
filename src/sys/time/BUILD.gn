@@ -11,7 +11,6 @@ group("time") {
     "httpsdate_time_source",
     "testing",
     "timekeeper",
-    "timekeeper_integration",
   ]
 }
 
@@ -27,7 +26,6 @@ group("tests") {
     "lib/time-util:tests",
     "testing:tests",
     "timekeeper:tests",
-    "timekeeper_integration:tests",
   ]
 }
 

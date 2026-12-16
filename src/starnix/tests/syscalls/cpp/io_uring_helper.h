@@ -46,14 +46,31 @@
 #define IORING_REGISTER_PERSONALITY 9
 #endif
 
+#ifndef IOSQE_BUFFER_SELECT
+#define IOSQE_BUFFER_SELECT (1U << 5)
+#endif
+
+#ifndef IORING_CQE_F_BUFFER
+#define IORING_CQE_F_BUFFER (1U << 0)
+#endif
+
+#ifndef IORING_CQE_BUFFER_SHIFT
+#define IORING_CQE_BUFFER_SHIFT 16
+#endif
+
 namespace io_uring_helper {
 
-// Opcode values missing from the ubuntu20.04 sysroot <linux/io_uring.h> enum.
+// Enum values missing from the ubuntu20.04 sysroot <linux/io_uring.h> header.
 inline constexpr __u8 kOpRead = 22;
 inline constexpr __u8 kOpWrite = 23;
+inline constexpr unsigned int kRegisterPbufRing = 22;
+inline constexpr unsigned int kUnregisterPbufRing = 23;
+inline constexpr unsigned int kRegisterPbufStatus = 26;
+inline constexpr __u16 kPbufRingMmap = 1U;
 
 int io_uring_setup(uint32_t entries, io_uring_params* params);
-int io_uring_enter(int fd, int to_submit, int min_complete, int flags, sigset_t* sigset);
+int io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+                   sigset_t* sigset);
 int io_uring_register(int fd, unsigned int opcode, void* arg, unsigned int nr_args);
 
 // The sysroot that is used to build tests does not have an up-to-date definition of the
@@ -131,6 +148,39 @@ struct Sqe {
     __u8 cmd[0];
   };
 };
+
+// Local definitions of provided-buffer-ring UAPI structs missing from the Ubuntu 20.04 sysroot.
+struct BufReg {
+  __u64 ring_addr;
+  __u32 ring_entries;
+  __u16 bgid;
+  __u16 flags;
+  __u64 resv[3];
+};
+static_assert(sizeof(BufReg) == 40);
+
+struct BufStatus {
+  __u32 buf_group;
+  __u32 head;
+  __u32 resv[8];
+};
+static_assert(sizeof(BufStatus) == 40);
+
+struct BufEntry {
+  __u64 addr;
+  __u32 len;
+  __u16 bid;
+  __u16 resv;
+};
+static_assert(sizeof(BufEntry) == 16);
+
+struct RecvmsgOut {
+  __u32 namelen;
+  __u32 controllen;
+  __u32 payloadlen;
+  __u32 flags;
+};
+static_assert(sizeof(RecvmsgOut) == 16);
 
 // An RAII helper class that manages the lifetime and memory mappings of an io_uring instance.
 class IoUring {

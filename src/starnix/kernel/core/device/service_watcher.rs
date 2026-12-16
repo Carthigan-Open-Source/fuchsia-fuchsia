@@ -170,8 +170,7 @@ impl ServiceBindingScope {
     /// Hooks run once in reverse registration order relative to other hooks and scoped devices,
     /// synchronously on the kernel's main async executor with `system_task` while holding the
     /// registering watcher's subscriber lock (for example, `ServiceWatcherDriverStateLock` for
-    /// [`ServiceWatcher`] or `PowerStatsSubscriberLock` for
-    /// [`PowerStatsProvider::watch`](crate::device::power_stats::PowerStatsProvider::watch)).
+    /// [`ServiceWatcher`] or `PowerStatsSubscriberLock` for `PowerStatsProvider::watch`).
     /// `hook` must not block and must respect lock ordering.
     pub fn on_disconnect(&mut self, hook: impl FnOnce(&CurrentTask) + Send + 'static) {
         self.binding.teardown_hooks.push(Box::new(hook));
@@ -267,7 +266,7 @@ struct SubscriberState<Bind, W> {
 /// Manages per-subscriber [`ServiceBindingScope`] bindings under lock level `L`, serializing
 /// `teardown` and `bind` calls, checking instance liveness, rolling back failed binds, and
 /// monitoring channels for peer closure.
-pub(crate) struct ScopedSubscriber<Bind, L, W> {
+pub struct ScopedSubscriber<Bind, L, W> {
     /// Protects `bind` and `active_bindings`, serializing all `teardown` and `bind` calls for
     /// this subscriber so an old binding's teardown always completes before a replacement or
     /// restarted instance's `bind` closure runs.
@@ -284,7 +283,7 @@ where
     L: LockLevel + Send + Sync + 'static,
     W: 'static,
 {
-    pub(crate) fn new(bind: Bind) -> Arc<Self> {
+    pub fn new(bind: Bind) -> Arc<Self> {
         Arc::new(Self {
             state: LockDepMutex::new(SubscriberState { bind, active_bindings: Vec::new() }),
         })
@@ -308,7 +307,7 @@ where
         }
     }
 
-    pub(crate) fn cleanup_stale_bindings(&self, current_task: &CurrentTask) {
+    pub fn cleanup_stale_bindings(&self, current_task: &CurrentTask) {
         {
             let mut state = self.state.lock();
             Self::cleanup_stale_bindings_locked(&mut state, current_task);
@@ -358,7 +357,7 @@ where
         monitored
     }
 
-    pub(crate) fn bind<P>(
+    pub fn bind<P>(
         self: &Arc<Self>,
         current_task: &CurrentTask,
         instance_active: &Arc<LockGuarded<AtomicBool, W>>,

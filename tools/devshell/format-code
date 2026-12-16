@@ -12,7 +12,9 @@
 ## (or on explicit files if specified).
 ##
 ## Options:
-##   --emit             Emit formatted output to stdout instead of modifying files.
+##   --emit             Emit formatted output for a single file to stdout
+##                      instead of modifying files (reads the file from disk
+##                      when stdin is a TTY; otherwise reads stdin).
 ##   --all              Format all tracked files in the repository.
 ##   --all-repositories Run in every active repository in the checkout, not
 ##                      only the one enclosing the current directory.

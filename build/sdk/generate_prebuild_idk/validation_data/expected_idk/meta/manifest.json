@@ -13,11 +13,6 @@
       "type": "bind_library"
     },
     {
-      "meta": "dart/sl4f/meta.json",
-      "stable": true,
-      "type": "dart_library"
-    },
-    {
       "meta": "docs/sdk_notice.json",
       "stable": true,
       "type": "documentation"

@@ -11,12 +11,15 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <fstream>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -27,13 +30,14 @@
 #include <linux/seccomp.h>
 
 #ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
-#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH (1UL << 4)
+#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH (1UL << 4U)
 #endif  // SECCOMP_FILTER_FLAG_TSYNC_ESRCH
 
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
 #endif
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -645,6 +649,184 @@ TEST(SeccompTest, TsyncConcurrentWithThreadCreation) {
       EXPECT_EQ(0, unfiltered_threads.load());
     });
     ASSERT_TRUE(helper.WaitForChildren()) << "iteration " << i;
+  }
+}
+
+constexpr uint32_t kTsyncEsrchFlags = static_cast<uint32_t>(SECCOMP_FILTER_FLAG_TSYNC) |
+                                      static_cast<uint32_t>(SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
+
+std::array<sock_filter, 4> MakeBlockSyscallFilter(uint32_t syscall_nr, uint32_t action) {
+  return std::to_array<sock_filter>({
+      BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, syscall_nr, 1, 0),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+      BPF_STMT(BPF_RET | BPF_K, action),
+  });
+}
+
+// Reads a single byte using only the raw `read` syscall so it is safe in SECCOMP_MODE_STRICT.
+char ReadSingleByteRaw(int fd) {
+  char value = '\0';
+  ssize_t nread = HANDLE_EINTR(syscall(__NR_read, fd, &value, 1));
+  return nread == 1 ? value : '\0';
+}
+
+// Verifies strict-mode enforcement using only strict-mode-allowed raw syscalls (`write`, `exit`)
+// followed by a disallowed `getpid` probe.
+void ProbeStrictModeAndExit(char tsync_status, int parent_write_fd) {
+  if (tsync_status != 'E') {
+    char err_code = (tsync_status != '\0') ? tsync_status : 'R';
+    syscall(__NR_write, parent_write_fd, &err_code, 1);
+    syscall(__NR_exit, 0);
+  }
+  char strict_marker = 'S';
+  syscall(__NR_write, parent_write_fd, &strict_marker, 1);
+  // `getpid` is unconditionally allowed by the sibling's TSYNC filter, so returning here would
+  // mean `always_allow` bypassed strict mode instead of killing the thread (Linux) or process
+  // (Starnix) with SIGKILL.
+  syscall(__NR_getpid);
+  char bypass_marker = 'B';
+  syscall(__NR_write, parent_write_fd, &bypass_marker, 1);
+  syscall(__NR_exit, 0);
+}
+
+// Test that TSYNC fails with ESRCH when a sibling thread is in SECCOMP_MODE_STRICT and leaves
+// strict-mode enforcement intact on the sibling thread.
+TEST(SeccompTest, TsyncRejectsStrictThread) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  test_helper::ScopedPipe parent_pipe;
+
+  pid_t child = helper.RunInForkedProcess([&] {
+    parent_pipe.ReadSide().reset();
+    test_helper::ScopedPipe strict_ready_pipe;
+    test_helper::ScopedPipe tsync_done_pipe;
+    ASSERT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), SyscallSucceeds());
+
+    int strict_ready_write_fd = strict_ready_pipe.WriteSide().get();
+    int tsync_done_read_fd = tsync_done_pipe.ReadSide().get();
+    int parent_write_fd = parent_pipe.WriteSide().get();
+    std::thread strict_thread([strict_ready_write_fd, tsync_done_read_fd, parent_write_fd] {
+      if (syscall(__NR_seccomp, SECCOMP_SET_MODE_STRICT, 0, nullptr) != 0) {
+        char err = 'E';
+        syscall(__NR_write, strict_ready_write_fd, &err, 1);
+        return;
+      }
+      char ready = 'R';
+      syscall(__NR_write, strict_ready_write_fd, &ready, 1);
+      ProbeStrictModeAndExit(ReadSingleByteRaw(tsync_done_read_fd), parent_write_fd);
+    });
+
+    char ready = '\0';
+    EXPECT_THAT(HANDLE_EINTR(read(strict_ready_pipe.ReadSide().get(), &ready, 1)),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ('R', ready);
+
+    auto filter = MakeBlockSyscallFilter(kFilteredSyscall, SECCOMP_RET_KILL);
+    sock_fprog prog = {.len = static_cast<uint16_t>(filter.size()), .filter = filter.data()};
+    int64_t tsync_ret = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, kTsyncEsrchFlags, &prog);
+    char tsync_status = (ready == 'R' && tsync_ret == -1 && errno == ESRCH) ? 'E' : 'X';
+    EXPECT_THAT(HANDLE_EINTR(write(tsync_done_pipe.WriteSide().get(), &tsync_status, 1)),
+                SyscallSucceedsWithValue(1));
+    strict_thread.join();
+  });
+
+  parent_pipe.WriteSide().reset();
+  std::string outcome;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(parent_pipe.ReadSide().get(), &outcome));
+  parent_pipe.ReadSide().reset();
+  // TODO(https://fxbug.dev/597391227): Starnix's `SeccompState::do_strict` sends SIGKILL to the
+  // thread group, terminating the whole process instead of only the offending thread as Linux does.
+  const int expected_signal = test_helper::IsStarnix() ? SIGKILL : 0;
+  EXPECT_TRUE(
+      helper.WaitForChild(child, /*expected_exit_status=*/0, expected_signal).determined_result);
+  ASSERT_EQ("S", outcome);
+}
+
+// Test that SECCOMP_SET_MODE_STRICT and SECCOMP_FILTER_FLAG_TSYNC serialize cleanly: either
+// TSYNC wins (and SECCOMP_SET_MODE_STRICT returns EINVAL while the filter applies to the sibling),
+// or SECCOMP_SET_MODE_STRICT wins (and TSYNC returns ESRCH while the sibling remains in strict
+// mode and is killed on a disallowed syscall that the filter would allow).
+TEST(SeccompTest, TsyncConcurrentWithStrictMode) {
+  constexpr int kIterations = 20;
+  constexpr int kFilterErrno = EXDEV;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+
+  for (int i = 0; i < kIterations; i++) {
+    test_helper::ScopedPipe parent_pipe;
+
+    pid_t child = helper.RunInForkedProcess([&] {
+      parent_pipe.ReadSide().reset();
+      test_helper::ScopedPipe a_to_b_pipe;
+      ASSERT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), SyscallSucceeds());
+
+      auto filter = MakeBlockSyscallFilter(kFilteredSyscall,
+                                           SECCOMP_RET_ERRNO | static_cast<uint32_t>(kFilterErrno));
+      sock_fprog prog = {.len = static_cast<uint16_t>(filter.size()), .filter = filter.data()};
+
+      std::atomic<int> ready = 0;
+      int a_to_b_read_fd = a_to_b_pipe.ReadSide().get();
+      int parent_write_fd = parent_pipe.WriteSide().get();
+      std::thread strict_thread([&ready, a_to_b_read_fd, parent_write_fd] {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 2) {
+          std::this_thread::yield();
+        }
+
+        int64_t strict_ret = syscall(__NR_seccomp, SECCOMP_SET_MODE_STRICT, 0, nullptr);
+        int strict_errno = errno;
+        char tsync_status = ReadSingleByteRaw(a_to_b_read_fd);
+
+        if (strict_ret == 0) {
+          ProbeStrictModeAndExit(tsync_status, parent_write_fd);
+          return;
+        }
+
+        char outcome = 'F';
+        if (tsync_status != 'A' || strict_errno != EINVAL) {
+          outcome = 'M';
+        } else if (syscall(kFilteredSyscall) != -1 || errno != kFilterErrno) {
+          outcome = 'U';
+        }
+        syscall(__NR_write, parent_write_fd, &outcome, 1);
+      });
+
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+
+      int64_t tsync_ret = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, kTsyncEsrchFlags, &prog);
+      int tsync_errno = errno;
+      char tsync_status = 'X';
+      if (tsync_ret == 0) {
+        tsync_status = 'A';
+      } else if (tsync_ret == -1 && tsync_errno == ESRCH) {
+        tsync_status = 'E';
+      }
+      EXPECT_THAT(HANDLE_EINTR(write(a_to_b_pipe.WriteSide().get(), &tsync_status, 1)),
+                  SyscallSucceedsWithValue(1));
+      strict_thread.join();
+    });
+
+    parent_pipe.WriteSide().reset();
+    std::string outcome;
+    ASSERT_TRUE(files::ReadFileDescriptorToString(parent_pipe.ReadSide().get(), &outcome));
+    parent_pipe.ReadSide().reset();
+    if (outcome == "S" || outcome == "F") {
+      // TODO(https://fxbug.dev/597391227): Starnix's `SeccompState::do_strict` sends SIGKILL to
+      // the thread group, terminating the whole process instead of only the offending thread as
+      // Linux does.
+      const int expected_signal = (outcome == "S" && test_helper::IsStarnix()) ? SIGKILL : 0;
+      ASSERT_TRUE(
+          helper.WaitForChild(child, /*expected_exit_status=*/0, expected_signal).determined_result)
+          << "iteration " << i;
+    } else {
+      EXPECT_TRUE(helper.WaitForChild(child, /*expected_exit_status=*/0).determined_result)
+          << "iteration " << i;
+      FAIL() << "iteration " << i << ": unexpected serialization outcome '" << outcome << "'";
+    }
   }
 }
 

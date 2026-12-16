@@ -20,8 +20,8 @@ use crate::vfs::socket::{
 use ebpf::{BpfValue, EbpfProgram, EbpfProgramContext, EbpfPtr, ProgramArgument, Type};
 use ebpf_api::{
     AttachType, BPF_SOCK_ADDR_TYPE, BPF_SOCK_TYPE, BpfSockContext, CgroupSockAddrProgramContext,
-    CgroupSockOptProgramContext, CgroupSockProgramContext, CurrentTaskContext, Map, MapValueRef,
-    MapsContext, ProgramType, ReturnValueContext, SocketRef,
+    CgroupSockOptProgramContext, CgroupSockProgramContext, CurrentTaskContext, HasSocketCookie,
+    Map, MapValueRef, MapsContext, ProgramType, ReturnValueContext,
 };
 use fidl_fuchsia_net_filter as fnet_filter;
 use fuchsia_component::client::connect_to_protocol_sync;
@@ -157,13 +157,9 @@ impl<'a> ProgramArgument for &'_ mut BpfSockAddr<'a> {
     }
 }
 
-impl<'a, 'b> SocketRef for &'a mut BpfSockAddr<'a> {
+impl<'a> HasSocketCookie for &'a mut BpfSockAddr<'a> {
     fn get_socket_cookie(&self) -> Option<u64> {
         self.bpf_sock.get_socket_cookie()
-    }
-
-    fn get_socket_uid(&self) -> Option<uid_t> {
-        self.bpf_sock.get_socket_uid()
     }
 }
 
@@ -285,7 +281,7 @@ impl<'a> ProgramArgument for &'_ BpfSock<'a> {
     }
 }
 
-impl<'a> SocketRef for &'_ BpfSock<'a> {
+impl<'a> HasSocketCookie for &'_ BpfSock<'a> {
     fn get_socket_cookie(&self) -> Option<u64> {
         self.socket.and_then(|socket| {
             socket
@@ -293,10 +289,6 @@ impl<'a> SocketRef for &'_ BpfSock<'a> {
                 .inspect_err(|errno| log_error!("Failed to get socket cookie: {:?}", errno))
                 .ok()
         })
-    }
-
-    fn get_socket_uid(&self) -> Option<uid_t> {
-        self.socket.map(|socket| socket.uid())
     }
 }
 

@@ -428,6 +428,8 @@ void SimpleUnion::Decode(::fidl::Decoder* _decoder, SimpleUnion* value, size_t o
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::nullable::SimpleUnion::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -520,6 +522,342 @@ zx_status_t StructWithNullableUnion::Clone(StructWithNullableUnion* _result) con
   if (_status != ZX_OK)
     return _status;
   return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_nullable_StructWithNullableBoundedStringTable;
+const fidl_type_t* StructWithNullableBoundedString::FidlType = &test_nullable_StructWithNullableBoundedStringTable;
+
+::std::unique_ptr<StructWithNullableBoundedString> StructWithNullableBoundedString::New() { return ::std::make_unique<StructWithNullableBoundedString>(); }
+
+void StructWithNullableBoundedString::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                             std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<StructWithNullableBoundedString>::value) {
+    memcpy(_encoder->template GetPtr<StructWithNullableBoundedString>(_offset), this, sizeof(StructWithNullableBoundedString));
+  } else {
+    ::fidl::Encode(_encoder, &bounded, _offset + 0);
+    ::fidl::Encode(_encoder, &max_bounded, _offset + 16);
+  }
+}
+
+void StructWithNullableBoundedString::Decode(::fidl::Decoder* _decoder, StructWithNullableBoundedString* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<StructWithNullableBoundedString>::value) {
+    memcpy(_value, _decoder->template GetPtr<StructWithNullableBoundedString>(_offset), sizeof(StructWithNullableBoundedString));
+  } else {
+    ::fidl::Decode(_decoder, &_value->bounded, _offset + 0);
+    ::fidl::Decode(_decoder, &_value->max_bounded, _offset + 16);
+  }
+}
+
+zx_status_t StructWithNullableBoundedString::Clone(StructWithNullableBoundedString* _result) const {
+  zx_status_t _status = ::fidl::Clone(bounded, &_result->bounded);
+  if (_status != ZX_OK)
+    return _status;
+  _status = ::fidl::Clone(max_bounded, &_result->max_bounded);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_nullable_StructWithNullableBoundedVectorTable;
+const fidl_type_t* StructWithNullableBoundedVector::FidlType = &test_nullable_StructWithNullableBoundedVectorTable;
+
+::std::unique_ptr<StructWithNullableBoundedVector> StructWithNullableBoundedVector::New() { return ::std::make_unique<StructWithNullableBoundedVector>(); }
+
+void StructWithNullableBoundedVector::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                             std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<StructWithNullableBoundedVector>::value) {
+    memcpy(_encoder->template GetPtr<StructWithNullableBoundedVector>(_offset), this, sizeof(StructWithNullableBoundedVector));
+  } else {
+    ::fidl::Encode(_encoder, &bounded, _offset + 0);
+    ::fidl::Encode(_encoder, &max_bounded, _offset + 16);
+  }
+}
+
+void StructWithNullableBoundedVector::Decode(::fidl::Decoder* _decoder, StructWithNullableBoundedVector* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<StructWithNullableBoundedVector>::value) {
+    memcpy(_value, _decoder->template GetPtr<StructWithNullableBoundedVector>(_offset), sizeof(StructWithNullableBoundedVector));
+  } else {
+    ::fidl::Decode(_decoder, &_value->bounded, _offset + 0);
+    ::fidl::Decode(_decoder, &_value->max_bounded, _offset + 16);
+  }
+}
+
+zx_status_t StructWithNullableBoundedVector::Clone(StructWithNullableBoundedVector* _result) const {
+  zx_status_t _status = ::fidl::Clone(bounded, &_result->bounded);
+  if (_status != ZX_OK)
+    return _status;
+  _status = ::fidl::Clone(max_bounded, &_result->max_bounded);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_nullable_RecursiveNodeTable;
+const fidl_type_t* RecursiveNode::FidlType = &test_nullable_RecursiveNodeTable;
+
+::std::unique_ptr<RecursiveNode> RecursiveNode::New() { return ::std::make_unique<RecursiveNode>(); }
+
+void RecursiveNode::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                           std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<RecursiveNode>::value) {
+    memcpy(_encoder->template GetPtr<RecursiveNode>(_offset), this, sizeof(RecursiveNode));
+  } else {
+    ::fidl::Encode(_encoder, &value, _offset + 0);
+    ::fidl::Encode(_encoder, &next, _offset + 8);
+  }
+}
+
+void RecursiveNode::Decode(::fidl::Decoder* _decoder, RecursiveNode* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<RecursiveNode>::value) {
+    memcpy(_value, _decoder->template GetPtr<RecursiveNode>(_offset), sizeof(RecursiveNode));
+  } else {
+    ::fidl::Decode(_decoder, &_value->value, _offset + 0);
+    ::fidl::Decode(_decoder, &_value->next, _offset + 8);
+  }
+}
+
+zx_status_t RecursiveNode::Clone(RecursiveNode* _result) const {
+  zx_status_t _status = ::fidl::Clone(value, &_result->value);
+  if (_status != ZX_OK)
+    return _status;
+  _status = ::fidl::Clone(next, &_result->next);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_nullable_RecursiveUnionTable;
+const fidl_type_t* RecursiveUnion::FidlType = &test_nullable_RecursiveUnionTable;
+
+::std::unique_ptr<RecursiveUnion> RecursiveUnion::New() { return ::std::make_unique<RecursiveUnion>(); }
+
+RecursiveUnion::RecursiveUnion() {}
+
+RecursiveUnion::~RecursiveUnion() {
+  Destroy();
+}
+
+RecursiveUnion::RecursiveUnion(RecursiveUnion&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::nullable::RecursiveUnion::Tag::kValue:
+      value_ = std::move(other.value_);
+      break;
+    case ::test::nullable::RecursiveUnion::Tag::kChildren:
+      new (&children_)::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>();
+      children_ = std::move(other.children_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid):
+      break;
+    default:
+      new (&unknown_data_) decltype(unknown_data_);
+      unknown_data_ = std::move(other.unknown_data_);
+      break;
+  }
+}
+
+RecursiveUnion& RecursiveUnion::operator=(RecursiveUnion&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::nullable::RecursiveUnion::Tag::kValue:
+        value_ = std::move(other.value_);
+        break;
+      case ::test::nullable::RecursiveUnion::Tag::kChildren:
+        new (&children_)::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>();
+        children_ = std::move(other.children_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid):
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        unknown_data_ = std::move(other.unknown_data_);
+        break;
+    }
+  }
+  return *this;
+}
+
+RecursiveUnion RecursiveUnion::WithValue(int32_t&& val) {
+  RecursiveUnion result;
+  result.set_value(std::move(val));
+  return result;
+}
+RecursiveUnion RecursiveUnion::WithChildren(::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>&& val) {
+  RecursiveUnion result;
+  result.set_children(std::move(val));
+  return result;
+}
+
+void RecursiveUnion::Encode(::fidl::Encoder* encoder, size_t offset,
+                            std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::nullable::RecursiveUnion::Tag::kValue: {
+      if (::fidl::EncodingInlineSize<int32_t>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &value_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &value_,
+          encoder->Alloc(::fidl::EncodingInlineSize<int32_t, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::nullable::RecursiveUnion::Tag::kChildren: {
+      if (::fidl::EncodingInlineSize<::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &children_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &children_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::nullable::RecursiveUnion::Tag::kUnknown: {
+      ::fidl::EncodeUnknownBytes(encoder, &unknown_data_, offset + offsetof(fidl_union_t, envelope));
+      *encoder->GetPtr<uint64_t>(offset) = tag_;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void RecursiveUnion::Decode(::fidl::Decoder* _decoder, RecursiveUnion* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::nullable::RecursiveUnion::Tag::kValue: {
+      ::fidl::Decode(_decoder, &value->value_, value_offset);
+      break;
+    }
+    case ::test::nullable::RecursiveUnion::Tag::kChildren: {
+      value->children_.~decltype(value->children_)();
+      new (&value->children_)::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>();
+      ::fidl::Decode(_decoder, &value->children_, value_offset);
+      break;
+    }
+    case static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid):
+      break;
+    default: {
+      auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
+      value->unknown_data_.resize(unknown_info.num_bytes);
+      ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      break;
+    }
+  }
+}
+
+zx_status_t RecursiveUnion::Clone(RecursiveUnion* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::nullable::RecursiveUnion::Tag::Invalid:
+      return ZX_OK;
+    case ::test::nullable::RecursiveUnion::Tag::kValue:
+      return ::fidl::Clone(value_, &result->value_);
+    case ::test::nullable::RecursiveUnion::Tag::kChildren:
+      new (&result->children_)::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>();
+      return ::fidl::Clone(children_, &result->children_);
+    default:
+      new (&result->unknown_data_) decltype(unknown_data_);
+      return ::fidl::Clone(unknown_data_, &result->unknown_data_);
+      return ZX_OK;
+  }
+}
+
+RecursiveUnion& RecursiveUnion::set_value(int32_t value) {
+  EnsureStorageInitialized(::test::nullable::RecursiveUnion::Tag::kValue);
+  value_ = std::move(value);
+  return *this;
+}
+
+RecursiveUnion& RecursiveUnion::set_children(::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>> value) {
+  EnsureStorageInitialized(::test::nullable::RecursiveUnion::Tag::kChildren);
+  children_ = std::move(value);
+  return *this;
+}
+RecursiveUnion& RecursiveUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
+  EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::nullable::RecursiveUnion::Tag::kUnknown);
+  unknown_data_ = std::move(bytes);
+  return *this;
+}
+
+void RecursiveUnion::Destroy() {
+  switch (tag_) {
+    case ::test::nullable::RecursiveUnion::Tag::kValue:
+      break;
+    case ::test::nullable::RecursiveUnion::Tag::kChildren:
+      children_.~decltype(children_)();
+      break;
+
+    case static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid):
+      break;
+    default:
+      unknown_data_.~decltype(unknown_data_)();
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid);
+}
+
+void RecursiveUnion::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid):
+        break;
+      case ::test::nullable::RecursiveUnion::Tag::kValue:
+        new (&value_) int32_t();
+        break;
+      case ::test::nullable::RecursiveUnion::Tag::kChildren:
+        new (&children_)::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>();
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        break;
+    }
+  }
 }
 
 //

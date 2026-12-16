@@ -71,6 +71,33 @@ The suite evaluates 3 core tracks across Light and Heavy concurrency mixes:
    * **Run 3.2: Stress (Heavy)** (`stress_heavy`) - Emulates Fairness (Heavy)
      under combined CPU load and simulated memory pressure (`Warning` level).
 
+### Opt-In Tracks (Excluded from `--track all`)
+
+Additional tracks are opt-in so CI performance metric expectations and
+small-board storage budgets remain unchanged:
+
+* **Track 4: Streaming** (`--track streaming`) - Sustained sequential write
+  workloads (`streaming_max`, `streaming_contended`, `streaming_paced`).
+* **Track 5: Fsync & Cold-Read Contention** (`--track fsync`) - Evaluates
+  synchronous write coalescing and cold-cache read latency under flush load.
+  Prints per-persona throughput and `p50`/`p95`/`p99` op and fsync latencies
+  (and emits the corresponding `p50`/`p95`/`p99` metrics to `--output-fuchsiaperf`):
+  * **Run 5.1: `fsync_burst`** - Two unthrottled 4 KiB random writers that
+    `fsync` every write (`SyncWriter`) plus one 10 MiB/s 4 KiB random reader
+    (`Reader`).
+  * **Run 5.2: `sync_cold_read`** - Two 2 MiB/s 4 KiB random writers that
+    `fsync` every write (`SyncWriter`) plus one 2 MiB/s 4 KiB cold-cache random
+    reader (`ColdReader`) over a prefilled 1 GiB file. Before timing starts, the
+    reader file is populated with non-zero bytes, synced, hard-linked from a
+    temporary name, and unlinked so Fxfs drops the cached VMO, and reads visit
+    shuffled disjoint 128 KiB chunks to avoid read-ahead hits.
+  * **Run 5.3: `sync_cold_read_heavy`** - `sync_cold_read` plus one 128 KiB
+    sequential writer (`Download`) at 300 MiB/s over a 4 GiB file with no
+    mid-stream `fsync`.
+  * **Run 5.4: `sync_cold_read_heavy_n4`** - Same as `sync_cold_read_heavy`,
+    with `SyncWriter` issuing `fsync` every 4 writes instead of every write to
+    increase dirty write volume per cache flush.
+
 ---
 
 ## Experimental Findings & Shortcomings
@@ -112,9 +139,21 @@ package name is `io-stress-test-gn`, while Bazel uses `io-stress-test`):
 fx test io_stress_suite
 ```
 
-To run a specific evaluation track (e.g. `fairness`, `correctness`, or `stress`):
+To run a specific evaluation track (e.g. `fairness`, `correctness`, `stress`,
+`streaming`, or `fsync`):
 ```bash
 fx test io_stress_suite -- --track fairness
+```
+
+To run the fsync and cold-read contention track or an individual workload from
+it (each defaults to 10 s and prints per-persona throughput and `p50`/`p95`/`p99`
+op and fsync latencies):
+```bash
+fx test io_stress_suite -- --track fsync
+fx test io_stress_suite -- --track fsync_burst
+fx test io_stress_suite -- --track sync_cold_read
+fx test io_stress_suite -- --track sync_cold_read_heavy
+fx test io_stress_suite -- --track sync_cold_read_heavy_n4
 ```
 
 For manual one-off experimentation with specific workload combinations, you can invoke the standalone `io_stress` component directly:

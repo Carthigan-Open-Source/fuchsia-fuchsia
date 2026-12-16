@@ -25,6 +25,20 @@ template struct ::fidl::internal::WireCodingTraits<::test_versions::wire::Bits, 
 template struct ::fidl::internal::WireCodingTraits<::test_versions::wire::Bits, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
 template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_versions::wire::ReplacementEnum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_versions::wire::ReplacementEnum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  *position.As<::test_versions::wire::ReplacementEnum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_versions::wire::ReplacementEnum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_versions::wire::ReplacementEnum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_versions::wire::ReplacementEnum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+template <bool IsRecursive>
 void fidl::internal::WireCodingTraits<::test_versions::wire::Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
     ::fidl::internal::WireEncoder* encoder, ::test_versions::wire::Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
   *position.As<::test_versions::wire::Enum>() = *value;
@@ -74,6 +88,7 @@ auto ::test_versions::wire::Union::Which() const -> ::test_versions::wire::Union
   ZX_ASSERT(!has_invalid_tag());
   switch (ordinal_) {
     case ::test_versions::wire::Union::Ordinal::kX:
+    case ::test_versions::wire::Union::Ordinal::kRenamedY:
       return static_cast<::test_versions::wire::Union::Tag>(ordinal_);
     default:
       return ::test_versions::wire::Union::Tag::_do_not_handle_this__write_a_default_case_instead;
@@ -88,6 +103,9 @@ void ::test_versions::wire::Union::SizeAndOffsetAssertionHelper() {
 ::test_versions::wire::Union::~Union() {
   switch (ordinal_) {
     case ::test_versions::wire::Union::Ordinal::kX:
+      envelope_.As<uint32_t>().clear_data();
+      break;
+    case ::test_versions::wire::Union::Ordinal::kRenamedY:
       envelope_.As<uint32_t>().clear_data();
       break;
     default:
@@ -109,6 +127,9 @@ void ::test_versions::wire::Union::_Move(Union&& other) {
   ordinal_ = other.ordinal_;
   switch (ordinal_) {
     case ::test_versions::wire::Union::Ordinal::kX:
+      envelope_.As<uint32_t>() = std::move(other.envelope_.As<uint32_t>());
+      break;
+    case ::test_versions::wire::Union::Ordinal::kRenamedY:
       envelope_.As<uint32_t>() = std::move(other.envelope_.As<uint32_t>());
       break;
     default:
@@ -142,6 +163,23 @@ const uint32_t& test_versions::wire::Union::x() const {
   return envelope_.As<uint32_t>().get_data();
 }
 
+bool test_versions::wire::Union::is_renamed_y() const { return ordinal_ == ::test_versions::wire::Union::Ordinal::kRenamedY; }
+::test_versions::wire::Union test_versions::wire::Union::WithRenamedY(uint32_t val) {
+  Union result;
+  result.ordinal_ = ::test_versions::wire::Union::Ordinal::kRenamedY;
+  result.envelope_.As<uint32_t>().set_data(std::move(val));
+  return result;
+}
+
+uint32_t& test_versions::wire::Union::renamed_y() {
+  ZX_ASSERT(ordinal_ == ::test_versions::wire::Union::Ordinal::kRenamedY);
+  return envelope_.As<uint32_t>().get_data();
+}
+const uint32_t& test_versions::wire::Union::renamed_y() const {
+  ZX_ASSERT(ordinal_ == ::test_versions::wire::Union::Ordinal::kRenamedY);
+  return envelope_.As<uint32_t>().get_data();
+}
+
 static_assert(std::is_standard_layout_v<::test_versions::wire::Union>);
 
 template <typename Constraint, bool IsRecursive>
@@ -170,6 +208,9 @@ void fidl::internal::WireCodingTraits<::test_versions::wire::Union, Constraint, 
     case 1:  // ::test_versions::wire::Union::Tag::kX
       encode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
       break;
+    case 2:  // ::test_versions::wire::Union::Tag::kRenamedY
+      encode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+      break;
     default:
       encode_inline_size = 0;
       break;
@@ -177,6 +218,9 @@ void fidl::internal::WireCodingTraits<::test_versions::wire::Union, Constraint, 
   ::fidl::internal::EncodeFn<IsRecursive> encode_fn;
   switch (u->tag) {
     case 1:  // ::test_versions::wire::Union::Tag::kX
+      encode_fn = ::fidl::internal::MakeEncodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+      break;
+    case 2:  // ::test_versions::wire::Union::Tag::kRenamedY
       encode_fn = ::fidl::internal::MakeEncodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
       break;
     default:
@@ -211,6 +255,9 @@ void fidl::internal::WireCodingTraits<::test_versions::wire::Union, Constraint, 
     case ::test_versions::wire::Union::Tag::kX:
       decode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
       break;
+    case ::test_versions::wire::Union::Tag::kRenamedY:
+      decode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+      break;
     default:
       decode_inline_size = 0;
       break;
@@ -218,6 +265,9 @@ void fidl::internal::WireCodingTraits<::test_versions::wire::Union, Constraint, 
   DecodeFn<IsRecursive> decode_fn;
   switch (tag) {
     case ::test_versions::wire::Union::Tag::kX:
+      decode_fn = ::fidl::internal::MakeDecodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+      break;
+    case ::test_versions::wire::Union::Tag::kRenamedY:
       decode_fn = ::fidl::internal::MakeDecodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
       break;
     default:
@@ -233,6 +283,9 @@ template struct ::fidl::internal::WireCodingTraits<::test_versions::wire::Union,
 template struct ::fidl::internal::WireCodingTraits<::test_versions::wire::Union, ::fidl::internal::WireCodingConstraintUnion<true>, false>;
 
 bool ::fidl::WireTableFrame<::test_versions::wire::Table>::HasUnknownData() const {
+  if (!reserved_1_.IsZeroEnvelope()) {
+    return true;
+  }
   return false;
 }
 
@@ -240,6 +293,12 @@ uint64_t fidl::WireTableFrame<::test_versions::wire::Table>::ComputeMaxOrdinal()
   uint64_t max_ordinal = 0;
   if (!x_.has_data()) {
     max_ordinal = 1;
+  }
+  if (!reserved_1_.IsZeroEnvelope()) {
+    max_ordinal = 1;
+  }
+  if (!replaced_field_.has_data()) {
+    max_ordinal = 3;
   }
   return max_ordinal;
 }
@@ -262,7 +321,7 @@ void test_versions::wire::Table::Init(::fidl::ObjectView<::fidl::WireTableFrame<
 bool ::test_versions::wire::Table::IsEmpty() const { return max_ordinal_ == 0; }
 
 bool ::test_versions::wire::Table::HasUnknownData() const {
-  if (max_ordinal_ > 1) {
+  if (max_ordinal_ > 3) {
     return true;
   }
   if (frame_ptr_ == nullptr) {
@@ -294,6 +353,35 @@ bool test_versions::wire::Table::has_x() const {
   ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
   frame_ptr_->x_.set_data(std::move(elem));
   max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(1));
+  return *this;
+}
+
+uint64_t& test_versions::wire::Table::replaced_field() const {
+  ZX_ASSERT(has_replaced_field());
+  return frame_ptr_->replaced_field_.get_data();
+}
+
+bool test_versions::wire::Table::has_replaced_field() const {
+  return max_ordinal_ >= 3 && frame_ptr_->replaced_field_.has_data();
+}
+
+::test_versions::wire::Table& test_versions::wire::Table::clear_replaced_field() {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->replaced_field_.clear_data();
+  max_ordinal_ = frame_ptr_->ComputeMaxOrdinal();
+  return *this;
+}
+
+::test_versions::wire::Table& test_versions::wire::Table::set_replaced_field(::fidl::ObjectView<uint64_t> elem) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->replaced_field_.set_data(elem);
+  max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(3));
+  return *this;
+}
+
+::test_versions::wire::Table& test_versions::wire::Table::set_replaced_field(std::nullptr_t) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->replaced_field_.set_data(nullptr);
   return *this;
 }
 
@@ -337,6 +425,28 @@ BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, 
   table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(1));
   return *static_cast<BuilderImpl*>(this);
 }
+template <typename BuilderImpl>
+bool fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, BuilderImpl>::has_replaced_field() const {
+  return table_.has_replaced_field();
+}
+
+template <typename BuilderImpl>
+void fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, BuilderImpl>::clear_replaced_field() {
+  table_.clear_replaced_field();
+}
+
+template <typename BuilderImpl>
+uint64_t& fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, BuilderImpl>::replaced_field() const {
+  return table_.replaced_field();
+}
+template <typename BuilderImpl>
+BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, BuilderImpl>::replaced_field(Wrapper_Ignore_Me_<::fidl::ObjectView<uint64_t>> elem) {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  ZX_DEBUG_ASSERT(elem.value.get() != nullptr);
+  table_.frame_ptr_->replaced_field_.set_data(elem.value);
+  table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(3));
+  return *static_cast<BuilderImpl*>(this);
+}
 
 template class fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, ::fidl::WireTableBuilder<::test_versions::wire::Table>>;
 template class fidl::internal::WireTableBaseBuilder<::test_versions::wire::Table, ::fidl::WireTableExternalBuilder<::test_versions::wire::Table>>;
@@ -370,11 +480,17 @@ void fidl::internal::WireCodingTraits<::test_versions::wire::Table, ::fidl::inte
       case 0:
         encode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
         break;
+      case 2:
+        encode_inline_size = ::fidl::internal::WireCodingTraits<uint64_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+        break;
     }
     ::fidl::internal::EncodeFn<IsRecursive> encode_fn = nullptr;
     switch (i) {
       case 0:
         encode_fn = ::fidl::internal::MakeEncodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+        break;
+      case 2:
+        encode_fn = ::fidl::internal::MakeEncodeFn<uint64_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
         break;
     }
     WirePosition envelope_position = vector_position + i * sizeof(fidl_envelope_t);
@@ -402,11 +518,17 @@ void fidl::internal::WireCodingTraits<::test_versions::wire::Table, ::fidl::inte
       case 0:
         decode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
         break;
+      case 2:
+        decode_inline_size = ::fidl::internal::WireCodingTraits<uint64_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+        break;
     }
     DecodeFn<IsRecursive> decode_fn = nullptr;
     switch (i) {
       case 0:
         decode_fn = ::fidl::internal::MakeDecodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+        break;
+      case 2:
+        decode_fn = ::fidl::internal::MakeDecodeFn<uint64_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
         break;
     }
     ::fidl::internal::WireDecodeOptionalEnvelope(decode_inline_size, decode_fn, decoder, vector_position + i * sizeof(fidl_envelope_t), inner_depth);

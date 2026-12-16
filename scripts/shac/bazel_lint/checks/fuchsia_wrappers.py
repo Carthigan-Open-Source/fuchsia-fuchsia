@@ -296,9 +296,9 @@ class FuchsiaWrappersCheck(BazelCheck):
         # third-party Rust crates and cannot depend on platform wrappers under
         # //build/bazel/rules/.
         "build/bazel/update-rustc-third-party/**",
-        # The Fuchsia C/C++, Rust, and host test wrapper rules themselves load
-        # and invoke the underlying upstream rules.
-        "build/bazel/rules/cc/**",
+        # The Fuchsia C/C++, Rust, and host test wrapper macro implementations
+        # themselves load and invoke the underlying upstream macros/rules.
+        "build/bazel/rules/cc/private/*.bzl",
         "build/bazel/rules/host_tests/*.bzl",
         "build/bazel/rules/rust/**",
         # The Fuchsia Bazel SDK rules and tests cannot depend on platform
@@ -309,6 +309,10 @@ class FuchsiaWrappersCheck(BazelCheck):
         # `_is_sdk_target_call()`.)
         "build/bazel_sdk/bazel_rules_fuchsia/**",
         "build/bazel_sdk/tests/**",
+        # Standalone `#![no_std]` / `-nostdlib` static-PIE Rust binary macro;
+        # cannot use `rustc_binary` because it unconditionally adds
+        # `fdio_for_rust_stdlib` (pulling in libc, Scudo, and `PT_INTERP`).
+        "build/vx/vx_rust_binary.bzl",
     )
     supports_allowlist = True
     supports_targets_allowlist = True

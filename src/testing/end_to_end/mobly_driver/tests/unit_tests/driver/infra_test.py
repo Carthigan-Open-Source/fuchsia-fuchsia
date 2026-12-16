@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from datetime import timedelta
 from typing import Any
+from unittest import mock
 from unittest.mock import call, mock_open, patch
 
 import yaml
+from mobly_driver.api import api_mobly
 from mobly_driver.driver import common, infra
 
 _HONEYDEW_CONFIG: dict[str, Any] = {
@@ -300,6 +302,31 @@ class InfraMoblyDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+
+    @mock.patch.object(
+        common,
+        "read_json_from_file",
+        return_value=[],
+        autospec=True,
+    )
+    @mock.patch.object(
+        api_mobly,
+        "new_testbed_config",
+        side_effect=api_mobly.ApiException("unwritable shared_data"),
+        autospec=True,
+    )
+    def test_generate_test_config_api_exception_raises_driver_exception(
+        self, mock_new_config: Any, *unused_args: Any
+    ) -> None:
+        """Test case for ApiException being converted to DriverException."""
+        driver = infra.InfraDriver(
+            tb_json_path="tb/path",
+            honeydew_config=_HONEYDEW_CONFIG,
+            output_path="",
+        )
+        with self.assertRaises(common.DriverException):
+            driver.generate_test_config()
+        mock_new_config.assert_called_once()
 
     @patch("mobly_driver.api.api_mobly.get_result_path")
     @patch(

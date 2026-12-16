@@ -11,7 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from api.log import log_pb2
+# Generated locally by build/rbe/proto/refresh.sh, so not visible in Bazel.
+from api.log import log_pb2  # pyrefly: ignore[missing-import]
 from build.rbe import remotetool, reproxy_logs, rpl_tool
 
 

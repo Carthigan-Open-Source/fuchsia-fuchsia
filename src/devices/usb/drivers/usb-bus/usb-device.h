@@ -78,6 +78,9 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
     void GetDeviceDescriptor(GetDeviceDescriptorCompleter::Sync& completer) override;
     void GetConfigurationDescriptor(GetConfigurationDescriptorRequest& request,
                                     GetConfigurationDescriptorCompleter::Sync& completer) override;
+    void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override;
+    void GetStringDescriptor(GetStringDescriptorRequest& request,
+                             GetStringDescriptorCompleter::Sync& completer) override;
     void GetConfiguration(GetConfigurationCompleter::Sync& completer) override;
     void SetConfiguration(SetConfigurationRequest& request,
                           SetConfigurationCompleter::Sync& completer) override;
@@ -89,6 +92,9 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
                         EnableEndpointCompleter::Sync& completer) override;
     void ResetEndpoint(ResetEndpointRequest& request,
                        ResetEndpointCompleter::Sync& completer) override;
+    void GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) override;
+    void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
+                            GetMaxTransferSizeCompleter::Sync& completer) override;
     void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
                                fidl::UnknownMethodCompleter::Sync& completer) override;
 
@@ -379,7 +385,7 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
 
   // list of all configuration descriptors
   fbl::Array<fbl::Array<uint8_t>> config_descs_;
-  uint8_t current_config_index_ __TA_GUARDED(state_lock_);
+  uint8_t current_config_index_ __TA_GUARDED(state_lock_) = 0;
 
   std::optional<usb_langid_desc_t> lang_ids_ __TA_GUARDED(lang_ids_lock_);
 

@@ -52,7 +52,15 @@ struct StructWithNullableStruct;
 
 struct StructWithNullableUnion;
 
+struct StructWithNullableBoundedString;
+
+struct StructWithNullableBoundedVector;
+
+struct RecursiveNode;
+
 class SimpleUnion;
+
+class RecursiveUnion;
 
 #if __FIDL_SUPPORT_HANDLES
 
@@ -135,6 +143,63 @@ class SimpleUnion {
   ::fidl::UntypedEnvelope envelope_;
 };
 
+class RecursiveUnion {
+ public:
+  RecursiveUnion();
+
+  RecursiveUnion(const RecursiveUnion&) = default;
+  RecursiveUnion& operator=(const RecursiveUnion&) = default;
+  RecursiveUnion(RecursiveUnion&&) = default;
+  RecursiveUnion& operator=(RecursiveUnion&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kValue = 1,     // 0x1
+    kChildren = 2,  // 0x2
+    _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
+  };
+  bool IsUnknown() const {
+    return Which() == ::test_nullable::wire::RecursiveUnion::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+
+  bool has_invalid_tag() const;
+
+  bool is_value() const;
+
+  static RecursiveUnion WithValue(int32_t val);
+
+  int32_t& value();
+
+  const int32_t& value() const;
+
+  bool is_children() const;
+
+  static RecursiveUnion WithChildren(::fidl::ObjectView<::fidl::VectorView<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>>> val);
+
+  template <typename... Args>
+  static RecursiveUnion WithChildren(::fidl::AnyArena& allocator, Args&&... args) {
+    return WithChildren(::fidl::ObjectView<::fidl::VectorView<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>>>(allocator,
+                                                                                                                            std::forward<Args>(args)...));
+  }
+
+  ::fidl::VectorView<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>>& children();
+
+  const ::fidl::VectorView<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>>& children() const;
+
+  ::test_nullable::wire::RecursiveUnion::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kValue = 1,     // 0x1
+    kChildren = 2,  // 0x2
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_nullable::wire::RecursiveUnion::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
 struct StructWithNullableString {
   ::fidl::StringView val = {};
 };
@@ -155,6 +220,24 @@ struct StructWithNullableStruct {
 
 struct StructWithNullableUnion {
   ::fidl::WireOptional<::test_nullable::wire::SimpleUnion> val = {};
+};
+
+struct StructWithNullableBoundedString {
+  ::fidl::StringView bounded = {};
+
+  ::fidl::StringView max_bounded = {};
+};
+
+struct StructWithNullableBoundedVector {
+  ::fidl::VectorView<int32_t> bounded = {};
+
+  ::fidl::VectorView<int32_t> max_bounded = {};
+};
+
+struct RecursiveNode {
+  int32_t value = {};
+
+  ::fidl::ObjectView<::test_nullable::wire::RecursiveNode> next = {};
 };
 
 }  // namespace wire
@@ -497,6 +580,102 @@ struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::StructWithNulla
 };
 
 template <>
+struct TypeTraits<::test_nullable::wire::StructWithNullableBoundedString> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 32;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_nullable::wire::StructWithNullableBoundedString> : public std::true_type {};
+template <>
+struct IsWire<::test_nullable::wire::StructWithNullableBoundedString> : public std::true_type {};
+template <>
+struct IsStruct<::test_nullable::wire::StructWithNullableBoundedString> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::StructWithNullableBoundedString, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 32;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::StringView, fidl::internal::WireCodingConstraintString<true, 16>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::StringView, fidl::internal::WireCodingConstraintString<true>, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_nullable::wire::StructWithNullableBoundedString, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_nullable::wire::StructWithNullableBoundedString* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_nullable::wire::StructWithNullableBoundedVector> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 32;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_nullable::wire::StructWithNullableBoundedVector> : public std::true_type {};
+template <>
+struct IsWire<::test_nullable::wire::StructWithNullableBoundedVector> : public std::true_type {};
+template <>
+struct IsStruct<::test_nullable::wire::StructWithNullableBoundedVector> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::StructWithNullableBoundedVector, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 32;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<int32_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, true, 16>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<int32_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, true>, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_nullable::wire::StructWithNullableBoundedVector, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_nullable::wire::StructWithNullableBoundedVector* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_nullable::wire::RecursiveNode> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 4294967295;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_nullable::wire::RecursiveNode> : public std::true_type {};
+template <>
+struct IsWire<::test_nullable::wire::RecursiveNode> : public std::true_type {};
+template <>
+struct IsStruct<::test_nullable::wire::RecursiveNode> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::RecursiveNode, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<int32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::ObjectView<::test_nullable::wire::RecursiveNode>, fidl::internal::WireCodingConstraintEmpty, IsRecursive>());
+  static constexpr bool kHasPadding = true;
+  using Base = WireStructCodingTraitsBase<::test_nullable::wire::RecursiveNode, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_nullable::wire::RecursiveNode* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
 struct TypeTraits<::test_nullable::wire::SimpleUnion> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 1;
@@ -528,6 +707,39 @@ struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::SimpleUnion, Co
 template <bool IsRecursive>
 struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::SimpleUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
     : public ::fidl::internal::WireCodingTraits<::test_nullable::wire::SimpleUnion, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_nullable::wire::RecursiveUnion> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 4294967295;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasFlexibleEnvelope = true;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_nullable::wire::RecursiveUnion> : public std::true_type {};
+template <>
+struct IsWire<::test_nullable::wire::RecursiveUnion> : public std::true_type {};
+template <>
+struct IsUnion<::test_nullable::wire::RecursiveUnion> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::RecursiveUnion, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_nullable::wire::RecursiveUnion* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_nullable::wire::RecursiveUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_nullable::wire::RecursiveUnion, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
 
 #pragma clang diagnostic pop
 

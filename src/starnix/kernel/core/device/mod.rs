@@ -11,6 +11,5 @@ pub use kobject::DeviceSubsystem;
 pub mod kobject;
 pub mod kobject_store;
 pub mod mem;
-pub mod power_stats;
 pub mod service_watcher;
 pub mod terminal;

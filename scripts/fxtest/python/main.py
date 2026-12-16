@@ -273,7 +273,9 @@ def _resolve_previous_style(flags: args.Flags) -> bool:
     return bool(raw_style)
 
 
-def _validate_artifact_output_directory(outdir: str) -> str | None:
+def _validate_artifact_output_directory(
+    outdir: str, *, timestamp_artifacts: bool
+) -> str | None:
     """Validate an expanded artifact output directory path."""
     probe = os.path.abspath(outdir)
     while True:
@@ -297,11 +299,15 @@ def _validate_artifact_output_directory(outdir: str) -> str | None:
                 f"Failed to inspect artifact output directory '{outdir}': {e}"
             )
         if len(entries) > 0:
-            return (
-                "Your output directory already exists and is not empty.\n"
-                "Use --timestamp-artifacts to create new subdirectories for each run, "
-                "and use `fx test --prev artifact-path` to get the path from the previous run."
-            )
+            message = f"Your output directory already exists and is not empty: {outdir}"
+            if not timestamp_artifacts:
+                return (
+                    f"{message}\n"
+                    "Omit --no-timestamp-artifacts (or pass --timestamp-artifacts to override ~/.fxtestrc) "
+                    "to create a new subdirectory for each run, and use `fx test --prev artifact-path` "
+                    "to get the path from the previous run."
+                )
+            return message
     return None
 
 
@@ -718,6 +724,15 @@ class AsyncMain:
                     package_server_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await package_server_task
+                except asyncio.CancelledError:
+                    # A cancelled package server is not a cancellation of this
+                    # task. Propagate only if this task is being cancelled.
+                    current_task = asyncio.current_task()
+                    if (
+                        current_task is not None
+                        and current_task.cancelling() > 0
+                    ):
+                        raise
                 except Exception as e:
                     self._recorder.emit_warning_message(
                         f"Failed to stop package server cleanly: {e}"
@@ -905,28 +920,14 @@ class AsyncMain:
                 else None
             )
 
-            if (
-                flags.artifact_output_directory
-                and not flags.timestamp_artifacts
-                and not {
-                    "--timestamp-artifacts",
-                    "--no-timestamp-artifacts",
-                }.intersection(self._effective_cli_args())
-            ):
-                recorder.emit_warning_message(
-                    "You have not specified --[no-]timestamp-artifacts.\nArtifact output will overwrite previous runs.\nThe default will soon change to support timestamped directories."
-                )
-                recorder.emit_instruction_message(
-                    "Specify --timestamp-artifacts to output in timestamped subdirectories. This will soon become the default."
-                )
-
             # Validate the artifact output directory before opening the log
             # file so placing --logpath inside --outdir does not falsely
             # trigger the non-empty check, while still logging any pre-existing
             # error below.
             outdir_error = (
                 _validate_artifact_output_directory(
-                    flags.artifact_output_directory
+                    flags.artifact_output_directory,
+                    timestamp_artifacts=flags.timestamp_artifacts,
                 )
                 if flags.artifact_output_directory
                 else None
@@ -1246,7 +1247,14 @@ class AsyncMain:
                             recorder.emit_info_message(
                                 "Waiting for repository registration..."
                             )
-                            if await self._wait_for_repository_registration():
+                            try:
+                                registered = (
+                                    await self._wait_for_repository_registration()
+                                )
+                            except package_server.PackageServingException as e:
+                                await end_execution(str(e))
+                                return 1
+                            if registered:
                                 recorder.emit_info_message(
                                     "Repository registered successfully!"
                                 )
@@ -3432,6 +3440,10 @@ class AsyncMain:
 
         Returns:
             bool: True if the repository is registered within the timeout.
+
+        Raises:
+            package_server.PackageServingException: If the temporary package
+                server exits before the repository is registered.
         """
         exec_env = self._exec_env
         assert exec_env is not None
@@ -3441,6 +3453,7 @@ class AsyncMain:
         return await package_server.wait_for_registration(
             repo_name=repo_name,
             run_command=_fx_command_runner(exec_env, self._recorder),
+            server_task=self._package_server_task,
         )
 
     async def _resolve_target_ip(

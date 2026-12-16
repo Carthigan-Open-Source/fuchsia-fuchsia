@@ -230,12 +230,27 @@ void DwI2c::SetOpsHelper(std::vector<Op> ops) {
 
 zx::result<std::vector<fuchsia_hardware_i2cimpl::wire::ReadData>> DwI2c::PrepareOps(
     TransactRequestView request, fdf::Arena& arena) {
+  if (request->op.empty() || !request->op[request->op.size() - 1].stop) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
   for (const auto& op : request->op) {
-    if (op.type.is_read_size() && op.type.read_size() > kMaxTransfer) {
-      return zx::error(ZX_ERR_OUT_OF_RANGE);
-    }
-    if (op.type.is_write_data() && op.type.write_data().size() > kMaxTransfer) {
-      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    if (op.type.is_read_size()) {
+      if (op.type.read_size() == 0) {
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      if (op.type.read_size() > kMaxTransfer) {
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+    } else if (op.type.is_write_data()) {
+      if (op.type.write_data().empty()) {
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      if (op.type.write_data().size() > kMaxTransfer) {
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+    } else {
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
   }
 
@@ -339,13 +354,11 @@ zx::result<bool> DwI2c::ExecuteTransact() {
   ClearInterrupts();
   DrainIrqPort(irq_needs_ack);
 
-  // Prime the TX FIFO before unmasking TX_EMPTY so it does not fire before the initial commands
-  // are queued.
+  // Prime the TX FIFO before unmasking interrupts so TX_EMPTY does not fire before the initial
+  // commands are queued.
   if (auto res = Transmit(); res.is_error()) {
     error_status = res.status_value();
     done = true;
-  } else if (tx_op_idx_ < ops_.size()) {
-    EnableInterrupts(kI2cInterruptDefaultMask);
   }
 
   const zx::time deadline = zx::deadline_after(transfer_timeout_);
@@ -363,7 +376,7 @@ zx::result<bool> DwI2c::ExecuteTransact() {
       done = true;
     }
 
-    if (!done && reg.rx_full()) {
+    if (!done && (reg.rx_full() || (reg.stop_det() && rx_pending_ > 0))) {
       if (auto res = Receive(); res.is_error()) {
         error_status = res.status_value();
         done = true;
@@ -377,9 +390,17 @@ zx::result<bool> DwI2c::ExecuteTransact() {
       }
     }
 
-    if (reg.stop_det()) {
-      if (tx_op_idx_ == ops_.size() && rx_pending_ == 0) {
-        done = true;
+    if (!done && reg.stop_det()) {
+      auto tx_level = TxFifoLevelReg::Get().ReadFrom(&mmio_.value()).tx_fifo_level();
+      if (rx_pending_ == 0 && tx_level == 0) {
+        if (tx_op_idx_ < ops_.size()) {
+          if (auto res = Transmit(); res.is_error()) {
+            error_status = res.status_value();
+            done = true;
+          }
+        } else {
+          done = true;
+        }
       }
     }
   }
@@ -388,6 +409,14 @@ zx::result<bool> DwI2c::ExecuteTransact() {
   DisableInterrupts();
   ClearInterrupts();
   DrainIrqPort(irq_needs_ack);
+
+  // Wait for any post-STOP bus activity (clock-sync / tBUF lag) to clear before disabling the
+  // controller. Do not fail an already-completed transfer if the bus remains active.
+  if (error_status == ZX_OK) {
+    if (auto result = WaitBusBusy(); result.is_error()) {
+      fdf::warn("I2C bus still busy before disable: {}", result.status_string());
+    }
+  }
 
   // A disable timeout latches I2C_DISABLE_TIMEOUT (via EnableAndWait) but does not fail a transfer
   // that already completed on the bus; the caller uses the returned flag to decide what to clear.
@@ -533,6 +562,7 @@ zx::result<> DwI2c::Transmit() {
   // See bug https://fxbug.dev/34403 for details.
   // If IC_EMPTYFIFO_HOLD_MASTER_EN = 1, then STOP and RESTART must be sent explicitly, which is
   // handled by this code.
+  bool stop_sent = false;
   while ((tx_limit != 0) && (tx_op_idx_ < ops_.size())) {
     auto& op = ops_[tx_op_idx_];
     auto cmd = DataCommandReg::Get().FromValue(0);
@@ -566,30 +596,31 @@ zx::result<> DwI2c::Transmit() {
             .set_rx_threshold_level(static_cast<uint32_t>(read_op.data.size() - 1))
             .WriteTo(&mmio_.value());
       }
-      cmd.WriteTo(&mmio_.value());
-      tx_done_len_++;
-      if (tx_done_len_ == read_op.data.size()) {
-        tx_op_idx_++;
-        tx_done_len_ = 0;
-        send_restart_ = true;
-      }
     } else {
       auto& write_op = std::get<WriteOp>(op);
       cmd.set_data(write_op.data[tx_done_len_]);
-      cmd.WriteTo(&mmio_.value());
-      tx_done_len_++;
-      if (tx_done_len_ == write_op.data.size()) {
-        tx_op_idx_++;
-        tx_done_len_ = 0;
-        send_restart_ = true;
+    }
+    cmd.WriteTo(&mmio_.value());
+
+    tx_done_len_++;
+    if (len == 1) {
+      tx_op_idx_++;
+      tx_done_len_ = 0;
+      send_restart_ = !stop;
+      if (stop) {
+        stop_sent = true;
+        break;
       }
     }
     tx_limit--;
   }
 
-  if (tx_op_idx_ == ops_.size()) {
-    // All tx are complete. Remove TX_EMPTY from interrupt mask.
+  if (tx_op_idx_ == ops_.size() || stop_sent) {
+    // All commands for the current STOP-delimited segment are queued. Mask TX_EMPTY so the
+    // controller completes this STOP before any subsequent op is queued.
     EnableInterrupts(kI2cInterruptReadMask);
+  } else {
+    EnableInterrupts(kI2cInterruptDefaultMask);
   }
 
   return zx::ok();

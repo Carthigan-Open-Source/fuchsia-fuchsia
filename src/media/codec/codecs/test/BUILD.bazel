@@ -2,10 +2,158 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "test_codec_packets",
+    testonly = True,
+    hdrs = ["test_codec_packets.h"],
+    visibility = ["//src/media/codec/codecs/vaapi/test:__pkg__"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/media/lib/codec_impl",
+        "//zircon/system/ulib/fzl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "test_fake_codec_adapter_events",
+    testonly = True,
+    hdrs = ["test_fake_codec_adapter_events.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+        "//src/media/lib/codec_impl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "codec_adapter_aac_test_bin",
+    srcs = ["codec_adapter_aac_test.cc"],
+    gn_output_name = "codec_adapter_aac_test",
+    tags = ["manual"],
+    deps = [
+        ":test_codec_packets",
+        ":test_fake_codec_adapter_events",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs/sw/aac:codec_adapter_aac",
+    ],
+)
+
+fx_unittest_package(
+    name = "codec_adapter_aac_test",
+    unit_tests = [":codec_adapter_aac_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "codec_adapter_cvsd_test_bin",
+    srcs = ["codec_adapter_cvsd_test.cc"],
+    gn_output_name = "codec_adapter_cvsd_test",
+    tags = ["manual"],
+    deps = [
+        ":test_fake_codec_adapter_events",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs/sw/cvsd:codec_adapter_cvsd",
+    ],
+)
+
+fx_unittest_package(
+    name = "codec_adapter_cvsd_test",
+    unit_tests = [":codec_adapter_cvsd_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "codec_adapter_lc3_test_bin",
+    srcs = ["codec_adapter_lc3_test.cc"],
+    gn_output_name = "codec_adapter_lc3_test",
+    tags = ["manual"],
+    deps = [
+        ":test_codec_packets",
+        ":test_fake_codec_adapter_events",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs/sw/lc3:codec_adapter_lc3",
+        "//src/media/lib/codec_impl",
+    ],
+)
+
+fx_unittest_package(
+    name = "codec_adapter_lc3_test",
+    unit_tests = [":codec_adapter_lc3_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "codec_adapter_sbc_test_bin",
+    srcs = ["codec_adapter_sbc_test.cc"],
+    gn_output_name = "codec_adapter_sbc_test",
+    tags = ["manual"],
+    deps = [
+        ":test_codec_packets",
+        ":test_fake_codec_adapter_events",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs/sw/sbc:codec_adapter_sbc",
+    ],
+)
+
+fx_unittest_package(
+    name = "codec_adapter_sbc_test",
+    unit_tests = [":codec_adapter_sbc_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "codec_adapter_sw_test_bin",
+    srcs = ["codec_adapter_sw_test.cc"],
+    gn_output_name = "codec_adapter_sw_test",
+    tags = ["manual"],
+    deps = [
+        ":test_codec_packets",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs/sw:codec_adapter_sw",
+    ],
+)
+
+fx_unittest_package(
+    name = "codec_adapter_sw_test",
+    unit_tests = [":codec_adapter_sw_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "chunk_input_stream_test_bin",
+    srcs = ["chunk_input_stream_tests.cc"],
+    gn_output_name = "chunk_input_stream_tests",
+    tags = ["manual"],
+    deps = [
+        ":test_codec_packets",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs:chunk_input_stream",
+    ],
+)
+
+fx_unittest_package(
+    name = "chunk_input_stream_tests",
+    unit_tests = [":chunk_input_stream_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "output_sink_test_bin",
+    srcs = ["output_sink_tests.cc"],
+    gn_output_name = "output_sink_tests",
+    tags = ["manual"],
+    deps = [
+        ":test_codec_packets",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/codec/codecs:output_sink",
+    ],
+)
+
+fx_unittest_package(
+    name = "output_sink_tests",
+    unit_tests = [":output_sink_test_bin"],
+)
 
 fx_cc_test_binary(
     name = "timestamp_extrapolator_test_bin",

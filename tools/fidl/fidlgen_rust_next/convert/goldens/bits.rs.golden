@@ -27,6 +27,18 @@ pub fn flexible_bits_into_rust_next(
     fidl_next_test_bits::FlexibleBits::from_bits_retain(value.bits())
 }
 
+pub fn flexible_uint8_bits_from_rust_next(
+    value: fidl_next_test_bits::FlexibleUint8Bits,
+) -> fidl_test_bits::FlexibleUint8Bits {
+    fidl_test_bits::FlexibleUint8Bits::from_bits_retain(value.bits())
+}
+
+pub fn flexible_uint8_bits_into_rust_next(
+    value: fidl_test_bits::FlexibleUint8Bits,
+) -> fidl_next_test_bits::FlexibleUint8Bits {
+    fidl_next_test_bits::FlexibleUint8Bits::from_bits_retain(value.bits())
+}
+
 pub fn my_bits_from_rust_next(value: fidl_next_test_bits::MyBits) -> fidl_test_bits::MyBits {
     fidl_test_bits::MyBits::from_bits_retain(value.bits())
 }
@@ -45,4 +57,28 @@ pub fn strict_bits_into_rust_next(
     value: fidl_test_bits::StrictBits,
 ) -> fidl_next_test_bits::StrictBits {
     fidl_next_test_bits::StrictBits::from_bits_retain(value.bits())
+}
+
+pub fn strict_uint16_bits_from_rust_next(
+    value: fidl_next_test_bits::StrictUint16Bits,
+) -> fidl_test_bits::StrictUint16Bits {
+    fidl_test_bits::StrictUint16Bits::from_bits_retain(value.bits())
+}
+
+pub fn strict_uint16_bits_into_rust_next(
+    value: fidl_test_bits::StrictUint16Bits,
+) -> fidl_next_test_bits::StrictUint16Bits {
+    fidl_next_test_bits::StrictUint16Bits::from_bits_retain(value.bits())
+}
+
+pub fn strict_uint8_bits_from_rust_next(
+    value: fidl_next_test_bits::StrictUint8Bits,
+) -> fidl_test_bits::StrictUint8Bits {
+    fidl_test_bits::StrictUint8Bits::from_bits_retain(value.bits())
+}
+
+pub fn strict_uint8_bits_into_rust_next(
+    value: fidl_test_bits::StrictUint8Bits,
+) -> fidl_next_test_bits::StrictUint8Bits {
+    fidl_next_test_bits::StrictUint8Bits::from_bits_retain(value.bits())
 }

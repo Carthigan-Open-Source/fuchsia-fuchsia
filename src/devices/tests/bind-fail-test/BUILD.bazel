@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "bind-fail-test-dml",
+    dml = "meta/bind-fail-test-driver.dml",
+    driver_name = "bind-fail-test-driver",
+)
+
+driver_bind_bytecode(
+    name = "bind-fail-test-bind",
+    dml = ":bind-fail-test-dml",
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "fuchsia_driver",
+    srcs = ["driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "bind-fail-test-driver",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "driver",
+    component_name = "bind-fail-test-driver",
+    dml = ":bind-fail-test-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":bind-fail-test-bind",
+        ":fuchsia_driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "tests",
+    srcs = ["test.cc"],
+    gn_output_name = "bind-fail-test",
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//src/devices/testing/devmgr-integration-test-shim",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "bind-fail-test-component",
+    binary = ":tests",
+    component_name = "bind-fail-test",
+)
+
+fx_package(
+    name = "bind-fail-test",
+    testonly = True,
+    components = [
+        ":driver",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":bind-fail-test-component"],
+    visibility = [
+        "//src/devices/tests:__pkg__",
+    ],
+)
+
+fx_test(
+    name = "bind-fail-test_test",
+    max_log_severity = "ERROR",
+    package = ":bind-fail-test",
+)

@@ -11,15 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from honeydew import errors
+from honeydew.transports.ffx import errors as ffx_errors
 
 _FFX_BINARY: str = "ffx"
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
-
-
-class FfxConfigError(errors.HoneydewError):
-    """Raised by FfxConfig class."""
 
 
 def set_nested_config(d: dict[str, Any], key_path: str, value: Any) -> None:
@@ -226,10 +222,12 @@ class FfxConfig:
                 directory, and finally falls back to logs_dir.
 
         Raises:
-            FfxConfigError: If setup has already been called once.
+            ffx_errors.FfxConfigError: If setup has already been called once.
         """
         if self._setup_done:
-            raise FfxConfigError("setup has already been called once.")
+            raise ffx_errors.FfxConfigError(
+                "setup has already been called once."
+            )
 
         # Ensure clean up occurs upon normal program termination.
         atexit.register(self._atexit_callback)
@@ -348,10 +346,12 @@ class FfxConfig:
         """Clean up method.
 
         Raises:
-            FfxConfigError: When called before calling `FfxConfig.setup`
+            ffx_errors.FfxConfigError: When called before calling `FfxConfig.setup`
         """
         if self._setup_done is False:
-            raise FfxConfigError("close called before calling setup.")
+            raise ffx_errors.FfxConfigError(
+                "close called before calling setup."
+            )
 
         self._setup_done = False
 
@@ -362,10 +362,12 @@ class FfxConfig:
             FfxConfigData
 
         Raises:
-            FfxConfigError: When called before `FfxConfig.setup` or after `FfxConfig.close`.
+            ffx_errors.FfxConfigError: When called before `FfxConfig.setup` or after `FfxConfig.close`.
         """
         if self._setup_done is False:
-            raise FfxConfigError("get_config called before calling setup.")
+            raise ffx_errors.FfxConfigError(
+                "get_config called before calling setup."
+            )
 
         return FfxConfigData(
             binary_path=self._ffx_binary,
@@ -387,5 +389,5 @@ class FfxConfig:
     def _atexit_callback(self) -> None:
         try:
             self.close()
-        except FfxConfigError:
+        except ffx_errors.FfxConfigError:
             pass

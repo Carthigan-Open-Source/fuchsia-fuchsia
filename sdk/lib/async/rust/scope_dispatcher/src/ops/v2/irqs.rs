@@ -14,6 +14,7 @@ use zx::sys::{ZX_ERR_INVALID_ARGS, ZX_OK, zx_packet_interrupt_t, zx_status_t};
 use zx::{Packet, Status};
 
 use crate::ScopeDispatcher;
+use crate::scope_dispatcher::ReadyEvent;
 
 /// The representation of a C `async_irq_t` pointer.
 #[derive(Eq, PartialEq, Hash, Copy, Clone)]
@@ -62,12 +63,17 @@ impl fmt::Debug for Irq {
     }
 }
 
-type IrqRegistration = ReceiverRegistration<PendingIrq>;
+#[derive(Debug)]
+struct BoundIrq {
+    registration: ReceiverRegistration<PendingIrq>,
+    token: u64,
+}
 
 /// Collection of pending IRQs registered on the dispatcher.
 #[derive(Default, Debug)]
 pub struct PendingIrqs {
-    irqs: HashMap<Irq, IrqRegistration>,
+    irqs: HashMap<Irq, BoundIrq>,
+    next_token: u64,
 }
 
 impl PendingIrqs {
@@ -81,9 +87,14 @@ impl PendingIrqs {
             return Err(Status::ALREADY_BOUND);
         };
 
-        let registration = dispatcher
-            .global_handle()
-            .register_receiver(PendingIrq { irq, dispatcher: Arc::downgrade(dispatcher) });
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+
+        let registration = dispatcher.global_handle().register_receiver(PendingIrq {
+            irq,
+            token,
+            dispatcher: Arc::downgrade(dispatcher),
+        });
 
         // SAFETY: the irq object is provided by registrant and registration.port() is valid.
         Status::ok(unsafe {
@@ -97,7 +108,7 @@ impl PendingIrqs {
         // We're expected to return NOT_SUPPORTED if the port doesn't have irqs enabled.
         .map_err(|err| if err == Status::WRONG_TYPE { Status::NOT_SUPPORTED } else { err })?;
 
-        entry.insert(registration);
+        entry.insert(BoundIrq { registration, token });
         Ok(())
     }
 
@@ -111,11 +122,15 @@ impl PendingIrqs {
             return Err(Status::NOT_FOUND);
         };
 
+        if dispatcher.is_serialized() {
+            dispatcher.service_queue.lock().remove_ready_irq(&irq, bound.token);
+        }
+
         // SAFETY: Interrupt and port handles are valid.
         let status = Status::ok(unsafe {
             zx::sys::zx_interrupt_bind(
                 irq.ptr.as_ref().object,
-                bound.port().raw_handle(),
+                bound.registration.port().raw_handle(),
                 0,
                 zx::sys::ZX_INTERRUPT_UNBIND,
             )
@@ -125,6 +140,11 @@ impl PendingIrqs {
             return Ok(());
         }
         status
+    }
+
+    /// Returns `true` if `irq` is still bound with the matching generation `token`.
+    pub(crate) fn contains(&self, irq: &Irq, token: u64) -> bool {
+        matches!(self.irqs.get(irq), Some(bound) if bound.token == token)
     }
 
     /// Drains and unbinds all registered IRQs for shutdown cancellation.
@@ -138,7 +158,7 @@ impl PendingIrqs {
                     // unbound somehow.
                     zx::sys::zx_interrupt_bind(
                         irq.ptr.as_ref().object,
-                        bound.port().raw_handle(),
+                        bound.registration.port().raw_handle(),
                         0,
                         zx::sys::ZX_INTERRUPT_UNBIND,
                     )
@@ -152,6 +172,7 @@ impl PendingIrqs {
 #[derive(Debug)]
 struct PendingIrq {
     irq: Irq,
+    token: u64,
     dispatcher: Weak<ScopeDispatcher>,
 }
 
@@ -162,23 +183,35 @@ impl PacketReceiver for PendingIrq {
         };
 
         let Some(dispatcher) = self.dispatcher.upgrade() else { return };
+
+        // Construct standard C interrupt packet for callback.
+        let mut packet_signal = zx_packet_interrupt_t::default();
+        packet_signal.timestamp = interrupt.timestamp();
+
         let pending = dispatcher.pending_irqs.lock();
 
         if dispatcher.is_shutting_down() {
             return;
         }
 
-        if !pending.irqs.contains_key(&self.irq) {
+        if !pending.contains(&self.irq, self.token) {
+            return;
+        }
+
+        if dispatcher.is_serialized() {
+            dispatcher.service_queue.lock().push_ready_event(ReadyEvent::Irq {
+                irq: self.irq,
+                token: self.token,
+                packet: packet_signal,
+            });
+            drop(pending);
+            dispatcher.service_waker.wake();
             return;
         }
 
         // we don't want to call the callback with this lock held in case unbind is called
         // inside it.
         drop(pending);
-
-        // Construct standard C interrupt packet for callback.
-        let mut packet_signal = zx_packet_interrupt_t::default();
-        packet_signal.timestamp = interrupt.timestamp();
 
         self.irq.run(dispatcher, &packet_signal, Ok(()));
     }

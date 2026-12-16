@@ -4,6 +4,8 @@
 
 """Unit tests for build.resultstore.rsproxy_wrap."""
 
+import contextlib
+import io
 import pathlib
 import tempfile
 import unittest
@@ -156,6 +158,20 @@ class ResolveAuthTypeTest(unittest.TestCase):
             )
         self.assertEqual(auth, auth_env.AuthType.NONE)
         mock_select.assert_not_called()
+
+    def test_explicit_none_profile_skips_reload(self) -> None:
+        with mock.patch.object(
+            rs_profile, "load_if_present", autospec=True
+        ) as mock_load:
+            auth = rsproxy_wrap._resolve_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                use_machine_credentials=False,
+                env={auth_env.ENV_RS_AUTH_TYPE: "oauth"},
+                fuchsia_dir=self.fuchsia_dir,
+                profile=None,
+            )
+        self.assertEqual(auth, auth_env.AuthType.OAUTH)
+        mock_load.assert_not_called()
 
 
 class ComposeRsproxyCommandTest(unittest.TestCase):
@@ -353,6 +369,247 @@ class ComposeRsproxyCommandTest(unittest.TestCase):
                 host_tag="test-platform",
             )
 
+    def test_compose_loads_profile_once_when_absent(self) -> None:
+        with mock.patch.object(
+            rs_profile, "load_if_present", autospec=True, return_value=None
+        ) as mock_load:
+            wrapped = rsproxy_wrap._compose_rsproxy_command(
+                ["ninja", "default"],
+                fuchsia_dir=self.fuchsia_dir,
+                env={
+                    rs_profile.ENV_RESULTSTORE_NINJA: "1",
+                    auth_env.ENV_RS_AUTH_TYPE: "oauth",
+                },
+                host_tag="test-platform",
+            )
+        mock_load.assert_called_once()
+        self.assertTrue(
+            any("fuchsia-resultstore.cfg" in x for x in wrapped.command)
+        )
+
+    def test_env_service_overrides_suppress_profile_tls_and_plaintext(
+        self,
+    ) -> None:
+        tls_profile = rs_profile.fake(
+            rs_service="grpcs://bes.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            rs_tls_server_name="rs.internal.example.com",
+            cas_tls_server_name="cas.internal.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+            auth_type="none",
+        )
+        base_env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "1",
+            **tls_profile.to_env_dict(),
+        }
+
+        # Overriding RS_rs_service suppresses RS SNI and shared TLS CA, while
+        # preserving CAS SNI for the non-overridden CAS endpoint.
+        rs_override = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=base_env | {"RS_rs_service": "other-rs.example.com:443"},
+            host_tag="test-platform",
+        )
+        self.assertNotIn("RS_tls_ca_cert", rs_override.env)
+        self.assertFalse(
+            any("--rs_tls_server_name=" in x for x in rs_override.command)
+        )
+        self.assertIn(
+            "--cas_tls_server_name=cas.internal.example.com",
+            rs_override.command,
+        )
+
+        # Overriding RS_cas_service suppresses CAS SNI and shared TLS CA, while
+        # preserving RS SNI for the non-overridden RS endpoint.
+        cas_override = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=base_env | {"RS_cas_service": "other-cas.example.com:443"},
+            host_tag="test-platform",
+        )
+        self.assertNotIn("RS_tls_ca_cert", cas_override.env)
+        self.assertIn(
+            "--rs_tls_server_name=rs.internal.example.com",
+            cas_override.command,
+        )
+        self.assertFalse(
+            any("--cas_tls_server_name=" in x for x in cas_override.command)
+        )
+
+        # Overriding RS_rs_service away from an active plaintext profile clears
+        # inherited RS_service_no_security=true.
+        plaintext_profile = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            auth_type="none",
+        )
+        plaintext_override = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env={
+                rs_profile.ENV_RESULTSTORE_NINJA: "1",
+                **plaintext_profile.to_env_dict(),
+                "RS_rs_service": "resultstore.googleapis.com:443",
+            },
+            host_tag="test-platform",
+        )
+        self.assertNotIn("RS_service_no_security", plaintext_override.env)
+
+    def test_cli_service_overrides_suppress_profile_tls_and_plaintext(
+        self,
+    ) -> None:
+        tls_profile = rs_profile.fake(
+            rs_service="grpcs://bes.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            rs_tls_server_name="rs.internal.example.com",
+            cas_tls_server_name="cas.internal.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+            auth_type="none",
+        )
+        with mock.patch.object(
+            rs_profile,
+            "load_if_present",
+            autospec=True,
+            return_value=tls_profile,
+        ):
+            cli_both = rsproxy_wrap._compose_rsproxy_command(
+                ["ninja", "default"],
+                fuchsia_dir=self.fuchsia_dir,
+                env={rs_profile.ENV_RESULTSTORE_NINJA: "1"},
+                override_proxy_options=[
+                    "--rs_service=other-rs.example.com:443",
+                    "--cas_service",
+                    "other-cas.example.com:443",
+                ],
+                host_tag="test-platform",
+            )
+            self.assertNotIn("RS_rs_service", cli_both.env)
+            self.assertNotIn("RS_cas_service", cli_both.env)
+            self.assertNotIn("RS_tls_ca_cert", cli_both.env)
+            self.assertFalse(
+                any("--rs_tls_server_name=" in x for x in cli_both.command)
+            )
+            self.assertFalse(
+                any("--cas_tls_server_name=" in x for x in cli_both.command)
+            )
+
+            # CLI unix:// socket keeps profile TLS CA and emits SNI.
+            cli_unix = rsproxy_wrap._compose_rsproxy_command(
+                ["ninja", "default"],
+                fuchsia_dir=self.fuchsia_dir,
+                env={rs_profile.ENV_RESULTSTORE_NINJA: "1"},
+                override_proxy_options=["--rs_service", "unix:///tmp/rs.sock"],
+                host_tag="test-platform",
+            )
+            self.assertEqual(
+                cli_unix.env["RS_tls_ca_cert"],
+                str(self.fuchsia_dir.absolute() / "certs/bes-ca.pem"),
+            )
+            self.assertIn(
+                "--rs_tls_server_name=rs.internal.example.com",
+                cli_unix.command,
+            )
+
+            # Explicit CLI SNI and CA flags suppress duplicate wrapper settings.
+            cli_explicit_tls = rsproxy_wrap._compose_rsproxy_command(
+                ["ninja", "default"],
+                fuchsia_dir=self.fuchsia_dir,
+                env={rs_profile.ENV_RESULTSTORE_NINJA: "1"},
+                override_proxy_options=[
+                    "--rs_tls_server_name=custom.sni.example.com",
+                    "--tls_ca_cert=/custom/ca.pem",
+                ],
+                host_tag="test-platform",
+            )
+            self.assertNotIn("RS_tls_ca_cert", cli_explicit_tls.env)
+            self.assertEqual(
+                [
+                    x
+                    for x in cli_explicit_tls.command
+                    if x.startswith("--rs_tls_server_name=")
+                ],
+                ["--rs_tls_server_name=custom.sni.example.com"],
+            )
+
+        # Later non-unix CLI --rs_service after an earlier unix:// socket
+        # clears plaintext RS_service_no_security from an active profile.
+        plaintext_profile = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            auth_type="none",
+        )
+        cli_plaintext = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env={
+                rs_profile.ENV_RESULTSTORE_NINJA: "1",
+                **plaintext_profile.to_env_dict(),
+            },
+            override_proxy_options=[
+                "--rs_service=unix:///tmp/rs.sock",
+                "--rs_service",
+                "resultstore.googleapis.com:443",
+            ],
+            host_tag="test-platform",
+        )
+        self.assertNotIn("RS_service_no_security", cli_plaintext.env)
+
+    def test_empty_env_and_serialized_profile_overrides(self) -> None:
+        tls_profile = rs_profile.fake(
+            rs_service="grpcs://bes.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            rs_tls_server_name="rs.internal.example.com",
+            cas_tls_server_name="cas.internal.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+            auth_type="none",
+        )
+        serialized = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "1",
+            **tls_profile.to_env_dict(fuchsia_dir=self.fuchsia_dir),
+        }
+
+        # Explicit empty RS_rs_service="" acts as a non-unix override and clears
+        # inherited serialized RS_tls_ca_cert while suppressing RS SNI.
+        empty_override = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=serialized | {"RS_rs_service": ""},
+            host_tag="test-platform",
+        )
+        self.assertEqual(empty_override.env["RS_rs_service"], "")
+        self.assertNotIn("RS_tls_ca_cert", empty_override.env)
+        self.assertFalse(
+            any("--rs_tls_server_name=" in x for x in empty_override.command)
+        )
+
+        # CLI --rs_service override inside a serialized profile env clears both
+        # inherited RS_rs_service and RS_tls_ca_cert.
+        cli_serialized = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=serialized,
+            override_proxy_options=["--rs_service=other-rs.example.com:443"],
+            host_tag="test-platform",
+        )
+        self.assertNotIn("RS_rs_service", cli_serialized.env)
+        self.assertNotIn("RS_tls_ca_cert", cli_serialized.env)
+
+        # Explicit caller RS_tls_ca_cert override is preserved on service override.
+        caller_ca = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=serialized
+            | {
+                "RS_rs_service": "other-rs.example.com:443",
+                "RS_tls_ca_cert": "/caller/override-ca.pem",
+            },
+            host_tag="test-platform",
+        )
+        self.assertEqual(
+            caller_ca.env["RS_tls_ca_cert"], "/caller/override-ca.pem"
+        )
+
 
 class GenerateRsproxyPrefixTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -370,11 +627,12 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
 
     def test_default_prefix(self) -> None:
         prefix = list(
-            rsproxy_wrap.generate_rsproxy_prefix(
+            rsproxy_wrap._generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
                 env={},
+                resolved_auth=auth_env.AuthType.NONE,
+                profile=None,
                 log_dir=self.log_dir,
-                auth_type=auth_env.AuthType.NONE,
                 host_tag="test-platform",
             )
         )
@@ -393,11 +651,12 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         )
         env = lineage.to_environ()
         prefix = list(
-            rsproxy_wrap.generate_rsproxy_prefix(
+            rsproxy_wrap._generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
                 env=env,
+                resolved_auth=auth_env.AuthType.NONE,
+                profile=None,
                 log_dir=self.log_dir,
-                auth_type=auth_env.AuthType.NONE,
                 host_tag="test-platform",
             )
         )
@@ -407,10 +666,11 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
 
     def test_loas_prefix(self) -> None:
         prefix = list(
-            rsproxy_wrap.generate_rsproxy_prefix(
+            rsproxy_wrap._generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
                 env={},
-                auth_type=auth_env.AuthType.LOAS,
+                resolved_auth=auth_env.AuthType.LOAS,
+                profile=None,
                 host_tag="test-platform",
             )
         )
@@ -423,10 +683,11 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
             "RS_cas_service": "unix:///tmp/cas.sock",
         }
         prefix = list(
-            rsproxy_wrap.generate_rsproxy_prefix(
+            rsproxy_wrap._generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
                 env=env,
-                auth_type=auth_env.AuthType.NONE,
+                resolved_auth=auth_env.AuthType.NONE,
+                profile=None,
                 host_tag="test-platform",
             )
         )
@@ -438,10 +699,11 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
 
     def test_pre_and_post_build_uploads(self) -> None:
         prefix = list(
-            rsproxy_wrap.generate_rsproxy_prefix(
+            rsproxy_wrap._generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
                 env={},
-                auth_type=auth_env.AuthType.NONE,
+                resolved_auth=auth_env.AuthType.NONE,
+                profile=None,
                 pre_build_uploads=["/tmp/pre.txt"],
                 post_build_uploads=["/tmp/post.txt"],
                 host_tag="test-platform",
@@ -532,17 +794,47 @@ class RsproxyEnvTest(unittest.TestCase):
         self.assertEqual(plaintext_env["RS_service_no_security"], "true")
         self.assertNotIn("RS_tls_ca_cert", plaintext_env)
 
-    def test_auth_none_overrides_use_machine_credentials(self) -> None:
+    def test_auth_none_env_disables_all_credentials(self) -> None:
         env = rsproxy_wrap._rsproxy_env(
             base_env={},
             auth_type=auth_env.AuthType.NONE,
-            use_machine_credentials=True,
         )
         self.assertEqual(env.get("RS_service_no_auth"), "true")
         self.assertEqual(
             env.get("RS_use_application_default_credentials"), "false"
         )
         self.assertEqual(env.get("RS_use_gce_credentials"), "false")
+
+    def test_compose_resolves_profile_and_auth_once_with_none_profile(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fuchsia_dir = pathlib.Path(tmpdir)
+            unauthed_profile = rs_profile.fake(auth_type="none")
+            with (
+                mock.patch.object(
+                    rs_profile,
+                    "load_if_present",
+                    autospec=True,
+                    return_value=unauthed_profile,
+                ) as mock_load,
+                mock.patch.object(
+                    auth_env,
+                    "resolve_build_auth_type",
+                    wraps=auth_env.resolve_build_auth_type,
+                ) as mock_resolve,
+            ):
+                wrapped = rsproxy_wrap._compose_rsproxy_command(
+                    command=["ninja"],
+                    fuchsia_dir=fuchsia_dir,
+                    env={rs_profile.ENV_RESULTSTORE_NINJA: "1"},
+                    use_machine_credentials=True,
+                    host_tag="test-platform",
+                )
+            mock_load.assert_called_once()
+            mock_resolve.assert_called_once()
+            self.assertEqual(wrapped.env.get("RS_service_no_auth"), "true")
+            self.assertEqual(wrapped.env.get("RS_use_gce_credentials"), "false")
 
     def test_standalone_plaintext_env_preserved_without_profile(self) -> None:
         env = rsproxy_wrap._rsproxy_env(
@@ -555,6 +847,32 @@ class RsproxyEnvTest(unittest.TestCase):
         )
         self.assertEqual(env.get("RS_service_no_security"), "true")
         self.assertNotIn("RS_tls_ca_cert", env)
+
+
+class ParseProxyCliFlagsTest(unittest.TestCase):
+    def test_parses_equals_space_repeated_and_missing_values(self) -> None:
+        flags = rsproxy_wrap._parse_proxy_cli_flags(
+            [
+                "--unknown-flag=1",
+                "--rs_service=unix:///tmp/rs.sock",
+                "--rs_service",
+                "other-rs.example.com:443",
+                "--cas_service=other-cas.example.com:443",
+                "--tls_ca_cert",
+                "/custom/ca.pem",
+            ]
+        )
+        self.assertEqual(flags.rs_service, "other-rs.example.com:443")
+        self.assertEqual(flags.cas_service, "other-cas.example.com:443")
+        self.assertEqual(flags.tls_ca_cert, "/custom/ca.pem")
+        self.assertIsNone(flags.rs_tls_server_name)
+
+        # Missing argument values do not abort scanning subsequent flags.
+        partial = rsproxy_wrap._parse_proxy_cli_flags(
+            ["--rs_service", "--cas_tls_server_name=custom.sni"]
+        )
+        self.assertEqual(partial.rs_service, "")
+        self.assertEqual(partial.cas_tls_server_name, "custom.sni")
 
 
 class ParseArgsTest(unittest.TestCase):
@@ -578,7 +896,7 @@ class ParseArgsTest(unittest.TestCase):
 
 class MainTest(unittest.TestCase):
     def test_missing_command_returns_error(self) -> None:
-        with mock.patch("sys.stderr.write"):
+        with contextlib.redirect_stderr(io.StringIO()):
             ret = rsproxy_wrap.main(["--log-dir", "/tmp/logs"], {})
             self.assertEqual(ret, 2)
 

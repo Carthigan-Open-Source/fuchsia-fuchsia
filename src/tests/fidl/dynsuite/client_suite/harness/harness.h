@@ -114,6 +114,30 @@ class ClientTest : public ::loop_fixture::RealLoop, public ::testing::Test {
   // the client.
   std::shared_ptr<OpenTargetEventReporter> ReceiveOpenEvents();
 
+  struct ClosedSession {
+    fidl::Client<fidl_clientsuite::ClosedClientSession> client;
+    std::shared_ptr<ClosedTargetEventReporter> reporter;
+  };
+
+  struct OpenSession {
+    fidl::Client<fidl_clientsuite::OpenClientSession> client;
+    std::shared_ptr<OpenTargetEventReporter> reporter;
+  };
+
+  // Create a persistent ClosedClientSession bound to the target channel.
+  // If `with_reporter` is true, also creates and binds a ClosedTargetEventReporter.
+  ClosedSession CreateClosedSession(bool with_reporter = false);
+
+  // Create a persistent OpenClientSession bound to the target channel.
+  // If `with_reporter` is true, also creates and binds an OpenTargetEventReporter.
+  OpenSession CreateOpenSession(bool with_reporter = false);
+
+  // Cached BindingsProperties from Runner.GetBindingsProperties().
+  const fidl_clientsuite::BindingsProperties& GetBindingsProperties();
+
+  // Returns true if the runner uses synchronous I/O (IoStyle::kSync).
+  bool IsSync() { return GetBindingsProperties().io_style() == fidl_clientsuite::IoStyle::kSync; }
+
   // Use WAIT_UNTIL instead of calling |_wait_until| directly.
   bool _wait_until(fit::function<bool()> condition) {
     return RunLoopWithTimeoutOrUntil(std::move(condition), kTimeoutDuration);
@@ -149,6 +173,8 @@ class ClientTest : public ::loop_fixture::RealLoop, public ::testing::Test {
       ajar_target_reporter_binding_;
   std::optional<fidl::ServerBindingRef<fidl_clientsuite::OpenTargetEventReporter>>
       open_target_reporter_binding_;
+
+  std::optional<fidl_clientsuite::BindingsProperties> bindings_properties_;
 
   bool ran_callback_ = false;
 };

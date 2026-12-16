@@ -61,7 +61,6 @@ use starnix_uapi::{
     errno, error, from_status_like_fdio, pid_t, sock_filter, ucred,
 };
 use std::cell::{Ref, RefCell};
-use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::marker::PhantomData;
@@ -325,8 +324,8 @@ impl CurrentTask {
         // 1. `files`: Drops `FileHandle` to close open file descriptors
         // 2. `mm`: Drops `FsNodeHandle` to remove memory-mapped filesystem nodes and drops
         //    `FileWriteGuard` for executable mappings
-        // 3. `fs`: Drops `MountClientMarker` to allow unmounting and drops `FsNodeHandle` to remove
-        //    namespace filesystem nodes
+        // 3. `fs`: Drops active mount pins (`ActiveMount`) to allow unmounting and drops
+        //    `FsNodeHandle` to remove namespace filesystem nodes
         // 4. `proc_pid_directory_cache`: Drops `FsNodeHandle` to remove /proc/<pid> nodes
         //
         // `files`, `mm`, `fs`, and `proc_pid_directory_cache` are released explicitly here rather
@@ -339,6 +338,13 @@ impl CurrentTask {
         // `proc_pid_directory_cache` registers an `FsNode` in the thread-local delayed releaser,
         // so both must happen here on the exiting thread before the pre-detach
         // `trigger_delayed_releaser()`.
+
+        // Transition the thread group to `Exiting` before releasing files/FDs if no other
+        // threads are still running, so a concurrent `SIGKILL` triggered by pipe/FD EOF cannot
+        // overwrite this task's exit status.
+        if self.thread_group().is_running() {
+            self.thread_group().write().set_exiting_if_no_running_tasks(&self);
+        }
 
         self.release_running_state();
         self.write().set_exited();
@@ -740,11 +746,6 @@ impl CurrentTask {
         false
     }
 
-    /// Returns whether a deliverable signal or a task/thread-group stop is pending for this task.
-    pub fn is_interrupt_pending(&self) -> bool {
-        self.read().is_interrupt_pending()
-    }
-
     pub fn is_work_cancelled(&self) -> bool {
         self.flags().contains(TaskFlags::WORK_CANCELLED)
     }
@@ -893,7 +894,7 @@ impl CurrentTask {
             //
             // See https://man7.org/linux/man-pages/man2/open.2.html
             let file = self.get_file_allowing_opath(dir_fd)?;
-            file.name.to_passive()
+            file.name.clone()
         };
 
         // `AT_EMPTY_PATH` is the only case where both `path_is_absolute` and `!path.is_empty()`
@@ -1427,9 +1428,16 @@ impl CurrentTask {
         &mut self,
         executable: Arc<FileMapping>,
         path: CString,
-        argv: Vec<CString>,
+        mut argv: Vec<CString>,
         environ: Vec<CString>,
     ) -> Result<(), Errno> {
+        // Match Linux `execve(2)` behavior: ensure `argv` is non-empty so `argc >= 1` and
+        // `argv[0]` is never `NULL` directly adjacent to `envp[0]` on the initial user stack,
+        // even for non-syscall callers.
+        if argv.is_empty() {
+            argv.push(CString::default());
+        }
+
         // Declared before `writable_creds` so old address space mappings drop at `Unlocked` even
         // if `finish_exec` returns an error before committing credentials.
         let mut old_mappings = None;
@@ -1501,7 +1509,7 @@ impl CurrentTask {
         let new_mm = MemoryManager::exec(
             self.thread_group().root_vmar.unowned(),
             self.mm().ok().cloned(),
-            resolved_program.file.name().to_passive(),
+            resolved_program.file.name().clone(),
             old_mappings,
         )?;
 
@@ -1691,16 +1699,13 @@ impl CurrentTask {
 
                 other_task_state.enable_no_new_privs();
                 other_task_state.seccomp_filters = filters.clone();
-                task.seccomp_filter_state.set_always_allow(&filters.always_allow);
-                task.set_seccomp_state(SeccompStateValue::UserDefined)?;
+                other_task_state.set_seccomp_user_defined(&state)?;
             }
         } else {
             let mut task_state = self.task.write();
 
             task_state.seccomp_filters.add_filter(new_filter, code.len() as u16)?;
-            let always_allow = task_state.seccomp_filters.always_allow;
-            self.seccomp_filter_state.set_always_allow(&always_allow);
-            self.set_seccomp_state(SeccompStateValue::UserDefined)?;
+            task_state.set_seccomp_user_defined(&state)?;
         }
 
         if let Some(fd) = maybe_fd { Ok(fd.into()) } else { Ok(().into()) }
@@ -2026,10 +2031,7 @@ impl CurrentTask {
         // CLONE_INTO_CGROUP is implemented and passed in.
         let mut cgroup2_pid_table = kernel.cgroups.lock_cgroup2_pid_table();
         // Create a `KernelSignal::Freeze` to put onto the new task, if the cgroup is frozen.
-        let child_kernel_signals = cgroup2_pid_table
-            .maybe_create_freeze_signal(&self.pid)
-            .into_iter()
-            .collect::<VecDeque<_>>();
+        let child_freeze_signal = cgroup2_pid_table.maybe_create_freeze_signal(&self.pid);
 
         let command;
         let creds;
@@ -2147,7 +2149,6 @@ impl CurrentTask {
             abstract_socket_namespace,
             abstract_vsock_namespace,
             child_signal_mask,
-            child_kernel_signals,
             vfork_event,
             scheduler_state,
             uts_ns,
@@ -2158,7 +2159,13 @@ impl CurrentTask {
         ));
         child.security_state = security::task_alloc_current_state(self);
         let parent_cpuset_path = self.read().cpuset_path.clone();
-        child.task.write().cpuset_path = parent_cpuset_path;
+        {
+            let mut child_state = child.task.write();
+            child_state.cpuset_path = parent_cpuset_path;
+            if let Some(freeze_signal) = child_freeze_signal {
+                child_state.enqueue_kernel_signal(freeze_signal);
+            }
+        }
 
         release_on_error!(child, {
             // Sync seccomp before `pids.add_task()` in both branches so lock-free readers (like
@@ -2253,15 +2260,12 @@ impl CurrentTask {
             }
 
             if clone_parent_settid {
-                self.write_object(user_parent_tid, &child.tid.id)?;
+                // Linux ignores faulting `parent_tid` writes rather than failing `clone()`.
+                let _ = self.write_object(user_parent_tid, &child.tid.id);
             }
 
             if clone_child_cleartid {
                 child.write().clear_child_tid = user_child_tid;
-            }
-
-            if clone_child_settid {
-                child.write_object(user_child_tid, &child.tid.id)?;
             }
 
             if clone_pidfd {
@@ -2292,6 +2296,11 @@ impl CurrentTask {
             child.thread_state = self.thread_state.snapshot::<HeapRegs>();
             Ok(())
         });
+
+        if clone_child_settid {
+            // Linux ignores faulting `child_tid` writes rather than failing `clone()`.
+            let _ = child.write_object(user_child_tid, &child.tid.id);
+        }
 
         // Take the lock on thread group and task in the correct order to ensure any wrong ordering
         // will trigger the tracing-mutex at the right call site.
@@ -2776,10 +2785,13 @@ mod tests {
     use super::*;
     use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE, ProtectionFlags};
     use crate::ptrace::{PtraceAttachType, ptrace_attach};
+    use crate::signals::KernelSignal;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use crate::task::{CgroupOps, FreezerOps};
     use crate::testing::{create_task, spawn_kernel_and_run};
     use crate::vfs::aio::AioContext;
     use crate::vfs::new_memfd;
+    use assert_matches::assert_matches;
     use linux_uapi::{BPF_K, BPF_RET, SECCOMP_RET_ALLOW};
     use starnix_sync::{
         DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
@@ -3461,6 +3473,87 @@ mod tests {
                 cloned_proc.thread_group().next_seccomp_filter_id.get(),
                 current_task.thread_group().next_seccomp_filter_id.get()
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seccomp_tsync_rejects_strict_sibling_without_corrupting_always_allow() {
+        spawn_kernel_and_run(async move |current_task| {
+            current_task.write().enable_no_new_privs();
+            let sibling = current_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+
+            {
+                let tg_state = sibling.thread_group().write();
+                sibling.write().set_seccomp_strict(&tg_state).expect("set strict mode");
+            }
+
+            let allow_all = vec![sock_filter {
+                code: (BPF_RET | BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            }];
+            assert_eq!(
+                current_task.add_seccomp_filter(
+                    allow_all.clone(),
+                    SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
+                ),
+                error!(ESRCH),
+            );
+            assert_eq!(
+                current_task.add_seccomp_filter(allow_all, SECCOMP_FILTER_FLAG_TSYNC),
+                Ok(sibling.tid.id.into()),
+            );
+            assert_eq!(sibling.seccomp_filter_state.get(), SeccompStateValue::Strict);
+            assert!(!sibling.seccomp_filter_state.is_syscall_always_allowed(0));
+            assert_eq!(current_task.seccomp_filter_state.get(), SeccompStateValue::None);
+        })
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[::fuchsia::test]
+    #[should_panic(expected = "does not belong to the instance being updated")]
+    async fn test_seccomp_state_mismatched_guard_panics() {
+        // Run the panicking call on the test thread so `#[should_panic]` catches it rather than
+        // aborting a spawned task thread.
+        let (kernel, task) = spawn_kernel_and_run(async move |current_task| {
+            (current_task.kernel().clone(), current_task.task.clone())
+        })
+        .await;
+        let system_guard = kernel.kthreads.system_task().write();
+        let _ = task.seccomp_filter_state.set_strict(&system_guard);
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_in_frozen_cgroup_enqueues_freeze_signal() {
+        spawn_kernel_and_run(async move |current_task| {
+            let root = &current_task.kernel().cgroups.cgroup2;
+            let frozen = root.new_child("frozen".into()).expect("create frozen cgroup");
+
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            frozen.add_process(parent.thread_group()).expect("add parent to frozen cgroup");
+            frozen.freeze();
+
+            let child_proc = parent.clone_task_for_test(0, Some(SIGCHLD));
+            assert_matches!(
+                child_proc.read().kernel_signals_for_test().front(),
+                Some(KernelSignal::Freeze(_))
+            );
+            assert!(child_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+            assert!(frozen.get_pids(current_task.kernel()).contains(&child_proc.pid));
+
+            let child_thread =
+                parent.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            assert_matches!(
+                child_thread.read().kernel_signals_for_test().front(),
+                Some(KernelSignal::Freeze(_))
+            );
+            assert!(child_thread.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+
+            frozen.thaw();
         })
         .await;
     }

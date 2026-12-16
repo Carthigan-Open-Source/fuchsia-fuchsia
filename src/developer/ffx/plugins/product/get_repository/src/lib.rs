@@ -49,6 +49,8 @@ pub struct RepositoryInfo {
     blobs_dir: Utf8PathBuf,
     #[serde(with = "delivery_blob::serde_u32")]
     delivery_blob_type: delivery_blob::DeliveryBlobType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_blobs_size: Option<u64>,
 }
 
 fn extract_repository_info(
@@ -67,6 +69,7 @@ fn extract_repository_info(
             target_json: product_bundle::relativize_bundle_path(&cmd.product_bundle, &target_json)?,
             blobs_dir: product_bundle::relativize_bundle_path(&cmd.product_bundle, &blobs_dir)?,
             delivery_blob_type: repository.delivery_blob_type,
+            delivery_blobs_size: repository.delivery_blobs_size,
         })
     }
     Ok(repository_infos)
@@ -82,9 +85,14 @@ mod tests {
     use product_bundle::{ProductBundleV2, Repository};
     use test_case::test_case;
 
-    #[test_case(DeliveryBlobType::Type1, 1)]
-    #[test_case(DeliveryBlobType::Type2, 2)]
-    fn test_get_repository(delivery_blob_type: DeliveryBlobType, expected_json_type: u32) {
+    #[test_case(DeliveryBlobType::Type1, 1, None)]
+    #[test_case(DeliveryBlobType::Type1, 1, Some(0))]
+    #[test_case(DeliveryBlobType::Type2, 2, Some(12345))]
+    fn test_get_repository(
+        delivery_blob_type: DeliveryBlobType,
+        expected_json_type: u32,
+        delivery_blobs_size: Option<u64>,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(tmp.path()).unwrap();
         let product_bundle_dir = dir.join("product_bundle");
@@ -114,6 +122,7 @@ mod tests {
                 timestamp_private_key_path: None,
                 ota_manifest_signature_path: None,
                 ota_manifest_path: None,
+                delivery_blobs_size,
             }],
             update_package_hash: None,
             virtual_devices_path: None,
@@ -127,11 +136,16 @@ mod tests {
             target_json: Utf8PathBuf::from("repository/targets.json"),
             blobs_dir: Utf8PathBuf::from("blobs"),
             delivery_blob_type,
+            delivery_blobs_size,
         }];
         assert_eq!(expected_info, info);
 
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json[0]["delivery_blob_type"], serde_json::json!(expected_json_type));
+        assert_eq!(
+            json[0].get("delivery_blobs_size"),
+            delivery_blobs_size.map(|size| serde_json::json!(size)).as_ref()
+        );
         let roundtrip: Vec<RepositoryInfo> = serde_json::from_value(json).unwrap();
         assert_eq!(expected_info, roundtrip);
     }
@@ -162,6 +176,7 @@ mod tests {
                     timestamp_private_key_path: None,
                     ota_manifest_signature_path: None,
                     ota_manifest_path: None,
+                    delivery_blobs_size: Some(4096),
                 }],
                 update_package_hash: None,
                 virtual_devices_path: None,
@@ -173,6 +188,7 @@ mod tests {
             target_json: Utf8PathBuf::from("repository/targets.json"),
             blobs_dir: Utf8PathBuf::from("blobs"),
             delivery_blob_type,
+            delivery_blobs_size: Some(4096),
         }];
         let gcs_pb = make_pb("gs://my-bucket/pb/repository", "gs://my-bucket/pb/blobs");
         for pb_arg in ["gs://my-bucket/pb", "gs://my-bucket/pb/product_bundle.json"] {

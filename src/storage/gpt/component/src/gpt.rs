@@ -2626,25 +2626,10 @@ mod tests {
         let part_block =
             connect_to_named_protocol_at_dir_root::<fblock::BlockMarker>(&part_dir, "volume")
                 .expect("Failed to open Block service");
-        let (part_mapper, mapper_server_end) =
+        let (_part_mapper, mapper_server_end) =
             fidl::endpoints::create_proxy::<fblock::MapperMarker>();
-        part_block
-            .connect_mapper(mapper_server_end)
-            .await
-            .expect("FIDL connect_mapper failed")
-            .expect("connect_mapper returned error");
-
-        let (_session_proxy, session_server_end) =
-            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(mapping::MAPPING_VMO_SIZE).unwrap();
-        let port = zx::Port::create();
-        let delivery_queue = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
-
         assert_eq!(
-            part_mapper
-                .open_session(session_server_end, mapping_vmo, Some(port), Some(delivery_queue))
-                .await
-                .expect("FIDL open_session failed"),
+            part_block.connect_mapper(mapper_server_end).await.expect("FIDL connect_mapper failed"),
             Err(zx::Status::NOT_SUPPORTED.into_raw())
         );
 

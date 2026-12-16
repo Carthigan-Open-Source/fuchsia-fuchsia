@@ -4,12 +4,14 @@
 
 //! Epitaph support for Channel and AsyncChannel.
 
+use crate::TransportError;
 use crate::encoding::{
     self, DynamicFlags, EpitaphBody, NoHandleResourceDialect, TransactionHeader,
     TransactionMessage, TransactionMessageType,
 };
 use crate::error::Error;
-use crate::{AsyncChannel, Channel, TransportError};
+#[cfg(target_os = "fuchsia")]
+use crate::{AsyncChannel, Channel};
 use zx_status;
 
 /// Extension trait that provides Channel-like objects with the ability to send a FIDL epitaph.
@@ -36,12 +38,14 @@ pub trait ChannelLike {
     fn write_epitaph(&self, bytes: &[u8]) -> Result<(), TransportError>;
 }
 
+#[cfg(target_os = "fuchsia")]
 impl ChannelLike for Channel {
     fn write_epitaph(&self, bytes: &[u8]) -> Result<(), TransportError> {
         self.write_etc(bytes, &mut []).map_err(Into::into)
     }
 }
 
+#[cfg(target_os = "fuchsia")]
 impl ChannelLike for AsyncChannel {
     fn write_epitaph(&self, bytes: &[u8]) -> Result<(), TransportError> {
         self.write_etc(bytes, &mut []).map_err(Into::into)

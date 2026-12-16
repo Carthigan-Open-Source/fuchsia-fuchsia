@@ -9,11 +9,11 @@
 ## **PROTOCOLS**
 
 ## OtherProtocol {#OtherProtocol}
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=40)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=78)*
 
 
 ## Protocol {#Protocol}
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=43)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=81)*
 <div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 
 
@@ -28,11 +28,22 @@
 &lt;EMPTY&gt;
 
 
+### RenamedBar {#Protocol.RenamedBar}
+
+<div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+
+
+
+#### Request {#Protocol.RenamedBar_Request}
+
+&lt;EMPTY&gt;
+
+
 
 ## **STRUCTS**
 
 ### Struct [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#Struct data-text="Struct"}
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=23)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=51)*
 <div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 
 <table>
@@ -54,7 +65,7 @@
 ### Enum [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#Enum data-text="Enum"}
 Type: <code>uint32</code>
 
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=17)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=39)*
 <div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 
 <table>
@@ -65,6 +76,27 @@ Type: <code>uint32</code>
             <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 </td>
         </tr>
+        <tr id="Enum.RENAMED_B">
+<td><h3 id="Enum.RENAMED_B" class="add-link hide-from-toc">RENAMED_B</h3></td>
+            <td><code>3</code></td>
+            <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+</td>
+        </tr>
+</table>
+
+### ReplacementEnum [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#ReplacementEnum data-text="ReplacementEnum"}
+Type: <code>uint32</code>
+
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=20)*
+<div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="ReplacementEnum.A">
+<td><h3 id="ReplacementEnum.A" class="add-link hide-from-toc">A</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
 </table>
 
 
@@ -73,7 +105,7 @@ Type: <code>uint32</code>
 ### Table [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#Table data-text="Table"}
 
 
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=29)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=57)*
 <div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 
 <table>
@@ -87,13 +119,22 @@ Type: <code>uint32</code>
             <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 </td>
         </tr>
+        <tr id="Table.replaced_field">
+<td><h3 id="Table.replaced_field" class="add-link hide-from-toc">3</h3></td>
+            <td><code>replaced_field</code></td>
+            <td>
+                <code>uint64</code>
+            </td>
+            <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+</td>
+        </tr>
 </table>
 
 
 ## **UNIONS**
 
 ### Union [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#Union data-text="Union"}
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=35)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=69)*
 <div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 <table>
     <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
@@ -106,6 +147,15 @@ Type: <code>uint32</code>
             <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 </td>
         </tr>
+        <tr id="Union.renamed_y">
+<td><h3 id="Union.renamed_y" class="add-link hide-from-toc">2</h3></td>
+            <td><code>renamed_y</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+</td>
+        </tr>
 </table>
 
 
@@ -114,7 +164,7 @@ Type: <code>uint32</code>
 ### Bits [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#Bits data-text="Bits"}
 Type: <code>uint32</code>
 
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=11)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=33)*
 <div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 
 <table>
@@ -133,7 +183,7 @@ Type: <code>uint32</code>
 <table>
     <tr><th>Name</th><th>Value</th><th>Type</th><th>Description</th></tr>
         <tr id="ADDED_AT_HEAD">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=61">ADDED_AT_HEAD</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=106">ADDED_AT_HEAD</a></td>
                 <td>
                     <code>true</code>
                 </td>
@@ -142,7 +192,7 @@ Type: <code>uint32</code>
 </td>
         </tr>
         <tr id="ADDED_AT_NEXT">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=58">ADDED_AT_NEXT</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=103">ADDED_AT_NEXT</a></td>
                 <td>
                     <code>true</code>
                 </td>
@@ -159,6 +209,15 @@ Type: <code>uint32</code>
             <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 </td>
         </tr>
+        <tr id="ReplacedConst">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=17">ReplacedConst</a></td>
+                <td>
+                    <code>20</code>
+                </td>
+                <td><code>uint64</code></td>
+            <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+</td>
+        </tr>
 </table>
 
 ## **ALIASES**
@@ -172,17 +231,24 @@ Type: <code>uint32</code>
             <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Deprecated: 3</span> <span class="fidl-attribute fidl-version">Added: 2</span></div>
 </td>
         </tr>
+        <tr id="ReplacedWithAlias">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=30">ReplacedWithAlias</a></td>
+            <td>
+                <code>test.versions/ReplacementEnum</code></td>
+            <td><div class="fidl-version-div"><span class="fidl-attribute fidl-version">Added: 3</span></div>
+</td>
+        </tr>
 </table>
 
 ## **SERVICES**
 
 ### Service {#Service data-text="Service"}
 
-*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=52)*
+*Defined in [test.versions/versions.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=97)*
 <table>
     <tr><th>Name</th><th>Type</th><th>Transport</th></tr>
         <tr id="p">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=54">p</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/versions.test.fidl;l=99">p</a></td>
             <td>
                 <code>test.versions/Protocol</code>
             </td>

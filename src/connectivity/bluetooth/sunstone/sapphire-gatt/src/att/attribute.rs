@@ -22,7 +22,7 @@ pub trait Attribute {
     /// `peer_id` identifies the client, allowing peer-specific values (e.g. CCCD states).
     ///
     /// `buf` is typically sized according to the negotiated ATT MTU size (or up to the maximum
-    /// spec-defined attribute value size of 512 bytes under BT Spec Vol 3, Part F, Section 3.2.9).
+    /// spec-defined attribute value size of 512 bytes under Core Spec v7.0, Vol 3, Part F, Section 3.2.9).
     /// The read operation is capped by and will write up to `buf.len()` bytes.
     ///
     /// # Returns

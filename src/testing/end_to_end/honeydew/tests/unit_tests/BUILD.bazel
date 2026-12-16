@@ -25,3 +25,10 @@ host_py_test(
         "//third_party/parameterized",
     ],
 )
+
+host_py_test(
+    name = "transport_test",
+    srcs = ["transport_test.py"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/honeydew"],
+)

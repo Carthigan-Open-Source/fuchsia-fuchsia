@@ -87,7 +87,6 @@ fx_package(
     package_name = "fxfs-mapper-integration-test",
     components = [
         "//src/storage/crypt/fxfs",
-        "//src/storage/fvm:fvm-component",
         "//src/storage/fxfs:fxfs_component",
         "//src/storage/gpt/component",
     ],

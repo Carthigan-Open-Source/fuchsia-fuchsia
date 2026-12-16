@@ -520,6 +520,8 @@ void Expression::Decode(::fidl::Decoder* _decoder, Expression* value, size_t off
       ::fidl::Decode(_decoder, &value->function_application_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::anonymous::Expression::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -569,6 +571,7 @@ Expression& Expression::set_function_application(::test::anonymous::FunctionAppl
 }
 Expression& Expression::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::anonymous::Expression::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -724,6 +727,8 @@ void UnionMember::Decode(::fidl::Decoder* _decoder, UnionMember* value, size_t o
       ::fidl::Decode(_decoder, &value->union_data_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::anonymous::UnionMember::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -755,6 +760,7 @@ UnionMember& UnionMember::set_union_data(uint8_t value) {
 }
 UnionMember& UnionMember::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::anonymous::UnionMember::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -1162,6 +1168,8 @@ void SomeProtocol_SomeMethod_Result::Decode(::fidl::Decoder* _decoder, SomeProto
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::anonymous::SomeProtocol_SomeMethod_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -1231,6 +1239,861 @@ void SomeProtocol_SomeMethod_Result::EnsureStorageInitialized(::fidl_union_tag_t
   }
 }
 
+extern "C" const fidl_type_t test_anonymous_LeafTableTable;
+const fidl_type_t* LeafTable::FidlType = &test_anonymous_LeafTableTable;
+
+::std::unique_ptr<LeafTable> LeafTable::New() { return ::std::make_unique<LeafTable>(); }
+
+LeafTable::LeafTable() {}
+
+LeafTable::LeafTable(LeafTable&& other) {
+  field_presence_ = other.field_presence_;
+  if (field_presence_.IsSet<0>()) {
+    Construct(&val_value_.value, std::move(other.val_value_.value));
+  }
+}
+
+LeafTable::~LeafTable() {
+  if (field_presence_.IsSet<0>()) {
+    Destruct(&val_value_.value);
+  }
+}
+
+LeafTable& LeafTable::operator=(LeafTable&& other) {
+  if (other.field_presence_.IsSet<0>()) {
+    if (field_presence_.IsSet<0>()) {
+      val_value_.value = std::move(other.val_value_.value);
+    } else {
+      field_presence_.Set<0>();
+      Construct(&val_value_.value, std::move(other.val_value_.value));
+    }
+  } else if (field_presence_.IsSet<0>()) {
+    field_presence_.Clear<0>();
+    Destruct(&val_value_.value);
+  }
+  return *this;
+}
+
+bool LeafTable::IsEmpty() const {
+  return field_presence_.IsEmpty();
+}
+LeafTable& LeafTable::set_val(uint32_t _value) {
+  if (!field_presence_.IsSet<0>()) {
+    field_presence_.Set<0>();
+    Construct(&val_value_.value, std::move(_value));
+  } else {
+    val_value_.value = std::move(_value);
+  }
+  return *this;
+}
+
+void LeafTable::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                       std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  size_t max_ordinal = MaxOrdinal();
+  ::fidl::EncodeVectorPointer(_encoder, max_ordinal, _offset);
+  if (max_ordinal == 0) return;
+  [[maybe_unused]] size_t base = _encoder->Alloc(max_ordinal * sizeof(fidl_envelope_t));
+  if (field_presence_.IsSet<0>()) {
+    const size_t length_before = _encoder->CurrentLength();
+    const size_t handles_before = _encoder->CurrentHandleCount();
+
+    size_t envelope_base = base + (1 - 1) * sizeof(fidl_envelope_t);
+
+    if (::fidl::EncodingInlineSize<uint32_t>(_encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+      ::fidl::Encode(_encoder, &val_value_.value, envelope_base);
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+    } else {
+      ::fidl::Encode(
+          _encoder,
+          &val_value_.value,
+          _encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(_encoder)));
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_bytes = static_cast<uint32_t>(_encoder->CurrentLength() - length_before);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = 0;
+    }
+  }
+}
+
+void LeafTable::Decode(::fidl::Decoder* _decoder, LeafTable* _value, size_t _offset) {
+  fidl_vector_t* encoded = _decoder->GetPtr<fidl_vector_t>(_offset);
+  [[maybe_unused]] size_t base;
+  [[maybe_unused]] size_t count;
+  if (!encoded->data) {
+    _value->clear_val();
+    return;
+  }
+
+  base = _decoder->GetOffset(encoded->data);
+  count = encoded->count;
+
+  for (uint64_t ordinal = 1; ordinal <= count; ordinal++) {
+    [[maybe_unused]] size_t envelope_base = base + (ordinal - 1) * sizeof(fidl_envelope_t);
+    [[maybe_unused]] fidl_envelope_t* envelope = _decoder->GetPtr<fidl_envelope_t>(envelope_base);
+
+    switch (ordinal) {
+      case 1:
+        if (*reinterpret_cast<const void* const*>(envelope) != nullptr) {
+          ::fidl::Decode(_decoder, _value->mutable_val(),
+                         _decoder->EnvelopeValueOffset(envelope));
+        } else {
+          _value->clear_val();
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (count < 1) {
+    _value->clear_val();
+  }
+
+  return;
+}
+
+zx_status_t LeafTable::Clone(LeafTable* result) const {
+  if (field_presence_.IsSet<0>()) {
+    zx_status_t _status = ::fidl::Clone(val_value_.value, result->mutable_val());
+    if (_status != ZX_OK)
+      return _status;
+  } else {
+    result->clear_val();
+  }
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_anonymous_InnerChoiceTable;
+const fidl_type_t* InnerChoice::FidlType = &test_anonymous_InnerChoiceTable;
+
+::std::unique_ptr<InnerChoice> InnerChoice::New() { return ::std::make_unique<InnerChoice>(); }
+
+InnerChoice::InnerChoice() {}
+
+InnerChoice::~InnerChoice() {
+  Destroy();
+}
+
+InnerChoice::InnerChoice(InnerChoice&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::anonymous::InnerChoice::Tag::kLeaf:
+      new (&leaf_)::test::anonymous::LeafTable();
+      leaf_ = std::move(other.leaf_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid):
+      break;
+    default:
+      new (&unknown_data_) decltype(unknown_data_);
+      unknown_data_ = std::move(other.unknown_data_);
+      break;
+  }
+}
+
+InnerChoice& InnerChoice::operator=(InnerChoice&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::anonymous::InnerChoice::Tag::kLeaf:
+        new (&leaf_)::test::anonymous::LeafTable();
+        leaf_ = std::move(other.leaf_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid):
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        unknown_data_ = std::move(other.unknown_data_);
+        break;
+    }
+  }
+  return *this;
+}
+
+InnerChoice InnerChoice::WithLeaf(::test::anonymous::LeafTable&& val) {
+  InnerChoice result;
+  result.set_leaf(std::move(val));
+  return result;
+}
+
+void InnerChoice::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::anonymous::InnerChoice::Tag::kLeaf: {
+      if (::fidl::EncodingInlineSize<::test::anonymous::LeafTable>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &leaf_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &leaf_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::anonymous::LeafTable, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::anonymous::InnerChoice::Tag::kUnknown: {
+      ::fidl::EncodeUnknownBytes(encoder, &unknown_data_, offset + offsetof(fidl_union_t, envelope));
+      *encoder->GetPtr<uint64_t>(offset) = tag_;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void InnerChoice::Decode(::fidl::Decoder* _decoder, InnerChoice* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::anonymous::InnerChoice::Tag::kLeaf: {
+      value->leaf_.~decltype(value->leaf_)();
+      new (&value->leaf_)::test::anonymous::LeafTable();
+      ::fidl::Decode(_decoder, &value->leaf_, value_offset);
+      break;
+    }
+    case static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid):
+      break;
+    default: {
+      auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
+      value->unknown_data_.resize(unknown_info.num_bytes);
+      ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      break;
+    }
+  }
+}
+
+zx_status_t InnerChoice::Clone(InnerChoice* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::anonymous::InnerChoice::Tag::Invalid:
+      return ZX_OK;
+    case ::test::anonymous::InnerChoice::Tag::kLeaf:
+      new (&result->leaf_)::test::anonymous::LeafTable();
+      return ::fidl::Clone(leaf_, &result->leaf_);
+    default:
+      new (&result->unknown_data_) decltype(unknown_data_);
+      return ::fidl::Clone(unknown_data_, &result->unknown_data_);
+      return ZX_OK;
+  }
+}
+
+InnerChoice& InnerChoice::set_leaf(::test::anonymous::LeafTable value) {
+  EnsureStorageInitialized(::test::anonymous::InnerChoice::Tag::kLeaf);
+  leaf_ = std::move(value);
+  return *this;
+}
+InnerChoice& InnerChoice::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
+  EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::anonymous::InnerChoice::Tag::kUnknown);
+  unknown_data_ = std::move(bytes);
+  return *this;
+}
+
+void InnerChoice::Destroy() {
+  switch (tag_) {
+    case ::test::anonymous::InnerChoice::Tag::kLeaf:
+      leaf_.~decltype(leaf_)();
+      break;
+
+    case static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid):
+      break;
+    default:
+      unknown_data_.~decltype(unknown_data_)();
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid);
+}
+
+void InnerChoice::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid):
+        break;
+      case ::test::anonymous::InnerChoice::Tag::kLeaf:
+        new (&leaf_)::test::anonymous::LeafTable();
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_anonymous_OuterChoiceTable;
+const fidl_type_t* OuterChoice::FidlType = &test_anonymous_OuterChoiceTable;
+
+::std::unique_ptr<OuterChoice> OuterChoice::New() { return ::std::make_unique<OuterChoice>(); }
+
+OuterChoice::OuterChoice() {}
+
+OuterChoice::~OuterChoice() {
+  Destroy();
+}
+
+OuterChoice::OuterChoice(OuterChoice&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::anonymous::OuterChoice::Tag::kInner:
+      new (&inner_)::test::anonymous::InnerChoice();
+      inner_ = std::move(other.inner_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid):
+      break;
+    default:
+      new (&unknown_data_) decltype(unknown_data_);
+      unknown_data_ = std::move(other.unknown_data_);
+      break;
+  }
+}
+
+OuterChoice& OuterChoice::operator=(OuterChoice&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::anonymous::OuterChoice::Tag::kInner:
+        new (&inner_)::test::anonymous::InnerChoice();
+        inner_ = std::move(other.inner_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid):
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        unknown_data_ = std::move(other.unknown_data_);
+        break;
+    }
+  }
+  return *this;
+}
+
+OuterChoice OuterChoice::WithInner(::test::anonymous::InnerChoice&& val) {
+  OuterChoice result;
+  result.set_inner(std::move(val));
+  return result;
+}
+
+void OuterChoice::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::anonymous::OuterChoice::Tag::kInner: {
+      if (::fidl::EncodingInlineSize<::test::anonymous::InnerChoice>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &inner_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &inner_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::anonymous::InnerChoice, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::anonymous::OuterChoice::Tag::kUnknown: {
+      ::fidl::EncodeUnknownBytes(encoder, &unknown_data_, offset + offsetof(fidl_union_t, envelope));
+      *encoder->GetPtr<uint64_t>(offset) = tag_;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void OuterChoice::Decode(::fidl::Decoder* _decoder, OuterChoice* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::anonymous::OuterChoice::Tag::kInner: {
+      value->inner_.~decltype(value->inner_)();
+      new (&value->inner_)::test::anonymous::InnerChoice();
+      ::fidl::Decode(_decoder, &value->inner_, value_offset);
+      break;
+    }
+    case static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid):
+      break;
+    default: {
+      auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
+      value->unknown_data_.resize(unknown_info.num_bytes);
+      ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      break;
+    }
+  }
+}
+
+zx_status_t OuterChoice::Clone(OuterChoice* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::anonymous::OuterChoice::Tag::Invalid:
+      return ZX_OK;
+    case ::test::anonymous::OuterChoice::Tag::kInner:
+      new (&result->inner_)::test::anonymous::InnerChoice();
+      return ::fidl::Clone(inner_, &result->inner_);
+    default:
+      new (&result->unknown_data_) decltype(unknown_data_);
+      return ::fidl::Clone(unknown_data_, &result->unknown_data_);
+      return ZX_OK;
+  }
+}
+
+OuterChoice& OuterChoice::set_inner(::test::anonymous::InnerChoice value) {
+  EnsureStorageInitialized(::test::anonymous::OuterChoice::Tag::kInner);
+  inner_ = std::move(value);
+  return *this;
+}
+OuterChoice& OuterChoice::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
+  EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::anonymous::OuterChoice::Tag::kUnknown);
+  unknown_data_ = std::move(bytes);
+  return *this;
+}
+
+void OuterChoice::Destroy() {
+  switch (tag_) {
+    case ::test::anonymous::OuterChoice::Tag::kInner:
+      inner_.~decltype(inner_)();
+      break;
+
+    case static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid):
+      break;
+    default:
+      unknown_data_.~decltype(unknown_data_)();
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid);
+}
+
+void OuterChoice::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid):
+        break;
+      case ::test::anonymous::OuterChoice::Tag::kInner:
+        new (&inner_)::test::anonymous::InnerChoice();
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_anonymous_SomeProtocolDeeplyNestedRequestTable;
+const fidl_type_t* SomeProtocolDeeplyNestedRequest::FidlType = &test_anonymous_SomeProtocolDeeplyNestedRequestTable;
+
+::std::unique_ptr<SomeProtocolDeeplyNestedRequest> SomeProtocolDeeplyNestedRequest::New() { return ::std::make_unique<SomeProtocolDeeplyNestedRequest>(); }
+
+SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest() {}
+
+SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest(SomeProtocolDeeplyNestedRequest&& other) {
+  field_presence_ = other.field_presence_;
+  if (field_presence_.IsSet<0>()) {
+    Construct(&outer_value_.value, std::move(other.outer_value_.value));
+  }
+}
+
+SomeProtocolDeeplyNestedRequest::~SomeProtocolDeeplyNestedRequest() {
+  if (field_presence_.IsSet<0>()) {
+    Destruct(&outer_value_.value);
+  }
+}
+
+SomeProtocolDeeplyNestedRequest& SomeProtocolDeeplyNestedRequest::operator=(SomeProtocolDeeplyNestedRequest&& other) {
+  if (other.field_presence_.IsSet<0>()) {
+    if (field_presence_.IsSet<0>()) {
+      outer_value_.value = std::move(other.outer_value_.value);
+    } else {
+      field_presence_.Set<0>();
+      Construct(&outer_value_.value, std::move(other.outer_value_.value));
+    }
+  } else if (field_presence_.IsSet<0>()) {
+    field_presence_.Clear<0>();
+    Destruct(&outer_value_.value);
+  }
+  return *this;
+}
+
+bool SomeProtocolDeeplyNestedRequest::IsEmpty() const {
+  return field_presence_.IsEmpty();
+}
+SomeProtocolDeeplyNestedRequest& SomeProtocolDeeplyNestedRequest::set_outer(::test::anonymous::OuterChoice _value) {
+  if (!field_presence_.IsSet<0>()) {
+    field_presence_.Set<0>();
+    Construct(&outer_value_.value, std::move(_value));
+  } else {
+    outer_value_.value = std::move(_value);
+  }
+  return *this;
+}
+
+void SomeProtocolDeeplyNestedRequest::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                             std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  size_t max_ordinal = MaxOrdinal();
+  ::fidl::EncodeVectorPointer(_encoder, max_ordinal, _offset);
+  if (max_ordinal == 0) return;
+  [[maybe_unused]] size_t base = _encoder->Alloc(max_ordinal * sizeof(fidl_envelope_t));
+  if (field_presence_.IsSet<0>()) {
+    const size_t length_before = _encoder->CurrentLength();
+    const size_t handles_before = _encoder->CurrentHandleCount();
+
+    size_t envelope_base = base + (1 - 1) * sizeof(fidl_envelope_t);
+
+    if (::fidl::EncodingInlineSize<::test::anonymous::OuterChoice>(_encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+      ::fidl::Encode(_encoder, &outer_value_.value, envelope_base);
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+    } else {
+      ::fidl::Encode(
+          _encoder,
+          &outer_value_.value,
+          _encoder->Alloc(::fidl::EncodingInlineSize<::test::anonymous::OuterChoice, ::fidl::Encoder>(_encoder)));
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_bytes = static_cast<uint32_t>(_encoder->CurrentLength() - length_before);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = 0;
+    }
+  }
+}
+
+void SomeProtocolDeeplyNestedRequest::Decode(::fidl::Decoder* _decoder, SomeProtocolDeeplyNestedRequest* _value, size_t _offset) {
+  fidl_vector_t* encoded = _decoder->GetPtr<fidl_vector_t>(_offset);
+  [[maybe_unused]] size_t base;
+  [[maybe_unused]] size_t count;
+  if (!encoded->data) {
+    _value->clear_outer();
+    return;
+  }
+
+  base = _decoder->GetOffset(encoded->data);
+  count = encoded->count;
+
+  for (uint64_t ordinal = 1; ordinal <= count; ordinal++) {
+    [[maybe_unused]] size_t envelope_base = base + (ordinal - 1) * sizeof(fidl_envelope_t);
+    [[maybe_unused]] fidl_envelope_t* envelope = _decoder->GetPtr<fidl_envelope_t>(envelope_base);
+
+    switch (ordinal) {
+      case 1:
+        if (*reinterpret_cast<const void* const*>(envelope) != nullptr) {
+          ::fidl::Decode(_decoder, _value->mutable_outer(),
+                         _decoder->EnvelopeValueOffset(envelope));
+        } else {
+          _value->clear_outer();
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (count < 1) {
+    _value->clear_outer();
+  }
+
+  return;
+}
+
+zx_status_t SomeProtocolDeeplyNestedRequest::Clone(SomeProtocolDeeplyNestedRequest* result) const {
+  if (field_presence_.IsSet<0>()) {
+    zx_status_t _status = ::fidl::Clone(outer_value_.value, result->mutable_outer());
+    if (_status != ZX_OK)
+      return _status;
+  } else {
+    result->clear_outer();
+  }
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_anonymous_StructWithOptionalInlineUnionTable;
+const fidl_type_t* StructWithOptionalInlineUnion::FidlType = &test_anonymous_StructWithOptionalInlineUnionTable;
+
+::std::unique_ptr<StructWithOptionalInlineUnion> StructWithOptionalInlineUnion::New() { return ::std::make_unique<StructWithOptionalInlineUnion>(); }
+
+void StructWithOptionalInlineUnion::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                           std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<StructWithOptionalInlineUnion>::value) {
+    memcpy(_encoder->template GetPtr<StructWithOptionalInlineUnion>(_offset), this, sizeof(StructWithOptionalInlineUnion));
+  } else {
+    ::fidl::Encode(_encoder, &opt_union, _offset + 0);
+  }
+}
+
+void StructWithOptionalInlineUnion::Decode(::fidl::Decoder* _decoder, StructWithOptionalInlineUnion* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<StructWithOptionalInlineUnion>::value) {
+    memcpy(_value, _decoder->template GetPtr<StructWithOptionalInlineUnion>(_offset), sizeof(StructWithOptionalInlineUnion));
+  } else {
+    ::fidl::Decode(_decoder, &_value->opt_union, _offset + 0);
+  }
+}
+
+zx_status_t StructWithOptionalInlineUnion::Clone(StructWithOptionalInlineUnion* _result) const {
+  zx_status_t _status = ::fidl::Clone(opt_union, &_result->opt_union);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_anonymous_OptUnionTable;
+const fidl_type_t* OptUnion::FidlType = &test_anonymous_OptUnionTable;
+
+::std::unique_ptr<OptUnion> OptUnion::New() { return ::std::make_unique<OptUnion>(); }
+
+OptUnion::OptUnion() {}
+
+OptUnion::~OptUnion() {
+  Destroy();
+}
+
+OptUnion::OptUnion(OptUnion&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::anonymous::OptUnion::Tag::kA:
+      a_ = std::move(other.a_);
+      break;
+    case ::test::anonymous::OptUnion::Tag::kB:
+      new (&b_)::std::string();
+      b_ = std::move(other.b_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid):
+      break;
+  }
+}
+
+OptUnion& OptUnion::operator=(OptUnion&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::anonymous::OptUnion::Tag::kA:
+        a_ = std::move(other.a_);
+        break;
+      case ::test::anonymous::OptUnion::Tag::kB:
+        new (&b_)::std::string();
+        b_ = std::move(other.b_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+OptUnion OptUnion::WithA(uint32_t&& val) {
+  OptUnion result;
+  result.set_a(std::move(val));
+  return result;
+}
+OptUnion OptUnion::WithB(::std::string&& val) {
+  OptUnion result;
+  result.set_b(std::move(val));
+  return result;
+}
+
+void OptUnion::Encode(::fidl::Encoder* encoder, size_t offset,
+                      std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::anonymous::OptUnion::Tag::kA: {
+      if (::fidl::EncodingInlineSize<uint32_t>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &a_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &a_,
+          encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::anonymous::OptUnion::Tag::kB: {
+      if (::fidl::EncodingInlineSize<::std::string>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &b_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &b_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::std::string, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void OptUnion::Decode(::fidl::Decoder* _decoder, OptUnion* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::anonymous::OptUnion::Tag::kA: {
+      ::fidl::Decode(_decoder, &value->a_, value_offset);
+      break;
+    }
+    case ::test::anonymous::OptUnion::Tag::kB: {
+      value->b_.~decltype(value->b_)();
+      new (&value->b_)::std::string();
+      ::fidl::Decode(_decoder, &value->b_, value_offset);
+      break;
+    }
+    case static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid):
+      break;
+    default: {
+      break;
+    }
+  }
+}
+
+zx_status_t OptUnion::Clone(OptUnion* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::anonymous::OptUnion::Tag::Invalid:
+      return ZX_OK;
+    case ::test::anonymous::OptUnion::Tag::kA:
+      return ::fidl::Clone(a_, &result->a_);
+    case ::test::anonymous::OptUnion::Tag::kB:
+      new (&result->b_)::std::string();
+      return ::fidl::Clone(b_, &result->b_);
+    default:
+      return ZX_OK;
+  }
+}
+
+OptUnion& OptUnion::set_a(uint32_t value) {
+  EnsureStorageInitialized(::test::anonymous::OptUnion::Tag::kA);
+  a_ = std::move(value);
+  return *this;
+}
+
+OptUnion& OptUnion::set_b(::std::string value) {
+  EnsureStorageInitialized(::test::anonymous::OptUnion::Tag::kB);
+  b_ = std::move(value);
+  return *this;
+}
+
+void OptUnion::Destroy() {
+  switch (tag_) {
+    case ::test::anonymous::OptUnion::Tag::kA:
+      break;
+    case ::test::anonymous::OptUnion::Tag::kB:
+      b_.~decltype(b_)();
+      break;
+
+    default:
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid);
+}
+
+void OptUnion::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid):
+        break;
+      case ::test::anonymous::OptUnion::Tag::kA:
+        new (&a_) uint32_t();
+        break;
+      case ::test::anonymous::OptUnion::Tag::kB:
+        new (&b_)::std::string();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 //
 // Proxies and stubs definitions
 //
@@ -1241,6 +2104,8 @@ namespace _internal {
 __LOCAL extern "C" const fidl_type_t test_anonymous_SomeProtocolSomeMethodRequestTable;
 
 __LOCAL extern "C" const fidl_type_t test_anonymous_SomeProtocol_SomeMethod_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_anonymous_SomeProtocolDeeplyNestedRequestTable;
 
 }  // namespace _internal
 
@@ -1254,6 +2119,10 @@ const fidl_type_t* ::test::anonymous::SomeProtocol_RequestDecoder::GetType(uint6
       *out_is_known = true;
       *out_needs_response = true;
       return &::test::anonymous::_internal::test_anonymous_SomeProtocolSomeMethodRequestTable;
+      ;
+    case ::test::anonymous::internal::kSomeProtocol_DeeplyNested_Ordinal:
+      *out_is_known = true;
+      return &::test::anonymous::_internal::test_anonymous_SomeProtocolDeeplyNestedRequestTable;
       ;
     default:
       return nullptr;
@@ -1312,6 +2181,11 @@ void SomeProtocol_Proxy::SomeMethod(::test::anonymous::UnionMember union_member,
   ::fidl::MessageEncoder _encoder(::test::anonymous::internal::kSomeProtocol_SomeMethod_Ordinal, ::test::anonymous::internal::kSomeProtocol_SomeMethod_DynamicFlags);
   const fidl_type_t* req_type = &::test::anonymous::_internal::test_anonymous_SomeProtocolSomeMethodRequestTable;
   controller_->Send(req_type, ::test::anonymous::SomeProtocol_RequestEncoder::SomeMethod(&_encoder, &union_member, &table_member), SomeProtocol_SomeMethod_ResponseHandler(std::move(callback)));
+}
+void SomeProtocol_Proxy::DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) {
+  ::fidl::MessageEncoder _encoder(::test::anonymous::internal::kSomeProtocol_DeeplyNested_Ordinal, ::test::anonymous::internal::kSomeProtocol_DeeplyNested_DynamicFlags);
+  const fidl_type_t* req_type = &::test::anonymous::_internal::test_anonymous_SomeProtocolDeeplyNestedRequestTable;
+  controller_->Send(req_type, ::test::anonymous::SomeProtocol_RequestEncoder::DeeplyNested(&_encoder, &SomeProtocolDeeplyNestedRequest), nullptr);
 }
 
 SomeProtocol_Stub::SomeProtocol_Stub(::test::anonymous::SomeProtocol_Stub::SomeProtocol_clazz* impl) : impl_(impl) {
@@ -1378,6 +2252,11 @@ zx_status_t SomeProtocol_Stub::Dispatch_(
       impl_->SomeMethod(::fidl::DecodeAs<::test::anonymous::UnionMember>(&decoder, 0 + sizeof(fidl_message_header_t)), ::fidl::DecodeAs<::test::anonymous::TableMember>(&decoder, 16 + sizeof(fidl_message_header_t)), SomeProtocol_SomeMethod_Responder(std::move(response)));
       break;
     }
+    case ::test::anonymous::internal::kSomeProtocol_DeeplyNested_Ordinal: {
+      ::fidl::Decoder decoder(std::move(message));
+      impl_->DeeplyNested(::fidl::DecodeAs<::test::anonymous::SomeProtocolDeeplyNestedRequest>(&decoder, 0 + sizeof(fidl_message_header_t)));
+      break;
+    }
     default: {
       // Unknown ordinals are handled at the beginning of dispatching, so this
       // should be unreachable.
@@ -1404,6 +2283,12 @@ zx_status_t SomeProtocol_SyncProxy::SomeMethod(::test::anonymous::UnionMember un
   ::fidl::Decoder decoder_(std::move(response_));
   *out_SomeProtocol_SomeMethod_Result = ::fidl::DecodeAs<::test::anonymous::SomeProtocol_SomeMethod_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
   return ZX_OK;
+}
+
+zx_status_t SomeProtocol_SyncProxy::DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) {
+  ::fidl::MessageEncoder _encoder(::test::anonymous::internal::kSomeProtocol_DeeplyNested_Ordinal, ::test::anonymous::internal::kSomeProtocol_DeeplyNested_DynamicFlags);
+  const fidl_type_t* req_type = &::test::anonymous::_internal::test_anonymous_SomeProtocolDeeplyNestedRequestTable;
+  return proxy_.Send(req_type, ::test::anonymous::SomeProtocol_RequestEncoder::DeeplyNested(&_encoder, &SomeProtocolDeeplyNestedRequest));
 }
 
 #endif  // __Fuchsia__

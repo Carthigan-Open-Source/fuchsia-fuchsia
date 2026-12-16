@@ -26,7 +26,7 @@
     -->
     <!-- mac platforms added to support CIPD tagging (https://fxbug.dev/458061496) -->
     <package name="fuchsia/third_party/clang/${platform}"
-             version="git_revision:8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revision:fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64,windows-amd64"
              path="prebuilt/third_party/clang/{{.OS}}-{{.Arch}}"/>
     <!-- The linux-arm64 version is needed for running on arm64 bots, but the build
@@ -34,7 +34,7 @@
          from `fx roll-compiler` first.
     -->
     <package name="fuchsia/third_party/clang/linux-arm64"
-             version="git_revision:8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revision:fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64"
              attributes="clang-arm64"
              path="prebuilt/third_party/clang/linux-arm64"/>
@@ -78,7 +78,7 @@
     -->
     <!-- mac platforms added to support CIPD tagging -->
     <package name="fuchsia/third_party/rust/host/${platform}"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64,windows-amd64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
 
@@ -87,21 +87,21 @@
     -->
     <!-- mac platforms added to support CIPD tagging -->
     <package name="fuchsia/third_party/rust/target/fuchsia"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
     <!-- mac platforms added to support CIPD tagging -->
     <package name="fuchsia/third_party/rust/target/aarch64-apple-darwin"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
     <!-- mac platforms added to support CIPD tagging -->
     <package name="fuchsia/third_party/rust/target/aarch64-unknown-linux-gnu"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
     <package name="fuchsia/third_party/rust/target/riscv64gc-unknown-linux-gnu"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
     <!-- mac platforms added to support CIPD tagging -->
@@ -111,12 +111,12 @@
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
     <!-- mac platforms added to support CIPD tagging -->
     <package name="fuchsia/third_party/rust/target/x86_64-apple-darwin"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
     <!-- mac platforms added to support CIPD tagging -->
     <package name="fuchsia/third_party/rust/target/x86_64-unknown-linux-gnu"
-             version="git_revisions:058c701055c4b6f60f622d616afc0349911c38c3,8817a66ccf36c5585c36b424ee3eaf3f2bad6848"
+             version="git_revisions:7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
 
@@ -147,7 +147,7 @@
 
     <!-- GN from https://gn.googlesource.com/gn/ -->
     <package name="gn/gn/${platform}"
-             version="git_revision:0bedf0d49f7c9028d083b3095b8a464067021dec"
+             version="git_revision:ab7d3c45b71051611fd01912f418e6504c9084d4"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/gn/{{.OS}}-{{.Arch}}"/>
 
@@ -162,7 +162,7 @@
          TODO(phosek): repo/bot link about provenance
     -->
     <package name="fuchsia/tools/breakpad/${platform}"
-             version="git_revision:46572c24daf5c838adce70f0a836287ee045c331"
+             version="git_revision:676e50e8a63a224e94df938c5c6823798ff41a49"
              platforms="linux-amd64"
              path="prebuilt/third_party/breakpad/{{.OS}}-{{.Arch}}"/>
 
@@ -202,7 +202,7 @@
          https://fuchsia.googlesource.com/fuchsia/+/{{.git_revision}}/tools/debug/buildidtool
     -->
     <package name="fuchsia/tools/buildidtool/${platform}"
-             version="git_revision:644e45a34b9176f9e393a7d70fa206ff9738830c"
+             version="git_revision:f6f4436cebd3fe74077b0314a6cb3e2542b133c1"
              path="prebuilt/tools/buildidtool/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
 

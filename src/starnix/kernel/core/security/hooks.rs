@@ -349,8 +349,11 @@ pub fn binder_get_context(current_task: &CurrentTask, source_creds: &Credentials
     )
 }
 
-/// Consumes the mount options from the supplied `MountParams` and returns the security mount
-/// options for the given `MountParams`.
+/// Consumes the LSM mount options from `mount_params` and returns the parsed security mount
+/// options.
+///
+/// Returns `EINVAL` if conflicting options (such as `context=` combined with `defcontext=` or
+/// `rootcontext=`) are specified.
 /// Corresponds to the `sb_eat_lsm_opts` hook.
 pub fn sb_eat_lsm_opts(
     kernel: &Kernel,
@@ -361,6 +364,19 @@ pub fn sb_eat_lsm_opts(
         return selinux_hooks::superblock::sb_eat_lsm_opts(mount_params);
     }
     Ok(FileSystemMountOptions::default())
+}
+
+/// Returns `EINVAL` if the LSM mount options associated with `fs` differ from `mount_options`.
+pub fn file_system_check_mount_options(
+    kernel: &Kernel,
+    fs: &FileSystem,
+    mount_options: &FileSystemMountOptions,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.file_system_check_mount_options");
+    if kernel.security_state.state.is_some() {
+        return selinux_hooks::superblock::file_system_check_mount_options(fs, mount_options);
+    }
+    Ok(())
 }
 
 /// Returns security state to associate with a filesystem based on the supplied mount options.
@@ -640,6 +656,32 @@ pub fn dentry_init_security(
             name,
         )
     })
+}
+
+/// Initializes the security state of a newly created `kernfs`-style `FsNode` (`new_node`) when its
+/// `parent` has an explicit security label (set via `security.selinux` extended attribute or
+/// inherited from an ancestor).
+/// Corresponds to the `kernfs_init_security()` LSM hook.
+pub fn kernfs_init_security(
+    creds: &Credentials,
+    new_node: &FsNode,
+    parent: &FsNode,
+    name: &FsStr,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.kernfs_init_security");
+    let (Some(new_node), Some(parent)) =
+        (NonPrivateFsNode::assert_from(new_node), NonPrivateFsNode::assert_from(parent))
+    else {
+        return Ok(());
+    };
+    let Some(kernel) = parent.fs().kernel.upgrade() else {
+        return Ok(());
+    };
+    let Some(state) = kernel.security_state.state.as_ref().filter(|state| state.has_policy())
+    else {
+        return Ok(());
+    };
+    selinux_hooks::fs_node::kernfs_init_security(&state.server, creds, new_node, parent, name)
 }
 
 /// Called by specialist file-system implementations before creating a new `FsNode`, to obtain the
@@ -4315,7 +4357,7 @@ mod tests {
             );
 
             // `/userdata/fbe_keys/` is labeled `fuchsia_ns_vol_keys_t`: volume-key opens
-            // (`blk_file` `{ open read write }`) are allowed, while directory mounts are denied.
+            // (`file` `{ open read write }`) are allowed, while directory mounts are denied.
             assert_eq!(
                 check_container_namespace_access(
                     current_task,
@@ -4334,6 +4376,34 @@ mod tests {
                     error!(EACCES)
                 );
             }
+
+            // `/userdata/shared/` has distinct `-d` (`fuchsia_ns_ro_dir_t`) and `--`
+            // (`fuchsia_ns_vol_keys_t`) rules: read-only directory mounts and volume-key opens
+            // match their respective class-specific rules, while read-write mounts are denied.
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/shared",
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/shared",
+                    NamespaceNodePurpose::DirectoryMount { read_only: false },
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/shared",
+                    NamespaceNodePurpose::VolumeKeys,
+                ),
+                Ok(())
+            );
 
             // Unlisted paths fall back to `/` (`fuchsia_ns_unlabeled_t`) and are denied for all
             // purposes.

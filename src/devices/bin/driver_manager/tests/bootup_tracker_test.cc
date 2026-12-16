@@ -72,6 +72,71 @@ TEST_F(BootupTrackerTest, StartRequestsOnly) {
   EXPECT_TRUE(bootup_completed());
 }
 
+TEST_F(BootupTrackerTest, CollidingMonikerDoesNotCompleteAnotherNodesRequest) {
+  WaitForBootup();
+
+  std::shared_ptr original = DriverManagerTestBase::CreateNode("original");
+  std::shared_ptr colliding = DriverManagerTestBase::CreateNode("colliding");
+
+  tracker->NotifyNewStartRequest("moniker", "driver_url", original);
+  // A different node with the same moniker requests a start and then fails.
+  tracker->NotifyNewStartRequest("moniker", "driver_url", colliding);
+  tracker->NotifyStartComplete("moniker", colliding);
+  TriggerBootupTimeout();
+  EXPECT_FALSE(bootup_completed());
+
+  tracker->NotifyStartComplete("moniker", original);
+  TriggerBootupTimeout();
+  EXPECT_TRUE(bootup_completed());
+}
+
+TEST_F(BootupTrackerTest, CollidingMonikerRequestsAreTrackedSeparately) {
+  WaitForBootup();
+
+  std::shared_ptr original = DriverManagerTestBase::CreateNode("original");
+  std::shared_ptr colliding = DriverManagerTestBase::CreateNode("colliding");
+
+  tracker->NotifyNewStartRequest("moniker", "driver_url", original);
+  tracker->NotifyNewStartRequest("moniker", "driver_url", colliding);
+
+  // Completing the original request leaves the colliding node's request outstanding.
+  tracker->NotifyStartComplete("moniker", original);
+  TriggerBootupTimeout();
+  EXPECT_FALSE(bootup_completed());
+
+  tracker->NotifyStartComplete("moniker", colliding);
+  TriggerBootupTimeout();
+  EXPECT_TRUE(bootup_completed());
+}
+
+TEST_F(BootupTrackerTest, StartRequestFromDestroyedNodeDoesNotBlockBootup) {
+  WaitForBootup();
+
+  std::shared_ptr node = DriverManagerTestBase::CreateNode("node");
+  tracker->NotifyNewStartRequest("moniker", "driver_url", node);
+  TriggerBootupTimeout();
+  EXPECT_FALSE(bootup_completed());
+
+  // The node is destroyed before its start completes, so it never reports the completion.
+  node.reset();
+  TriggerBootupTimeout();
+  EXPECT_TRUE(bootup_completed());
+}
+
+TEST_F(BootupTrackerTest, NewStartRequestFromSameNodeReplacesPrevious) {
+  WaitForBootup();
+
+  std::shared_ptr node = DriverManagerTestBase::CreateNode("node");
+
+  tracker->NotifyNewStartRequest("moniker", "driver_url", node);
+  tracker->NotifyNewStartRequest("moniker", "other_driver_url", node);
+
+  // A single completion clears the node's only outstanding request.
+  tracker->NotifyStartComplete("moniker", node);
+  TriggerBootupTimeout();
+  EXPECT_TRUE(bootup_completed());
+}
+
 TEST_F(BootupTrackerTest, StartAndBindRequests) {
   WaitForBootup();
 

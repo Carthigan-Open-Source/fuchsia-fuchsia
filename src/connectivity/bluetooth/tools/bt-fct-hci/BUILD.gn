@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package_with_single_component("bt-fct-hci") {
-  manifest = "meta/bt-fct-hci.cml"
-  deps = [ ":bin" ]
+bazel_fuchsia_package("bt-fct-hci") {
+  bazel_target = ":bt-fct-hci"
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -65,6 +65,16 @@ rustc_binary("bin") {
     "//third_party/rust_crates:hex",
     "//third_party/rust_crates:thiserror",
   ]
+}
+
+fuchsia_component_manifest("component-manifest") {
+  component_name = "bt-fct-hci"
+  manifest = "meta/bt-fct-hci.cml"
+}
+
+fuchsia_component("component") {
+  cm_label = ":component-manifest"
+  deps = [ ":bin" ]
 }
 if (is_fuchsia) {
   rustc_test("bin_test") {

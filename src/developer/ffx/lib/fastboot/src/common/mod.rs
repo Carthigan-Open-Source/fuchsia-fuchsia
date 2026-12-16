@@ -76,7 +76,7 @@ fn partition_base_name(name: &str) -> &str {
 }
 
 /// Returns the partitions in `partitions` whose base name isn't in `skip_partitions`.
-fn unskipped_partitions<'a, P: Partition>(
+pub fn unskipped_partitions<'a, P: Partition>(
     partitions: &'a [P],
     skip_partitions: &'a [String],
 ) -> impl Iterator<Item = &'a P> + Clone {

@@ -161,6 +161,10 @@ impl LightController {
     where
         F: StorageFactory<Storage = FidlStorage>,
     {
+        if let Some(config) = &light_hardware_config {
+            config.validate().context("validating light hardware configuration")?;
+        }
+
         let light_proxy = service_context
             .connect_device_path::<LightMarker, _>(SERVICE_PATH, external_publisher)
             .await
@@ -297,15 +301,22 @@ impl LightController {
             return Err(LightError::InvalidArgument("state", format!("{state:?}")));
         }
 
-        if !state.iter().filter_map(|state| state.value.clone()).all(|value| {
+        let min_brightness = group.min_brightness.unwrap_or(0.0);
+        let max_brightness = group.max_brightness.unwrap_or(1.0);
+        if !state.iter().filter_map(|state| state.value.as_ref()).all(|value| {
             match group.light_type {
-                LightType::Brightness => matches!(value, LightValue::Brightness(_)),
+                LightType::Brightness => matches!(
+                    value,
+                    LightValue::Brightness(brightness)
+                        if (0.0..=1.0).contains(brightness)
+                            && (min_brightness..=max_brightness).contains(&(*brightness as f32))
+                ),
                 LightType::Rgb => matches!(value, LightValue::Rgb(_)),
                 LightType::Simple => matches!(value, LightValue::Simple(_)),
             }
         }) {
-            // If not all the light values match the light type of this light group, return an
-            // error.
+            // If any light value does not match the light type of this light group or is out of
+            // range, return an error.
             return Err(LightError::InvalidArgument("state", format!("{state:?}")));
         }
 
@@ -457,6 +468,8 @@ impl LightController {
                     lights: light_state,
                     hardware_index: group_config.hardware_index,
                     disable_conditions: group_config.disable_conditions,
+                    min_brightness: group_config.min_brightness,
+                    max_brightness: group_config.max_brightness,
                 },
             );
         }
@@ -518,6 +531,8 @@ impl LightController {
                 lights: vec![light_state],
                 hardware_index: vec![index],
                 disable_conditions: vec![],
+                min_brightness: None,
+                max_brightness: None,
             },
         ))
     }
@@ -696,5 +711,483 @@ mod tests {
         // Verify the data cache is populated after the set call.
         let _ =
             light_controller.data_cache.lock().await.as_ref().expect("Data cache is not populated");
+    }
+
+    #[fuchsia::test]
+    async fn test_set_brightness_bounds() {
+        let service_registry = ServiceRegistry::create();
+        let light_service_handle = Rc::new(Mutex::new(HardwareLightService::new()));
+        service_registry.lock().await.register_service(light_service_handle.clone());
+
+        let service_context = ServiceContext::new(Some(ServiceRegistry::serve(service_registry)));
+
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                0,
+                "light_1".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.5),
+            )
+            .await;
+
+        let storage_factory = InMemoryFidlStorageFactory::new();
+        storage_factory.initialize_storage::<LightInfo>().await;
+
+        let (tx, _rx) = mpsc::unbounded();
+        let setting_value_publisher = SettingValuePublisher::new(tx);
+        let (tx, _rx) = mpsc::unbounded();
+        let event_publisher = ExternalEventPublisher::new(tx);
+
+        let light_controller = LightController::create_with_config(
+            Rc::new(service_context),
+            None,
+            &storage_factory,
+            setting_value_publisher,
+            event_publisher,
+        )
+        .await
+        .expect("Failed to create light controller");
+
+        for invalid in [
+            -f64::EPSILON,
+            -0.1,
+            1.0 + f64::EPSILON,
+            1.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let res = light_controller
+                .set(
+                    "light_1".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(invalid)) }],
+                )
+                .await;
+            assert!(
+                matches!(res, Err(LightError::InvalidArgument("state", _))),
+                "expected InvalidArgument for {invalid}, got {res:?}"
+            );
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&0).unwrap(),
+                0.5,
+                "hardware value changed on invalid brightness {invalid}"
+            );
+        }
+
+        for valid in [-0.0, 0.0, 0.5, 1.0] {
+            let _ = light_controller
+                .set(
+                    "light_1".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(valid)) }],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("expected Ok for {valid}, got {e:?}"));
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&0).unwrap(),
+                valid
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_set_brightness_bounds_multi_light_atomic() {
+        use crate::light_hardware_configuration::LightGroupConfiguration;
+
+        let service_registry = ServiceRegistry::create();
+        let light_service_handle = Rc::new(Mutex::new(HardwareLightService::new()));
+        service_registry.lock().await.register_service(light_service_handle.clone());
+
+        let service_context = ServiceContext::new(Some(ServiceRegistry::serve(service_registry)));
+
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                0,
+                "light_0".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.25),
+            )
+            .await;
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                1,
+                "light_1".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.5),
+            )
+            .await;
+
+        let config = LightHardwareConfiguration {
+            light_groups: vec![LightGroupConfiguration {
+                name: "light_pair".to_string(),
+                hardware_index: vec![0, 1],
+                light_type: LightType::Brightness,
+                persist: false,
+                disable_conditions: vec![],
+                min_brightness: None,
+                max_brightness: None,
+            }],
+        };
+
+        let storage_factory = InMemoryFidlStorageFactory::new();
+        storage_factory.initialize_storage::<LightInfo>().await;
+
+        let (tx, _rx) = mpsc::unbounded();
+        let setting_value_publisher = SettingValuePublisher::new(tx);
+        let (tx, _rx) = mpsc::unbounded();
+        let event_publisher = ExternalEventPublisher::new(tx);
+
+        let light_controller = LightController::create_with_config(
+            Rc::new(service_context),
+            Some(config),
+            &storage_factory,
+            setting_value_publisher,
+            event_publisher,
+        )
+        .await
+        .expect("Failed to create light controller");
+
+        for invalid_states in [
+            vec![
+                LightState { value: Some(LightValue::Brightness(0.8)) },
+                LightState { value: Some(LightValue::Brightness(1.5)) },
+            ],
+            vec![
+                LightState { value: None },
+                LightState { value: Some(LightValue::Brightness(1.5)) },
+            ],
+        ] {
+            let res = light_controller.set("light_pair".to_string(), invalid_states).await;
+            assert!(
+                matches!(res, Err(LightError::InvalidArgument("state", _))),
+                "expected InvalidArgument, got {res:?}"
+            );
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&0).unwrap(),
+                0.25
+            );
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&1).unwrap(),
+                0.5
+            );
+        }
+
+        let _ = light_controller
+            .set(
+                "light_pair".to_string(),
+                vec![
+                    LightState { value: None },
+                    LightState { value: Some(LightValue::Brightness(0.75)) },
+                ],
+            )
+            .await
+            .expect("valid partial-None set should succeed");
+        assert_eq!(
+            *light_service_handle.lock().await.brightness_values.lock().await.get(&0).unwrap(),
+            0.25
+        );
+        assert_eq!(
+            *light_service_handle.lock().await.brightness_values.lock().await.get(&1).unwrap(),
+            0.75
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_set_configured_brightness_bounds() {
+        use crate::light_hardware_configuration::LightGroupConfiguration;
+
+        let service_registry = ServiceRegistry::create();
+        let light_service_handle = Rc::new(Mutex::new(HardwareLightService::new()));
+        service_registry.lock().await.register_service(light_service_handle.clone());
+
+        let service_context = ServiceContext::new(Some(ServiceRegistry::serve(service_registry)));
+
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                0,
+                "led_a".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.1),
+            )
+            .await;
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                1,
+                "led_b".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.2),
+            )
+            .await;
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                2,
+                "led_c".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.5),
+            )
+            .await;
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                3,
+                "led_pair_0".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.2),
+            )
+            .await;
+        light_service_handle
+            .lock()
+            .await
+            .insert_light(
+                4,
+                "led_pair_1".to_string(),
+                LightType::Brightness,
+                LightValue::Brightness(0.3),
+            )
+            .await;
+
+        let config = LightHardwareConfiguration {
+            light_groups: vec![
+                LightGroupConfiguration {
+                    name: "led_a".to_string(),
+                    hardware_index: vec![0],
+                    light_type: LightType::Brightness,
+                    persist: false,
+                    disable_conditions: vec![],
+                    min_brightness: Some(0.01),
+                    max_brightness: Some(0.3),
+                },
+                LightGroupConfiguration {
+                    name: "led_b".to_string(),
+                    hardware_index: vec![1],
+                    light_type: LightType::Brightness,
+                    persist: false,
+                    disable_conditions: vec![],
+                    min_brightness: None,
+                    max_brightness: Some(0.6105),
+                },
+                LightGroupConfiguration {
+                    name: "led_c".to_string(),
+                    hardware_index: vec![2],
+                    light_type: LightType::Brightness,
+                    persist: false,
+                    disable_conditions: vec![],
+                    min_brightness: Some(0.0002),
+                    max_brightness: None,
+                },
+                LightGroupConfiguration {
+                    name: "led_pair".to_string(),
+                    hardware_index: vec![3, 4],
+                    light_type: LightType::Brightness,
+                    persist: false,
+                    disable_conditions: vec![],
+                    min_brightness: Some(0.1),
+                    max_brightness: Some(0.8),
+                },
+            ],
+        };
+
+        let storage_factory = InMemoryFidlStorageFactory::new();
+        storage_factory.initialize_storage::<LightInfo>().await;
+
+        let (tx, _rx) = mpsc::unbounded();
+        let setting_value_publisher = SettingValuePublisher::new(tx);
+        let (tx, _rx) = mpsc::unbounded();
+        let event_publisher = ExternalEventPublisher::new(tx);
+
+        let light_controller = LightController::create_with_config(
+            Rc::new(service_context),
+            Some(config),
+            &storage_factory,
+            setting_value_publisher,
+            event_publisher,
+        )
+        .await
+        .expect("Failed to create light controller");
+
+        // led_a: [0.01, 0.3] rejects 0.0, below-min, and above-max without writing hardware.
+        for invalid in [0.0, 0.009, 0.31, 1.0] {
+            let res = light_controller
+                .set(
+                    "led_a".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(invalid)) }],
+                )
+                .await;
+            assert!(
+                matches!(res, Err(LightError::InvalidArgument("state", _))),
+                "expected InvalidArgument for led_a={invalid}, got {res:?}"
+            );
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&0).unwrap(),
+                0.1
+            );
+        }
+
+        // led_a accepts exact f64 and f32-widened endpoint values.
+        for valid in [0.01_f32 as f64, 0.01_f64, 0.15, 0.3_f64, 0.3_f32 as f64] {
+            let _ = light_controller
+                .set(
+                    "led_a".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(valid)) }],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("expected Ok for led_a={valid}, got {e:?}"));
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&0).unwrap(),
+                valid
+            );
+        }
+
+        // led_b: min unset (defaults to 0.0), max=0.6105 allows 0.0 and rejects > 0.6105.
+        for valid in [0.0, 0.6105_f32 as f64, 0.6105_f64] {
+            let _ = light_controller
+                .set(
+                    "led_b".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(valid)) }],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("expected Ok for led_b={valid}, got {e:?}"));
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&1).unwrap(),
+                valid
+            );
+        }
+        assert!(matches!(
+            light_controller
+                .set(
+                    "led_b".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(0.62)) }],
+                )
+                .await,
+            Err(LightError::InvalidArgument("state", _))
+        ));
+        assert_eq!(
+            *light_service_handle.lock().await.brightness_values.lock().await.get(&1).unwrap(),
+            0.6105_f64
+        );
+
+        // led_c: min=0.0002, max unset (defaults to 1.0) rejects 0.0 and accepts f32-widened min and 1.0.
+        assert!(matches!(
+            light_controller
+                .set(
+                    "led_c".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(0.0)) }],
+                )
+                .await,
+            Err(LightError::InvalidArgument("state", _))
+        ));
+        assert_eq!(
+            *light_service_handle.lock().await.brightness_values.lock().await.get(&2).unwrap(),
+            0.5
+        );
+        for valid in [0.0002_f32 as f64, 0.0002_f64, 1.0] {
+            let _ = light_controller
+                .set(
+                    "led_c".to_string(),
+                    vec![LightState { value: Some(LightValue::Brightness(valid)) }],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("expected Ok for led_c={valid}, got {e:?}"));
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&2).unwrap(),
+                valid
+            );
+        }
+
+        // led_pair: [0.1, 0.8] validates all elements before writing any hardware light.
+        for invalid_states in [
+            vec![
+                LightState { value: Some(LightValue::Brightness(0.5)) },
+                LightState { value: Some(LightValue::Brightness(0.05)) },
+            ],
+            vec![
+                LightState { value: None },
+                LightState { value: Some(LightValue::Brightness(0.9)) },
+            ],
+        ] {
+            let res = light_controller.set("led_pair".to_string(), invalid_states).await;
+            assert!(
+                matches!(res, Err(LightError::InvalidArgument("state", _))),
+                "expected InvalidArgument for led_pair, got {res:?}"
+            );
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&3).unwrap(),
+                0.2
+            );
+            assert_eq!(
+                *light_service_handle.lock().await.brightness_values.lock().await.get(&4).unwrap(),
+                0.3
+            );
+        }
+        let _ = light_controller
+            .set(
+                "led_pair".to_string(),
+                vec![
+                    LightState { value: Some(LightValue::Brightness(0.5)) },
+                    LightState { value: None },
+                ],
+            )
+            .await
+            .expect("valid partial-None led_pair set should succeed");
+        assert_eq!(
+            *light_service_handle.lock().await.brightness_values.lock().await.get(&3).unwrap(),
+            0.5
+        );
+        assert_eq!(
+            *light_service_handle.lock().await.brightness_values.lock().await.get(&4).unwrap(),
+            0.3
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_create_with_invalid_brightness_bounds_config() {
+        use crate::light_hardware_configuration::LightGroupConfiguration;
+
+        let service_registry = ServiceRegistry::create();
+        let light_service_handle = Rc::new(Mutex::new(HardwareLightService::new()));
+        service_registry.lock().await.register_service(light_service_handle.clone());
+        let service_context = ServiceContext::new(Some(ServiceRegistry::serve(service_registry)));
+
+        let storage_factory = InMemoryFidlStorageFactory::new();
+        storage_factory.initialize_storage::<LightInfo>().await;
+
+        let (tx, _rx) = mpsc::unbounded();
+        let setting_value_publisher = SettingValuePublisher::new(tx);
+        let (tx, _rx) = mpsc::unbounded();
+        let event_publisher = ExternalEventPublisher::new(tx);
+
+        let invalid_config = LightHardwareConfiguration {
+            light_groups: vec![LightGroupConfiguration {
+                name: "bad_led".to_string(),
+                hardware_index: vec![0],
+                light_type: LightType::Brightness,
+                persist: false,
+                disable_conditions: vec![],
+                min_brightness: Some(0.5),
+                max_brightness: Some(0.2),
+            }],
+        };
+
+        let res = LightController::create_with_config(
+            Rc::new(service_context),
+            Some(invalid_config),
+            &storage_factory,
+            setting_value_publisher,
+            event_publisher,
+        )
+        .await;
+        assert!(res.is_err());
     }
 }

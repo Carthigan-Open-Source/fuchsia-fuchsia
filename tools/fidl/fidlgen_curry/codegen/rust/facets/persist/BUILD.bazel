@@ -1,0 +1,138 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Structured Rust AST `persist` codegen facet for RFC-0120 FIDL v2 persistence."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/vx:lean_binary.bzl", "lean_binary")
+load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Persist.lean",
+        "PersistTest.lean",
+        "persist_host_compile_test.rs",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
+    name = "persist",
+    src = "Persist.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust:sdk_paths",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_binary(
+    name = "persist_test_bin",
+    testonly = True,
+    src = "PersistTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":persist",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/types",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/types:classify",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+host_test(
+    name = "persist_test",
+    size = "small",
+    binary = ":persist_test_bin",
+    data = [
+        "//sdk/fidl/fuchsia.component.decl",
+        "//sdk/fidl/fuchsia.data",
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.unknown",
+        "//sdk/fidl/fuchsia.url",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--with-real-ir",
+        "$(rootpath //sdk/fidl/fuchsia.component.decl)",
+        "$(rootpath //sdk/fidl/fuchsia.data)",
+        "$(rootpath //sdk/fidl/fuchsia.io)",
+        "$(rootpath //sdk/fidl/fuchsia.unknown)",
+        "$(rootpath //sdk/fidl/fuchsia.url)",
+    ],
+)
+
+genrule(
+    name = "fidl_persist_fixture_src",
+    testonly = True,
+    outs = ["fidl_persist_fixture.rs"],
+    cmd = "$(execpath :persist_test_bin) --render-host-test $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":persist_test_bin"],
+)
+
+_PERSIST_VX_DEPS = [
+    "//sdk/vx/curry:curry_abi",
+    "//sdk/vx/vx_fidl",
+    "//sdk/vx/vx_fidl:vx_fidl_codec",
+    "//sdk/vx/vx_fidl_wire",
+    "//sdk/vx/vx_fidl_wire:vx_fidl_persist",
+    "//sdk/vx/vx_fidl_wire:vx_fidl_walk",
+    "//sdk/vx/vx_types",
+    "//sdk/vx/vx_zx",
+]
+
+vx_rust_library(
+    name = "fidl_persist_fixture_rlib",
+    testonly = True,
+    srcs = [":fidl_persist_fixture_src"],
+    crate_name = "fidl_persist_fixture",
+    crate_root = ":fidl_persist_fixture_src",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = _PERSIST_VX_DEPS,
+)
+
+rustc_test(
+    name = "persist_host_compile_test_bin",
+    srcs = ["persist_host_compile_test.rs"],
+    crate_root = "persist_host_compile_test.rs",
+    edition = "2024",
+    rustc_flags = ["-Aunused_crate_dependencies"],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _PERSIST_VX_DEPS + [
+        ":fidl_persist_fixture_rlib",
+    ],
+)
+
+host_test(
+    name = "persist_host_compile_test",
+    size = "small",
+    binary = ":persist_host_compile_test_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

@@ -2,12 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_python//python:defs.bzl", "py_test")
 load(":debug_symbols_test.bzl", "debug_symbols_test_suite")
 
 test_suite(
     name = "tests",
     tests = [
         ":debug_symbols_tests",
+        ":elf_strip_test",
     ],
     visibility = ["//visibility:public"],
 )
@@ -15,4 +17,17 @@ test_suite(
 debug_symbols_test_suite(
     name = "debug_symbols_tests",
     visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "elf_strip_test",
+    srcs = ["elf_strip_test.py"],
+    python_version = "PY3",
+    # b/319458863: py_test() does not support our custom Python
+    # toolchain with remote builds!
+    tags = ["no-remote"],
+    deps = [
+        "@rules_fuchsia//fuchsia_rules_common/debug_symbols/tools:elf_strip_lib",
+        "@rules_fuchsia//fuchsia_rules_common/debug_symbols/tools:pylib_elf_info",
+    ],
 )

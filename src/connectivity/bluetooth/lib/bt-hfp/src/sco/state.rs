@@ -8,6 +8,8 @@ use fuchsia_inspect_derive::{IValue, Unit};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Fuse, FusedFuture, Future, Shared};
 use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use vigil::Vigil;
 
 use crate::a2dp;
@@ -64,6 +66,41 @@ pub enum State {
     Active(Vigil<Active>),
 }
 
+/// Future returned by [`State::on_connected`] that polls a pending [`State::AwaitingRemote`]
+/// connection and transitions the state to [`State::Inactive`] upon completion so the inner
+/// future is never polled again.
+struct OnConnected<'a> {
+    state: &'a mut State,
+}
+
+impl Future for OnConnected<'_> {
+    type Output = Result<Connection, ConnectError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this.state {
+            State::AwaitingRemote(fut) => match fut.poll_unpin(cx) {
+                Poll::Ready(res) => {
+                    // Drop the completed future so subsequent `on_connected` calls report
+                    // terminated instead of resuming it.
+                    *this.state = State::Inactive;
+                    Poll::Ready(res)
+                }
+                Poll::Pending => Poll::Pending,
+            },
+            // Non-AwaitingRemote states are terminated; never resolve.
+            _ => Poll::Pending,
+        }
+    }
+}
+
+impl FusedFuture for OnConnected<'_> {
+    fn is_terminated(&self) -> bool {
+        // Terminated once the state is no longer actively awaiting a remote SCO connection.
+        !matches!(self.state, State::AwaitingRemote(_))
+    }
+}
+
 impl State {
     pub fn is_active(&self) -> bool {
         match self {
@@ -72,13 +109,12 @@ impl State {
         }
     }
 
+    /// Returns a fused future that resolves when a remote SCO connection completes while in
+    /// [`State::AwaitingRemote`], transitioning the state to [`State::Inactive`] upon completion.
     pub fn on_connected<'a>(
         &'a mut self,
     ) -> impl Future<Output = Result<Connection, ConnectError>> + FusedFuture + 'a {
-        match self {
-            Self::AwaitingRemote(fut) => fut.fuse(),
-            _ => Fuse::terminated(),
-        }
+        OnConnected { state: self }
     }
 
     pub fn on_closed<'a>(&'a self) -> impl Future<Output = ()> + FusedFuture + 'static {
@@ -139,9 +175,11 @@ mod tests {
     use super::*;
 
     use diagnostics_assertions::assert_data_tree;
+    use fidl_fuchsia_bluetooth as fidl_bt;
+    use fidl_fuchsia_bluetooth_bredr as bredr;
     use fuchsia_bluetooth::types::PeerId;
     use fuchsia_inspect_derive::WithInspect;
-    use {fidl_fuchsia_bluetooth as fidl_bt, fidl_fuchsia_bluetooth_bredr as bredr};
+    use futures::select;
 
     #[fuchsia::test]
     async fn sco_state_inspect_tree() {
@@ -210,5 +248,23 @@ mod tests {
                 status: "TearingDown",
             }
         });
+    }
+
+    #[fuchsia::test]
+    async fn sco_state_on_connected_transitions_to_inactive() {
+        let mut state = State::AwaitingRemote(Box::pin(async { Err(ConnectError::Failed) }));
+        assert!(!state.on_connected().is_terminated());
+
+        let res = state.on_connected().await;
+        assert!(matches!(res, Err(ConnectError::Failed)));
+
+        // Completing on_connected transitions AwaitingRemote -> Inactive so polling again is
+        // terminated and never resumes the completed future.
+        assert!(matches!(state, State::Inactive));
+        assert!(state.on_connected().is_terminated());
+        select! {
+            _ = state.on_connected() => panic!("completed on_connected future resolved twice"),
+            complete => {}
+        }
     }
 }

@@ -16,6 +16,41 @@
 namespace f2fs {
 namespace {
 
+void CheckNodeLevel(F2fs *fs, VnodeF2fs *vn, uint32_t level) {
+  LockedPage ipage;
+  ASSERT_EQ(fs->GetNodeManager().GetNodePage(vn->Ino(), &ipage), ZX_OK);
+  Inode &inode = ipage->GetAddress<Node>()->i;
+
+  uint32_t i;
+  for (i = 0; i < level; ++i) {
+    ASSERT_NE(inode.i_nid[i], 0U);
+  }
+
+  for (; i < kNidsPerInode; ++i) {
+    ASSERT_EQ(inode.i_nid[i], 0U);
+  }
+}
+
+void CheckBlkaddrsFree(F2fs *fs, const std::unordered_set<block_t> &blkaddrs) {
+  SuperblockInfo &superblock_info = fs->GetSuperblockInfo();
+  for (auto blkaddr : blkaddrs) {
+    SegmentManager &manager = fs->GetSegmentManager();
+    const SegmentEntry &se = manager.GetSegmentEntry(manager.GetSegmentNumber(blkaddr));
+    uint32_t offset = manager.GetSegOffFromSeg0(blkaddr) & (superblock_info.GetBlocksPerSeg() - 1);
+    ASSERT_EQ(se.ckpt_valid_map.GetOne(ToMsbFirst(offset)), false);
+  }
+}
+
+void CheckBlkaddrsInuse(F2fs *fs, const std::unordered_set<block_t> &blkaddrs) {
+  SuperblockInfo &superblock_info = fs->GetSuperblockInfo();
+  for (auto blkaddr : blkaddrs) {
+    SegmentManager &manager = fs->GetSegmentManager();
+    const SegmentEntry &se = manager.GetSegmentEntry(manager.GetSegmentNumber(blkaddr));
+    uint32_t offset = manager.GetSegOffFromSeg0(blkaddr) & (superblock_info.GetBlocksPerSeg() - 1);
+    ASSERT_NE(se.ckpt_valid_map.GetOne(ToMsbFirst(offset)), false);
+  }
+}
+
 using FileTest = F2fsTest;
 
 TEST_F(FileTest, BlkAddrLevel) {
@@ -37,13 +72,13 @@ TEST_F(FileTest, BlkAddrLevel) {
   }
 
   // check direct node #1 is not available yet
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
+  CheckNodeLevel(&fs(), test_file.get(), level);
 
   // fill one more block
   test_file.Append(buf, kBlockSize);
 
   // check direct node #1 is available
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), ++level);
+  CheckNodeLevel(&fs(), test_file.get(), ++level);
 
   // fill direct node #1
   for (int i = 1; i < kAddrsPerBlock; ++i) {
@@ -51,13 +86,13 @@ TEST_F(FileTest, BlkAddrLevel) {
   }
 
   // check direct node #2 is not available yet
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
+  CheckNodeLevel(&fs(), test_file.get(), level);
 
   // fill one more block
   test_file.Append(buf, kBlockSize);
 
   // check direct node #2 is available
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), ++level);
+  CheckNodeLevel(&fs(), test_file.get(), ++level);
 
   // fill direct node #2
   for (int i = 1; i < kAddrsPerBlock; ++i) {
@@ -65,13 +100,13 @@ TEST_F(FileTest, BlkAddrLevel) {
   }
 
   // check indirect node #1 is not available yet
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
+  CheckNodeLevel(&fs(), test_file.get(), level);
 
   // fill one more block
   test_file.Append(buf, kBlockSize);
 
   // check indirect node #1 is available
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), ++level);
+  CheckNodeLevel(&fs(), test_file.get(), ++level);
 }
 
 TEST_F(FileTest, NidAndBlkaddrAllocFree) {
@@ -94,7 +129,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
 
   test_file->SyncFile(false);
 
-  MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
+  CheckNodeLevel(&fs(), test_file.get(), level);
 
   // Build nid and blkaddr set
   std::unordered_set<nid_t> nid_set;
@@ -136,7 +171,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   fs().SyncFs(false);
 
   MapTester::CheckNidsInuse(&fs(), nid_set);
-  MapTester::CheckBlkaddrsInuse(&fs(), blkaddr_set);
+  CheckBlkaddrsInuse(&fs(), blkaddr_set);
 
   // Remove file, writing checkpoint, then check if nids are added to free nid list
   // Also, for allocated blkaddr, check if corresponding bit is cleared in valid bitmap of segment
@@ -146,7 +181,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   fs().SyncFs(false);
 
   MapTester::CheckNidsFree(&fs(), nid_set);
-  MapTester::CheckBlkaddrsFree(&fs(), blkaddr_set);
+  CheckBlkaddrsFree(&fs(), blkaddr_set);
 }
 
 TEST_F(FileTest, FileReadExceedFileSize) {

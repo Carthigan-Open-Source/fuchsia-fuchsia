@@ -25,8 +25,8 @@ use ebpf::{
     BpfProgramContext, BpfValue, CbpfConfig, DataWidth, EbpfProgram, Packet, ProgramArgument, Type,
 };
 use ebpf_api::{
-    LoadBytesBase, PacketWithLoadBytes, ProgramType, SOCKET_FILTER_CBPF_CONFIG,
-    SOCKET_FILTER_SK_BUF_TYPE, SocketFilterProgramContext, SocketRef,
+    HasSocketCookie, LoadBytesBase, ProgramType, SOCKET_FILTER_CBPF_CONFIG,
+    SOCKET_FILTER_SK_BUF_TYPE, SkBuff, SocketFilterProgramContext,
 };
 use rustc_hash::FxHashSet;
 use starnix_logging::track_stub;
@@ -1685,7 +1685,12 @@ impl Packet for &mut SkBuf {
     }
 }
 
-impl<'a> PacketWithLoadBytes for &'a mut SkBuf {
+impl SkBuff for &'_ mut SkBuf {
+    fn get_socket_uid(&self) -> Option<uid_t> {
+        track_stub!(TODO("https://fxbug.dev/385015056"), "bpf_get_socket_uid");
+        None
+    }
+
     fn load_bytes_relative(
         &self,
         _base: LoadBytesBase,
@@ -1703,14 +1708,9 @@ impl ProgramArgument for &'_ mut SkBuf {
     }
 }
 
-impl SocketRef for &'_ mut SkBuf {
+impl HasSocketCookie for &'_ mut SkBuf {
     fn get_socket_cookie(&self) -> Option<u64> {
         track_stub!(TODO("https://fxbug.dev/385015056"), "bpf_get_socket_cookie");
-        None
-    }
-
-    fn get_socket_uid(&self) -> Option<uid_t> {
-        track_stub!(TODO("https://fxbug.dev/385015056"), "bpf_get_socket_uid");
         None
     }
 }

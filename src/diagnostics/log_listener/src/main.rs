@@ -130,7 +130,7 @@ async fn main() -> Result<(), Error> {
     if logcat::is_logcat_invocation() {
         let config = logcat::from_env();
         let receiver = open_log_socket(config.stream_mode(), log_utils::LogEncoding::Fxt).await?;
-        let mut formatter = config.into_formatter();
+        let mut formatter = config.into_formatter(receiver.duplicate_handle(zx::Rights::INSPECT)?);
         return stream_logs(receiver, log_utils::LogEncoding::Fxt, &mut formatter, "logcat").await;
     }
     let realm_proxy =

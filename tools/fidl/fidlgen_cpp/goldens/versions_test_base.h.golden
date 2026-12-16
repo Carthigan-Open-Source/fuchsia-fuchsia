@@ -28,6 +28,10 @@ class TestBase<::test_versions::Protocol> : public ::fidl::Server<::test_version
       FooCompleter::Sync& completer) {
     NotImplemented_("Foo", completer);
   }
+  virtual void RenamedBar(
+      RenamedBarCompleter::Sync& completer) {
+    NotImplemented_("RenamedBar", completer);
+  }
 };
 #pragma clang diagnostic pop
 

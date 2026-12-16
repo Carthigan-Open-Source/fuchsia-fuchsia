@@ -512,13 +512,39 @@
   "structs": [
     {
       "is_anonymous": false,
+      "identifier": "test.handles/CounterHandle",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
+        "data": "CounterHandle",
+        "start_offset": 1822,
+        "end_offset": 1835
+      },
+      "members": [
+        {
+          "name": "counter_handle",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "data": "counter_handle",
+            "start_offset": 1860,
+            "end_offset": 1874
+          },
+          "type": {
+            "kind": "handle"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
       "identifier": "test.handles/FdfHandles",
       "location": {
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
         "data": "FdfHandles",
-        "start_offset": 1720,
-        "end_offset": 1730
+        "start_offset": 1998,
+        "end_offset": 2008
       },
       "members": [
         {
@@ -527,8 +553,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "fdf_channel_handle",
-            "start_offset": 1755,
-            "end_offset": 1773
+            "start_offset": 2033,
+            "end_offset": 2051
           },
           "type": {
             "kind": "handle"
@@ -540,8 +566,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "client_end_driver",
-            "start_offset": 1799,
-            "end_offset": 1816
+            "start_offset": 2077,
+            "end_offset": 2094
           },
           "type": {
             "kind": "endpoint"
@@ -553,8 +579,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "server_end_driver",
-            "start_offset": 1848,
-            "end_offset": 1865
+            "start_offset": 2126,
+            "end_offset": 2143
           },
           "type": {
             "kind": "endpoint"
@@ -964,13 +990,39 @@
           }
         },
         {
+          "name": "rights_basic_handle",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "data": "rights_basic_handle",
+            "start_offset": 1358,
+            "end_offset": 1377
+          },
+          "type": {
+            "kind": "handle"
+          }
+        },
+        {
+          "name": "optional_rights_handle",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "data": "optional_rights_handle",
+            "start_offset": 1454,
+            "end_offset": 1476
+          },
+          "type": {
+            "kind": "handle"
+          }
+        },
+        {
           "name": "aliased_plain_handle_field",
           "location": {
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "aliased_plain_handle_field",
-            "start_offset": 1360,
-            "end_offset": 1386
+            "start_offset": 1525,
+            "end_offset": 1551
           },
           "type": {
             "kind": "handle"
@@ -982,8 +1034,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "aliased_subtype_handle_field",
-            "start_offset": 1413,
-            "end_offset": 1441
+            "start_offset": 1578,
+            "end_offset": 1606
           },
           "type": {
             "kind": "handle"
@@ -995,8 +1047,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "aliased_rights_handle_field",
-            "start_offset": 1470,
-            "end_offset": 1497
+            "start_offset": 1635,
+            "end_offset": 1662
           },
           "type": {
             "kind": "handle"
@@ -1008,8 +1060,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "some_protocol",
-            "start_offset": 1526,
-            "end_offset": 1539
+            "start_offset": 1691,
+            "end_offset": 1704
           },
           "type": {
             "kind": "endpoint"
@@ -1021,8 +1073,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
             "data": "request_some_protocol",
-            "start_offset": 1569,
-            "end_offset": 1590
+            "start_offset": 1734,
+            "end_offset": 1755
           },
           "type": {
             "kind": "endpoint"
@@ -1038,8 +1090,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/handles.test.fidl",
         "data": "DriverProtocol",
-        "start_offset": 1657,
-        "end_offset": 1671
+        "start_offset": 1935,
+        "end_offset": 1949
       },
       "methods": [],
       "composed_protocols": []

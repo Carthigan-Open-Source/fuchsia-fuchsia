@@ -68,13 +68,13 @@ if (is_fuchsia) {
       "//src/connectivity/bluetooth/lib/bt-rfcomm",
       "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
       "//src/connectivity/bluetooth/lib/packet-encoding",
-      "//src/lib/fuchsia-sync",
       "//third_party/rust_crates:anyhow",
       "//third_party/rust_crates:bitflags",
       "//third_party/rust_crates:chrono",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:log",
       "//third_party/rust_crates:thiserror",
+      "//third_party/rust_crates:uuid",
     ]
   }
 }
@@ -108,13 +108,13 @@ if (is_fuchsia) {
           "//src/connectivity/bluetooth/lib/bt-rfcomm",
           "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
           "//src/connectivity/bluetooth/lib/packet-encoding",
-          "//src/lib/fuchsia-sync",
           "//third_party/rust_crates:anyhow",
           "//third_party/rust_crates:bitflags",
           "//third_party/rust_crates:chrono",
           "//third_party/rust_crates:futures",
           "//third_party/rust_crates:log",
           "//third_party/rust_crates:thiserror",
+          "//third_party/rust_crates:uuid",
         ] +
         [
           "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
@@ -122,6 +122,7 @@ if (is_fuchsia) {
           "//src/lib/async-utils",
           "//src/lib/fuchsia",
           "//src/lib/fuchsia-async",
+          "//src/lib/fuchsia-sync",
           "//third_party/rust_crates:assert_matches",
           "//third_party/rust_crates:test-case",
         ]

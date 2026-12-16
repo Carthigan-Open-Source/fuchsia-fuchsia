@@ -51,14 +51,12 @@ load(
 # later the assembled image.  This makes it harder to reason about how and when
 # the artifacts are included within the assembled product.
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 platform_artifacts(
     name = "bringup",
     assembly_input_bundles = [":" + name for name in bringup_platform_aib_names],
+    visibility = ["//build/bazel/assembly/assembly_input_bundles:__pkg__"],
 )
 
 platform_artifacts(
@@ -71,6 +69,7 @@ platform_artifacts(
             for flavor in icu_flavors
         ]
     ],
+    visibility = ["//build/bazel/assembly/assembly_input_bundles:__pkg__"],
 )
 
 ########
@@ -195,7 +194,7 @@ assembly_input_bundle(
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:component_manager_with_tracing_and_heapdump.bootfs_files_package",
+    bootfs_files_package = "//src/sys/component_manager:bootfs_with_tracing_and_heapdump",
 )
 
 # The most minimal AIB that is included in assembled systems that are meant to be
@@ -533,7 +532,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/usb-cdc-acm:package",
+            "package_target": "//src/devices/serial/drivers/usb-cdc-acm:package",
             "driver_components": ["meta/usb-cdc-acm.cm"],
         },
         {
@@ -771,7 +770,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/realtek-8211f:package",
+            "package_target": "//src/connectivity/ethernet/drivers/realtek-8211f:package",
             "driver_components": ["meta/realtek-8211f.cm"],
         },
     ],
@@ -817,7 +816,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/power/testing/fake-battery:fake_battery",
+            "package_target": "//src/power/testing/fake-battery:fake_battery",
             "driver_components": ["meta/fake-battery.cm"],
         },
     ],
@@ -861,7 +860,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/sdmmc:package",
+            "package_target": "//src/devices/block/drivers/sdmmc:package",
             "driver_components": ["meta/sdmmc.cm"],
         },
     ],
@@ -1138,7 +1137,7 @@ assembly_input_bundle(
         "//src/bringup/bin/auto-slot-committer:meta/auto-slot-committer.bootstrap_shard.cml",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/auto-slot-committer:package",
+        "//src/bringup/bin/auto-slot-committer:package",
     ],
 )
 
@@ -1230,6 +1229,24 @@ assembly_input_bundle(
     ],
     core_shards = [
         "//src/ui/bin/devscreen:meta/devscreen.core_shard.cml",
+    ],
+)
+
+# gce_netboot_fetcher: Stage-1 GCE static bootloader component that fetches and
+# paves Stage-2 boot artifacts from GCE instance metadata. Opt-in via
+# `platform.development_support.include_gce_netboot_fetcher`.
+#
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "gce_netboot_fetcher",
+    allowed_in = [
+        "utility::eng",
+    ],
+    base_packages = [
+        "//src/developer/gce-netboot-fetcher:package",
+    ],
+    core_shards = [
+        "//src/developer/gce-netboot-fetcher:meta/gce_netboot_fetcher.core_shard.cml",
     ],
 )
 
@@ -1381,7 +1398,7 @@ assembly_input_bundle(
         "userdebug",
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:clock_development_tools.bootfs_files_package",
+    bootfs_files_package = "//src/devices/clock/bin/clock:bootfs",
 )
 
 # Includes the CLIs necessary for the Fuchsia installer.
@@ -2838,8 +2855,8 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/devices/bin/devfs:package",
-        "//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager/devfs:package",
         "//src/devices/bin/driver-index:package",
+        "//src/devices/bin/driver_manager/devfs:package",
     ],
     bootstrap_shards = [
         "//src/devices/bin/driver_framework:meta/driver_framework.bootstrap_shard.cml",
@@ -3030,7 +3047,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/firmware/fastboot-usb:package",
+        "//src/firmware/fastboot-usb:fastboot-usb",
     ],
     core_shards = [
         "//src/firmware/fastboot-usb:meta/fastboot_usb.core_shard.cml",
@@ -3219,7 +3236,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "camera",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/camera/bin/device:camera_device",
+        "//src/camera/bin/device:camera_device",
         "//src/camera/bin/device_watcher:camera_device_watcher",
     ],
     core_shards = [
@@ -3232,7 +3249,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "factory_data",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/factory/factory_store_providers",
+        "//src/factory/factory_store_providers:factory_store_providers",
     ],
     core_shards = [
         "//src/factory/factory_store_providers:meta/factory_store_providers.core_shard.cml",
@@ -4035,7 +4052,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlan-virtio-hwsim:package",
+            "package_target": "//src/connectivity/wlan/drivers/wlan-virtio-hwsim:package",
             "driver_components": ["meta/wlan-virtio-hwsim.cm"],
         },
     ],
@@ -4941,8 +4958,8 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "fonts_hermetic",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/fonts/asset_providers:server.package",
-        "//bundles/assembly/bazel_inputs/src/fonts/asset_providers:provider.package",
+        "//src/fonts/asset_providers:server.package",
+        "//src/fonts/asset_providers:provider.package",
     ],
 )
 

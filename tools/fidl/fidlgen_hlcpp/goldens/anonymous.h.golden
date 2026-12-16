@@ -306,12 +306,24 @@ inline zx_status_t Clone(::test::anonymous::SomeProtocol_SomeMethod_Error value,
 
 class SomeProtocol_SomeMethod_Result;
 
+class LeafTable;
+
+class InnerChoice;
+
+class OuterChoice;
+
+class SomeProtocolDeeplyNestedRequest;
+
 #ifdef __Fuchsia__
 
 class SomeProtocol;
 using SomeProtocolHandle = ::fidl::InterfaceHandle<SomeProtocol>;
 
 #endif  // __Fuchsia__
+
+class StructWithOptionalInlineUnion;
+
+class OptUnion;
 
 class OverrideTest final {
  public:
@@ -946,10 +958,340 @@ inline zx_status_t Clone(const ::test::anonymous::SomeProtocol_SomeMethod_Result
 
 using SomeProtocol_SomeMethod_ResultPtr = ::std::unique_ptr<SomeProtocol_SomeMethod_Result>;
 
+class LeafTable final {
+ public:
+  static const fidl_type_t* FidlType;
+  /// Returns whether no field is set.
+  bool IsEmpty() const;
+
+  const uint32_t& val() const {
+    ZX_ASSERT(field_presence_.IsSet<0>());
+    return val_value_.value;
+  }
+  bool has_val() const {
+    return field_presence_.IsSet<0>();
+  }
+
+  uint32_t* mutable_val() {
+    if (!field_presence_.IsSet<0>()) {
+      field_presence_.Set<0>();
+      Construct(&val_value_.value);
+    }
+    return &val_value_.value;
+  }
+  LeafTable& set_val(uint32_t _value);
+  void clear_val() {
+    if (!field_presence_.IsSet<0>()) {
+      return;
+    }
+    field_presence_.Clear<0>();
+    Destruct(&val_value_.value);
+  }
+
+  LeafTable();
+  LeafTable(LeafTable&& other);
+  ~LeafTable();
+  LeafTable& operator=(LeafTable&& other);
+
+  static ::std::unique_ptr<LeafTable> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, LeafTable* _value, size_t _offset);
+  zx_status_t Clone(LeafTable* _result) const;
+
+ private:
+  template <class T, class... Args>
+  void Construct(T* p, Args&&... args) {
+    new (p) T(std::forward<Args>(args)...);
+  }
+
+  template <class T>
+  void Destruct(T* p) {
+    p->~T();
+  }
+
+  size_t MaxOrdinal() const {
+    return static_cast<size_t>(field_presence_.MaxSetIndex()) + std::size_t{1};
+  }
+
+  static bool IsOrdinalKnown(uint64_t ordinal) {
+    switch (ordinal) {
+      case 1:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  ::fidl::internal::BitSet<1> field_presence_;
+  union ValueUnion_val {
+    ValueUnion_val() {}
+    ~ValueUnion_val() {}
+
+    uint32_t value;
+  };
+  ValueUnion_val val_value_;
+};
+
+using LeafTablePtr = ::std::unique_ptr<LeafTable>;
+
+class InnerChoice final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  InnerChoice();
+  ~InnerChoice();
+
+  InnerChoice(InnerChoice&&);
+  InnerChoice& operator=(InnerChoice&&);
+
+  static InnerChoice WithLeaf(::test::anonymous::LeafTable&&);
+
+  enum __attribute__((enum_extensibility(closed))) Tag : fidl_union_tag_t {
+    kUnknown = 0,
+
+    kLeaf = 1,  // 0x1
+    Invalid = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  static ::std::unique_ptr<InnerChoice> New();
+
+  void Encode(::fidl::Encoder* encoder, size_t offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, InnerChoice* value, size_t offset);
+  zx_status_t Clone(InnerChoice* result) const;
+
+  bool has_invalid_tag() const {
+    return tag_ == Invalid;
+  }
+
+  bool is_leaf() const { return tag_ == ::test::anonymous::InnerChoice::Tag::kLeaf; }
+
+  ::test::anonymous::LeafTable& leaf() {
+    EnsureStorageInitialized(::test::anonymous::InnerChoice::Tag::kLeaf);
+    return leaf_;
+  }
+
+  const ::test::anonymous::LeafTable& leaf() const {
+    ZX_ASSERT(is_leaf());
+    return leaf_;
+  }
+  InnerChoice& set_leaf(::test::anonymous::LeafTable value);
+  InnerChoice& SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes);
+
+  ::test::anonymous::InnerChoice::Tag Which() const {
+    switch (tag_) {
+      case ::test::anonymous::InnerChoice::Tag::Invalid:
+      case ::test::anonymous::InnerChoice::Tag::kLeaf:
+        return ::test::anonymous::InnerChoice::Tag(tag_);
+      default:
+        return ::test::anonymous::InnerChoice::Tag::kUnknown;
+    }
+  }
+
+  // You probably want to use Which() method instead of Ordinal(). Use Ordinal() only when you need
+  // access to the raw integral ordinal value.
+  fidl_union_tag_t Ordinal() const {
+    return tag_;
+  }
+  const std::vector<uint8_t>* UnknownBytes() const {
+    if (Which() != ::test::anonymous::InnerChoice::Tag::kUnknown) {
+      return nullptr;
+    }
+    return &unknown_data_;
+  }
+
+  friend ::fidl::Equality<::test::anonymous::InnerChoice>;
+
+ private:
+  void Destroy();
+  void EnsureStorageInitialized(::fidl_union_tag_t tag);
+
+  ::fidl_union_tag_t tag_ = static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid);
+  union {
+    ::test::anonymous::LeafTable leaf_;
+    std::vector<uint8_t> unknown_data_;
+  };
+};
+
+inline zx_status_t Clone(const ::test::anonymous::InnerChoice& value,
+                         ::test::anonymous::InnerChoice* result) {
+  return value.Clone(result);
+}
+
+using InnerChoicePtr = ::std::unique_ptr<InnerChoice>;
+
+class OuterChoice final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  OuterChoice();
+  ~OuterChoice();
+
+  OuterChoice(OuterChoice&&);
+  OuterChoice& operator=(OuterChoice&&);
+
+  static OuterChoice WithInner(::test::anonymous::InnerChoice&&);
+
+  enum __attribute__((enum_extensibility(closed))) Tag : fidl_union_tag_t {
+    kUnknown = 0,
+
+    kInner = 1,  // 0x1
+    Invalid = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  static ::std::unique_ptr<OuterChoice> New();
+
+  void Encode(::fidl::Encoder* encoder, size_t offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, OuterChoice* value, size_t offset);
+  zx_status_t Clone(OuterChoice* result) const;
+
+  bool has_invalid_tag() const {
+    return tag_ == Invalid;
+  }
+
+  bool is_inner() const { return tag_ == ::test::anonymous::OuterChoice::Tag::kInner; }
+
+  ::test::anonymous::InnerChoice& inner() {
+    EnsureStorageInitialized(::test::anonymous::OuterChoice::Tag::kInner);
+    return inner_;
+  }
+
+  const ::test::anonymous::InnerChoice& inner() const {
+    ZX_ASSERT(is_inner());
+    return inner_;
+  }
+  OuterChoice& set_inner(::test::anonymous::InnerChoice value);
+  OuterChoice& SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes);
+
+  ::test::anonymous::OuterChoice::Tag Which() const {
+    switch (tag_) {
+      case ::test::anonymous::OuterChoice::Tag::Invalid:
+      case ::test::anonymous::OuterChoice::Tag::kInner:
+        return ::test::anonymous::OuterChoice::Tag(tag_);
+      default:
+        return ::test::anonymous::OuterChoice::Tag::kUnknown;
+    }
+  }
+
+  // You probably want to use Which() method instead of Ordinal(). Use Ordinal() only when you need
+  // access to the raw integral ordinal value.
+  fidl_union_tag_t Ordinal() const {
+    return tag_;
+  }
+  const std::vector<uint8_t>* UnknownBytes() const {
+    if (Which() != ::test::anonymous::OuterChoice::Tag::kUnknown) {
+      return nullptr;
+    }
+    return &unknown_data_;
+  }
+
+  friend ::fidl::Equality<::test::anonymous::OuterChoice>;
+
+ private:
+  void Destroy();
+  void EnsureStorageInitialized(::fidl_union_tag_t tag);
+
+  ::fidl_union_tag_t tag_ = static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid);
+  union {
+    ::test::anonymous::InnerChoice inner_;
+    std::vector<uint8_t> unknown_data_;
+  };
+};
+
+inline zx_status_t Clone(const ::test::anonymous::OuterChoice& value,
+                         ::test::anonymous::OuterChoice* result) {
+  return value.Clone(result);
+}
+
+using OuterChoicePtr = ::std::unique_ptr<OuterChoice>;
+
+class SomeProtocolDeeplyNestedRequest final {
+ public:
+  static const fidl_type_t* FidlType;
+  /// Returns whether no field is set.
+  bool IsEmpty() const;
+
+  const ::test::anonymous::OuterChoice& outer() const {
+    ZX_ASSERT(field_presence_.IsSet<0>());
+    return outer_value_.value;
+  }
+  bool has_outer() const {
+    return field_presence_.IsSet<0>();
+  }
+
+  ::test::anonymous::OuterChoice* mutable_outer() {
+    if (!field_presence_.IsSet<0>()) {
+      field_presence_.Set<0>();
+      Construct(&outer_value_.value);
+    }
+    return &outer_value_.value;
+  }
+  SomeProtocolDeeplyNestedRequest& set_outer(::test::anonymous::OuterChoice _value);
+  void clear_outer() {
+    if (!field_presence_.IsSet<0>()) {
+      return;
+    }
+    field_presence_.Clear<0>();
+    Destruct(&outer_value_.value);
+  }
+
+  SomeProtocolDeeplyNestedRequest();
+  SomeProtocolDeeplyNestedRequest(SomeProtocolDeeplyNestedRequest&& other);
+  ~SomeProtocolDeeplyNestedRequest();
+  SomeProtocolDeeplyNestedRequest& operator=(SomeProtocolDeeplyNestedRequest&& other);
+
+  static ::std::unique_ptr<SomeProtocolDeeplyNestedRequest> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, SomeProtocolDeeplyNestedRequest* _value, size_t _offset);
+  zx_status_t Clone(SomeProtocolDeeplyNestedRequest* _result) const;
+
+ private:
+  template <class T, class... Args>
+  void Construct(T* p, Args&&... args) {
+    new (p) T(std::forward<Args>(args)...);
+  }
+
+  template <class T>
+  void Destruct(T* p) {
+    p->~T();
+  }
+
+  size_t MaxOrdinal() const {
+    return static_cast<size_t>(field_presence_.MaxSetIndex()) + std::size_t{1};
+  }
+
+  static bool IsOrdinalKnown(uint64_t ordinal) {
+    switch (ordinal) {
+      case 1:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  ::fidl::internal::BitSet<1> field_presence_;
+  union ValueUnion_outer {
+    ValueUnion_outer() {}
+    ~ValueUnion_outer() {}
+
+    ::test::anonymous::OuterChoice value;
+  };
+  ValueUnion_outer outer_value_;
+};
+
+using SomeProtocolDeeplyNestedRequestPtr = ::std::unique_ptr<SomeProtocolDeeplyNestedRequest>;
+
 #ifdef __Fuchsia__
 
 namespace _internal {
 __LOCAL extern "C" const fidl_type_t test_anonymous_SomeProtocolSomeMethodRequestTable;
+
+__LOCAL extern "C" const fidl_type_t test_anonymous_SomeProtocolDeeplyNestedRequestTable;
 
 }  // namespace _internal
 
@@ -960,6 +1302,12 @@ class SomeProtocol_RequestEncoder {
     ::fidl::Encode(_encoder, union_member, 0 + sizeof(fidl_message_header_t));
 
     ::fidl::Encode(_encoder, table_member, 16 + sizeof(fidl_message_header_t));
+
+    return _encoder->GetMessage();
+  }
+  static ::fidl::HLCPPOutgoingMessage DeeplyNested(::fidl::MessageEncoder* _encoder, ::test::anonymous::SomeProtocolDeeplyNestedRequest* SomeProtocolDeeplyNestedRequest) {
+    _encoder->Alloc(16);
+    ::fidl::Encode(_encoder, SomeProtocolDeeplyNestedRequest, 0 + sizeof(fidl_message_header_t));
 
     return _encoder->GetMessage();
   }
@@ -980,6 +1328,114 @@ class SomeProtocol_ResponseEncoder {
 };
 
 #endif  // __Fuchsia__
+
+class StructWithOptionalInlineUnion final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  ::std::unique_ptr<::test::anonymous::OptUnion> opt_union;
+
+  static ::std::unique_ptr<StructWithOptionalInlineUnion> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, StructWithOptionalInlineUnion* value, size_t _offset);
+  zx_status_t Clone(StructWithOptionalInlineUnion* result) const;
+};
+
+inline zx_status_t Clone(const ::test::anonymous::StructWithOptionalInlineUnion& _value,
+                         ::test::anonymous::StructWithOptionalInlineUnion* _result) {
+  return _value.Clone(_result);
+}
+
+using StructWithOptionalInlineUnionPtr = ::std::unique_ptr<StructWithOptionalInlineUnion>;
+
+class OptUnion final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  OptUnion();
+  ~OptUnion();
+
+  OptUnion(OptUnion&&);
+  OptUnion& operator=(OptUnion&&);
+
+  static OptUnion WithA(uint32_t&&);
+  static OptUnion WithB(::std::string&&);
+
+  enum __attribute__((enum_extensibility(closed))) Tag : fidl_union_tag_t {
+
+    kA = 1,  // 0x1
+    kB = 2,  // 0x2
+    Invalid = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  static ::std::unique_ptr<OptUnion> New();
+
+  void Encode(::fidl::Encoder* encoder, size_t offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, OptUnion* value, size_t offset);
+  zx_status_t Clone(OptUnion* result) const;
+
+  bool has_invalid_tag() const {
+    return tag_ == Invalid;
+  }
+
+  bool is_a() const { return tag_ == ::test::anonymous::OptUnion::Tag::kA; }
+
+  uint32_t& a() {
+    EnsureStorageInitialized(::test::anonymous::OptUnion::Tag::kA);
+    return a_;
+  }
+
+  const uint32_t& a() const {
+    ZX_ASSERT(is_a());
+    return a_;
+  }
+  OptUnion& set_a(uint32_t value);
+
+  bool is_b() const { return tag_ == ::test::anonymous::OptUnion::Tag::kB; }
+
+  ::std::string& b() {
+    EnsureStorageInitialized(::test::anonymous::OptUnion::Tag::kB);
+    return b_;
+  }
+
+  const ::std::string& b() const {
+    ZX_ASSERT(is_b());
+    return b_;
+  }
+  OptUnion& set_b(::std::string value);
+
+  ::test::anonymous::OptUnion::Tag Which() const {
+    return ::test::anonymous::OptUnion::Tag(tag_);
+  }
+
+  // You probably want to use Which() method instead of Ordinal(). Use Ordinal() only when you need
+  // access to the raw integral ordinal value.
+  fidl_union_tag_t Ordinal() const {
+    return tag_;
+  }
+
+  friend ::fidl::Equality<::test::anonymous::OptUnion>;
+
+ private:
+  void Destroy();
+  void EnsureStorageInitialized(::fidl_union_tag_t tag);
+
+  ::fidl_union_tag_t tag_ = static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid);
+  union {
+    uint32_t a_;
+    ::std::string b_;
+  };
+};
+
+inline zx_status_t Clone(const ::test::anonymous::OptUnion& value,
+                         ::test::anonymous::OptUnion* result) {
+  return value.Clone(result);
+}
+
+using OptUnionPtr = ::std::unique_ptr<OptUnion>;
 
 }  // namespace anonymous
 }  // namespace test
@@ -1437,6 +1893,244 @@ struct Equality<::test::anonymous::SomeProtocol_SomeMethod_Result> {
     }
   }
 };
+template <>
+struct CodingTraits<::test::anonymous::LeafTable>
+    : public EncodableCodingTraits<::test::anonymous::LeafTable, 16> {};
+
+inline zx_status_t Clone(const ::test::anonymous::LeafTable& _value,
+                         ::test::anonymous::LeafTable* result) {
+  return _value.Clone(result);
+}
+template <>
+struct Equality<::test::anonymous::LeafTable> {
+  bool operator()(const ::test::anonymous::LeafTable& _lhs, const ::test::anonymous::LeafTable& _rhs) const {
+    if (_lhs.has_val()) {
+      if (!_rhs.has_val()) {
+        return false;
+      }
+      if (!::fidl::Equals(_lhs.val(), _rhs.val())) {
+        return false;
+      }
+    } else if (_rhs.has_val()) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct IsFidlUnion<::test::anonymous::InnerChoice> : public std::true_type {};
+
+template <>
+struct CodingTraits<::test::anonymous::InnerChoice>
+    : public EncodableCodingTraits<::test::anonymous::InnerChoice, 16> {};
+
+template <>
+struct CodingTraits<std::unique_ptr<::test::anonymous::InnerChoice>> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(Encoder* encoder, std::unique_ptr<::test::anonymous::InnerChoice>* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt) {
+    auto&& p_union = *value;
+    if (p_union) {
+      p_union->Encode(encoder, offset);
+    }
+  }
+
+  static void Decode(Decoder* _decoder, std::unique_ptr<::test::anonymous::InnerChoice>* value, size_t offset) {
+    fidl_union_t* encoded = _decoder->GetPtr<fidl_union_t>(offset);
+    if (encoded->tag == 0) {
+      value->reset(nullptr);
+      return;
+    }
+
+    value->reset(new ::test::anonymous::InnerChoice);
+
+    ::test::anonymous::InnerChoice::Decode(_decoder, value->get(), offset);
+  }
+};
+
+inline zx_status_t Clone(const ::test::anonymous::InnerChoice& value,
+                         ::test::anonymous::InnerChoice* result) {
+  return ::test::anonymous::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::anonymous::InnerChoice> {
+  bool operator()(const ::test::anonymous::InnerChoice& _lhs, const ::test::anonymous::InnerChoice& _rhs) const {
+    if (_lhs.Ordinal() != _rhs.Ordinal()) {
+      return false;
+    }
+
+    switch (_lhs.Ordinal()) {
+      case static_cast<fidl_union_tag_t>(::test::anonymous::InnerChoice::Tag::Invalid):
+        return true;
+      case ::test::anonymous::InnerChoice::Tag::kLeaf:
+        return ::fidl::Equals(_lhs.leaf_, _rhs.leaf_);
+      default:
+        return ::fidl::Equals(_lhs.unknown_data_, _rhs.unknown_data_);
+    }
+  }
+};
+template <>
+struct IsFidlUnion<::test::anonymous::OuterChoice> : public std::true_type {};
+
+template <>
+struct CodingTraits<::test::anonymous::OuterChoice>
+    : public EncodableCodingTraits<::test::anonymous::OuterChoice, 16> {};
+
+template <>
+struct CodingTraits<std::unique_ptr<::test::anonymous::OuterChoice>> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(Encoder* encoder, std::unique_ptr<::test::anonymous::OuterChoice>* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt) {
+    auto&& p_union = *value;
+    if (p_union) {
+      p_union->Encode(encoder, offset);
+    }
+  }
+
+  static void Decode(Decoder* _decoder, std::unique_ptr<::test::anonymous::OuterChoice>* value, size_t offset) {
+    fidl_union_t* encoded = _decoder->GetPtr<fidl_union_t>(offset);
+    if (encoded->tag == 0) {
+      value->reset(nullptr);
+      return;
+    }
+
+    value->reset(new ::test::anonymous::OuterChoice);
+
+    ::test::anonymous::OuterChoice::Decode(_decoder, value->get(), offset);
+  }
+};
+
+inline zx_status_t Clone(const ::test::anonymous::OuterChoice& value,
+                         ::test::anonymous::OuterChoice* result) {
+  return ::test::anonymous::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::anonymous::OuterChoice> {
+  bool operator()(const ::test::anonymous::OuterChoice& _lhs, const ::test::anonymous::OuterChoice& _rhs) const {
+    if (_lhs.Ordinal() != _rhs.Ordinal()) {
+      return false;
+    }
+
+    switch (_lhs.Ordinal()) {
+      case static_cast<fidl_union_tag_t>(::test::anonymous::OuterChoice::Tag::Invalid):
+        return true;
+      case ::test::anonymous::OuterChoice::Tag::kInner:
+        return ::fidl::Equals(_lhs.inner_, _rhs.inner_);
+      default:
+        return ::fidl::Equals(_lhs.unknown_data_, _rhs.unknown_data_);
+    }
+  }
+};
+template <>
+struct CodingTraits<::test::anonymous::SomeProtocolDeeplyNestedRequest>
+    : public EncodableCodingTraits<::test::anonymous::SomeProtocolDeeplyNestedRequest, 16> {};
+
+inline zx_status_t Clone(const ::test::anonymous::SomeProtocolDeeplyNestedRequest& _value,
+                         ::test::anonymous::SomeProtocolDeeplyNestedRequest* result) {
+  return _value.Clone(result);
+}
+template <>
+struct Equality<::test::anonymous::SomeProtocolDeeplyNestedRequest> {
+  bool operator()(const ::test::anonymous::SomeProtocolDeeplyNestedRequest& _lhs, const ::test::anonymous::SomeProtocolDeeplyNestedRequest& _rhs) const {
+    if (_lhs.has_outer()) {
+      if (!_rhs.has_outer()) {
+        return false;
+      }
+      if (!::fidl::Equals(_lhs.outer(), _rhs.outer())) {
+        return false;
+      }
+    } else if (_rhs.has_outer()) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct CodingTraits<::test::anonymous::StructWithOptionalInlineUnion>
+    : public EncodableCodingTraits<::test::anonymous::StructWithOptionalInlineUnion, 16> {};
+
+template <>
+struct HasPadding<::test::anonymous::StructWithOptionalInlineUnion> : public std::true_type {};
+
+template <>
+struct IsMemcpyCompatible<::test::anonymous::StructWithOptionalInlineUnion> : public internal::BoolConstant<
+                                                                                  !HasPadding<::test::anonymous::StructWithOptionalInlineUnion>::value && IsMemcpyCompatible<::std::unique_ptr<::test::anonymous::OptUnion>>::value> {};
+
+inline zx_status_t Clone(const ::test::anonymous::StructWithOptionalInlineUnion& value,
+                         ::test::anonymous::StructWithOptionalInlineUnion* result) {
+  return ::test::anonymous::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::anonymous::StructWithOptionalInlineUnion> {
+  bool operator()(const ::test::anonymous::StructWithOptionalInlineUnion& _lhs, const ::test::anonymous::StructWithOptionalInlineUnion& _rhs) const {
+    if (!::fidl::Equals(_lhs.opt_union, _rhs.opt_union)) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct IsFidlUnion<::test::anonymous::OptUnion> : public std::true_type {};
+
+template <>
+struct CodingTraits<::test::anonymous::OptUnion>
+    : public EncodableCodingTraits<::test::anonymous::OptUnion, 16> {};
+
+template <>
+struct CodingTraits<std::unique_ptr<::test::anonymous::OptUnion>> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(Encoder* encoder, std::unique_ptr<::test::anonymous::OptUnion>* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt) {
+    auto&& p_union = *value;
+    if (p_union) {
+      p_union->Encode(encoder, offset);
+    }
+  }
+
+  static void Decode(Decoder* _decoder, std::unique_ptr<::test::anonymous::OptUnion>* value, size_t offset) {
+    fidl_union_t* encoded = _decoder->GetPtr<fidl_union_t>(offset);
+    if (encoded->tag == 0) {
+      value->reset(nullptr);
+      return;
+    }
+
+    value->reset(new ::test::anonymous::OptUnion);
+
+    ::test::anonymous::OptUnion::Decode(_decoder, value->get(), offset);
+  }
+};
+
+inline zx_status_t Clone(const ::test::anonymous::OptUnion& value,
+                         ::test::anonymous::OptUnion* result) {
+  return ::test::anonymous::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::anonymous::OptUnion> {
+  bool operator()(const ::test::anonymous::OptUnion& _lhs, const ::test::anonymous::OptUnion& _rhs) const {
+    if (_lhs.Ordinal() != _rhs.Ordinal()) {
+      return false;
+    }
+
+    switch (_lhs.Ordinal()) {
+      case static_cast<fidl_union_tag_t>(::test::anonymous::OptUnion::Tag::Invalid):
+        return true;
+      case ::test::anonymous::OptUnion::Tag::kA:
+        return ::fidl::Equals(_lhs.a_, _rhs.a_);
+      case ::test::anonymous::OptUnion::Tag::kB:
+        return ::fidl::Equals(_lhs.b_, _rhs.b_);
+
+      default:
+        return false;
+    }
+  }
+};
 
 //
 // Proxies and stubs declarations
@@ -1460,6 +2154,10 @@ namespace internal {
 constexpr uint64_t kSomeProtocol_SomeMethod_Ordinal = 0x22ea52ec7a5146d8lu;
 
 constexpr ::fidl::MessageDynamicFlags kSomeProtocol_SomeMethod_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
+constexpr uint64_t kSomeProtocol_DeeplyNested_Ordinal = 0xfd5aa9c1ed59d41lu;
+
+constexpr ::fidl::MessageDynamicFlags kSomeProtocol_DeeplyNested_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
 }  // namespace internal
 
 class SomeProtocol {
@@ -1473,6 +2171,8 @@ class SomeProtocol {
       fit::function<void(::test::anonymous::SomeProtocol_SomeMethod_Result)>;
 
   virtual void SomeMethod(::test::anonymous::UnionMember union_member, ::test::anonymous::TableMember table_member, SomeMethodCallback callback) = 0;
+
+  virtual void DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) = 0;
 };
 
 class SomeProtocol_RequestDecoder {
@@ -1481,6 +2181,7 @@ class SomeProtocol_RequestDecoder {
   virtual ~SomeProtocol_RequestDecoder() = default;
   static const fidl_type_t* GetType(uint64_t ordinal, bool* out_needs_response, bool* is_known);
   virtual void SomeMethod(::test::anonymous::UnionMember union_member, ::test::anonymous::TableMember table_member) = 0;
+  virtual void DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) = 0;
 };
 
 class SomeProtocol_ResponseDecoder {
@@ -1501,6 +2202,7 @@ class SomeProtocol_Sync {
   using Proxy_ = ::test::anonymous::SomeProtocol_SyncProxy;
   virtual ~SomeProtocol_Sync();
   virtual zx_status_t SomeMethod(::test::anonymous::UnionMember union_member, ::test::anonymous::TableMember table_member, ::test::anonymous::SomeProtocol_SomeMethod_Result* out_SomeProtocol_SomeMethod_Result) = 0;
+  virtual zx_status_t DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) = 0;
 };
 
 class SomeProtocol_Proxy final : public ::fidl::internal::Proxy, public SomeProtocol {
@@ -1511,6 +2213,8 @@ class SomeProtocol_Proxy final : public ::fidl::internal::Proxy, public SomeProt
   zx_status_t Dispatch_(::fidl::HLCPPIncomingMessage message) override;
   // cts-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod
   void SomeMethod(::test::anonymous::UnionMember union_member, ::test::anonymous::TableMember table_member, SomeMethodCallback callback) override;
+  // cts-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+  void DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) override;
 
  private:
   SomeProtocol_Proxy(const ::test::anonymous::SomeProtocol_Proxy&) = delete;
@@ -1538,6 +2242,8 @@ class SomeProtocol_SyncProxy : public ::test::anonymous::SomeProtocol_Sync {
   ~SomeProtocol_SyncProxy() override;
   // cts-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod
   zx_status_t SomeMethod(::test::anonymous::UnionMember union_member, ::test::anonymous::TableMember table_member, ::test::anonymous::SomeProtocol_SomeMethod_Result* out_SomeProtocol_SomeMethod_Result) override;
+  // cts-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+  zx_status_t DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) override;
 
  private:
   ::fidl::internal::SynchronousProxy proxy_;

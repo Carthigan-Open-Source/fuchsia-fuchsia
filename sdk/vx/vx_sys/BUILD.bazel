@@ -15,5 +15,6 @@ zx_curry_sys_library(
         "//build/vx:__subpackages__",
         "//examples/components/routing/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
     ],
 )

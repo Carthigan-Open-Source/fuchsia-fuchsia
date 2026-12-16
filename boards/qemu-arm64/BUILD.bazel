@@ -8,16 +8,14 @@ load(
     "fuchsia_board_configuration",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_board_configuration(
     name = "qemu-arm64",
     arch = "arm64",
     board_input_bundles = [
         "//boards/arm64:main_bundle",
+        "//boards/arm64:platform_drivers",
         "//boards/emulation/virtio",
     ],
     board_name = "qemu-arm64",
@@ -54,4 +52,5 @@ fuchsia_board_configuration(
     # Virtual QEMU board without physical flash partition size limits.
     skip_zbi_size_check = True,
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )

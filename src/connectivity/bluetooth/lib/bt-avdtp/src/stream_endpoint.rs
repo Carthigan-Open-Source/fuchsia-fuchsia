@@ -113,16 +113,23 @@ impl StreamEndpoint {
         })
     }
 
+    /// Make a copy of this endpoint in the Idle state, with the same id, media type, endpoint
+    /// type, capabilities, and source flush timeout.
     pub fn as_new(&self) -> Self {
-        let mut endpoint = StreamEndpoint::new(
-            self.id.0,
-            self.media_type.clone(),
-            self.endpoint_type.clone(),
-            self.capabilities.clone(),
-        )
-        .expect("as_new");
-        endpoint.source_flush_timeout = self.source_flush_timeout;
-        endpoint
+        StreamEndpoint {
+            id: self.id.clone(),
+            capabilities: self.capabilities.clone(),
+            media_type: self.media_type.clone(),
+            endpoint_type: self.endpoint_type.clone(),
+            state: Default::default(),
+            transport: None,
+            stream_held: Arc::new(Mutex::new(false)),
+            remote_id: None,
+            configuration: vec![],
+            update_callback: None,
+            in_progress: None,
+            source_flush_timeout: self.source_flush_timeout,
+        }
     }
 
     /// Configures the automatic flush timeout applied to source MediaTransport L2CAP channels
@@ -628,6 +635,25 @@ mod tests {
         assert_eq!(&seid, endpoint.local_id());
         assert_eq!(&false, endpoint.information().in_use());
         assert_eq!(1, endpoint.capabilities().len());
+    }
+
+    /// Tests that `as_new` does not panic when copying an endpoint that holds an out-of-range
+    /// SEID.
+    #[test]
+    fn as_new_with_reserved_seid() {
+        for seid in [0x00, 0x3F] {
+            let info = StreamInformation::new(
+                StreamEndpointId(seid),
+                false,
+                MediaType::Audio,
+                EndpointType::Sink,
+            );
+            let endpoint =
+                StreamEndpoint::from_info(&info, vec![ServiceCapability::MediaTransport]);
+            let copy = endpoint.as_new();
+            assert_eq!(&StreamEndpointId(seid), copy.local_id());
+            assert_eq!(1, copy.capabilities().len());
+        }
     }
 
     #[test]

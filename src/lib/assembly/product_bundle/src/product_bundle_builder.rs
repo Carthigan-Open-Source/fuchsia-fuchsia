@@ -567,6 +567,10 @@ async fn write_repositories(
         timestamp_private_key_path: copy_file(tuf_keys.join("timestamp.json"), &keys_path).ok(),
         ota_manifest_signature_path: None,
         ota_manifest_path,
+        // Leave unset in step 1/2 so newly generated product_bundle.json omits
+        // the field until older readers with `#[serde(deny_unknown_fields)]`
+        // have rolled. Populated in a follow-up CL.
+        delivery_blobs_size: None,
     }])
 }
 
@@ -936,6 +940,7 @@ mod test {
                 timestamp_private_key_path: Some(product_bundle_path.join("keys/timestamp.json")),
                 ota_manifest_signature_path: None,
                 ota_manifest_path: Some(product_bundle_path.join("repository/ota_manifest")),
+                delivery_blobs_size: None,
             }],
             update_package_hash: Some(
                 "4198e7b88cc98aa87b16afa134e1f1ec8580fd9105f7db399adf6ff65426b49c".parse().unwrap(),
@@ -955,6 +960,13 @@ mod test {
             }),
         });
         assert_eq!(expected, product_bundle);
+
+        // Verify delivery_blobs_size is omitted from product_bundle.json during rollout step 1/2.
+        let raw_pb_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(product_bundle_path.join("product_bundle.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(raw_pb_json["repositories"][0].get("delivery_blobs_size").is_none());
 
         // Fetch the VD by name.
         let virtual_device = product_bundle.get_device(&Some("my_virtual_device".into())).unwrap();

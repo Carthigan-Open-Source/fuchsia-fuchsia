@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::task::{Kernel, RoleOverrides, Task};
+use crate::task::{Kernel, Task};
 use fidl_fuchsia_scheduler::{
     RoleManagerGetProfileForRoleRequest, RoleManagerMarker, RoleManagerSetRoleRequest,
     RoleManagerSynchronousProxy, RoleName, RoleTarget, RoleType,
 };
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_rcu::{RcuBox, RcuReadScope};
+use role_overrides::RoleOverrides;
 use starnix_logging::{impossible_error, log_debug, log_error, log_warn, track_stub};
 use starnix_rcu::RcuHashMap;
 use starnix_sync::{LockDepMutex, ProfileHandleCacheLock, SystemModeLock};
@@ -90,8 +91,7 @@ impl SchedulerManager {
     }
 
     /// Create a new SchedulerManager with a custom role manager and overrides for testing.
-    #[cfg(test)]
-    pub(crate) fn new_for_tests(
+    pub fn new_for_tests(
         role_manager: Option<RoleManagerSynchronousProxy>,
         role_overrides: RoleOverrides,
     ) -> Self {
@@ -177,7 +177,7 @@ impl SchedulerManager {
 
     /// Return the currently active role name for this task. Requires read access to `task`'s state,
     /// should only be called by code which is not already modifying the provided `task`.
-    pub(crate) fn role_name(&self, task: &Task, scheduler_state: &SchedulerState) -> &str {
+    pub fn role_name(&self, task: &Task, scheduler_state: &SchedulerState) -> &str {
         self.resolve_task_role(task, scheduler_state).0
     }
 
@@ -559,7 +559,7 @@ impl NormalPriority {
     ///
     /// It would be strange for this to be called from anywhere outside of
     /// the setpriority system call.
-    pub(crate) fn from_setpriority_syscall(user_nice: i32) -> Self {
+    pub fn from_setpriority_syscall(user_nice: i32) -> Self {
         Self {
             value: (Self::DEFAULT_VALUE as i32)
                 .saturating_sub(user_nice)
@@ -575,12 +575,12 @@ impl NormalPriority {
 
     /// Returns this normal priority's integer representation according
     /// to the "kernel space nice" (1..=40) scale.
-    pub(crate) fn raw_priority(&self) -> u8 {
+    pub fn raw_priority(&self) -> u8 {
         self.value
     }
 
     /// Returns whether this normal priority exceeds the given limit.
-    pub(crate) fn exceeds(&self, limit: u64) -> bool {
+    pub fn exceeds(&self, limit: u64) -> bool {
         limit < (self.value as u64)
     }
 }
@@ -595,7 +595,7 @@ impl std::default::Default for NormalPriority {
 /// running with real-time scheduling policies. See "Scheduling policies"
 /// at sched(7) for full specification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct RealtimePriority {
+pub struct RealtimePriority {
     /// 1 (weakest) to 99 (strongest), from sched_setscheduler() and
     /// sched_setparam(). Only meaningfully used for Fifo and
     /// Round-Robin; set to 0 for other policies.
@@ -609,14 +609,14 @@ impl RealtimePriority {
 
     const NON_REAL_TIME: RealtimePriority = RealtimePriority { value: Self::NON_REAL_TIME_VALUE };
 
-    pub(crate) fn exceeds(&self, limit: u64) -> bool {
+    pub fn exceeds(&self, limit: u64) -> bool {
         limit < (self.value as u64)
     }
 }
 
 /// The scheduling policies described in "Scheduling policies" at sched(7).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SchedulingPolicy {
+pub enum SchedulingPolicy {
     Normal,
     Batch,
     Idle,
@@ -643,7 +643,7 @@ impl SchedulingPolicy {
         (self.realtime_priority_min()..=self.realtime_priority_max()).contains(&priority.value)
     }
 
-    pub(crate) fn realtime_priority_from(&self, priority: i32) -> Result<RealtimePriority, Errno> {
+    pub fn realtime_priority_from(&self, priority: i32) -> Result<RealtimePriority, Errno> {
         let priority =
             RealtimePriority { value: u8::try_from(priority).map_err(|_| errno!(EINVAL))? };
         if !self.is_valid_priority(priority) {
@@ -672,23 +672,23 @@ impl TryFrom<u32> for SchedulingPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchedulerState {
-    pub(crate) policy: SchedulingPolicy,
+    pub policy: SchedulingPolicy,
     /// Although nice is only used for Normal and Batch, normal priority
     /// ("nice") is still maintained, observable, and alterable when a
     /// task is using Idle, Fifo, and RoundRobin.
-    pub(crate) normal_priority: NormalPriority,
+    pub normal_priority: NormalPriority,
     /// 1 (weakest) to 99 (strongest), from sched_setscheduler() and
     /// sched_setparam(). Only used for Fifo and Round-Robin.
-    pub(crate) realtime_priority: RealtimePriority,
-    pub(crate) reset_on_fork: bool,
+    pub realtime_priority: RealtimePriority,
+    pub reset_on_fork: bool,
     /// Per-thread utilization clamp minimum (`0..=1024`), set via `sched_setattr(2)`.
-    pub(crate) uclamp_min: u32,
+    pub uclamp_min: u32,
     /// Per-thread utilization clamp maximum (`0..=1024`), set via `sched_setattr(2)`.
     ///
     /// Note: Starnix and Zircon do not currently support `uclamp_max` clamping when
     /// assigning scheduler roles; this value is only stored and reported for
     /// `sched_setattr(2)` and `sched_getattr(2)` fidelity.
-    pub(crate) uclamp_max: u32,
+    pub uclamp_max: u32,
     /// The last committed scheduler role name.
     committed_role_name: Option<String>,
     /// Whether the task's resolved role override depends on the active `system_mode`.
@@ -776,7 +776,7 @@ impl SchedulerState {
     ///
     /// It would be strange for this to need to be called anywhere outside the
     /// implementation of the sched_getscheduler system call.
-    pub(crate) fn policy_for_sched_getscheduler(&self) -> u32 {
+    pub fn policy_for_sched_getscheduler(&self) -> u32 {
         let mut base = match self.policy {
             SchedulingPolicy::Normal => SCHED_NORMAL,
             SchedulingPolicy::Batch => SCHED_BATCH,
@@ -794,7 +794,7 @@ impl SchedulerState {
     ///
     /// It would be strange for this to need to be called anywhere outside the
     /// implementation of the sched_getparam system call.
-    pub(crate) fn get_sched_param(&self) -> sched_param {
+    pub fn get_sched_param(&self) -> sched_param {
         sched_param {
             sched_priority: (if self.is_realtime() {
                 self.realtime_priority.value
@@ -909,14 +909,14 @@ impl std::default::Default for SchedulerState {
     }
 }
 
-pub(crate) fn min_priority_for_sched_policy(policy: u32) -> Result<u8, Errno> {
+pub fn min_priority_for_sched_policy(policy: u32) -> Result<u8, Errno> {
     Ok(match policy {
         SCHED_DEADLINE => RealtimePriority::NON_REAL_TIME_VALUE,
         _ => SchedulingPolicy::try_from(policy)?.realtime_priority_min(),
     })
 }
 
-pub(crate) fn max_priority_for_sched_policy(policy: u32) -> Result<u8, Errno> {
+pub fn max_priority_for_sched_policy(policy: u32) -> Result<u8, Errno> {
     Ok(match policy {
         SCHED_DEADLINE => RealtimePriority::NON_REAL_TIME_VALUE,
         _ => SchedulingPolicy::try_from(policy)?.realtime_priority_max(),

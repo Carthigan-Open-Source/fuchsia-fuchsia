@@ -279,6 +279,68 @@ void UsbInterface::ConnectToEndpoint(ConnectToEndpointRequest& request,
   completer.Reply(fit::ok());
 }
 
+void UsbInterface::GetDescriptors(GetDescriptorsCompleter::Sync& completer) {
+  std::vector<uint8_t> descriptors;
+  bool too_large = false;
+  {
+    fbl::AutoLock lock(composite_->lock());
+    if (descriptors_.size() > fuchsia_hardware_usb::kMaxDescriptorLen) {
+      too_large = true;
+    } else {
+      descriptors.assign(descriptors_.begin(), descriptors_.end());
+    }
+  }
+  if (too_large) {
+    completer.Reply(fit::as_error(ZX_ERR_OUT_OF_RANGE));
+    return;
+  }
+  completer.Reply(fit::ok(
+      fuchsia_hardware_usb::UsbGetDescriptorsResponse{{.descriptors = std::move(descriptors)}}));
+}
+
+void UsbInterface::GetStringDescriptor(GetStringDescriptorRequest& request,
+                                       GetStringDescriptorCompleter::Sync& completer) {
+  if (removed_.load(std::memory_order_acquire)) {
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  if (request.desc_id() == 0) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  uint8_t buffer[fuchsia_hardware_usb::kMaxStringDescLen];
+  uint16_t actual_lang_id = 0;
+  size_t actual = 0;
+  zx_status_t status = UsbGetStringDescriptor(request.desc_id(), request.lang_id(), &actual_lang_id,
+                                              buffer, sizeof(buffer), &actual);
+  if (status != ZX_OK) {
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+  if (actual > sizeof(buffer)) {
+    completer.Reply(fit::as_error(ZX_ERR_INTERNAL));
+    return;
+  }
+  completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetStringDescriptorResponse{{
+      .descriptor = std::string(reinterpret_cast<const char*>(buffer), actual),
+      .actual_lang_id = actual_lang_id,
+  }}));
+}
+
+void UsbInterface::GetMaxTransferSize(GetMaxTransferSizeRequest& request,
+                                      GetMaxTransferSizeCompleter::Sync& completer) {
+  if (zx_status_t status = CheckEndpointOrEp0Access(request.ep_address()); status != ZX_OK) {
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+  const size_t size = usb_.GetMaxTransferSize(request.ep_address());
+  if (size == 0) {
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetMaxTransferSizeResponse{{.size = size}}));
+}
+
 zx_status_t UsbInterface::Init(const void* descriptors, size_t desc_length,
                                uint8_t last_interface_id, uint8_t usb_class, uint8_t usb_subclass,
                                uint8_t usb_protocol) {

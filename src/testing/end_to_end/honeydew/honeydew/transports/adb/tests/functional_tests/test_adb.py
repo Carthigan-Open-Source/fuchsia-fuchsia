@@ -39,6 +39,10 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         self.adb.check_connection(
             timeout=adb_transport.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
         )
+        self.adb.check_connection(
+            timeout=adb_transport.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
+            wait_for_android_ready=True,
+        )
 
     async def test_adb_server_log_collected(self) -> None:
         """Verifies adb_server_N_log.txt is created in artifacts dir."""

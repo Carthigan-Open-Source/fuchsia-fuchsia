@@ -35,6 +35,10 @@ rustc_macro("derive_macros") {
   crate_name = "selinux_policy_derive"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
+  visibility = [
+    ":*",
+    "//src/starnix/lib/selinux:*",
+  ]
   deps = [
     "//third_party/rust_crates:proc-macro2",
     "//third_party/rust_crates:quote",

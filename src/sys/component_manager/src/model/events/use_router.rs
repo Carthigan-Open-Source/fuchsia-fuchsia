@@ -4,12 +4,12 @@
 
 use crate::model::component::{ComponentInstance, WeakComponentInstance};
 use crate::model::events::hook_observer::HookObserver;
-use crate::model::events::{forward_capability_requested_events, names_from_filter};
+use crate::model::events::{capability_requested_events, names_from_filter};
 use async_trait::async_trait;
 use capability_source::CapabilitySource;
 use cm_logger::klog;
 use cm_rust::FidlIntoNative;
-use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, RequestStream};
+use fidl::endpoints::{ClientEnd, ControlHandle, DiscoverableProtocolMarker, RequestStream};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_internal as finternal;
 use fidl_fuchsia_component_runtime::RouteRequest;
@@ -17,8 +17,8 @@ use fidl_fuchsia_inspect::InspectSinkMarker;
 use fidl_fuchsia_logger::LogSinkMarker;
 use fuchsia_inspect::Inspector;
 use futures::channel::mpsc;
-use futures::future::FutureExt;
-use futures::stream::{FuturesUnordered, Peekable, StreamExt};
+use futures::future::{self, Either, FutureExt};
+use futures::stream::{self, BoxStream, FuturesUnordered, Peekable, StreamExt};
 use hooks::EventType;
 use inspect_runtime::{PublishOptions, publish};
 use measure_tape_for_events::Measurable;
@@ -147,22 +147,20 @@ impl EventStreamUseReceiver {
             let Ok(target_component) = self.weak_target_component.upgrade() else {
                 return;
             };
-            let (hooks, mpsc_receiver) = self.set_up_hooks(&target_component).await;
-            target_component.execution_scope.spawn(Self::handle_stream(
-                channel,
-                mpsc_receiver,
-                hooks,
-            ));
+            let (hooks, events) = self.set_up_hooks(&target_component).await;
+            target_component.execution_scope.spawn(Self::handle_stream(channel, events, hooks));
         }
     }
 
     /// Creates and registers the necessary hooks for us to observe the events that the client
-    /// wants to see.
+    /// wants to see. Returns the hooks, which must be kept alive while the client is connected,
+    /// and the stream of events to deliver to the client.
     async fn set_up_hooks(
         &self,
         target_component: &Arc<ComponentInstance>,
-    ) -> (Vec<Arc<HookObserver>>, mpsc::UnboundedReceiver<fcomponent::Event>) {
+    ) -> (Vec<Arc<HookObserver>>, BoxStream<'static, fcomponent::Event>) {
         let mut hooks = vec![];
+        let mut capability_requested_streams = vec![];
         let (mpsc_sender, mpsc_receiver) = mpsc::unbounded();
         for (dictionary, filter) in &self.routed_dictionaries {
             let cap = dictionary.get("event_stream_route_metadata").expect("missing metadata");
@@ -222,10 +220,8 @@ impl EventStreamUseReceiver {
                 ) {
                     target_component.execution_scope.spawn(klog::use_log_sink(log_sink));
                 }
-                target_component.execution_scope.spawn(forward_capability_requested_events(
-                    mpsc_sender.clone(),
-                    capability_requested_receiver_lock,
-                ));
+                capability_requested_streams
+                    .push(capability_requested_events(capability_requested_receiver_lock));
             } else {
                 let native_scope = route_metadata.scope.as_ref().map(|s| {
                     let native_box: Box<[cm_rust::EventScope]> = s.clone().fidl_into_native();
@@ -251,17 +247,23 @@ impl EventStreamUseReceiver {
                 hooks.push(hook_observer);
             }
         }
-        (hooks, mpsc_receiver)
+        // Events are only taken from the component's capability requested receivers when they're
+        // needed to answer the client, so the events that this connection doesn't deliver are left
+        // in the receivers for the next connection.
+        let events =
+            stream::select(mpsc_receiver, stream::select_all(capability_requested_streams));
+        (hooks, events.boxed())
     }
 
     async fn handle_stream(
         channel: zx::Channel,
-        receiver: mpsc::UnboundedReceiver<fcomponent::Event>,
+        receiver: BoxStream<'static, fcomponent::Event>,
         _hooks: Vec<Arc<HookObserver>>,
     ) {
         let mut stream = fcomponent::EventStreamRequestStream::from_channel(
             fidl::AsyncChannel::from_channel(channel),
         );
+        let control_handle = stream.control_handle();
         let mut receiver = pin!(receiver.peekable());
         while let Some(result) = stream.next().await {
             match result {
@@ -270,11 +272,22 @@ impl EventStreamUseReceiver {
                     let _ = responder.send();
                 }
                 Ok(fcomponent::EventStreamRequest::GetNext { responder, .. }) => {
-                    let Some(events) = Self::get_next_events(&mut receiver).await else {
-                        // If we fail to get more events, then all of our senders have been closed.
-                        // This is likely due to the target component shutting down.
-                        return;
-                    };
+                    // Stop waiting for events if the client closes the channel. Otherwise we
+                    // would take the next events that arrive and drop them, and until then the
+                    // component's capability requested receivers would stay locked by this
+                    // connection, so a new connection couldn't take any events from them.
+                    let next_events = pin!(Self::get_next_events(&mut receiver));
+                    let events =
+                        match future::select(pin!(control_handle.on_closed()), next_events).await {
+                            Either::Left(_) => return,
+                            Either::Right((Some(events), _)) => events,
+                            Either::Right((None, _)) => {
+                                // If we fail to get more events, then all of our senders have
+                                // been closed. This is likely due to the target component
+                                // shutting down.
+                                return;
+                            }
+                        };
                     let _ = responder.send(events);
                 }
             }
@@ -288,7 +301,7 @@ impl EventStreamUseReceiver {
     ///
     /// Returns `None` if `receiver` is closed.
     async fn get_next_events(
-        receiver: &mut Pin<&mut Peekable<mpsc::UnboundedReceiver<fcomponent::Event>>>,
+        receiver: &mut Pin<&mut Peekable<BoxStream<'static, fcomponent::Event>>>,
     ) -> Option<Vec<fcomponent::Event>> {
         let mut bytes_used = 0;
         let mut handles_used = 0;

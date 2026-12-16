@@ -292,7 +292,7 @@ impl<FSC: 'static + FSConfig + Clone + Send + Sync> Environment for FsEnvironmen
             ActorRunner::new("file_actor", None, self.file_actor.clone()),
             ActorRunner::new(
                 "deletion_actor",
-                Some(Duration::from_secs(5)),
+                Some(Duration::from_millis(self.args.deletion_delay_ms)),
                 self.deletion_actor.clone(),
             ),
         ];

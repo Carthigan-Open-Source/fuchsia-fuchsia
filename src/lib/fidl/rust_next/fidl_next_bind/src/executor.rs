@@ -4,6 +4,11 @@
 
 use core::future::Future;
 
+use fidl_next_protocol::{self as protocol, Transport};
+
+use crate::HandlerJoinHandle;
+use crate::client::{ErasedIgnoreEvents, run_erased_client};
+
 /// An executor which futures can be spawned on.
 pub trait Executor {
     /// A join handle which completes with the output of a future.
@@ -47,6 +52,26 @@ pub trait HasExecutor {
 
     /// Returns a reference to the executor for this transport.
     fn executor(&self) -> Self::Executor;
+
+    /// Spawns a client dispatcher for this transport on its default executor.
+    ///
+    /// Concrete transports may override this method inside this crate to
+    /// pre-instantiate the erased client task once rather than monomorphizing
+    /// it in every downstream caller. Do not use this method outside of this
+    /// crate.
+    #[doc(hidden)]
+    fn __internal_spawn_erased_client(
+        self,
+        handler: ErasedIgnoreEvents<'static, Self>,
+    ) -> (protocol::Client<Self>, HandlerJoinHandle<Self, ()>)
+    where
+        Self: Transport + Sized + 'static,
+    {
+        let executor = self.executor();
+        let dispatcher = protocol::ClientDispatcher::new(self);
+        let client = dispatcher.client();
+        (client, executor.spawn(run_erased_client(dispatcher, handler)))
+    }
 }
 
 // Mpsc doesn't integrate with any executor internals, and so can run on any

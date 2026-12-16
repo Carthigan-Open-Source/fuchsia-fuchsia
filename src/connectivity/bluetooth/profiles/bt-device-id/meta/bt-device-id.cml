@@ -63,7 +63,7 @@
 
         // A human-readable description of the service.
         // Optional. If empty, no service description will be added to the service record.
-        // Maximum size of 200 bytes, per Core v5.2, Vol 3 Part B, Section 5.1.16.
+        // Maximum size of 200 bytes, per Core Spec v5.2, Vol 3, Part B, Section 5.1.16.
         {
             config: "fuchsia.bluetooth.ServiceDescription",
             key: "service_description",

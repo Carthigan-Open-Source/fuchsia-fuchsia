@@ -304,6 +304,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   void RequestStartComponent(fuchsia_process::wire::HandleInfo startup_handle,
                              const std::string& moniker,
                              const std::weak_ptr<BootupTracker>& bootup_tracker) override;
+  bool HasComponentController() const override { return HasDriverComponentController(); }
 
   bool IsComposite() const { return std::holds_alternative<Composite>(type_); }
 

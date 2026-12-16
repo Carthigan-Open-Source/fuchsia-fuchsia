@@ -11,6 +11,10 @@ load(
     "fuchsia_prebuilt_board_input_bundle",
 )
 load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
+)
+load(
     ":vim3_features.bzl",
     "BASE_PROVIDED_FEATURES",
     "COMMON_FILESYSTEMS",
@@ -18,10 +22,7 @@ load(
     "MEDIA_PROVIDED_FEATURES",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 # TODO(https://fxbug.dev/532275818): Rename once downstream consumers are updated.
 fuchsia_prebuilt_board_input_bundle(
@@ -68,6 +69,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_buttons",
     ],
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_board_input_bundle(
@@ -78,14 +80,25 @@ fuchsia_board_input_bundle(
     version = build_info_version,
 )
 
+board_input_bundle_from_fuchsia_platform(
+    name = "platform_drivers",
+    bootfs_driver_packages = [
+        "//src/devices/adc/drivers/aml-saradc:package",
+        "//src/devices/board/drivers/vim3-dml:package",
+    ],
+    version = build_info_version,
+)
+
 fuchsia_board_input_bundle_set(
     name = "vim3_base_bibs",
     board_input_bundles = [
         ":devicetree_board_driver",
         ":main_bundle",
         ":bazel_drivers_base",
+        ":platform_drivers",
     ],
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_board_input_bundle_set(
@@ -94,6 +107,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_media",
     ],
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_board_input_bundle_set(
@@ -104,6 +118,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_base",
         ":bazel_drivers_media",
         ":bazel_drivers_buttons",
+        ":platform_drivers",
     ],
     version = build_info_version,
 )
@@ -132,6 +147,7 @@ fuchsia_board_configuration(
     # (such as fuchsia.arm64-debug); balanced and release builds enforce it.
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )
 
 fuchsia_board_configuration(
@@ -159,6 +175,7 @@ fuchsia_board_configuration(
     # build-only debug builders; balanced and release builds enforce it.
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )
 
 fuchsia_board_configuration(
@@ -178,4 +195,5 @@ fuchsia_board_configuration(
     provided_features = BASE_PROVIDED_FEATURES,
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )

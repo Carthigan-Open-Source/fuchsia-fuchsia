@@ -38,7 +38,6 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
 	testrunnerconstants "go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
-	"golang.org/x/sync/errgroup"
 )
 
 type MockTarget struct {
@@ -48,14 +47,17 @@ type MockTarget struct {
 	sharedData string
 	// emptyNodename makes Nodename() return only a nodename recorded via
 	// SetNodename, emulating targets without a statically configured nodename.
-	emptyNodename    bool
-	nodename         string
-	serialSocketPath string
-	sshClientFunc    func(attempt int) (*sshutil.Client, error)
-	sshClientCalls   int
-	testConfigFunc   func(expectsSSH bool) (any, error)
-	addPkgRepoErr    error
-	addFFXPkgRepoErr error
+	emptyNodename         bool
+	nodename              string
+	serialSocketPath      string
+	sshClientFunc         func(attempt int) (*sshutil.Client, error)
+	sshClientCalls        int
+	testConfigFunc        func(expectsSSH bool) (any, error)
+	addPkgRepoErr         error
+	addFFXPkgRepoErr      error
+	captureSerialLogFunc  func(filename string) error
+	startSerialServerFunc func() error
+	waitFunc              func(ctx context.Context) error
 }
 
 func (m *MockTarget) TestConfig(expectsSSH bool) (any, error) {
@@ -73,7 +75,15 @@ func (m *MockTarget) AddFFXPackageRepository(ctx context.Context, pkgRepoName st
 func (m *MockTarget) AddPackageRepository(client *sshutil.Client, repoURL, blobURL string) error {
 	return m.addPkgRepoErr
 }
-func (m *MockTarget) CaptureSerialLog(filename string) error { return nil }
+func (m *MockTarget) CaptureSerialLog(filename string) error {
+	m.mu.Lock()
+	fn := m.captureSerialLogFunc
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(filename)
+	}
+	return nil
+}
 func (m *MockTarget) CaptureSyslog(client *sshutil.Client, filename string, pkgSrv *botanist.PackageServer) error {
 	return nil
 }
@@ -138,9 +148,25 @@ func (m *MockTarget) SSHKey() string                { return "ssh-key" }
 func (m *MockTarget) Start(ctx context.Context, args []string, pbPath string, isBootTest bool) error {
 	return nil
 }
-func (m *MockTarget) StartSerialServer() error   { return nil }
-func (m *MockTarget) Stop() error                { return nil }
-func (m *MockTarget) Wait(context.Context) error { return nil }
+func (m *MockTarget) StartSerialServer() error {
+	m.mu.Lock()
+	fn := m.startSerialServerFunc
+	m.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
+}
+func (m *MockTarget) Stop() error { return nil }
+func (m *MockTarget) Wait(ctx context.Context) error {
+	m.mu.Lock()
+	fn := m.waitFunc
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return nil
+}
 func (m *MockTarget) SetFFX(ffx *targets.FFXInstance, env []string) {
 	m.ffx = ffx
 }
@@ -167,6 +193,30 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+func runTestStages(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	r *RunCommand,
+	baseTargets []targets.Base,
+	fuchsiaTargets []targets.FuchsiaTarget,
+	primaryTarget targets.FuchsiaTarget,
+	pkgSrv *botanist.PackageServer,
+	testsPath string,
+	experiments botanist.Experiments,
+) error {
+	rs := &runSession{
+		session:         botanist.NewSession(),
+		baseTargets:     baseTargets,
+		fuchsiaTargets:  fuchsiaTargets,
+		primaryTarget:   primaryTarget,
+		primaryNodename: primaryTarget.Nodename(),
+		pkgSrv:          pkgSrv,
+		cancel:          cancel,
+		experiments:     experiments,
+	}
+	return r.runStages(ctx, rs, r.testStages(rs, testsPath))
 }
 
 func TestStartFFXMonitor(t *testing.T) {
@@ -205,7 +255,6 @@ func TestStartFFXMonitor(t *testing.T) {
 		productBundles:    "test-bundles",
 		productBundleName: "test-bundle-name",
 	}
-	eg, ctx := errgroup.WithContext(ctx)
 	cancel := func() {}
 
 	// Set test out dir env var because StartFFXMonitor uses it
@@ -227,11 +276,7 @@ func TestStartFFXMonitor(t *testing.T) {
 		t.Fatalf("failed to write initial summary.json: %v", err)
 	}
 
-	// Run dispatchTests
-	cmd.dispatchTests(ctx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", experiments)
-
-	// Wait for goroutines to complete
-	_ = eg.Wait()
+	_ = runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", experiments)
 
 	wOut.Close()
 	outBytes, _ := io.ReadAll(rOut)
@@ -374,14 +419,12 @@ fi
 				productBundleName:     "test-bundle-name",
 				ffxMonitorExitTimeout: tc.timeout,
 			}
-			eg, ctx := errgroup.WithContext(logCtx)
-			cmd.dispatchTests(ctx, func() {}, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", make(botanist.Experiments))
-			_ = eg.Wait()
+			_ = runTestStages(logCtx, func() {}, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", make(botanist.Experiments))
 
 			if tc.markerFile != "" {
 				got, err := os.ReadFile(filepath.Join(tmpDir, tc.markerFile))
 				if err != nil || string(got) != "flushed" {
-					t.Fatalf("expected monitor flush marker before dispatchTests returned, got %q (err=%v)", string(got), err)
+					t.Fatalf("expected monitor flush marker before runTestStages returned, got %q (err=%v)", string(got), err)
 				}
 			}
 
@@ -860,12 +903,10 @@ func TestDispatchTestsSerialDiagnosticsOnSSHFailure(t *testing.T) {
 			logCtx := logger.WithLogger(t.Context(), logger.NewLogger(logger.InfoLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""))
 			ctx, cancel := context.WithCancel(logCtx)
 			defer cancel()
-			eg, egCtx := errgroup.WithContext(ctx)
 
-			cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", make(botanist.Experiments))
-			err = eg.Wait()
+			err = runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", make(botanist.Experiments))
 			if err == nil {
-				t.Fatal("expected dispatchTests to return an error")
+				t.Fatal("expected runTestStages to return an error")
 			}
 			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
@@ -918,16 +959,14 @@ func TestDispatchTestsWrapsPackageRepoSetupError(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		eg, egCtx := errgroup.WithContext(ctx)
 
-		cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, pkgSrv, "tests.json", make(botanist.Experiments))
-		err := eg.Wait()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, pkgSrv, "tests.json", make(botanist.Experiments))
 		if err == nil {
-			t.Fatal("expected dispatchTests to fail when AddPackageRepository returns an error")
+			t.Fatal("expected runTestStages to fail when AddPackageRepository returns an error")
 		}
 		wantPrefix := constants.PackageRepoSetupErrorMsg + ": "
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
-			t.Errorf("dispatchTests error = %q, want prefix %q", err.Error(), wantPrefix)
+			t.Errorf("runTestStages error = %q, want prefix %q", err.Error(), wantPrefix)
 		}
 		if !errors.Is(err, repoErr) {
 			t.Errorf("expected error to wrap %v, got %v", repoErr, err)
@@ -947,16 +986,14 @@ func TestDispatchTestsWrapsPackageRepoSetupError(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		eg, egCtx := errgroup.WithContext(ctx)
 
-		cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
-		err := eg.Wait()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
 		if err == nil {
-			t.Fatal("expected dispatchTests to fail when setupFFXPackageServer returns an error")
+			t.Fatal("expected runTestStages to fail when setupFFXPackageServer returns an error")
 		}
 		wantPrefix := constants.PackageRepoSetupErrorMsg + ": "
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
-			t.Errorf("dispatchTests error = %q, want prefix %q", err.Error(), wantPrefix)
+			t.Errorf("runTestStages error = %q, want prefix %q", err.Error(), wantPrefix)
 		}
 	})
 
@@ -981,16 +1018,14 @@ esac
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		eg, egCtx := errgroup.WithContext(ctx)
 
-		cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
-		err := eg.Wait()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
 		if err == nil {
-			t.Fatal("expected dispatchTests to fail when AddFFXPackageRepository returns an error")
+			t.Fatal("expected runTestStages to fail when AddFFXPackageRepository returns an error")
 		}
 		wantPrefix := constants.PackageRepoSetupErrorMsg + ": "
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
-			t.Errorf("dispatchTests error = %q, want prefix %q", err.Error(), wantPrefix)
+			t.Errorf("runTestStages error = %q, want prefix %q", err.Error(), wantPrefix)
 		}
 		if !errors.Is(err, repoErr) {
 			t.Errorf("expected error to wrap %v, got %v", repoErr, err)
@@ -1031,8 +1066,7 @@ func TestLogBotanistFailure(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var logBuf bytes.Buffer
-			logCtx := logger.WithLogger(context.Background(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, "botanist "))
+			logCtx, logBuf := newBotanistLoggerCtx(t)
 
 			logBotanistFailure(logCtx, tc.executeErr)
 
@@ -1050,6 +1084,560 @@ func TestLogBotanistFailure(t *testing.T) {
 				t.Errorf("log output unexpectedly contained %q; got:\n%s", tc.wantNoLog, logOutput)
 			}
 		})
+	}
+}
+
+func newBotanistLoggerCtx(t *testing.T) (context.Context, *syncBuffer) {
+	t.Helper()
+	logBuf := &syncBuffer{}
+	logCtx := logger.WithLogger(
+		t.Context(),
+		logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), logBuf, logBuf, "botanist "),
+	)
+	return logCtx, logBuf
+}
+
+func TestExecuteSkipSetupLogsSkippedPhases(t *testing.T) {
+	logCtx, logBuf := newBotanistLoggerCtx(t)
+
+	cmd := &RunCommand{
+		skipSetup: true,
+	}
+
+	// When skipSetup is true, it executes testrunner directly in the test_execution phase.
+	// We expect skip markers for the earlier phases and a PhaseTestExecution failure.
+	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
+	err := cmd.execute(logCtx, []string{testsPath})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cmd.execute(logCtx, %q) = %v, want os.ErrNotExist from testrunner", testsPath, err)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("cmd.execute(...) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+	}
+	logOutput := logBuf.String()
+	if strings.Contains(logOutput, "phase completed: test_execution") {
+		t.Errorf("cmd.execute(...) logs contain unexpected %q:\n%s", "phase completed: test_execution", logOutput)
+	}
+
+	expectedSkips := []string{
+		"botanist INFO: phase skipped: environment_and_tools (reason: skip-setup flag enabled)",
+		"botanist INFO: phase skipped: target_boot (reason: skip-setup flag enabled)",
+		"botanist INFO: phase skipped: target_connectivity (reason: skip-setup flag enabled)",
+	}
+
+	for _, want := range expectedSkips {
+		if !strings.Contains(logOutput, want) {
+			t.Errorf("logs missing expected skip marker %q; got:\n%s", want, logOutput)
+		}
+	}
+}
+
+func TestTestStagesBootTestLogsSkippedConnectivity(t *testing.T) {
+	logCtx, logBuf := newBotanistLoggerCtx(t)
+
+	target := newFFXTarget(t, t.TempDir(), "#!/bin/sh\nexit 0\n", ffxutil.UseFFXStrict)
+	cmd := &RunCommand{
+		isBootTest:        true,
+		expectsSSH:        false,
+		productBundles:    "test-bundles",
+		productBundleName: "test-bundle-name",
+	}
+
+	ctx, cancel := context.WithCancel(logCtx)
+	defer cancel()
+
+	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
+	err := runTestStages(ctx, cancel, cmd, []targets.Base{target}, []targets.FuchsiaTarget{target}, target, nil, testsPath, make(botanist.Experiments))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("runTestStages(...) = %v, want os.ErrNotExist from testrunner", err)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("runTestStages(...) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+	}
+
+	logOutput := logBuf.String()
+	if !strings.Contains(logOutput, "botanist INFO: phase completed: target_boot") {
+		t.Errorf("logs missing target_boot completion marker; got:\n%s", logOutput)
+	}
+	if !strings.Contains(logOutput, "botanist INFO: phase skipped: target_connectivity (reason: target does not expect SSH)") {
+		t.Errorf("logs missing target_connectivity skip marker; got:\n%s", logOutput)
+	}
+	if strings.Contains(logOutput, "phase skipped: test_execution") {
+		t.Errorf("test_execution should not be skipped for boot-test; got:\n%s", logOutput)
+	}
+}
+
+func TestRunCommandPropagatesTargetWaitCrash(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	waitErr := errors.New("simulated target crash")
+	triggerCrash := make(chan struct{})
+	target1Started := make(chan struct{})
+	target2Started := make(chan struct{})
+
+	var watcherCtx context.Context
+	target1 := &MockTarget{
+		nodename: "target-1",
+		waitFunc: func(waitCtx context.Context) error {
+			close(target1Started)
+			<-triggerCrash
+			return waitErr
+		},
+	}
+	target2 := &MockTarget{
+		nodename: "target-2",
+		waitFunc: func(waitCtx context.Context) error {
+			watcherCtx = waitCtx
+			close(target2Started)
+			<-waitCtx.Done()
+			return waitCtx.Err()
+		},
+	}
+
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		fuchsiaTargets: []targets.FuchsiaTarget{target1, target2},
+	}
+
+	cmd := &RunCommand{}
+
+	stages := []botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTestExecution,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				<-target1Started
+				<-target2Started
+				close(triggerCrash)
+				<-stageCtx.Done()
+				if watcherCtx.Err() == nil {
+					t.Errorf("expected egCtx to be canceled before parent ctx")
+				}
+				return stageCtx.Err()
+			},
+		},
+	}
+
+	err := cmd.runStages(ctx, rs, stages)
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("expected target Wait() crash %v to be propagated, got: %v", waitErr, err)
+	}
+	if !strings.Contains(err.Error(), "target target-1 failed") {
+		t.Fatalf("expected error to mention target-1, got: %v", err)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("expected PhaseTestExecution wrapper on target Wait() crash, got: %v", err)
+	}
+}
+
+func TestRunCommandPropagatesTargetWaitCrashOverSymptomError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	waitErr := errors.New("qemu terminated unexpectedly")
+	symptomErr := errors.New("signal: killed")
+	triggerCrash := make(chan struct{})
+	target := &MockTarget{
+		waitFunc: func(ctx context.Context) error {
+			<-triggerCrash
+			return waitErr
+		},
+	}
+
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		fuchsiaTargets: []targets.FuchsiaTarget{target},
+	}
+
+	cmd := &RunCommand{}
+
+	stages := []botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTargetConnectivity,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				close(triggerCrash)
+				<-stageCtx.Done()
+				return symptomErr
+			},
+		},
+	}
+
+	err := cmd.runStages(ctx, rs, stages)
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, waitErr)
+	}
+	if errors.Is(err, symptomErr) {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want symptom error %v superseded", err, symptomErr)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTargetConnectivity {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTargetConnectivity)
+	}
+}
+
+func TestStartTargetWatchersCancelsOnSerialLogFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serialErr := errors.New("serial collection failed")
+	triggerCrash := make(chan struct{})
+	target := &MockTarget{
+		captureSerialLogFunc: func(filename string) error {
+			<-triggerCrash
+			return serialErr
+		},
+		waitFunc: func(waitCtx context.Context) error {
+			<-waitCtx.Done()
+			return nil
+		},
+	}
+
+	t.Setenv(constants.SerialLogEnvKey, "")
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		fuchsiaTargets: []targets.FuchsiaTarget{target},
+	}
+
+	cmd := &RunCommand{serialLogDir: t.TempDir()}
+
+	stageCanceled := false
+	stages := []botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTestExecution,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				close(triggerCrash)
+				<-stageCtx.Done()
+				stageCanceled = true
+				return stageCtx.Err()
+			},
+		},
+	}
+
+	err := cmd.runStages(ctx, rs, stages)
+	if !stageCanceled {
+		t.Error("active stage canceled = false, want true on serial collection error")
+	}
+	if !errors.Is(err, serialErr) {
+		t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, serialErr)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+	}
+}
+
+func TestStartTargetWatchersStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	targetCtx, cancelTargets := context.WithCancel(context.Background())
+	defer cancelTargets()
+
+	serialStarted := make(chan struct{})
+	waitStarted := make(chan struct{})
+	serialExited := false
+	waitExited := false
+
+	target := &MockTarget{
+		captureSerialLogFunc: func(filename string) error {
+			close(serialStarted)
+			<-targetCtx.Done()
+			time.Sleep(10 * time.Millisecond)
+			serialExited = true
+			return errors.New("serial closed after cancellation")
+		},
+		waitFunc: func(waitCtx context.Context) error {
+			close(waitStarted)
+			<-waitCtx.Done()
+			time.Sleep(10 * time.Millisecond)
+			waitExited = true
+			return errors.New("target stopped after cancellation")
+		},
+	}
+
+	t.Setenv(constants.SerialLogEnvKey, "")
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		cancelTargets:  cancelTargets,
+		fuchsiaTargets: []targets.FuchsiaTarget{target},
+	}
+
+	stageCtx, stageCancel := context.WithCancel(ctx)
+	defer stageCancel()
+
+	cmd := &RunCommand{serialLogDir: t.TempDir()}
+	if err := cmd.startTargetWatchers(stageCtx, rs); err != nil {
+		t.Fatalf("startTargetWatchers failed: %v", err)
+	}
+
+	<-serialStarted
+	<-waitStarted
+
+	stageCancel()
+	rs.session.Teardown()
+
+	if rs.egErr != nil {
+		t.Errorf("rs.egErr = %v, want nil on normal teardown", rs.egErr)
+	}
+	if ctx.Err() == nil {
+		t.Error("ctx.Err() = nil, want canceled after teardown")
+	}
+	if !serialExited || !waitExited {
+		t.Errorf("watchers exited = (serial:%t, wait:%t), want (true, true)", serialExited, waitExited)
+	}
+}
+
+func TestConnectTargetsPrioritizesForegroundFailureOverTeardownWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	connectErr := errors.New("ssh connection refused")
+	teardownWaitErr := errors.New("target stopped after cancellation")
+	target := &MockTarget{
+		sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+			return nil, connectErr
+		},
+		waitFunc: func(waitCtx context.Context) error {
+			<-waitCtx.Done()
+			return teardownWaitErr
+		},
+	}
+
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		fuchsiaTargets: []targets.FuchsiaTarget{target},
+		primaryTarget:  target,
+	}
+
+	cmd := &RunCommand{
+		expectsSSH:        true,
+		productBundles:    "test-bundles",
+		productBundleName: "test-bundle-name",
+	}
+
+	stages := append([]botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+	}, cmd.testStages(rs, "tests.json")...)
+
+	err := cmd.runStages(ctx, rs, stages)
+	if !errors.Is(err, connectErr) {
+		t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, connectErr)
+	}
+	if errors.Is(err, teardownWaitErr) {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want teardown error %v excluded", err, teardownWaitErr)
+	}
+	if rs.egErr != nil {
+		t.Errorf("rs.egErr = %v, want nil when t.Wait fails after cancellation", rs.egErr)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTargetConnectivity {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTargetConnectivity)
+	}
+}
+
+func TestRunStagesEgErrFallsBackToTestExecution(t *testing.T) {
+	cases := []struct {
+		name     string
+		stageErr error
+	}{
+		{name: "nil_stage_error", stageErr: nil},
+		{name: "untagged_stage_error", stageErr: errors.New("untagged failure")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := newBotanistLoggerCtx(t)
+			egErr := errors.New("background eg failure")
+			rs := &runSession{
+				session: botanist.NewSession(),
+				egErr:   egErr,
+			}
+			cmd := &RunCommand{}
+			stages := []botanist.Stage{
+				{
+					Phase: botanist.PhaseUnknown,
+					Run: func(_ context.Context, _ *botanist.Session) error {
+						return tc.stageErr
+					},
+				},
+			}
+			err := cmd.runStages(ctx, rs, stages)
+			if !errors.Is(err, egErr) {
+				t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, egErr)
+			}
+			var pErr *botanist.PhaseError
+			if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+				t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+			}
+		})
+	}
+}
+
+func TestStartTargetWatchersSetupError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o644); err != nil {
+		t.Fatalf("failed to create blocking file: %v", err)
+	}
+
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		fuchsiaTargets: []targets.FuchsiaTarget{&MockTarget{}},
+	}
+
+	cmd := &RunCommand{serialLogDir: blockingFile}
+	if err := cmd.startTargetWatchers(ctx, rs); err == nil {
+		t.Fatal("expected error when serialLogDir is an existing regular file")
+	}
+	if ctx.Err() != nil {
+		t.Errorf("expected parent ctx to remain active on setup failure, got %v", ctx.Err())
+	}
+}
+
+func newTestSerialRunCommand(t *testing.T, serialLogDir string) (*RunCommand, *context.Context) {
+	t.Helper()
+	tempDir := t.TempDir()
+	t.Setenv("HOME", tempDir)
+	ffxPath := filepath.Join(tempDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("failed to write mock ffx: %v", err)
+	}
+
+	configFile := filepath.Join(tempDir, "testbed.json")
+	if err := os.WriteFile(configFile, []byte(`[{}]`), 0o644); err != nil {
+		t.Fatalf("failed to write testbed config: %v", err)
+	}
+
+	t.Setenv(testrunnerconstants.TestOutDirEnvKey, t.TempDir())
+	t.Setenv(constants.SerialLogEnvKey, "")
+
+	var capturedTargetCtx context.Context
+	cmd := &RunCommand{
+		ffxPath:      ffxPath,
+		configFile:   configFile,
+		serialLogDir: serialLogDir,
+		fromJSON: func(targetCtx context.Context, _ json.RawMessage, _ targets.Options) (targets.Base, error) {
+			capturedTargetCtx = targetCtx
+			var target *MockTarget
+			target = &MockTarget{
+				nodename: "test-serial-target",
+				startSerialServerFunc: func() error {
+					socketPath := targets.CreateSocketPath("serial")
+					l, err := net.Listen("unix", socketPath)
+					if err != nil {
+						return err
+					}
+					target.mu.Lock()
+					target.serialSocketPath = socketPath
+					target.mu.Unlock()
+					stop := context.AfterFunc(targetCtx, func() {
+						_ = l.Close()
+						_ = os.Remove(socketPath)
+					})
+					t.Cleanup(func() {
+						stop()
+						_ = l.Close()
+						_ = os.Remove(socketPath)
+					})
+					return nil
+				},
+				captureSerialLogFunc: func(filename string) error {
+					f, err := os.Create(filename)
+					if err != nil {
+						return err
+					}
+					defer f.Close()
+					<-targetCtx.Done()
+					return nil
+				},
+			}
+			return target, nil
+		},
+	}
+	return cmd, &capturedTargetCtx
+}
+
+func TestExecutePropagatesWatcherErrorDuringPreflight(t *testing.T) {
+	serialLogDir := t.TempDir()
+	// Pre-creating a directory at serial_log.txt causes os.MkdirAll(serialLogDir)
+	// to succeed while CaptureSerialLog fails asynchronously with EISDIR.
+	if err := os.Mkdir(filepath.Join(serialLogDir, "serial_log.txt"), 0o755); err != nil {
+		t.Fatalf("failed to create colliding directory: %v", err)
+	}
+
+	botfile := filepath.Join(t.TempDir(), "botfile.json")
+	if err := os.WriteFile(botfile, []byte(`{"commands": [["/bin/sleep", "60"]]}`), 0o644); err != nil {
+		t.Fatalf("failed to write botfile: %v", err)
+	}
+	t.Setenv("SWARMING_BOT_FILE", botfile)
+
+	cmd, _ := newTestSerialRunCommand(t, serialLogDir)
+	err := cmd.execute(context.Background(), []string{"tests.json"})
+	if !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("expected EISDIR watcher error to supersede interrupted preflight error, got: %v", err)
+	}
+}
+
+func TestExecutePreservesPreflightErrorWithActiveWatchers(t *testing.T) {
+	serialLogDir := t.TempDir()
+	serialLogFile := filepath.Join(serialLogDir, "serial_log.txt")
+
+	botfile := filepath.Join(t.TempDir(), "botfile.json")
+	botfileData, err := json.Marshal(map[string]any{
+		"commands": [][]string{
+			{
+				"/bin/sh",
+				"-c",
+				`while [ ! -f "$1" ]; do sleep 0.01; done; exit 42`,
+				"_",
+				serialLogFile,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal botfile: %v", err)
+	}
+	if err := os.WriteFile(botfile, botfileData, 0o644); err != nil {
+		t.Fatalf("failed to write botfile: %v", err)
+	}
+	t.Setenv("SWARMING_BOT_FILE", botfile)
+
+	cmd, _ := newTestSerialRunCommand(t, serialLogDir)
+	err = cmd.execute(context.Background(), []string{"tests.json"})
+	if err == nil || !strings.Contains(err.Error(), "exit status 42") {
+		t.Fatalf("expected preflight exit status 42 error, got: %v", err)
 	}
 }
 
@@ -1078,12 +1666,11 @@ func TestDispatchTestsCreatesTestbedConfigAfterTargetSetup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	eg, egCtx := errgroup.WithContext(ctx)
 
-	cmd.dispatchTests(
-		egCtx,
+	_ = runTestStages(
+		ctx,
 		cancel,
-		eg,
+		cmd,
 		[]targets.Base{target},
 		[]targets.FuchsiaTarget{target},
 		target,
@@ -1091,7 +1678,6 @@ func TestDispatchTestsCreatesTestbedConfigAfterTargetSetup(t *testing.T) {
 		filepath.Join(tmpDir, "nonexistent-tests.json"),
 		make(botanist.Experiments),
 	)
-	_ = eg.Wait()
 
 	if sshCallsDuringTestConfig == 0 {
 		t.Error("expected SSH connection setup to run before TestConfig")
@@ -1444,11 +2030,10 @@ fi
 				productBundles:    "test-bundles",
 				productBundleName: "test-bundle-name",
 			}
-			eg, ctx := errgroup.WithContext(t.Context())
-			cmd.dispatchTests(
-				ctx,
+			_ = runTestStages(
+				t.Context(),
 				func() {},
-				eg,
+				cmd,
 				[]targets.Base{target},
 				[]targets.FuchsiaTarget{target},
 				target,
@@ -1456,7 +2041,6 @@ fi
 				filepath.Join(tmpDir, "nonexistent-tests.json"),
 				experiments,
 			)
-			_ = eg.Wait()
 
 			if len(cmd.testrunnerOptions.TestbedConfig) != 1 {
 				t.Fatalf("len(TestbedConfig) = %d, want 1", len(cmd.testrunnerOptions.TestbedConfig))
@@ -1655,4 +2239,334 @@ func TestExecuteTimeoutLogging(t *testing.T) {
 			timeout:   0,
 		}, false)
 	})
+}
+
+type testSerialEnv struct {
+	cmd         *RunCommand
+	rs          *runSession
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stageCtx    context.Context
+	stageCancel context.CancelFunc
+	targetCtx   context.Context
+	socketPath  string
+}
+
+func setupTestSerialEnvironment(t *testing.T) *testSerialEnv {
+	t.Helper()
+	t.Setenv("SWARMING_BOT_FILE", "")
+	cmd, capturedTargetCtx := newTestSerialRunCommand(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	targetCtx, cancelTargets := context.WithCancel(ctx)
+	stageCtx, stageCancel := context.WithCancel(ctx)
+	t.Cleanup(func() {
+		stageCancel()
+		cancelTargets()
+		cancel()
+	})
+	rs := &runSession{
+		session:       botanist.NewSession(),
+		cancel:        cancel,
+		targetCtx:     targetCtx,
+		cancelTargets: cancelTargets,
+	}
+	if err := cmd.setupEnvironment(stageCtx, rs); err != nil {
+		t.Fatalf("setupEnvironment failed: %v", err)
+	}
+	socketPath := rs.primaryTarget.SerialSocketPath()
+	if socketPath == "" {
+		t.Fatal("expected non-empty SerialSocketPath for serial target")
+	}
+	if *capturedTargetCtx != targetCtx {
+		t.Fatal("expected deriveTargetsFromFile to receive rs.targetCtx")
+	}
+	return &testSerialEnv{
+		cmd:         cmd,
+		rs:          rs,
+		ctx:         ctx,
+		cancel:      cancel,
+		stageCtx:    stageCtx,
+		stageCancel: stageCancel,
+		targetCtx:   targetCtx,
+		socketPath:  socketPath,
+	}
+}
+
+func assertUnixSocketListening(t *testing.T, socketPath string) {
+	t.Helper()
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("expected serial server to be listening: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func waitForUnixSocketClosed(t *testing.T, socketPath string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.Dial("unix", socketPath)
+		if err != nil {
+			return
+		}
+		_ = c.Close()
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("expected serial server socket %s to close", socketPath)
+}
+
+func TestSetupEnvironmentKeepsSerialServerAliveDuringTeardown(t *testing.T) {
+	env := setupTestSerialEnvironment(t)
+
+	cleanupRan := false
+	env.rs.session.Cleanup(func() {
+		cleanupRan = true
+		if env.targetCtx.Err() != nil {
+			t.Errorf("expected targetCtx to remain active during teardown, got: %v", env.targetCtx.Err())
+		}
+		// Verify serial server is still responsive during teardown even though stageCtx was canceled.
+		conn, err := net.Dial("unix", env.socketPath)
+		if err != nil {
+			t.Errorf("expected serial server to be alive during teardown: %v", err)
+		} else {
+			_ = conn.Close()
+		}
+	})
+
+	// Cancel the stage context as execute() does before Teardown().
+	env.stageCancel()
+	env.rs.session.Teardown()
+
+	if !cleanupRan {
+		t.Error("expected teardown cleanup to have run")
+	}
+	if env.rs.egErr != nil {
+		t.Errorf("expected rs.egErr to be nil, got: %v", env.rs.egErr)
+	}
+	if env.targetCtx.Err() == nil {
+		t.Error("expected targetCtx to be canceled after Teardown")
+	}
+
+	// After Teardown completes, the serial server should be stopped and connection should fail.
+	waitForUnixSocketClosed(t, env.socketPath)
+}
+
+func TestSetupEnvironmentCancelsTargetCtxOnCommandTimeout(t *testing.T) {
+	env := setupTestSerialEnvironment(t)
+	assertUnixSocketListening(t, env.socketPath)
+
+	// Cancel the outer command context mid-stage (simulating command timeout).
+	env.cancel()
+
+	waitForUnixSocketClosed(t, env.socketPath)
+
+	env.stageCancel()
+	env.rs.session.Teardown()
+}
+
+func TestSetupEnvironmentCancelsTargetCtxOnWatcherCrash(t *testing.T) {
+	env := setupTestSerialEnvironment(t)
+	assertUnixSocketListening(t, env.socketPath)
+
+	triggerCrash := make(chan struct{})
+	crashingTarget := &MockTarget{
+		nodename: "crashing-target",
+		waitFunc: func(waitCtx context.Context) error {
+			<-triggerCrash
+			return errors.New("simulated watcher crash")
+		},
+	}
+	crashingRS := &runSession{
+		session:        env.rs.session,
+		cancel:         env.cancel,
+		cancelTargets:  env.rs.cancelTargets,
+		fuchsiaTargets: []targets.FuchsiaTarget{crashingTarget},
+	}
+	if err := env.cmd.startTargetWatchers(env.stageCtx, crashingRS); err != nil {
+		t.Fatalf("startTargetWatchers failed: %v", err)
+	}
+
+	// Trigger the crash while stageCtx is still active.
+	close(triggerCrash)
+
+	select {
+	case <-env.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for outer ctx to be canceled")
+	}
+
+	waitForUnixSocketClosed(t, env.socketPath)
+
+	env.stageCancel()
+	env.rs.session.Teardown()
+}
+
+func TestStartRegistryWatch(t *testing.T) {
+	// The first watch exits at once; botanist restarts it, and the second one
+	// reports that it is watching and runs until it is stopped.
+	script := `if [[ "$*" == *"target registry watch"* ]]; then
+  calls="$(dirname "$0")/watch_calls"
+  echo "$*" >> "$calls"
+  if [[ "$(wc -l < "$calls")" -eq 1 ]]; then
+    exit 1
+  fi
+  echo '{"watching":{"path":"targets.json","queries":["id:EM-1","fuchsia-emulator"]}}'
+  exec sleep 60
+fi
+exit 1
+`
+	tmpDir := t.TempDir()
+	target := newFFXTarget(t, tmpDir, mockFFXPrelude+script, ffxutil.UseFFXStrict)
+	var logBuf syncBuffer
+	ctx := logger.WithLogger(t.Context(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""))
+
+	stop := startRegistryWatch(ctx, target.ffx.FFXInstance, []string{"id:EM-1", "fuchsia-emulator"})
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopping the registry watch did not return")
+	}
+
+	calls, err := os.ReadFile(filepath.Join(tmpDir, "watch_calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	if len(lines) != 2 {
+		t.Errorf("ffx target registry watch ran %d times, want 2:\n%s", len(lines), calls)
+	}
+	for _, line := range lines {
+		if !strings.HasSuffix(line, "target registry watch id:EM-1 fuchsia-emulator") {
+			t.Errorf("ffx ran with %q, want it to end with the watch command and queries", line)
+		}
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, `ffx target registry watch: {"watching"`) {
+		t.Errorf("logs don't include the watch output:\n%s", logs)
+	}
+	if strings.Contains(logs, "did not start watching") {
+		t.Errorf("startRegistryWatch returned after timing out instead of once the watch started:\n%s", logs)
+	}
+
+	t.Run("cancels_readiness_wait", func(t *testing.T) {
+		neverReady := `if [[ "$*" == *"target registry watch"* ]]; then
+  exec sleep 60
+fi
+exit 1
+`
+		tmpDir := t.TempDir()
+		target := newFFXTarget(t, tmpDir, mockFFXPrelude+neverReady, ffxutil.UseFFXStrict)
+		var cancelLogBuf syncBuffer
+		ctx, cancel := context.WithCancel(logger.WithLogger(t.Context(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &cancelLogBuf, &cancelLogBuf, "")))
+		cancel()
+
+		done := make(chan func(), 1)
+		go func() {
+			done <- startRegistryWatch(ctx, target.ffx.FFXInstance, []string{"id:EM-1"})
+		}()
+		select {
+		case stop := <-done:
+			stop()
+		case <-time.After(2 * time.Second):
+			t.Fatal("startRegistryWatch did not return promptly after context cancellation")
+		}
+		if logs := cancelLogBuf.String(); strings.Contains(logs, "did not start watching") {
+			t.Errorf("startRegistryWatch logged readiness timeout after cancellation:\n%s", logs)
+		}
+	})
+}
+
+func TestStartEmulatorRegistryWatch(t *testing.T) {
+	// The mock ffx records each watch command line, reports that it is
+	// watching, and runs until it is stopped.
+	script := `if [[ "$*" == *"target registry watch"* ]]; then
+  echo "$*" >> "$(dirname "$0")/watch_calls"
+  echo '{"watching":{"path":"targets.json","queries":[]}}'
+  exec sleep 60
+fi
+exit 1
+`
+	newEmulator := func(t *testing.T, base *ffxutil.FFXInstance, ffxTarget string) *targets.Emulator {
+		t.Helper()
+		emu, err := targets.NewEmulator(t.Context(), targets.EmulatorConfig{Target: targets.TargetX64}, targets.Options{}, "qemu")
+		if err != nil {
+			t.Fatalf("NewEmulator() failed: %s", err)
+		}
+		emu.SetFFX(&targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(base, ffxTarget)}, nil)
+		return emu
+	}
+
+	for _, tc := range []struct {
+		name string
+		// targets returns the run's targets, whose FFXInstances are copies of base.
+		targets func(t *testing.T, base *ffxutil.FFXInstance) []targets.FuchsiaTarget
+		// wantQueries is the queries the watch runs with, or empty if botanist
+		// shouldn't start a watch.
+		wantQueries string
+	}{
+		{
+			// Only emulators addressed by `id:<serial>` have registry entries whose
+			// addresses change, and each is watched by serial number and nodename.
+			name: "watches_id_emulators",
+			targets: func(t *testing.T, base *ffxutil.FFXInstance) []targets.FuchsiaTarget {
+				return []targets.FuchsiaTarget{
+					newEmulator(t, base, "fe80::1%qemu"),
+					&MockTarget{ffx: &targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(base, "id:SER-1")}},
+					newEmulator(t, base, "id:EM-1"),
+				}
+			},
+			wantQueries: "id:EM-1 " + targets.DefaultEmulatorNodename,
+		},
+		{
+			name: "no_id_emulators",
+			targets: func(t *testing.T, base *ffxutil.FFXInstance) []targets.FuchsiaTarget {
+				return []targets.FuchsiaTarget{
+					newEmulator(t, base, "fe80::1%qemu"),
+					&MockTarget{ffx: &targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(base, "id:SER-1")}},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			base := newFFXTarget(t, tmpDir, mockFFXPrelude+script, ffxutil.UseFFXStrict).ffx.FFXInstance
+			fuchsiaTargets := tc.targets(t, base)
+
+			startEmulatorRegistryWatch(t.Context(), fuchsiaTargets)()
+
+			calls, err := os.ReadFile(filepath.Join(tmpDir, "watch_calls"))
+			if tc.wantQueries == "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("ffx target registry watch ran (%q, %v), want no watch", calls, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("ffx target registry watch ran %d times, want 1:\n%s", len(lines), calls)
+			}
+			if want := "target registry watch " + tc.wantQueries; !strings.HasSuffix(lines[0], want) {
+				t.Errorf("ffx ran with %q, want it to end with %q", lines[0], want)
+			}
+			const mdnsInterfaces = "discovery.mdns.interfaces=qemu"
+			if !strings.Contains(lines[0], mdnsInterfaces) {
+				t.Errorf("ffx ran with %q, want it to set %s", lines[0], mdnsInterfaces)
+			}
+			// The interface limit applies only to the watch, not to the targets'
+			// own ffx commands.
+			for _, target := range fuchsiaTargets {
+				if args := strings.Join(target.GetFFX().Command("target", "echo").Args, " "); strings.Contains(args, mdnsInterfaces) {
+					t.Errorf("%s's ffx commands set %s: %q", target.GetFFX().GetTarget(), mdnsInterfaces, args)
+				}
+			}
+		})
+	}
 }

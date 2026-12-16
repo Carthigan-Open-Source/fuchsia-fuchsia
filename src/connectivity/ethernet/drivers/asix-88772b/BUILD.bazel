@@ -3,13 +3,16 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load(
-    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
-    "deprecated_do_not_use_legacy_dfv1_cc_driver",
-    "deprecated_do_not_use_legacy_dfv1_driver_component",
-)
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -27,36 +30,56 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia.usb"],
 )
 
-deprecated_do_not_use_legacy_dfv1_cc_driver(
-    name = "asix-88772b-driver",
-    srcs = [
-        "asix-88772b.cc",
-        "asix-88772b.h",
+fx_cc_library(
+    name = "common",
+    srcs = ["asix-88772b.cc"],
+    hdrs = ["asix-88772b.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
     ],
+    implementation_deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "asix-88772b-driver",
     build_flags = [
         "//build/config:all_source",
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     output_name = "asix-88772b",
     deps = [
-        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
-        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
-        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
-        "//src/devices/bind/fuchsia:fuchsia_cpp",
-        "//src/devices/lib/driver",
-        "//src/devices/usb/lib/usb",
-        "//src/lib/ddk",
-        "//zircon/system/ulib/sync",
+        ":common",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
     ],
 )
 
-deprecated_do_not_use_legacy_dfv1_driver_component(
+driver_component(
     name = "asix-88772b",
     dml = ":asix-88772b-dml",
-    visibility = ["//build/bazel/rules/drivers:__pkg__"],
     deps = [
         ":asix-88772b-driver",
         ":ethernet_ax88772b_bind",
@@ -69,4 +92,44 @@ fx_package(
     components = [":asix-88772b"],
     package_repository_name = "fuchsia.com",
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "asix-88772b-unittest",
+    srcs = ["asix-88772b-unittest.cc"],
+    deps = [
+        ":common",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "asix-88772b-unittest_test",
+    package_name = "asix-88772b-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":asix-88772b-unittest"],
 )

@@ -62,6 +62,9 @@ motivation, and comment annotations.
     rejects a `src` that is a label or that names a same-file target or
     generated file; same-file `resource` sources that refer to it are
     rewritten by `resolveResourceTargets` in [`resource.go`](./resource.go).
+-   [`hwreg_asm_header.go`](./hwreg_asm_header.go): Validates `name`, `srcs`,
+    and relative `output_name` on `hwreg_asm_header()` targets before conversion
+    to GN `hwreg_asm_header()`.
 -   [`fx_cc_shared_library.go`](./fx_cc_shared_library.go): Converts the
     `fx_cc_shared_library` output file name (`shared_lib_name`, or the
     default derived from `name`) into GN `shared_library` `output_name`,

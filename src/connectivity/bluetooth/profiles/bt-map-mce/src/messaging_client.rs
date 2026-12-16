@@ -385,9 +385,7 @@ impl Accessor {
             let mas_instances = self.mas_instances.lock();
             for instance_id in mas_instance_ids {
                 if let Some(mas_instance) = mas_instances.get(&instance_id) {
-                    if mas_instance.notification_registered() != notification_on {
-                        need_registration.push(mas_instance.clone());
-                    }
+                    need_registration.push(mas_instance.clone());
                 }
             }
         }

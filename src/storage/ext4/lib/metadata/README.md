@@ -134,7 +134,7 @@ Bytes:
 ## Mounting in Starnix
 
 Starnix implements the `remote_bundle` filesystem in
-[`//src/starnix/kernel/core/fs/fuchsia/remote_bundle.rs`](/src/starnix/kernel/core/fs/fuchsia/remote_bundle.rs)
+[`//src/starnix/modules/remote_bundle/lib.rs`](/src/starnix/modules/remote_bundle/lib.rs)
 (reporting `statfs` magic `0x626e646c`, ASCII `"bndl"`):
 
 - Mounts are always read-only; write operations return `EPERM`, and remount
@@ -177,4 +177,4 @@ Starnix implements the `remote_bundle` filesystem in
 - **Container packaging & overrides**:
   [`//src/starnix/lib/starnix_container/src/remote_bundle.rs`](/src/starnix/lib/starnix_container/src/remote_bundle.rs)
 - **Starnix filesystem consumer**:
-  [`//src/starnix/kernel/core/fs/fuchsia/remote_bundle.rs`](/src/starnix/kernel/core/fs/fuchsia/remote_bundle.rs)
+  [`//src/starnix/modules/remote_bundle/lib.rs`](/src/starnix/modules/remote_bundle/lib.rs)

@@ -80,6 +80,10 @@ static CALLBACK_AFTER_RANGE_COLLECTION: TestCallback = TestCallback::new();
 static CALLBACK_AFTER_SIZE_CAPTURE: TestCallback = TestCallback::new();
 #[cfg(test)]
 static CALLBACK_AFTER_READ_UNCACHED: TestCallback = TestCallback::new();
+#[cfg(test)]
+static CALLBACK_RECLAIM_BEFORE_RANGE_COLLECTION: TestCallback = TestCallback::new();
+#[cfg(test)]
+static CALLBACK_RECLAIM_AFTER_RANGE_COLLECTION: TestCallback = TestCallback::new();
 
 /// Requirements for a handle owner that backs a [`PagedObjectHandle`].
 pub trait PagerOwner: LocalHandleOwner {
@@ -264,6 +268,23 @@ fn page_count(range: Range<u64>, page_size: PageSize) -> u64 {
     debug_assert!(range.start <= range.end);
     debug_assert!(page_size.is_aligned(&range), "range not page aligned: {range:?}");
     (range.end - range.start) / page_size
+}
+
+/// Computes the dirty page counts to put back and the number of pages cleaned when reconciling
+/// `marked_dirty` (taken before range collection) against `actual_dirty` (observed in the VMO).
+///
+/// Pages dirtied as CoW before `allocate` can transition into `overwrite_ranges` as unreserved
+/// dirty pages. Surplus `marked_dirty.reserved` is allowed to cover `actual_dirty.unreserved` so
+/// those pages stay tracked while releasing their unneeded CoW reservation.
+fn reconcile_dirty_pages(marked_dirty: DirtyPages, actual_dirty: DirtyPages) -> (DirtyPages, u64) {
+    let keep_reserved = std::cmp::min(marked_dirty.reserved, actual_dirty.reserved);
+    let keep_unreserved = std::cmp::min(
+        actual_dirty.unreserved,
+        marked_dirty.unreserved + (marked_dirty.reserved - keep_reserved),
+    );
+    let keep = DirtyPages { reserved: keep_reserved, unreserved: keep_unreserved };
+    let cleaned_pages = marked_dirty.total() - keep.total();
+    (keep, cleaned_pages)
 }
 
 impl Inner {
@@ -1206,7 +1227,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         truncate_guard: &TruncateGuard<'a>,
         flush_type: FlushType,
     ) -> Result<(), Error> {
-        let pending_shrink = {
+        {
             let mut inner = self.inner.lock();
             // Before setting `flushing` to true, double check that a flush is actually required
             // (whilst a lock is held).  We do this because `needs_flush` checks `flushing` and will
@@ -1215,25 +1236,11 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                 return Ok(());
             }
             assert!(!std::mem::replace(&mut inner.flushing, true));
-            inner.pending_shrink
-        };
+        }
 
         defer! { self.inner.lock().flushing = false; }
 
-        if let PendingShrink::ShrinkTo(size) = pending_shrink {
-            let needs_trim = self.shrink_file(size).await.context("Failed to shrink file")?;
-            self.inner.lock().pending_shrink =
-                if needs_trim { PendingShrink::NeedsTrim } else { PendingShrink::None };
-        }
-
-        let pending_shrink = self.inner.lock().pending_shrink;
-        if let PendingShrink::NeedsTrim = pending_shrink {
-            self.store()
-                .trim(self.object_id(), truncate_guard)
-                .await
-                .context("Failed to trim file")?;
-            self.inner.lock().pending_shrink = PendingShrink::None;
-        }
+        self.flush_pending_shrink(truncate_guard).await?;
 
         let page_size = page_size();
         // NB: Once the dirty pages are taken, we MUST NOT return without either cleaning them or
@@ -1390,11 +1397,104 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         Ok(needs_trim)
     }
 
+    async fn flush_pending_shrink(&self, truncate_guard: &TruncateGuard<'_>) -> Result<(), Error> {
+        let pending_shrink = self.inner.lock().pending_shrink;
+        if let PendingShrink::ShrinkTo(size) = pending_shrink {
+            let needs_trim = self.shrink_file(size).await.context("Failed to shrink file")?;
+            self.inner.lock().pending_shrink =
+                if needs_trim { PendingShrink::NeedsTrim } else { PendingShrink::None };
+        }
+
+        let pending_shrink = self.inner.lock().pending_shrink;
+        if let PendingShrink::NeedsTrim = pending_shrink {
+            self.store()
+                .trim(self.object_id(), truncate_guard)
+                .await
+                .context("Failed to trim file")?;
+            self.inner.lock().pending_shrink = PendingShrink::None;
+        }
+
+        Ok(())
+    }
+
+    /// Reconciles tracked dirty pages and allocator reservations against the VMO's remaining dirty
+    /// ranges after a shrink so space reserved for discarded pages is returned immediately.
+    fn reclaim_truncated_dirty_pages(&self) -> Result<(), Error> {
+        let page_size = page_size();
+        let (marked_dirty, reservation) = {
+            let mut inner = self.inner.lock();
+            if inner.dirty_pages.total() == 0 {
+                return Ok(());
+            }
+            assert!(!std::mem::replace(&mut inner.flushing, true));
+            inner.take(self.allocator(), self.store().store_object_id(), page_size)
+        };
+
+        // Reset `flushing` only after `guard` restores taken dirty pages on error/drop
+        // (scopeguards run in LIFO order) so concurrent `needs_flush()` checks never observe false
+        // while surviving dirty pages are temporarily taken out of `inner`.
+        defer! { self.inner.lock().flushing = false; }
+
+        // Restore everything we took if `collect_modified_ranges` fails so we never leak
+        // reservations or undercount dirty pages.
+        let guard = scopeguard::guard((marked_dirty, reservation), |(pages, reservation)| {
+            if pages.total() > 0 {
+                self.inner.lock().put_back(pages, &reservation, page_size);
+            }
+        });
+
+        #[cfg(test)]
+        CALLBACK_RECLAIM_BEFORE_RANGE_COLLECTION.call();
+
+        let modified_ranges =
+            self.collect_modified_ranges().context("collect_modified_ranges failed")?;
+        let mut actual_dirty = DirtyPages::default();
+        if modified_ranges.iter().any(|r| !r.is_zero_range()) {
+            self.uncached_handle().with_overwrite_ranges(|ranges| {
+                for modified_range in modified_ranges {
+                    if modified_range.is_zero_range() {
+                        continue;
+                    }
+                    if let Some(ranges) = ranges {
+                        for range_chunk in ranges.overlap(modified_range.range()) {
+                            match range_chunk {
+                                RangeType::Cow(range) => {
+                                    actual_dirty.reserved += page_count(range, page_size);
+                                }
+                                RangeType::Overwrite(range) => {
+                                    actual_dirty.unreserved += page_count(range, page_size);
+                                }
+                            }
+                        }
+                    } else {
+                        actual_dirty.reserved += page_count(modified_range.range(), page_size);
+                    }
+                }
+            });
+        }
+
+        #[cfg(test)]
+        CALLBACK_RECLAIM_AFTER_RANGE_COLLECTION.call();
+
+        let (marked_dirty, reservation) = scopeguard::ScopeGuard::into_inner(guard);
+        let (keep, cleaned_pages) = reconcile_dirty_pages(marked_dirty, actual_dirty);
+        if keep.total() > 0 {
+            self.inner.lock().put_back(keep, &reservation, page_size);
+        }
+        drop(reservation);
+        if cleaned_pages > 0 {
+            let cleaned_bytes = cleaned_pages * page_size;
+            self.sub_dirty_bytes(cleaned_bytes);
+            self.owner().report_pager_clean(cleaned_bytes);
+        }
+        Ok(())
+    }
+
     pub async fn truncate(&self, new_size: u64) -> Result<(), Error> {
         ensure!(new_size <= MAX_FILE_SIZE, FxfsError::InvalidArgs);
         let store = self.handle.store();
         let fs = store.filesystem();
-        let _truncate_guard =
+        let truncate_guard =
             fs.truncate_guard(store.store_object_id(), self.handle.object_id()).await;
         if self.inner.lock().read_only {
             bail!(anyhow!(FxfsError::AccessDenied).context("Cannot truncate verity file"));
@@ -1419,11 +1519,13 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // may trigger a blocking call back into Fxfs on the same executor via the kernel. If all
         // executor threads are busy, the reentrant call will queue up behind the blocking
         // set_stream_size() call and never complete.
-        self.in_stream_size_update.fetch_add(1, Ordering::Release);
-        defer! {
-            self.in_stream_size_update.fetch_sub(1, Ordering::Release);
+        {
+            self.in_stream_size_update.fetch_add(1, Ordering::Release);
+            defer! {
+                self.in_stream_size_update.fetch_sub(1, Ordering::Release);
+            }
+            unblock(move || vmo.set_stream_size(new_size)).await?;
         }
-        unblock(move || vmo.set_stream_size(new_size)).await?;
 
         if new_size < previous_stream_size {
             // Drain any in-flight page-ins that may have observed `previous_stream_size` prior to
@@ -1435,34 +1537,49 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         let first_removed_page = page_size().align_up_to_blocks(new_size);
         self.pages_supplied.clear_range(first_removed_page, MAX_TRACKED_PAGES);
 
+        // Reconcile unconditionally: a concurrent stream write between `get_stream_size()` and
+        // `set_stream_size()` can grow and dirty pages beyond `new_size` even when
+        // `new_size >= previous_stream_size`. Fast-paths when `dirty_pages.total() == 0`.
+        if let Err(error) = self.reclaim_truncated_dirty_pages() {
+            warn!(error:?; "Failed to reclaim dirty page reservations during truncate");
+        }
+
         let previous_content_size = self.handle.get_size();
-        let mut inner = self.inner.lock();
-        if new_size < previous_content_size {
-            inner.pending_shrink = match inner.pending_shrink {
-                PendingShrink::None => PendingShrink::ShrinkTo(new_size),
-                PendingShrink::ShrinkTo(size) => {
-                    if new_size > size {
-                        inner.dirty_size = true;
+        let pending_shrink = {
+            let mut inner = self.inner.lock();
+            if new_size < previous_content_size {
+                inner.pending_shrink = match inner.pending_shrink {
+                    PendingShrink::None => PendingShrink::ShrinkTo(new_size),
+                    PendingShrink::ShrinkTo(size) => {
+                        if new_size > size {
+                            inner.dirty_size = true;
+                        }
+                        PendingShrink::ShrinkTo(std::cmp::min(size, new_size))
                     }
-                    PendingShrink::ShrinkTo(std::cmp::min(size, new_size))
+                    PendingShrink::NeedsTrim => PendingShrink::ShrinkTo(new_size),
                 }
-                PendingShrink::NeedsTrim => PendingShrink::ShrinkTo(new_size),
+            } else if new_size > previous_content_size
+                || inner.pending_shrink != PendingShrink::None
+            {
+                inner.dirty_size = true;
             }
-        } else if new_size > previous_content_size || inner.pending_shrink != PendingShrink::None {
-            inner.dirty_size = true;
+
+            if O::MANAGE_TIMESTAMPS {
+                // Not all paths through the resize method above cause the modification time in the
+                // kernel to be set (e.g. if only the stream size is changed), so force an mtime
+                // update here.
+                let _ = self.was_file_modified_since_last_call()?;
+                inner.dirty_mtime = DirtyTimestamp::Some(Timestamp::now());
+            }
+            inner.pending_shrink
+        };
+
+        if pending_shrink != PendingShrink::None {
+            if let Err(error) = self.flush_pending_shrink(&truncate_guard).await {
+                warn!(error:?; "Failed to shrink file during truncate; will retry on flush");
+            }
         }
 
-        if O::MANAGE_TIMESTAMPS {
-            // Not all paths through the resize method above cause the modification time in the
-            // kernel to be set (e.g. if only the stream size is changed), so force an mtime update
-            // here.
-            let _ = self.was_file_modified_since_last_call()?;
-            inner.dirty_mtime = DirtyTimestamp::Some(Timestamp::now());
-        }
-
-        // There may be reservations for dirty pages that are no longer relevant but the locations
-        // of the pages is not tracked so they are assumed to still be dirty. This will get
-        // rectified on the next flush.
         Ok(())
     }
 
@@ -2727,9 +2844,9 @@ mod tests {
         let initial_storage_size = initial_attrs.immutable_attributes.storage_size.unwrap();
 
         assert_geq!(initial_storage_size, initial_file_size as u64);
-        file.resize(0).await.unwrap().map_err(zx::ok).unwrap();
 
         fail_transaction.store(true, Ordering::Relaxed);
+        file.resize(0).await.unwrap().map_err(zx::ok).unwrap();
         file.sync().await.unwrap().expect_err("flush should have failed");
         fail_transaction.store(false, Ordering::Relaxed);
 
@@ -2791,10 +2908,10 @@ mod tests {
         let initial_storage_size = initial_attrs.immutable_attributes.storage_size.unwrap();
 
         assert_geq!(initial_storage_size, write_count * page_size);
-        file.resize(0).await.unwrap().map_err(zx::ok).unwrap();
 
-        // Allow the shrink transaction, fail the trim transaction.
+        // Allow the shrink transaction during resize, fail the trim transaction.
         fail_transaction_after.store(1, Ordering::Relaxed);
+        file.resize(0).await.unwrap().map_err(zx::ok).unwrap();
         file.sync().await.unwrap().expect_err("flush should have failed");
         fail_transaction_after.store(i64::MAX, Ordering::Relaxed);
 
@@ -2875,10 +2992,9 @@ mod tests {
         assert_geq!(initial_storage_size, write_count * page_size);
         assert!(has_overwrite_extents_flag(file_id).await);
 
-        file.resize(0).await.unwrap().map_err(zx::ok).unwrap();
-
-        // Allow the shrink transaction, fail the trim transaction.
+        // Allow the shrink transaction during resize, fail the trim transaction.
         fail_transaction_after.store(1, Ordering::Relaxed);
+        file.resize(0).await.unwrap().map_err(zx::ok).unwrap();
         file.sync().await.unwrap().expect_err("flush should have failed");
         fail_transaction_after.store(i64::MAX, Ordering::Relaxed);
 
@@ -3734,7 +3850,13 @@ mod tests {
             stream.write_at(zx::StreamWriteOptions::empty(), 0, &[1u8]).unwrap();
             stream.write_at(zx::StreamWriteOptions::empty(), page_size.get(), &[1u8]).unwrap();
 
-            proxy.resize(0).await.unwrap().expect("Truncating");
+            // Shrink the VMO and schedule a pending shrink directly without calling
+            // `PagedObjectHandle::truncate()` (which reconciles dirty pages synchronously),
+            // preserving the stale unreserved count for the flush-time overwrite-to-CoW race
+            // exercised below.
+            object.vmo().set_stream_size(0).unwrap();
+            object.handle().uncached_handle().truncate_overwrite_ranges(0).unwrap();
+            object.handle().inner.lock().pending_shrink = PendingShrink::ShrinkTo(0);
 
             assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, 2);
             assert_eq!(object.handle().inner.lock().dirty_pages.reserved, 0);
@@ -3786,8 +3908,9 @@ mod tests {
             stream.write_at(zx::StreamWriteOptions::empty(), page_size.get(), &[2u8]).unwrap();
             stream.write_at(zx::StreamWriteOptions::empty(), page_size * 2, &[3u8]).unwrap();
 
-            // File gets truncated, losing 2 of them.
-            proxy.resize(page_size.get()).await.unwrap().expect("Truncating");
+            // Shrink the VMO directly without calling `truncate` so the 2 discarded pages remain
+            // tracked in `inner.dirty_pages` until `flush` reconciles them.
+            object.vmo().set_stream_size(page_size.get()).expect("set_stream_size failed");
 
             assert_eq!(object.handle().inner.lock().dirty_pages.total(), 3);
 
@@ -4139,7 +4262,14 @@ mod tests {
                     .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[1u8])
                     .expect("Dirty page");
             }
-            proxy.resize(page_size.get()).await.unwrap().expect("Truncating");
+            // Shrink the VMO and schedule a pending shrink directly without calling
+            // `PagedObjectHandle::truncate()` (which reconciles dirty pages synchronously),
+            // preserving the stale unreserved count for the background-flush shift/reconciliation
+            // path exercised below.
+            object.vmo().set_stream_size(page_size.get()).unwrap();
+            object.handle().uncached_handle().truncate_overwrite_ranges(page_size.get()).unwrap();
+            object.handle().inner.lock().pending_shrink = PendingShrink::ShrinkTo(page_size.get());
+            assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, 2);
 
             // Write one full batch of COW starting from the second page.
             for i in 1..(batch_pages + 1) {
@@ -5730,6 +5860,694 @@ mod tests {
             assert_eq!(handle.get_size(), 4096);
 
             close_file_checked(proxy).await;
+        }
+        fixture.close().await;
+    }
+
+    async fn query_used_bytes(root: &fio::DirectoryProxy) -> u64 {
+        let (status, info) = root.query_filesystem().await.expect("query_filesystem failed");
+        zx::Status::ok(status).expect("query_filesystem status failed");
+        info.expect("filesystem info missing").used_bytes
+    }
+
+    #[fuchsia::test]
+    async fn test_truncate_reclaims_space_immediately() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let page_size = page_size();
+        let (file, object, _stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+        let total_size: u64 = 256 * 1024;
+        let kept_size: u64 = 64 * 1024;
+
+        // 1. Preallocated extents: truncating to 0 frees space without waiting for sync or close.
+        file.allocate(0, total_size, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .unwrap();
+        let after_alloc_used = query_used_bytes(root).await;
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), total_size);
+
+        file.resize(0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), 0);
+        assert!(
+            after_alloc_used - query_used_bytes(root).await >= total_size,
+            "expected resize(0) to immediately reclaim preallocated space"
+        );
+
+        // 2. Synced data extents: partial shrink and truncate-to-0 both reclaim space immediately.
+        let data = vec![0xab; total_size as usize];
+        file::write(&file, &data).await.unwrap();
+        file.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        let after_sync_used = query_used_bytes(root).await;
+
+        file.resize(kept_size).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), kept_size);
+        assert!(
+            after_sync_used - query_used_bytes(root).await >= total_size - kept_size,
+            "expected partial shrink to immediately reclaim truncated extents"
+        );
+
+        file.resize(0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), 0);
+        assert!(
+            after_sync_used - query_used_bytes(root).await >= total_size,
+            "expected resize(0) to immediately reclaim synced extents"
+        );
+
+        // 3. Unflushed dirty writes: shrinking reclaims discarded dirty-page reservations and
+        // updates `dirty_bytes()` immediately.
+        file.seek(fio::SeekOrigin::Start, 0)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .unwrap();
+        file::write(&file, &data).await.unwrap();
+        let after_dirty_used = query_used_bytes(root).await;
+        assert_eq!(object.handle().inner.lock().dirty_pages.reserved, total_size / page_size);
+        assert_eq!(object.handle().dirty_bytes(), total_size);
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), total_size);
+
+        file.resize(kept_size).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        assert_eq!(object.handle().dirty_bytes(), kept_size);
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), kept_size);
+        assert!(
+            after_dirty_used - query_used_bytes(root).await >= total_size - kept_size,
+            "expected partial shrink to immediately reclaim discarded dirty-page reservations"
+        );
+
+        file.resize(0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        assert_eq!(object.handle().dirty_bytes(), 0);
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), 0);
+        assert!(
+            after_dirty_used - query_used_bytes(root).await >= total_size,
+            "expected resize(0) to immediately reclaim all dirty-page reservations"
+        );
+
+        // 4. Unflushed dirty writes on preallocated (overwrite) extents: shrinking reconciles
+        // `dirty_pages.unreserved`, `dirty_bytes()`, `STORAGE_SIZE`, and `used_bytes`.
+        file.allocate(0, total_size, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .unwrap();
+        file.seek(fio::SeekOrigin::Start, 0)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .unwrap();
+        file::write(&file, &data).await.unwrap();
+        let after_overwrite_dirty_used = query_used_bytes(root).await;
+        assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, total_size / page_size);
+        assert_eq!(object.handle().dirty_bytes(), total_size);
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), total_size);
+
+        file.resize(kept_size).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, kept_size / page_size);
+        assert_eq!(object.handle().dirty_bytes(), kept_size);
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), kept_size);
+        assert!(
+            after_overwrite_dirty_used - query_used_bytes(root).await >= total_size - kept_size,
+            "expected partial shrink to immediately reclaim preallocated dirty overwrite extents"
+        );
+
+        file.resize(0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, 0);
+        assert_eq!(object.handle().dirty_bytes(), 0);
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), 0);
+        assert!(
+            after_overwrite_dirty_used - query_used_bytes(root).await >= total_size,
+            "expected resize(0) to immediately reclaim all preallocated dirty overwrite extents"
+        );
+
+        // 5. Synchronous multi-transaction trim inside resize(0): many non-contiguous extents
+        // require multiple trim transactions and must all be freed without another sync.
+        let extent_count: u64 = 256;
+        for i in 0..extent_count {
+            file.allocate(page_size * 2 * i, page_size.get(), fio::AllocateMode::empty())
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+                .unwrap();
+        }
+        file.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        let after_fragmented_used = query_used_bytes(root).await;
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_geq!(attrs.immutable_attributes.storage_size.unwrap(), extent_count * page_size);
+
+        file.resize(0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::STORAGE_SIZE).await;
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), 0);
+        assert!(
+            after_fragmented_used - query_used_bytes(root).await >= extent_count * page_size,
+            "expected resize(0) to run multi-transaction trim synchronously"
+        );
+
+        drop(object);
+        drop(_stream);
+        close_file_checked(file).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_truncate_after_cow_to_overwrite_allocate() {
+        let page_size = page_size();
+        let fixture = TestFixture::new_unencrypted().await;
+        {
+            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+            // Dirty page 2 so `allocate`'s pre-flush runs `collect_flush_batches`, then write
+            // page 0 concurrently after range collection while page 0 is still a hole. `allocate`
+            // then turns `[0..2*page_size]` into `overwrite_ranges` while page 0 remains dirty in
+            // the VMO and tracked as `dirty_pages.reserved == 1`.
+            let prefix = vec![0xaa; 100];
+            stream.write_at(zx::StreamWriteOptions::empty(), page_size * 2, &[0xbb]).unwrap();
+            {
+                let prefix_clone = prefix.clone();
+                let _guard = CALLBACK_AFTER_RANGE_COLLECTION.set(move || {
+                    stream.write_at(zx::StreamWriteOptions::empty(), 0, &prefix_clone).unwrap();
+                });
+                proxy
+                    .allocate(0, page_size * 2, fio::AllocateMode::empty())
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+            }
+            assert_eq!(object.handle().inner.lock().dirty_pages.reserved, 1);
+            assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, 0);
+
+            // Shrinking to 1 page runs dirty-page reconciliation while page 0 is still dirty in the
+            // VMO but now classified as an overwrite page. Reconciliation must keep page 0 tracked
+            // as unreserved while releasing its CoW reservation so the next sync flushes cleanly.
+            proxy.resize(page_size.get()).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.reserved, 0);
+            assert_eq!(object.handle().inner.lock().dirty_pages.unreserved, 1);
+
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 0);
+
+            proxy
+                .seek(fio::SeekOrigin::Start, 0)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+                .unwrap();
+            let contents = file::read(&proxy).await.unwrap();
+            let mut expected = prefix;
+            expected.resize(page_size.get() as usize, 0);
+            assert_eq!(contents, expected);
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_reconcile_dirty_pages_math_and_put_back() {
+        // Exhaustive grid over surviving CoW (`c_1`), surviving Overwrite (`o_1`),
+        // CoW-shifted-to-Overwrite (`s`), truncated CoW/Overwrite (`t_c`, `t_o`), and concurrent
+        // writes (`delta_c`, `delta_o`) with partial or full observation (`seen_c`, `seen_o`).
+        for c_1 in 0..=2u64 {
+            for o_1 in 0..=2u64 {
+                for s in 0..=2u64 {
+                    for t_c in 0..=2u64 {
+                        for t_o in 0..=2u64 {
+                            let marked =
+                                DirtyPages { reserved: c_1 + s + t_c, unreserved: o_1 + t_o };
+                            for delta_c in 0..=2u64 {
+                                for delta_o in 0..=2u64 {
+                                    for seen_c in 0..=delta_c {
+                                        for seen_o in 0..=delta_o {
+                                            let actual = DirtyPages {
+                                                reserved: c_1 + seen_c,
+                                                unreserved: o_1 + s + seen_o,
+                                            };
+                                            let (keep, cleaned) =
+                                                reconcile_dirty_pages(marked, actual);
+                                            assert_eq!(keep.total() + cleaned, marked.total());
+
+                                            let after_reserved = delta_c + keep.reserved;
+                                            let after_total = delta_c + delta_o + keep.total();
+                                            assert_geq!(after_reserved, c_1 + delta_c);
+                                            assert_geq!(
+                                                after_total,
+                                                c_1 + o_1 + s + delta_c + delta_o
+                                            );
+
+                                            if delta_c == 0 && delta_o == 0 {
+                                                assert_eq!(keep.reserved, c_1);
+                                                assert_eq!(keep.unreserved, o_1 + s);
+                                                assert_eq!(cleaned, t_c + t_o);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify exact allocator reservation conservation through `Inner::put_back` when
+        // `delta_c + keep.reserved` crosses a `FLUSH_BATCH_SIZE` boundary, for both
+        // `old_spare == 0` and `old_spare == SPARE_SIZE`.
+        let (fs, volume) = open_filesystem().await;
+        let store_object_id = volume.volume().store().store_object_id();
+        let allocator = fs.allocator();
+        let page_size = page_size();
+        let batch_pages = FLUSH_BATCH_SIZE / page_size;
+        let allocator_reserved = || {
+            allocator.get_owner_bytes_used(store_object_id)
+                - allocator.get_owner_allocated_bytes().get(&store_object_id).copied().unwrap_or(0)
+        };
+
+        for old_spare in [0, SPARE_SIZE] {
+            for keep_reserved in [0, 1, batch_pages - 1, batch_pages, batch_pages + 1] {
+                for headroom in [0, 2] {
+                    let marked_reserved = keep_reserved + headroom;
+                    for delta_c in [0, 1, 2, batch_pages - 1, batch_pages, batch_pages + 1] {
+                        let delta_spares: &[u64] =
+                            if delta_c > 0 { &[0, SPARE_SIZE] } else { &[0] };
+                        for &delta_spare in delta_spares {
+                            let inner = Inner::new(false);
+                            {
+                                let mut guard = inner.lock();
+                                let initial =
+                                    reservation_needed(marked_reserved, page_size) + old_spare;
+                                if initial > 0 {
+                                    let r = allocator
+                                        .clone()
+                                        .reserve(Some(store_object_id), initial)
+                                        .unwrap();
+                                    r.forget();
+                                }
+                                guard.dirty_pages =
+                                    DirtyPages { reserved: marked_reserved, unreserved: 1 };
+                                guard.spare = old_spare;
+                            }
+
+                            let (marked, reservation) =
+                                inner.lock().take(allocator.clone(), store_object_id, page_size);
+                            assert_eq!(allocator_reserved(), reservation.amount());
+
+                            // Simulate `delta_c` concurrent CoW writes arriving after `take()`.
+                            if delta_c > 0 {
+                                let mut guard = inner.lock();
+                                let delta_res =
+                                    reservation_needed(delta_c, page_size) + delta_spare;
+                                let r = allocator
+                                    .clone()
+                                    .reserve(Some(store_object_id), delta_res)
+                                    .unwrap();
+                                r.forget();
+                                guard.dirty_pages.reserved = delta_c;
+                                guard.spare = delta_spare;
+                            }
+
+                            let actual = DirtyPages { reserved: keep_reserved, unreserved: 1 };
+                            let (keep, _cleaned) = reconcile_dirty_pages(marked, actual);
+                            {
+                                let mut guard = inner.lock();
+                                guard.put_back(keep, &reservation, page_size);
+                            }
+                            drop(reservation);
+
+                            {
+                                let mut guard = inner.lock();
+                                assert_eq!(guard.dirty_pages.reserved, delta_c + keep_reserved);
+                                assert_eq!(allocator_reserved(), guard.reservation(page_size));
+                                guard.forget_dirty_pages(
+                                    allocator.clone(),
+                                    store_object_id,
+                                    page_size,
+                                );
+                            }
+                            assert_eq!(allocator_reserved(), 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        fs.close().await.expect("close filesystem failed");
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_reclaim_concurrent_cow_writes_before_range_collection() {
+        let page_size = page_size();
+        let batch_pages = FLUSH_BATCH_SIZE / page_size;
+        let fixture = TestFixture::new().await;
+        {
+            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+            // Dirty `batch_pages + 2` pages so shrinking to `batch_pages` keeps `batch_pages`
+            // pages while concurrent writes add enough CoW pages to cross `FLUSH_BATCH_SIZE`
+            // during `put_back`.
+            for i in 0..(batch_pages + 2) {
+                stream
+                    .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[0x11])
+                    .expect("write_at failed");
+            }
+
+            {
+                let stream2 = stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let _guard = CALLBACK_RECLAIM_BEFORE_RANGE_COLLECTION.set(move || {
+                    for i in batch_pages..(batch_pages + 4) {
+                        stream2
+                            .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[0x22])
+                            .expect("concurrent write_at failed");
+                    }
+                });
+                proxy
+                    .resize(batch_pages * page_size)
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+            }
+
+            let tracked_bytes = object.handle().inner.lock().dirty_pages.total() * page_size;
+            assert_eq!(object.handle().dirty_bytes(), tracked_bytes);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), tracked_bytes);
+            assert_geq!(tracked_bytes, (batch_pages + 4) * page_size);
+
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 0);
+            assert_eq!(object.handle().dirty_bytes(), 0);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), 0);
+
+            let buf = proxy
+                .read_at(1, (batch_pages + 3) * page_size)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+                .unwrap();
+            assert_eq!(buf, vec![0x22]);
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_reclaim_concurrent_writes_after_range_collection() {
+        let page_size = page_size();
+        let fixture = TestFixture::new().await;
+        {
+            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+            for i in 0..4u64 {
+                stream
+                    .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[0x33])
+                    .expect("write_at failed");
+            }
+
+            {
+                let stream2 = stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let _guard = CALLBACK_RECLAIM_AFTER_RANGE_COLLECTION.set(move || {
+                    for i in 1..4u64 {
+                        stream2
+                            .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[0x44])
+                            .expect("concurrent write_at failed");
+                    }
+                });
+                proxy
+                    .resize(page_size.get())
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+            }
+
+            // Surviving page 0 plus the 3 concurrent writes must all remain tracked.
+            let tracked_pages = object.handle().inner.lock().dirty_pages.total();
+            assert_eq!(tracked_pages, 4);
+            assert_eq!(object.handle().dirty_bytes(), tracked_pages * page_size);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), tracked_pages * page_size);
+
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 0);
+            assert_eq!(object.handle().dirty_bytes(), 0);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), 0);
+
+            for i in 1..4u64 {
+                let buf = proxy
+                    .read_at(1, i * page_size)
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+                assert_eq!(buf, vec![0x44]);
+            }
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_reclaim_cow_to_overwrite_shift_with_background_and_sync_flush() {
+        let page_size = page_size();
+        let batch_pages = FLUSH_BATCH_SIZE / page_size;
+        let fixture = TestFixture::new_unencrypted().await;
+        {
+            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+            // Dirty page 2, then concurrently write page 0 during `allocate(0, 2*page_size)` so
+            // page 0 is tracked as `reserved` while its range becomes `overwrite_ranges`.
+            stream
+                .write_at(zx::StreamWriteOptions::empty(), page_size * 2, &[0xbb])
+                .expect("write_at failed");
+            {
+                let stream2 = stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let _guard = CALLBACK_AFTER_RANGE_COLLECTION.set(move || {
+                    stream2
+                        .write_at(zx::StreamWriteOptions::empty(), 0, &[0xaa])
+                        .expect("concurrent write_at failed");
+                });
+                proxy
+                    .allocate(0, page_size * 2, fio::AllocateMode::empty())
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+            }
+
+            // Truncate to 1 page while concurrently writing a full CoW batch past page 0, then
+            // exercise `FlushType::Background` followed by `FlushType::Sync`.
+            {
+                let stream2 = stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let _guard = CALLBACK_RECLAIM_BEFORE_RANGE_COLLECTION.set(move || {
+                    for i in 1..(batch_pages + 2) {
+                        stream2
+                            .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[0xcc])
+                            .expect("concurrent write_at failed");
+                    }
+                });
+                proxy
+                    .resize(page_size.get())
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+            }
+
+            object.handle().flush(FlushType::Background).await.expect("background flush failed");
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 0);
+            assert_eq!(object.handle().dirty_bytes(), 0);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), 0);
+
+            let buf = proxy.read_at(1, 0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(buf, vec![0xaa]);
+            let buf = proxy
+                .read_at(1, (batch_pages + 1) * page_size)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+                .unwrap();
+            assert_eq!(buf, vec![0xcc]);
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_reclaim_non_page_aligned_shrink() {
+        let page_size = page_size();
+        let fixture = TestFixture::new().await;
+        {
+            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+            // 1. Dirty pages: non-page-aligned shrinks retain the partial tail page as dirty and
+            // reclaim discarded full pages immediately.
+            let data = vec![0x5a; (page_size * 3) as usize];
+            stream.write_at(zx::StreamWriteOptions::empty(), 0, &data).expect("write_at failed");
+            // Locking `inner` synchronizes with the pager thread finishing `mark_dirty()` after
+            // `zx_pager_op_range(DIRTY)` unblocks `stream.write_at()`.
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 3);
+            assert_eq!(object.handle().dirty_bytes(), page_size * 3);
+
+            proxy
+                .resize(page_size.get() + 100)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+                .unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 2);
+            assert_eq!(object.handle().dirty_bytes(), page_size * 2);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), page_size * 2);
+
+            proxy.resize(100).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 1);
+            assert_eq!(object.handle().dirty_bytes(), page_size.get());
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), page_size.get());
+
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().dirty_bytes(), 0);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), 0);
+
+            // 2. Clean resident pages: `set_stream_size` zeroes the partial tail and triggers a
+            // re-entrant `mark_dirty` on that tail page while discarding the pages beyond it.
+            stream.write_at(zx::StreamWriteOptions::empty(), 0, &data).expect("write_at failed");
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().dirty_bytes(), 0);
+
+            // Touch pages via read to ensure they are resident and clean before shrinking.
+            for i in 0..3u64 {
+                let probe = proxy
+                    .read_at(1, i * page_size)
+                    .await
+                    .unwrap()
+                    .map_err(zx::Status::err_from_raw)
+                    .unwrap();
+                assert_eq!(probe, vec![0x5a]);
+            }
+
+            proxy
+                .resize(page_size.get() + 100)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+                .unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 1);
+            assert_eq!(object.handle().dirty_bytes(), page_size.get());
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), page_size.get());
+
+            proxy.resize(100).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 1);
+            assert_eq!(object.handle().dirty_bytes(), page_size.get());
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), page_size.get());
+
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 0);
+            assert_eq!(object.handle().dirty_bytes(), 0);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), 0);
+
+            let read_back =
+                proxy.read_at(200, 0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(read_back.len(), 100);
+            assert!(read_back.iter().all(|&b| b == 0x5a));
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_reclaim_concurrent_stress() {
+        let page_size = page_size();
+        let fixture = TestFixture::new_unencrypted().await;
+        {
+            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+            let done = Arc::new(AtomicBool::new(false));
+
+            // Writer thread interleaving `write_at` across pages.
+            let done_writer = done.clone();
+            let stream_writer = stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let writer = std::thread::spawn(move || {
+                let mut state: u64 = 0x1234_5678_9abc_def0;
+                let buf = [0x77u8; 256];
+                while !done_writer.load(Ordering::Relaxed) {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let page = state % 24;
+                    let off_in_page = (state >> 16) % (page_size.get() - buf.len() as u64);
+                    let _ = stream_writer.write_at(
+                        zx::StreamWriteOptions::empty(),
+                        page * page_size + off_in_page,
+                        &buf,
+                    );
+                }
+            });
+
+            // Async task interleaving `allocate`, `resize` (0 / partial / grow), background
+            // flushes, and `sync`.
+            let mut state: u64 = 0xfedc_ba98_7654_3210;
+            for _ in 0..80 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                match state % 6 {
+                    0 => {
+                        let start = ((state >> 8) % 12) * page_size;
+                        let len = (((state >> 16) % 6) + 1) * page_size;
+                        proxy
+                            .allocate(start, len, fio::AllocateMode::empty())
+                            .await
+                            .unwrap()
+                            .map_err(zx::Status::err_from_raw)
+                            .unwrap();
+                    }
+                    1 => {
+                        proxy.resize(0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+                    }
+                    2 | 3 => {
+                        let new_size = (state >> 8) % (page_size * 16);
+                        proxy
+                            .resize(new_size)
+                            .await
+                            .unwrap()
+                            .map_err(zx::Status::err_from_raw)
+                            .unwrap();
+                    }
+                    4 => {
+                        object
+                            .handle()
+                            .flush(FlushType::Background)
+                            .await
+                            .expect("background flush failed");
+                    }
+                    _ => {
+                        proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+                    }
+                }
+            }
+
+            done.store(true, Ordering::Relaxed);
+            fasync::unblock(move || writer.join().expect("writer thread panicked")).await;
+
+            // Two syncs: if a CoW-to-overwrite shift coincided with an over-counted page, the
+            // first sync takes `has_extra_reserved` and the second reconciles any residual count.
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            proxy.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+            assert_eq!(object.handle().inner.lock().dirty_pages.total(), 0);
+            assert_eq!(object.handle().dirty_bytes(), 0);
+            assert_eq!(fixture.volume().volume().pager_dirty_bytes(), 0);
+
+            let store_object_id = fixture.volume().volume().store().store_object_id();
+            let allocator = fixture.fs().allocator();
+            assert_eq!(
+                allocator.get_owner_bytes_used(store_object_id),
+                allocator.get_owner_allocated_bytes().get(&store_object_id).copied().unwrap_or(0)
+            );
+            fsck_volume(&fixture.fs(), store_object_id, None).await.expect("fsck failed");
         }
         fixture.close().await;
     }

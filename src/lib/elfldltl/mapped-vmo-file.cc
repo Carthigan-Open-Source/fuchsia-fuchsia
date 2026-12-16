@@ -11,6 +11,8 @@
 namespace elfldltl {
 
 zx::result<> MappedVmoFile::Init(zx::unowned_vmo vmo, zx::unowned_vmar vmar) {
+  ZX_DEBUG_ASSERT(vmo->is_valid());
+  ZX_DEBUG_ASSERT(vmar->is_valid());
   uint64_t vmo_size;
   zx_status_t status = vmo->get_size(&vmo_size);
   if (status == ZX_OK) {
@@ -34,6 +36,8 @@ zx::result<> MappedVmoFile::Init(zx::unowned_vmo vmo, zx::unowned_vmar vmar) {
 
 zx::result<> MappedVmoFile::InitMutable(zx::unowned_vmo vmo, size_t size, uintptr_t base,
                                         zx::unowned_vmar vmar) {
+  ZX_DEBUG_ASSERT(vmo->is_valid());
+  ZX_DEBUG_ASSERT(vmar->is_valid());
   uintptr_t mapped;
   zx_status_t status = vmar->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, *vmo, 0, size, &mapped);
   if (status == ZX_OK) {

@@ -39,6 +39,8 @@
 #include <lib/zxio/zxio.h>
 #include <zircon/process.h>
 
+#include <atomic>
+
 #endif
 
 namespace {
@@ -76,7 +78,7 @@ class LockThread {
   }
 
 #ifdef __Fuchsia__
-  void registerThreadInfo() { exec_thread_ = zx_thread_self(); }
+  void registerThreadInfo() { exec_thread_.store(zx_thread_self(), std::memory_order_release); }
 
   static constexpr zx_thread_state_t ZX_THREAD_STATE_BOGUS = ((zx_thread_state_t)0x0006u);
   void pollForBlock() {
@@ -84,8 +86,9 @@ class LockThread {
     while (!blocked) {
       zx_info_thread thd_info;
       thd_info.state = ZX_THREAD_STATE_BOGUS;
-      if (exec_thread_ != ZX_HANDLE_INVALID &&
-          ZX_OK == zx_object_get_info(exec_thread_, ZX_INFO_THREAD, &thd_info, sizeof(thd_info),
+      const zx_handle_t exec_thread = exec_thread_.load(std::memory_order_acquire);
+      if (exec_thread != ZX_HANDLE_INVALID &&
+          ZX_OK == zx_object_get_info(exec_thread, ZX_INFO_THREAD, &thd_info, sizeof(thd_info),
                                       nullptr, nullptr) &&
           thd_info.state == ZX_THREAD_STATE_BLOCKED_CHANNEL) {
         blocked = true;
@@ -130,7 +133,7 @@ class LockThread {
   bool exclusive_;
   std::thread lock_thread_;
 #ifdef __Fuchsia__
-  zx_handle_t exec_thread_;
+  std::atomic<zx_handle_t> exec_thread_ = ZX_HANDLE_INVALID;
 #else
   std::string proc_status_;
 #endif

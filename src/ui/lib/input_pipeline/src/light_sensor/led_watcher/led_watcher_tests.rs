@@ -7,7 +7,9 @@ use crate::light_sensor::led_watcher::LedState;
 use crate::light_sensor::test_utils::{
     LED1_NAME, LED2_NAME, SetupData, close_enough, setup_proxies_and_data,
 };
-use fidl_fuchsia_settings::{LightGroup as LightGroupFidl, LightRequest, LightState, LightValue};
+use fidl_fuchsia_settings::{
+    LightGroup as LightGroupFidl, LightState, LightValue, LightWatcherRequest,
+};
 use fidl_fuchsia_ui_brightness::ControlRequest;
 use fuchsia_async as fasync;
 use futures::StreamExt;
@@ -155,7 +157,7 @@ async fn led_watcher_updates_light_groups_on_watch() {
             ..Default::default()
         },
     ];
-    if let LightRequest::WatchLightGroups { responder } = light_request {
+    if let LightWatcherRequest::WatchLightGroups { responder } = light_request {
         responder.send(new_light_groups).expect("should be running");
     } else {
         panic!("Unexpected light call: {:?}", light_request);

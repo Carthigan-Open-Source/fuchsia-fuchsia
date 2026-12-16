@@ -278,7 +278,7 @@ impl Drop for SharedDirectLease {
 pub(crate) struct SharedSourceDevices {
     inner: LockDepMutex<SharedSourceDevicesInner, DirectInputSharedSourceDevicesLock>,
     device_listener_active: AtomicBool,
-    display_size_seq: AtomicU64,
+    display_size_seq: LockGuarded<AtomicU64, SharedSourceDevicesInner>,
 }
 
 impl std::fmt::Debug for SharedSourceDevices {
@@ -298,7 +298,7 @@ impl SharedSourceDevices {
                 ..Default::default()
             }),
             device_listener_active: AtomicBool::new(false),
-            display_size_seq: AtomicU64::new(0),
+            display_size_seq: LockGuarded::new(AtomicU64::new(0)),
         }
     }
 
@@ -399,7 +399,7 @@ impl SharedSourceDevices {
     pub(crate) fn set_display_size(&self, display_size: Option<(i32, i32)>) {
         let mut inner = self.inner.lock();
         inner.display_size = display_size;
-        self.display_size_seq.fetch_add(1, Ordering::Release);
+        self.display_size_seq.write(&inner).fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn display_size(&self) -> Option<(i32, i32)> {

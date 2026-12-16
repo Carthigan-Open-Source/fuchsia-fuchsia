@@ -4,8 +4,10 @@
 
 #include <fidl/fidl.clientsuite/cpp/common_types.h>
 #include <fidl/fidl.clientsuite/cpp/natural_types.h>
+#include <lib/zx/eventpair.h>
 
 #include "src/tests/fidl/dynsuite/channel_util/bytes.h"
+#include "src/tests/fidl/dynsuite/channel_util/channel.h"
 #include "src/tests/fidl/dynsuite/client_suite/harness/harness.h"
 #include "src/tests/fidl/dynsuite/client_suite/harness/ordinals.h"
 
@@ -275,10 +277,8 @@ CLIENT_TEST(14, TwoWayFlexibleSendUnknownMethodResponse) {
   WAIT_UNTIL_CALLBACK_RUN();
 }
 
-// TODO(https://fxbug.dev/42083366): This test is incorrect. The client should tear down
-// because the response message is inconsistent. Once fixed, comment should be:
-// > The client should tear down when it calls a flexible two-way method and
-// > receives an "unknown method" response (with strict dynamic flag).
+// The client should tear down when it calls a flexible two-way method and
+// receives an "unknown method" response (with strict dynamic flag).
 CLIENT_TEST(15, TwoWayFlexibleSendMismatchedStrictnessUnknownMethodResponse) {
   Bytes expected_request = Header{
       .txid = kTxidNotKnown,
@@ -294,7 +294,9 @@ CLIENT_TEST(15, TwoWayFlexibleSendMismatchedStrictnessUnknownMethodResponse) {
     MarkCallbackRun();
     ASSERT_TRUE(result.is_ok()) << result.error_value();
     ASSERT_TRUE(result.value().fidl_error().has_value());
-    ASSERT_EQ(result.value().fidl_error().value(), fidl_clientsuite::FidlErrorKind::kUnknownMethod);
+    auto err = result.value().fidl_error().value();
+    EXPECT_TRUE(err == fidl_clientsuite::FidlErrorKind::kDecodingError ||
+                err == fidl_clientsuite::FidlErrorKind::kUnexpectedMessage);
   });
   ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
   ASSERT_NE(response.txid(), 0u);
@@ -449,10 +451,8 @@ CLIENT_TEST(21, TwoWayFlexibleErrorSyntaxSendUnknownMethodResponse) {
   WAIT_UNTIL_CALLBACK_RUN();
 }
 
-// TODO(https://fxbug.dev/42083366): This test is incorrect. The client should tear down
-// because the response message is inconsistent. Once fixed, comment should be:
-// > The client should tear down when it calls a flexible fallible two-way method
-// > and receives an "unknown method" response (with strict dynamic flag).
+// The client should tear down when it calls a flexible fallible two-way method
+// and receives an "unknown method" response (with strict dynamic flag).
 CLIENT_TEST(22, TwoWayFlexibleErrorSyntaxSendMismatchedStrictnessUnknownMethodResponse) {
   Bytes expected_request = Header{
       .txid = kTxidNotKnown,
@@ -468,7 +468,9 @@ CLIENT_TEST(22, TwoWayFlexibleErrorSyntaxSendMismatchedStrictnessUnknownMethodRe
     MarkCallbackRun();
     ASSERT_TRUE(result.is_ok()) << result.error_value();
     ASSERT_TRUE(result.value().fidl_error().has_value());
-    ASSERT_EQ(result.value().fidl_error().value(), fidl_clientsuite::FidlErrorKind::kUnknownMethod);
+    auto err = result.value().fidl_error().value();
+    EXPECT_TRUE(err == fidl_clientsuite::FidlErrorKind::kDecodingError ||
+                err == fidl_clientsuite::FidlErrorKind::kUnexpectedMessage);
   });
   ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
   ASSERT_NE(response.txid(), 0u);
@@ -779,6 +781,295 @@ CLIENT_TEST(37, UnknownFlexibleServerInitiatedTwoWay) {
   // when they receive an unsupported unknown event, but many of them don't
   // actually.
   // ASSERT_TRUE(server_end().is_signal_present(ZX_CHANNEL_PEER_CLOSED));
+}
+
+// The client should call a flexible two-way method and accept a success response even when the
+// response carries the strict dynamic flag (mismatched strictness).
+CLIENT_TEST(142, TwoWayFlexibleSendMismatchedStrictnessSuccessResponse) {
+  Bytes expected_request = Header{
+      .txid = kTxidNotKnown,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_OpenTarget_FlexibleTwoWay,
+  };
+  Bytes response = {
+      Header{.txid = kTxidNotKnown, .ordinal = kOrdinal_OpenTarget_FlexibleTwoWay},
+      union_ordinal(kResultUnionSuccess),
+      inline_envelope({0x00}),
+  };
+  runner()->CallFlexibleTwoWay({{.target = TakeOpenClient()}}).ThenExactlyOnce([&](auto result) {
+    MarkCallbackRun();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_TRUE(result.value().success().has_value());
+  });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should call a flexible fallible two-way method and accept a domain error response
+// even when the response carries the strict dynamic flag (mismatched strictness).
+CLIENT_TEST(143, TwoWayFlexibleErrorSyntaxSendMismatchedStrictnessErrorResponse) {
+  constexpr int32_t kError = 1456681;
+  Bytes expected_request = Header{
+      .txid = kTxidNotKnown,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_OpenTarget_FlexibleTwoWayErr,
+  };
+  Bytes response = {
+      Header{.txid = kTxidNotKnown, .ordinal = kOrdinal_OpenTarget_FlexibleTwoWayErr},
+      union_ordinal(kResultUnionDomainError),
+      inline_envelope(int32(kError)),
+  };
+  runner()->CallFlexibleTwoWayErr({{.target = TakeOpenClient()}}).ThenExactlyOnce([&](auto result) {
+    MarkCallbackRun();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_TRUE(result.value().application_error().has_value());
+    EXPECT_EQ(result.value().application_error().value(), kError);
+  });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should reject a flexible two-way result union with invalid ordinal 0.
+CLIENT_TEST(144, TwoWayFlexibleSendInvalidResultUnionOrdinalZero) {
+  Header header = {
+      .txid = kTxidNotKnown,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_OpenTarget_FlexibleTwoWay,
+  };
+  Bytes expected_request = header;
+  Bytes response = {header, union_ordinal(0), inline_envelope({0x00})};
+  runner()->CallFlexibleTwoWay({{.target = TakeOpenClient()}}).ThenExactlyOnce([&](auto result) {
+    MarkCallbackRun();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_TRUE(result.value().fidl_error().has_value());
+    EXPECT_EQ(result.value().fidl_error().value(), fidl_clientsuite::FidlErrorKind::kDecodingError);
+  });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should reject a flexible two-way result union with out-of-range ordinal 4.
+CLIENT_TEST(145, TwoWayFlexibleSendInvalidResultUnionOrdinalFour) {
+  Header header = {
+      .txid = kTxidNotKnown,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_OpenTarget_FlexibleTwoWay,
+  };
+  Bytes expected_request = header;
+  Bytes response = {header, union_ordinal(4), inline_envelope({0x00})};
+  runner()->CallFlexibleTwoWay({{.target = TakeOpenClient()}}).ThenExactlyOnce([&](auto result) {
+    MarkCallbackRun();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_TRUE(result.value().fidl_error().has_value());
+    EXPECT_EQ(result.value().fidl_error().value(), fidl_clientsuite::FidlErrorKind::kDecodingError);
+  });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should reject a flexible two-way framework_err response with value 0 (not
+// ZX_ERR_NOT_SUPPORTED).
+CLIENT_TEST(146, TwoWayFlexibleSendZeroFrameworkErr) {
+  Header header = {
+      .txid = kTxidNotKnown,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_OpenTarget_FlexibleTwoWay,
+  };
+  Bytes expected_request = header;
+  Bytes response = {header, union_ordinal(kResultUnionFrameworkError), inline_envelope(int32(0))};
+  runner()->CallFlexibleTwoWay({{.target = TakeOpenClient()}}).ThenExactlyOnce([&](auto result) {
+    MarkCallbackRun();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_TRUE(result.value().fidl_error().has_value());
+    EXPECT_EQ(result.value().fidl_error().value(), fidl_clientsuite::FidlErrorKind::kDecodingError);
+  });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The open client should accept an unknown flexible event carrying arbitrary payload bytes and
+// handles, and must close those handles.
+CLIENT_TEST(147, UnknownFlexibleEventWithPayloadAndHandlesOpenProtocol) {
+  zx::eventpair ep1, ep2;
+  ASSERT_OK(zx::eventpair::create(0, &ep1, &ep2));
+
+  auto reporter = ReceiveOpenEvents();
+  ASSERT_NE(reporter, nullptr);
+  Message event = {
+      Bytes{
+          Header{
+              .txid = kOneWayTxid,
+              .dynamic_flags = kDynamicFlagsFlexible,
+              .ordinal = kOrdinalFakeUnknownMethod,
+          },
+          handle_present(),
+          padding(4),
+          uint64(0x1122334455667788),
+      },
+      Handles{{.handle = ep1.release(), .type = ZX_OBJ_TYPE_EVENTPAIR}},
+  };
+  ASSERT_OK(server_end().write(event));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto reporter_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(reporter_event.unknown_event().has_value());
+  EXPECT_EQ(reporter_event.unknown_event().value(),
+            fidl_clientsuite::UnknownEvent(kOrdinalFakeUnknownMethod));
+  ASSERT_OK(ep2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
+
+  // Send a follow-up event to deterministically verify the client kept the channel open.
+  Bytes follow_up = Header{.txid = kOneWayTxid, .ordinal = kOrdinal_OpenTarget_StrictEvent};
+  ASSERT_OK(server_end().write(follow_up));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto follow_up_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(follow_up_event.strict_event().has_value());
+}
+
+// The closed client should tear down when it receives an unsolicited strict message with nonzero
+// txid and an unknown ordinal.
+CLIENT_TEST(148, UnknownStrictServerInitiatedTwoWayClosedProtocol) {
+  Bytes bytes = Header{.txid = kTwoWayTxid, .ordinal = kOrdinalFakeUnknownMethod};
+  auto reporter = ReceiveClosedEvents();
+  ASSERT_NE(reporter, nullptr);
+  ASSERT_OK(server_end().write(bytes));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto reporter_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(reporter_event.fidl_error().has_value());
+  EXPECT_EQ(reporter_event.fidl_error().value(),
+            fidl_clientsuite::FidlErrorKind::kUnexpectedMessage);
+}
+
+// The ajar client should tear down when it receives an unsolicited flexible message with nonzero
+// txid and an unknown ordinal.
+CLIENT_TEST(149, UnknownFlexibleServerInitiatedTwoWayAjarProtocol) {
+  Bytes bytes = Header{
+      .txid = kTwoWayTxid,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinalFakeUnknownMethod,
+  };
+  auto reporter = ReceiveAjarEvents();
+  ASSERT_NE(reporter, nullptr);
+  ASSERT_OK(server_end().write(bytes));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto reporter_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(reporter_event.fidl_error().has_value());
+  EXPECT_EQ(reporter_event.fidl_error().value(),
+            fidl_clientsuite::FidlErrorKind::kUnexpectedMessage);
+}
+
+// The client should call a strict fallible two-way method with non-empty success payload and
+// receive an application error response.
+CLIENT_TEST(150, TwoWayStrictErrorSyntaxNonEmptyPayloadErrorResponse) {
+  constexpr int32_t kError = 394966;
+  Header header = {.txid = kTxidNotKnown, .ordinal = kOrdinal_OpenTarget_StrictTwoWayFieldsErr};
+  Bytes expected_request = header;
+  Bytes response = {header, union_ordinal(kResultUnionDomainError), inline_envelope(int32(kError))};
+  runner()
+      ->CallStrictTwoWayFieldsErr({{.target = TakeOpenClient()}})
+      .ThenExactlyOnce([&](auto result) {
+        MarkCallbackRun();
+        ASSERT_TRUE(result.is_ok()) << result.error_value();
+        ASSERT_TRUE(result.value().application_error().has_value());
+        EXPECT_EQ(result.value().application_error().value(), kError);
+      });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should call a flexible fallible two-way method with non-empty success payload and
+// receive an application error response.
+CLIENT_TEST(151, TwoWayFlexibleErrorSyntaxNonEmptyPayloadErrorResponse) {
+  constexpr int32_t kError = 670705;
+  Header header = {
+      .txid = kTxidNotKnown,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_OpenTarget_FlexibleTwoWayFieldsErr,
+  };
+  Bytes expected_request = header;
+  Bytes response = {header, union_ordinal(kResultUnionDomainError), inline_envelope(int32(kError))};
+  runner()
+      ->CallFlexibleTwoWayFieldsErr({{.target = TakeOpenClient()}})
+      .ThenExactlyOnce([&](auto result) {
+        MarkCallbackRun();
+        ASSERT_TRUE(result.is_ok()) << result.error_value();
+        ASSERT_TRUE(result.value().application_error().has_value());
+        EXPECT_EQ(result.value().application_error().value(), kError);
+      });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(expected_request, &response.txid()));
+  ASSERT_NE(response.txid(), 0u);
+  ASSERT_OK(server_end().write(response));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should call a known strict two-way method on an ajar protocol.
+CLIENT_TEST(152, AjarTargetKnownStrictTwoWay) {
+  Bytes bytes = Header{.txid = kTxidNotKnown, .ordinal = kOrdinal_AjarTarget_StrictTwoWay};
+  runner()->CallAjarStrictTwoWay({{.target = TakeAjarClient()}}).ThenExactlyOnce([&](auto result) {
+    MarkCallbackRun();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_TRUE(result.value().success().has_value());
+  });
+  ASSERT_OK(server_end().read_and_check_unknown_txid(bytes, &bytes.txid()));
+  ASSERT_NE(bytes.txid(), 0u);
+  ASSERT_OK(server_end().write(bytes));
+  WAIT_UNTIL_CALLBACK_RUN();
+}
+
+// The client should receive a known strict event on an ajar protocol.
+CLIENT_TEST(153, AjarTargetReceiveStrictEvent) {
+  Bytes event = Header{.txid = kOneWayTxid, .ordinal = kOrdinal_AjarTarget_StrictEvent};
+  auto reporter = ReceiveAjarEvents();
+  ASSERT_NE(reporter, nullptr);
+  ASSERT_OK(server_end().write(event));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto reporter_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(reporter_event.strict_event().has_value());
+
+  // Send a follow-up event to deterministically verify the client kept the channel open.
+  ASSERT_OK(server_end().write(event));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto follow_up_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(follow_up_event.strict_event().has_value());
+}
+
+// The client should receive a known flexible event on an ajar protocol.
+CLIENT_TEST(154, AjarTargetReceiveFlexibleEvent) {
+  Bytes event = Header{
+      .txid = kOneWayTxid,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_AjarTarget_FlexibleEvent,
+  };
+  auto reporter = ReceiveAjarEvents();
+  ASSERT_NE(reporter, nullptr);
+  ASSERT_OK(server_end().write(event));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto reporter_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(reporter_event.flexible_event().has_value());
+
+  // Send a follow-up event to deterministically verify the client kept the channel open.
+  ASSERT_OK(server_end().write(event));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto follow_up_event = reporter->TakeNextEvent();
+  ASSERT_TRUE(follow_up_event.flexible_event().has_value());
 }
 
 }  // namespace

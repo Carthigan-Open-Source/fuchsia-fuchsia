@@ -569,6 +569,7 @@ pub enum EstablishRsnaFailureReason {
     StartSupplicantFailed,
     RsnaResponseTimeout(wlan_rsn::Error),
     RsnaCompletionTimeout(wlan_rsn::Error),
+    ExceededMaxReassociations,
     InternalError,
 }
 

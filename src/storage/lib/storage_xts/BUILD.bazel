@@ -11,6 +11,9 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 package(default_applicable_licenses = ["//:license"])
 
 # Default optimizations are for size, but that has a noticeable impact on speed.
+# Do not add `//build/config/lto:lto-if-compatible`: passing `-Clto=fat` to an rlib with
+# `-Ccodegen-units=16` disables rustc's `thin-local` LTO in non-LTO builds (e.g. balanced),
+# while LTO-enabled binaries already consume embedded bitcode from rlibs at link time.
 # TODO(https://fxbug.dev/566966051): Switch to disable_build_flags once Rust
 # targets support it.
 # @bazel2gn:raw_attribute:if (!is_debug) { configs -= [ "//build/config:default_optimize" ] }
@@ -19,7 +22,6 @@ rustc_library(
     srcs = ["src/lib.rs"],
     build_flags = [] if is_debug else [
         "//build/config:optimize_speed",
-        "//build/config/lto:lto-if-compatible",
     ],
     edition = "2024",
     visibility = [
@@ -44,7 +46,6 @@ rustc_test(
     name = "storage_xts_test",
     build_flags = [] if is_debug else [
         "//build/config:optimize_speed",
-        "//build/config/lto:lto-if-compatible",
     ],
     crate = ":storage_xts",
     tags = ["manual"],

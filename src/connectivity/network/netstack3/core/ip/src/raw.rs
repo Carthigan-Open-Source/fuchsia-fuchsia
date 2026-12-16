@@ -682,6 +682,11 @@ pub trait RawIpSocketMapContext<I: IpExt + FilterIpExt, BT: RawIpSocketsBindings
 /// A type that provides the raw IP socket functionality required by core.
 pub trait RawIpSocketHandler<I: IpExt, BC>: DeviceIdContext<AnyDevice> {
     /// Deliver a received IP packet to all appropriate raw IP sockets.
+    // TODO(https://fxbug.dev/597086655): Investigate splitting GRO-coalesced
+    // UDP packets for raw IP (and packet) sockets. Linux also delivers them
+    // unsplit, but only runs UDP GRO when opted in (`UDP_GRO` /
+    // `NETIF_F_GRO_UDP_FWD` / `NETIF_F_GRO_FRAGLIST`), whereas Netstack3 runs
+    // it unconditionally when enabled.
     fn deliver_packet_to_raw_ip_sockets<B: SplitByteSlice>(
         &mut self,
         bindings_ctx: &mut BC,

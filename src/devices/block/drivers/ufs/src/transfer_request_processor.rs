@@ -35,13 +35,14 @@
 
 pub use crate::inspect::{BlockIoOp, BlockIoStats};
 
+use crate::UfsError;
 use crate::constants::{
     ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DRAIN_POLL_INTERVAL, DWORD_ALIGN_MASK,
     INLINE_DATA_OFFSET, INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT,
-    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY,
-    SDB_SLOTS, SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM,
-    SENSE_FILEMARK, SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI,
-    SENSE_RESPONSE_CODE_MASK, SMALL_TRANSFER_PAGES,
+    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
+    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
+    SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
+    SMALL_TRANSFER_PAGES,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
@@ -55,17 +56,16 @@ use crate::registers::{
     UtrListBaseAddressReg, UtrListBaseAddressUpperReg, UtrListDoorBellReg, UtrListRunStopReg,
 };
 use crate::request_list::{
-    self, DataDirection, OverallCommandStatus, RequestList, RequestSlot, SlotCacheOp,
-    SlotCompletion, SlotState, TransferRequestDescriptor,
+    self, DataDirection, InlineCryptoConfig, OverallCommandStatus, RequestList, RequestSlot,
+    SlotCacheOp, SlotCompletion, SlotState, TransferRequestDescriptor,
 };
 use crate::scsi::{self, InquiryData, ScsiOpcode, ScsiStatus, SenseKey};
 use crate::transfer::{self, CommandDescriptorLayout, PrdtEntry};
 use crate::upiu::{
     CommandUpiu, NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode,
 };
-use crate::{UfsError, uic};
 use block_server::RequestId;
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_sync::{Condvar, Mutex, MutexGuard};
 use futures::channel::oneshot;
 use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
@@ -152,6 +152,7 @@ pub struct DataTransfer<'a> {
     length: u32,
     logical_bytes: u64,
     direction: TransferDirection,
+    crypto: Option<InlineCryptoConfig>,
 }
 
 impl DataTransfer<'static> {
@@ -162,6 +163,7 @@ impl DataTransfer<'static> {
             length: u32::try_from(len).expect("inline read length exceeds u32::MAX"),
             logical_bytes: len as u64,
             direction: TransferDirection::Read,
+            crypto: None,
         }
     }
 
@@ -172,6 +174,7 @@ impl DataTransfer<'static> {
             length,
             logical_bytes: u64::from(length),
             direction: TransferDirection::Read,
+            crypto: None,
         }
     }
 
@@ -182,6 +185,7 @@ impl DataTransfer<'static> {
             length,
             logical_bytes: u64::from(length),
             direction: TransferDirection::Write,
+            crypto: None,
         }
     }
 }
@@ -194,11 +198,18 @@ impl<'a> DataTransfer<'a> {
             length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
             logical_bytes: bytes.len() as u64,
             direction: TransferDirection::Write,
+            crypto: None,
         }
     }
 
     pub fn inline_unmap(bytes: &'a [u8], unmapped_bytes: u64) -> Self {
         Self { logical_bytes: unmapped_bytes, ..Self::inline_write(bytes) }
+    }
+
+    /// Enables inline encryption for this transfer using `crypto`.
+    pub fn with_crypto(mut self, crypto: InlineCryptoConfig) -> Self {
+        self.crypto = Some(crypto);
+        self
     }
 
     fn pin_range(&self, page_size: u64) -> Result<(u64, u64), UfsError> {
@@ -440,8 +451,8 @@ pub struct ClientTransactionGuard<'a, M: Mmio> {
 
 impl<M: Mmio> Drop for ClientTransactionGuard<'_, M> {
     fn drop(&mut self) {
-        // Decrement `active_client_transactions` before waking `drain_waker` so a woken
-        // `wait_for_inflight_drain()` observes the updated count.
+        // Decrement `active_client_transactions` before waking `drain_waker` so a woken drain
+        // observes the updated count.
         drop(self.count.take());
         self.processor.drain_waker.wake();
     }
@@ -533,6 +544,11 @@ impl<M: Mmio> Requests<'_, M> {
         self.list.power()
     }
 
+    /// Fails with `IoError` once submissions are closed or the request list is stopped.
+    pub fn check_open(&self) -> Result<(), UfsError> {
+        self.list.check_open()
+    }
+
     /// Returns whether every slot is free and no client transaction or slot waiter is live.
     ///
     /// A timed-out admin slot counts as busy, so runtime low-power transitions wait for its late
@@ -620,6 +636,7 @@ struct PreparedTransfer<'p, 'a> {
     prdt: &'p [PrdtEntry],
     inline_data: Option<InlineTransfer<'a>>,
     direction: DataDirection,
+    crypto: Option<InlineCryptoConfig>,
 }
 
 /// Submits UTP transfer requests and processes their completions.
@@ -661,8 +678,12 @@ pub struct TransferRequestProcessor<M: Mmio> {
     activity_generation: AtomicU64,
     /// Wakes [`Self::wait_for_activity_change`] when `activity_generation` advances.
     activity_waker: AtomicWaker,
-    /// Wakes [`Self::wait_for_inflight_drain`] on slot completions, client transaction drops, and
-    /// [`Self::request_stop`].
+    /// Wakes [`Self::wait_for_inflight_drain`] and [`Self::drain_inflight`] on slot completions,
+    /// client transaction drops, and [`Self::request_stop`].
+    ///
+    /// Holds a single waker. The system suspend drain and the driver stop drain never overlap
+    /// because each runs with the `PowerGuard` held, and a drain that loses its registration
+    /// still re-checks every [`DRAIN_POLL_INTERVAL`].
     drain_waker: AtomicWaker,
     /// Set by driver teardown so [`Self::wait_for_inflight_drain`] abandons an unbounded suspend
     /// drain and hands control back to `stop()`'s bounded drain and `quiesce()`.
@@ -891,15 +912,24 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Waits up to `timeout` for all live transfer slots and multi-command client transactions to
     /// finish (ignoring a timed-out admin slot; see [`Requests::has_inflight_work`]).
     pub async fn drain_inflight(&self, timeout: zx::MonotonicDuration) -> Result<(), UfsError> {
-        let res = uic::poll_until_with_interval(timeout, REGISTER_POLL_INTERVAL, || {
+        let deadline = fasync::MonotonicInstant::now().into_zx() + timeout;
+        loop {
             let _ = self.process_slots(ALL_SLOTS_MASK);
-            (!self.requests().has_inflight_work()).then_some(())
-        })
-        .await;
-        if res.is_err() {
-            let _ = self.process_slots(ALL_SLOTS_MASK);
+            if !self.requests().has_inflight_work() {
+                return Ok(());
+            }
+            let now = fasync::MonotonicInstant::now().into_zx();
+            if now >= deadline {
+                return Err(UfsError::Timeout);
+            }
+            let next_poll = (now + DRAIN_POLL_INTERVAL).min(deadline);
+            poll_fn(|cx| {
+                self.drain_waker.register(cx.waker());
+                if !self.requests().has_inflight_work() { Poll::Ready(()) } else { Poll::Pending }
+            })
+            .on_timeout(next_poll, || ())
+            .await;
         }
-        res
     }
 
     /// Marks driver teardown in progress so [`Self::wait_for_inflight_drain`] stops waiting.
@@ -951,18 +981,16 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 );
                 next_warn = now + COMMAND_TIMEOUT;
             }
-            let woken = poll_fn(|cx| {
+            poll_fn(|cx| {
                 self.drain_waker.register(cx.waker());
                 if self.is_stop_requested() || !self.requests().has_inflight_work() {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
                 }
-            });
-            select_biased! {
-                () = woken.fuse() => {}
-                () = fasync::Timer::new(DRAIN_POLL_INTERVAL).fuse() => {}
-            }
+            })
+            .on_timeout(DRAIN_POLL_INTERVAL, || ())
+            .await;
         }
     }
 
@@ -1149,10 +1177,13 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         .await
     }
 
-    async fn begin_transaction(
+    /// Waits until client IO admission is open, parking on `blocked_on_admission` while closed,
+    /// then runs `on_admitted` under the same `request_list` lock.
+    async fn wait_for_admission_with<R>(
         &self,
         fail_on_system_suspend: bool,
-    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
+        mut on_admitted: impl FnMut(&RequestList) -> R,
+    ) -> Result<R, zx::Status> {
         let mut waiting: Option<CountGuard<'_>> = None;
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
@@ -1161,9 +1192,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             let power = list.power();
             if power.allows_client_io() {
-                let count = Some(CountGuard::new(&self.active_client_transactions));
-                self.on_activity_start(&list);
-                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, count }));
+                return Poll::Ready(Ok(on_admitted(&list)));
             }
             if fail_on_system_suspend && power.is_system_suspended() {
                 return Poll::Ready(Err(zx::Status::UNAVAILABLE));
@@ -1173,6 +1202,26 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             list.register_admission_waker(cx.waker());
             Poll::Pending
+        })
+        .await
+    }
+
+    /// Waits for client IO admission to open, requesting a wake if needed.
+    ///
+    /// Unlike [`Self::begin_client_transaction`], takes no [`ClientTransactionGuard`] so callers
+    /// can lock `PowerControl` without deadlocking suspend.
+    pub async fn wait_for_io_admission(&self) -> Result<(), UfsError> {
+        self.wait_for_admission_with(false, |_| ()).await.map_err(|_| UfsError::IoError)
+    }
+
+    async fn begin_transaction(
+        &self,
+        fail_on_system_suspend: bool,
+    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
+        self.wait_for_admission_with(fail_on_system_suspend, |list| {
+            let count = Some(CountGuard::new(&self.active_client_transactions));
+            self.on_activity_start(list);
+            ClientTransactionGuard { processor: self, count }
         })
         .await
     }
@@ -1239,6 +1288,17 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) -> Result<Option<(u64, u64)>, UfsError> {
         match &transfer.buffer {
             TransferBuffer::Vmo(_) => {
+                if let Some(crypto) = transfer.crypto {
+                    if !self.controller.is_crypto_enabled() {
+                        return Err(UfsError::NotSupported);
+                    }
+                    // Check only the slot index range here; `schedule_slot_locked` checks
+                    // `is_crypto_slot_configured` after admission reopens because `PowerDown`
+                    // clears active slots until resume restores them.
+                    if usize::from(crypto.slot) >= self.controller.crypto_slot_count() {
+                        return Err(UfsError::InvalidParameter);
+                    }
+                }
                 if (transfer.offset & DWORD_ALIGN_MASK) != 0
                     || (u64::from(transfer.length) & DWORD_ALIGN_MASK) != 0
                 {
@@ -1251,7 +1311,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 Ok(Some((offset, length)))
             }
             TransferBuffer::Inline(bytes) => {
-                if bytes.is_empty()
+                if transfer.crypto.is_some()
+                    || bytes.is_empty()
                     || bytes.len() > INLINE_DATA_SIZE
                     || !bytes.len().is_multiple_of(4)
                 {
@@ -1260,7 +1321,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 Ok(None)
             }
             TransferBuffer::InlineRead(len) => {
-                if *len == 0 || *len > INLINE_DATA_SIZE || !len.is_multiple_of(4) {
+                if transfer.crypto.is_some()
+                    || *len == 0
+                    || *len > INLINE_DATA_SIZE
+                    || !len.is_multiple_of(4)
+                {
                     return Err(UfsError::InvalidParameter);
                 }
                 Ok(None)
@@ -1277,6 +1342,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) -> Result<R, UfsError> {
         let page_size = self.page_size;
         let pin_range = transfer.as_ref().map(|t| self.validate_transfer(t)).transpose()?.flatten();
+        let crypto = transfer.as_ref().and_then(|t| t.crypto);
         let inline_data = match &transfer {
             Some(DataTransfer { buffer: TransferBuffer::Inline(bytes), .. }) => {
                 Some(InlineTransfer::Write(*bytes))
@@ -1370,6 +1436,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             prdt: &prdt_table[..prdt_count],
             inline_data,
             direction,
+            crypto,
         };
         let result = f(&mut prepared);
         // SAFETY: Any PMT still in `prepared.pmt` was not stored in a scheduled slot.
@@ -1394,6 +1461,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         cache_intent: CacheIntent,
     ) -> Result<(), UfsError> {
         if request.len() != layout.request_length() {
+            return Err(UfsError::InvalidParameter);
+        }
+        if let Some(crypto) = prepared.crypto
+            && (usize::from(crypto.slot) >= self.controller.crypto_slot_count()
+                || !self.controller.is_crypto_slot_configured(crypto.slot))
+        {
             return Err(UfsError::InvalidParameter);
         }
         list.check_open()?;
@@ -1453,6 +1526,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             if prdt_len == 0 { 0 } else { dwords(layout.prdt_offset()) },
             prdt_len,
         );
+        if let Some(crypto) = prepared.crypto {
+            descriptor.set_crypto(crypto);
+        }
 
         io_buffer
             .write_struct(slot as usize * size_of::<TransferRequestDescriptor>(), &descriptor)
@@ -4484,7 +4560,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         });
-        assert_eq!(processor.drain_inflight(zx::MonotonicDuration::from_seconds(1)).await, Ok(()));
+        assert_eq!(processor.drain_inflight(COMMAND_TIMEOUT).await, Ok(()));
         hardware.join().unwrap();
         assert_eq!(processor.busy_slot_count(), 0);
         assert_eq!(delivered(&mut inflight_rx), Ok(()));
@@ -5263,21 +5339,22 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_nop_out_uses_nop_out_timeout_and_logs_actual_timeout() {
+    fn test_nop_out_uses_nop_out_timeout_and_logs_actual_timeout() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+
         let (mmio_vmo, processor) = create_test_processor();
         let _utp = fake_utp(&mmio_vmo, &processor);
         assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
 
-        let timeout_task = {
-            let processor = Arc::clone(&processor);
-            fasync::Task::local(async move { processor.run_io_timeout_task().await })
-        };
+        let mut timeout_task = pin!(processor.run_io_timeout_task());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
 
         let before = zx::MonotonicInstant::get();
-        let mut nop = Box::pin(processor.send_nop_out());
-        assert!(poll!(nop.as_mut()).is_pending());
+        let mut nop = pin!(processor.send_nop_out());
+        assert!(exec.run_until_stalled(&mut nop).is_pending());
         let after = zx::MonotonicInstant::get();
-        {
+        let deadline = {
             let list = processor.request_list.lock();
             let slot = list.slot(ADMIN_SLOT).unwrap();
             assert_eq!(slot.timeout, NOP_OUT_TIMEOUT);
@@ -5286,23 +5363,33 @@ mod tests {
                 deadline >= before + NOP_OUT_TIMEOUT && deadline <= after + NOP_OUT_TIMEOUT,
                 "NOP OUT deadline out of expected range"
             );
-        }
-
-        assert_eq!(nop.await, Err(UfsError::Timeout));
-        let elapsed = zx::MonotonicInstant::get() - before;
-        assert!(
-            elapsed >= NOP_OUT_TIMEOUT - zx::MonotonicDuration::from_millis(10)
-                && elapsed < COMMAND_TIMEOUT / 2,
-            "expected NOP_OUT_TIMEOUT ({} ms), got {} ms",
-            NOP_OUT_TIMEOUT.into_millis(),
-            elapsed.into_millis()
+            deadline
+        };
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+        assert_eq!(
+            fasync::TestExecutor::next_timer(),
+            Some(fasync::MonotonicInstant::from_zx(deadline))
         );
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(
+            deadline - zx::MonotonicDuration::from_millis(1),
+        ));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+        assert!(exec.run_until_stalled(&mut nop).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(deadline));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+        assert_eq!(exec.run_until_stalled(&mut nop), Poll::Ready(Err(UfsError::Timeout)));
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
 
         let power = test_power(&processor);
-        let mut guard = power.lock().await;
-        assert_eq!(guard.quiesce().await, Ok(()));
-        timeout_task.await;
+        let Poll::Ready(mut guard) = exec.run_until_stalled(&mut pin!(power.lock())) else {
+            panic!("uncontended PowerControl::lock must complete immediately");
+        };
+        assert_eq!(exec.run_until_stalled(&mut pin!(guard.quiesce())), Poll::Ready(Ok(())));
+        assert_eq!(exec.run_until_stalled(&mut timeout_task), Poll::Ready(()));
     }
 
     #[fuchsia::test]
@@ -5392,11 +5479,13 @@ mod tests {
 
         // 3. Missed completion interrupt is caught by the `DRAIN_POLL_INTERVAL` fallback timer.
         let mut rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
         let mut drain = pin!(processor.wait_for_inflight_drain());
         assert!(exec.run_until_stalled(&mut drain).is_pending());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + DRAIN_POLL_INTERVAL.into()));
         utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         assert!(exec.run_until_stalled(&mut drain).is_pending());
-        exec.set_fake_time(fasync::MonotonicInstant::now() + DRAIN_POLL_INTERVAL.into());
+        exec.set_fake_time(start + DRAIN_POLL_INTERVAL.into());
         assert!(exec.wake_expired_timers());
         assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
         assert_eq!(delivered(&mut rx), Ok(()));
@@ -5407,6 +5496,69 @@ mod tests {
         assert!(exec.run_until_stalled(&mut drain).is_pending());
         processor.request_stop();
         assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Err(UfsError::IoError)));
+    }
+
+    #[fuchsia::test]
+    fn test_drain_inflight_wakes_without_timer_and_bounds_timeout() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        // 1. Normal slot completion wakes drain immediately with no timer advance.
+        let mut rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.drain_inflight(COMMAND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 2. Dropping a `ClientTransactionGuard` wakes drain immediately with no timer advance.
+        let Poll::Ready(Ok(txn)) =
+            exec.run_until_stalled(&mut pin!(processor.begin_client_transaction()))
+        else {
+            panic!("begin_client_transaction should succeed when idle");
+        };
+        let mut drain = pin!(processor.drain_inflight(COMMAND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        drop(txn);
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 3. Missed completion interrupt is caught by the `DRAIN_POLL_INTERVAL` fallback timer.
+        let mut rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
+        let mut drain = pin!(processor.drain_inflight(COMMAND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + DRAIN_POLL_INTERVAL.into()));
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        exec.set_fake_time(start + DRAIN_POLL_INTERVAL.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 4. A timeout shorter than `DRAIN_POLL_INTERVAL` arms its timer at the deadline and
+        // still sweeps a missed completion present when the deadline arrives.
+        let short_timeout = zx::MonotonicDuration::from_millis(25);
+        assert!(short_timeout < DRAIN_POLL_INTERVAL);
+        let mut rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
+        let mut drain = pin!(processor.drain_inflight(short_timeout));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + short_timeout.into()));
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        exec.set_fake_time(start + short_timeout.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 5. A wedged slot times out once `timeout` elapses.
+        let _rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
+        let mut drain = pin!(processor.drain_inflight(short_timeout));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        exec.set_fake_time(start + short_timeout.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Err(UfsError::Timeout)));
     }
 
     #[fuchsia::test]
@@ -5576,5 +5728,65 @@ mod tests {
                 cdb[0]
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_crypto_sdb_descriptors() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+
+        // Crypto disabled -> NotSupported (`ZX_ERR_NOT_SUPPORTED`).
+        let (done, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(
+                DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)
+                    .with_crypto(InlineCryptoConfig { slot: 3, dun: 0xAA55_0001_0000_0002 }),
+            ),
+            done,
+        );
+        assert_eq!(crate::testing::delivered(&mut rx), Err(zx::Status::NOT_SUPPORTED));
+
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        // Unprogrammed slot -> InvalidParameter (`ZX_ERR_INVALID_ARGS`).
+        let (done, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(
+                DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)
+                    .with_crypto(InlineCryptoConfig { slot: 3, dun: 0xAA55_0001_0000_0002 }),
+            ),
+            done,
+        );
+        assert_eq!(crate::testing::delivered(&mut rx), Err(zx::Status::INVALID_ARGS));
+
+        let power = crate::testing::test_power(&processor);
+        let mut p = power.lock().await;
+        p.write_crypto_cfg(3, 4096).unwrap();
+        let (done, rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(0, 1),
+            Some(
+                DataTransfer::write(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)
+                    .with_crypto(InlineCryptoConfig { slot: 3, dun: 0xAA55_0001_0000_0002 }),
+            ),
+            done,
+        );
+        let slot = crate::testing::wait_for_any_doorbell(&utp);
+        let utrd = utp.utrd(slot);
+        assert!(utrd.crypto_enabled());
+        assert_eq!(utrd.crypto_config_index(), 3);
+        assert_eq!(utrd.data_unit_number(), 0xAA55_0001_0000_0002);
+        // GeneralCryptoError OCS (`0x0A`) maps to IO failure cleanly.
+        utp.complete(
+            slot,
+            scsi_response(slot, 0).as_bytes(),
+            OverallCommandStatus::GeneralCryptoError as u8,
+        );
+        assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
     }
 }

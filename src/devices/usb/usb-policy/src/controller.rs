@@ -8,6 +8,7 @@ use async_utils::hanging_get::client::HangingGetStream;
 
 use fidl_fuchsia_hardware_usb_connector::DataRole;
 use fidl_fuchsia_hardware_usb_policy as fpolicy;
+use fidl_fuchsia_usb_policy as usb_policy;
 use fpolicy::{ControllerProxy, DeviceState};
 
 use fuchsia_async::{MonotonicInstant, Timer};
@@ -19,10 +20,22 @@ use fuchsia_inspect::{
 };
 use fuchsia_inspect_contrib::inspect_log;
 use fuchsia_inspect_contrib::nodes::BoundedListNode;
-use log::{error, info};
+use futures::channel::oneshot;
+use log::{error, info, warn};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const HISTORY_CAPACITY: usize = 50;
+const MAX_ROLE_PORTS: usize = usb_policy::MAX_PORTS as usize;
+pub const LEGACY_SINGLE_WATCHER_ID: u64 = 0;
+
+/// Snapshot of an active USB port's role reported by a `RoleWatcher`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveRolePort {
+    pub port_id: Option<String>,
+    pub data_role: DataRole,
+    pub fixed_role: bool,
+}
 
 #[derive(Debug)]
 struct InspectHistory<T> {
@@ -31,9 +44,19 @@ struct InspectHistory<T> {
 }
 
 #[derive(Debug)]
+struct ActivePortSlot {
+    watcher_id: u64,
+    data_role: DataRole,
+    fixed_role: bool,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    inspect_prop: Option<StringProperty>,
+}
+
+#[derive(Debug)]
 struct RoleInspectState {
     history: InspectHistory<DataRole>,
-    active_role: Option<DataRole>,
+    ports_node: Option<Node>,
+    active_ports: BTreeMap<Option<String>, ActivePortSlot>,
 }
 
 fn device_state_to_str(state: DeviceState) -> &'static str {
@@ -155,7 +178,7 @@ struct PolicyInspectInner {
 }
 
 /// Shared, thread-safe handle to the component's `policy_state` Inspect node, including its
-/// lazily created `usb_state_history` and `role_history` child lists.
+/// lazily created `usb_state_history`, `role_history`, and multi-port `ports` children.
 ///
 /// Both history child nodes are created lazily on their first recorded entry so startup without a
 /// bound controller or role provider does not publish empty history nodes. Seeding an initial
@@ -163,8 +186,9 @@ struct PolicyInspectInner {
 /// without incrementing `state_transition_counts.not_attached` (or `role_transition_counts.none`).
 /// `role_transition_counts` and `role_history` count observed role transitions (intermediate
 /// transitions may be coalesced by `RoleWatcher`). `current_role` is `"Unavailable"` before any
-/// `RoleWatcher` reports a role or while disconnected, distinct from `"Unknown"` for unrecognized
-/// flexible `DataRole` ordinals.
+/// `RoleWatcher` reports a role or while disconnected, `"MultiPort"` while more than one port is
+/// active simultaneously (with individual named ports published under `policy_state/ports`), and
+/// distinct from `"Unknown"` for unrecognized flexible `DataRole` ordinals.
 #[derive(Clone, Debug)]
 pub struct PolicyInspect {
     inner: Arc<PolicyInspectInner>,
@@ -187,7 +211,8 @@ impl PolicyInspect {
                 history: Mutex::new(InspectHistory { history: None, last_recorded: None }),
                 role_state: Mutex::new(RoleInspectState {
                     history: InspectHistory { history: None, last_recorded: None },
-                    active_role: None,
+                    ports_node: None,
+                    active_ports: BTreeMap::new(),
                 }),
                 cable_disconnected: node.create_bool("cable_disconnected", false),
                 disconnect_cable_count: node.create_uint("disconnect_cable_count", 0),
@@ -249,47 +274,179 @@ impl PolicyInspect {
         self.record_state_locked(&mut guard, state);
     }
 
+    fn refresh_current_role_locked(&self, guard: &mut RoleInspectState) {
+        match guard.active_ports.len() {
+            0 => self.inner.current_role.set("Unavailable"),
+            1 => {
+                if let Some(only) = guard.active_ports.values().next() {
+                    self.inner.current_role.set(data_role_to_str(only.data_role));
+                    guard.history.last_recorded = Some(only.data_role);
+                }
+            }
+            _ => self.inner.current_role.set("MultiPort"),
+        }
+        if !guard.active_ports.keys().any(Option::is_some) {
+            guard.ports_node = None;
+        }
+    }
+
+    /// Records `role` for a `RoleWatcher` instance identified by `(watcher_id, port_id)`.
+    ///
+    /// Returns `true` if the update was accepted, or `false` if rejected because a newer watcher
+    /// (`existing.watcher_id > watcher_id`) already owns the slot or `MAX_ROLE_PORTS` was reached.
+    /// When a newer watcher supersedes an older one on the same `port_id` slot, the superseded
+    /// watcher's stored cancellation sender is signaled after releasing the lock.
+    pub fn record_port_role(
+        &self,
+        watcher_id: u64,
+        port_id: Option<String>,
+        role: DataRole,
+        fixed_role: bool,
+        cancel_tx: Option<oneshot::Sender<()>>,
+    ) -> bool {
+        let superseded_cancel = {
+            let mut guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut superseded = None;
+            let role_str = data_role_to_str(role);
+
+            if !guard.active_ports.contains_key(&port_id)
+                && guard.active_ports.len() >= MAX_ROLE_PORTS
+            {
+                warn!(
+                    "Ignoring RoleWatcher update for port {:?}: reached MAX_ROLE_PORTS ({MAX_ROLE_PORTS})",
+                    port_id
+                );
+                return false;
+            }
+
+            if let Some(existing) = guard.active_ports.get_mut(&port_id) {
+                if watcher_id < existing.watcher_id {
+                    info!(
+                        "Ignoring stale RoleWatcher (watcher_id={watcher_id}) for port {:?}; superseded by watcher_id={}",
+                        port_id, existing.watcher_id
+                    );
+                    return false;
+                }
+                if watcher_id > existing.watcher_id {
+                    superseded = existing.cancel_tx.take();
+                    existing.watcher_id = watcher_id;
+                    existing.cancel_tx = cancel_tx;
+                } else if cancel_tx.is_some() {
+                    existing.cancel_tx = cancel_tx;
+                }
+                existing.data_role = role;
+                existing.fixed_role = fixed_role;
+                if let Some(prop) = &existing.inspect_prop {
+                    prop.set(role_str);
+                }
+            } else {
+                let inspect_prop = port_id.as_ref().map(|name| {
+                    let ports_node = guard
+                        .ports_node
+                        .get_or_insert_with(|| self.inner.node.create_child("ports"));
+                    ports_node.create_string(name, role_str)
+                });
+                guard.active_ports.insert(
+                    port_id,
+                    ActivePortSlot {
+                        watcher_id,
+                        data_role: role,
+                        fixed_role,
+                        cancel_tx,
+                        inspect_prop,
+                    },
+                );
+            }
+
+            if guard.active_ports.len() == 1 {
+                if guard.history.last_recorded == Some(role) {
+                    self.inner.current_role.set(role_str);
+                } else {
+                    let is_initial_none =
+                        guard.history.last_recorded.is_none() && role == DataRole::None;
+                    self.inner.node.atomic_update(|node| {
+                        let history = guard.history.history.get_or_insert_with(|| {
+                            BoundedListNode::new(
+                                node.create_child("role_history"),
+                                HISTORY_CAPACITY,
+                            )
+                        });
+                        inspect_log!(history, role: role_str);
+                        self.inner.current_role.set(role_str);
+                        if !is_initial_none {
+                            self.inner.role_counts.record(role);
+                        }
+                    });
+                    guard.history.last_recorded = Some(role);
+                }
+            } else {
+                self.inner.current_role.set("MultiPort");
+            }
+
+            superseded
+        };
+
+        if let Some(tx) = superseded_cancel {
+            let _ = tx.send(());
+        }
+        true
+    }
+
+    /// Clears the active role for `(watcher_id, port_id)` if `watcher_id` still owns that slot.
+    pub fn clear_port_role(&self, watcher_id: u64, port_id: &Option<String>) {
+        let mut guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_owner =
+            guard.active_ports.get(port_id).is_some_and(|slot| slot.watcher_id == watcher_id);
+        if !is_owner {
+            return;
+        }
+        guard.active_ports.remove(port_id);
+        self.refresh_current_role_locked(&mut guard);
+    }
+
     /// Records `role` atomically across `role_history`, `current_role`, and
     /// `role_transition_counts` when it differs from the most recently recorded role.
     ///
     /// If a previous `RoleWatcher` disconnected (clearing `current_role` to `"Unavailable"`) and a
     /// replacement reports the same role, `current_role` is restored without duplicating history
     /// entries or transition counts.
+    #[cfg(test)]
     pub fn record_role_if_changed(&self, role: DataRole) {
-        let mut guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
-        let role_str = data_role_to_str(role);
-        guard.active_role = Some(role);
-        if guard.history.last_recorded == Some(role) {
-            self.inner.current_role.set(role_str);
-            return;
-        }
-        let is_initial_none = guard.history.last_recorded.is_none() && role == DataRole::None;
-        self.inner.node.atomic_update(|node| {
-            let history = guard.history.history.get_or_insert_with(|| {
-                BoundedListNode::new(node.create_child("role_history"), HISTORY_CAPACITY)
-            });
-            inspect_log!(history, role: role_str);
-            self.inner.current_role.set(role_str);
-            if !is_initial_none {
-                self.inner.role_counts.record(role);
-            }
-        });
-        guard.history.last_recorded = Some(role);
+        self.record_port_role(LEGACY_SINGLE_WATCHER_ID, None, role, false, None);
     }
 
-    /// Resets `current_role` to `"Unavailable"` and clears the active role when the active
-    /// `RoleWatcher` disconnects.
+    /// Resets `current_role` to `"Unavailable"` and clears the active anonymous role slot when the
+    /// single active `RoleWatcher` disconnects.
+    #[cfg(test)]
     pub fn clear_active_role(&self) {
-        let mut guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_role = None;
-        self.inner.current_role.set("Unavailable");
+        self.clear_port_role(LEGACY_SINGLE_WATCHER_ID, &None);
     }
 
-    /// Returns the currently active USB data role reported by `RoleWatcher`, or `None` when
-    /// unavailable or disconnected.
+    /// Returns the currently active USB data role reported by a single active `RoleWatcher`, or
+    /// `None` when unavailable, disconnected, or when multiple ports are active.
+    #[cfg(test)]
     pub fn active_role(&self) -> Option<DataRole> {
         let guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_role
+        if guard.active_ports.len() == 1 {
+            guard.active_ports.values().next().map(|slot| slot.data_role)
+        } else {
+            None
+        }
+    }
+
+    /// Returns all currently active USB ports reported by `RoleWatcher`s, ordered deterministically
+    /// by `port_id`.
+    pub fn active_ports(&self) -> Vec<ActiveRolePort> {
+        let guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_ports
+            .iter()
+            .map(|(port_id, slot)| ActiveRolePort {
+                port_id: port_id.clone(),
+                data_role: slot.data_role,
+                fixed_role: slot.fixed_role,
+            })
+            .collect()
     }
 
     /// Clears `cable_disconnected` after an automatic scheduled or fallback reconnect without

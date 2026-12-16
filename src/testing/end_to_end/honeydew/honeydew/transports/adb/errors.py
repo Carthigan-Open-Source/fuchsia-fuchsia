@@ -6,11 +6,11 @@
 from honeydew import errors
 
 
-class AdbError(errors.HoneydewError):
+class AdbError(errors.TransportError):
     """Base exception for ADB transport."""
 
 
-class InitializationError(AdbError):
+class AdbInitializationError(AdbError):
     """Exception for ADB transport initialization failures."""
 
 

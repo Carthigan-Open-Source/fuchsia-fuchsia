@@ -76,6 +76,7 @@ if (is_fuchsia) {
       defines = []
     }
     deps = [
+      "//sdk/lib/async-default",
       "//sdk/lib/fdio",
       "//src/lib/fsl",
       "//src/ui/scenic/lib/flatland:image_formats",
@@ -95,6 +96,7 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
       "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
       "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//sdk/lib/async",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/component/incoming/cpp",

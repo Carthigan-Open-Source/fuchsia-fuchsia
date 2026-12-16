@@ -120,6 +120,7 @@ rustc_library("packet-formats") {
     ":*",
     "//src/bringup/bin/netsvc/test/integration:*",
     "//src/connectivity/*",
+    "//src/developer/ffx/tools/tether:*",
     "//src/lib/network/fidl_fuchsia_net_ndp_ext:*",
     "//src/lib/network/fidl_fuchsia_posix_socket_ext:*",
   ]

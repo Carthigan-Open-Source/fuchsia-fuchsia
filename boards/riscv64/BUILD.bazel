@@ -8,17 +8,19 @@ load(
     "fuchsia_board_configuration",
     "fuchsia_prebuilt_board_input_bundle",
 )
-
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
 )
+
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_board_configuration(
     name = "riscv64",
     arch = "riscv64",
     board_input_bundles = [
         ":main_bundle",
+        ":platform_drivers",
         ":virtio",
     ],
     board_name = "riscv64",
@@ -48,11 +50,20 @@ fuchsia_board_configuration(
     # Virtual QEMU riscv64 board without physical flash partition size limits.
     skip_zbi_size_check = True,
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )
 
 fuchsia_prebuilt_board_input_bundle(
     name = "main_bundle",
     files = "@gn_targets//boards/riscv64:main_bundle",
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "platform_drivers",
+    bootfs_driver_packages = [
+        "//src/devices/rtc/drivers/goldfish-rtc:package",
+    ],
+    version = build_info_version,
 )
 
 fuchsia_prebuilt_board_input_bundle(

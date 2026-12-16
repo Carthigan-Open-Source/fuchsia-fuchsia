@@ -116,6 +116,8 @@ impl<'a, T: Typec> PortActor<'a, T> {
                 if kind.take_if_id(&mut state.runner, id).is_some() {
                     if matches!(kind, TimerKind::EnableHold) {
                         state.cancel_enable_hold_on_abort();
+                    } else if matches!(kind, TimerKind::DetectionRetry { .. }) {
+                        state.runner.detection_retry.clear();
                     }
                     state.wake_if_idle();
                 }
@@ -190,43 +192,8 @@ pub(crate) enum TimerKind {
     /// (`discharge_timeout`), keeping an active deadline across bounces back to `Unattached` and
     /// omitting [`PortState::is_busy`].
     DischargeTimeout(DischargeTimeoutKind),
-    /// Bounded exponential backoff retrying stuck-source / self-disable recovery or failed
-    /// `Unattached` detection.
-    Backoff { kind: BackoffKind, attempt: u8 },
-}
-
-/// Category of bounded exponential-backoff retry managed by [`BackoffSlot`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackoffKind {
-    SelfDisable,
-    Detection,
-}
-
-impl BackoffKind {
-    pub(crate) const fn config(self, config: &PortConfig) -> RecoveryConfig {
-        match self {
-            Self::SelfDisable => config.self_disable_recovery,
-            Self::Detection => config.detection_retry,
-        }
-    }
-
-    pub(crate) const fn holds_wake_lease(self) -> bool {
-        matches!(self, Self::SelfDisable)
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::SelfDisable => "self_disable_recovery",
-            Self::Detection => "detection_retry",
-        }
-    }
-
-    fn can_fire(self, state: &PortState) -> bool {
-        match self {
-            Self::SelfDisable => state.can_retry_self_disable(),
-            Self::Detection => state.can_retry_detection(),
-        }
-    }
+    /// Bounded exponential backoff retrying failed `Unattached` detection.
+    DetectionRetry { attempt: u8 },
 }
 
 impl TimerKind {
@@ -235,7 +202,10 @@ impl TimerKind {
     const fn replaces_existing(self) -> bool {
         matches!(
             self,
-            Self::Debounce { .. } | Self::EnableHold | Self::ErrorRecovery | Self::Backoff { .. }
+            Self::Debounce { .. }
+                | Self::EnableHold
+                | Self::ErrorRecovery
+                | Self::DetectionRetry { .. }
         )
     }
 
@@ -246,7 +216,7 @@ impl TimerKind {
             Self::ErrorRecovery => runner.error_recovery_timer.has_id(id),
             Self::Vsafe0v => runner.vsafe0v_timer.has_id(id),
             Self::DischargeTimeout(..) => runner.discharge_timer.has_id(id),
-            Self::Backoff { .. } => runner.backoff.timer.has_id(id),
+            Self::DetectionRetry { .. } => runner.detection_retry.timer.has_id(id),
         }
     }
 
@@ -257,7 +227,7 @@ impl TimerKind {
             Self::ErrorRecovery => runner.error_recovery_timer.clear(),
             Self::Vsafe0v => runner.vsafe0v_timer.clear(),
             Self::DischargeTimeout(..) => runner.discharge_timer.clear(),
-            Self::Backoff { .. } => runner.backoff.timer.clear(),
+            Self::DetectionRetry { .. } => runner.detection_retry.timer.clear(),
         }
     }
 
@@ -272,7 +242,7 @@ impl TimerKind {
             Self::ErrorRecovery => runner.error_recovery_timer.retain_active(wake_lease),
             Self::Vsafe0v => runner.vsafe0v_timer.retain_active(wake_lease),
             Self::DischargeTimeout(..) => runner.discharge_timer.retain_active(wake_lease),
-            Self::Backoff { .. } => runner.backoff.timer.retain_active(wake_lease),
+            Self::DetectionRetry { .. } => runner.detection_retry.timer.retain_active(wake_lease),
         }
     }
 
@@ -288,7 +258,9 @@ impl TimerKind {
             Self::ErrorRecovery => runner.error_recovery_timer.replace(abort, wake_lease, ()),
             Self::Vsafe0v => runner.vsafe0v_timer.replace(abort, wake_lease, ()),
             Self::DischargeTimeout(kind) => runner.discharge_timer.replace(abort, wake_lease, kind),
-            Self::Backoff { .. } => runner.backoff.timer.replace(abort, wake_lease, ()),
+            Self::DetectionRetry { .. } => {
+                runner.detection_retry.timer.replace(abort, wake_lease, ())
+            }
         }
     }
 
@@ -299,7 +271,7 @@ impl TimerKind {
             Self::ErrorRecovery => runner.error_recovery_timer.take_if_id(id),
             Self::Vsafe0v => runner.vsafe0v_timer.take_if_id(id),
             Self::DischargeTimeout(..) => runner.discharge_timer.take_if_id(id),
-            Self::Backoff { .. } => runner.backoff.timer.take_if_id(id),
+            Self::DetectionRetry { .. } => runner.detection_retry.timer.take_if_id(id),
         }
     }
 
@@ -317,7 +289,7 @@ impl TimerKind {
             Self::DischargeTimeout(..) => {
                 state.runner.hw.vbus_discharge.is_enabled() || state.machine.needs_vsafe0v_bound()
             }
-            Self::Backoff { kind, .. } => kind.can_fire(state),
+            Self::DetectionRetry { .. } => state.can_retry_detection(),
         }
     }
 
@@ -359,7 +331,7 @@ impl TimerKind {
             Self::Vsafe0v => Some(config.vsafe0v_debounce),
             Self::DischargeTimeout(..) => (config.discharge_timeout != zx::BootDuration::INFINITE)
                 .then_some(config.discharge_timeout),
-            Self::Backoff { kind, attempt } => kind.config(config).delay_for_attempt(attempt),
+            Self::DetectionRetry { attempt } => config.detection_retry.delay_for_attempt(attempt),
         }
     }
 }
@@ -460,47 +432,29 @@ impl<M> TimerSlot<M> {
     }
 }
 
-/// Mutually exclusive bounded exponential-backoff timer and attempt counter shared between
-/// [`BackoffKind::SelfDisable`] and [`BackoffKind::Detection`].
-pub(crate) struct BackoffSlot {
+/// Bounded exponential-backoff timer and attempt counter for failed `Unattached` detection
+/// retries.
+pub(crate) struct DetectionRetrySlot {
     pub(crate) timer: TimerSlot,
-    kind: Option<BackoffKind>,
     attempts: u8,
 }
 
-impl BackoffSlot {
+impl DetectionRetrySlot {
     pub(crate) const fn new() -> Self {
-        Self { timer: TimerSlot::new(), kind: None, attempts: 0 }
+        Self { timer: TimerSlot::new(), attempts: 0 }
     }
 
     pub(crate) fn clear(&mut self) {
         self.timer.clear();
-        self.kind = None;
         self.attempts = 0;
     }
 
-    pub(crate) fn clear_kind(&mut self, kind: BackoffKind) {
-        if self.kind == Some(kind) {
-            self.clear();
-        }
+    pub(crate) fn is_exhausted(&self, cfg: RecoveryConfig) -> bool {
+        !cfg.is_enabled() || (!self.timer.is_active() && self.attempts >= cfg.max_attempts)
     }
 
-    pub(crate) fn active_kind(&self) -> Option<BackoffKind> {
-        self.timer.is_active().then_some(self.kind).flatten()
-    }
-
-    pub(crate) fn is_exhausted(&self, kind: BackoffKind, cfg: RecoveryConfig) -> bool {
-        !cfg.is_enabled()
-            || (!self.timer.is_active()
-                && self.kind == Some(kind)
-                && self.attempts >= cfg.max_attempts)
-    }
-
-    pub(crate) fn next_attempt(&mut self, kind: BackoffKind, cfg: RecoveryConfig) -> Option<u8> {
-        if self.kind != Some(kind) {
-            self.clear();
-            self.kind = Some(kind);
-        }
+    /// Advances `attempts` when a new retry timer may be armed.
+    pub(crate) fn next_attempt(&mut self, cfg: RecoveryConfig) -> Option<u8> {
         if self.timer.is_active() || !cfg.is_enabled() || self.attempts >= cfg.max_attempts {
             return None;
         }
@@ -556,7 +510,7 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
                 Action::SetEnabled(false) => actor.disable_port(reply).await,
                 Action::RecoverFromReset => vec![(reply, actor.recover_from_reset().await)],
             };
-            actor.maybe_arm_backoff();
+            actor.maybe_arm_detection_retry();
             replies
         }
         Command::TimerExpired { kind, id } => {
@@ -567,13 +521,16 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
                     return Vec::new();
                 };
                 if !kind.can_fire(&state) {
+                    if matches!(kind, TimerKind::DetectionRetry { .. }) {
+                        state.runner.detection_retry.clear();
+                    }
                     return Vec::new();
                 }
                 (wake_lease, state.machine.debounce_timer())
             };
             let actor = PortActor::new(driver, wake_lease.as_ref());
             let replies = actor.handle_timer_expired(kind, debounce_timer).await;
-            actor.maybe_arm_backoff();
+            actor.maybe_arm_detection_retry();
             replies
         }
     }

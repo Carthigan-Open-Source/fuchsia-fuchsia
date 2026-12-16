@@ -25,6 +25,7 @@ inline constexpr char REGISTER_DISPLAY_HIU[] = "display_hiu";
 inline constexpr char REGISTER_NNA_AO_RTI[] = "nna_ao_rti";
 inline constexpr char REGISTER_USB_PHY_AO_RTI[] = "usb_phy_ao_rti";
 inline constexpr char REGISTER_VDEC_AO_RTI[] = "vdec_ao_rti";
+inline constexpr char REGISTER_DISPLAY_AO_RTI[] = "display_ao_rti";
 
 struct MaskEntry32 {
   uint32_t value;
@@ -171,6 +172,14 @@ inline constexpr MaskEntry32 kDisplayHiuMasks[] = {
     {.value = DISPLAY_HDMI_PHY_MASK, .mmio_offset = HHI_HDMI_PHY_CNTL3_OFFSET},
     {.value = DISPLAY_HDMI_PHY_MASK, .mmio_offset = HHI_HDMI_PHY_CNTL5_OFFSET},
 };
+
+// REGISTER_DISPLAY_AO_RTI constants
+// AO_RTI_GEN_PWR_SLEEP0 bits read/written by amlogic-display
+// (AlwaysOnGeneralPowerSleep in
+// src/graphics/display/drivers/amlogic-display/power-regs.h):
+//   bit 8: vpu_hdmi_powered_off
+//   bit 9: vpu_hdmi_isolation_enabled_s905d2_a311d
+constexpr uint32_t DISPLAY_AO_RTI_SLEEP0_MASK = 0x300;
 
 // REGISTER_ISP_RESET constants
 constexpr uint32_t ISP_RESET4_MASK = 0x2;

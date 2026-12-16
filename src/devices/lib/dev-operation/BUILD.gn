@@ -41,7 +41,6 @@ if (is_fuchsia) {
     sources = [ "alloc_checker.cc" ]
     public = [
       "include/lib/operation/ethernet.h",
-      "include/lib/operation/helpers/algorithm.h",
       "include/lib/operation/helpers/alloc_checker.h",
       "include/lib/operation/helpers/intrusive_container_node_utils.h",
       "include/lib/operation/helpers/intrusive_container_utils.h",
@@ -61,7 +60,10 @@ if (is_fuchsia) {
       "//src/devices/nand/drivers/*",
       "//src/devices/usb/lib/usb:*",
     ]
-    public_deps = [ "//src/lib/ddk" ]
+    public_deps = [
+      "//src/lib/ddk",
+      "//zircon/third_party/ulib/safemath",
+    ]
     sdk = "source"
   }
 }
@@ -70,7 +72,6 @@ if (is_fuchsia) {
     sources = [ "alloc_checker.cc" ]
     public = [
       "include/lib/operation/ethernet.h",
-      "include/lib/operation/helpers/algorithm.h",
       "include/lib/operation/helpers/alloc_checker.h",
       "include/lib/operation/helpers/intrusive_container_node_utils.h",
       "include/lib/operation/helpers/intrusive_container_utils.h",
@@ -85,12 +86,15 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//src/connectivity/ethernet/drivers/asix-88179:*",
+      "//src/connectivity/ethernet/drivers/asix-88772b:*",
       "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
       "//src/connectivity/ethernet/drivers/virtio:*",
       "//src/devices/usb/lib/usb:*",
-      "//src/media/audio/drivers/usb-audio:*",
     ]
-    public_deps = [ "//sdk/lib/driver/compat/cpp:logging" ]
+    public_deps = [
+      "//sdk/lib/driver/compat/cpp:logging",
+      "//zircon/third_party/ulib/safemath",
+    ]
     sdk = "source"
   }
 }

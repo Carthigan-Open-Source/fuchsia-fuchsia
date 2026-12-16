@@ -8,18 +8,23 @@
 #include <fidl/fuchsia.hardware.adb/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
+#include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/cpp/completion.h>
 #include <zircon/compiler.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <usb-endpoint/usb-endpoint-client.h>
+#include <usb-inspect/usb-inspect.h>
 
 #include "src/developer/adb/third_party/adb/adb-protocol.h"
 
@@ -40,6 +45,39 @@ size_t QueryBulkSlotSize(fidl::UnownedClientEnd<fuchsia_hardware_usb_endpoint::E
 // Returns true if |data| is a bulk OUT transfer ending with an ADB CNXN packet header sent as its
 // own USB short packet, either alone or following full-sized packets of an interrupted transfer.
 bool IsAdbConnectPacket(std::span<const uint8_t> data, size_t max_slot_size);
+
+// Holds persistent Inspect state and USB endpoint telemetry across UsbSession reconnects.
+class UsbSessionInspect {
+ public:
+  static constexpr size_t kEventCapacity = 64;
+
+  explicit UsbSessionInspect(inspect::Node& parent, std::string_view name = "usb_session");
+
+  uint64_t BeginSession();
+  void EndSession(uint64_t session_id);
+  void SetOnline(uint64_t session_id, bool online);
+  void UpdateRxPool(uint64_t session_id, std::pair<size_t, size_t> counts);
+  void UpdateTxPool(uint64_t session_id, std::pair<size_t, size_t> counts);
+
+  usb_inspect::EndpointInspect& bulk_out() { return bulk_out_; }
+  usb_inspect::EndpointInspect& bulk_in() { return bulk_in_; }
+
+ private:
+  inspect::Node node_;
+  std::mutex state_mutex_;
+  uint64_t next_session_id_ __TA_GUARDED(state_mutex_) = 0;
+  uint64_t active_session_id_ __TA_GUARDED(state_mutex_) = 0;
+  inspect::BoolProperty online_ __TA_GUARDED(state_mutex_);
+
+  std::atomic<size_t> rx_in_flight_{0};
+  std::atomic<size_t> rx_total_{0};
+  std::atomic<size_t> tx_in_flight_{0};
+  std::atomic<size_t> tx_total_{0};
+
+  // Declared last so lazy inspect callbacks unregister before member destruction.
+  usb_inspect::EndpointInspect bulk_out_;
+  usb_inspect::EndpointInspect bulk_in_;
+};
 
 // Manages a single USB ADB transport session over a UsbAdbImpl control channel and pre-registered
 // bulk OUT and bulk IN USB Endpoint VMO buffers.
@@ -80,7 +118,8 @@ class UsbSession : public fidl::WireAsyncEventHandler<fuchsia_hardware_adb::UsbA
 
   // |delegate| must remain alive until |teardown_complete| is signaled upon destruction.
   UsbSession(Delegate* delegate, size_t rx_slot_size, size_t tx_slot_size,
-             std::shared_ptr<libsync::Completion> teardown_complete);
+             std::shared_ptr<libsync::Completion> teardown_complete,
+             std::shared_ptr<UsbSessionInspect> inspect = nullptr);
   ~UsbSession() override;
 
   UsbSession(const UsbSession&) = delete;
@@ -155,6 +194,8 @@ class UsbSession : public fidl::WireAsyncEventHandler<fuchsia_hardware_adb::UsbA
 
   const size_t rx_slot_size_;
   const size_t tx_slot_size_;
+  const std::shared_ptr<UsbSessionInspect> inspect_;
+  const uint64_t inspect_session_id_;
 
   std::mutex mutex_;
   std::condition_variable tx_cv_;
@@ -180,7 +221,13 @@ class UsbSession : public fidl::WireAsyncEventHandler<fuchsia_hardware_adb::UsbA
 
   bool tx_closed_ __TA_GUARDED(mutex_) = false;
   bool tx_offline_ __TA_GUARDED(mutex_) = false;
-  bool tx_in_flight_ __TA_GUARDED(mutex_) = false;
+  bool tx_writer_active_ __TA_GUARDED(mutex_) = false;
+  bool tx_chunk_in_flight_ __TA_GUARDED(mutex_) = false;
+  bool tx_has_more_chunks_ __TA_GUARDED(mutex_) = false;
+  size_t tx_pending_remaining_payload_bytes_ __TA_GUARDED(mutex_) = 0;
+  bool tx_pending_clearing_awaiting_handshake_ __TA_GUARDED(mutex_) = false;
+  uint64_t tx_pending_online_epoch_ __TA_GUARDED(mutex_) = 0;
+  uint64_t tx_pending_tx_epoch_ __TA_GUARDED(mutex_) = 0;
   bool tx_done_ __TA_GUARDED(mutex_) = false;
   zx_status_t tx_status_ __TA_GUARDED(mutex_) = ZX_OK;
   uint32_t payload_cnt_ __TA_GUARDED(mutex_) = 0;

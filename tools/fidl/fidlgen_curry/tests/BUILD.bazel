@@ -2,23 +2,26 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Smoke test verifying the `fidlgen_curry` stub graph and trust boundaries."""
+"""Integration, CLI, macro, and proof-audit tests for `fidlgen_curry`."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
+load(
+    "//tools/fidl/fidlgen_curry:fidl_curry_library.bzl",
+    "fidl_curry_library",
+    "fidl_curry_schema",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
-# `formal_verification` Jiri attribute.
 lean_proof_test(
     name = "architecture_smoke_test",
     size = "small",
     src = "ArchitectureSmokeTest.lean",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        "//sdk/vx/specs/fidl:coding_table",
+        "//sdk/vx/specs/fidl:encoder",
         "//sdk/vx/specs/fidl:persist_spec",
         "//sdk/vx/specs/fidl:validator_contract",
         "//sdk/vx/specs/fidl:wire_predicates",
@@ -27,12 +30,144 @@ lean_proof_test(
         "//sdk/vx/tcb/fidl:schema",
         "//sdk/vx/tcb/fidl:transport",
         "//sdk/vx/tcb/fidl:wire",
-        "//tools/fidl/fidlgen_curry:main",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_lean_table",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:model",
+        "//tools/fidl/fidlgen_curry/codegen/rust/crate",
         "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema",
+        "//tools/fidl/fidlgen_curry/schema:decoders",
         "//tools/fidl/fidlgen_curry/schema:ir_conformance",
         "//tools/fidl/fidlgen_curry/schema:lower",
-        "//tools/fidl/fidlgen_curry/verify",
+        "//tools/fidl/fidlgen_curry/verify:layout_check",
+        "//tools/fidl/fidlgen_curry/verify:sha256",
+    ],
+)
+
+lean_proof_test(
+    name = "lower_proofs_test",
+    size = "small",
+    src = "LowerProofs.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+host_py_test(
+    name = "cli_out_dir_test",
+    srcs = ["cli_out_dir_test.py"],
+    data = [
+        "//examples/components/routing/fidl:echo",
+        "//tools/fidl/fidlgen_curry",
+    ],
+    main = "cli_out_dir_test.py",
+    main_callable = "main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--tool",
+        "$(rootpath //tools/fidl/fidlgen_curry)",
+        "--ir",
+        "$(rootpath //examples/components/routing/fidl:echo)",
+    ],
+    test_data = [
+        "//examples/components/routing/fidl:echo",
+        "//tools/fidl/fidlgen_curry",
+    ],
+)
+
+_CLI_UNIFIED_DATA = [
+    "//examples/components/routing/fidl:echo",
+    "//sdk/fidl/fuchsia.component.decl",
+    "//sdk/fidl/fuchsia.data",
+    "//sdk/fidl/fuchsia.io",
+    "//sdk/fidl/fuchsia.unknown",
+    "//sdk/fidl/fuchsia.url",
+    "//tools/fidl/fidlgen_curry",
+]
+
+host_py_test(
+    name = "cli_unified_crate_test",
+    srcs = ["cli_unified_crate_test.py"],
+    data = _CLI_UNIFIED_DATA,
+    main = "cli_unified_crate_test.py",
+    main_callable = "main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--tool",
+        "$(rootpath //tools/fidl/fidlgen_curry)",
+        "--echo-ir",
+        "$(rootpath //examples/components/routing/fidl:echo)",
+        "--decl-ir",
+        "$(rootpath //sdk/fidl/fuchsia.component.decl)",
+        "--decl-dep-ir",
+        "$(rootpath //sdk/fidl/fuchsia.data)",
+        "--decl-dep-ir",
+        "$(rootpath //sdk/fidl/fuchsia.io)",
+        "--decl-dep-ir",
+        "$(rootpath //sdk/fidl/fuchsia.unknown)",
+        "--decl-dep-ir",
+        "$(rootpath //sdk/fidl/fuchsia.url)",
+    ],
+    test_data = _CLI_UNIFIED_DATA,
+)
+
+# End-to-end symbolic macro smoke tests of `fidl_curry_schema` (generating
+# `Schema.lean`, `echo_schema_decoders`, `echo_schema_decoders_audit_test`,
+# `echo_schema_ir_conformance_test`, and `echo_schema_ir_json_verify_test`) and
+# `fidl_curry_library` (both with external `:echo_schema` and with inline
+# `echo_inline_curry_schema`, emitting `*_coding_table_audit_test` and inline
+# `echo_inline_curry_ir_conformance_test` / `echo_inline_curry_ir_json_verify_test`).
+fidl_curry_schema(
+    name = "echo_schema",
+    testonly = True,
+    emit_decoders = True,
+    fidl_json = "//examples/components/routing/fidl:echo",
+    namespace = "FidlGen.Tests.Echo",
+    role = "test",
+)
+
+fidl_curry_library(
+    name = "echo_curry",
+    testonly = True,
+    facets = [
+        "types",
+        "coding_table",
+        "server",
+        "async_client",
+        "sync_client",
+    ],
+    fidl_json = "//examples/components/routing/fidl:echo",
+    namespace = "FidlGen.Tests.Echo",
+    role = "test",
+    schema = ":echo_schema",
+)
+
+fidl_curry_library(
+    name = "echo_inline_curry",
+    testonly = True,
+    fidl_json = "//examples/components/routing/fidl:echo",
+    namespace = "FidlGen.Tests.EchoInline",
+    role = "test",
+)
+
+lean_proof_test(
+    name = "echo_macro_smoke_test",
+    size = "small",
+    src = "EchoMacroSmokeTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":echo_curry_coding_table",
+        ":echo_inline_curry_coding_table",
+        ":echo_inline_curry_schema",
+        ":echo_schema",
+        ":echo_schema_decoders",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:model",
     ],
 )

@@ -10,22 +10,31 @@ use crate::binder::BinderDevice;
 use crate::objects::{
     BinderObject, BinderObjectFlags, Handle, LocalBinderObject, RefCountActions, TransactionData,
 };
-use crate::process::{ActiveTransaction, HandleTable, RequestType, TransientTransactionState};
+use crate::process::{
+    ActiveTransaction, BinderProcess, HandleTable, RequestType, TransientTransactionState,
+};
 use crate::shared_memory::TransactionBuffers;
 use crate::thread::{Command, QueuedCommand, RegistrationState};
 use assert_matches::assert_matches;
 use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
-use starnix_core::task::{EventHandler, ExitStatus, Waiter};
+use starnix_core::task::{CurrentTask, EventHandler, ExitStatus, Waiter};
 use starnix_core::testing::*;
 use starnix_sync::WakeReason;
 use starnix_types::ownership::{OwnedRef, Releasable, TempRef};
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::auth::Credentials;
+use starnix_uapi::errors::Errno;
 use starnix_uapi::union::struct_with_union_into_bytes;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    BINDER_TYPE_BINDER, binder_transaction_data, binder_transaction_data__bindgen_ty_1,
+    BINDER_TYPE_BINDER, binder_driver_command_protocol_BC_ACQUIRE as BC_ACQUIRE,
+    binder_driver_command_protocol_BC_ACQUIRE_DONE as BC_ACQUIRE_DONE,
+    binder_driver_command_protocol_BC_DECREFS as BC_DECREFS,
+    binder_driver_command_protocol_BC_INCREFS as BC_INCREFS,
+    binder_driver_command_protocol_BC_INCREFS_DONE as BC_INCREFS_DONE,
+    binder_driver_command_protocol_BC_RELEASE as BC_RELEASE, binder_node_info_for_ref,
+    binder_transaction_data, binder_transaction_data__bindgen_ty_1,
     binder_transaction_data__bindgen_ty_2, binder_transaction_data__bindgen_ty_2__bindgen_ty_1,
     binder_transaction_data_sg, binder_uintptr_t, errno, flat_binder_object,
     transaction_flags_TF_ONE_WAY, uapi,
@@ -1923,6 +1932,382 @@ async fn oneway_transactions_with_handles_free_buffer_releases_handles() {
             .handle_free_buffer(second_buffer_addr)
             .expect("handle_free_buffer second transaction");
         assert!(!target_object.lock().handling_oneway_transaction);
+    })
+    .await;
+}
+
+// Fields drop in declaration order: the process fixtures must be dropped before `device`, because
+// `BinderProcessFixture::drop` releases its process through the device.
+struct NodeInfoFixture {
+    object: Arc<BinderObject>,
+    owner: Option<BinderProcessFixture>,
+    manager: BinderProcessFixture,
+    manager_handle: Handle,
+    info_addr: UserAddress,
+    device: BinderDevice,
+}
+
+impl NodeInfoFixture {
+    fn new(current_task: &CurrentTask, register_cm: bool) -> Self {
+        let device = BinderDevice::default();
+        let manager = BinderProcessFixture::new_current(current_task, &device);
+        let owner = BinderProcessFixture::new(current_task, &device);
+        if register_cm {
+            Self::set_context_mgr(&device, current_task, &manager.proc);
+        }
+        const WEAK_ADDR: UserAddress = UserAddress::const_from(0x100);
+        const STRONG_ADDR: UserAddress = UserAddress::const_from(0x101);
+        let (object, guard) = register_binder_object(&owner.proc, WEAK_ADDR, STRONG_ADDR);
+        handle_refcount_operation_done(&owner.proc, BC_ACQUIRE_DONE, object.local)
+            .expect("BC_ACQUIRE_DONE");
+        let manager_handle = manager
+            .proc
+            .lock()
+            .handles
+            .insert_for_transaction(guard, &mut RefCountActions::default_released());
+        let info_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        Self { device, manager, owner: Some(owner), object, manager_handle, info_addr }
+    }
+
+    fn owner(&self) -> &BinderProcessFixture {
+        self.owner.as_ref().expect("owner still alive")
+    }
+
+    fn drop_owner(&mut self) {
+        drop(self.owner.take());
+    }
+
+    fn send_oneway_transaction(&self, current_task: &CurrentTask, code: u32) {
+        let tx = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code,
+                flags: transaction_flags_TF_ONE_WAY,
+                target: binder_transaction_data__bindgen_ty_1 {
+                    handle: self.manager_handle.into(),
+                },
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+        self.device
+            .handle_transaction(&self.manager.context(current_task), &mut Vec::new(), tx)
+            .expect("oneway transaction");
+    }
+
+    fn set_context_mgr(device: &BinderDevice, current_task: &CurrentTask, proc: &BinderProcess) {
+        device
+            .ioctl(
+                current_task,
+                proc,
+                None,
+                uapi::BINDER_SET_CONTEXT_MGR,
+                UserAddress::NULL.into(),
+                Vec::new(),
+            )
+            .expect("BINDER_SET_CONTEXT_MGR");
+    }
+
+    fn acquire_handle(&self, proc: &BinderProcess) -> Handle {
+        let guard = self.object.inc_strong_checked().expect("inc_strong_checked");
+        proc.lock().handles.insert_for_transaction(guard, &mut RefCountActions::default_released())
+    }
+
+    fn query(
+        &self,
+        current_task: &CurrentTask,
+        proc: &BinderProcess,
+        input: binder_node_info_for_ref,
+    ) -> Result<binder_node_info_for_ref, Errno> {
+        let user_ref = UserRef::<binder_node_info_for_ref>::new(self.info_addr);
+        current_task.write_object(user_ref, &input).expect("write binder_node_info_for_ref");
+        self.device.ioctl(
+            current_task,
+            proc,
+            None,
+            uapi::BINDER_GET_NODE_INFO_FOR_REF,
+            self.info_addr.into(),
+            Vec::new(),
+        )?;
+        Ok(current_task.read_object(user_ref).expect("read binder_node_info_for_ref"))
+    }
+
+    fn query_handle(
+        &self,
+        current_task: &CurrentTask,
+        proc: &BinderProcess,
+        handle: u32,
+    ) -> Result<binder_node_info_for_ref, Errno> {
+        self.query(current_task, proc, binder_node_info_for_ref { handle, ..Default::default() })
+    }
+
+    fn query_manager_handle(
+        &self,
+        current_task: &CurrentTask,
+    ) -> Result<binder_node_info_for_ref, Errno> {
+        self.query_handle(current_task, &self.manager.proc, self.manager_handle.into())
+    }
+}
+
+#[fuchsia::test]
+async fn get_node_info_for_ref_tracks_client_strong_counts() {
+    spawn_kernel_and_run(async |current_task| {
+        let env = NodeInfoFixture::new(current_task, true);
+        let client_1 = BinderProcessFixture::new(current_task, &env.device);
+        let client_2 = BinderProcessFixture::new(current_task, &env.device);
+
+        // 0 external clients: only the context manager holds a strong ref.
+        let info = env.query_manager_handle(current_task).expect("0 clients");
+        assert_eq!(info.handle, u32::from(env.manager_handle));
+        assert_eq!(info.strong_count, 1);
+        assert_eq!(info.weak_count, 0);
+        assert_eq!(info.reserved1, 0);
+        assert_eq!(info.reserved2, 0);
+        assert_eq!(info.reserved3, 0);
+
+        // 1 external client acquires a handle; a second acquire in the same client does not
+        // increment the node count.
+        let c1_handle = env.acquire_handle(&client_1.proc);
+        handle_refcount_operation(&client_1.proc, BC_ACQUIRE, c1_handle)
+            .expect("c1 second BC_ACQUIRE");
+        assert_eq!(env.query_manager_handle(current_task).expect("1 client").strong_count, 2);
+
+        // 2 external clients: strong_count rises to 3.
+        let _c2_handle = env.acquire_handle(&client_2.proc);
+        assert_eq!(env.query_manager_handle(current_task).expect("2 clients").strong_count, 3);
+
+        // Client 1 releases one of its two strong refs: still holds the handle, count stays 3.
+        handle_refcount_operation(&client_1.proc, BC_RELEASE, c1_handle)
+            .expect("c1 first BC_RELEASE");
+        assert_eq!(
+            env.query_manager_handle(current_task).expect("after partial release").strong_count,
+            3
+        );
+
+        // Client 1 releases its last strong ref: strong_count drops to 2.
+        handle_refcount_operation(&client_1.proc, BC_RELEASE, c1_handle)
+            .expect("c1 final BC_RELEASE");
+        assert_eq!(
+            env.query_manager_handle(current_task).expect("after client 1 release").strong_count,
+            2
+        );
+
+        // Client 2 exits without explicit BC_RELEASE: process teardown drops count back to 1.
+        drop(client_2);
+        assert_eq!(
+            env.query_manager_handle(current_task).expect("after client 2 exit").strong_count,
+            1
+        );
+
+        handle_refcount_operation(&env.manager.proc, BC_RELEASE, env.manager_handle)
+            .expect("manager BC_RELEASE");
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn get_node_info_for_ref_rejects_non_context_manager() {
+    spawn_kernel_and_run(async |current_task| {
+        let env = NodeInfoFixture::new(current_task, false);
+        let non_manager = BinderProcessFixture::new(current_task, &env.device);
+        let handle = env.acquire_handle(&non_manager.proc);
+
+        // Before any context manager is registered, valid and unknown handles return EPERM
+        // (authorization runs before handle lookup).
+        for query_handle in [u32::from(handle), 99u32] {
+            assert_eq!(
+                env.query_handle(current_task, &non_manager.proc, query_handle)
+                    .expect_err("expected EPERM when no context manager exists"),
+                errno!(EPERM)
+            );
+        }
+
+        // After another process registers as context manager, non-manager still gets EPERM.
+        NodeInfoFixture::set_context_mgr(&env.device, current_task, &env.manager.proc);
+        for query_handle in [u32::from(handle), 99u32] {
+            assert_eq!(
+                env.query_handle(current_task, &non_manager.proc, query_handle)
+                    .expect_err("expected EPERM for non-context-manager"),
+                errno!(EPERM)
+            );
+        }
+
+        handle_refcount_operation(&non_manager.proc, BC_RELEASE, handle)
+            .expect("non_manager BC_RELEASE");
+        handle_refcount_operation(&env.manager.proc, BC_RELEASE, env.manager_handle)
+            .expect("manager BC_RELEASE");
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn get_node_info_for_ref_validates_inputs_and_handles() {
+    spawn_kernel_and_run(async |current_task| {
+        let env = NodeInfoFixture::new(current_task, true);
+        let other = BinderProcessFixture::new(current_task, &env.device);
+
+        // Null user argument returns EFAULT, matching Linux.
+        let err = env
+            .device
+            .ioctl(
+                current_task,
+                &env.manager.proc,
+                None,
+                uapi::BINDER_GET_NODE_INFO_FOR_REF,
+                UserAddress::NULL.into(),
+                Vec::new(),
+            )
+            .expect_err("null user_arg should fail");
+        assert_eq!(err, errno!(EFAULT));
+
+        // Non-zero strong_count, weak_count, or reserved1..3 return EINVAL.
+        let h = u32::from(env.manager_handle);
+        for bad in [
+            binder_node_info_for_ref { handle: h, strong_count: 1, ..Default::default() },
+            binder_node_info_for_ref { handle: h, weak_count: 1, ..Default::default() },
+            binder_node_info_for_ref { handle: h, reserved1: 1, ..Default::default() },
+            binder_node_info_for_ref { handle: h, reserved2: 1, ..Default::default() },
+            binder_node_info_for_ref { handle: h, reserved3: 1, ..Default::default() },
+        ] {
+            assert_eq!(
+                env.query(current_task, &env.manager.proc, bad).expect_err("bad input"),
+                errno!(EINVAL)
+            );
+        }
+
+        // Non-zero field validation runs before the context-manager permission check.
+        assert_eq!(
+            env.query(
+                current_task,
+                &other.proc,
+                binder_node_info_for_ref { handle: 1, reserved1: 1, ..Default::default() },
+            )
+            .expect_err("reserved1 on non-manager should fail with EINVAL before EPERM"),
+            errno!(EINVAL)
+        );
+
+        // Handle 0 (ContextManager) and an unknown handle return EINVAL.
+        for bad_handle in [0u32, 99u32] {
+            assert_eq!(
+                env.query_handle(current_task, &env.manager.proc, bad_handle)
+                    .expect_err("bad handle"),
+                errno!(EINVAL)
+            );
+        }
+
+        // Remote BC_INCREFS does not increment weak_count (Linux reports only local weak refs),
+        // and a weak-only handle returns EINVAL even while another process keeps the node alive.
+        let other_handle = env.acquire_handle(&other.proc);
+        handle_refcount_operation(&env.manager.proc, BC_INCREFS, env.manager_handle)
+            .expect("manager BC_INCREFS");
+        handle_refcount_operation_done(&env.owner().proc, BC_INCREFS_DONE, env.object.local)
+            .expect("BC_INCREFS_DONE");
+        let info = env.query_manager_handle(current_task).expect("strong + weak handle");
+        assert_eq!(info.handle, u32::from(env.manager_handle));
+        assert_eq!(info.strong_count, 2);
+        assert_eq!(info.weak_count, 0);
+        assert_eq!(info.reserved1, 0);
+        assert_eq!(info.reserved2, 0);
+        assert_eq!(info.reserved3, 0);
+
+        handle_refcount_operation(&env.manager.proc, BC_RELEASE, env.manager_handle)
+            .expect("manager BC_RELEASE");
+        assert_eq!(
+            env.query_manager_handle(current_task).expect_err("weak-only handle should fail"),
+            errno!(EINVAL)
+        );
+
+        handle_refcount_operation(&env.manager.proc, BC_DECREFS, env.manager_handle)
+            .expect("manager BC_DECREFS");
+        handle_refcount_operation(&other.proc, BC_RELEASE, other_handle).expect("other BC_RELEASE");
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn get_node_info_for_ref_counts_in_flight_transaction_until_buffer_freed() {
+    spawn_kernel_and_run(async |current_task| {
+        let env = NodeInfoFixture::new(current_task, true);
+
+        // Send a oneway transaction from manager targeting the owner's object: the driver holds
+        // a temporary strong reference on the target object until the owner frees the buffer.
+        env.send_oneway_transaction(current_task, 7);
+
+        let info = env.query_manager_handle(current_task).expect("during in-flight transaction");
+        assert_eq!(info.strong_count, 2);
+        assert_eq!(info.weak_count, 0);
+
+        let buffer_addr =
+            match env.owner().proc.lock().command_queue.pop_front().expect("oneway queued") {
+                QueuedCommand {
+                    command:
+                        Command::OnewayTransaction(TransactionData {
+                            buffers: TransactionBuffers { data, .. },
+                            ..
+                        }),
+                    ..
+                } => data.address,
+                other => panic!("unexpected command: {:?}", other),
+            };
+        env.owner().proc.handle_free_buffer(buffer_addr).expect("handle_free_buffer");
+
+        // Once the transaction buffer is freed, strong_count returns to 1.
+        let info = env.query_manager_handle(current_task).expect("after BC_FREE_BUFFER");
+        assert_eq!(info.strong_count, 1);
+        assert_eq!(info.weak_count, 0);
+
+        handle_refcount_operation(&env.manager.proc, BC_RELEASE, env.manager_handle)
+            .expect("manager BC_RELEASE");
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn get_node_info_for_ref_succeeds_for_dead_node() {
+    spawn_kernel_and_run(async |current_task| {
+        let mut env = NodeInfoFixture::new(current_task, true);
+        let client = BinderProcessFixture::new(current_task, &env.device);
+        let client_handle = env.acquire_handle(&client.proc);
+
+        // Subscribe to death notifications and queue an in-flight oneway transaction so the
+        // owner holds an active-transaction ref (manager + client + tx = 3).
+        const DEATH_COOKIE: binder_uintptr_t = 0xdead_beef;
+        env.manager
+            .proc
+            .handle_request_death_notification(env.manager_handle, DEATH_COOKIE)
+            .expect("request death notification");
+        env.send_oneway_transaction(current_task, 9);
+        assert_eq!(
+            env.query_manager_handle(current_task).expect("before owner exit").strong_count,
+            3
+        );
+
+        // Owning process exits before the context manager processes BR_DEAD_BINDER.
+        env.drop_owner();
+        assert!(env.object.owner.upgrade().is_none());
+        assert_matches!(
+            env.manager.proc.lock().command_queue.front(),
+            Some(QueuedCommand { command: Command::DeadBinder(DEATH_COOKIE), .. })
+        );
+
+        // The ioctl still succeeds and reports the remaining remote strong count (in-flight
+        // transaction refs owned by the exited process are dropped: 3 -> 2).
+        let info = env.query_manager_handle(current_task).expect("dead node with client");
+        assert_eq!(info.handle, u32::from(env.manager_handle));
+        assert_eq!(info.strong_count, 2);
+        assert_eq!(info.weak_count, 0);
+        assert_eq!(info.reserved1, 0);
+        assert_eq!(info.reserved2, 0);
+        assert_eq!(info.reserved3, 0);
+
+        // Once the external client releases its handle, strong_count drops to 1.
+        handle_refcount_operation(&client.proc, BC_RELEASE, client_handle)
+            .expect("client BC_RELEASE");
+        let info = env.query_manager_handle(current_task).expect("dead node manager only");
+        assert_eq!(info.strong_count, 1);
+        assert_eq!(info.weak_count, 0);
+
+        handle_refcount_operation(&env.manager.proc, BC_RELEASE, env.manager_handle)
+            .expect("manager BC_RELEASE");
     })
     .await;
 }

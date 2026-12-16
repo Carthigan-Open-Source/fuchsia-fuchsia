@@ -54,7 +54,8 @@ const MIN_CONNECTION_EST_TIME: zx::MonotonicDuration = zx::MonotonicDuration::fr
 /// This is used during connection establishment when both devices attempt to establish
 /// a connection at the same time.
 /// See AVRCP 1.6.2, Section 4.1.1 for more details.
-const MAX_CONNECTION_EST_TIME: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(1000);
+pub(crate) const MAX_CONNECTION_EST_TIME: zx::MonotonicDuration =
+    zx::MonotonicDuration::from_millis(1000);
 
 /// Arbitrary threshold amount of time used to determine if two connections were
 /// established at "the same time".
@@ -299,10 +300,11 @@ struct RemotePeer {
     /// again immediately.
     attempt_control_connection: bool,
 
-    /// Set true to let the state watcher know that it should attempt to make
-    /// outgoing l2cap browse connection to the peer for browse channel. Set
-    /// to false after a failed connection attempt so that we don't attempt to
-    /// connect again immediately.
+    /// Set true to let the state watcher know that it should attempt to make an
+    /// outgoing L2CAP connection to the peer for the browse channel once the
+    /// control channel is connected. Remains false until browsing is explicitly
+    /// requested (or preserved across a connection collision), and is reset to
+    /// false when an attempt starts, succeeds, or fails.
     attempt_browse_connection: bool,
 
     /// Set true to let the state watcher know that any outstanding `control_channel` processing
@@ -519,6 +521,7 @@ impl RemotePeer {
             if attempt_reconnection { "" } else { "not " }
         );
         self.browse_command_handler.reset();
+        self.browsable_player = None;
         self.cancel_browse_task = true;
         self.browse_channel.disconnect();
         self.last_browse_connected_time = None;
@@ -529,17 +532,23 @@ impl RemotePeer {
     }
 
     /// Reset both browse and control channels.
-    /// `attempt_reconnection` will cause state_watcher to attempt to make an outgoing connection when
-    /// woken.
+    ///
+    /// If `attempt_reconnection` is true, `state_watcher` will attempt to make an outgoing
+    /// control connection when woken, and will also reconnect the browse channel if it was
+    /// already connected, connecting, or requested.
     fn reset_connections(&mut self, attempt_reconnection: bool) {
-        self.reset_browse_connection(attempt_reconnection);
+        let reconnect_browse = attempt_reconnection
+            && (self.browse_connected()
+                || self.browse_channel.is_connecting()
+                || self.attempt_browse_connection);
+        self.reset_browse_connection(reconnect_browse);
         self.reset_control_connection(attempt_reconnection);
     }
 
     /// Initiates an outbound L2CAP connection request for `conn_type`.
-    /// Transitions the channel to `Connecting` and returns a future resolving to the established
-    /// [`Channel`], or `None` if the channel is not ready to connect (already connected or
-    /// connecting, or attempting a browse connection without an active control channel).
+    /// Transitions the control channel to `Connecting` (browse enters `Connecting` when
+    /// `state_watcher` schedules the browse attempt) and returns a future resolving to the
+    /// established [`Channel`], or `None` if the channel is not ready to connect.
     fn connect(
         &mut self,
         conn_type: AVCTPConnectionType,
@@ -552,10 +561,9 @@ impl RemotePeer {
                 self.control_channel.connecting();
             }
             AVCTPConnectionType::Browse => {
-                if !self.browse_channel.is_disconnected() || !self.control_connected() {
+                if !self.browse_channel.is_connecting() || !self.control_connected() {
                     return None;
                 }
-                self.browse_channel.connecting();
             }
         }
 
@@ -606,7 +614,9 @@ impl RemotePeer {
                 if self.browse_channel.is_connecting() {
                     return self.set_browse_connection(channel);
                 }
-                self.reset_browse_connection(true)
+                if self.browse_connected() {
+                    self.reset_browse_connection(true);
+                }
             }
         }
     }
@@ -675,30 +685,34 @@ impl RemotePeer {
         }
 
         info!("{} connected new control channel", self.peer_id);
+        self.attempt_control_connection = false;
         self.last_control_connected_time = Some(current_time);
         self.control_channel.connected(Arc::new(peer));
         self.handle_new_connection_event(AVCTPConnectionType::Control, true);
 
-        // Since control connection was newly established, allow browse
-        // connection to be attempted.
-        self.attempt_browse_connection = true;
         self.inspect.record_connected(current_time);
         self.wake_state_watcher();
     }
 
-    fn browse_connection(&mut self) -> Result<Arc<AvctpPeer>, Error> {
-        // If we are not connected, try to reconnect the next time we want to send a command.
-        if !self.browse_connected() {
-            if !self.control_connected() {
-                self.attempt_control_connection = true;
-                self.attempt_browse_connection = true;
-            }
-            self.wake_state_watcher();
+    fn schedule_browse_connection(&mut self) {
+        if !self.control_connected() && !self.control_channel.is_connecting() {
+            self.attempt_control_connection = true;
         }
+        if !self.browse_channel.is_connecting() {
+            self.attempt_browse_connection = true;
+        }
+        self.wake_state_watcher();
+    }
 
+    fn browse_connection(&mut self) -> Result<Arc<AvctpPeer>, Error> {
         match self.browse_channel.connection() {
             Some(peer) => Ok(peer.clone()),
-            None => Err(Error::RemoteNotFound),
+            None => {
+                // If we are not connected, schedule a browse connection attempt so a subsequent
+                // command can succeed once established.
+                self.schedule_browse_connection();
+                Err(Error::RemoteNotFound)
+            }
         }
     }
 
@@ -711,6 +725,18 @@ impl RemotePeer {
                 peer_id:% = self.peer_id,
                 max_tx_size = channel.max_tx_size();
                 "Browse channel max TX SDU size is below minimum {MIN_BROWSE_TX_SDU_SIZE}, disconnecting"
+            );
+            self.inspect.metrics().connection_error();
+            return;
+        }
+
+        // Browse connection may only be established after the control channel (AVRCP 1.6.2
+        // Section 4.1.1). Drop it without disturbing any in-flight control connection or scheduling
+        // unsolicited outgoing connections.
+        if !self.control_connected() {
+            warn!(
+                peer_id:% = self.peer_id;
+                "Browse channel received before control connection, disconnecting"
             );
             self.inspect.metrics().connection_error();
             return;
@@ -732,13 +758,6 @@ impl RemotePeer {
             }
         }
 
-        // Browse connection should only be accepted if control connection
-        // was already established.
-        if !self.control_connected() {
-            self.reset_connections(true);
-            return;
-        }
-
         if self.browse_connected() {
             // Just reset existing browse connection.
             self.reset_browse_connection(false);
@@ -746,6 +765,7 @@ impl RemotePeer {
 
         info!("{} connected new browse channel", self.peer_id);
         let peer = AvctpPeer::new(channel);
+        self.attempt_browse_connection = false;
         self.last_browse_connected_time = Some(current_time);
         self.browse_channel.connected(Arc::new(peer));
         self.handle_new_connection_event(AVCTPConnectionType::Browse, true);
@@ -1031,12 +1051,19 @@ impl RemotePeerHandle {
         self.peer.read().target_descriptor.map(|desc| desc.supports_browsing())
     }
 
+    #[cfg(test)]
     pub fn get_browsable_player(&self) -> Option<BrowsablePlayer> {
         self.peer.read().browsable_player.clone()
     }
 
     pub fn set_browsable_player(&self, player: Option<BrowsablePlayer>) {
         let mut lock = self.peer.write();
+        if player.is_some() && !lock.browse_connected() {
+            return;
+        }
+        if player.is_none() && lock.browsable_player.is_none() {
+            return;
+        }
         let peer_id = lock.peer_id;
         info!(peer_id:%; "Changing browsable player to {:?}", player.as_ref().map(|p| p.player_id));
         lock.browsable_player = player;
@@ -1171,15 +1198,14 @@ impl RemotePeerHandle {
         peer.wake_state_watcher();
     }
 
-    /// Sets the `attempt_browse_connection` flag to true and wakes up the state watcher to
-    /// initiate a browse connection request if not already connected.
+    /// Sets the `attempt_browse_connection` flag to true (and `attempt_control_connection` if
+    /// control is not already connected or connecting) and wakes up the state watcher to initiate
+    /// a browse connection request if not already connected.
     pub fn request_browse_connection(&self) {
-        if !self.is_control_connected() {
-            self.peer.write().attempt_control_connection = true;
-        }
         let mut lock = self.peer.write();
-        lock.attempt_browse_connection = true;
-        lock.wake_state_watcher();
+        if !lock.browse_connected() {
+            lock.schedule_browse_connection();
+        }
     }
 }
 
@@ -1392,7 +1418,16 @@ pub(crate) mod tests {
         assert!(peer_handle.is_control_connected());
 
         // Advance time by the maximum amount of time it would take to establish
-        // a connection.
+        // a connection. Browse should NOT be requested after requesting control alone.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+        assert!(!peer_handle.is_browse_connected());
+
+        // Explicitly requesting the browse connection should initiate it.
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
@@ -1595,10 +1630,17 @@ pub(crate) mod tests {
         // Set control channel manually to test browse channel connection retry
         let _remote = set_incoming_control_connection(&peer_handle, transport);
 
-        // Browse is still not connected,
+        // Browse is still not connected, and no outgoing browse connection is started until
+        // requested.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         assert!(peer_handle.is_control_connected());
         assert!(!peer_handle.is_browse_connected());
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1669,6 +1711,9 @@ pub(crate) mod tests {
         // Run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         assert!(peer_handle.is_control_connected());
+
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1759,6 +1804,9 @@ pub(crate) mod tests {
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         assert!(peer_handle.is_control_connected());
 
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
@@ -1794,10 +1842,16 @@ pub(crate) mod tests {
         expect_channel_closed(&mut exec, &mut remote);
         expect_channel_closed(&mut exec, &mut remote2);
         expect_channel_writable(&mut exec, &mut remote3);
+
+        // Replacement control connection should not automatically initiate a browse connection.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+        assert!(!peer_handle.is_browse_connected());
     }
 
-    /// Tests that when new inbound control connection comes in, previous
-    /// control and browse connections are dropped.
+    /// Tests that an incoming browse channel arriving before a control connection is dropped
+    /// without scheduling outgoing control or browse connections.
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
@@ -1806,12 +1860,12 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(1);
-        let (peer_handle, _target_delegate, mut _profile_server) = setup_remote_peer(id);
+        let (mut peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
 
-        // Set the descriptor to simulate service found for peer - while unusual, this peer
-        // advertises a non-standard PSM.
+        // Set the descriptor to simulate service found for a browsing-capable peer.
         peer_handle.set_target_descriptor(AvrcpService::Target {
-            features: AvrcpTargetFeatures::CATEGORY1,
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
             psm: Psm::AVCTP,
             protocol_version: AvrcpProtocolVersion(1, 6),
         });
@@ -1821,10 +1875,28 @@ pub(crate) mod tests {
 
         // Peer connects with a new l2cap connection for browse channel.
         // Since control channel was not already connected, verify that
-        // browse channel was dropped.
-        let _remote = set_incoming_browse_connection(&peer_handle, transport);
+        // browse channel was dropped without scheduling outgoing connections.
+        let mut remote = set_incoming_browse_connection(&peer_handle, transport);
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
         assert!(!peer_handle.is_browse_connected());
+        expect_channel_closed(&mut exec, &mut remote);
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Disconnected",
+                browse: "Disconnected",
+            },
+            metrics: contains {
+                connection_errors: 1u64,
+                control_connections: 0u64,
+                browse_connections: 0u64,
+            }
+        });
     }
 
     /// Tests that when control/browse channels are established by incoming connections,
@@ -2399,7 +2471,9 @@ pub(crate) mod tests {
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         assert!(peer_handle.is_control_connected());
 
-        // Advance time so the outgoing browse connection is requested.
+        // Request outgoing browse connection and advance time so it starts.
+        peer_handle.request_browse_connection();
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
@@ -2599,6 +2673,8 @@ pub(crate) mod tests {
         assert!(peer_handle.is_control_connected());
 
         // Start outgoing browse connection and hold its request in flight.
+        peer_handle.request_browse_connection();
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
         let browse_request = expect_connect_request(&mut exec, &mut profile_server)
@@ -2667,6 +2743,8 @@ pub(crate) mod tests {
         assert!(peer_handle.is_control_connected());
 
         // Start outgoing browse connection and hold its request in flight.
+        peer_handle.request_browse_connection();
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
         let browse_request = expect_connect_request(&mut exec, &mut profile_server)
@@ -2928,11 +3006,13 @@ pub(crate) mod tests {
             protocol_version: AvrcpProtocolVersion(1, 6),
         });
 
-        // Establish an incoming control connection; state_watcher spawns the delayed outgoing
-        // browse connection task.
+        // Establish an incoming control connection and request browse so state_watcher spawns the
+        // delayed outgoing browse connection task.
         let remote_control = set_incoming_control_connection(&peer_handle, transport);
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
         assert!(peer_handle.is_control_connected());
+        peer_handle.request_browse_connection();
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
 
         let mut next_request_fut = pin!(profile_requests.next());
         assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
@@ -2944,7 +3024,7 @@ pub(crate) mod tests {
 
         // Expire the browse connection delay; no outgoing browse connect request should be made.
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
-        assert!(exec.wake_expired_timers());
+        let _ = exec.wake_expired_timers();
         assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
         assert!(!peer_handle.is_control_connected());
         assert!(!peer_handle.is_browse_connected());
@@ -4440,5 +4520,524 @@ pub(crate) mod tests {
             },
             metrics: contains {},
         });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn incoming_control_connection_does_not_initiate_browse(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        // Case 1: Browsing-capable descriptors discovered before the incoming control connection.
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(1));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.set_controller_descriptor(AvrcpService::Controller {
+            features: AvrcpControllerFeatures::CATEGORY1
+                | AvrcpControllerFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        let _control_remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+        assert!(!peer_handle.is_browse_connected());
+
+        // Case 2: Incoming control connection arrives before browsing-capable descriptors.
+        let (peer_handle2, _target_delegate2, mut profile_server2) = setup_remote_peer(PeerId(2));
+        let _control_remote2 = set_incoming_control_connection(&peer_handle2, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        peer_handle2.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle2.set_controller_descriptor(AvrcpService::Controller {
+            features: AvrcpControllerFeatures::CATEGORY1
+                | AvrcpControllerFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server2);
+        assert!(peer_handle2.is_control_connected());
+        assert!(!peer_handle2.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn request_browse_connection_connects_control_then_browse(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(1));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        // First connection request must be for the control channel.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _control_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+
+        // Once control connects, browse is automatically initiated.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(peer_handle.is_browse_connected());
+
+        // Requesting browse again when already connected does not start another connect attempt.
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn request_browse_connection_while_control_connecting_connects_browse(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(1));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        peer_handle.request_control_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let control_request = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()));
+
+        // While control is Connecting, request a browse connection. It should neither open a
+        // duplicate control connection nor a premature browse connection.
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        let _control_remote = control_request.accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn simultaneous_control_collision_without_browse_does_not_initiate_browse(
+        transport: Transport,
+    ) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(123));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_control_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let mut remote1 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Collide within CONNECTION_THRESHOLD.
+        exec.set_fake_time((MIN_CONNECTION_EST_TIME / 2).after_now());
+        let _ = exec.wake_expired_timers();
+        let mut remote2 = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+        expect_channel_closed(&mut exec, &mut remote1);
+        expect_channel_closed(&mut exec, &mut remote2);
+
+        // Control retries after collision.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote3 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Browse was never requested, so it must NOT be initiated after reconnect.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+        assert!(!peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn simultaneous_control_collision_while_connecting_preserves_browse_request(
+        transport: Transport,
+    ) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(123));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        // Hold outgoing control connect request in flight.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let control_request = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()));
+
+        // Peer opens an incoming control connection while our outgoing attempt is in flight.
+        let mut incoming_control = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Outgoing control connection completes, triggering a collision reset.
+        let mut outgoing_control = control_request.accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+        expect_channel_closed(&mut exec, &mut incoming_control);
+        expect_channel_closed(&mut exec, &mut outgoing_control);
+
+        // First reconnect attempt after collision must be control (not a leaked browse timer).
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _control_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Pending browse request must still be honored after control reconnects.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn simultaneous_control_collision_after_connect_preserves_browse_request(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(123));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_browse_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let mut control1 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Collide before MIN_CONNECTION_EST_TIME while the outgoing browse task is still delayed
+        // on its timer (and within CONNECTION_THRESHOLD).
+        exec.set_fake_time((MIN_CONNECTION_EST_TIME / 2).after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+        let mut control2 = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+        expect_channel_closed(&mut exec, &mut control1);
+        expect_channel_closed(&mut exec, &mut control2);
+
+        // Control reconnects first; the prior browse task must have been canceled.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _control3 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+
+        // Browse reconnects once control is established.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn simultaneous_control_collision_with_connected_browse_reconnects_browse(
+        transport: Transport,
+    ) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(123));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        let mut control1 = set_incoming_control_connection(&peer_handle, transport);
+        let mut browse1 = set_incoming_browse_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(peer_handle.is_browse_connected());
+
+        // Colliding incoming control connection within CONNECTION_THRESHOLD drops both channels.
+        exec.set_fake_time((MIN_CONNECTION_EST_TIME / 2).after_now());
+        let _ = exec.wake_expired_timers();
+        let mut control2 = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+        expect_channel_closed(&mut exec, &mut control1);
+        expect_channel_closed(&mut exec, &mut control2);
+        expect_channel_closed(&mut exec, &mut browse1);
+
+        // Both control and browse should reconnect in order.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _control3 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse2 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn incoming_browse_before_control_preserves_in_flight_control_connection(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (mut peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(1));
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        peer_handle.request_control_connection();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let control_request = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()));
+
+        // An incoming browse channel arriving while control is still Connecting is dropped
+        // without resetting the in-flight control attempt or scheduling browse.
+        let mut remote_browse = set_incoming_browse_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+        expect_channel_closed(&mut exec, &mut remote_browse);
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                control: "Connecting",
+                browse: "Disconnected",
+            },
+            metrics: contains {
+                connection_errors: 1u64,
+                control_connections: 0u64,
+                browse_connections: 0u64,
+            }
+        });
+
+        // Accepting the in-flight control request completes control cleanly and does NOT trigger
+        // an outgoing browse connection.
+        let mut control_remote = control_request.accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        expect_channel_writable(&mut exec, &mut control_remote);
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+        assert!(!peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn send_browse_command_while_control_connected_initiates_browse(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(1));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let _control_remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+
+        // Sending a browse command while browse is disconnected returns RemoteNotFound and
+        // schedules an outgoing browse connection attempt.
+        let mut send_fut =
+            pin!(peer_handle.send_browse_command(u8::from(&PduId::GetFolderItems), &[]));
+        assert_matches!(
+            exec.run_until_stalled(&mut send_fut),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn browse_disconnect_clears_browsable_player(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(842));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let _remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        let remote_browse = set_incoming_browse_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        let remote_browse_peer = AvctpPeer::new(remote_browse);
+        let mut remote_browse_commands = remote_browse_peer.take_command_stream();
+
+        // Complete post-browse setup to populate `browsable_player`. Scope commands so their
+        // `Arc` references to the remote `AvctpPeer` drop before we close the browse channel.
+        {
+            let cmd = get_next_avctp_command(&mut exec, &mut remote_browse_commands);
+            let _ = decode_avctp_command(&cmd, PduId::GetFolderItems);
+            let mock_players = vec![BrowseableItem::MediaPlayer(MediaPlayerItem::new(
+                1,
+                1,
+                1,
+                PlaybackStatus::Playing,
+                [0x0000000000B7016F, 0x02000000000000],
+                "player 1".to_string(),
+            ))];
+            let players_resp = GetFolderItemsResponse::new_success(1, mock_players);
+            send_avctp_response(PduId::GetFolderItems, &players_resp, &cmd);
+        }
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        {
+            let cmd = get_next_avctp_command(&mut exec, &mut remote_browse_commands);
+            let _ = decode_avctp_command(&cmd, PduId::SetBrowsedPlayer);
+            let set_resp = SetBrowsedPlayerResponse::new_success(1, 0, vec![])
+                .expect("should not return error");
+            send_avctp_response(PduId::SetBrowsedPlayer, &set_resp, &cmd);
+        }
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.get_browsable_player().is_some());
+
+        // Drop the remote browse channel to close browsing while keeping control open.
+        drop(remote_browse_commands);
+        drop(remote_browse_peer);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        assert!(peer_handle.is_control_connected());
+        assert!(!peer_handle.is_browse_connected());
+        assert!(peer_handle.get_browsable_player().is_none());
+
+        // Disconnecting the browse channel must not schedule an automatic reconnect.
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
     }
 }

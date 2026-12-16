@@ -440,5 +440,49 @@ TEST(SuperblockTest, SuperblockJournalUnderflowDetection) {
   EXPECT_EQ(superblock.error_value(), ZX_ERR_BAD_STATE);
 }
 
+TEST(SuperblockTest, CheckSuperblockRejectsInvalidFvmSliceSizeAndWraparound) {
+  Superblock info = {};
+  FillSuperblockFields(&info);
+  SetMinfsFlagFvm(info);
+  info.ibm_block = kFVMBlockInodeBmStart;
+  info.abm_block = kFVMBlockDataBmStart;
+  info.ino_block = kFVMBlockInodeStart;
+  info.integrity_start_block = kFvmSuperblockBackup;
+  info.dat_block = kFVMBlockDataStart;
+  info.ibm_slices = 1;
+  info.abm_slices = 1;
+  info.ino_slices = 1;
+  info.integrity_slices = 64;
+  info.dat_slices = 1;
+
+  // Zero slice size.
+  info.slice_size = 0;
+  UpdateChecksum(&info);
+  zx::result<> status = CheckSuperblock(info, info.block_count);
+  ASSERT_TRUE(status.is_error());
+  EXPECT_EQ(status.error_value(), ZX_ERR_IO_DATA_INTEGRITY);
+
+  // Non-block-multiple slice size.
+  info.slice_size = kMinfsBlockSize + 1;
+  UpdateChecksum(&info);
+  status = CheckSuperblock(info, info.block_count);
+  ASSERT_TRUE(status.is_error());
+  EXPECT_EQ(status.error_value(), ZX_ERR_IO_DATA_INTEGRITY);
+
+  // Valid slice size (32 KiB) passes.
+  info.slice_size = 4 * kMinfsBlockSize;
+  UpdateChecksum(&info);
+  EXPECT_TRUE(CheckSuperblock(info, info.block_count).is_ok());
+
+  // 32-bit wraparound on inode_count must not pass with zero slices.
+  info.inode_count = 0xFFFFFFE1u;
+  info.ibm_slices = 0;
+  info.ino_slices = 0;
+  UpdateChecksum(&info);
+  status = CheckSuperblock(info, info.block_count);
+  ASSERT_TRUE(status.is_error());
+  EXPECT_EQ(status.error_value(), ZX_ERR_INVALID_ARGS);
+}
+
 }  // namespace
 }  // namespace minfs

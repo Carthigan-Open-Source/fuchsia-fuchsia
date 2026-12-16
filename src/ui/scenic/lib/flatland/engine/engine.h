@@ -130,18 +130,22 @@ class Engine {
 
   // Checks whether any unculled, non-released layer exists on the display without realizing GPU
   // imports or invoking `DisplayCompositor::PrepareLayersForGpuComposition()`. Main thread only;
-  // every `ResolvedLayer::ImageContent::image` in the resolved layers must be non-null.
+  // every `ResolvedLayer::ImageContent::image` in the resolved layers must be non-null
+  // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#frame).
   bool HasRenderables(const FlatlandDisplay& display);
 
   // Returns all renderables reachable from the display's root transform, dropping any layers
   // whose client images were released via `ReleaseImageImmediately2()` and ensuring GPU imports
   // are terminal on the rest via `DisplayCompositor::PrepareLayersForGpuComposition()`. Main
   // thread only; every `ResolvedLayer::ImageContent::image` in the resolved layers must be
-  // non-null.
+  // non-null (src/ui/scenic/lib/flatland/image_import/DESIGN.md#frame,
+  // src/ui/scenic/lib/flatland/image_import/DESIGN.md#trusted-on-main).
   //
   // The borrowed `ImportedImage*` pointers inside the returned layers stay valid only until the
   // caller yields the main loop: the global `UberStructSystem` holds the images, and their
-  // cleanup is posted to main.
+  // cleanup is posted to main
+  // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#ownership,
+  // src/ui/scenic/lib/flatland/image_import/DESIGN.md#cleanup-on-main).
   Renderables PrepareRenderablesForGpuComposition(const FlatlandDisplay& display);
 
   static constexpr uint32_t kNumDisplayFramebuffers = 2;

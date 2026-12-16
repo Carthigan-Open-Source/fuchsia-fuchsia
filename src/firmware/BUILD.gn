@@ -9,7 +9,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "drivers/usb-fastboot-function:tests",
-    "fastboot-usb:tests",
     "gigaboot/cpp/tests",
     "gigaboot/src:tests",
     "lib/android_bootloader_message/rust:tests",
@@ -21,6 +20,7 @@ group("tests") {
     "lib/zbi/test",
     "lib/zircon_boot/test",
     "paver:tests",
+    "phys:tests",
   ]
 }
 

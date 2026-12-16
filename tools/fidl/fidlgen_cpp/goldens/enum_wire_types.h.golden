@@ -33,6 +33,18 @@ using MyFlexibleEnumWithCustomUnknown = ::test_enum::MyFlexibleEnumWithCustomUnk
 
 using MyEmptyFlexibleEnum = ::test_enum::MyEmptyFlexibleEnum;
 
+using MyStrictUint8Enum = ::test_enum::MyStrictUint8Enum;
+
+using MyFlexibleUint16Enum = ::test_enum::MyFlexibleUint16Enum;
+
+using MyStrictUint64Enum = ::test_enum::MyStrictUint64Enum;
+
+using MyStrictInt8Enum = ::test_enum::MyStrictInt8Enum;
+
+using MyFlexibleInt16Enum = ::test_enum::MyFlexibleInt16Enum;
+
+using MyStrictInt64Enum = ::test_enum::MyStrictInt64Enum;
+
 }  // namespace wire
 }  // namespace test_enum
 namespace fidl {
@@ -70,6 +82,60 @@ struct internal::WireCodingTraits<::test_enum::wire::MyEmptyFlexibleEnum, ::fidl
   static constexpr bool kIsMemcpyCompatible = true;
 
   static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyEmptyFlexibleEnum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <bool IsRecursive>
+struct internal::WireCodingTraits<::test_enum::wire::MyStrictUint8Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = sizeof(uint8_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyStrictUint8Enum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <bool IsRecursive>
+struct internal::WireCodingTraits<::test_enum::wire::MyFlexibleUint16Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = sizeof(uint16_t);
+  static constexpr bool kIsMemcpyCompatible = true;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyFlexibleUint16Enum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <bool IsRecursive>
+struct internal::WireCodingTraits<::test_enum::wire::MyStrictUint64Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = sizeof(uint64_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyStrictUint64Enum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <bool IsRecursive>
+struct internal::WireCodingTraits<::test_enum::wire::MyStrictInt8Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = sizeof(int8_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyStrictInt8Enum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <bool IsRecursive>
+struct internal::WireCodingTraits<::test_enum::wire::MyFlexibleInt16Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = sizeof(int16_t);
+  static constexpr bool kIsMemcpyCompatible = true;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyFlexibleInt16Enum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <bool IsRecursive>
+struct internal::WireCodingTraits<::test_enum::wire::MyStrictInt64Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = sizeof(int64_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_enum::wire::MyStrictInt64Enum* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
   static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };
 

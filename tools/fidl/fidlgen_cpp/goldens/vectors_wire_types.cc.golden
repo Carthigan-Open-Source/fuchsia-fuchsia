@@ -15,6 +15,8 @@ void fidl::internal::WireCodingTraits<::test_vectors::wire::ExampleUseOfVectors,
   } else {
     internal::WireCodingTraits<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, IsRecursive>::Encode(encoder, &value->vector_of_uint8, position + 0, recursion_depth);
     internal::WireCodingTraits<::fidl::VectorView<::fidl::VectorView<bool>>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, false>, IsRecursive>::Encode(encoder, &value->vector_of_vector_of_bool, position + 16, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false, 16>, IsRecursive>::Encode(encoder, &value->const_bounded_vector, position + 32, recursion_depth);
+    internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<false, 16>, IsRecursive>::Encode(encoder, &value->const_bounded_string, position + 48, recursion_depth);
   }
 }
 
@@ -26,6 +28,10 @@ void fidl::internal::WireCodingTraits<::test_vectors::wire::ExampleUseOfVectors,
         decoder, position + 0, recursion_depth);
     internal::WireCodingTraits<::fidl::VectorView<::fidl::VectorView<bool>>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, false>, IsRecursive>::Decode(
         decoder, position + 16, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false, 16>, IsRecursive>::Decode(
+        decoder, position + 32, recursion_depth);
+    internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<false, 16>, IsRecursive>::Decode(
+        decoder, position + 48, recursion_depth);
   }
 }
 
@@ -35,6 +41,8 @@ template struct ::fidl::internal::WireCodingTraits<::test_vectors::wire::Example
 static_assert(std::is_standard_layout_v<::test_vectors::wire::ExampleUseOfVectors>);
 static_assert(offsetof(::test_vectors::wire::ExampleUseOfVectors, vector_of_uint8) == 0);
 static_assert(offsetof(::test_vectors::wire::ExampleUseOfVectors, vector_of_vector_of_bool) == 16);
+static_assert(offsetof(::test_vectors::wire::ExampleUseOfVectors, const_bounded_vector) == 32);
+static_assert(offsetof(::test_vectors::wire::ExampleUseOfVectors, const_bounded_string) == 48);
 static_assert(sizeof(::test_vectors::wire::ExampleUseOfVectors) == ::fidl::TypeTraits<::test_vectors::wire::ExampleUseOfVectors>::kPrimarySize);
 
 #pragma clang diagnostic pop

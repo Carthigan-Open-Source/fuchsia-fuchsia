@@ -26,7 +26,9 @@ FUCHSIA_FUZZER_OPTION(bool,       detect_leaks,       DetectLeaks,      false)
 FUCHSIA_FUZZER_OPTION(int64_t,    run_limit,          RunLimit,         zx::sec(1200).get())
 FUCHSIA_FUZZER_OPTION(uint64_t,   malloc_limit,       MallocLimit,      2ULL << 30)
 FUCHSIA_FUZZER_OPTION(uint64_t,   oom_limit,          OomLimit,         2ULL << 30)
-FUCHSIA_FUZZER_OPTION(int64_t,    purge_interval,     PurgeInterval,    zx::sec(1).get())
+// TODO(https://fxbug.dev/597069248): Restore default to 1s once ASan ReleaseMemoryPagesToOS works
+// on child VMARs.
+FUCHSIA_FUZZER_OPTION(int64_t,    purge_interval,     PurgeInterval,    zx::sec(0).get())
 FUCHSIA_FUZZER_OPTION(int32_t,    malloc_exitcode,    MallocExitcode,   2000)
 FUCHSIA_FUZZER_OPTION(int32_t,    death_exitcode,     DeathExitcode,    2001)
 FUCHSIA_FUZZER_OPTION(int32_t,    leak_exitcode,      LeakExitcode,     2002)

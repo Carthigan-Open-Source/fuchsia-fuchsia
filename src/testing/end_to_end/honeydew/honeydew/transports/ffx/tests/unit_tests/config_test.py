@@ -11,6 +11,7 @@ from typing import Any
 from unittest import mock
 
 from honeydew.transports.ffx import config as ffx_config
+from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.utils import host_shell
 
 # pylint: disable=protected-access
@@ -81,7 +82,7 @@ class FfxConfigTests(unittest.TestCase):
         mock_host_shell_run.assert_not_called()
 
         # Calling setup() again should fail
-        with self.assertRaises(ffx_config.FfxConfigError):
+        with self.assertRaises(ffx_errors.FfxConfigError):
             ffx_config_obj.setup(
                 binary_path=_BINARY_PATH,
                 logs_dir=_LOGS_DIR,
@@ -121,7 +122,7 @@ class FfxConfigTests(unittest.TestCase):
         ffx_config_obj: ffx_config.FfxConfig = ffx_config.FfxConfig()
 
         # Calling setup() again should fail
-        with self.assertRaises(ffx_config.FfxConfigError):
+        with self.assertRaises(ffx_errors.FfxConfigError):
             ffx_config_obj.close()
 
     @mock.patch("honeydew.transports.ffx.config.os.environ", {}, autospec=False)
@@ -160,7 +161,7 @@ class FfxConfigTests(unittest.TestCase):
         ffx_config_obj: ffx_config.FfxConfig = ffx_config.FfxConfig()
 
         # Calling setup() again should fail
-        with self.assertRaises(ffx_config.FfxConfigError):
+        with self.assertRaises(ffx_errors.FfxConfigError):
             ffx_config_obj.get_config()
 
     @mock.patch("honeydew.transports.ffx.config.os.path.exists", autospec=True)

@@ -35,7 +35,9 @@ rustc_test(
         "//src/sys/lib/cm_rust",
         "//src/sys/lib/component_debug",
         "//src/sys/lib/moniker",
+        "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures",
     ],
 )
 

@@ -59,6 +59,12 @@ constexpr uint64_t kProtocol_Foo_Ordinal = 6231434419097198905lu;
 
 [[maybe_unused]]
 constexpr ::fidl::MessageDynamicFlags kProtocol_Foo_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
+[[maybe_unused]]
+constexpr uint64_t kProtocol_RenamedBar_Ordinal = 1821519276973830236lu;
+
+[[maybe_unused]]
+constexpr ::fidl::MessageDynamicFlags kProtocol_RenamedBar_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
 }  // namespace test_versions
 
 ::fidl::WireResult<::test_versions::Protocol::Foo>::WireResult(
@@ -97,6 +103,42 @@ constexpr ::fidl::MessageDynamicFlags kProtocol_Foo_DynamicFlags = ::fidl::Messa
 
 ::fidl::WireUnownedResult<::test_versions::Protocol::Foo>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_versions::Protocol::Foo>(result) {}
 
+::fidl::WireResult<::test_versions::Protocol::RenamedBar>::WireResult(
+    ::fidl::UnownedClientEnd<::test_versions::Protocol> client,
+    ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>* request) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+  outgoing.Write(client.handle());
+  SetStatus(outgoing);
+}
+
+::fidl::WireResult<::test_versions::Protocol::RenamedBar>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_versions::Protocol::RenamedBar>(result) {}
+
+::fidl::WireUnownedResult<::test_versions::Protocol::RenamedBar>::WireUnownedResult(::fidl::UnownedClientEnd<::test_versions::Protocol> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>* request) {
+  constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_versions::Protocol::RenamedBar>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+  if (!allocation.is_ok()) {
+    SetStatus(allocation.error_value());
+    return;
+  }
+  uint8_t* buffer = allocation->data;
+  uint32_t request_byte_capacity = buffer_size;
+  uint8_t* request_bytes = buffer;
+
+  ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>> request_message(
+      request_bytes, request_byte_capacity, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+  outgoing.Write(client_end.handle());
+  SetStatus(outgoing);
+}
+::fidl::WireUnownedResult<::test_versions::Protocol::RenamedBar>::WireUnownedResult(
+    ::fit::result<::fidl::Error>&& decoded,
+    ::fidl::internal::MessageStorageViewBase* storage_view) : ::fidl::BaseWireResult<::test_versions::Protocol::RenamedBar>(::fidl::internal::StatusFromResult(decoded)) {}
+
+::fidl::WireUnownedResult<::test_versions::Protocol::RenamedBar>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_versions::Protocol::RenamedBar>(result) {}
+
 // api-coverage-fidl-name:test.versions/Protocol.Foo
 
 ::fidl::OneWayStatus fidl::internal::WireWeakOnewayClientImpl<::test_versions::Protocol>::Foo() {
@@ -108,6 +150,18 @@ constexpr ::fidl::MessageDynamicFlags kProtocol_Foo_DynamicFlags = ::fidl::Messa
 }
 
 // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+::fidl::OneWayStatus fidl::internal::WireWeakOnewayClientImpl<::test_versions::Protocol>::RenamedBar() {
+  __UNINITIALIZED
+  ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar> _request_object{};
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::ChannelTransport> _request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, &_request_object);
+  return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+}
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 
 // api-coverage-fidl-name:test.versions/Protocol.Foo
 
@@ -126,6 +180,24 @@ constexpr ::fidl::MessageDynamicFlags kProtocol_Foo_DynamicFlags = ::fidl::Messa
 }
 
 // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+::fidl::OneWayStatus fidl::internal::WireWeakOnewayBufferClientImpl<::test_versions::Protocol>::RenamedBar() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_versions::Protocol::RenamedBar>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    return ::fidl::OneWayStatus{_allocation.error_value()};
+  }
+
+  ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar> _request{};
+  ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>> _request_message(
+      _allocation->data, _buffer_size, &_request);
+  return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+}
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 
 ::fidl::internal::WireEventDispatcher<::test_versions::Protocol>::WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_versions::Protocol>* event_handler)
     : IncomingEventDispatcher(event_handler) {}
@@ -178,10 +250,25 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::t
           return ::fidl::Status::Ok();
         },
     },
+    {
+        ::test_versions::kProtocol_RenamedBar_Ordinal,
+        [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+           internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+          ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+              msg, metadata);
+          if (unlikely(!decoded.is_ok())) {
+            return decoded.error_value();
+          }
+          ::fidl::internal::WireCompleter<::test_versions::Protocol::RenamedBar>::Sync completer(txn);
+          reinterpret_cast<::fidl::WireServer<::test_versions::Protocol>*>(interface)->RenamedBar(
+              completer);
+          return ::fidl::Status::Ok();
+        },
+    },
 };
 
 const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_versions::Protocol>::entries_end_ =
-    &entries_[1];
+    &entries_[2];
 const ::fidl::internal::UnknownMethodHandlerEntry fidl::internal::WireServerDispatcher<::test_versions::Protocol>::unknown_method_handler_entry_ = {
     .openness = ::fidl::internal::Openness::kOpen,
     .dispatch = [](void* interface, uint64_t method_ordinal,
@@ -242,6 +329,24 @@ void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<:
 template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::Foo>, ::fidl::internal::WireCodingConstraintEmpty, true>;
 template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::Foo>, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>::TransactionalRequest() {
+  ::fidl::InitTxnHeader(&header, 0, ::test_versions::kProtocol_RenamedBar_Ordinal, ::test_versions::kProtocol_RenamedBar_DynamicFlags);
+}
+
+template <bool IsRecursive>
+void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+                                                                                                                                                                                         ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  *position.As<fidl_message_header_t>() = value->header;
+}
+
+template <bool IsRecursive>
+void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+}
+
+template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
 // api-coverage-fidl-name:test.versions/Protocol.Foo
 
 ::fidl::OneWayStatus
@@ -263,6 +368,28 @@ fidl::internal::WireSyncBufferClientImpl<::test_versions::Protocol>::Foo() {
 }
 
 // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+::fidl::OneWayStatus
+fidl::internal::WireSyncClientImpl<::test_versions::Protocol>::RenamedBar() {
+  ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar> _request{};
+  return ::fidl::WireResult<::test_versions::Protocol::RenamedBar>(
+      ::fidl::UnownedClientEnd<::test_versions::Protocol>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+}
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+::fidl::OneWayStatus
+fidl::internal::WireSyncBufferClientImpl<::test_versions::Protocol>::RenamedBar() {
+  ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar> _request{};
+  return ::fidl::WireUnownedResult<::test_versions::Protocol::RenamedBar>(
+      ::fidl::UnownedClientEnd<::test_versions::Protocol>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+}
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 
 #pragma clang diagnostic pop
 

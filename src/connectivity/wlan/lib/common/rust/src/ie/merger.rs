@@ -37,15 +37,14 @@ impl IesMerger {
 
     pub fn merge(&mut self, ies: &[u8]) {
         for (ie_type, range) in IeSummaryIter::new(ies) {
-            let add_new = match self.ies_updater.get(&ie_type) {
-                Some(old) => should_add_new(ie_type, old, &ies[range.clone()]),
-                None => true,
+            let (add_new, new_addition_len) = match self.ies_updater.get(&ie_type) {
+                Some(old) => (should_add_new(ie_type, old, &ies[range.clone()]), range.len()),
+                None => (true, ie_header_len(&ie_type) + range.len()),
             };
-            let new_addition_len = range.end - range.start;
             // IesMerger has a buffer limit so an unfriendly AP can't cause us to run out of
             // memory by repeatedly changing the IEs.
             if add_new {
-                if self.ies_updater.buf_len() + new_addition_len <= IES_MERGER_BUFFER_LIMIT {
+                if self.ies_updater.total_len() + new_addition_len <= IES_MERGER_BUFFER_LIMIT {
                     // Setting IE should not fail because we parsed them from an IE chain in the
                     // first place, so the length of the IE body would not exceed 255 bytes.
                     if let Err(_e) = self.ies_updater.set(ie_type, &ies[range]) {
@@ -81,21 +80,28 @@ pub struct IesUpdater {
     // An index of the IEs we are going to keep. Mapping from IeType to the range of the
     // corresponding bytes in the underlying buffer.
     ies_summaries: BTreeMap<IeType, Range<usize>>,
+    // Total serialized header and extra prefix bytes for entries currently in `ies_summaries`.
+    ies_summaries_bytes: usize,
     ies_buf: Vec<u8>,
 }
 
 impl IesUpdater {
     pub fn new(ies: Vec<u8>) -> Self {
         let mut ies_summaries = BTreeMap::new();
+        let mut ies_summaries_bytes = 0;
         for (ie_type, range) in IeSummaryIter::new(&ies[..]) {
-            ies_summaries.insert(ie_type, range);
+            if ies_summaries.insert(ie_type, range).is_none() {
+                ies_summaries_bytes += ie_header_len(&ie_type);
+            }
         }
-        Self { ies_summaries, ies_buf: ies }
+        Self { ies_summaries, ies_summaries_bytes, ies_buf: ies }
     }
 
     /// Remove any IE with the corresponding `ie_type`.
     pub fn remove(&mut self, ie_type: &IeType) {
-        self.ies_summaries.remove(ie_type);
+        if self.ies_summaries.remove(ie_type).is_some() {
+            self.ies_summaries_bytes -= ie_header_len(ie_type);
+        }
     }
 
     /// Set an IE with the corresponding `ie_type`, replacing any existing entry with the same type.
@@ -109,7 +115,9 @@ impl IesUpdater {
 
         let start_idx = self.ies_buf.len();
         self.ies_buf.extend_from_slice(ie_content);
-        self.ies_summaries.insert(ie_type, start_idx..self.ies_buf.len());
+        if self.ies_summaries.insert(ie_type, start_idx..self.ies_buf.len()).is_none() {
+            self.ies_summaries_bytes += ie_header_len(&ie_type);
+        }
         Ok(())
     }
 
@@ -131,8 +139,9 @@ impl IesUpdater {
         self.ies_summaries.get(ie_type).map(|range| &self.ies_buf[range.clone()])
     }
 
-    fn buf_len(&self) -> usize {
-        self.ies_buf.len()
+    /// Return the combined byte count of `ies_buf` and the IE header bytes in `ies_summaries`.
+    fn total_len(&self) -> usize {
+        self.ies_buf.len() + self.ies_summaries_bytes
     }
 
     /// Build and return the modified IEs, sorted by order of IeType.
@@ -140,7 +149,7 @@ impl IesUpdater {
         let total_len = self
             .ies_summaries
             .iter()
-            .map(|(ie_type, r)| size_of::<Header>() + ie_type.extra_len() + (r.end - r.start))
+            .map(|(ie_type, r)| ie_header_len(ie_type) + (r.end - r.start))
             .sum();
         let mut ies = Vec::with_capacity(total_len);
         for (ie_type, range) in self.ies_summaries.iter() {
@@ -153,6 +162,10 @@ impl IesUpdater {
         }
         ies
     }
+}
+
+fn ie_header_len(ie_type: &IeType) -> usize {
+    size_of::<Header>() + ie_type.extra_len()
 }
 
 fn should_add_new(ie_type: IeType, old: &[u8], new: &[u8]) -> bool {
@@ -183,6 +196,7 @@ fn should_add_new(ie_type: IeType, old: &[u8], new: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ie::Id;
 
     // The beacon IEs here and the probe response IEs below are taken from the same router, with
     // the following modification:
@@ -444,8 +458,10 @@ mod tests {
             ies[last_idx] = i; // Tweak one value so the IEs is different, forcing a merge.
             ies_merger.merge(&ies[..]);
         }
-        // Verify we don't use too much memory.
-        assert!(ies_merger.ies_updater.buf_len() <= IES_MERGER_BUFFER_LIMIT);
+        // Verify we don't use too much memory and overwriting the same IE doesn't recount its
+        // header bytes.
+        assert!(ies_merger.ies_updater.total_len() <= IES_MERGER_BUFFER_LIMIT);
+        assert_eq!(ies_merger.ies_updater.ies_summaries_bytes, size_of::<Header>() + 6);
         // Verify buffer overflow flag is set to true.
         assert!(ies_merger.buffer_overflow());
 
@@ -454,6 +470,112 @@ mod tests {
         assert_eq!(ies.len(), result_ies.len());
         // Verify one IE picked (whichever IE is picked, all but the last byte are the same).
         assert_eq!(ies[..ies.len() - 1], result_ies[..result_ies.len() - 1]);
+    }
+
+    // Test that Vendor Specific IEs whose 6-byte body is stored entirely in `IeType::Vendor6`
+    // (leaving a zero-length payload slice in `ies_buf`) still count toward the buffer limit.
+    #[fuchsia::test]
+    fn test_merge_zero_payload_vendor_ies_respects_buffer_limit() {
+        // A 6-byte vendor IE body is absorbed into `IeType::Vendor6`, so `ies_buf` grows by 0
+        // bytes per IE while each unique header adds 8 bytes (2-byte header + 6-byte vendor
+        // header) to `ies_summaries_bytes` and the finalized output.
+        const VENDOR_IE_BODY_LEN: u8 = 6;
+        const VENDOR_IE_LEN: usize = size_of::<Header>() + VENDOR_IE_BODY_LEN as usize;
+
+        // Seed with a 6-byte SSID IE ("test"). Its initial `total_len()` is 8 bytes (6 bytes in
+        // `ies_buf` plus its 2-byte header in `ies_summaries_bytes`). Computing the iteration
+        // count dynamically from `IES_MERGER_BUFFER_LIMIT` lets us assert exact boundary behavior
+        // (merging continues right up to the `<=` limit and rejects subsequent IEs) even if
+        // `IES_MERGER_BUFFER_LIMIT` changes.
+        let initial_ssid_ie = [0x00, 0x04, b't', b'e', b's', b't'];
+        let mut ies_merger = IesMerger::new(initial_ssid_ie.to_vec());
+        let initial_total_len = ies_merger.ies_updater.total_len();
+        assert_eq!(initial_total_len, VENDOR_IE_LEN);
+        let max_merged_vendor_ies =
+            ((IES_MERGER_BUFFER_LIMIT - initial_total_len) / VENDOR_IE_LEN) as u64;
+        let num_vendor_ies = max_merged_vendor_ies + 1;
+
+        for i in 0..num_vendor_ies {
+            // Use distinct 6-byte headers so each iteration inserts a new `IeType::Vendor6` key.
+            let vendor_header = i.to_le_bytes();
+            let vendor_ie = [
+                Id::VENDOR_SPECIFIC.0,
+                VENDOR_IE_BODY_LEN,
+                vendor_header[0],
+                vendor_header[1],
+                vendor_header[2],
+                vendor_header[3],
+                vendor_header[4],
+                vendor_header[5],
+            ];
+            ies_merger.merge(&vendor_ie);
+            if i + 1 == max_merged_vendor_ies {
+                // Filling up to `IES_MERGER_BUFFER_LIMIT` should not trigger overflow yet.
+                assert!(!ies_merger.buffer_overflow());
+            } else if i == max_merged_vendor_ies {
+                // The first IE that would exceed `IES_MERGER_BUFFER_LIMIT` should set overflow.
+                assert!(ies_merger.buffer_overflow());
+            }
+        }
+
+        // Verify that exceeding IES_MERGER_BUFFER_LIMIT sets buffer_overflow and stops at the
+        // exact maximum number of Vendor6 IEs that fit. The finalized output is
+        // `size_of::<Header>()` bytes shorter than `total_len()` because the initial SSID header
+        // is counted once in `ies_buf` and once in `ies_summaries_bytes`, but emitted once.
+        let expected_total_len =
+            initial_total_len + (max_merged_vendor_ies as usize) * VENDOR_IE_LEN;
+        assert!(ies_merger.buffer_overflow());
+        assert_eq!(ies_merger.ies_updater.total_len(), expected_total_len);
+        let result_ies = ies_merger.finalize();
+        assert_eq!(result_ies.len(), expected_total_len - size_of::<Header>());
+
+        // `finalize()` sorts by `IeType`, so the initial SSID IE comes first followed by the
+        // lexicographically smallest merged Vendor6 IE (`[0; 6]`).
+        let first_vendor_ie = [Id::VENDOR_SPECIFIC.0, VENDOR_IE_BODY_LEN, 0, 0, 0, 0, 0, 0];
+        assert!(result_ies.starts_with(&[&initial_ssid_ie[..], &first_vendor_ie[..]].concat()));
+    }
+
+    #[fuchsia::test]
+    fn test_ie_updater_summary_bytes_tracking() {
+        // Duplicate SSID entries in the initial buffer should only count the header once.
+        let initial_ies = vec![0, 2, 10, 20, 0, 2, 30, 40];
+        let mut ies_updater = IesUpdater::new(initial_ies);
+        assert_eq!(ies_updater.ies_summaries_bytes, 2);
+        assert_eq!(ies_updater.total_len(), 10);
+
+        // Overwriting an existing entry with a longer payload appends only the new payload and
+        // does not recount the header.
+        ies_updater.set(IeType::SSID, &[50, 60, 70]).expect("overwrite SSID succeeds");
+        assert_eq!(ies_updater.ies_summaries_bytes, 2);
+        assert_eq!(ies_updater.total_len(), 13);
+
+        // Overwriting an existing entry with a shorter payload also appends only the new payload
+        // and does not recount the header.
+        ies_updater.set(IeType::SSID, &[80]).expect("overwrite SSID with shorter payload succeeds");
+        assert_eq!(ies_updater.ies_summaries_bytes, 2);
+        assert_eq!(ies_updater.total_len(), 14);
+        assert_eq!(ies_updater.get(&IeType::SSID), Some(&[80][..]));
+
+        // Inserting a new zero-payload Vendor6 IE adds 8 header/prefix bytes and 0 buffer bytes.
+        let vendor_type = IeType::new_vendor6([1, 2, 3, 4, 5, 6]);
+        ies_updater.set(vendor_type, &[]).expect("insert vendor6 succeeds");
+        assert_eq!(ies_updater.ies_summaries_bytes, 10);
+        assert_eq!(ies_updater.total_len(), 22);
+
+        // Overwriting the Vendor6 IE adds only its 1-byte payload.
+        ies_updater.set(vendor_type, &[0xaa]).expect("overwrite vendor6 succeeds");
+        assert_eq!(ies_updater.ies_summaries_bytes, 10);
+        assert_eq!(ies_updater.total_len(), 23);
+
+        // Removing the Vendor6 IE subtracts its 8 header/prefix bytes.
+        ies_updater.remove(&vendor_type);
+        assert_eq!(ies_updater.ies_summaries_bytes, 2);
+        assert_eq!(ies_updater.total_len(), 15);
+
+        // Removing an absent IE is a no-op.
+        ies_updater.remove(&vendor_type);
+        assert_eq!(ies_updater.ies_summaries_bytes, 2);
+        assert_eq!(ies_updater.total_len(), 15);
     }
 
     #[test]

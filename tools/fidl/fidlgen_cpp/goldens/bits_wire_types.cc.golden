@@ -89,4 +89,69 @@ void fidl::internal::WireCodingTraits<::test_bits::wire::EmptyBits, ::fidl::inte
 template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::EmptyBits, ::fidl::internal::WireCodingConstraintEmpty, true>;
 template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::EmptyBits, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+static_assert(std::is_standard_layout_v<::test_bits::wire::StrictUint8Bits>);
+static_assert(sizeof(::test_bits::wire::StrictUint8Bits) == sizeof(uint8_t));
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_bits::wire::StrictUint8Bits* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if (unlikely(static_cast<uint8_t>(*value) & ~129ull)) {
+    encoder->SetError(::fidl::internal::kCodingErrorUnknownBitSetInBitsValue);
+  }
+  *position.As<::test_bits::wire::StrictUint8Bits>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::test_bits::wire::StrictUint8Bits value = *position.As<::test_bits::wire::StrictUint8Bits>();
+  if (unlikely(static_cast<uint8_t>(value) & ~129ull)) {
+    decoder->SetError(::fidl::internal::kCodingErrorUnknownBitSetInBitsValue);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_bits::wire::FlexibleUint8Bits>);
+static_assert(sizeof(::test_bits::wire::FlexibleUint8Bits) == sizeof(uint8_t));
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_bits::wire::FlexibleUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_bits::wire::FlexibleUint8Bits* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  *position.As<::test_bits::wire::FlexibleUint8Bits>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_bits::wire::FlexibleUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::FlexibleUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::FlexibleUint8Bits, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_bits::wire::StrictUint16Bits>);
+static_assert(sizeof(::test_bits::wire::StrictUint16Bits) == sizeof(uint16_t));
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint16Bits, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_bits::wire::StrictUint16Bits* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if (unlikely(static_cast<uint16_t>(*value) & ~32769ull)) {
+    encoder->SetError(::fidl::internal::kCodingErrorUnknownBitSetInBitsValue);
+  }
+  *position.As<::test_bits::wire::StrictUint16Bits>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint16Bits, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::test_bits::wire::StrictUint16Bits value = *position.As<::test_bits::wire::StrictUint16Bits>();
+  if (unlikely(static_cast<uint16_t>(value) & ~32769ull)) {
+    decoder->SetError(::fidl::internal::kCodingErrorUnknownBitSetInBitsValue);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint16Bits, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_bits::wire::StrictUint16Bits, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
 #pragma clang diagnostic pop

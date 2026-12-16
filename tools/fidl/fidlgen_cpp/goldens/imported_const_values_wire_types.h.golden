@@ -29,6 +29,8 @@ namespace wire {
 
 struct MyStruct;
 
+struct MyConstBounds;
+
 struct MyStruct {
   uint8_t __reserved = {};
 };
@@ -36,6 +38,14 @@ struct MyStruct {
 constexpr ::test_dependent::wire::MyBits kBitsMember = ::test_dependent::wire::MyBits::kMember;
 
 constexpr ::test_dependent::wire::MyEnum kEnumMember = ::test_dependent::wire::MyEnum::kMember;
+
+struct MyConstBounds {
+  ::fidl::Array<uint8_t, 3> arr = {};
+
+  ::fidl::VectorView<uint8_t> vec = {};
+
+  ::fidl::StringView str = {};
+};
 
 }  // namespace wire
 }  // namespace test_importedconstvalues
@@ -69,6 +79,38 @@ struct ::fidl::internal::WireCodingTraits<::test_importedconstvalues::wire::MySt
 
   static void Encode(
       internal::WireEncoder* encoder, ::test_importedconstvalues::wire::MyStruct* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_importedconstvalues::wire::MyConstBounds> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 40;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 16;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_importedconstvalues::wire::MyConstBounds> : public std::true_type {};
+template <>
+struct IsWire<::test_importedconstvalues::wire::MyConstBounds> : public std::true_type {};
+template <>
+struct IsStruct<::test_importedconstvalues::wire::MyConstBounds> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_importedconstvalues::wire::MyConstBounds, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 40;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::Array<uint8_t, 3>, fidl::internal::WireCodingConstraintEmpty, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false, 3>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::StringView, fidl::internal::WireCodingConstraintString<false, 3>, IsRecursive>());
+  static constexpr bool kHasPadding = true;
+  using Base = WireStructCodingTraitsBase<::test_importedconstvalues::wire::MyConstBounds, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_importedconstvalues::wire::MyConstBounds* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
   static void Decode(
       internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };

@@ -4,7 +4,7 @@
 
 use fidl_fuchsia_settings::{LightError, LightGroup, LightState, LightType, LightValue};
 use fidl_fuchsia_ui_types::ColorRgb;
-use light_realm::{assert_fidl_light_group_eq, assert_lights_eq, HardwareLight, LightRealm};
+use light_realm::{HardwareLight, LightRealm, assert_fidl_light_group_eq, assert_lights_eq};
 use std::collections::HashMap;
 
 const LIGHT_NAME_1: &str = "light_name_1";
@@ -192,8 +192,12 @@ async fn test_watch_unknown_light_group_name() {
         .expect("realm should be created");
     let light_proxy = LightRealm::connect_to_light_marker(&realm);
 
-    // Unknown name should be rejected.
-    let _ = light_proxy.watch_light_group("unknown_name").await.expect_err("watch should fail");
+    // Unknown name should close the channel with NOT_FOUND.
+    let err = light_proxy.watch_light_group("unknown_name").await.expect_err("watch should fail");
+    assert!(
+        matches!(err, fidl::Error::ClientChannelClosed { epitaph, .. } if epitaph == zx::Status::NOT_FOUND),
+        "expected NOT_FOUND epitaph, got {err:?}"
+    );
 
     let _ = realm.destroy().await;
 }
@@ -308,6 +312,94 @@ async fn test_set_invalid_rgb_values() {
         .await
         .expect("set returns");
     assert_eq!(result, Err(LightError::InvalidValue));
+
+    let _ = realm.destroy().await;
+}
+
+#[fuchsia::test]
+async fn test_set_invalid_brightness_values() {
+    let realm = LightRealm::create_realm(get_test_hardware_lights())
+        .await
+        .expect("realm should be created");
+    let light_proxy = LightRealm::connect_to_light_marker(&realm);
+
+    for invalid in [-0.1, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let result = light_proxy
+            .set_light_group_values(
+                LIGHT_NAME_1,
+                &[LightState {
+                    value: Some(LightValue::Brightness(invalid)),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .expect("set returns");
+        assert_eq!(result, Err(LightError::InvalidValue));
+    }
+
+    for valid in [0.0, 1.0] {
+        let result = light_proxy
+            .set_light_group_values(
+                LIGHT_NAME_1,
+                &[LightState { value: Some(LightValue::Brightness(valid)), ..Default::default() }],
+            )
+            .await
+            .expect("set returns");
+        assert_eq!(result, Ok(()));
+    }
+
+    let _ = realm.destroy().await;
+}
+
+#[fuchsia::test]
+async fn test_light_watcher_receives_initial_and_updated_state() {
+    let realm = LightRealm::create_realm(get_test_hardware_lights())
+        .await
+        .expect("realm should be created");
+    let light_proxy = LightRealm::connect_to_light_marker(&realm);
+    let watcher_proxy = LightRealm::connect_to_light_watcher_marker(&realm);
+
+    let initial_groups = watcher_proxy.watch_light_groups().await.expect("watch groups completed");
+    assert_lights_eq!(initial_groups, get_test_light_groups());
+
+    let initial_group =
+        watcher_proxy.watch_light_group(LIGHT_NAME_1).await.expect("watch group completed");
+    assert_fidl_light_group_eq!(&initial_group, &get_test_light_groups()[LIGHT_NAME_1]);
+
+    let changed_light_state =
+        LightState { value: Some(LightValue::Brightness(0.25)), ..Default::default() };
+    light_proxy
+        .set_light_group_values(LIGHT_NAME_1, &[changed_light_state.clone()])
+        .await
+        .expect("fidl failed")
+        .expect("set failed");
+
+    let mut expected_light_info = get_test_light_groups();
+    let mut changed_light_group = expected_light_info[LIGHT_NAME_1].clone();
+    changed_light_group.lights = Some(vec![changed_light_state]);
+    let _ = expected_light_info.insert(LIGHT_NAME_1.to_string(), changed_light_group.clone());
+
+    let updated_groups = watcher_proxy.watch_light_groups().await.expect("watch groups completed");
+    let updated_group_from_list = updated_groups
+        .iter()
+        .find(|group| group.name.as_deref() == Some(LIGHT_NAME_1))
+        .expect("LIGHT_NAME_1 present in updated_groups");
+    assert_eq!(updated_group_from_list.lights, changed_light_group.lights);
+    assert_lights_eq!(updated_groups, expected_light_info);
+
+    let updated_group =
+        watcher_proxy.watch_light_group(LIGHT_NAME_1).await.expect("watch group completed");
+    assert_fidl_light_group_eq!(&updated_group, &changed_light_group);
+    assert_eq!(updated_group.lights, changed_light_group.lights);
+
+    let err = watcher_proxy
+        .watch_light_group("unknown_name")
+        .await
+        .expect_err("watch unknown group should fail");
+    assert!(
+        matches!(err, fidl::Error::ClientChannelClosed { epitaph, .. } if epitaph == zx::Status::NOT_FOUND),
+        "expected NOT_FOUND epitaph, got {err:?}"
+    );
 
     let _ = realm.destroy().await;
 }

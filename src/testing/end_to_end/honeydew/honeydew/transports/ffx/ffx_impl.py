@@ -22,7 +22,7 @@ from honeydew.transports.ffx.types import (
     TargetInfoData,
 )
 from honeydew.typing import custom_types
-from honeydew.utils import host_shell, properties
+from honeydew.utils import common, host_shell, properties
 
 _FFX_BINARY: str = "ffx"
 
@@ -86,6 +86,8 @@ class FfxImpl(ffx_interface.FFX):
 
     Raises:
         ValueError: If target_addr is provided and device_address_change is not provided.
+        FfxTimeoutError: If `DEFAULT_INIT_TIMEOUT_SECS` expires during initial
+            USB address refresh.
         FfxConnectionError: In case of failed to check FFX connection.
         FfxCommandError: In case of failure.
     """
@@ -115,14 +117,34 @@ class FfxImpl(ffx_interface.FFX):
             )
 
         self.verify_supported()
+        init_timeout = ffx_interface.DEFAULT_INIT_TIMEOUT_SECS
         if isinstance(self._target_addr, custom_types.UsbAddress):
+            deadline = time.monotonic() + init_timeout
             # USB CIDs are ephemeral across reboots, so a UsbAddress supplied
             # from a static testbed config (e.g. FUCHSIA_TESTBED_CONFIG after an
             # earlier test binary rebooted the target) may hold a stale CID.
             # Refresh by target_name before checking connectivity while
             # preserving the expected Usb address type.
-            self.get_target_address(refresh=True)
-        self.check_connection()
+            try:
+                self.get_target_address(refresh=True, timeout=init_timeout)
+            except ffx_errors.FfxCommandError as err:
+                if time.monotonic() >= deadline:
+                    raise ffx_errors.FfxTimeoutError(
+                        f"Timed out after {init_timeout}s refreshing USB "
+                        f"target address during FFX initialization for "
+                        f"{self._target_name}: {err}"
+                    ) from err
+                raise
+            check_timeout = deadline - time.monotonic()
+            if check_timeout <= 0:
+                raise ffx_errors.FfxTimeoutError(
+                    f"Timed out after {init_timeout}s refreshing USB "
+                    f"target address during FFX initialization for "
+                    f"{self._target_name}"
+                )
+        else:
+            check_timeout = init_timeout
+        self.check_connection(timeout=check_timeout)
 
     def verify_supported(self) -> None:
         """Verifies that FFX transport is supported by the Fuchsia device."""
@@ -152,14 +174,17 @@ class FfxImpl(ffx_interface.FFX):
         """Checks the FFX connection from host to Fuchsia device.
 
         Args:
-            timeout: Maximum time in seconds to wait for the connection. If
-                None (default), waits indefinitely.
+            timeout: Maximum time in seconds to wait for the connection. Must
+                be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
 
         Raises:
-            FfxConnectionError
+            ValueError: If `timeout` is NaN or `<= 0`.
+            FfxConnectionError: If FFX connection check fails.
         """
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         try:
-            self.wait_for_rcs_connection(timeout=timeout)
+            self.wait_for_rcs_connection(timeout=resolved_timeout)
         except errors.HoneydewError as err:
             raise ffx_errors.FfxConnectionError(
                 f"FFX connection check failed for {self._target_name} with err: {err}"
@@ -1088,6 +1113,13 @@ class FfxImpl(ffx_interface.FFX):
             target_addr: New target address of the device.
         """
         self._target_addr = target_addr
+
+        if not self.is_available:
+            _LOGGER.info(
+                "FFX is marked unavailable on %s, so skipping FFX connection check on address change.",
+                self._target_name,
+            )
+            return
 
         self.check_connection(
             timeout=_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS

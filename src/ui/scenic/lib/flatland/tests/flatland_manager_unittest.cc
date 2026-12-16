@@ -958,64 +958,103 @@ TEST_F(FlatlandManagerTest, SkipsOnFramePresentedComparison) {
   EXPECT_TRUE(info2.has_value());
 }
 
-TEST_F(FlatlandManagerTest, SkipsPresentCreditsComparison) {
+TEST_F(FlatlandManagerTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginAndSkipsPresentCredits) {
   // Client 1: skips both present credits and `OnNextFrameBegin`.
-  flatland::FlatlandConfig config1;
-  config1.skips_present_credits = true;
-  config1.skips_on_next_frame_begin = true;
-  FlatlandClient flatland1 = CreateFlatland(config1);
+  FlatlandClient flatland1 =
+      CreateFlatland({.skips_present_credits = true, .skips_on_next_frame_begin = true});
   const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
 
-  bool began1 = false;
+  size_t event_count1 = 0;
   flatland1.events().on_next_frame_begin =
-      [&began1](fuchsia_ui_composition::OnNextFrameBeginValues values) { began1 = true; };
+      [&event_count1](fuchsia_ui_composition::OnNextFrameBeginValues values) { ++event_count1; };
 
-  // Client 2: skips present credits, but still receives `OnNextFrameBegin`.
-  flatland::FlatlandConfig config2;
-  config2.skips_present_credits = true;
-  config2.skips_on_next_frame_begin = false;
-  FlatlandClient flatland2 = CreateFlatland(config2);
+  // Client 2: skips present credits, but still receives `OnNextFrameBegin` (without credits).
+  FlatlandClient flatland2 =
+      CreateFlatland({.skips_present_credits = true, .skips_on_next_frame_begin = false});
   const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
 
-  bool began2 = false;
+  std::optional<fuchsia_ui_composition::OnNextFrameBeginValues> values2;
   flatland2.events().on_next_frame_begin =
-      [&began2](fuchsia_ui_composition::OnNextFrameBeginValues values) { began2 = true; };
+      [&values2](fuchsia_ui_composition::OnNextFrameBeginValues values) {
+        values2 = std::move(values);
+      };
 
-  // Client 3: default config (uses present credits and receives `OnNextFrameBegin`).
-  flatland::FlatlandConfig config3;
-  config3.skips_present_credits = false;
-  FlatlandClient flatland3 = CreateFlatland(config3);
+  // Client 3: normal client, receives `OnNextFrameBegin` with both credits and presentation infos.
+  FlatlandClient flatland3 =
+      CreateFlatland({.skips_present_credits = false, .skips_on_next_frame_begin = false});
   const scheduling::SessionId id3 = uber_struct_system_->GetLatestInstanceId();
 
-  bool began3 = false;
+  std::optional<fuchsia_ui_composition::OnNextFrameBeginValues> values3;
   flatland3.events().on_next_frame_begin =
-      [&began3](fuchsia_ui_composition::OnNextFrameBeginValues values) { began3 = true; };
+      [&values3](fuchsia_ui_composition::OnNextFrameBeginValues values) {
+        values3 = std::move(values);
+      };
 
   RunLoopUntilIdle();
 
-  // Present all instances.
+  // First round: initial present for all three clients.
   PRESENT(flatland1, id1, true);
   PRESENT(flatland2, id2, true);
   PRESENT(flatland3, id3, true);
 
-  // Update instances to trigger `OnNextFrameBegin`.
-  auto next_present_id1 = PopPendingPresent(id1);
-  auto next_present_id2 = PopPendingPresent(id2);
-  auto next_present_id3 = PopPendingPresent(id3);
-  manager_->UpdateInstances(
-      {{id1, next_present_id1}, {id2, next_present_id2}, {id3, next_present_id3}});
+  manager_->UpdateInstances({
+      {id1, PopPendingPresent(id1)},
+      {id2, PopPendingPresent(id2)},
+      {id3, PopPendingPresent(id3)},
+  });
 
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos());
   manager_->SendHintsToStartRendering();
 
-  // Wait until the event has fired for clients 2 and 3.
-  RunLoopUntil([&began2, &began3] { return began2 && began3; });
+  RunLoopUntil([&] { return values2.has_value() && values3.has_value(); });
   RunLoopUntilIdle();
 
-  // Verify that client 1 did NOT receive `OnNextFrameBegin`, while clients 2 and 3 did.
-  EXPECT_FALSE(began1);
-  EXPECT_TRUE(began2);
-  EXPECT_TRUE(began3);
+  EXPECT_EQ(event_count1, 0u);
+
+  ASSERT_TRUE(values2.has_value());
+  EXPECT_FALSE(values2->additional_present_credits().has_value());
+  ASSERT_TRUE(values2->future_presentation_infos().has_value());
+  EXPECT_FALSE(values2->future_presentation_infos()->empty());
+
+  ASSERT_TRUE(values3.has_value());
+  ASSERT_TRUE(values3->additional_present_credits().has_value());
+  EXPECT_EQ(*values3->additional_present_credits(),
+            scheduling::FrameScheduler::kMaxPresentsInFlight);
+  ASSERT_TRUE(values3->future_presentation_infos().has_value());
+  EXPECT_FALSE(values3->future_presentation_infos()->empty());
+
+  // Second round: verify steady-state behavior after initial credits have been granted.
+  values2.reset();
+  values3.reset();
+
+  PRESENT(flatland1, id1, true);
+  PRESENT(flatland2, id2, true);
+  PRESENT(flatland3, id3, true);
+
+  manager_->UpdateInstances({
+      {id1, PopPendingPresent(id1)},
+      {id2, PopPendingPresent(id2)},
+      {id3, PopPendingPresent(id3)},
+  });
+
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos());
+  manager_->SendHintsToStartRendering();
+
+  RunLoopUntil([&] { return values2.has_value() && values3.has_value(); });
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(event_count1, 0u);
+
+  ASSERT_TRUE(values2.has_value());
+  EXPECT_FALSE(values2->additional_present_credits().has_value());
+  ASSERT_TRUE(values2->future_presentation_infos().has_value());
+  EXPECT_FALSE(values2->future_presentation_infos()->empty());
+
+  ASSERT_TRUE(values3.has_value());
+  ASSERT_TRUE(values3->additional_present_credits().has_value());
+  EXPECT_EQ(*values3->additional_present_credits(), 1u);
+  ASSERT_TRUE(values3->future_presentation_infos().has_value());
+  EXPECT_FALSE(values3->future_presentation_infos()->empty());
 }
 
 TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
@@ -1033,7 +1072,7 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
 
   RunLoopUntilIdle();
 
-  // While all sessions opt out, `SendHintsToStartRendering()` takes the fast path and skips
+  // While only opted-out sessions update, `SendHintsToStartRendering()` skips
   // `GetFuturePresentationInfos()`.
   PRESENT(flatland1, id1, true);
   manager_->UpdateInstances({{id1, PopPendingPresent(id1)}});
@@ -1043,8 +1082,8 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
   EXPECT_FALSE(began1);
   ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
 
-  // Adding a second, non-opting-out trusted session disables the fast path. Only the second
-  // session receives `OnNextFrameBegin`.
+  // Adding a second, non-opting-out trusted session triggers `GetFuturePresentationInfos()` when
+  // it updates, and only the second session receives `OnNextFrameBegin`.
   flatland::FlatlandConfig config2;
   config2.use_trusted_flatland_api = true;
   FlatlandClient flatland2 = CreateFlatland(config2);
@@ -1068,6 +1107,99 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
   EXPECT_TRUE(began2);
 }
 
+TEST_F(FlatlandManagerTest, SkipsGetFuturePresentationInfosWhenOnlySkipsOnNextFrameBeginUpdates) {
+  FlatlandClient skip_client = CreateFlatland({
+      .skips_present_credits = true,
+      .skips_on_next_frame_begin = true,
+      .use_trusted_flatland_api = true,
+  });
+  const scheduling::SessionId skip_id = uber_struct_system_->GetLatestInstanceId();
+
+  size_t skip_events = 0;
+  skip_client.events().on_next_frame_begin =
+      [&skip_events](fuchsia_ui_composition::OnNextFrameBeginValues values) { ++skip_events; };
+
+  RunLoopUntilIdle();
+
+  // Initially, only `skip_client` exists and updates: `GetFuturePresentationInfos()` is not called.
+  PRESENT(skip_client, skip_id, true);
+  manager_->UpdateInstances({{skip_id, PopPendingPresent(skip_id)}});
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
+  manager_->SendHintsToStartRendering();
+  RunLoopUntilIdle();
+  EXPECT_EQ(skip_events, 0u);
+  ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
+
+  // Connect a normal client, present, and verify `GetFuturePresentationInfos()` is called.
+  scheduling::SessionId normal_id;
+  {
+    FlatlandClient normal_client = CreateFlatland();
+    normal_id = uber_struct_system_->GetLatestInstanceId();
+    bool normal_began = false;
+    normal_client.events().on_next_frame_begin =
+        [&normal_began](fuchsia_ui_composition::OnNextFrameBeginValues values) {
+          normal_began = true;
+        };
+
+    PRESENT(normal_client, normal_id, true);
+    manager_->UpdateInstances({{normal_id, PopPendingPresent(normal_id)}});
+    EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(1);
+    manager_->SendHintsToStartRendering();
+    RunLoopUntil([&normal_began] { return normal_began; });
+    ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
+
+    // While `normal_client` is still connected but idle, a frame where only `skip_client` updates
+    // should also skip `GetFuturePresentationInfos()`.
+    PRESENT(skip_client, skip_id, true);
+    manager_->UpdateInstances({{skip_id, PopPendingPresent(skip_id)}});
+    EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
+    manager_->SendHintsToStartRendering();
+    RunLoopUntilIdle();
+    EXPECT_EQ(skip_events, 0u);
+    ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
+
+    // Disconnect the normal client.
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(normal_id, _, _));
+  }
+  RunLoopUntil([this, normal_id] {
+    std::lock_guard lock(removed_session_thread_checker_);
+    return manager_->GetSessionCount() == 1ul && removed_sessions_.contains(normal_id);
+  });
+
+  // After the normal client disconnects, `skip_client` updates alone again: verify
+  // `GetFuturePresentationInfos()` is once again skipped (https://fxbug.dev/491886218).
+  PRESENT(skip_client, skip_id, true);
+  manager_->UpdateInstances({{skip_id, PopPendingPresent(skip_id)}});
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
+  manager_->SendHintsToStartRendering();
+  RunLoopUntilIdle();
+  EXPECT_EQ(skip_events, 0u);
+}
+
+TEST_F(FlatlandManagerTest,
+       SkipsGetFuturePresentationInfosWhenUpdatedSessionDisconnectsBeforeHints) {
+  scheduling::SessionId id;
+  {
+    FlatlandClient flatland = CreateFlatland();
+    id = uber_struct_system_->GetLatestInstanceId();
+    RunLoopUntilIdle();
+
+    PRESENT(flatland, id, true);
+    manager_->UpdateInstances({{id, PopPendingPresent(id)}});
+
+    // Disconnect the session after `UpdateInstances()` and before `SendHintsToStartRendering()`.
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(id, _, _));
+  }
+
+  RunLoopUntil([this, id] {
+    std::lock_guard lock(removed_session_thread_checker_);
+    return manager_->GetSessionCount() == 0ul && removed_sessions_.contains(id);
+  });
+
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
+  manager_->SendHintsToStartRendering();
+}
+
 TEST_F(FlatlandManagerTest, TrustedSessionSkipsPresentCreditsReceivesOnNextFrameBegin) {
   flatland::FlatlandConfig config;
   config.skips_present_credits = true;
@@ -1076,9 +1208,11 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsPresentCreditsReceivesOnNextFrame
   FlatlandClient flatland = CreateFlatland(config);
   const scheduling::SessionId id = uber_struct_system_->GetLatestInstanceId();
 
-  bool began = false;
+  std::optional<fuchsia_ui_composition::OnNextFrameBeginValues> received_values;
   flatland.events().on_next_frame_begin =
-      [&began](fuchsia_ui_composition::OnNextFrameBeginValues values) { began = true; };
+      [&received_values](fuchsia_ui_composition::OnNextFrameBeginValues values) {
+        received_values = std::move(values);
+      };
 
   RunLoopUntilIdle();
 
@@ -1087,8 +1221,11 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsPresentCreditsReceivesOnNextFrame
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(1);
   manager_->SendHintsToStartRendering();
 
-  RunLoopUntil([&began] { return began; });
-  EXPECT_TRUE(began);
+  RunLoopUntil([&received_values] { return received_values.has_value(); });
+  ASSERT_TRUE(received_values.has_value());
+  EXPECT_FALSE(received_values->additional_present_credits().has_value());
+  ASSERT_TRUE(received_values->future_presentation_infos().has_value());
+  EXPECT_FALSE(received_values->future_presentation_infos()->empty());
 }
 
 TEST_F(FlatlandManagerTest, ViewBoundProtocolsAreRegistered) {

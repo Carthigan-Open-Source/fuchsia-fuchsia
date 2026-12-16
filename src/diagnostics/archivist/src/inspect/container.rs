@@ -7,15 +7,15 @@ use crate::identity::ComponentIdentity;
 use crate::inspect::collector::{self as collector, InspectData};
 use crate::pipeline::{ComponentAllowlist, PrivacyExplicitOption};
 use diagnostics_data::{self as schema, InspectHandleName};
-use diagnostics_hierarchy::HierarchyMatcher;
+use diagnostics_hierarchy::{DiagnosticsHierarchy, HierarchyMatcher};
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_inspect as finspect;
 use flyweights::FlyStr;
 use fuchsia_async as fasync;
 use fuchsia_inspect::UintProperty;
-use fuchsia_inspect::reader::snapshot::{Snapshot, SnapshotTree};
-use fuchsia_inspect::reader::{BlobFilter, BlobMatcher};
+use fuchsia_inspect::reader::snapshot::Snapshot;
+use fuchsia_inspect::reader::{BlobFilter, BlobMatcher, read_with_timeout_and_blob_filter};
 use fuchsia_trace as ftrace;
 use futures::Stream;
 use futures::channel::oneshot;
@@ -240,7 +240,7 @@ impl InspectArtifactsContainer {
 #[derive(Debug)]
 pub enum ReadSnapshot {
     Single(Snapshot),
-    Tree(SnapshotTree),
+    Tree(DiagnosticsHierarchy),
 }
 
 /// Packet containing a snapshot and all the metadata needed to
@@ -314,7 +314,7 @@ impl SnapshotData {
                         BlobFilter::IntersectAllowLists(&single_matcher)
                     }
                 };
-                match SnapshotTree::try_from_with_timeout_and_blob_filter(
+                match read_with_timeout_and_blob_filter(
                     &tree,
                     lazy_child_timeout,
                     timeout_counter,
@@ -322,8 +322,8 @@ impl SnapshotData {
                 )
                 .await
                 {
-                    Ok(snapshot_tree) => {
-                        SnapshotData::successful(ReadSnapshot::Tree(snapshot_tree), name, false)
+                    Ok(hierarchy) => {
+                        SnapshotData::successful(ReadSnapshot::Tree(hierarchy), name, false)
                     }
                     Err(e) => SnapshotData::failed(
                         schema::InspectError { message: format!("{e:?}") },

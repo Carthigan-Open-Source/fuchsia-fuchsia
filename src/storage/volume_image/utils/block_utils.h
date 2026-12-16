@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <tuple>
 
-#include <fbl/algorithm.h>
+#include <safemath/checked_math.h>
 
 namespace storage::volume_image {
 
@@ -28,14 +28,27 @@ constexpr uint64_t GetBlockFromBytes(uint64_t byte_offset, uint64_t block_size) 
   return byte_offset / block_size;
 }
 
-// Returns the number of blocks required to write |byte_count| from |byte_offset| with |block_size|.
-constexpr uint64_t GetBlockCount(uint64_t byte_offset, uint64_t byte_count, uint64_t block_size) {
+// Returns the number of blocks required to write |byte_count| from |byte_offset| with |block_size|
+// as an overflow-checked numeric (invalid on overflow or zero |block_size|).
+constexpr safemath::CheckedNumeric<uint64_t> CheckedGetBlockCount(uint64_t byte_offset,
+                                                                  uint64_t byte_count,
+                                                                  uint64_t block_size) {
+  if (block_size == 0) {
+    return safemath::CheckDiv(byte_offset, block_size);
+  }
   if (byte_count == 0) {
     return 0;
   }
-  uint64_t block_number = GetBlockFromBytes(byte_offset, block_size);
-  uint64_t last_block = fbl::round_up(byte_offset + byte_count, block_size) / block_size;
-  return last_block - block_number;
+  const safemath::CheckedNumeric<uint64_t> end = safemath::CheckAdd(byte_offset, byte_count);
+  const safemath::CheckedNumeric<uint64_t> last_block =
+      safemath::CheckDiv(safemath::CheckAdd(end, block_size - 1), block_size);
+  return safemath::CheckSub(last_block, byte_offset / block_size);
+}
+
+// Returns the number of blocks required to write |byte_count| from |byte_offset| with |block_size|.
+// Aborts on arithmetic overflow or zero |block_size|.
+constexpr uint64_t GetBlockCount(uint64_t byte_offset, uint64_t byte_count, uint64_t block_size) {
+  return CheckedGetBlockCount(byte_offset, byte_count, block_size).ValueOrDie();
 }
 
 // Retruns true if the |byte_offset| is block aligned.

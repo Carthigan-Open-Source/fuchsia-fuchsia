@@ -41,7 +41,6 @@ cc_test_executable("msd_intel_gen_integration_tests") {
     "//src/graphics/lib/magma/src/libmagma",
     "//src/graphics/magma/lib/magma/test_util:logger_init_helper",
     "//src/graphics/magma/lib/magma/util:short_macros",
-    "//src/graphics/magma/lib/magma_client/test_util:inflight_list",
     "//src/graphics/magma/lib/magma_client/test_util:magma_map_cpu",
     "//src/graphics/magma/lib/magma_client/test_util:test_device_helper",
     "//src/lib/fxl/test:gtest_main",

@@ -385,9 +385,13 @@ impl CryptService {
     ) -> Result<Vec<u8>, zx::Status> {
         let uuid = self.uuid.get().ok_or(zx::Status::BAD_STATE)?;
         Ok(match mode {
-            FscryptMode::InoLblk64 => {
-                fscrypt::to_directory_keys_lblk64(key, uuid, nonce).to_unwrapped_key()
-            }
+            FscryptMode::InoLblk64 => fscrypt::to_directory_keys_lblk64(
+                key,
+                uuid,
+                nonce,
+                fscrypt::FilenamesMode::Aes256Cts,
+            )
+            .to_unwrapped_key(),
             FscryptMode::InoLblk32 | FscryptMode::Standard => {
                 fscrypt::to_directory_keys(key, uuid, nonce).to_unwrapped_key()
             }

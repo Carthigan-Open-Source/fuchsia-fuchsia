@@ -7,8 +7,10 @@
 #include <lib/fpromise/result.h>
 #include <zircon/hw/gpt.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 
 #include <safemath/checked_math.h>
 
@@ -85,11 +87,33 @@ class PatchedSuperblockReader final : public Reader {
 fpromise::result<Partition, std::string> CreateMinfsFvmPartition(
     std::unique_ptr<Reader> source_image, const PartitionOptions& partition_options,
     const FvmOptions& fvm_options) {
-  if (fvm_options.slice_size % minfs::kMinfsBlockSize != 0) {
+  uint32_t slice_size = 0;
+  constexpr uint64_t kFvmRegionAlignment =
+      uint64_t{minfs::kFVMBlockInodeBmStart} * minfs::kMinfsBlockSize;
+  if (!safemath::CheckedNumeric<uint64_t>(fvm_options.slice_size).AssignIfValid(&slice_size) ||
+      slice_size == 0 || slice_size % minfs::kMinfsBlockSize != 0 ||
+      !IsOffsetBlockAligned(kFvmRegionAlignment, slice_size)) {
     return fpromise::error(
-        "Fvm slice size must be a multiple of minfs block size. Expected minfs_block_size: " +
-        std::to_string(minfs::kMinfsBlockSize) +
+        "Fvm slice size must be a non-zero multiple of minfs block size that divides the FVM "
+        "region alignment (" +
+        std::to_string(kFvmRegionAlignment) +
+        " bytes). Expected minfs_block_size: " + std::to_string(minfs::kMinfsBlockSize) +
         " fvm_slice_size: " + std::to_string(fvm_options.slice_size) + ".");
+  }
+
+  const uint64_t min_inode_count = partition_options.min_inode_count.value_or(0);
+  if (min_inode_count > std::numeric_limits<uint32_t>::max()) {
+    return fpromise::error("Requested min_inode_count(" + std::to_string(min_inode_count) +
+                           ") exceeds maximum supported minfs inode count.");
+  }
+
+  const uint64_t min_data_bytes = partition_options.min_data_bytes.value_or(0);
+  uint64_t min_data_blocks = 0;
+  if (!CheckedGetBlockCount(0, min_data_bytes, minfs::kMinfsBlockSize)
+           .AssignIfValid(&min_data_blocks) ||
+      min_data_blocks > std::numeric_limits<uint32_t>::max()) {
+    return fpromise::error("Requested min_data_bytes(" + std::to_string(min_data_bytes) +
+                           ") exceeds maximum supported minfs data size.");
   }
 
   // Load minfs superblock to obtain extent sizes and such.
@@ -114,10 +138,24 @@ fpromise::result<Partition, std::string> CreateMinfsFvmPartition(
         ") value in minfs superblock(Expected: " + std::to_string(minfs::kMinfsMagic1) + ").");
   }
 
-  // Helper to calculate slice count.
-  auto get_slice_count = [&fvm_options](const auto& mapping) {
-    auto extent_size = std::max(mapping.count, mapping.size.value_or(0));
-    return GetBlockCount(mapping.target, extent_size, fvm_options.slice_size);
+  if (superblock.block_size != minfs::kMinfsBlockSize) {
+    return fpromise::error(
+        "Found bad block_size(" + std::to_string(superblock.block_size) +
+        ") value in minfs superblock(Expected: " + std::to_string(minfs::kMinfsBlockSize) + ").");
+  }
+
+  if (superblock.ibm_block < minfs::kSuperblockBlocks ||
+      superblock.ibm_block >= superblock.abm_block ||
+      superblock.abm_block >= superblock.ino_block ||
+      superblock.ino_block >= superblock.integrity_start_block ||
+      superblock.integrity_start_block >= superblock.dat_block) {
+    return fpromise::error("Found invalid region block offsets in minfs superblock.");
+  }
+
+  // Helper to calculate slice count with overflow checking.
+  auto get_slice_count = [slice_size](const AddressMap& mapping) {
+    const uint64_t extent_size = std::max(mapping.count, mapping.size.value_or(0));
+    return CheckedGetBlockCount(mapping.target, extent_size, slice_size);
   };
 
   VolumeDescriptor volume;
@@ -136,62 +174,77 @@ fpromise::result<Partition, std::string> CreateMinfsFvmPartition(
   superblock_mapping.count = sizeof(minfs::Superblock);
   superblock_mapping.options[EnumAsString(AddressMapOption::kFill)] = 0;
 
-  AddressMap inode_bitmap_mapping;
-  inode_bitmap_mapping.source =
-      static_cast<uint64_t>(superblock.ibm_block) * minfs::kMinfsBlockSize;
-  inode_bitmap_mapping.target =
-      static_cast<uint64_t>(minfs::kFVMBlockInodeBmStart) * minfs::kMinfsBlockSize;
-  inode_bitmap_mapping.count =
-      static_cast<uint64_t>(superblock.abm_block - superblock.ibm_block) * minfs::kMinfsBlockSize;
-  inode_bitmap_mapping.size =
-      std::max(inode_bitmap_mapping.count, static_cast<uint64_t>(minfs::BlocksRequiredForBits(
-                                               partition_options.min_inode_count.value_or(0))) *
-                                               minfs::kMinfsBlockSize);
-  inode_bitmap_mapping.options[EnumAsString(AddressMapOption::kFill)] = 0;
-
-  AddressMap data_bitmap_mapping;
-  data_bitmap_mapping.source = static_cast<uint64_t>(superblock.abm_block) * minfs::kMinfsBlockSize;
-  data_bitmap_mapping.target =
-      static_cast<uint64_t>(minfs::kFVMBlockDataBmStart * minfs::kMinfsBlockSize);
-  data_bitmap_mapping.count =
-      static_cast<uint64_t>(superblock.ino_block - superblock.abm_block) * minfs::kMinfsBlockSize;
-  data_bitmap_mapping.size =
-      std::max(data_bitmap_mapping.count,
-               minfs::BlocksRequiredForBits(GetBlockCount(
-                   minfs::kFVMBlockDataBmStart * minfs::kMinfsBlockSize,
-                   partition_options.min_data_bytes.value_or(0), minfs::kMinfsBlockSize)));
-  data_bitmap_mapping.options[EnumAsString(AddressMapOption::kFill)] = 0;
-
   AddressMap inode_mapping;
-  inode_mapping.source = static_cast<uint64_t>(superblock.ino_block) * minfs::kMinfsBlockSize;
-  inode_mapping.target = static_cast<uint64_t>(minfs::kFVMBlockInodeStart) * minfs::kMinfsBlockSize;
+  inode_mapping.source = uint64_t{superblock.ino_block} * minfs::kMinfsBlockSize;
+  inode_mapping.target = uint64_t{minfs::kFVMBlockInodeStart} * minfs::kMinfsBlockSize;
   inode_mapping.count =
-      static_cast<uint64_t>(superblock.integrity_start_block - superblock.ino_block) *
-      minfs::kMinfsBlockSize;
-  inode_mapping.size =
-      std::max(inode_mapping.count,
-               minfs::BlocksRequiredForInode(partition_options.min_inode_count.value_or(0)) *
-                   minfs::kMinfsBlockSize);
+      uint64_t{superblock.integrity_start_block - superblock.ino_block} * minfs::kMinfsBlockSize;
+  inode_mapping.size = std::max(
+      inode_mapping.count, minfs::BlocksRequiredForInode(min_inode_count) * minfs::kMinfsBlockSize);
   inode_mapping.options[EnumAsString(AddressMapOption::kFill)] = 0;
 
   AddressMap data_mapping;
-  data_mapping.source = static_cast<uint64_t>(superblock.dat_block) * minfs::kMinfsBlockSize;
-  data_mapping.target = static_cast<uint64_t>(minfs::kFVMBlockDataStart) * minfs::kMinfsBlockSize;
-  data_mapping.count = static_cast<uint64_t>(superblock.block_count) * minfs::kMinfsBlockSize;
-  data_mapping.size =
-      std::max(data_mapping.count,
-               GetBlockCount(superblock.dat_block, partition_options.min_data_bytes.value_or(0),
-                             minfs::kMinfsBlockSize) *
-                   minfs::kMinfsBlockSize);
+  data_mapping.source = uint64_t{superblock.dat_block} * minfs::kMinfsBlockSize;
+  data_mapping.target = uint64_t{minfs::kFVMBlockDataStart} * minfs::kMinfsBlockSize;
+  data_mapping.count = uint64_t{superblock.block_count} * minfs::kMinfsBlockSize;
+  data_mapping.size = std::max(data_mapping.count, min_data_blocks * minfs::kMinfsBlockSize);
+
+  uint32_t inode_slices = 0;
+  if (!get_slice_count(inode_mapping).AssignIfValid(&inode_slices)) {
+    return fpromise::error("Minfs inode slice count exceeds uint32_t.");
+  }
+  uint32_t inode_count = 0;
+  if (!safemath::CheckDiv(safemath::CheckMul(uint64_t{inode_slices}, slice_size),
+                          minfs::kMinfsInodeSize)
+           .AssignIfValid(&inode_count)) {
+    return fpromise::error("Minfs inode count exceeds uint32_t.");
+  }
+
+  uint32_t data_slices = 0;
+  if (!get_slice_count(data_mapping).AssignIfValid(&data_slices)) {
+    return fpromise::error("Minfs data slice count exceeds uint32_t.");
+  }
+  uint32_t data_block_count = 0;
+  if (!safemath::CheckDiv(safemath::CheckMul(uint64_t{data_slices}, slice_size),
+                          minfs::kMinfsBlockSize)
+           .AssignIfValid(&data_block_count)) {
+    return fpromise::error("Minfs data block count exceeds uint32_t.");
+  }
+
+  AddressMap inode_bitmap_mapping;
+  inode_bitmap_mapping.source = uint64_t{superblock.ibm_block} * minfs::kMinfsBlockSize;
+  inode_bitmap_mapping.target = uint64_t{minfs::kFVMBlockInodeBmStart} * minfs::kMinfsBlockSize;
+  inode_bitmap_mapping.count =
+      uint64_t{superblock.abm_block - superblock.ibm_block} * minfs::kMinfsBlockSize;
+  inode_bitmap_mapping.size =
+      std::max(inode_bitmap_mapping.count,
+               minfs::BlocksRequiredForBits(inode_count) * minfs::kMinfsBlockSize);
+  inode_bitmap_mapping.options[EnumAsString(AddressMapOption::kFill)] = 0;
+
+  AddressMap data_bitmap_mapping;
+  data_bitmap_mapping.source = uint64_t{superblock.abm_block} * minfs::kMinfsBlockSize;
+  data_bitmap_mapping.target = uint64_t{minfs::kFVMBlockDataBmStart} * minfs::kMinfsBlockSize;
+  data_bitmap_mapping.count =
+      uint64_t{superblock.ino_block - superblock.abm_block} * minfs::kMinfsBlockSize;
+  data_bitmap_mapping.size =
+      std::max(data_bitmap_mapping.count,
+               minfs::BlocksRequiredForBits(data_block_count) * minfs::kMinfsBlockSize);
+  data_bitmap_mapping.options[EnumAsString(AddressMapOption::kFill)] = 0;
+
+  uint32_t ibm_slices = 0;
+  if (!get_slice_count(inode_bitmap_mapping).AssignIfValid(&ibm_slices)) {
+    return fpromise::error("Minfs inode bitmap slice count exceeds uint32_t.");
+  }
+  uint32_t abm_slices = 0;
+  if (!get_slice_count(data_bitmap_mapping).AssignIfValid(&abm_slices)) {
+    return fpromise::error("Minfs data bitmap slice count exceeds uint32_t.");
+  }
 
   AddressMap integrity_mapping;
-  integrity_mapping.source =
-      static_cast<uint64_t>(superblock.integrity_start_block) * minfs::kMinfsBlockSize;
-  integrity_mapping.target =
-      static_cast<uint64_t>(minfs::kFvmSuperblockBackup) * minfs::kMinfsBlockSize;
+  integrity_mapping.source = uint64_t{superblock.integrity_start_block} * minfs::kMinfsBlockSize;
+  integrity_mapping.target = uint64_t{minfs::kFvmSuperblockBackup} * minfs::kMinfsBlockSize;
   integrity_mapping.count =
-      static_cast<uint64_t>(superblock.dat_block - superblock.integrity_start_block) *
-      minfs::kMinfsBlockSize;
+      uint64_t{superblock.dat_block - superblock.integrity_start_block} * minfs::kMinfsBlockSize;
 
   auto patched_superblock_reader =
       std::make_unique<PatchedSuperblockReader>(std::move(source_image), 0);
@@ -199,20 +252,16 @@ fpromise::result<Partition, std::string> CreateMinfsFvmPartition(
   auto& patched_superblock = patched_superblock_reader->superblock();
   patched_superblock = superblock;
 
-  patched_superblock.slice_size = safemath::checked_cast<uint32_t>(fvm_options.slice_size);
+  patched_superblock.slice_size = slice_size;
   patched_superblock.flags |= minfs::kMinfsFlagFVM;
 
-  patched_superblock.ibm_slices =
-      safemath::checked_cast<uint32_t>(get_slice_count(inode_bitmap_mapping));
-  patched_superblock.abm_slices =
-      safemath::checked_cast<uint32_t>(get_slice_count(data_bitmap_mapping));
-  patched_superblock.ino_slices = safemath::checked_cast<uint32_t>(get_slice_count(inode_mapping));
-  patched_superblock.dat_slices = safemath::checked_cast<uint32_t>(get_slice_count(data_mapping));
+  patched_superblock.ibm_slices = ibm_slices;
+  patched_superblock.abm_slices = abm_slices;
+  patched_superblock.ino_slices = inode_slices;
+  patched_superblock.dat_slices = data_slices;
 
-  patched_superblock.inode_count = safemath::checked_cast<uint32_t>(
-      get_slice_count(inode_mapping) * fvm_options.slice_size / minfs::kMinfsInodeSize);
-  patched_superblock.block_count = safemath::checked_cast<uint32_t>(
-      get_slice_count(data_mapping) * fvm_options.slice_size / minfs::kMinfsBlockSize);
+  patched_superblock.inode_count = inode_count;
+  patched_superblock.block_count = data_block_count;
 
   patched_superblock.ibm_block = minfs::kFVMBlockInodeBmStart;
   patched_superblock.abm_block = minfs::kFVMBlockDataBmStart;
@@ -223,17 +272,26 @@ fpromise::result<Partition, std::string> CreateMinfsFvmPartition(
   // Calculate recommended journal slices based on the patched superblock.
   minfs::TransactionLimits limits(patched_superblock);
 
-  integrity_mapping.size = std::max(
-      integrity_mapping.count,
-      static_cast<uint64_t>(limits.GetRecommendedJournalBlocks()) * minfs::kMinfsBlockSize);
-  patched_superblock.integrity_slices =
-      safemath::checked_cast<uint32_t>(get_slice_count(integrity_mapping));
+  integrity_mapping.size =
+      std::max(integrity_mapping.count,
+               uint64_t{limits.GetRecommendedJournalBlocks()} * minfs::kMinfsBlockSize);
+  uint32_t integrity_slices = 0;
+  if (!get_slice_count(integrity_mapping).AssignIfValid(&integrity_slices)) {
+    return fpromise::error("Minfs integrity slice count exceeds uint32_t.");
+  }
+  patched_superblock.integrity_slices = integrity_slices;
 
   minfs::UpdateChecksum(&patched_superblock);
 
+  if (auto status = minfs::CheckSuperblock(patched_superblock, patched_superblock.block_count);
+      status.is_error()) {
+    return fpromise::error("Generated invalid minfs superblock(status: " +
+                           std::to_string(status.error_value()) + ").");
+  }
+
   auto patched_superblock_and_backup_superblock_reader = std::make_unique<PatchedSuperblockReader>(
       std::move(patched_superblock_reader),
-      superblock.integrity_start_block * minfs::kMinfsBlockSize);
+      uint64_t{superblock.integrity_start_block} * minfs::kMinfsBlockSize);
   patched_superblock_and_backup_superblock_reader->superblock() = patched_superblock;
 
   address.mappings.push_back(superblock_mapping);
@@ -243,16 +301,21 @@ fpromise::result<Partition, std::string> CreateMinfsFvmPartition(
   address.mappings.push_back(integrity_mapping);
   address.mappings.push_back(data_mapping);
 
-  uint64_t accumulated_slices = 0;
+  safemath::CheckedNumeric<uint64_t> accumulated_slices = 0;
   for (const auto& mapping : address.mappings) {
     accumulated_slices += get_slice_count(mapping);
   }
-  uint64_t accumulated_bytes = accumulated_slices * fvm_options.slice_size;
+  uint64_t total_slices = 0;
+  uint64_t accumulated_bytes = 0;
+  if (!accumulated_slices.AssignIfValid(&total_slices) ||
+      !safemath::CheckMul(total_slices, uint64_t{slice_size}).AssignIfValid(&accumulated_bytes)) {
+    return fpromise::error("Minfs FVM Partition total size overflows uint64_t.");
+  }
 
   if (partition_options.max_bytes.has_value() &&
       accumulated_bytes > partition_options.max_bytes.value()) {
-    return fpromise::error("Minfs FVM Partition allocated " + std::to_string(accumulated_slices) +
-                           "(" + std::to_string(accumulated_bytes) +
+    return fpromise::error("Minfs FVM Partition allocated " + std::to_string(total_slices) + "(" +
+                           std::to_string(accumulated_bytes) +
                            " bytes) exceeding provided upperbound |max_bytes|(" +
                            std::to_string(partition_options.max_bytes.value()) + ").");
   }

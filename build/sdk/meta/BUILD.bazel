@@ -36,7 +36,6 @@ _idk_schema_files = [
     "cc_source_library.json",
     "companion_host_tool.json",
     "common.json",  # No associated atom type.
-    "dart_library.json",
     "data.json",
     "documentation.json",
     "experimental_python_e2e_test.json",
@@ -49,7 +48,7 @@ _idk_schema_files = [
     "sysroot.json",
     "version_history.json",
 
-    # LINT.ThenChange(//build/bazel/bazel_idk/private/idk_atom.bzl:idk_atom_types, //build/sdk/sdk_common/__init__.py:idk_atom_types)
+    # LINT.ThenChange(//build/bazel/rules/idk/private/idk_atom.bzl:idk_atom_types, //build/sdk/sdk_common/__init__.py:idk_atom_types)
 ]
 
 # @bazel2gn:skip

@@ -2,9 +2,10 @@
 
 This document is the design contract for asynchronous, prioritized import of
 Flatland client images across `//src/ui/scenic/lib/flatland/image_import/` and
-the renderer, session, and compositor hooks that cite it. Headers own method
-signatures; this file states the cross-object, cross-thread, and cross-frame
-rules that no single header can express.
+the other Scenic files that cite this document (files outside Scenic, such as
+product assembly's UI config schema, are kept in step via `LINT.ThenChange`).
+Headers own method signatures; this file states the cross-object, cross-thread,
+and cross-frame rules that no single header can express.
 
 ## Changing this code {#changing}
 

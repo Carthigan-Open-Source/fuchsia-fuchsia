@@ -3,17 +3,163 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
-
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
 )
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["nelson-btis.h"],
     visibility = ["//src/devices/board/drivers/nelson/post-init:__pkg__"],
 )
 
+dml_outputs(
+    name = "nelson-dml",
+    component_name = "nelson-module",
+    dml = "meta/nelson.dml",
+    driver_name = "nelson",
+)
+
+driver_bind_bytecode(
+    name = "nelson-bind",
+    dml = ":nelson-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# GN includes the prebuilt TAS5805M header directly via `//prebuilt` when
+# `internal_access` is true because `//build/prebuilt/audio/config` has no
+# BUILD.gn.
+# @bazel2gn:raw_attribute:if (internal_access) { include_dirs = [ "//prebuilt" ] defines = [ "TAS5805M_CONFIG_PATH=\"$config_tas5805m\"" ] }
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "nelson-module-driver",
+    srcs = [
+        "nelson.cc",
+        "nelson.h",
+        "nelson-adc.cc",
+        "nelson-adc.h",
+        "nelson-audio.cc",
+        "nelson-bluetooth.cc",
+        "nelson-btis.h",
+        "nelson-buttons.cc",
+        "nelson-canvas.cc",
+        "nelson-clk.cc",
+        "nelson-cpu.cc",
+        "nelson-emmc.cc",
+        "nelson-gpio.cc",
+        "nelson-gpios.h",
+        "nelson-i2c.cc",
+        "nelson-light.cc",
+        "nelson-mali.cc",
+        "nelson-nna.cc",
+        "nelson-ot-radio.cc",
+        "nelson-power.cc",
+        "nelson-pwm.cc",
+        "nelson-ram.cc",
+        "nelson-registers.cc",
+        "nelson-sdio.cc",
+        "nelson-securemem.cc",
+        "nelson-spi.cc",
+        "nelson-tee.cc",
+        "nelson-thermal.cc",
+        "nelson-thermistor.cc",
+        "nelson-usb.cc",
+        "nelson-video.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    output_name = "nelson-module",
+    deps = [
+        # `//build/prebuilt/audio/config` has no GN target; synced via `raw_attribute` above.
+        # @bazel2gn:skip
+        "//build/prebuilt/audio/config:tas5805m_config",
+        "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_c",
+        "//sdk/fidl/fuchsia.buttons:fuchsia.buttons_cpp",
+        "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpu.amlogic:fuchsia.hardware.gpu.amlogic_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.light:fuchsia.hardware.light_cpp",
+        "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+        "//sdk/fidl/fuchsia.hardware.ti.metadata:fuchsia.hardware.ti.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.phy:fuchsia.hardware.usb.phy_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/dml:sdio_constants_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//src/connectivity/openthread/lib/ot-radio",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/broadcom",
+        "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/fidl-metadata",
+        "//src/devices/lib/thermal/cpp",
+        "//src/devices/usb/lib/fuchsia.hardware.usb.dwc2:fuchsia.hardware.usb.dwc2_cpp",
+        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/lib/usb:cdc",
+        "//src/graphics/display/lib/device-protocol-display",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete the below
+        "//src/lib/ddk:ddk-deprecated-binding-headers",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "nelson-module",
+    dml = ":nelson-dml",
+    deps = [
+        ":nelson-bind",
+        ":nelson-module-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "nelson",
     archive = "@gn_targets//src/devices/board/drivers/nelson:package",
@@ -21,4 +167,61 @@ fuchsia_prebuilt_package(
         "meta/nelson-module.cm",
         "meta/nelson-post-init.cm",
     ],
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/devices/board:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+rustc_binary(
+    name = "driver-host-enumeration-test-nelson-bin",
+    testonly = True,
+    srcs = ["driver_host_enumeration_test.rs"],
+    compile_data = ["nelson_host_golden.json"],
+    crate_root = "driver_host_enumeration_test.rs",
+    edition = "2024",
+    deps = [
+        "//src/devices/lib/enumeration:driver-host-enumeration-lib",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_packaged_binary(
+    name = "driver-host-enumeration-test-nelson-bin_packaged",
+    testonly = True,
+    binary = ":driver-host-enumeration-test-nelson-bin",
+    binary_name = "driver-host-enumeration-test-nelson-bin",
+)
+
+fx_component_manifest(
+    name = "driver-host-enumeration-test-nelson-manifest",
+    testonly = True,
+    component_name = "driver-host-enumeration-test-nelson",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/driver-host-enumeration-test-nelson.cml",
+)
+
+fx_test_component(
+    name = "driver-host-enumeration-test-nelson-component",
+    compiled_manifest = ":driver-host-enumeration-test-nelson-manifest",
+    deps = [":driver-host-enumeration-test-nelson-bin_packaged"],
+)
+
+fx_package(
+    name = "driver-host-enumeration-test-nelson",
+    testonly = True,
+    test_components = [":driver-host-enumeration-test-nelson-component"],
+)
+
+fx_test(
+    name = "driver-host-enumeration-test-nelson-test",
+    environments = ["//build/testing/environments:nelson_env"],
+    package = ":driver-host-enumeration-test-nelson",
+    test_type = "device",
 )

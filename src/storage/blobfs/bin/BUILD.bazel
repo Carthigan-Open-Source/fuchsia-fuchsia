@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "blobfs",
+    srcs = ["main.cc"],
+    deps = [
+        ":blobfs-component-config",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//src/storage/blobfs",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/vfs/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "blobfs_packaged_bin",
+    binary = ":blobfs",
+    binary_name = "blobfs",
+)
+
+fx_component_manifest(
+    name = "blobfs.cml",
+    component_name = "blobfs",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/blobfs.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":blobfs.cml",
+    visibility = ["//src/storage:__subpackages__"],
+    deps = [
+        ":blobfs_packaged_bin",
+        "//src/storage/blobfs:decompressor-sandbox",
+    ],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "blobfs-component-config",
+    cm_label = ":blobfs.cml",
+)

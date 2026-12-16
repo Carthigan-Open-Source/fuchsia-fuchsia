@@ -166,7 +166,10 @@ syscall_tests_etc = [
   },
   {
     name = "exec_test"
-    executables = [ ":print_uid_gid_exec_child" ]
+    executables = [
+      ":exec_test_exec_child",
+      ":print_uid_gid_exec_child",
+    ]
   },
   {
     name = "procfs_test"
@@ -460,6 +463,7 @@ resource("simple_erofs_image") {
 resource_from_executables("test_helper_executables") {
   executables = [
     # go/keep-sorted start
+    ":exec_test_exec_child",
     ":extended_pstate_initial_state_child",
     ":print_uid_gid_exec_child",
     ":procfs_test_exec_child",
@@ -711,6 +715,7 @@ source_set("test_utils") {
     "binder/provider.h",
     "binder_helper.h",
     "capabilities_helper.h",
+    "cgroup_test_base.h",
     "fault_test.h",
     "fault_test_suite.h",
     "io_uring_helper.h",
@@ -821,6 +826,18 @@ if (is_linux && !is_host) {
       "//src/starnix/tests/syscalls:*",
     ]
     deps = [ ":test_utils" ]
+    emit_tool_path = false
+  }
+}
+if (is_linux && !is_host) {
+  executable("exec_test_exec_child") {
+    testonly = true
+    sources = [ "exec_test_exec_child.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
     emit_tool_path = false
   }
 }

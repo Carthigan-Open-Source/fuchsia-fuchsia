@@ -1,0 +1,15 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library test.diamonddependencies;
+
+using test.diamonddependencies.bottom;
+using test.diamonddependencies.left;
+using test.diamonddependencies.right;
+
+type Top = struct {
+    left test.diamonddependencies.left.Left;
+    right test.diamonddependencies.right.Right;
+    bottom test.diamonddependencies.bottom.Bottom;
+};

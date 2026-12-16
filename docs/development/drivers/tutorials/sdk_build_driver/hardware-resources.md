@@ -284,4 +284,4 @@ by the bound device node.
 <!-- Reference links -->
 
 [concepts-kernel-vmo]: /docs/concepts/kernel/concepts.md#shared-memory-virtual-memory-objects-vmos
-[edu-device-spec]: https://fuchsia.googlesource.com/third_party/qemu/+/refs/heads/main/docs/specs/edu.txt
+[edu-device-spec]: https://qemu.googlesource.com/qemu/+/refs/heads/master/docs/specs/edu.rst

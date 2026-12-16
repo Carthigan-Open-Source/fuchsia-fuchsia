@@ -62,10 +62,10 @@ When tasked with implementing or updating a port:
        implementation, updating identifiers that have changed names so comments make sense with the
        Rust code. Convert C++ declaration comments above functions, types, fields, and constants
        (including `pub(crate)` and private items) to `///` doc comments (except plain `// Safety
-       invariant:` comments placed below any `///` docs on private fields). Automated linters cannot
-       detect missing inline comments or plain `//` comments above non-`pub` items; conduct a
-       side-by-side audit of C++ source and header files (`.cc` and `.h`) against the
-       corresponding `.rs` files.
+       invariant:` comments below any `///` docs on private fields; a `/// # Safety` section in
+       those docs is also accepted). Automated linters cannot detect missing inline comments or
+       plain `//` comments above non-`pub` items; conduct a side-by-side audit of C++ source and
+       header files (`.cc` and `.h`) against the corresponding `.rs` files.
      - Use token-based locking with `ksync` (`TrackedCriticalMutex`, `TrackedSpinlock`) matching C++
        thread safety annotations, match C++ atomic memory orderings (`Ordering`) with a comment
        justifying any ordering weaker than `SeqCst`, use `libarch::r#yield()` (in both kernel and

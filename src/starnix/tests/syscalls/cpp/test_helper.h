@@ -18,6 +18,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -65,6 +66,52 @@
     ASSERT_TRUE(retval.is_ok()) << #S << " failed."; \
     std::move(retval.value());                       \
   })
+
+namespace test_helper {
+
+// Returns true when running in a test environment required to provide root and full Linux
+// capabilities (configured via TEST_REQUIRE_PRIVILEGES=1 on Starnix, Machina, or an opting-in host
+// run).
+bool IsPrivilegedTestEnvironment();
+
+namespace internal {
+
+class SkipOrFail {
+ public:
+  SkipOrFail(const char *file, int line, const char *prefix)
+      : file_(file), line_(line), prefix_(prefix) {}
+
+  // NOLINTNEXTLINE(misc-unconventional-assign-operator)
+  void operator=(const ::testing::Message &extra_msg) const;
+
+ private:
+  const char *file_;
+  int line_;
+  const char *prefix_;
+};
+
+}  // namespace internal
+}  // namespace test_helper
+
+// Evaluates a privilege precondition (`cond`, bool-convertible or AssertionResult, e.g.
+// `test_helper::HasSysAdmin()`, `test_helper::HasCapabilities({...})`, `getuid() == 0`).
+// Fails loudly in privileged test environments (TEST_REQUIRE_PRIVILEGES=1) and skips only on
+// unprivileged host Linux.
+//
+// Like GTEST_SKIP() and FAIL(), this returns early from the enclosing void function, so it should
+// be checked at the top level of a test body or SetUp() before forking children.
+#define SKIP_UNLESS_PRIVILEGED(cond)                                                            \
+  switch (0)                                                                                    \
+  case 0:                                                                                       \
+  default:                                                                                      \
+    if (const ::testing::AssertionResult starnix_skip_ar_ = ::testing::AssertionResult((cond))) \
+      ;                                                                                         \
+    else                                                                                        \
+      return ::test_helper::internal::SkipOrFail(__FILE__, __LINE__,                            \
+                                                 starnix_skip_ar_.message()[0] != '\0'          \
+                                                     ? starnix_skip_ar_.message()               \
+                                                     : "Precondition not met: " #cond) =        \
+                 ::testing::Message()
 
 namespace test_helper {
 
@@ -353,8 +400,19 @@ struct MemoryMapping {
 };
 
 struct MemoryMappingExt : public MemoryMapping {
+  // All sizes and accounting counters below are in KiB.
+  size_t size = 0;
   size_t rss = 0;
   size_t pss = 0;
+  size_t pss_dirty = 0;
+  size_t shared_clean = 0;
+  size_t shared_dirty = 0;
+  size_t private_clean = 0;
+  size_t private_dirty = 0;
+  size_t referenced = 0;
+  size_t anonymous = 0;
+  size_t swap = 0;
+  size_t swap_pss = 0;
   size_t locked = 0;
   std::vector<std::string> vm_flags;
 
@@ -533,6 +591,23 @@ class ScopedMMap {
     }
   }
 
+  // Unmaps the trailing `tail_length` bytes of the mapping and shrinks the owned length.
+  fit::result<int> UnmapTail(size_t tail_length) {
+    if (!is_valid() || tail_length == 0 || tail_length > length_) {
+      return fit::error(EINVAL);
+    }
+    const size_t remaining = length_ - tail_length;
+    void *tail = static_cast<uint8_t *>(mapping_) + remaining;
+    if (munmap(tail, tail_length) != 0) {
+      return fit::error(errno);
+    }
+    if (remaining == 0) {
+      mapping_ = MAP_FAILED;
+    }
+    length_ = remaining;
+    return fit::ok();
+  }
+
   bool is_valid() const { return mapping_ != MAP_FAILED; }
 
   explicit operator bool() const { return is_valid(); }
@@ -603,6 +678,11 @@ class ScopedMount {
   bool is_mounted_ = false;
 };
 
+// Parses `<Key>: <N> kB` lines from a procfs snapshot (e.g. `status`, `smaps_rollup`, `meminfo`).
+// Lines that are not `<Key>: <N> kB` (such as a `smaps_rollup` header line) are intentionally
+// skipped; callers should check `contains()` rather than relying on `operator[]` defaulting to 0.
+std::map<std::string, size_t> ParseFieldsInKb(std::string_view contents);
+
 // Reads `status_path` (e.g., `/proc/self/status`) and returns the value in KiB for `field_name`
 // (without trailing `:`).
 std::optional<size_t> GetStatusFieldInKb(const std::string &status_path,
@@ -641,7 +721,11 @@ std::optional<MemoryMapping> find_memory_mapping(fit::function<bool(const Memory
 
 std::optional<MemoryMapping> find_memory_mapping(uintptr_t addr, std::string_view maps);
 
-// Same as above, but with info from smaps
+// Parses all entries in a `/proc/[pid]/smaps` snapshot, returning `std::nullopt` on malformed
+// input.
+std::optional<std::vector<MemoryMappingExt>> parse_memory_mappings_ext(std::string_view maps);
+
+// Same as `find_memory_mapping`, but with info from smaps.
 std::optional<MemoryMappingExt> find_memory_mapping_ext(
     fit::function<bool(const MemoryMappingExt &)> match, std::string_view maps);
 

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <format>
+#include <string>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
@@ -1330,6 +1331,60 @@ void UsbDevice::UsbProtocolServer::GetConfigurationDescriptor(
       {.descriptor = std::vector<uint8_t>(raw, raw + length)}}));
 }
 
+void UsbDevice::UsbProtocolServer::GetDescriptors(GetDescriptorsCompleter::Sync& completer) {
+  zx::result<std::vector<uint8_t>> descriptors = [&]() -> zx::result<std::vector<uint8_t>> {
+    fbl::AutoLock lock(&owner_->state_lock_);
+    if (owner_->current_config_index_ >= owner_->config_descs_.size()) {
+      return zx::error(ZX_ERR_BAD_STATE);
+    }
+    const fbl::Array<uint8_t>& config_buf = owner_->config_descs_[owner_->current_config_index_];
+    if (config_buf.size() < sizeof(usb_configuration_descriptor_t)) {
+      return zx::error(ZX_ERR_INTERNAL);
+    }
+    const auto* config_desc =
+        reinterpret_cast<const usb_configuration_descriptor_t*>(config_buf.data());
+    const size_t length = le16toh(config_desc->w_total_length);
+    if (length != config_buf.size()) {
+      return zx::error(ZX_ERR_INTERNAL);
+    }
+    if (length > fuchsia_hardware_usb::kMaxDescriptorLen) {
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    }
+    return zx::ok(std::vector<uint8_t>(config_buf.data(), config_buf.data() + length));
+  }();
+  if (descriptors.is_error()) {
+    completer.Reply(fit::as_error(descriptors.error_value()));
+    return;
+  }
+  completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetDescriptorsResponse{
+      {.descriptors = std::move(descriptors).value()}}));
+}
+
+void UsbDevice::UsbProtocolServer::GetStringDescriptor(
+    GetStringDescriptorRequest& request, GetStringDescriptorCompleter::Sync& completer) {
+  if (request.desc_id() == 0) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  uint8_t buffer[fuchsia_hardware_usb::kMaxStringDescLen];
+  uint16_t actual_lang_id = 0;
+  size_t actual = 0;
+  zx_status_t status = owner_->UsbGetStringDescriptor(
+      request.desc_id(), request.lang_id(), &actual_lang_id, buffer, sizeof(buffer), &actual);
+  if (status != ZX_OK) {
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+  if (actual > sizeof(buffer)) {
+    completer.Reply(fit::as_error(ZX_ERR_INTERNAL));
+    return;
+  }
+  completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetStringDescriptorResponse{{
+      .descriptor = std::string(reinterpret_cast<const char*>(buffer), actual),
+      .actual_lang_id = actual_lang_id,
+  }}));
+}
+
 void UsbDevice::UsbProtocolServer::GetConfiguration(GetConfigurationCompleter::Sync& completer) {
   completer.Reply({{.configuration = owner_->UsbGetConfiguration()}});
 }
@@ -1408,6 +1463,24 @@ void UsbDevice::UsbProtocolServer::ResetEndpoint(ResetEndpointRequest& request,
     return;
   }
   completer.Reply(fit::ok());
+}
+
+void UsbDevice::UsbProtocolServer::GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) {
+  completer.Reply({{.frame = owner_->UsbGetCurrentFrame()}});
+}
+
+void UsbDevice::UsbProtocolServer::GetMaxTransferSize(
+    GetMaxTransferSizeRequest& request, GetMaxTransferSizeCompleter::Sync& completer) {
+  if (!IsValidEndpointAddress(request.ep_address())) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  const size_t size = owner_->UsbGetMaxTransferSize(request.ep_address());
+  if (size == 0) {
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetMaxTransferSizeResponse{{.size = size}}));
 }
 
 void UsbDevice::UsbProtocolServer::ControlTransfer(ControlTransferRequest& request,

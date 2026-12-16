@@ -6,6 +6,7 @@ load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode"
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
@@ -85,13 +86,19 @@ rust_driver(
 driver_component(
     name = "nvme",
     dml = ":nvme-dml",
-    visibility = [
-        "//bundles/drivers/pci:__pkg__",
-        "//src/devices/block:__pkg__",
-    ],
     deps = [
         ":nvme-driver",
         ":nvme_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "nvme",
+    components = [":nvme"],
+    visibility = [
+        "//boards/arm64:__pkg__",
+        "//boards/x64:__pkg__",
     ],
 )
 
@@ -102,8 +109,6 @@ rustc_test(
         "//build/config/rust:one_codegen_unit",
     ],
     crate = ":nvme-driver_cdylib",
-    # Preserves GN test_output_name (`nvme_driver_lib_test`) for component manifest parity.
-    crate_name = "nvme_driver_lib_test",
     link_deps = ["//src/devices/bin/driver_runtime"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     tags = ["manual"],

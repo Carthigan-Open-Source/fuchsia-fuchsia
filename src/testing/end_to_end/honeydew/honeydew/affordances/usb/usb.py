@@ -279,7 +279,8 @@ class USB(affordance.Affordance):
 
     def before_disconnect(self) -> None:
         """Notifies FFX of intentional disconnect and calls all functions registered via `register_for_before_disconnect()` in registration (FIFO) order."""
-        self._ffx.notify_intentional_disconnect()
+        if self._ffx.is_available:
+            self._ffx.notify_intentional_disconnect()
         for fn in self._before_disconnect_fns:
             _LOGGER.info("Calling %s", fn.__qualname__)
             fn()
@@ -299,20 +300,30 @@ class USB(affordance.Affordance):
             usb_errors.UsbError: If re-establishing the device connection fails
                 or times out.
         """
+        ffx_available: bool = self._ffx.is_available
+        fc_available: bool = self._fuchsia_controller.is_available
         try:
-            if self._reboot_affordance.is_static_address:
-                self._ffx.wait_for_rcs_connection(
-                    include_target_name=False,
-                    timeout=timeout,
-                )
-                self._fuchsia_controller.create_context()
-                self._health_check.health_check()
+            if ffx_available:
+                if self._reboot_affordance.is_static_address:
+                    self._ffx.wait_for_rcs_connection(
+                        include_target_name=False,
+                        timeout=timeout,
+                    )
+                    if fc_available:
+                        self._fuchsia_controller.create_context()
+                    self._health_check.health_check()
+                else:
+                    self._ffx.wait_for_rcs_connection(
+                        include_target_name=True,
+                        timeout=timeout,
+                    )
+                    # `resolve_device_address()` calls `health_check()` after
+                    # updating transport addresses.
+                    self._device_address_change.resolve_device_address()
             else:
-                self._ffx.wait_for_rcs_connection(
-                    include_target_name=True,
-                    timeout=timeout,
-                )
-                self._device_address_change.resolve_device_address()
+                if fc_available:
+                    self._fuchsia_controller.create_context()
+                self._health_check.health_check()
         except usb_errors.UsbError:
             raise
         except errors.HoneydewError as err:

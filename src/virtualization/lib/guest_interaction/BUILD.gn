@@ -111,13 +111,13 @@ source_set("integration_test_lib") {
     "//src/virtualization/tests/lib:fake_netstack",
   ]
   deps = [
+    ":common",
     ":fuchsia.virtualization.guest.interaction_cpp",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
     "//sdk/fidl/fuchsia.net.stack:fuchsia.net.stack_cpp",
     "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/testing/predicates",
-    "//src/virtualization/tests/lib:guest_console",
   ]
 }
 
@@ -150,6 +150,7 @@ cc_test_executable("server_operation_test") {
     ":server_lib",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/fdio",
+    "//sdk/lib/fit",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
@@ -234,7 +235,6 @@ source_set("guest_interaction_client") {
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
     "//src/virtualization/lib/grpc",
-    "//src/virtualization/tests/lib:guest_console",
   ]
 
   # Enables thrd_create_with_name in <threads.h>.

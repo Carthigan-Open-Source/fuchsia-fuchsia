@@ -1,0 +1,135 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.nodegroup.test",
+    testonly = True,
+    srcs = ["nodegroup.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+bind_library(
+    name = "fuchsia.nodegroupbind.test",
+    src = "nodegroup.test.bind",
+    visibility = ["//src/devices/tests/v2/dictionary-offers:__pkg__"],
+)
+
+dml_outputs(
+    name = "root-dml",
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "root_bind",
+    bind_output = "root.bindbc",
+    dml = ":root-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "root_driver",
+    testonly = True,
+    srcs = ["root_driver.cc"],
+    output_name = "nodegroup_root",
+    deps = [
+        ":fuchsia.nodegroup.test_cpp",
+        ":fuchsia.nodegroupbind.test_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "root",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":root_bind",
+        ":root_driver",
+    ],
+)
+
+dml_outputs(
+    name = "leaf-dml",
+    dml = "meta/leaf.dml",
+    driver_name = "leaf",
+)
+
+driver_bind_bytecode(
+    name = "nodegroup_leaf_bind",
+    bind_output = "leaf.bindbc",
+    dml = ":leaf-dml",
+    deps = [
+        ":fuchsia.nodegroupbind.test",
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+cc_driver(
+    name = "leaf_driver",
+    testonly = True,
+    srcs = ["leaf_driver.cc"],
+    output_name = "nodegroup_leaf",
+    deps = [
+        ":fuchsia.nodegroup.test_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "leaf",
+    testonly = True,
+    dml = ":leaf-dml",
+    visibility = ["//src/devices/tests/v2:__subpackages__"],
+    deps = [
+        ":leaf_driver",
+        ":nodegroup_leaf_bind",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    testonly = True,
+    srcs = ["test.rs"],
+    # Set crate_name so bazel2gn does not reject the generic target name "bin".
+    crate_name = "nodegroup_test_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.nodegroup.test_rust",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/devices/testing/fidl:fuchsia.driver.testing_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test:lib",
+        "//src/lib/fuchsia-fs",
+        "//src/testing/realm_client/rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

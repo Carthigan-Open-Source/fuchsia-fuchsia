@@ -1,0 +1,86 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "utils",
+    srcs = [
+        "src/artifact.rs",
+        "src/blobfs_export.rs",
+        "src/bootfs.rs",
+        "src/build_checks.rs",
+        "src/fs.rs",
+        "src/fvm.rs",
+        "src/golden.rs",
+        "src/http_artifact.rs",
+        "src/io/mod.rs",
+        "src/io/u64_arithmetic.rs",
+        "src/key_value.rs",
+        "src/lib.rs",
+        "src/package.rs",
+        "src/path.rs",
+        "src/url.rs",
+        "src/usage.rs",
+        "src/zbi.rs",
+        "src/zstd.rs",
+    ],
+    crate_name = "scrutiny_utils",
+    edition = "2024",
+    link_deps = [
+        "//src/lib/chunked-compression",
+        "//src/security/lib/scrutiny/utils/ffi",
+        "//third_party/zstd",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/ffx/plugins/scrutiny:__subpackages__",
+        "//src/security/lib/scrutiny:__subpackages__",
+    ],
+    deps = [
+        "//sdk/rust/zbi",
+        "//src/lib/buf-read-ext",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-hyper",
+        "//src/lib/fuchsia-url",
+        "//src/storage/lib/delivery_blob",
+        "//src/sys/pkg/lib/far/rust:fuchsia-archive",
+        "//src/sys/pkg/lib/fuchsia-hash",
+        "//src/sys/pkg/lib/fuchsia-merkle",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:byteorder",
+        "//third_party/rust_crates/vendor:difference",
+        "//third_party/rust_crates/vendor:http-body-util",
+        "//third_party/rust_crates/vendor:hyper",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:pathdiff",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:url",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+host_rustc_test(
+    name = "utils_test",
+    crate = ":utils",
+    # Preserve the GN unit test output name so generic :utils_test does not collide in root_out_dir.
+    crate_name = "scrutiny_utils_lib_test",
+    # Negative tests construct `anyhow::Error` in tight loops; capturing
+    # unstripped DWARF backtraces under `RUST_BACKTRACE=1` causes timeouts.
+    test_args = ["env RUST_LIB_BACKTRACE=0"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:maplit",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)

@@ -101,6 +101,8 @@ func TestFFXInstance(t *testing.T) {
 
 	assertRunsExpectedCmd(ffx.StartFFXMonitor(ctx, "8081", "", ""), stdout, "monitor start --nodename target --port 8081 --no-usb")
 
+	assertRunsExpectedCmd(ffx.RegistryWatch(ctx, stdout, "id:SERIAL", "fuchsia-emulator"), stdout, "--machine json target registry watch id:SERIAL fuchsia-emulator")
+
 	if err := ffx.Stop(); err != nil {
 		t.Errorf("ffx.Stop() = %s", err)
 	}

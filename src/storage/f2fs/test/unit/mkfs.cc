@@ -92,7 +92,7 @@ void VerifyExtensionList(Superblock &sb, const std::string &extensions) {
 }
 
 void VerifyInitialLocationOfSegments(Superblock &sb, Checkpoint &ckp) {
-  uint32_t total_zones = LeToCpu(sb.segment_count_main) / sb.segs_per_sec / sb.secs_per_zone;
+  uint32_t total_zones = sb.segment_count_main / sb.segs_per_sec / sb.secs_per_zone;
   ASSERT_GT(total_zones, static_cast<uint32_t>(6));
 
   uint32_t cur_seg[6];
@@ -117,12 +117,11 @@ void VerifyInitialLocationOfSegments(Superblock &sb, Checkpoint &ckp) {
 }
 
 void VerifyOP(Superblock &sb, Checkpoint &ckp, uint32_t op_ratio) {
-  size_t user_segments = LeToCpu(sb.segment_count_main) - LeToCpu(ckp.rsvd_segment_count);
+  size_t user_segments = sb.segment_count_main - ckp.rsvd_segment_count;
   size_t maximum_op_segments =
-      std::max(1UL, CheckedDivRoundUp(user_segments / LeToCpu(sb.segs_per_sec) * op_ratio, 100UL)) *
-      LeToCpu(sb.segs_per_sec);
-  ASSERT_GE(maximum_op_segments + LeToCpu(ckp.rsvd_segment_count),
-            LeToCpu(ckp.overprov_segment_count));
+      std::max(1UL, CheckedDivRoundUp(user_segments / sb.segs_per_sec * op_ratio, 100UL)) *
+      sb.segs_per_sec;
+  ASSERT_GE(maximum_op_segments + ckp.rsvd_segment_count, ckp.overprov_segment_count);
 }
 
 TEST(FormatFilesystemTest, MkfsOptionsLabel) {
@@ -340,7 +339,7 @@ TEST(FormatFilesystemTest, BlockSize) {
       // |env| unmounts f2fs and runs fsck when it goes out of scope.
       F2fsTestEnv env(std::move(*ret));
       SuperblockInfo &superblock_info = env.fs().GetSuperblockInfo();
-      ASSERT_EQ(uint32_t(1) << LeToCpu(superblock_info.GetSuperblock().log_sectorsize), block_size);
+      ASSERT_EQ(uint32_t(1) << superblock_info.GetSuperblock().log_sectorsize, block_size);
       ASSERT_EQ(uint32_t(1) << superblock_info.GetLogSectorsPerBlock(),
                 (uint32_t(1) << kMaxLogSectorSize) / block_size);
     }
@@ -366,7 +365,7 @@ TEST(FormatFilesystemTest, MkfsSmallVolume) {
       // |env| unmounts f2fs and runs fsck when it goes out of scope.
       F2fsTestEnv env(std::move(*ret));
       const Superblock &sb = env.fs().GetSuperblockInfo().GetSuperblock();
-      ASSERT_EQ(LeToCpu(sb.segment_count_main), static_cast<uint32_t>(segments - kMinMetaSegments));
+      ASSERT_EQ(sb.segment_count_main, static_cast<uint32_t>(segments - kMinMetaSegments));
     } else {
       ASSERT_TRUE(bc_or.is_error());
       ASSERT_EQ(bc_or.status_value(), ZX_ERR_NO_SPACE);
@@ -441,9 +440,9 @@ TEST(FormatFilesystemTest, NatAreaWithStaleData) {
 
   auto superblock = LoadSuperblock(*bc);
   ASSERT_TRUE(superblock.is_ok());
-  const block_t nat_blkaddr = LeToCpu((*superblock)->nat_blkaddr);
-  const uint32_t nat_segments = LeToCpu((*superblock)->segment_count_nat);
-  const uint32_t blocks_per_seg = 1U << LeToCpu((*superblock)->log_blocks_per_seg);
+  const block_t nat_blkaddr = (*superblock)->nat_blkaddr;
+  const uint32_t nat_segments = (*superblock)->segment_count_nat;
+  const uint32_t blocks_per_seg = 1U << (*superblock)->log_blocks_per_seg;
   // NAT blocks are in the first segment of every two segments. It needs two pairs at least to
   // have a pair that does not start at the segment following the previous pair.
   ASSERT_GE(nat_segments, 4U);

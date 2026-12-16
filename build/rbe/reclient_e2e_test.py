@@ -173,16 +173,14 @@ class ReclientE2eTest(unittest.TestCase):
             stdout.getvalue(),
         )
 
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
-    @mock.patch.object(auth_env, "resolve_and_cache_auth_type", autospec=True)
+    @mock.patch.object(auth_env, "refresh_rbe_credentials_env", autospec=True)
     @mock.patch.object(subprocess, "run", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
     def test_remote_exec_root_mismatch_fails_fast_without_reauth(
         self,
         mock_load: mock.Mock,
         mock_run: mock.Mock,
-        mock_resolve_auth: mock.Mock,
-        mock_ensure_creds: mock.Mock,
+        mock_refresh_creds: mock.Mock,
     ) -> None:
         mock_load.return_value = self.profile
 
@@ -209,19 +207,11 @@ class ReclientE2eTest(unittest.TestCase):
             reclient_e2e.run_reclient_e2e(self.fuchsia_dir, {})
 
         mock_run.assert_called_once()
-        mock_resolve_auth.assert_not_called()
-        mock_ensure_creds.assert_not_called()
+        mock_refresh_creds.assert_not_called()
 
     @mock.patch.object(
         auth_env,
-        "resolve_credentials_file",
-        autospec=True,
-        return_value=pathlib.Path("/tmp/isolated_adc.json"),
-    )
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
-    @mock.patch.object(
-        auth_env,
-        "resolve_and_cache_auth_type",
+        "refresh_rbe_credentials_env",
         autospec=True,
         return_value=auth_env.AuthType.OAUTH,
     )
@@ -231,9 +221,7 @@ class ReclientE2eTest(unittest.TestCase):
         self,
         mock_load: mock.Mock,
         mock_run: mock.Mock,
-        mock_resolve_auth: mock.Mock,
-        mock_ensure_creds: mock.Mock,
-        _mock_resolve_creds: mock.Mock,
+        mock_refresh_creds: mock.Mock,
     ) -> None:
         mock_load.return_value = self.profile
         call_index = 0
@@ -264,24 +252,18 @@ class ReclientE2eTest(unittest.TestCase):
             )
 
         self.assertEqual(mock_run.call_count, 2)
-        mock_resolve_auth.assert_called_once()
-        mock_ensure_creds.assert_called_once_with(
-            auth_env.AuthType.OAUTH,
-            out_dir=self.fuchsia_dir / "out",
+        mock_refresh_creds.assert_called_once_with(
+            self.fuchsia_dir,
+            mock.ANY,
             quota_project="test-proj",
             gcloud_args=("--no-browser",),
-            env=mock.ANY,
         )
 
     @mock.patch.object(
-        auth_env, "resolve_credentials_file", autospec=True, return_value=None
-    )
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
-    @mock.patch.object(
         auth_env,
-        "resolve_and_cache_auth_type",
+        "refresh_rbe_credentials_env",
         autospec=True,
-        return_value="loas",
+        return_value=auth_env.AuthType.LOAS,
     )
     @mock.patch.object(subprocess, "run", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
@@ -289,9 +271,7 @@ class ReclientE2eTest(unittest.TestCase):
         self,
         mock_load: mock.Mock,
         mock_run: mock.Mock,
-        _mock_resolve_auth: mock.Mock,
-        mock_ensure_creds: mock.Mock,
-        _mock_resolve_creds: mock.Mock,
+        mock_refresh_creds: mock.Mock,
     ) -> None:
         mock_load.return_value = self.profile
         mock_run.return_value = subprocess.CompletedProcess((), 1)
@@ -305,18 +285,16 @@ class ReclientE2eTest(unittest.TestCase):
             reclient_e2e.run_reclient_e2e(self.fuchsia_dir, {})
 
         self.assertEqual(mock_run.call_count, 3)
-        self.assertEqual(mock_ensure_creds.call_count, 2)
+        self.assertEqual(mock_refresh_creds.call_count, 2)
 
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
-    @mock.patch.object(auth_env, "resolve_and_cache_auth_type", autospec=True)
+    @mock.patch.object(auth_env, "refresh_rbe_credentials_env", autospec=True)
     @mock.patch.object(reclient_e2e, "subprocess", autospec=True, spec_set=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
     def test_auth_none_runs_single_attempt_without_reauth(
         self,
         mock_load: mock.Mock,
         mock_subprocess: mock.Mock,
-        mock_resolve_auth: mock.Mock,
-        mock_ensure_creds: mock.Mock,
+        mock_refresh_creds: mock.Mock,
     ) -> None:
         mock_load.return_value = rbe_profile.fake(
             rbe_service="grpc://localhost:50051",
@@ -354,8 +332,7 @@ class ReclientE2eTest(unittest.TestCase):
         )
         self.assertNotIn("RBE_tls_ca_cert", called_env)
         self.assertNotIn("FX_BUILD_INTERNAL_RBE_TLS_CA_CERT", called_env)
-        mock_resolve_auth.assert_not_called()
-        mock_ensure_creds.assert_not_called()
+        mock_refresh_creds.assert_not_called()
 
 
 if __name__ == "__main__":

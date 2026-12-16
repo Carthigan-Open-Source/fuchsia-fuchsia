@@ -49,6 +49,16 @@ rustc_library("lib") {
   crate_name = "writer"
   edition = "2024"
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/connectivity/network/net-cli:*",
+    "//src/connectivity/network/net-cli/tests:*",
+    "//src/developer/ffx/command:*",
+    "//src/developer/ffx/lib/fho:*",
+    "//src/developer/ffx/lib/writer:*",
+    "//src/diagnostics/lib/log-command:*",
+    "//src/diagnostics/log_listener:*",
+  ]
   with_unit_tests = true
   deps = [
     "//src/developer/ffx/command/error:lib",

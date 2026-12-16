@@ -4,6 +4,7 @@
 
 #include <lib/elfldltl/mapped-vmo-file.h>
 #include <zircon/errors.h>
+#include <zircon/rights.h>
 #include <zircon/syscalls.h>
 
 #include <gtest/gtest.h>
@@ -77,10 +78,14 @@ TEST(ElfldltlMappedVmoFileTests, InitMutableMoveSwapsBase) {
 }
 
 TEST(ElfldltlMappedVmoFileTests, BadVmo) {
+  zx::vmo vmo, no_rights_vmo;
+  ASSERT_EQ(zx::vmo::create(kContents.size(), 0, &vmo), ZX_OK);
+  ASSERT_EQ(vmo.duplicate(ZX_RIGHT_NONE, &no_rights_vmo), ZX_OK);
+
   elfldltl::MappedVmoFile vmofile;
-  auto result = vmofile.Init(zx::unowned_vmo());
+  auto result = vmofile.Init(no_rights_vmo.borrow());
   ASSERT_TRUE(result.is_error());
-  EXPECT_EQ(result.error_value(), ZX_ERR_BAD_HANDLE);
+  EXPECT_EQ(result.error_value(), ZX_ERR_ACCESS_DENIED);
 }
 
 }  // namespace

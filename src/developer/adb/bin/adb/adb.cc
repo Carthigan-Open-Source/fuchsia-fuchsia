@@ -4,6 +4,7 @@
 
 #include "adb.h"
 
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
@@ -11,183 +12,50 @@
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <atomic>
+#include <utility>
 
 #include "src/developer/adb/third_party/adb/adb-protocol.h"
 #include "src/developer/adb/third_party/adb/socket.h"
 
 namespace adb {
 
-void Adb::ReceiveCallback(
-    uint64_t generation,
-    fidl::WireUnownedResult<fuchsia_hardware_adb::UsbAdbImpl::Receive>& result) {
-  if (generation != impl_generation_) {
+Adb::Adb(async_dispatcher_t* dispatcher, inspect::Node* inspect_root)
+    : dispatcher_(dispatcher),
+      session_inspect_(inspect_root != nullptr ? std::make_shared<UsbSessionInspect>(*inspect_root)
+                                               : nullptr) {}
+
+void Adb::OnOfflineOnDispatcher() {
+  if (active_session_.expired()) {
     return;
   }
-  receive_pending_ = false;
-  if (!result.ok()) {
-    // Peer-close and transport errors are handled by OnImplError().
-    if (result.is_peer_closed() || result.is_canceled()) {
-      FX_PLOGS(INFO, result.status()) << "Connection to underlying UsbAdbImpl closed.";
-      return;
-    }
-    FX_PLOGS(ERROR, result.status()) << "Connection to underlying UsbAdbImpl failed.";
-    return;
-  }
-  fit::result response = result.value();
-  if (response.is_error() && response.error_value() == ZX_ERR_BAD_STATE) {
-    FX_PLOGS(INFO, response.error_value()) << "USB ADB interface offline; waiting for online event";
-    ResetTransportOnDispatcher();
-    return;
-  }
-
-  QueueReceive();
-  if (response.is_error()) {
-    FX_PLOGS(ERROR, response.error_value()) << "Failed result";
-    return;
-  }
-
-  size_t data_left = response.value()->data.size();
-  size_t offset = 0;
-  size_t copy_len = 0;
-  bool complete = false;
-  size_t write_len = 0;
-  std::unique_ptr<apacket> packet;
-
-  FX_LOGS(DEBUG) << "Start: data left " << data_left << " offset " << offset << " copy_len "
-                 << copy_len << " write len " << write_len << " complete " << complete;
-  while (data_left) {
-    if (packet) {
-      FX_LOGS(DEBUG) << "loop running again";
-    } else if (pending_packet_) {
-      packet = std::move(pending_packet_);
-      write_len = copied_len_;
-      copied_len_ = 0;
-      FX_LOGS(DEBUG) << "Reusing last times packet";
-    } else {
-      packet = std::make_unique<apacket>();
-      write_len = 0;
-      FX_LOGS(DEBUG) << "New packet";
-    }
-
-    // Header copying
-    if (write_len < sizeof(packet->msg)) {
-      // header not complete. Let's write header
-      size_t header_need = sizeof(packet->msg) - write_len;
-      if (data_left >= header_need) {
-        complete = true;
-        copy_len = header_need;
-      } else {
-        complete = false;
-        copy_len = data_left;
-        FX_LOGS(DEBUG) << "Short header";
-      }
-
-      memcpy(reinterpret_cast<uint8_t*>(&packet->msg) + write_len, response->data.data() + offset,
-             copy_len);
-      data_left -= copy_len;
-      offset += copy_len;
-      write_len += copy_len;
-
-      FX_LOGS(DEBUG) << "Loop Hdr: data left " << data_left << " offset " << offset << " copy_len "
-                     << copy_len << " write len " << write_len << " complete " << complete;
-      if (!complete) {
-        continue;
-      }
-
-      if (!check_header(packet.get(), &transport_)) {
-        FX_LOGS(ERROR) << "Invalid header received";
-        return;
-      }
-      packet->payload.resize(packet->msg.data_length);
-    }
-
-    if (packet->msg.data_length) {
-      if (packet->msg.data_length - (write_len - sizeof(packet->msg)) <= data_left) {
-        copy_len = packet->msg.data_length - (write_len - sizeof(packet->msg));
-        complete = true;
-      } else {
-        FX_LOGS(DEBUG) << "Short payload";
-        complete = false;
-        copy_len = data_left;
-      }
-      memcpy(packet->payload.data() + write_len - sizeof(packet->msg),
-             response->data.data() + offset, copy_len);
-      data_left -= copy_len;
-      offset += copy_len;
-      write_len += copy_len;
-      FX_LOGS(DEBUG) << "Loop pyld: data left " << data_left << " offset " << offset << " copy_len "
-                     << copy_len << " write len " << write_len << " complete " << complete;
-    }
-    if (complete) {
-      if (packet->msg.command == A_CNXN) {
-        if (auto connection = transport_.connection()) {
-          connection->ClearWriteQueue();
-        }
-        AdvanceTxEpochOnline();
-      }
-      transport_.HandleRead(std::move(packet));
-      write_len = 0;
-    } else {
-      continue;
-    }
-  }
-
-  if (!complete && packet) {
-    pending_packet_ = std::move(packet);
-    copied_len_ = write_len;
-    FX_LOGS(DEBUG) << "Storing incomplete packet " << write_len;
-  }
-
-  FX_LOGS(DEBUG) << "End: data left " << data_left << " offset " << offset << " copy_len "
-                 << copy_len << " write len " << write_len << " complete " << complete;
+  FX_LOGS(INFO) << "USB ADB interface offline";
+  ResetTransportOnDispatcher();
 }
 
-void Adb::AdvanceTxEpochOnline() {
-  uint64_t cur = tx_state_.load(std::memory_order_relaxed);
-  uint64_t next;
-  do {
-    next = (cur & ~kTxOfflineBit) + kTxEpochStep;
-  } while (!tx_state_.compare_exchange_weak(cur, next, std::memory_order_release,
-                                            std::memory_order_relaxed));
+size_t Adb::MaxPayload() const { return transport_.get_max_payload(); }
+
+void Adb::HandleReceivedPacket(std::unique_ptr<apacket> packet) {
+  if (active_session_.expired() || !packet) {
+    return;
+  }
+  if (packet->msg.command == A_CNXN) {
+    if (auto connection = transport_.connection()) {
+      connection->ClearWriteQueue();
+    }
+  }
+  transport_.HandleRead(std::move(packet));
 }
 
 bool Adb::SendUsbPacket(uint8_t* buf, size_t len) {
-  static std::atomic<uint32_t> payload_cnt = 0;
-  static std::atomic<size_t> total_sent = 0;
-
-  uint32_t count = payload_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
-
-  const uint64_t tx_state = tx_state_.load(std::memory_order_acquire);
-  if (tx_state & kTxOfflineBit) {
-    FX_LOGS(DEBUG) << "Packet " << count << " dropped, USB ADB offline";
+  std::shared_ptr<UsbSession> session;
+  {
+    std::lock_guard lock(session_mutex_);
+    session = session_;
+  }
+  if (!session || (buf == nullptr && len > 0)) {
     return false;
   }
-
-  auto impl = GetImpl();
-  if (!impl.is_valid()) {
-    FX_LOGS(WARNING) << "Packet " << count << " dropped, UsbAdbImpl not connected";
-    return false;
-  }
-
-  bool success = false;
-  // TODO(https://fxbug.dev/584844411): Pipeline async QueueTx calls for bulk TX throughput.
-  auto result = impl.sync()->QueueTx(fidl::VectorView<uint8_t>::FromExternal(buf, len));
-  if (!result.ok() || result->is_error()) {
-    zx_status_t status = result.ok() ? result->error_value() : result.status();
-    if (!result.ok() || status == ZX_ERR_BAD_STATE || status == ZX_ERR_CANCELED) {
-      uint64_t expected = tx_state;
-      tx_state_.compare_exchange_strong(expected, tx_state | kTxOfflineBit,
-                                        std::memory_order_release, std::memory_order_relaxed);
-    }
-    FX_PLOGS(WARNING, status) << "Packet " << count << " send failed";
-  } else {
-    size_t sent = total_sent.fetch_add(len, std::memory_order_relaxed) + len;
-    FX_LOGS(DEBUG) << "sent packet " << count << " of len " << len << " total " << sent;
-    success = true;
-  }
-  FX_LOGS(DEBUG) << "queued packet " << count << " " << success;
-  return success;
+  return session->SendPacket(std::span<const uint8_t>(buf, len));
 }
 
 zx::result<zx::socket> Adb::GetServiceSocket(std::string_view service_name, std::string_view args) {
@@ -306,35 +174,7 @@ void Adb::OnDeviceFound(fidl::ClientEnd<fuchsia_hardware_adb::Device> client) {
   device_client_.reset();
 }
 
-fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> Adb::GetImpl() {
-  std::lock_guard lock(impl_lock_);
-  if (!impl_.is_valid()) {
-    return {};
-  }
-  return impl_.Clone();
-}
-
-void Adb::QueueReceive() {
-  if (receive_pending_) {
-    return;
-  }
-  auto impl = GetImpl();
-  if (!impl.is_valid()) {
-    return;
-  }
-  receive_pending_ = true;
-  const uint64_t generation = impl_generation_;
-  impl->Receive().Then(
-      [this,
-       generation](fidl::WireUnownedResult<fuchsia_hardware_adb::UsbAdbImpl::Receive>& result) {
-        ReceiveCallback(generation, result);
-      });
-}
-
 void Adb::ResetTransportOnDispatcher() {
-  tx_state_.fetch_or(kTxOfflineBit, std::memory_order_release);
-  pending_packet_.reset();
-  copied_len_ = 0;
   handle_offline(&transport_);
   close_all_sockets(&transport_);
   if (auto connection = transport_.connection()) {
@@ -342,39 +182,49 @@ void Adb::ResetTransportOnDispatcher() {
   }
 }
 
-void Adb::OnStatusChanged(uint64_t generation, fuchsia_hardware_adb::wire::StatusFlags status) {
-  if (generation != impl_generation_) {
-    return;
+void Adb::RetireSessionOnDispatcher() {
+  std::shared_ptr<UsbSession> old_session;
+  {
+    std::lock_guard lock(session_mutex_);
+    old_session = std::move(session_);
+    impl_teardown_.reset();
+    if (session_teardown_) {
+      retired_teardowns_.push_back(std::move(session_teardown_));
+    }
   }
-  if (status & fuchsia_hardware_adb::wire::StatusFlags::kOnline) {
-    FX_LOGS(INFO) << "USB ADB interface online";
-    QueueReceive();
-  } else {
-    FX_LOGS(INFO) << "USB ADB interface offline";
-    ResetTransportOnDispatcher();
+  if (old_session) {
+    old_session->BeginTeardown();
+    old_session.reset();
   }
 }
 
-void Adb::OnImplError(uint64_t generation, fidl::UnbindInfo info) {
-  if (info.reason() == fidl::Reason::kDispatcherError || generation != impl_generation_) {
+void Adb::RequestReconnect(const std::shared_ptr<UsbSession>& triggering_session) {
+  if (active_session_.lock() != triggering_session) {
+    return;
+  }
+  active_session_.reset();
+  if (device_client_.is_valid()) {
+    auto result = fidl::WireCall(device_client_)->StopAdb();
+    if (!result.ok() || result->is_error()) {
+      zx_status_t status = result.ok() ? result->error_value() : result.status();
+      FX_PLOGS(WARNING, status) << "Failed to stop adb during mid-session reconnect";
+    }
+  }
+  RetireSessionOnDispatcher();
+  zx_status_t status = ReconnectOrWatchOnDispatcher();
+  if (status != ZX_OK) {
+    FX_PLOGS(WARNING, status) << "Failed to restart UsbAdbImpl after mid-session CNXN";
+  }
+}
+
+void Adb::OnImplError(const std::shared_ptr<UsbSession>& session, fidl::UnbindInfo info) {
+  if (info.reason() == fidl::Reason::kDispatcherError || active_session_.lock() != session) {
     return;
   }
   FX_LOGS(INFO) << "UsbAdbImpl disconnected (" << info.FormatDescription()
                 << "); waiting for reconnect";
-
-  ++impl_generation_;
-  receive_pending_ = false;
-  {
-    fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> old_impl;
-    {
-      std::lock_guard lock(impl_lock_);
-      old_impl = std::move(impl_);
-      impl_teardown_.reset();
-    }
-    if (old_impl.is_valid()) {
-      old_impl.AsyncTeardown();
-    }
-  }
+  active_session_.reset();
+  RetireSessionOnDispatcher();
   (void)ReconnectOrWatchOnDispatcher();
 }
 
@@ -404,12 +254,23 @@ zx_status_t Adb::StartUsbAdbImplOnDispatcher() {
   if (!device_client_.is_valid()) {
     return ZX_ERR_NOT_CONNECTED;
   }
+  ZX_ASSERT(!transport_.connection());
   auto ends = fidl::CreateEndpoints<fuchsia_hardware_adb::UsbAdbImpl>();
   if (!ends.is_ok()) {
     return ends.status_value();
   }
+  auto bulk_out_ends = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  if (!bulk_out_ends.is_ok()) {
+    return bulk_out_ends.status_value();
+  }
+  auto bulk_in_ends = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+  if (!bulk_in_ends.is_ok()) {
+    return bulk_in_ends.status_value();
+  }
 
-  auto result = fidl::WireCall(device_client_)->StartAdb(std::move(ends->server), {}, {});
+  auto result = fidl::WireCall(device_client_)
+                    ->StartAdb(std::move(ends->server), std::move(bulk_out_ends->server),
+                               std::move(bulk_in_ends->server));
   if (!result.ok() || result->is_error()) {
     zx_status_t status = result.ok() ? result->error_value() : result.status();
     // Log at INFO because OnImplError() and OnDeviceFound() probe instances that may be
@@ -418,53 +279,70 @@ zx_status_t Adb::StartUsbAdbImplOnDispatcher() {
     return status;
   }
 
-  AdvanceTxEpochOnline();
-  pending_packet_.reset();
-  copied_len_ = 0;
-  receive_pending_ = false;
+  const size_t rx_slot_size = QueryBulkSlotSize(bulk_out_ends->client.borrow(), /*writable=*/false);
+  const size_t tx_slot_size = QueryBulkSlotSize(bulk_in_ends->client.borrow(), /*writable=*/true);
+
+  auto impl_teardown = std::make_shared<libsync::Completion>();
+  auto session_teardown = std::make_shared<libsync::Completion>();
+  auto session =
+      std::make_shared<UsbSession>(static_cast<UsbSession::Delegate*>(this), rx_slot_size,
+                                   tx_slot_size, session_teardown, session_inspect_);
+  zx_status_t init_status =
+      session->Init(std::move(ends->client), std::move(bulk_out_ends->client),
+                    std::move(bulk_in_ends->client), dispatcher_, impl_teardown);
+  if (init_status != ZX_OK) {
+    return init_status;
+  }
+  {
+    std::lock_guard lock(session_mutex_);
+    std::erase_if(retired_teardowns_,
+                  [](const std::shared_ptr<libsync::Completion>& c) { return c->signaled(); });
+    session_ = session;
+    session_teardown_ = std::move(session_teardown);
+    impl_teardown_ = std::move(impl_teardown);
+  }
+  active_session_ = session;
 
   auto fd_connection =
       std::make_unique<BlockingConnectionAdapter>(std::make_unique<FdConnection>(this));
   transport_.SetConnection(std::move(fd_connection));
   transport_.connection()->Start();
-
-  const uint64_t generation = ++impl_generation_;
-  auto teardown = std::make_shared<libsync::Completion>();
-  fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> impl(
-      std::move(ends->client), dispatcher_,
-      std::make_unique<ImplEventHandler>(this, generation, teardown));
-  {
-    std::lock_guard lock(impl_lock_);
-    impl_ = std::move(impl);
-    impl_teardown_ = std::move(teardown);
-  }
-  FX_LOGS(INFO) << "Bound UsbAdbImpl (generation=" << generation << ")";
-  QueueReceive();
+  FX_LOGS(INFO) << "Bound UsbAdbImpl";
   return ZX_OK;
 }
 
-void Adb::TeardownImplClient() {
+void Adb::TeardownSession() {
+  std::shared_ptr<UsbSession> session;
   std::shared_ptr<libsync::Completion> teardown;
+  std::vector<std::shared_ptr<libsync::Completion>> retired;
   {
-    fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> old_impl;
-    {
-      std::lock_guard lock(impl_lock_);
-      old_impl = std::move(impl_);
-      teardown = std::move(impl_teardown_);
-    }
-    if (old_impl.is_valid()) {
-      old_impl.AsyncTeardown();
-    }
+    std::lock_guard lock(session_mutex_);
+    session = std::move(session_);
+    teardown = std::move(session_teardown_);
+    retired = std::move(retired_teardowns_);
+    impl_teardown_.reset();
   }
-  tx_state_.fetch_or(kTxOfflineBit, std::memory_order_release);
+  if (session) {
+    session->BeginTeardown();
+    session.reset();
+  }
+  if (auto connection = transport_.connection()) {
+    connection->Stop();
+  }
   transport_.online = false;
   if (teardown) {
     teardown->Wait();
   }
+  for (const auto& prev : retired) {
+    if (prev) {
+      prev->Wait();
+    }
+  }
 }
 
-zx::result<std::unique_ptr<Adb>> Adb::Create(async_dispatcher_t* dispatcher) {
-  auto adb = std::make_unique<Adb>(dispatcher);
+zx::result<std::unique_ptr<Adb>> Adb::Create(async_dispatcher_t* dispatcher,
+                                             inspect::Node* inspect_root) {
+  auto adb = std::make_unique<Adb>(dispatcher, inspect_root);
   if (!adb) {
     return zx::error(ZX_ERR_NO_RESOURCES);
   }
@@ -487,12 +365,11 @@ Adb::~Adb() {
   bool dispatcher_running = RunOnDispatcherSync([this] {
     service_watcher_.reset();
     svc_dir_.reset();
-    ++impl_generation_;
-    receive_pending_ = false;
+    active_session_.reset();
     device_client_.reset();
   });
 
-  TeardownImplClient();
+  TeardownSession();
 
   // Close transport sockets on |dispatcher_| because their async::WaitMethod objects and the
   // socket lists are single-threaded on |dispatcher_|, falling back to the caller thread only if
@@ -500,6 +377,7 @@ Adb::~Adb() {
   if (!dispatcher_running || !RunOnDispatcherSync([this] { ResetTransportOnDispatcher(); })) {
     service_watcher_.reset();
     svc_dir_.reset();
+    active_session_.reset();
     device_client_.reset();
     ResetTransportOnDispatcher();
   }
@@ -515,8 +393,7 @@ zx_status_t Adb::Reset() {
 
   fidl::UnownedClientEnd<fuchsia_hardware_adb::Device> device(ZX_HANDLE_INVALID);
   if (!RunOnDispatcherSync([this, &device] {
-        ++impl_generation_;
-        receive_pending_ = false;
+        active_session_.reset();
         device = device_client_.borrow();
       })) {
     return ZX_ERR_BAD_STATE;
@@ -532,7 +409,7 @@ zx_status_t Adb::Reset() {
     FX_PLOGS(WARNING, status) << "Failed to stop adb";
   }
 
-  TeardownImplClient();
+  TeardownSession();
 
   zx_status_t start_status = ZX_ERR_BAD_STATE;
   RunOnDispatcherSync([this, &start_status] { start_status = ReconnectOrWatchOnDispatcher(); });

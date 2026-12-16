@@ -39,6 +39,7 @@ if (is_host) {
     sources = [
       "data_sinks.go",
       "output.go",
+      "parser.go",
       "runtests.go",
     ]
     visibility = [ "//*" ]
@@ -48,9 +49,11 @@ if (is_host) {
       "//tools/build",
       "//tools/integration/testsharder:metadata",
       "//tools/lib/iomisc",
+      "//tools/lib/jsonutil",
       "//tools/lib/logger",
       "//tools/lib/osmisc",
       "//tools/lib/retry",
+      "//tools/lib/subprocess",
       "//tools/net/sshutil",
     ]
   }
@@ -59,9 +62,13 @@ if (is_host) {
   go_test("runtests_tests") {
     sources = [
       "data_sinks_test.go",
+      "parser_test.go",
       "runtests_test.go",
     ]
     embed = [ ":runtests" ]
-    deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
+    deps = [
+      "//third_party/golibs:github.com/google/go-cmp/cmp",
+      "//tools/lib/jsonutil",
+    ]
   }
 }

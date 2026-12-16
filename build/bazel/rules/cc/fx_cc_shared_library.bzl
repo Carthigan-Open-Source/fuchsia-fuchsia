@@ -9,6 +9,8 @@ load(
     _fx_cc_shared_library = "fx_cc_shared_library",
 )
 
-visibility(["//..."])
+# Public load visibility allows Fuchsia-owned BUILD.bazel files for third-party
+# projects exposed as separate Bazel repositories to load this macro.
+visibility("public")
 
 fx_cc_shared_library = _fx_cc_shared_library

@@ -15,10 +15,7 @@ use fidl_fuchsia_component_decl::{
 use fidl_fuchsia_hardware_bluetooth as fhbt;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_logger::LogSinkMarker;
-use fuchsia_async::TimeoutExt as _;
-use fuchsia_bluetooth::constants::{
-    BT_HOST, BT_HOST_COLLECTION, BT_HOST_URL, BT_SERVICE_DIR, INTEGRATION_TIMEOUT as WATCH_TIMEOUT,
-};
+use fuchsia_bluetooth::constants::{BT_HOST, BT_HOST_COLLECTION, BT_HOST_URL, BT_SERVICE_DIR};
 use fuchsia_component::client::{Service, ServiceInstanceStream};
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{
@@ -26,7 +23,7 @@ use fuchsia_component_test::{
     ScopedInstance,
 };
 use futures::channel::mpsc;
-use futures::{SinkExt, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{SinkExt, StreamExt, TryStreamExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -351,12 +348,6 @@ impl HostRealm {
             .lock()
             .await
             .try_next()
-            .map_err(Error::from)
-            .on_timeout(WATCH_TIMEOUT, || {
-                Err(format_err!(
-                    "timed out waiting for fuchsia.hardware.bluetooth.Service instance"
-                ))
-            })
             .await?
             .ok_or_else(|| format_err!("fuchsia.hardware.bluetooth.Service watcher closed"))?;
         let instance_name = instance.instance_name();

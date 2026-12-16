@@ -475,10 +475,6 @@ class PathRewriter(object):
                 self.path_list_inplace(filegroup)
             return
 
-        if atom_type == "dart_library":
-            self.path_list_inplace(meta["sources"])
-            return
-
         if atom_type in ("component_manifest", "config", "license"):
             self.path_list_inplace(meta["data"])
             return

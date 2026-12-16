@@ -93,6 +93,16 @@ where
     F: FnMut(&TargetHandle) -> bool,
     U: FnMut(FastbootConnectionState) -> Result<(), InterfaceFactoryError>,
 {
+    let query = query_for_target_name(target_name);
+    if matches!(query, discovery::query::TargetInfoQuery::First) {
+        // Without a nodename or serial ID, wildcard discovery can match another fastboot target
+        // (or a stale devices-file entry) and replace the caller's target address. Keep the
+        // existing address instead.
+        log::debug!(
+            "Skipping fastboot rediscovery for {target_name:?}: no specific nodename or serial ID"
+        );
+        return Ok(());
+    }
     let discovery = DiscoveryBuilder::default()
         .set_source(
             DiscoverySources::MDNS | DiscoverySources::MANUAL | DiscoverySources::FASTBOOT_FILE,
@@ -101,7 +111,6 @@ where
         .with_state_filter(TargetStateFilter::FASTBOOT)
         .with_short_circuit_on_first(true)
         .build(context);
-    let query = query_for_target_name(target_name);
     let targets = discovery.discover_devices(query).await.map_err(anyhow::Error::from)?;
     for handle in targets {
         if filter(&handle) {
@@ -128,8 +137,8 @@ where
 ///
 /// Skipping rediscovery after the final attempt avoids extra delay and preserves the failed
 /// address reported in `InterfaceFactoryError::ConnectionError`. Callers pass
-/// `should_rediscover = false` on connect errors when `target_name` lacks a stable nodename or
-/// serial ID so discovery cannot redirect to an unrelated fastboot target.
+/// `should_rediscover = false` when `target_name` lacks a stable nodename or serial ID so
+/// discovery cannot redirect to an unrelated fastboot target.
 pub async fn wait_and_rediscover<F, Fut>(
     next_try: u64,
     open_retries: Option<u64>,

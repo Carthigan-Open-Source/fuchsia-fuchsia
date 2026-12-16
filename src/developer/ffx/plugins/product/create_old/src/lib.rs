@@ -450,6 +450,7 @@ mod test {
                     timestamp_private_key_path: Some(pb_dir.join("keys/timestamp.json")),
                     ota_manifest_signature_path: None,
                     ota_manifest_path: None,
+                    delivery_blobs_size: None,
                 }],
                 update_package_hash: None,
                 virtual_devices_path: None,
@@ -554,6 +555,7 @@ mod test {
                 timestamp_private_key_path: Some(pb_dir.join("keys/timestamp.json")),
                 ota_manifest_signature_path: None,
                 ota_manifest_path: Some(pb_dir.join("repository/ota_manifest")),
+                delivery_blobs_size: None,
             }]
         );
     }

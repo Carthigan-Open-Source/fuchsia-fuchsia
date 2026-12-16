@@ -11,12 +11,12 @@
 //  a3    extended_pstate_ptr: *mut ExtendedPstatePointer,
 //  a0 ) -> zx::sys::zx_status_t;
 FUNCTION(restricted_enter_loop)
-  // Make space for all 12 callee saved registers, return address, thread pointer, shadow call
-  // stack pointer, and 4 parameters on the stack. Since the stack must remain aligned to 16
-  // byte boundaries an additional 8 bytes are allocated and not used.
-  addi sp, sp, -(20 * 8)
+  // Make space for all 12 callee-saved integer registers, 12 callee-saved FP registers (fs0-fs11),
+  // return address, thread pointer, shadow call stack pointer, 4 parameters, and caller's fcsr on
+  // the stack (32 * 8 = 256 bytes, 16-byte aligned).
+  addi sp, sp, -(32 * 8)
 
-  // Save all of the callee saved registers
+  // Save all of the callee-saved integer registers
   sd  s0,  0*8(sp)
   sd  s1,  1*8(sp)
   sd  s2,  2*8(sp)
@@ -51,6 +51,24 @@ FUNCTION(restricted_enter_loop)
   // Save address of extended processor state mapping
   sd  a3, 18*8(sp)
 
+  // Save caller's fcsr
+  frcsr t0
+  sd t0, 19*8(sp)
+
+  // Save all of the LP64D callee-saved FP registers (f8, f9, f18-f27)
+  fsd  fs0, 20*8(sp)
+  fsd  fs1, 21*8(sp)
+  fsd  fs2, 22*8(sp)
+  fsd  fs3, 23*8(sp)
+  fsd  fs4, 24*8(sp)
+  fsd  fs5, 25*8(sp)
+  fsd  fs6, 26*8(sp)
+  fsd  fs7, 27*8(sp)
+  fsd  fs8, 28*8(sp)
+  fsd  fs9, 29*8(sp)
+  fsd fs10, 30*8(sp)
+  fsd fs11, 31*8(sp)
+
   // Restore extended processor state
   mv a0, a3
   call restore_extended_pstate
@@ -76,7 +94,34 @@ FUNCTION(restricted_enter_loop)
   // stack and return the error in x0 to the caller.
 
 .restricted_enter_loop_ret:
-  // Restore all of the callee saved registers.
+#ifdef __riscv_v
+  // Reset vstart to 0 per the RVV ABI, since `restore_extended_pstate` may have loaded a
+  // non-zero restricted-mode `vstart` right before `zx_restricted_enter` failed.
+  csrw vstart, zero
+#endif
+
+  // Restore caller's fcsr (checking first to avoid an unnecessary CSR write).
+  ld t0, 19*8(sp)
+  frcsr t1
+  beq t0, t1, .Lskip_fcsr_restore
+  fscsr t0
+.Lskip_fcsr_restore:
+
+  // Restore all of the callee-saved FP registers.
+  fld  fs0, 20*8(sp)
+  fld  fs1, 21*8(sp)
+  fld  fs2, 22*8(sp)
+  fld  fs3, 23*8(sp)
+  fld  fs4, 24*8(sp)
+  fld  fs5, 25*8(sp)
+  fld  fs6, 26*8(sp)
+  fld  fs7, 27*8(sp)
+  fld  fs8, 28*8(sp)
+  fld  fs9, 29*8(sp)
+  fld fs10, 30*8(sp)
+  fld fs11, 31*8(sp)
+
+  // Restore all of the callee-saved integer registers.
   ld  s0,  0*8(sp)
   ld  s1,  1*8(sp)
   ld  s2,  2*8(sp)
@@ -94,7 +139,7 @@ FUNCTION(restricted_enter_loop)
   ld  ra, 12*8(sp)
 
   // Reset the stack.
-  addi sp, sp, (20 * 8)
+  addi sp, sp, (32 * 8)
   ret
 END_FUNCTION(restricted_enter_loop)
 
@@ -120,6 +165,14 @@ FUNCTION(restricted_return_loop)
   // Save extended processor state
   ld a0, 18*8(sp)
   call save_extended_pstate
+
+  // Reset fcsr to default (0: round-to-nearest-even, no accrued flags) before calling into
+  // normal-mode Rust code. `save_extended_pstate` above already cleared `vstart` to 0
+  // (`csrrw t0, vstart, zero`), so the RVV ABI requirement is satisfied as well.
+  frcsr t0
+  beqz t0, .Lskip_fcsr_reset
+  fscsr zero
+.Lskip_fcsr_reset:
 
   // TODO: emit CFI directives
 

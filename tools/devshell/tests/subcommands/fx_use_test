@@ -5,6 +5,8 @@
 
 ### Test expected behavior of 'fx use'
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
 BT_FILE_DEPS=(
     "scripts/fx"
     "tools/devshell/lib/vars.sh"
@@ -17,6 +19,7 @@ BT_FILE_DEPS=(
     "tools/devshell/lib/platform.sh"
     "tools/devshell/lib/generate-ssh-config.sh"
 )
+btf::add_fx_cli_deps || exit $?
 
 declare fx
 
@@ -28,6 +31,7 @@ BT_MKDIR_DEPS=(
 BT_SET_UP() {
     source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
     fx="$(btf::setup_fx)"
+    btf::link_host_python3 >/dev/null || return $?
     btf::make_out_dir "out/secondary"
     FUCHSIA_DIR="${BT_TEMP_DIR}"
     mkdir -p "$FUCHSIA_DIR/build"

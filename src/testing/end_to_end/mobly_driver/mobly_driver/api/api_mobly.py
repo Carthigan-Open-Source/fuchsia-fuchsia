@@ -8,8 +8,7 @@ import os
 from typing import Any
 
 from mobly import keys, records
-
-from . import api_infra
+from mobly_driver.api import api_infra
 
 LATEST_RES_SYMLINK_NAME: str = "latest"
 
@@ -182,6 +181,10 @@ def new_testbed_config(
             ssh_path: absolute path to the SSH binary or None for local test case.
         Returns:
           A Mobly Config that corresponds to the user-specified arguments.
+
+        Raises:
+          ApiException if a FuchsiaDevice controller's shared_data directory
+            and output_path are both unwritable.
     """
     controllers: dict[str, list[dict[str, Any]]] = {}
     for controller in mobly_controllers:
@@ -212,12 +215,17 @@ def new_testbed_config(
                         output_path_parent
                     ):
                         output_path_parent = os.path.dirname(output_path_parent)
-                    if output_path_parent and os.access(
+                    # shared_data holds the run's target registry, so it must
+                    # belong to this run: a directory shared between runs, such
+                    # as one under /tmp, could hold other runs' targets.
+                    if not output_path_parent or not os.access(
                         output_path_parent, os.W_OK
                     ):
-                        shared_data = os.path.join(output_path, "shared_data")
-                    else:
-                        shared_data = "/tmp/shared_data"
+                        raise ApiException(
+                            f"Neither shared_data '{original_shared_data}' nor "
+                            f"output path '{output_path}' is writable."
+                        )
+                    shared_data = os.path.join(output_path, "shared_data")
                     print(
                         f"Warning: Provided shared_data directory "
                         f"'{original_shared_data}' is not writable. "

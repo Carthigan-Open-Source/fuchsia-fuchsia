@@ -10,6 +10,7 @@ visibility([
     "//build/vx/...",
     "//examples/components/routing/vx/...",
     "//sdk/vx/...",
+    "//src/vx/...",
     "//tools/fidl/fidlgen_curry/...",
 ])
 

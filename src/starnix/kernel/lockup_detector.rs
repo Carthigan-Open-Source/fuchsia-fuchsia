@@ -81,7 +81,7 @@ struct RcuStall {
 
 #[derive(Default)]
 struct Lockups {
-    long_running: Vec<ThreadLockupInfo>,
+    already_reported: Vec<ThreadLockupInfo>,
     current_koids: BTreeSet<zx::Koid>,
     newly_locked: Vec<ThreadLockupInfo>,
 }
@@ -119,7 +119,7 @@ fn build_annotations(lockups: &Lockups, rcu_stalls: &Vec<RcuStall>) -> Vec<ffeed
         format!("{:?}", rcu_stalls.iter().map(|k| k.koid.raw_koid()).collect::<Vec<_>>());
 
     let mut thread_names = BTreeSet::new();
-    for registered in &lockups.long_running {
+    for registered in lockups.already_reported.iter().chain(&lockups.newly_locked) {
         let name = if let Ok(name) = registered.thread.get_name() {
             format!("{}({})", name, registered.koid.raw_koid())
         } else {
@@ -158,24 +158,23 @@ fn build_annotations(lockups: &Lockups, rcu_stalls: &Vec<RcuStall>) -> Vec<ffeed
 }
 
 fn order_lockup_candidates<'a>(
-    newly_locked: Vec<ThreadLockupInfo>,
+    newly_locked: &'a [ThreadLockupInfo],
     rcu_stalls: &'a [RcuStall],
-) -> Vec<(zx::Unowned<'a, zx::Thread>, zx::Koid, zx::MonotonicInstant)> {
-    let mut candidates: HashMap<zx::Koid, (zx::Unowned<'a, zx::Thread>, zx::MonotonicInstant)> =
-        HashMap::new();
+) -> Vec<(&'a zx::Thread, zx::Koid, zx::MonotonicInstant)> {
+    let mut candidates: HashMap<zx::Koid, (&'a zx::Thread, zx::MonotonicInstant)> = HashMap::new();
 
     for info in newly_locked {
         candidates
             .entry(info.koid)
             .and_modify(|(_, start_time)| *start_time = (*start_time).min(info.start_time))
-            .or_insert_with(|| (info.thread, info.start_time));
+            .or_insert_with(|| (&info.thread, info.start_time));
     }
 
     for stall in rcu_stalls {
         candidates
             .entry(stall.koid)
             .and_modify(|(_, start_time)| *start_time = (*start_time).min(stall.first_seen))
-            .or_insert_with(|| (stall.thread.unowned(), stall.first_seen));
+            .or_insert_with(|| (&stall.thread, stall.first_seen));
     }
 
     let mut sorted_threads: Vec<_> = candidates
@@ -206,7 +205,7 @@ async fn report_lockups(
     };
 
     let annotations = build_annotations(&lockups, &rcu_stalls);
-    let sorted_threads = order_lockup_candidates(lockups.newly_locked, &rcu_stalls);
+    let sorted_threads = order_lockup_candidates(&lockups.newly_locked, &rcu_stalls);
     if !sorted_threads.is_empty() {
         log_info!(
             "Dumping backtraces for {} newly locked threads (out of {} total locked) in order of oldest first...",
@@ -221,7 +220,7 @@ async fn report_lockups(
             .unwrap_or_else(|_| "<unknown>".to_string());
         let duration = zx::MonotonicInstant::get() - start_time;
 
-        let bt = match dump_thread_backtrace(&thread, &mut file_buffer, THREAD_DUMP_TIMEOUT).await {
+        let bt = match dump_thread_backtrace(thread, &mut file_buffer, THREAD_DUMP_TIMEOUT).await {
             Ok(bt) => bt,
             Err(e) => {
                 let thread_state = thread
@@ -314,11 +313,8 @@ fn check_lockups(context: &mut LockupDetectorContext) -> Lockups {
     }
 
     // Identify newly locked threads.
-    let newly_locked: Vec<_> = long_running
-        .iter()
-        .filter(|r| !context.reported_lockup_koids.contains(&r.koid))
-        .cloned()
-        .collect();
+    let (already_reported, newly_locked): (Vec<_>, Vec<_>) =
+        long_running.into_iter().partition(|r| context.reported_lockup_koids.contains(&r.koid));
 
     if newly_locked.is_empty() {
         return Lockups::default();
@@ -331,7 +327,7 @@ fn check_lockups(context: &mut LockupDetectorContext) -> Lockups {
         current_koids
     );
     // LINT.ThenChange(//tools/testing/tefmocheck/string_in_log_check.go:starnix_lockup_detector)
-    Lockups { long_running, current_koids, newly_locked }
+    Lockups { already_reported, current_koids, newly_locked }
 }
 
 fn check_rcu_stalls(context: &mut LockupDetectorContext) -> Vec<RcuStall> {
@@ -529,7 +525,7 @@ mod tests {
             current_koids.insert(zx::Koid::from_raw(i));
         }
 
-        let lockups = Lockups { current_koids, long_running: vec![], newly_locked: vec![] };
+        let lockups = Lockups { current_koids, already_reported: vec![], newly_locked: vec![] };
         let rcu_stalls = vec![];
 
         let annotations = build_annotations(&lockups, &rcu_stalls);
@@ -553,23 +549,24 @@ mod tests {
         let t1 = zx::MonotonicInstant::from_nanos(2000);
         let t2 = zx::MonotonicInstant::from_nanos(3000);
 
-        // SAFETY: Handle from zx_thread_self is valid for the duration of the test.
-        let thread_self =
-            unsafe { zx::Unowned::<zx::Thread>::from_raw_handle(fruntime::zx_thread_self()) };
+        let dup_thread_self = || {
+            fruntime::with_thread_self(|thread| thread.duplicate_handle(zx::Rights::SAME_RIGHTS))
+                .unwrap()
+        };
 
         let newly_locked = vec![
             ThreadLockupInfo {
-                thread: thread_self.clone(),
+                thread: dup_thread_self(),
                 koid: zx::Koid::from_raw(2),
                 start_time: t1,
             },
             ThreadLockupInfo {
-                thread: thread_self.clone(),
+                thread: dup_thread_self(),
                 koid: zx::Koid::from_raw(3),
                 start_time: t2,
             },
             ThreadLockupInfo {
-                thread: thread_self.clone(),
+                thread: dup_thread_self(),
                 koid: zx::Koid::from_raw(1),
                 start_time: t0,
             },
@@ -577,7 +574,7 @@ mod tests {
 
         let rcu_stalls = vec![];
 
-        let sorted = order_lockup_candidates(newly_locked, &rcu_stalls);
+        let sorted = order_lockup_candidates(&newly_locked, &rcu_stalls);
         assert_eq!(sorted.len(), 3);
         assert_eq!(sorted[0].1, zx::Koid::from_raw(1));
         assert_eq!(sorted[0].2, t0);
@@ -585,5 +582,38 @@ mod tests {
         assert_eq!(sorted[1].2, t1);
         assert_eq!(sorted[2].1, zx::Koid::from_raw(3));
         assert_eq!(sorted[2].2, t2);
+    }
+
+    #[test]
+    fn test_build_annotations_includes_already_reported_and_newly_locked() {
+        let dup_thread_self = || {
+            fruntime::with_thread_self(|thread| thread.duplicate_handle(zx::Rights::SAME_RIGHTS))
+                .unwrap()
+        };
+        let t0 = zx::MonotonicInstant::from_nanos(1000);
+        let koid_reported = zx::Koid::from_raw(101);
+        let koid_new = zx::Koid::from_raw(202);
+        let lockups = Lockups {
+            already_reported: vec![ThreadLockupInfo {
+                thread: dup_thread_self(),
+                koid: koid_reported,
+                start_time: t0,
+            }],
+            current_koids: BTreeSet::from([koid_reported, koid_new]),
+            newly_locked: vec![ThreadLockupInfo {
+                thread: dup_thread_self(),
+                koid: koid_new,
+                start_time: t0,
+            }],
+        };
+
+        let annotations = build_annotations(&lockups, &vec![]);
+        let names = &annotations
+            .iter()
+            .find(|a| a.key == "starnix.lockup_thread_names")
+            .expect("lockup_thread_names annotation")
+            .value;
+        assert!(names.contains("(101)"), "missing already_reported thread in {names:?}");
+        assert!(names.contains("(202)"), "missing newly_locked thread in {names:?}");
     }
 }

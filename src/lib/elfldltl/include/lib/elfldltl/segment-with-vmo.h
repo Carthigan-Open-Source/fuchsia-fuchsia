@@ -408,10 +408,12 @@ class SegmentWithVmo {
 
   static zx_status_t CopyVmo(zx::unowned_vmo vmo, uint64_t offset, uint64_t size,
                              zx::vmo& segment_vmo) {
+    ZX_DEBUG_ASSERT(vmo->is_valid());
     return vmo->create_child(ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE, offset, size, &segment_vmo);
   }
 
   static zx_status_t ZeroVmo(zx::unowned_vmo segment_vmo, uint64_t offset, uint64_t size) {
+    ZX_DEBUG_ASSERT(segment_vmo->is_valid());
     return segment_vmo->op_range(ZX_VMO_OP_ZERO, offset, size, nullptr, 0);
   }
 };

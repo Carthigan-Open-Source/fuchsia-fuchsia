@@ -158,6 +158,7 @@ class DeviceBuilder {
 
   // For unit test use only.
   std::vector<OwnedStringProp>& GetStrProps() { return str_props_; }
+  const std::vector<std::pair<DeviceBuilder*, size_t>>& GetBuses() const { return buses_; }
 
   uint32_t device_id() const { return device_id_; }
 
@@ -168,18 +169,22 @@ class DeviceBuilder {
   std::pair<std::vector<ddk::BindRule>, std::vector<device_bind_prop_t>>
   GetFragmentBindRulesAndPropertiesForChild(size_t child_index);
 
+  // Get bind rules and node properties for this device. Public for unit test use.
+  // Returned string values borrow pointers into |str_props_| and remain valid only while this
+  // DeviceBuilder is alive and |str_props_| is unmodified.
+  std::pair<std::vector<ddk::BindRule>, std::vector<device_bind_prop_t>>
+  GetFragmentBindRulesAndPropertiesForSelf();
+
  private:
   // Special HID/CID value for using a device tree "compatible" property. See
   // https://www.kernel.org/doc/html/latest/firmware-guide/acpi/enumeration.html#device-tree-namespace-link-device-id
   constexpr static const char* kDeviceTreeLinkID = "PRP0001";
+  // Append |prop| to |str_props_| if no property with the same key is already present.
+  void AddStrPropIfAbsent(OwnedStringProp prop);
   // Build a composite node spec for this device that binds to all of its parents. For instance, if
   // a device had an i2c and spi resource, this would generate a composite node spec that binds to
   // the i2c device, the spi device, and the acpi device.
-  zx::result<> BuildComposite(acpi::Manager* acpi, std::vector<zx_device_str_prop_t>& str_props,
-                              async_dispatcher_t* device_dispatcher);
-  // Get bind rules and node properties for this device.
-  std::pair<std::vector<ddk::BindRule>, std::vector<device_bind_prop_t>>
-  GetFragmentBindRulesAndPropertiesForSelf();
+  zx::result<> BuildComposite(acpi::Manager* manager, async_dispatcher_t* device_dispatcher);
 
   // Check for "Device Properties for _DSD" containing a "compatible" key.
   // If found, the first value is added as the first_cid bind property.

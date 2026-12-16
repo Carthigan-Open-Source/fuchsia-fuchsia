@@ -212,8 +212,10 @@ func (b *Builder) parseConfigFile(path string) error {
 
 	// 1. Process Skips
 	for _, skip := range f.Skips {
-		if skip.Bug == "" && filepath.Base(path) != "default.json" && filepath.Base(path) != "test_dirs.json" && filepath.Base(path) != "bazel_vendor.json" {
-			return fmt.Errorf("validation error in %s: a 'bug' field is required to track this exception", path)
+		if filepath.Base(path) != "default.json" && filepath.Base(path) != "test_dirs.json" && filepath.Base(path) != "bazel_vendor.json" {
+			if err := validateConfigBug(skip.Bug, path); err != nil {
+				return err
+			}
 		}
 		for _, p := range skip.Paths {
 			if skip.SkipAnywhere {
@@ -236,8 +238,10 @@ func (b *Builder) parseConfigFile(path string) error {
 
 	// 3. Process Barriers
 	for _, barrier := range f.Barriers {
-		if barrier.Bug == "" && f.IsBugRequired(path) {
-			return fmt.Errorf("validation error in %s: a 'bug' field is required to track this exception", path)
+		if f.IsBugRequired(path) {
+			if err := validateConfigBug(barrier.Bug, path); err != nil {
+				return err
+			}
 		}
 		for _, p := range barrier.Paths {
 			b.Config.Boundary.BarrierPaths[filepath.ToSlash(filepath.Clean(strings.TrimPrefix(p, "//")))] = true
@@ -284,6 +288,18 @@ func (b *Builder) parseConfigFile(path string) error {
 	return nil
 }
 
+func validateConfigBug(bug, path string) error {
+	trimmed := strings.TrimSpace(bug)
+	// Allow pre-existing legacy burndown entries in todo.json until migrated.
+	if filepath.Base(path) == "todo.json" && trimmed == "TODO: b/missing" {
+		return nil
+	}
+	if err := ValidateBugID(trimmed); err != nil {
+		return fmt.Errorf("validation error in %s: %w to track this exception", path, err)
+	}
+	return nil
+}
+
 func (b *Builder) addRuleException(targetMap map[string]map[string]RuleMetadata, key string, entries []AllowlistEntry, path string, f *ConfigFile) error {
 	if _, exists := targetMap[key]; !exists {
 		targetMap[key] = make(map[string]RuleMetadata)
@@ -291,8 +307,10 @@ func (b *Builder) addRuleException(targetMap map[string]map[string]RuleMetadata,
 	bugRequired := f.IsBugRequired(path)
 	descRequired := f.IsDescriptionRequired()
 	for _, entry := range entries {
-		if entry.Bug == "" && bugRequired {
-			return fmt.Errorf("validation error in %s: a 'bug' field is required to track this exception", path)
+		if bugRequired {
+			if err := validateConfigBug(entry.Bug, path); err != nil {
+				return err
+			}
 		}
 		if entry.Description == "" && descRequired {
 			return fmt.Errorf("validation error in %s: a 'description' field is required to describe this exception", path)
@@ -300,7 +318,7 @@ func (b *Builder) addRuleException(targetMap map[string]map[string]RuleMetadata,
 		for _, allowedPath := range entry.Paths {
 			cleanPath := normalizeProjectPath(allowedPath)
 			meta := RuleMetadata{
-				Bug:         entry.Bug,
+				Bug:         strings.TrimSpace(entry.Bug),
 				Description: entry.Description,
 				ConfigPath:  path,
 			}

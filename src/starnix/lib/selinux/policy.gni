@@ -2,10 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/testing/config.gni")
 
 _DEFAULT_INITIAL_SIDS =
     "//src/starnix/lib/selinux/testdata/policy/base/initial_sids"
+_CHECKPOLICY_TARGET = "//build/prebuilt/third_party/checkpolicy"
+_CHECKPOLICY_BIN = "${cipd_prebuilt_root}/prebuilt/third_party/checkpolicy/${host_platform}/bin/checkpolicy"
 
 # Declares a set of SELinux policy fragment sources.
 #
@@ -184,8 +187,11 @@ template("sepolicy_binary") {
     stamp_file = "$target_gen_dir/$target_name.verified"
     depfile = "${stamp_file}.d"
 
-    inputs = [ policy_conf ]
-    deps = policy_deps
+    inputs = [
+      _CHECKPOLICY_BIN,
+      policy_conf,
+    ]
+    deps = policy_deps + [ _CHECKPOLICY_TARGET ]
 
     outputs = [
       out_policy,
@@ -193,6 +199,8 @@ template("sepolicy_binary") {
     ]
 
     args = [
+      "--checkpolicy",
+      rebase_path(_CHECKPOLICY_BIN, root_build_dir),
       "--policy-name",
       output_name,
       "--source",

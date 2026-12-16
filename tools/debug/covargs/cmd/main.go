@@ -383,6 +383,7 @@ func fetchFromSymbolServer(ctx context.Context, mergedProfileFile string, fetchD
 	}
 
 	// Gather the set of modules and coverage files.
+	disableExclusionMarkers := mergedProfileFile != "" && !dryRun && supportsExclusionMarkersFlag(llvmCov)
 	modules := []symbolize.FileCloser{}
 	files := make(chan symbolize.FileCloser)
 	malformedModules := make(chan string)
@@ -431,6 +432,9 @@ func fetchFromSymbolServer(ctx context.Context, mergedProfileFile string, fetchD
 						"show",
 						"-instr-profile", mergedProfileFile,
 						"-summary-only",
+					}
+					if disableExclusionMarkers {
+						args = append(args, "-respect-coverage-exclusion-markers=false")
 					}
 					for _, remapping := range pathRemapping {
 						args = append(args, "-path-equivalence", remapping)
@@ -519,6 +523,14 @@ func setDebuginfodEnv(cmd *exec.Cmd) error {
 	return nil
 }
 
+// supportsExclusionMarkersFlag reports whether llvm-cov supports
+// -respect-coverage-exclusion-markers. Newer llvm-cov enables LCOV exclusion
+// markers by default and fails if any mapped source file is absent on disk.
+func supportsExclusionMarkersFlag(tool string) bool {
+	out, err := exec.Command(tool, "export", "--help").CombinedOutput()
+	return err == nil && strings.Contains(string(out), "respect-coverage-exclusion-markers")
+}
+
 // showCoverageData shows coverage data by invoking llvm-cov show command.
 func showCoverageData(ctx context.Context, mergedProfileFile string, covFile string) error {
 	// Make the output directory.
@@ -534,6 +546,9 @@ func showCoverageData(ctx context.Context, mergedProfileFile string, covFile str
 		"-instr-profile", mergedProfileFile,
 		"-show-directory-coverage",
 		"-output-dir", outputDir,
+	}
+	if supportsExclusionMarkersFlag(llvmCov) {
+		args = append(args, "-respect-coverage-exclusion-markers=false")
 	}
 	if compilationDir != "" {
 		args = append(args, "-compilation-dir", compilationDir)
@@ -580,6 +595,9 @@ func exportCoverageData(ctx context.Context, mergedProfileFile string, covFile s
 		"export",
 		"-instr-profile", mergedProfileFile,
 		"-skip-expansions",
+	}
+	if supportsExclusionMarkersFlag(llvmCov) {
+		args = append(args, "-respect-coverage-exclusion-markers=false")
 	}
 	if skipFunctions {
 		args = append(args, "-skip-functions")

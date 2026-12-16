@@ -309,7 +309,7 @@ where
             // exceeded MAX_SUPPORTED_MTU, the server responds with an Error Response (Invalid PDU)
             // setting the Opcode In Error to 0x00.
             //
-            // see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.1.1)
+            // See Core Spec v6.0, Vol 3, Part F, Section 3.4.1.1.
             Err(BearerRecvError::HeaderTooShort) => {
                 self.send_error_response(0u8, None, ErrorCode::INVALID_PDU).await?;
                 return Ok(());
@@ -323,7 +323,7 @@ where
             // Packet size exceeds MTU. According to BT Spec, the server shall return an
             // Error Response with the error code set to Invalid PDU (0x04).
             //
-            // see (Vol 3, Part F, 3.4.1.1)
+            // See Core Spec v7.0, Vol 3, Part F, Section 3.4.1.1.
             Err(BearerRecvError::PacketTooLarge { opcode }) => {
                 self.send_error_response(opcode, None, ErrorCode::INVALID_PDU).await?;
                 return Ok(());
@@ -332,7 +332,7 @@ where
             // Unknown or unsupported opcode. According to BT Spec, the server shall respond
             // with Request Not Supported (0x06).
             //
-            // see (Vol 3, Part F, 3.4.1.1)
+            // See Core Spec v7.0, Vol 3, Part F, Section 3.4.1.1.
             Err(BearerRecvError::InvalidOpcode(raw_opcode)) => {
                 self.send_error_response(raw_opcode, None, ErrorCode::REQUEST_NOT_SUPPORTED)
                     .await?;
@@ -394,7 +394,7 @@ where
     /// Handles an incoming Exchange MTU Request and responds with an Exchange MTU Response.
     /// Negotiates the ATT_MTU for the connection.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.2.1) and (Vol 3, Part G, Section 5.2.1)
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.2.1 and Vol 3, Part G, Section 5.2.1.
     async fn handle_exchange_mtu(&mut self, packet_bytes: &[u8]) -> Result<(), TransactionError> {
         let req = AttExchangeMtuReq::new(packet_bytes).check_ok().map_err(|_| {
             TransactionError::InvalidPdu { request_opcode: Opcode::ATT_EXCHANGE_MTU_REQ }
@@ -424,7 +424,7 @@ where
     /// Handles an incoming Find Information Request, querying the database and sending a
     /// Find Information Response (or Error Response) back to the client.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.3.
     async fn handle_find_information(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() != ATT_FIND_INFORMATION_REQ_SIZE {
             return Err(TransactionError::InvalidPdu {
@@ -525,7 +525,7 @@ where
     /// Queries the database for attributes matching the requested range, type, and value,
     /// and responds with their handle ranges. If no matches are found, returns `AttributeNotFound`.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.3.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.3.3.
     async fn handle_find_by_type_value(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() < ATT_FIND_BY_TYPE_VALUE_REQ_HEADER_SIZE {
             return Err(TransactionError::InvalidPdu {
@@ -602,7 +602,7 @@ where
 
     /// Handles an incoming Read Request and responds with a Read Response containing the value.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.4.1 & 3.4.4.2)
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.1 and 3.4.4.2.
     async fn handle_read(&mut self, data: &[u8]) -> Result<(), TransactionError> {
         if data.len() != ATT_READ_REQ_SIZE {
             return Err(TransactionError::InvalidPdu { request_opcode: Opcode::ATT_READ_REQ });
@@ -638,7 +638,7 @@ where
 
     /// Handles an incoming Read Blob Request and responds with a Read Blob Response.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.4.3 & 3.4.4.4)
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.3 and 3.4.4.4.
     async fn handle_read_blob(&mut self, data: &[u8]) -> Result<(), TransactionError> {
         if data.len() != ATT_READ_BLOB_REQ_SIZE {
             return Err(TransactionError::InvalidPdu { request_opcode: Opcode::ATT_READ_BLOB_REQ });
@@ -679,7 +679,7 @@ where
     /// failure), which determines the first entry's header size
     /// before the output packet is assembled.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Sections 3.4.4.7 to 3.4.4.10).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.7 to 3.4.4.10.
     async fn handle_read_by_type_generic(
         &mut self,
         start_handle_val: u16,
@@ -754,7 +754,7 @@ where
         // If the attribute value is longer than the remaining MTU space
         // or the max possible entry size, only the first chunk is read in this response
         //
-        // (see Bluetooth Core Spec v6.0, Vol 3, Part F, Section 3.4.4.8 for Read By Type,
+        // (see Core Spec v6.0, Vol 3, Part F, Section 3.4.4.8 for Read By Type,
         // and Section 3.4.4.10 for Read By Group Type).
         //
         // Note: since the minimum ATT MTU is 23, `limit` is guaranteed to be larger than
@@ -853,7 +853,7 @@ where
     /// matching the given UUID group type and handle range, and returning a packed list
     /// of handles, end group handles, and values.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Sections 3.4.4.9 & 3.4.4.10).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.9 and 3.4.4.10.
     async fn handle_read_by_group_type(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() < ATT_READ_BY_GROUP_TYPE_REQ_HEADER_SIZE {
             return Err(TransactionError::InvalidPdu {
@@ -893,7 +893,7 @@ where
 
     /// Handles a Write Request, invoking a database write operation and returning an empty Write Response.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Sections 3.4.5.1 & 3.4.5.2).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.5.1 and 3.4.5.2.
     async fn handle_write_req(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() < ATT_WRITE_REQ_HEADER_SIZE {
             return Err(TransactionError::InvalidPdu { request_opcode: Opcode::ATT_WRITE_REQ });
@@ -934,7 +934,7 @@ where
 
     /// Handles a Write Command, executing database mutation but ignoring any errors/responses.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.5.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.5.3.
     async fn handle_write_cmd(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() < ATT_WRITE_CMD_HEADER_SIZE {
             return Ok(());
@@ -961,7 +961,7 @@ where
 
     /// Handles a Prepare Write Request.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.6.1).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.6.1.
     async fn handle_prepare_write(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() < ATT_PREPARE_WRITE_HEADER_SIZE {
             return Err(TransactionError::InvalidPdu {
@@ -1033,7 +1033,7 @@ where
 
     /// Handles an Execute Write Request.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.6.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.6.3.
     async fn handle_execute_write(&mut self, payload: &[u8]) -> Result<(), TransactionError> {
         if payload.len() != ATT_EXECUTE_WRITE_REQ_SIZE {
             return Err(TransactionError::InvalidPdu {
@@ -1060,7 +1060,7 @@ where
                 // If any queued write fails, the server aborts the transaction, discards all
                 // remaining prepared writes, and returns the error.
                 //
-                // see Bluetooth Core Spec Vol 3, Part F, Section 3.4.6.3.
+                // See Core Spec v7.0, Vol 3, Part F, Section 3.4.6.3.
                 let mut drain = self.prepare_storage.drain();
                 while let Some(req) = drain.next() {
                     let handle_val = req.attribute_handle;
@@ -1217,7 +1217,7 @@ where
     /// Panics if the notification payload size exceeds the currently
     /// negotiated ATT MTU boundary.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.7.1).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.7.1.
     pub async fn notify(&mut self, handle: u16, value: &[u8]) -> Result<(), ServerEventError> {
         let total_size = ATT_HANDLE_VALUE_NTF_HEADER_SIZE + value.len();
 
@@ -1269,7 +1269,7 @@ where
 
     /// Transmits a Handle Value Indication PDU and awaits the matching Handle Value Confirmation from the peer.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.7.2 and 3.4.7.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.7.2 and 3.4.7.3.
     pub async fn indicate(&mut self, handle: u16, value: &[u8]) -> Result<(), ServerEventError> {
         let total_size = ATT_HANDLE_VALUE_IND_HEADER_SIZE + value.len();
 
@@ -1321,7 +1321,7 @@ where
 /// If `val` is invalid (i.e. `0x0000`), returns an ATT Error Response with
 /// `ErrorCode::INVALID_HANDLE` for the given request `opcode`.
 ///
-/// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.2.2).
+/// See Core Spec v6.0, Vol 3, Part F, Section 3.2.2.
 fn to_handle(val: u16, opcode: Opcode) -> Result<AttributeHandle, TransactionError> {
     AttributeHandle::try_from(val).map_err(|_| TransactionError::ErrorResponse {
         request_opcode: opcode,

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/fidl/toolchain.gni")
 import("//build/images/tools/fastboot.gni")
 import("//build/prebuilt/cipd_prebuilt.gni")
@@ -100,6 +101,7 @@ group("unit_tests") {
       "honeydew/affordances/android_diagnostics/tests/unit_tests:tests",
       "honeydew/affordances/android_idle/tests/unit_tests:tests",
       "honeydew/affordances/android_package/tests/unit_tests:tests",
+      "honeydew/affordances/android_settings/tests/unit_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/bluetooth_common/tests/unit_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/le/tests/unit_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/utils/tests/unit_tests:tests",
@@ -140,10 +142,11 @@ group("functional_tests") {
 
   if (host_os != "mac") {
     public_deps += [
+      ":bazel_functional_tests",
       "honeydew/affordances/android_diagnostics/tests/functional_tests:tests",
       "honeydew/affordances/android_idle/tests/functional_tests:tests",
-      "honeydew/affordances/android_package/tests/functional_tests:tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
+      "honeydew/affordances/android_settings/tests/functional_tests:tests",
       "honeydew/affordances/component/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
@@ -167,7 +170,6 @@ group("functional_tests") {
       "honeydew/affordances/usb/tests/functional_tests:tests",
       "honeydew/affordances/virtual_audio/tests/functional_tests:tests",
       "honeydew/auxiliary_devices/power_switch/tests/functional_tests:tests",
-      "honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:tests",
       "honeydew/device_classes/tests/functional_tests:tests",
       "honeydew/fuchsia_device/tests/functional_tests:tests",
       "honeydew/transports/adb/tests/functional_tests:tests",
@@ -176,6 +178,13 @@ group("functional_tests") {
       "honeydew/transports/serial/tests/functional_tests:tests",
     ]
   }
+}
+
+bazel_test_suite("bazel_functional_tests") {
+  tests = [
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -227,6 +236,9 @@ python_library("honeydew_no_testonly") {
     "honeydew/affordances/android_session/android_session.py",
     "honeydew/affordances/android_session/errors.py",
     "honeydew/affordances/android_session/types.py",
+    "honeydew/affordances/android_settings/__init__.py",
+    "honeydew/affordances/android_settings/android_settings.py",
+    "honeydew/affordances/android_settings/errors.py",
     "honeydew/affordances/component/__init__.py",
     "honeydew/affordances/component/component.py",
     "honeydew/affordances/component/errors.py",

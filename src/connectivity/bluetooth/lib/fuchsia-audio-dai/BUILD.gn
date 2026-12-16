@@ -38,6 +38,7 @@ if (is_fuchsia) {
       "src/audio.rs",
       "src/discover.rs",
       "src/driver.rs",
+      "src/inspect.rs",
       "src/lib.rs",
       "src/test.rs",
     ]
@@ -56,6 +57,8 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
       "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
       "//sdk/rust/zx",
+      "//src/lib/diagnostics/inspect/derive",
+      "//src/lib/diagnostics/inspect/rust",
       "//src/lib/fdio/rust:fdio",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia-async",
@@ -74,6 +77,7 @@ if (is_fuchsia) {
       "src/audio.rs",
       "src/discover.rs",
       "src/driver.rs",
+      "src/inspect.rs",
       "src/lib.rs",
       "src/test.rs",
     ]
@@ -85,6 +89,8 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
              "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
              "//sdk/rust/zx",
+             "//src/lib/diagnostics/inspect/derive",
+             "//src/lib/diagnostics/inspect/rust",
              "//src/lib/fdio/rust:fdio",
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia-async",
@@ -94,10 +100,10 @@ if (is_fuchsia) {
              "//third_party/rust_crates:anyhow",
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:log",
-           ] +
-           [
+           ] + [
              "//src/connectivity/bluetooth/testing/realmbuilder-mock-helpers",
              "//src/lib/async-utils",
+             "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
              "//src/lib/fuchsia",
              "//src/lib/fuchsia-component-test",
            ]

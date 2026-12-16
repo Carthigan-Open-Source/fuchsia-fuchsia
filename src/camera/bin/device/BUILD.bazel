@@ -1,0 +1,196 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "build_info_product")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "device_impl.cc",
+        "device_impl_client.cc",
+        "messages.h",
+        "metrics_reporter.cc",
+        "size_util.cc",
+        "stream_impl.cc",
+        "stream_impl_client.cc",
+        "sysmem_allocator.cc",
+    ],
+    hdrs = [
+        "device_impl.h",
+        "metrics_reporter.h",
+        "size_util.h",
+        "stream_impl.h",
+        "sysmem_allocator.h",
+        "util.h",
+    ],
+    implementation_deps = [
+        "//zircon/system/ulib/fbl",
+    ],
+    local_defines = ["CAMERA_QUIRK_ADD_CONFIG_CHANGE_DELAY=1"] if build_info_product == "terminal" else [],
+    deps = [
+        "//sdk/fidl/fuchsia.camera2:fuchsia.camera2_hlcpp",
+        "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
+        "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/camera/lib/cobalt_logger",
+        "//src/camera/lib/hanging_get_helper",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/sysmem-version",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "camera_device_bin",
+    srcs = ["main.cc"],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+fx_packaged_binary(
+    name = "camera_device_packaged_bin",
+    binary = ":camera_device_bin",
+    binary_name = "camera_device_bin",
+)
+
+fx_component_manifest(
+    name = "camera_device_manifest",
+    component_name = "camera_device",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/camera_device.cml",
+)
+
+fx_component(
+    name = "camera_device_cmp",
+    compiled_manifest = ":camera_device_manifest",
+    deps = [":camera_device_packaged_bin"],
+)
+
+fx_package(
+    name = "camera_device",
+    components = [":camera_device_cmp"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "camera_device_unittest_bin",
+    srcs = [
+        "device_impl_unittest.cc",
+        "metrics_reporter_unittest.cc",
+        "sysmem_allocator_unittest.cc",
+        "util_unittest.cc",
+    ],
+    # Increase the default stack size from 256 KB because creating the configs can
+    # take up a very large amount of stack and would otherwise cause crashes on
+    # ASAN builds.
+    linkopts = ["-Wl,-z,stack-size=0x100000"],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
+        "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/camera/bin/device/testing",
+        "//src/camera/lib/cobalt_logger",
+        "//src/camera/lib/fake_controller",
+        "//src/camera/lib/fake_legacy_stream",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/public",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "camera_device_unittest_packaged_bin",
+    testonly = True,
+    binary = ":camera_device_unittest_bin",
+    binary_name = "camera_device_unittest_bin",
+)
+
+fx_component_manifest(
+    name = "camera_device_unittest_manifest",
+    testonly = True,
+    component_name = "camera_device_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/camera_device_unittest.cml",
+)
+
+fx_test_component(
+    name = "camera_device_unittest_component",
+    compiled_manifest = ":camera_device_unittest_manifest",
+    deps = [":camera_device_unittest_packaged_bin"],
+)
+
+fx_package(
+    name = "camera_device_unittest_package",
+    package_name = "camera_device_unittest",
+    test_components = [":camera_device_unittest_component"],
+)
+
+# CreateFailsWithoutConfigurations makes DeviceImpl::Create log an error.
+fx_test(
+    name = "camera_device_unittest",
+    max_log_severity = "ERROR",
+    package = ":camera_device_unittest_package",
+    test_type = "system",
+)

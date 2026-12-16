@@ -140,7 +140,7 @@ impl BytesFileOps for LoopDeviceBackingFile {
             .ok_or_else(|| errno!(EINVAL))?
             .backing_file()
             .ok_or_else(|| errno!(EINVAL))
-            .map(|file| file.name.to_passive().path(&current_task.fs()))?;
+            .map(|file| file.name.path(&current_task.fs()))?;
         path.push(b'\n');
         Ok(Cow::Owned(path.into()))
     }
@@ -201,12 +201,9 @@ impl LoopDevice {
         if self.backing_file.is_some() {
             return error!(EBUSY);
         }
-        state.size_limit = backing_size;
-        let prev = self.backing_file.write(&*state).swap(Some(backing_file));
-        debug_assert!(prev.is_none());
         if let Some(sysfs_dir) = state.k_device.as_ref().and_then(Device::dir) {
             let device_weak = Arc::downgrade(self);
-            sysfs_dir.edit(&get_sysfs(current_task.kernel()), |dir| {
+            sysfs_dir.edit_with_task(current_task, &get_sysfs(current_task.kernel()), |dir| {
                 dir.subdir("loop", 0o755, |dir| {
                     dir.entry(
                         "backing_file",
@@ -214,8 +211,11 @@ impl LoopDevice {
                         mode!(IFREG, 0o644),
                     );
                 });
-            });
+            })?;
         }
+        state.size_limit = backing_size;
+        let prev = self.backing_file.write(&*state).swap(Some(backing_file));
+        debug_assert!(prev.is_none());
         Ok(())
     }
 
@@ -1030,7 +1030,7 @@ mod tests {
     use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
     use starnix_core::vfs::{
         Anon, DirEntry, FdFlags, FdNumber, FsNodeInfo, FsNodeOps, MemoryRegularFile, Mount,
-        WhatToMount, new_memfd,
+        Namespace, new_memfd,
     };
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::personality::PersonalityFlags;
@@ -1817,10 +1817,8 @@ mod tests {
     ) -> (Arc<Mount>, impl Fn(&CurrentTask) -> FileHandle) {
         let page_size = *PAGE_SIZE;
         let fs = TmpFs::new_fs(current_task.kernel());
-        let mount = {
-            let mounts = current_task.kernel().mounts_lock();
-            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), flags).expect("mount tmpfs")
-        };
+        let root = Namespace::new_with_flags(fs.clone(), flags).root();
+        let mount = Arc::clone(root.mount.as_ref().expect("mounted tmpfs"));
         let vmo = zx::Vmo::create(page_size)
             .expect("create vmo")
             .replace_as_executable(&VMEX_RESOURCE)
@@ -1829,7 +1827,7 @@ mod tests {
         let memory = Arc::new(MemoryObject::from(vmo));
         let node = create_fs_node_for_testing(&fs, PassthroughTestFile::new_node(&[]));
         let dir_entry = DirEntry::new(node, Some(fs.root().clone()), name.into());
-        let namespace_node = NamespaceNode::new(mount.clone(), dir_entry);
+        let namespace_node = NamespaceNode { mount: root.mount, entry: dir_entry };
         let open_ro = move |task: &CurrentTask| {
             FileObject::new(
                 task,

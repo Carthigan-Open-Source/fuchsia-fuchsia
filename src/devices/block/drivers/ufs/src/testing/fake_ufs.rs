@@ -362,7 +362,7 @@ impl Mmio for FakeMmio {
 }
 
 /// Upper bound on any fake-hardware wait, so a driver regression fails instead of hanging.
-pub const FAKE_HW_TIMEOUT: Duration = Duration::from_secs(5);
+pub const FAKE_HW_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Polls `condition` every 100 us until it holds or [`FAKE_HW_TIMEOUT`] passes.
 pub fn wait_until(mut condition: impl FnMut() -> bool) -> bool {

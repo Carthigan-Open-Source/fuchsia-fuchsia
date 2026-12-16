@@ -45,7 +45,7 @@ use crate::device::{DeviceListener, DeviceListenerKey};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, WaitQueue, Waiter};
 use crate::vfs::buffers::{
     AncillaryData, InputBuffer, Message, MessageQueue, MessageReadInfo, OutputBuffer,
-    UnixControlData,
+    OwnedMessageData, UnixControlData,
 };
 use crate::vfs::socket::{
     GenericMessage, GenericNetlinkClientHandle, Socket, SocketAddress, SocketHandle,
@@ -474,7 +474,7 @@ impl NetlinkSocketInner {
             return error!(EAGAIN);
         }
         self.receive_buffer.write_message(Message::new(
-            data.into(),
+            OwnedMessageData::from(data.into()),
             Some(SocketAddress::Netlink(address)),
             credentials,
             Vec::new(),

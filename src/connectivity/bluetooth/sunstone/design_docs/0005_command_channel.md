@@ -47,8 +47,8 @@ async primitives (`EventRouter`, `RpcChannel`, and `Buffer`).
 
 - **Credit-Based Command Flow Control**:
   - Track available controller command credits (initially 1 upon initialization
-    or reset, per [Core Specification v6.2, Vol 4, Part E, Section 4.4: Command
-    Flow Control]).
+    or reset, per Core Spec v6.2, Vol 4, Part E, Section 4.4 (Command
+    Flow Control)).
   - Gate command transmission on available credits and replenish credits from
     incoming `HCI_Command_Complete` and `HCI_Command_Status` events (including
     unsolicited `0x0000` No-Op credit updates).
@@ -510,6 +510,6 @@ cmd_client.send_async_command(disconnect_buf).await.unwrap();
 
 - **Stream-Based Command Transport**: Migrate `CommandTransport` to
   `DynDatagramWriteStream`.
-- **Command Timeouts**: Add controller response timeout supervision (per [Core
-  Specification v6.2, Vol 4, Part E, Section 4.4: Command Flow Control]).
+- **Command Timeouts**: Add controller response timeout supervision (per Core Spec
+  v6.2, Vol 4, Part E, Section 4.4 (Command Flow Control)).
 

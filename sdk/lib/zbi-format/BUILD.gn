@@ -46,6 +46,7 @@ source_set("internal") {
     ":*",
     "//src/bringup/bin/userboot:*",
     "//src/firmware/lib/zircon_boot:*",
+    "//src/firmware/phys/*",
     "//src/lib/zbitl/*",
     "//src/sys/early_boot_instrumentation/*",
     "//zircon/kernel/*",

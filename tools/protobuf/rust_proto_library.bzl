@@ -12,6 +12,7 @@ template.
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
 visibility([
+    "//src/developer/ffx/lib/profiler/...",
     "//src/memory/lib/pprof/...",
     "//src/memory/sampler/...",
     "//src/starnix/modules/perfetto_consumer/lib/perfetto/...",
@@ -54,7 +55,7 @@ def rust_proto_library(
             and the files they import. Each package produces one `<package>.rs`
             file, and they must be listed exhaustively.
         include_dirs: Directories in which to search for imported .proto files,
-            as source-absolute paths (e.g. "//third_party/perfetto"). The
+            as source-absolute paths (e.g. "//third_party/perfetto/src"). The
             directories of `srcs` are always searched. Same as `include_dirs`
             in GN.
         proto_deps: .proto files (or filegroups of them) that are imported by

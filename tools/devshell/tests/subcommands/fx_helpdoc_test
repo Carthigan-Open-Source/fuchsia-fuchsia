@@ -5,14 +5,10 @@
 
 ### Test expected behavior from fx helpdoc
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
 BT_FILE_DEPS=(
   "scripts/fx"
-  "scripts/fx-help.awk"
-  "tools/devshell/fx_cli/__init__.py"
-  "tools/devshell/fx_cli/helpdoc.py"
-  "tools/devshell/fx_cli/locator.py"
-  "tools/devshell/fx_cli/metadata.py"
-  "tools/devshell/fx_cli/registry.py"
   "tools/devshell/fx_host_tools.json"
   "tools/devshell/helpdoc"
   "tools/devshell/lib/fx-cmd-locator.sh"
@@ -24,9 +20,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/platform.sh"
 )
-BT_MOCKED_TOOLS=(
-  "tools/devshell/lib/metrics.sh"
-)
+btf::add_fx_cli_deps || exit $?
 
 BT_MKDIR_DEPS=(
   ".jiri_root"
@@ -37,7 +31,7 @@ declare fx
 BT_SET_UP() {
   source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
   fx="$(btf::setup_fx)"
-  # 'fx helpdoc' executes 'fx help' internally, so mocked fx needs to be in path
+  btf::link_host_python3 >/dev/null || return $?
   btf::add_binary_to_path "${fx}"
 }
 

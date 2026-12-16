@@ -91,7 +91,10 @@ impl BlockingPortAllocator {
             // `RefPtr<Self>` (leaked packets keep `Self` alive so `cache` never drops),
             // `free_packet` finishes dropping `UniquePtr<PortPacket>` before dropping
             // `RefPtr<Self>`, and `RefCounted::release`'s release/acquire synchronization ensures
-            // every deallocation happens-before `cache` drops.
+            // every deallocation happens-before `Self` drops. `BlockingPortAllocator` is accessed
+            // solely via shared `RefPtr<Self>` references (no `&mut` or `Pin<&mut>` borrow) until
+            // the final `RefPtr` drops after all allocations and deallocations complete, and its
+            // other fields do not access `cache` during drop.
             cache <- unsafe { ObjectCache::new(PACKET_CACHE_RESERVE_SLABS) },
         })
         .map_err(|_| Status::NO_MEMORY)
@@ -493,7 +496,7 @@ impl TrapMap {
         };
         if let Err(range) = insert_result {
             // Drop outside `self.lock`: `Trap`'s `PinnedDrop` acquires `PortDispatcher::lock` (a
-            // sleeping mutex), and `BlockingPortAllocator` teardown may release cached slabs via
+            // sleeping mutex), and `BlockingPortAllocator` teardown frees retained slab pages to
             // the PMM.
             drop(range);
             return Err(Status::ALREADY_EXISTS);
@@ -551,7 +554,7 @@ mod tests {
     use crate::kernel::deadline::{DurationMono, TimerSlack};
     use crate::kernel::event::AutounsignalEvent;
     use crate::kernel::thread;
-    use crate::object::{EventDispatcher, HandleOwner};
+    use crate::object::{Dispatcher, EventDispatcher, HandleOwner};
     use crate::platform_rs::timer::InstantMono;
     use core::cell::UnsafeCell;
     use core::ffi::CStr;
@@ -858,7 +861,7 @@ mod tests {
             |driver| (subtest!(|| {
                 for iter in 0..ITERATIONS {
                     for _ in 0..OBSERVER_COUNT {
-                        assert_ok!(event.dispatcher_ref().make_port_observer(
+                        assert_ok!(Dispatcher::make_port_observer(
                             0,
                             event.as_ref(),
                             ZX_EVENT_SIGNALED,

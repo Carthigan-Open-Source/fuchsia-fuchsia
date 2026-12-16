@@ -4,7 +4,14 @@
 
 """ Repository rule for registering the Fuchsia sdk toolchain. """
 
+load(
+    "//fuchsia/workspace:check_bazel_version.bzl",
+    "MIN_BAZEL_VERSION",
+    "assert_bazel_version",
+)
+
 def _fuchsia_toolchain_decl_impl(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     ctx.file("WORKSPACE.bazel", content = "", executable = False)
     ctx.file(
         "BUILD.bazel",
@@ -43,6 +50,7 @@ def register_fuchsia_sdk_toolchain(
         toolchain_path: The fully qualified path to the toolchain. This should only
           be needed if you are using a non-standard SDK.
     """
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     fuchsia_toolchain_decl(
         name = name,
         toolchain_path = toolchain_path,

@@ -12,6 +12,8 @@ toc:
   path: /docs/development/build/build_workbench.md
 - title: "fx workflows"
   path: /docs/development/build/fx.md
+- title: "Authoring and registering fx subcommands"
+  path: /docs/development/build/fx_subcommands.md
 - title: "Developing with Fuchsia packages"
   path: /docs/development/build/package_update.md
 - title: "Fuchsia build system overview"

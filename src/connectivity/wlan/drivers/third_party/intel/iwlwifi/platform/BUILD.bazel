@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load(
     "@rules_fuchsia//fuchsia:defs.bzl",
     "fuchsia_cc_driver",
@@ -16,10 +17,6 @@ load(
     "fuchsia_licenses_spdx",
 )
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
-
-package(
-    default_visibility = ["//visibility:public"],
-)
 
 dml_outputs(
     name = "iwlwifi_dml",
@@ -47,6 +44,7 @@ cc_library(
         "driver-inspector.h",
     ],
     include_prefix = "third_party/iwlwifi/platform",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__"],
     deps = [
         "@fuchsia_sdk//pkg/inspect",
         "@fuchsia_sdk//pkg/inspect_component_cpp",
@@ -106,6 +104,7 @@ cc_library(
         "CPTCFG_IWLWIFI_D0I3_DEFAULT_DISABLE=",
     ],
     include_prefix = "third_party/iwlwifi/platform",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:__subpackages__"],
     deps = [
         ":driver_inspector",
         ":rcu_manager",
@@ -126,6 +125,7 @@ cc_library(
     srcs = ["rcu-manager.cc"],
     hdrs = ["rcu-manager.h"],
     include_prefix = "third_party/iwlwifi/platform",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__"],
     deps = [
         "@fuchsia_sdk//pkg/async",
         "@fuchsia_sdk//pkg/async-cpp",
@@ -151,6 +151,7 @@ cc_library(
     ],
     copts = ["-Isrc/connectivity/wlan/drivers/third_party/intel/iwlwifi"],
     include_prefix = "third_party/iwlwifi/platform",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__"],
     deps = [
         ":driver_inspector",
         ":platform",

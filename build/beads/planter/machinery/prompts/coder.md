@@ -89,7 +89,7 @@ workspace changes (`modified_files: []`), and set `"macro_change_needed": true` 
 exact prerequisite changes needed so another agent or developer can pick it up. Never edit
 `.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
-`<sdk/lib/...>` include fixes, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
+unused FIDL `test_base.h` include removals, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
 updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
 tests that fail to compile (`# TODO(https://fxbug.dev/<id>)` + commit note; verify the bug is open
 and matches the subsystem, never citing WLAN bug `543568916` outside `//src/connectivity/wlan/**`;
@@ -145,9 +145,8 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `target_compatible_with = HOST_OS_CONSTRAINTS` (`//build/bazel/platforms:constraints.bzl`).
   Never add `@rules_cc//cc/compiler:gcc`.
 - **`copts` & `public_configs`**: Keep local `config(...)` above the sentinel, list flags in `copts`,
-  and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`. For angled
-  workspace-root `#include <src/...>`, set documented `copts = ["-I."]` (with `# @bazel2gn:skip` in
-  dual builds). `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
+  and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`.
+  `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
   in `summary` (always set `testonly = True` on `build_flags` targets mirroring a test-specific GN config).
 
 ### 2. Rust (`rustc_*`), Go (`go_*`), Python (`py_*`), FIDL & `.gni` Build Args
@@ -191,11 +190,21 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `srcs` with `embed = [":<lib>"]`.
 - **Python**: Load `py_library` (`@rules_python//python:py_library.bzl`), `py_zipapp_binary`
   (`//build/bazel/rules/python:py_zipapp_binary.bzl`), and `host_py_test`
-  (`//build/bazel/rules/host_tests:host_py_test.bzl`).
+  (`//build/bazel/rules/host_tests:host_py_test.bzl`). In all three, list the target of every
+  directly imported module in `deps` (`py_zipapp_binary` packages only its `deps`). Pyrefly checks
+  `py_library` and `host_py_test` (not `py_zipapp_binary`'s own sources) and fails on missing
+  imports (see `build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md`). Fix missing imports
+  via `deps` and `imports` (e.g. `[".."]`). Don't edit `.py` files (or add `# pyrefly: ignore`)
+  for remaining Pyrefly errors, since only build files may change; add `tags = ["no-pyrefly"]`
+  with `TODO(https://fxbug.dev/575968075)` (or a verified open bug) to the failing `py_library` or
+  `host_py_test` instead.
   - `python_library` -> `py_library` (synced by `fx bazel2gn`; `library_deps` -> `deps`; for
     `data_package_name`/`data_sources`, stage `<pkg>/__init__.py` via `write_file` in `srcs` and
     files via `copy_file` in `data`; for `source_root`/`library_name`, use package-relative `srcs`
-    and `imports = ["."]` without `path_overwrite`/`raw_attribute`; omit `enable_mypy`).
+    and `imports = ["."]` without `path_overwrite`/`raw_attribute`; don't copy `enable_mypy`,
+    but in Case 2, if the GN target ran mypy (no `enable_mypy = false`), add
+    `# @bazel2gn:raw_attribute:enable_mypy = true` under a short comment saying GN consumers
+    still run mypy and need this library's types).
   - `python_binary` -> `py_zipapp_binary` (`main_source` -> `main` and included in `srcs`,
     `unbuffered_output`, `data_sources`, `data_package_name`; omit default `output_name =
     "<name>.pyz"`, `main_callable = "main"`, and `target_compatible_with`, and do NOT add

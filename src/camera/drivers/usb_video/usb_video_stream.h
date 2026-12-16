@@ -14,10 +14,13 @@
 #include <lib/fidl/cpp/binding.h>
 #include <lib/fit/function.h>
 #include <lib/fzl/vmo-pool.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/zx/vmo.h>
 
-#include <deque>
+#include <atomic>
 #include <memory>
+#include <span>
+#include <vector>
 
 #include <fbl/mutex.h>
 #include <usb/usb.h>
@@ -27,22 +30,7 @@
 
 namespace camera::usb_video {
 
-class UsbVideoStream;
-// Stores a usb_request_t in memory.
-// An async_task is used here instead of a asyc::TaskMethod to that the task can
-// keep track of the request to be handled.
-class RequestTask : public async_task {
- public:
-  RequestTask(usb_request_t* req, UsbVideoStream* context);
-  static void AsyncTaskHandler(async_dispatcher_t* dispatcher, async_task_t* task,
-                               zx_status_t status);
-  usb_request_t* req() { return &req_; }
-
- private:
-  usb_request_t req_;
-  UsbVideoStream* context_;
-  std::vector<uint8_t> data_;
-};
+struct UsbVideoTestPeer;
 
 // UsbVideoStream State Machine:
 //
@@ -120,6 +108,33 @@ class UsbVideoStream : public fdf::DriverBase2,
   using fdf::DriverBase2::Start;
 
  private:
+  friend struct UsbVideoTestPeer;
+
+  void set_on_streaming_started_for_test(fit::closure cb) {
+    libsync::Completion done;
+    zx_status_t status = async::PostTask(fidl_dispatch_loop_->dispatcher(),
+                                         [this, cb = std::move(cb), &done]() mutable {
+                                           if (is_streaming_) {
+                                             if (cb) {
+                                               cb();
+                                             }
+                                           } else {
+                                             on_streaming_started_for_test_ = std::move(cb);
+                                           }
+                                           done.Signal();
+                                         });
+    if (status == ZX_OK) {
+      done.Wait();
+    }
+  }
+
+  void set_on_in_flight_zero_for_test(fit::closure cb) {
+    if (usb_state_.has_value()) {
+      usb_state_->set_on_in_flight_zero_for_test(std::move(cb));
+    } else if (cb) {
+      cb();
+    }
+  }
   // Fuchsia Hardware Camera FIDL implementation.
   // These three calls may not be called on the fidl_dispatch_loop_.
   void GetChannel2(GetChannel2RequestView request, GetChannel2Completer::Sync& completer) override {
@@ -190,6 +205,7 @@ class UsbVideoStream : public fdf::DriverBase2,
   // We assume this happens in the same dispatcher as any calls to CreateStream
   void OnStreamingShutdown() {
     usb_state_->StopStreaming();
+    stream_generation_.fetch_add(1, std::memory_order_acq_rel);
     current_frame_ = nullptr;
     frame_number_ = 0;
     is_streaming_ = false;
@@ -202,15 +218,12 @@ class UsbVideoStream : public fdf::DriverBase2,
   // Shuts down the stream and unbinds the stream interface
   void CloseStreamOnError(zx_status_t status, const char* call);
 
-  // How the driver gets image data from the usb stack.
+  // How the driver gets image data from the USB stack.
   // Multiple requests will complete per frame.
-  // The usb thread calls PostRequestCompleteTask, which posts a task to the
-  // fidl_dispatch_loop_, which is then handled by HandleRequest, which calls
-  // RequestComplete and deals with the task bookkeeping.
-  void RequestComplete(usb_request_t* req);
-  void PostRequestCompleteTask(usb_request_t* req);
-  void HandleRequest(RequestTask* task);
-  friend void RequestTask::AsyncTaskHandler(async_dispatcher_t*, async_task_t*, zx_status_t);
+  // EndpointClient invokes PostRequestCompleteTask on the driver dispatcher,
+  // which posts a task to fidl_dispatch_loop_ calling RequestComplete.
+  void RequestComplete(std::span<const uint8_t> data, uint64_t stream_generation);
+  void PostRequestCompleteTask(std::vector<uint8_t> data);
 
   // Handles unbinding the streams to prepare for the driver to be removed.
   // Only called on the the fidl_dispatch_loop_.
@@ -221,30 +234,24 @@ class UsbVideoStream : public fdf::DriverBase2,
   void CheckCurrentFrame();
 
   // Threading concerns:
-  // There are 3 dispatchers that may call into this class.
-  // 1) The driver dispatcher, which may call:
-  //    -> Stop
-  //    -> GetChannel
-  // 2) Our dispatch loop, which may call
-  //    -> All control and stream channel calls
-  // 3) The banjo interface, which may call
-  //    -> PostRequestCompleteTask
+  // There are 2 dispatchers that may call into this class:
+  // 1) The driver dispatcher, which runs:
+  //    -> Stop, GetChannel, and EndpointClient callbacks
+  //       (PostRequestCompleteTask)
+  // 2) Our fidl_dispatch_loop_, which runs:
+  //    -> Control and stream channel calls, plus posted RequestComplete
+  //       handlers
   //
-  // To handle conflicts with Stop and GetChannel, Stop posts a task
-  // to the fidl_dispatch_loop_ to handle unbinding.
-  // GetChannel only accesses the control binding and the unbind callback.
-  // The async task, the unbind callback and the control binding
-  // are all guarded by a lock to prevent concurrent access:
+  // To handle conflicts with Stop and GetChannel, Stop posts a task to
+  // fidl_dispatch_loop_ to handle unbinding. GetChannel only accesses
+  // control_binding_ and unbind_callback_. The async task, unbind callback,
+  // and control binding are guarded by lock_ to prevent concurrent access:
   fbl::Mutex lock_;
   async::TaskMethod<UsbVideoStream, &UsbVideoStream::HandleUnbind> unbind_task_ __TA_GUARDED(lock_);
   std::optional<fit::callback<void()>> unbind_callback_ __TA_GUARDED(lock_) = std::nullopt;
   fidl::Binding<Control> control_binding_ __TA_GUARDED(lock_);
-  // To avoid issues with the latter two threads, calls to PostRequestCompleteTask
-  // are limited to posting a task to be run on the dispatch loop.
-  // This limits potential collisions between the two threads to the req_list_,
-  // which is guarded by the req_list_lock_.
-  fbl::Mutex req_list_lock_;
-  std::deque<RequestTask> req_list_ __TA_GUARDED(req_list_lock_);
+  // Completed payloads are dispatched asynchronously to fidl_dispatch_loop_.
+  std::atomic<uint64_t> stream_generation_{0};
 
   // The other variables are only accessed by methods dispatched by the fidl_dispatch_loop_.
   // current_frame_, frame_number_, buffers_ and is_streaming_ are only valid in the
@@ -253,9 +260,10 @@ class UsbVideoStream : public fdf::DriverBase2,
   std::unique_ptr<VideoFrame> current_frame_;
   uint32_t frame_number_ = 0;  // used for log messages.
   fzl::VmoPool buffers_;
-  // Used for the Start and Stop function.  Start and Stop simply enable/disable
-  // the driver to call OnFrameAvailable
+  // Used for the Start and Stop function. Start and Stop simply enable/disable
+  // the driver to call OnFrameAvailable.
   bool is_streaming_ = false;
+  fit::closure on_streaming_started_for_test_;
 
   // Only valid once Start has succeeded.
   std::optional<UsbState> usb_state_;

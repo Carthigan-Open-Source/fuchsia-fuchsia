@@ -5,6 +5,7 @@
 import argparse
 import asyncio
 import os
+import pathlib
 import sys
 from collections.abc import Sequence
 
@@ -19,11 +20,25 @@ def _non_empty_str(raw: str) -> str:
     return stripped
 
 
+def _non_empty_ready_fifo(raw: str) -> pathlib.Path:
+    stripped = raw.strip()
+    if not stripped:
+        raise argparse.ArgumentTypeError("ready fifo must not be empty")
+    return pathlib.Path(stripped)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="zxdb daemon")
     parser.add_argument("--port", type=int, help="Port for DAP server")
-    parser.add_argument(
+    ready_group = parser.add_mutually_exclusive_group()
+    ready_group.add_argument(
         "--ready-fd", type=int, help="File descriptor to signal readiness"
+    )
+    ready_group.add_argument(
+        "--ready-fifo",
+        type=_non_empty_ready_fifo,
+        default=None,
+        help="Path to a named FIFO to signal readiness",
     )
     parser.add_argument(
         "--session-id",
@@ -61,6 +76,7 @@ def _create_daemon(argv: Sequence[str] | None = None) -> daemon_mod.Daemon:
             port=parsed_args.port,
             ready_fd=parsed_args.ready_fd,
             session_id=session_id,
+            ready_fifo=parsed_args.ready_fifo,
         )
     except Exception as err:
         if has_runtime_override:

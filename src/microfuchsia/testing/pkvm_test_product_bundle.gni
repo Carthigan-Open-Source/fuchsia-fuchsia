@@ -45,7 +45,7 @@ template("pkvm_test_product_bundle") {
     # The general arm64 linux boot shim is what we would use in practice under
     # pKVM.
     qemu_kernel =
-        "//zircon/kernel/phys/bin/linux-arm64-boot-shim(${phys_toolchain})"
+        "//src/firmware/phys/bin/linux-arm64-boot-shim(${phys_toolchain})"
     kernel_zbi = invoker.zbi
   }
 

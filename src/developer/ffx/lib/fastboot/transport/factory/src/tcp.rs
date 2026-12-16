@@ -87,37 +87,34 @@ impl InterfaceFactoryBase<TcpNetworkInterface<netext::MultithreadedTokioAsyncWra
                 }
             }
             try_count += 1;
-            let should_rediscover =
-                match open_once(&self.addr, Duration::from_secs(1)).await.with_context(|| {
-                    format!("TCPFactory connecting via TCP to Fastboot address: {}", self.addr)
-                }) {
-                    Err(e) => {
-                        log::debug!(
-                            "Attempt {}. Got error connecting to fastboot address: {}",
-                            try_count - 1,
-                            e,
-                        );
-                        has_specific_target_query(&self.target_name)
+            match open_once(&self.addr, Duration::from_secs(1)).await.with_context(|| {
+                format!("TCPFactory connecting via TCP to Fastboot address: {}", self.addr)
+            }) {
+                Err(e) => {
+                    log::debug!(
+                        "Attempt {}. Got error connecting to fastboot address: {}",
+                        try_count - 1,
+                        e,
+                    );
+                }
+                Ok(mut interface) => {
+                    if verify_fastboot_live(&mut interface, &self.addr).await {
+                        return Ok(interface);
                     }
-                    Ok(mut interface) => {
-                        if verify_fastboot_live(&mut interface, &self.addr).await {
-                            return Ok(interface);
-                        }
-                        log::debug!(
-                            "Attempt {}. Fastboot target at {} completed TCP handshake \
+                    log::debug!(
+                        "Attempt {}. Fastboot target at {} completed TCP handshake \
                          but is not yet responsive over Fastboot protocol; retrying",
-                            try_count - 1,
-                            self.addr,
-                        );
-                        drop(interface);
-                        true
-                    }
-                };
+                        try_count - 1,
+                        self.addr,
+                    );
+                    drop(interface);
+                }
+            }
             wait_and_rediscover(
                 try_count,
                 self.open_retries,
                 wait_duration,
-                should_rediscover,
+                has_specific_target_query(&self.target_name),
                 || self.rediscover(),
             )
             .await;
@@ -192,9 +189,27 @@ mod test {
     use fastboot::command::{ClientVariable, Command};
     use fastboot::reply::Reply;
     use fastboot::{FastbootContext, send};
+    use ffx_fastboot_interface::fastboot_interface::{Fastboot, RebootEvent};
+    use ffx_fastboot_interface::fastboot_proxy::FastbootProxy;
     use tempfile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
+    use tokio::sync::mpsc;
+
+    async fn read_fastboot_cmd(stream: &mut TokioTcpStream) -> Option<Vec<u8>> {
+        let mut hdr = [0u8; 8];
+        stream.read_exact(&mut hdr).await.ok()?;
+        let len = u64::from_be_bytes(hdr) as usize;
+        let mut cmd = vec![0u8; len];
+        stream.read_exact(&mut cmd).await.ok()?;
+        Some(cmd)
+    }
+
+    async fn write_fastboot_reply(stream: &mut TokioTcpStream, reply: &str) {
+        let reply_len = u64::try_from(reply.len()).expect("reply length fits u64");
+        stream.write_all(&reply_len.to_be_bytes()).await.expect("write reply length");
+        stream.write_all(reply.as_bytes()).await.expect("write reply");
+    }
 
     async fn serve_fastboot_target(listener: TcpListener, product: &'static str) {
         let mut hs = [0u8; 4];
@@ -282,7 +297,7 @@ mod test {
 
         let mut factory = TcpFactory::new(
             &env.context,
-            old_addr.to_string(),
+            "serial:test-ser".to_string(),
             Some(devices_path),
             old_addr,
             Some(3),
@@ -445,5 +460,132 @@ mod test {
             assert_eq!(factory.addr, old_addr);
         }
         server_task.abort();
+    }
+
+    async fn serve_rebooting_target(listener: TcpListener, product: &'static str) {
+        let (mut stream, _) = listener.accept().await.expect("accept pre-reboot");
+        let mut hs = [0u8; 4];
+        stream.read_exact(&mut hs).await.expect("read pre-reboot handshake");
+        assert_eq!(&hs, b"FB01");
+        stream.write_all(b"FB01").await.expect("write pre-reboot handshake");
+
+        assert_eq!(read_fastboot_cmd(&mut stream).await.as_deref(), Some(&b"getvar:version"[..]));
+        write_fastboot_reply(&mut stream, "OKAY0.4").await;
+
+        assert_eq!(
+            read_fastboot_cmd(&mut stream).await.as_deref(),
+            Some(&b"reboot-bootloader"[..])
+        );
+        write_fastboot_reply(&mut stream, "OKAY").await;
+        drop(stream);
+
+        serve_fastboot_target(listener, product).await;
+    }
+
+    async fn serve_other_fastboot_target(
+        listener: TcpListener,
+        serial: &'static str,
+        product: &'static str,
+    ) {
+        let mut hs = [0u8; 4];
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if stream.read_exact(&mut hs).await.is_err() || &hs != b"FB01" {
+                continue;
+            }
+            if stream.write_all(b"FB01").await.is_err() {
+                continue;
+            }
+            while let Some(cmd) = read_fastboot_cmd(&mut stream).await {
+                let reply = match cmd.as_slice() {
+                    b"getvar:serialno" => format!("OKAY{serial}"),
+                    b"getvar:version" => "OKAY0.4".to_string(),
+                    b"getvar:product" => format!("OKAY{product}"),
+                    _ => "FAILunknown".to_string(),
+                };
+                write_fastboot_reply(&mut stream, &reply).await;
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_tcp_factory_reboot_bootloader_keeps_explicit_addr_with_other_target_visible() {
+        let env = ffx_config::test_env().build().expect("test env");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let devices_path = dir.path().join("devices");
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target listener");
+        let target_addr = target_listener.local_addr().expect("target local addr");
+        let other_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind other listener");
+        let other_addr = other_listener.local_addr().expect("other local addr");
+
+        // Another fastboot target is advertised in the devices file while the caller flashes
+        // `target_addr` directly by socket address (for example, via `-t <ip:port>`).
+        std::fs::write(&devices_path, format!("tcp:{other_addr}\n")).expect("write devices");
+
+        let target_task = tokio::spawn(serve_rebooting_target(target_listener, "target-board"));
+        let other_task =
+            tokio::spawn(serve_other_fastboot_target(other_listener, "other-ser", "other-board"));
+
+        let mut factory = TcpFactory::new(
+            &env.context,
+            target_addr.to_string(),
+            Some(devices_path),
+            target_addr,
+            Some(3),
+            0,
+        );
+        let initial = factory.open().await.expect("initial open should succeed");
+        let mut proxy = FastbootProxy::new(target_addr.to_string(), initial, factory);
+
+        let (tx, _rx) = mpsc::channel::<RebootEvent>(1);
+        tokio::time::timeout(Duration::from_secs(5), proxy.reboot_bootloader(tx))
+            .await
+            .expect("reboot_bootloader timed out")
+            .expect("reboot_bootloader should reconnect to the same address");
+
+        let product = proxy.get_var("product").await.expect("getvar:product should succeed");
+        assert_eq!(product, "target-board");
+
+        target_task.await.expect("target task");
+        other_task.abort();
+    }
+
+    #[fuchsia::test]
+    async fn test_tcp_factory_reboot_bootloader_keeps_explicit_addr_with_stale_devices_entry() {
+        let env = ffx_config::test_env().build().expect("test env");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let devices_path = dir.path().join("devices");
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target listener");
+        let target_addr = target_listener.local_addr().expect("target local addr");
+        let stale_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stale listener");
+        let stale_addr = stale_listener.local_addr().expect("stale local addr");
+        drop(stale_listener);
+
+        std::fs::write(&devices_path, format!("tcp:{stale_addr}\n")).expect("write devices");
+
+        let target_task = tokio::spawn(serve_rebooting_target(target_listener, "target-board"));
+
+        let mut factory = TcpFactory::new(
+            &env.context,
+            target_addr.to_string(),
+            Some(devices_path),
+            target_addr,
+            Some(3),
+            0,
+        );
+        let initial = factory.open().await.expect("initial open should succeed");
+        let mut proxy = FastbootProxy::new(target_addr.to_string(), initial, factory);
+
+        let (tx, _rx) = mpsc::channel::<RebootEvent>(1);
+        tokio::time::timeout(Duration::from_secs(5), proxy.reboot_bootloader(tx))
+            .await
+            .expect("reboot_bootloader timed out")
+            .expect("reboot_bootloader should ignore stale devices entry and keep target_addr");
+
+        let product = proxy.get_var("product").await.expect("getvar:product should succeed");
+        assert_eq!(product, "target-board");
+
+        target_task.await.expect("target task");
     }
 }

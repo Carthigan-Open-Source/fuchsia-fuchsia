@@ -2,9 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use super::namespace::PassiveNode;
 use crate::security;
 use crate::task::{CurrentTask, MountsWriteToken};
-use crate::vfs::{AccessCheck, ActiveNamespaceNode, Namespace, NamespaceNode};
+use crate::vfs::{AccessCheck, Namespace, NamespaceNode};
 use fuchsia_rcu::RcuArc;
 use starnix_logging::log_trace;
 use starnix_sync::LockDepRwLock;
@@ -29,10 +30,10 @@ struct FsContextState {
     ///
     /// Operations on the file system are typically either relative to this
     /// root or to the cwd().
-    root: ActiveNamespaceNode,
+    root: NamespaceNode,
 
     /// The current working directory.
-    cwd: ActiveNamespaceNode,
+    cwd: NamespaceNode,
 
     // See <https://man7.org/linux/man-pages/man2/umask.2.html>
     umask: FileMode,
@@ -43,16 +44,20 @@ impl FsContextState {
         &mut self,
         new_ns: &Arc<Namespace>,
         mounts_guard: &MountsWriteToken,
-    ) -> Result<(ActiveNamespaceNode, ActiveNamespaceNode, Arc<Namespace>), Errno> {
+    ) -> Result<(NamespaceNode, NamespaceNode, Arc<Namespace>), Errno> {
         log_trace!("updating namespace");
-        let new_root = Namespace::translate_node(self.root.to_passive(), new_ns, mounts_guard)
+        let new_root = mounts_guard.defer_drop(
+            Namespace::translate_node(&self.root, new_ns, mounts_guard)
+                .ok_or_else(|| errno!(EINVAL))?,
+        );
+        let new_cwd = Namespace::translate_node(&self.cwd, new_ns, mounts_guard)
             .ok_or_else(|| errno!(EINVAL))?;
-        let new_cwd = Namespace::translate_node(self.cwd.to_passive(), new_ns, mounts_guard)
-            .ok_or_else(|| errno!(EINVAL))?;
+        let new_root = scopeguard::ScopeGuard::into_inner(new_root).into_active();
+        let new_cwd = new_cwd.into_active();
 
         // Only perform a mutation if the rebased nodes both exist in the target namespace.
-        let old_root = std::mem::replace(&mut self.root, new_root.into_active());
-        let old_cwd = std::mem::replace(&mut self.cwd, new_cwd.into_active());
+        let old_root = std::mem::replace(&mut self.root, new_root);
+        let old_cwd = std::mem::replace(&mut self.cwd, new_cwd);
         let old_ns = std::mem::replace(&mut self.namespace, Arc::clone(new_ns));
         log_trace!("namespace update succeeded");
         Ok((old_root, old_cwd, old_ns))
@@ -132,8 +137,8 @@ impl FsContext {
         Arc::new(FsContext {
             state: FsContextState {
                 namespace,
-                root: root.clone().into_active(),
-                cwd: root.into_active(),
+                root: root.clone(),
+                cwd: root,
                 umask: FileMode::DEFAULT_UMASK,
             }
             .into(),
@@ -161,13 +166,26 @@ impl FsContext {
     /// Returns a reference to the current working directory.
     pub fn cwd(&self) -> NamespaceNode {
         let state = self.state.read();
-        state.cwd.to_passive()
+        state.cwd.clone()
     }
 
     /// Returns the root.
     pub fn root(&self) -> NamespaceNode {
         let state = self.state.read();
-        state.root.to_passive()
+        state.root.clone()
+    }
+
+    /// Returns the root passively without acquiring an active mount pin.
+    pub(super) fn passive_root(&self) -> Option<PassiveNode> {
+        let state = self.state.read();
+        PassiveNode::from_node(&state.root)
+    }
+
+    /// Returns the root and mount namespace from a single lock acquisition so they remain
+    /// consistent across concurrent `unshare(CLONE_NEWNS)` or `setns(2)` updates.
+    pub(super) fn root_and_namespace(&self) -> (NamespaceNode, Arc<Namespace>) {
+        let state = self.state.read();
+        (state.root.clone(), state.namespace.clone())
     }
 
     /// Change the current working directory.
@@ -180,7 +198,7 @@ impl FsContext {
         // `set_namespace`, `unshare_namespace`, and `update_root_after_pivot` below.
         let _old_cwd;
         let mut state = self.state.write();
-        _old_cwd = std::mem::replace(&mut state.cwd, name.into_active());
+        _old_cwd = std::mem::replace(&mut state.cwd, name);
         Ok(())
     }
 
@@ -191,7 +209,7 @@ impl FsContext {
 
         let _old_root;
         let mut state = self.state.write();
-        _old_root = std::mem::replace(&mut state.root, name.into_active());
+        _old_root = std::mem::replace(&mut state.root, name);
         Ok(())
     }
 
@@ -219,11 +237,16 @@ impl FsContext {
     }
 
     pub fn set_namespace(&self, new_ns: Arc<Namespace>) -> Result<(), Errno> {
+        // Declare `_mounts_guard` before `state` so `FsContextStateLock` is released before
+        // `MountsWriteGuard::drop` runs deferred drops (which may acquire locks ordered before
+        // `FsContextStateLock`).
         let _old_state;
+        let _kernel;
+        let _mounts_guard;
         let mut state = self.state.write();
-        let kernel = state.namespace.kernel();
-        let mounts_guard = kernel.mounts_lock();
-        _old_state = state.set_namespace(&new_ns, &mounts_guard)?;
+        _kernel = state.namespace.kernel();
+        _mounts_guard = _kernel.mounts_lock();
+        _old_state = state.set_namespace(&new_ns, &_mounts_guard)?;
         Ok(())
     }
 
@@ -237,8 +260,8 @@ impl FsContext {
     pub fn replace_bootstrap_namespace(&self, current_task: &CurrentTask, new_ns: Arc<Namespace>) {
         let mut state = self.state.write();
         let root = new_ns.root();
-        let old_root = std::mem::replace(&mut state.root, root.clone().into_active());
-        let old_cwd = std::mem::replace(&mut state.cwd, root.into_active());
+        let old_root = std::mem::replace(&mut state.root, root.clone());
+        let old_cwd = std::mem::replace(&mut state.cwd, root);
         let old_ns = std::mem::replace(&mut state.namespace, new_ns);
         drop(state);
         drop((old_root, old_cwd));
@@ -248,13 +271,15 @@ impl FsContext {
 
     pub fn unshare_namespace(&self) {
         let _old_state;
+        let _kernel;
+        let _mounts_guard;
         let mut state = self.state.write();
-        let kernel = state.namespace.kernel();
-        let mounts_guard = kernel.mounts_lock();
+        _kernel = state.namespace.kernel();
+        _mounts_guard = _kernel.mounts_lock();
 
-        let cloned = state.namespace.clone_namespace(&mounts_guard);
+        let cloned = state.namespace.clone_namespace(&_mounts_guard);
         _old_state = state
-            .set_namespace(&cloned, &mounts_guard)
+            .set_namespace(&cloned, &_mounts_guard)
             .expect("nodes should exist in the cloned namespace");
     }
 
@@ -266,10 +291,10 @@ impl FsContext {
         let (_old_root, _old_cwd) = {
             let mut state = self.state.write();
             (
-                (state.root.to_passive() == *old_root)
-                    .then(|| std::mem::replace(&mut state.root, new_root.clone().into_active())),
-                (state.cwd.to_passive() == *old_root)
-                    .then(|| std::mem::replace(&mut state.cwd, new_root.clone().into_active())),
+                (state.root == *old_root)
+                    .then(|| std::mem::replace(&mut state.root, new_root.clone())),
+                (state.cwd == *old_root)
+                    .then(|| std::mem::replace(&mut state.cwd, new_root.clone())),
             )
         };
     }
@@ -339,7 +364,7 @@ mod test {
             let bin = current_task
                 .open_file("bin".into(), OpenFlags::RDONLY)
                 .expect("missing bin directory");
-            current_task.fs().chdir(&current_task, bin.name.to_passive()).expect("Failed to chdir");
+            current_task.fs().chdir(&current_task, bin.name.clone()).expect("Failed to chdir");
             assert_eq!("/bin", current_task.fs().cwd().path_escaping_chroot());
 
             // Now that we have changed directories to bin, we're opening a file
@@ -353,7 +378,7 @@ mod test {
                 .open_file("..".into(), OpenFlags::RDONLY)
                 .expect("failed to open ..")
                 .name
-                .to_passive();
+                .clone();
             current_task.fs().chdir(&current_task, previous_directory).expect("Failed to chdir");
             assert_eq!("/", current_task.fs().cwd().path_escaping_chroot());
 
@@ -365,7 +390,7 @@ mod test {
                 .open_file("..".into(), OpenFlags::RDONLY)
                 .expect("failed to open ..")
                 .name
-                .to_passive();
+                .clone();
             current_task.fs().chdir(&current_task, previous_directory).expect("Failed to chdir");
             assert_eq!("/", current_task.fs().cwd().path_escaping_chroot());
             assert!(current_task.open_file("bin".into(), OpenFlags::RDONLY).is_ok());
@@ -400,7 +425,6 @@ mod test {
             assert!(sysfs_root.lookup(bdi_path.as_str().into()).is_some());
             fs_ctx.chdir(current_task, mounted.clone()).expect("chdir into bdi mount");
             mounted.unmount(UnmountFlags::DETACH).expect("detach bdi mount");
-            drop(mounted);
             assert!(sysfs_root.lookup(bdi_path.as_str().into()).is_some());
             fs_ctx.chdir(current_task, base_ns.root()).expect("chdir out of detached mount");
             assert!(sysfs_root.lookup(bdi_path.as_str().into()).is_none());
@@ -414,7 +438,6 @@ mod test {
             let mounted = lookup_mnt(&base_ns);
             fs_ctx.chroot(current_task, mounted.clone()).expect("chroot into bdi mount");
             mounted.unmount(UnmountFlags::DETACH).expect("detach bdi mount");
-            drop(mounted);
             assert!(sysfs_root.lookup(bdi_path.as_str().into()).is_some());
             fs_ctx.chroot(current_task, base_ns.root()).expect("chroot out of detached mount");
             assert!(sysfs_root.lookup(bdi_path.as_str().into()).is_none());
@@ -443,7 +466,7 @@ mod test {
             let fs_ctx = FsContext::new(base_ns.clone());
             fs_ctx.chdir(current_task, mounted.clone()).expect("chdir into bdi mount");
             fs_ctx.chroot(current_task, mounted.clone()).expect("chroot into bdi mount");
-            mounted.unmount(UnmountFlags::DETACH).expect("detach bdi mount");
+            mounted.clone().unmount(UnmountFlags::DETACH).expect("detach bdi mount");
             fs_ctx.update_root_after_pivot(&mounted, &base_ns.root());
             assert!(sysfs_root.lookup(bdi_path.as_str().into()).is_some());
             drop(mounted);

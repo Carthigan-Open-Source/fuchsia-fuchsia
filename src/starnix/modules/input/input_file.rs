@@ -1192,6 +1192,10 @@ impl FileOps for InputFile {
         error!(EOPNOTSUPP)
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -1266,6 +1270,10 @@ impl FileOps for ArcInputFile {
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
         self.0.as_ref().write(file, current_task, offset, data)
+    }
+
+    fn supports_epoll(&self) -> bool {
+        self.0.as_ref().supports_epoll()
     }
 
     fn wait_async(

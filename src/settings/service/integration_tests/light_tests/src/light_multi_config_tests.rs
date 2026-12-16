@@ -360,8 +360,12 @@ async fn test_watch_unknown_light_group_name() {
     // Wait for the listener to be registered by the settings service.
     let _ = rx.next().await.unwrap();
 
-    // Unknown name should be rejected.
-    let _ = light_proxy.watch_light_group("unknown_name").await.expect_err("watch should fail");
+    // Unknown name should close the channel with NOT_FOUND.
+    let err = light_proxy.watch_light_group("unknown_name").await.expect_err("watch should fail");
+    assert!(
+        matches!(err, fidl::Error::ClientChannelClosed { epitaph, .. } if epitaph == zx::Status::NOT_FOUND),
+        "expected NOT_FOUND epitaph, got {err:?}"
+    );
 
     let _ = realm.destroy().await;
 }

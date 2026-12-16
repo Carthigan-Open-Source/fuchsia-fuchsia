@@ -39,6 +39,10 @@ if (is_host) {
     crate_name = "ffx_metrics"
     edition = "2024"
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+    ]
     with_unit_tests = true
     deps = [
       "//src/developer/ffx/lib/version:lib",

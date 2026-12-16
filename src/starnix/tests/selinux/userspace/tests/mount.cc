@@ -48,6 +48,82 @@ INSTANTIATE_TEST_SUITE_P(MountTests, MountOptionValidationTest,
                            return info.param;
                          });
 
+constexpr char kConflictingMountOptions[] =
+    "context=test_u:object_r:test_mount_fscontext_t:s0,"
+    "defcontext=test_u:object_r:test_mount_fscontext_t:s0";
+
+class ConflictingMountOptionsTest : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(ConflictingMountOptionsTest, RejectedWithEINVAL) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  const char* fs_type = GetParam();
+  test_helper::ScopedTempDir mount_dir;
+
+  EXPECT_THAT(test_helper::ScopedMount::Mount(fs_type, mount_dir.path(), fs_type,
+                                              /* mountflags = */ 0, kConflictingMountOptions),
+              SyscallResultIsErrno(EINVAL));
+}
+
+INSTANTIATE_TEST_SUITE_P(MountTests, ConflictingMountOptionsTest,
+                         ::testing::Values("tmpfs", "devpts"),
+                         [](const testing::TestParamInfo<const char*>& info) {
+                           return info.param;
+                         });
+
+TEST(MountTest, TracefsInvalidMountOptionsRejected) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  constexpr char kInvalidContextOpt[] = "context=test_u:object_r:invalid_context_t:s0";
+  constexpr char kMismatchedValidContextOpt[] = "context=test_u:object_r:test_mount_fscontext_t:s0";
+
+  // Verify conflicting options and invalid contexts are rejected before any valid `tracefs` mount
+  // (and do not panic or poison subsequent mounts).
+  test_helper::ScopedTempDir initial_bad_mount_dir;
+  EXPECT_THAT(test_helper::ScopedMount::Mount("tracefs", initial_bad_mount_dir.path(), "tracefs",
+                                              /* mountflags = */ 0, kConflictingMountOptions),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMount::Mount("tracefs", initial_bad_mount_dir.path(), "tracefs",
+                                              /* mountflags = */ 0, kInvalidContextOpt),
+              SyscallResultIsErrno(EINVAL));
+
+  {
+    test_helper::ScopedTempDir valid_mount_dir;
+    auto mounted = test_helper::ScopedMount::Mount("tracefs", valid_mount_dir.path(), "tracefs");
+    ASSERT_THAT(mounted, SyscallResultIsOk());
+
+    // Verify conflicting, invalid, and mismatched SELinux options are still rejected on a
+    // subsequent `tracefs` mount while the singleton `tracefs` instance is cached.
+    test_helper::ScopedTempDir second_bad_mount_dir;
+    EXPECT_THAT(test_helper::ScopedMount::Mount("tracefs", second_bad_mount_dir.path(), "tracefs",
+                                                /* mountflags = */ 0, kConflictingMountOptions),
+                SyscallResultIsErrno(EINVAL));
+    EXPECT_THAT(test_helper::ScopedMount::Mount("tracefs", second_bad_mount_dir.path(), "tracefs",
+                                                /* mountflags = */ 0, kInvalidContextOpt),
+                SyscallResultIsErrno(EINVAL));
+    EXPECT_THAT(test_helper::ScopedMount::Mount("tracefs", second_bad_mount_dir.path(), "tracefs",
+                                                /* mountflags = */ 0, kMismatchedValidContextOpt),
+                SyscallResultIsErrno(EINVAL));
+  }
+
+  // On Starnix, `tracefs` is unpinned when unmounted so the weak singleton cache drops the
+  // superblock and a subsequent mount with SELinux options succeeds with the requested context.
+  // Linux keeps an internal in-kernel `tracefs` reference across user unmounts, rejecting
+  // `context=`.
+  if (test_helper::IsStarnix()) {
+    test_helper::ScopedTempDir remount_dir;
+    auto remounted = test_helper::ScopedMount::Mount(
+        "tracefs", remount_dir.path(), "tracefs", /* mountflags = */ 0, kMismatchedValidContextOpt);
+    ASSERT_THAT(remounted, SyscallResultIsOk());
+    EXPECT_THAT(GetLabel(remount_dir.path()),
+                SyscallResultIsOk("test_u:object_r:test_mount_fscontext_t:s0"));
+  }
+}
+
 TEST(MountTest, NoSelinuxMountOptions) {
   test_helper::ScopedTempDir mount_dir;
   ASSERT_THAT(
@@ -95,6 +171,29 @@ TEST(MountTest, WithoutSeclabel) {
   std::string mount_options = MountOptionsFor(mount_dir.path());
 
   EXPECT_FALSE(cpp23::contains(mount_options, "seclabel"));
+}
+
+TEST(MountTest, SelinuxfsRejectsMountOptions) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  for (const char* opt_name : kSelinuxMountOptions) {
+    std::string option = std::string(opt_name) + "=test_u:object_r:test_mount_fscontext_t:s0";
+    EXPECT_THAT(test_helper::ScopedMount::Mount("selinuxfs", mount_dir.path(), "selinuxfs",
+                                                /* mountflags = */ 0, option.c_str()),
+                SyscallResultIsErrno(EINVAL))
+        << option;
+  }
+
+  EXPECT_THAT(test_helper::ScopedMount::Mount("selinuxfs", mount_dir.path(), "selinuxfs",
+                                              /* mountflags = */ 0,
+                                              "context=test_u:object_r:invalid_context_t:s0"),
+              SyscallResultIsErrno(EINVAL));
+
+  auto mounted = test_helper::ScopedMount::Mount("selinuxfs", mount_dir.path(), "selinuxfs");
+  EXPECT_THAT(mounted, SyscallResultIsOk());
 }
 
 // Verifies that the relabelfrom and relabelto checks are applied when mounting a filesystem and

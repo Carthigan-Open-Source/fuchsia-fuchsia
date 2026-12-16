@@ -65,16 +65,16 @@ pub enum CommandOpcode {
     /// Core Spec v5.0, Vol 2, Part E, Section 7.1
     InquiryCancel,
     /// Set Event Mask Command (v1.1)
-    /// Core Spec v5.0 Vol 2, Part E, Section 7.3
+    /// Core Spec v5.0, Vol 2, Part E, Section 7.3
     SetEventMask,
     /// Reset Command (v1.1)
-    /// Core Spec v5.0 Vol 2, Part E, Section 7.3
+    /// Core Spec v5.0, Vol 2, Part E, Section 7.3
     Reset,
     /// LE Set Scan Parameters Command (v4.0) (LE)
-    /// Core Spec v5.0 Vol 2, Part E, Section 7.8
+    /// Core Spec v5.0, Vol 2, Part E, Section 7.8
     LESetScanParameters,
     /// LE Set Scan Enable Command (v4.0) (LE)
-    /// Core Spec v5.0 Vol 2, Part E, Section 7.8
+    /// Core Spec v5.0, Vol 2, Part E, Section 7.8
     LESetScanEnable,
 }
 
@@ -162,7 +162,7 @@ fn encode_command(opcode: Opcode, payload: &[u8]) -> Result<Vec<u8>, Error> {
 
 decodable_enum! {
     /// An enum of status error codes we can receive from the hardware.
-    /// BLUETOOTH CORE SPECIFICATION Version 5.2 | Vol 1, Part F
+    /// Core Spec v5.2, Vol 1, Part F
     #[allow(dead_code)]
     pub enum StatusCode <u8, DecodingError, OutOfRange> {
         Success                                      = 0x00,

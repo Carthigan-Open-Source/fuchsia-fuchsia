@@ -165,6 +165,7 @@ void LogConfig(const scenic_structured_config::Config& values,
                 << ")";
 }
 
+// See src/ui/scenic/lib/flatland/image_import/DESIGN.md#config.
 flatland::ImageImporterImpl::Config BuildImageImporterConfig(
     const scenic_structured_config::Config& values) {
   flatland::ImageImporterImpl::Config config;
@@ -342,6 +343,10 @@ App::App(async_dispatcher_t* flatland_dispatcher, async_dispatcher_t* input_disp
         FX_CHECK(client_channels.is_ok()) << "Failed to get display coordinator:"
                                           << zx_status_get_string(client_channels.error());
         auto [coordinator_client, listener_server] = std::move(client_channels.value());
+        // Bind `CoordinatorProxy` to `reply_loop_` rather than `flatland_dispatcher_` so main can
+        // wait for display replies inside a frame without running unrelated main-loop tasks
+        // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#dispatcher,
+        // src/ui/scenic/lib/display/coordinator_proxy/DESIGN.md#threads).
         display_manager_->BindDefaultDisplayCoordinator(
             reply_loop_.dispatcher(), std::move(coordinator_client), std::move(listener_server));
       }));
@@ -394,6 +399,12 @@ void App::InitializeServices(escher::EscherUniquePtr escher,
 
 App::~App() {
   if (image_importer_) {
+    // Join GPU workers, drain in-flight display replies while reply_loop_ is still running, and
+    // clean up live images and collections before reply_loop_, escher_, or display_manager_ is
+    // destroyed (src/ui/scenic/lib/flatland/image_import/DESIGN.md#cleanup-on-main,
+    // src/ui/scenic/lib/flatland/image_import/DESIGN.md#dispatcher,
+    // src/ui/scenic/lib/flatland/image_import/DESIGN.md#owner-acts,
+    // src/ui/scenic/lib/flatland/image_import/DESIGN.md#requirements).
     image_importer_->StopOnMain();
   }
 }
@@ -854,6 +865,9 @@ void App::InitializeHeartbeat(display::Display& display) {
           // generated whenever the link topology changes.
           flatland_engine_->UpdateLinkWatchersAfterViewTreePublished();
         }
+        // Clear any skipped-frame display deferral and schedule between-frame display and GPU
+        // imports in main's idle window
+        // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#dispatcher).
         image_importer_->OnCpuWorkDone();
 
         async::PostTask(async_get_default_dispatcher(), [this] {

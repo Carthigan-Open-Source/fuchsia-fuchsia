@@ -79,11 +79,6 @@ pub struct AndroidRecoveryConfig {
     /// Vertical margin in pixels applied to the recovery UI. Defaults to 0 when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vertical_margin: Option<NonZeroU16>,
-
-    /// Deprecated alias for `vertical_margin`, retained while out-of-tree product configs migrate
-    /// from `top_margin`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_margin: Option<NonZeroU16>,
 }
 
 /// Details of bootfs recovery if it is selected

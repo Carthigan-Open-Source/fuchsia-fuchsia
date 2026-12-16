@@ -9,10 +9,12 @@ use f2fs_reader::F2fsReader;
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_fxfs::CryptMarker;
 use fidl_fuchsia_hardware_inlineencryption::DeviceMarker;
+use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_block::{BlockMarker, BlockProxy};
 use fuchsia_async::{LocalExecutor, LocalExecutorBuilder};
 
 use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
+use fxfs::fsck::{FsckOptions, fsck_volume_with_options};
 use fxfs::object_store::journal::super_block::SuperBlockInstance;
 use fxfs::object_store::volume::root_volume as fxfs_root_volume;
 use fxfs::object_store::{Directory, HandleOptions, ObjectStore};
@@ -191,7 +193,14 @@ async fn test_fxfs_migration_at_offset(offset: u64) {
         .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
         .await
         .expect("Opening volume");
-    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt)).await.expect("fsck volume");
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt),
+    )
+    .await
+    .expect("fsck volume");
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
     let ino = original_superblock.root_ino;
@@ -311,7 +320,10 @@ async fn test_fxfs_read_lblk32_ino_file() {
     })
     .detach();
 
-    let crypt = Arc::new(RemoteCrypt::new(crypt_client_end)) as Arc<dyn Crypt>;
+    let crypt_device =
+        Arc::new(connect_block_device(&block_server, false).await) as Arc<dyn Device>;
+    let crypt =
+        Arc::new(RemoteCrypt::new_with_device(crypt_client_end, crypt_device)) as Arc<dyn Crypt>;
 
     Box::pin(migrate_device(offset, DeviceHolder::new(device), crypt.clone()))
         .await
@@ -361,9 +373,14 @@ async fn test_fxfs_read_lblk32_ino_file() {
         .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
         .await
         .expect("Opening volume");
-    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt.clone()))
-        .await
-        .expect("fsck volume");
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck volume");
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
 
@@ -471,7 +488,10 @@ async fn test_fxfs_verify_encrypted_data() {
     })
     .detach();
 
-    let crypt = Arc::new(RemoteCrypt::new(crypt_client_end)) as Arc<dyn Crypt>;
+    let crypt_device =
+        Arc::new(connect_block_device(&block_server, false).await) as Arc<dyn Device>;
+    let crypt =
+        Arc::new(RemoteCrypt::new_with_device(crypt_client_end, crypt_device)) as Arc<dyn Crypt>;
 
     Box::pin(migrate_device(offset, DeviceHolder::new(device), crypt.clone()))
         .await
@@ -523,9 +543,14 @@ async fn test_fxfs_verify_encrypted_data() {
         .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
         .await
         .expect("Opening volume");
-    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt.clone()))
-        .await
-        .expect("fsck volume");
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck volume");
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
 
@@ -630,6 +655,7 @@ async fn test_migrate_preserves_short_noinline_symlink_block() {
         dir_ino,
         root_dir,
         &mut HashSet::new(),
+        &mut Vec::new(),
         &mut f2fs_metadata_blocks,
         |_| {},
     )
@@ -690,6 +716,7 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
         .expect("new volume");
     let root_dir =
         Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+    let mut xattrs_to_copy = Vec::new();
     migrate(
         0,
         &f2fs,
@@ -697,11 +724,13 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
         dir_ino,
         root_dir,
         &mut HashSet::new(),
+        &mut xattrs_to_copy,
         &mut HashSet::new(),
         |_| {},
     )
     .await
     .expect("migrate");
+    copy_large_xattrs(&f2fs, &vol, &xattrs_to_copy).await.expect("copy_large_xattrs");
 
     let verify_dir =
         Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
@@ -756,6 +785,439 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
         .is_err(),
         "verify should fail when symlink access_time does not match"
     );
+
+    fxfs.close().await.expect("close fxfs");
+}
+
+async fn connect_block_device(
+    block_server: &Arc<VmoBackedServer>,
+    read_only: bool,
+) -> BlockDevice<RemoteBlockClient> {
+    BlockDevice::new(
+        RemoteBlockClient::new(block_server.connect::<BlockProxy>())
+            .await
+            .expect("Unable to create block client"),
+        read_only,
+    )
+    .await
+    .expect("Unable to create block device")
+}
+
+fn connect_crypt(
+    crypt_service: &Arc<CryptService>,
+    device: Option<Arc<dyn Device>>,
+) -> Arc<dyn Crypt> {
+    let (crypt_client_end, crypt_proxy) = fidl::endpoints::create_endpoints::<CryptMarker>();
+    let crypt_service = Arc::clone(crypt_service);
+    fuchsia_async::Task::spawn(async move {
+        if let Err(err) = crypt_service.handle_connection(crypt_proxy.into_stream()).await {
+            log::error!(err:?; "Crypt service failure");
+        }
+    })
+    .detach();
+    match device {
+        Some(device) => Arc::new(RemoteCrypt::new_with_device(crypt_client_end, device)),
+        None => Arc::new(RemoteCrypt::new(crypt_client_end)),
+    }
+}
+
+async fn new_empty_test_fxfs(crypt: Arc<dyn Crypt>) -> (OpenFxFilesystem, Arc<ObjectStore>) {
+    let fxfs =
+        FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(8192, F2FS_BLOCK_SIZE as u32)))
+            .await
+            .expect("new_empty");
+    let vol = fxfs_root_volume(fxfs.clone())
+        .await
+        .expect("root volume")
+        .new_volume(
+            "userdata",
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                reserve_32bit_object_ids: true,
+                ..NewChildStoreOptions::default()
+            },
+        )
+        .await
+        .expect("new volume");
+    (fxfs, vol)
+}
+
+async fn run_selinux_and_large_xattr_migration(with_fscrypt_keys: bool) {
+    let offset = 0;
+    let block_server = create_device_with_image_at_offset("/pkg/testdata/f2fs.img.zst", offset);
+
+    // Paths populated with SELinux, sehash, and >256B xattrs by `scripts/mk_test_img.sh`.
+    const XATTR_PATHS: &[&str] = &[
+        "",
+        "a/b/c",
+        "a/b/c/regular",
+        "a/b/c/inlined",
+        "a/b/c/symlink",
+        "a/b/c/long_symlink",
+        "fscrypt/a",
+        "fscrypt/a/b/inlined",
+    ];
+
+    let (root_ino, uuid, resolved_cases) = {
+        let inspect_device = Arc::new(connect_block_device(&block_server, true).await);
+        let mut f2fs = F2fsReader::open_device(inspect_device).await.expect("f2fs open ok");
+        f2fs.add_key(&[0; 64]);
+        let root_ino = f2fs.root_ino();
+        let uuid = f2fs.superblock().uuid;
+        let mut resolved = Vec::with_capacity(XATTR_PATHS.len());
+        let mut saw_inline_selinux = false;
+        let mut saw_large_selinux = false;
+        let mut saw_sehash = false;
+        let mut saw_large_user = false;
+        for &path in XATTR_PATHS {
+            let ino = if path.is_empty() {
+                root_ino
+            } else {
+                recurse_resolve_f2fs(&f2fs, root_ino, path).await
+            };
+            let inode = f2fs.read_inode(ino).await.expect("read inode");
+            let mut migrated = Vec::new();
+            for entry in &inode.xattr {
+                if let ClassifiedXattr::Migrated(name) = classify_xattr(entry).expect("valid xattr")
+                {
+                    if name == fio::SELINUX_CONTEXT_NAME.as_bytes() {
+                        if entry.value.len() <= MAX_INLINE_XATTR_SIZE {
+                            saw_inline_selinux = true;
+                        } else {
+                            saw_large_selinux = true;
+                        }
+                    } else if name == b"security.sehash" {
+                        saw_sehash = true;
+                    } else if entry.value.len() > MAX_INLINE_XATTR_SIZE {
+                        saw_large_user = true;
+                    }
+                    migrated.push((name, entry.value.to_vec()));
+                }
+            }
+            assert!(!migrated.is_empty(), "expected migrated xattrs on {path:?}");
+            resolved.push((path, ino, migrated));
+        }
+        assert!(saw_inline_selinux, "expected inline security.selinux in test image");
+        assert!(saw_large_selinux, "expected >256B security.selinux in test image");
+        assert!(saw_sehash, "expected security.sehash in test image");
+        assert!(saw_large_user, "expected >256B user xattr in test image");
+        (root_ino, uuid, resolved)
+    };
+
+    let crypt_service = if with_fscrypt_keys {
+        let block_server_clone = block_server.clone();
+        let (insecure_inline_crypto_proxy, server) =
+            fidl::endpoints::create_sync_proxy::<DeviceMarker>();
+        std::thread::spawn(move || {
+            LocalExecutor::default().run_singlethreaded(async {
+                block_server_clone.connect_insecure_inline_encryption_server(server, uuid).await
+            })
+        });
+        let cs =
+            Arc::new(CryptService::new(&[1; 32], &[2; 32], Some(insecure_inline_crypto_proxy)));
+        cs.set_uuid(uuid);
+        cs.add_wrapping_key(&[0; 64], 0).expect("add wrapping key failed");
+        cs
+    } else {
+        Arc::new(CryptService::new(&[1; 32], &[2; 32], None))
+    };
+
+    // When fscrypt wrapping keys are already loaded, `copy_large_xattrs` unwraps existing
+    // `FSCRYPT_KEY_ID` keys on fscrypt objects to add `VOLUME_DATA_KEY_ID`, so `RemoteCrypt`
+    // needs a block device to register returned inline encryption key tokens.
+    let crypt_device = if with_fscrypt_keys {
+        Some(Arc::new(connect_block_device(&block_server, false).await) as Arc<dyn Device>)
+    } else {
+        None
+    };
+    let crypt = connect_crypt(&crypt_service, crypt_device);
+
+    let device = connect_block_device(&block_server, false).await;
+    Box::pin(migrate_device(offset, DeviceHolder::new(device), crypt))
+        .await
+        .expect("migrate_device");
+
+    let device = DeviceHolder::new(connect_block_device(&block_server, false).await);
+    let fxfs = FxFilesystemBuilder::new()
+        .read_only(true)
+        .barriers_enabled(true)
+        .open(device)
+        .await
+        .expect("open failed");
+
+    let crypt = connect_crypt(&crypt_service, with_fscrypt_keys.then(|| fxfs.device()));
+
+    let root_vol = fxfs_root_volume(fxfs.clone()).await.expect("Opening root volume");
+    let vol = root_vol
+        .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+        .await
+        .expect("Opening volume");
+    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt.clone()))
+        .await
+        .expect("fsck volume");
+
+    let root_directory =
+        Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
+    Box::pin(verify(
+        offset,
+        fxfs.device(),
+        &fxfs,
+        root_ino,
+        root_directory,
+        /*check_file_contents=*/ with_fscrypt_keys,
+    ))
+    .await
+    .expect("verify");
+
+    // Verify Fxfs's inline SELinux context API (`get_inline_selinux_context`) and extended
+    // attribute reads match what Starnix expects for both <=256B and >256B xattrs.
+    for (path, ino, xattrs) in &resolved_cases {
+        let object_id = if path.is_empty() { vol.root_directory_object_id() } else { *ino as u64 };
+        let handle =
+            StoreObjectHandle::new(vol.clone(), object_id, HandleOptions::default(), false);
+        for (full_name, value) in xattrs {
+            if full_name == fio::SELINUX_CONTEXT_NAME.as_bytes() {
+                let expected_inline = if value.len() <= MAX_INLINE_XATTR_SIZE {
+                    Some(fio::SelinuxContext::Data(value.clone()))
+                } else {
+                    Some(fio::SelinuxContext::UseExtendedAttributes(fio::EmptyStruct {}))
+                };
+                assert_eq!(
+                    handle.get_inline_selinux_context().await.expect("get_inline_selinux_context"),
+                    expected_inline,
+                    "inline selinux context mismatch for {path:?}"
+                );
+            }
+            assert_eq!(
+                handle
+                    .get_extended_attribute(full_name.clone())
+                    .await
+                    .expect("get_extended_attribute"),
+                *value,
+                "extended attribute value mismatch for {path:?}"
+            );
+        }
+    }
+
+    fxfs.close().await.expect("close ok");
+}
+
+#[fuchsia::test]
+async fn test_migrate_selinux_and_large_xattrs() {
+    Box::pin(run_selinux_and_large_xattr_migration(/* with_fscrypt_keys: */ true)).await;
+}
+
+#[fuchsia::test]
+async fn test_migrate_selinux_and_large_xattrs_no_keys() {
+    Box::pin(run_selinux_and_large_xattr_migration(/* with_fscrypt_keys: */ false)).await;
+}
+
+#[fuchsia::test]
+async fn test_verify_detects_xattr_errors() {
+    let block_server = create_device_with_image_at_offset("/pkg/testdata/f2fs.img.zst", 0);
+    let device = Arc::new(connect_block_device(&block_server, true).await);
+    let f2fs = F2fsReader::open_device(device).await.expect("f2fs open ok");
+    let dir_ino = recurse_resolve_f2fs(&f2fs, f2fs.root_ino(), "a/b/c").await;
+    let regular_ino = recurse_resolve_f2fs(&f2fs, dir_ino, "regular").await;
+    let chowned_ino = recurse_resolve_f2fs(&f2fs, dir_ino, "chowned").await;
+
+    let find_xattr = |inode: &Inode, index: XattrIndex, name: &[u8]| -> Vec<u8> {
+        inode
+            .xattr
+            .iter()
+            .find(|x| x.index == index && x.name.as_ref() == name)
+            .expect("expected xattr in test image")
+            .value
+            .to_vec()
+    };
+    let dir_inode = f2fs.read_inode(dir_ino).await.expect("read dir inode");
+    let regular_inode = f2fs.read_inode(regular_ino).await.expect("read regular inode");
+    let chowned_inode = f2fs.read_inode(chowned_ino).await.expect("read chowned inode");
+    let dir_selinux = find_xattr(&dir_inode, XattrIndex::Security, b"selinux");
+    let regular_selinux = find_xattr(&regular_inode, XattrIndex::Security, b"selinux");
+    let regular_large = find_xattr(&regular_inode, XattrIndex::User, b"large");
+    assert!(regular_large.len() > MAX_INLINE_XATTR_SIZE);
+    assert!(chowned_inode.xattr.is_empty(), "expected chowned to have no xattrs");
+
+    let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
+    let crypt = connect_crypt(&crypt_service, None);
+    let (mut fxfs, vol) = new_empty_test_fxfs(crypt).await;
+
+    let root_dir =
+        Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+    let mut xattrs_to_copy = Vec::new();
+    migrate(
+        0,
+        &f2fs,
+        &mut fxfs,
+        dir_ino,
+        root_dir,
+        &mut HashSet::new(),
+        &mut xattrs_to_copy,
+        &mut HashSet::new(),
+        |_| {},
+    )
+    .await
+    .expect("migrate");
+    copy_large_xattrs(&f2fs, &vol, &xattrs_to_copy).await.expect("copy_large_xattrs");
+
+    let verify_once = || {
+        let verify_dir =
+            Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+        Box::pin(crate::verify(
+            &f2fs, &fxfs, dir_ino, verify_dir, /* check_file_contents: */ false,
+        ))
+    };
+
+    verify_once().await.expect("verify should succeed before corruption");
+
+    // 1. Corrupting a file's security.selinux xattr must cause verify() to fail.
+    let regular_handle =
+        StoreObjectHandle::new(vol.clone(), regular_ino as u64, HandleOptions::default(), false);
+    regular_handle
+        .set_extended_attribute(
+            fio::SELINUX_CONTEXT_NAME.into(),
+            b"u:object_r:wrong_label:s0\0".to_vec(),
+            SetExtendedAttributeMode::Replace,
+        )
+        .await
+        .expect("corrupt regular selinux xattr");
+    let err = verify_once()
+        .await
+        .expect_err("verify should fail when file security.selinux does not match");
+    assert!(
+        format!("{err:#}").contains("xattr security.selinux mismatch for regular"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. Restore the file xattr and corrupt the root directory's security.selinux xattr.
+    regular_handle
+        .set_extended_attribute(
+            fio::SELINUX_CONTEXT_NAME.into(),
+            regular_selinux,
+            SetExtendedAttributeMode::Replace,
+        )
+        .await
+        .expect("restore regular selinux xattr");
+    let root_handle = StoreObjectHandle::new(
+        vol.clone(),
+        vol.root_directory_object_id(),
+        HandleOptions::default(),
+        false,
+    );
+    root_handle
+        .set_extended_attribute(
+            fio::SELINUX_CONTEXT_NAME.into(),
+            b"u:object_r:wrong_root:s0\0".to_vec(),
+            SetExtendedAttributeMode::Replace,
+        )
+        .await
+        .expect("corrupt root selinux xattr");
+    let err = verify_once()
+        .await
+        .expect_err("verify should fail when root directory security.selinux does not match");
+    assert!(
+        format!("{err:#}").contains("xattr security.selinux mismatch for /"),
+        "unexpected error: {err:#}"
+    );
+
+    // 3. Restore the root xattr and add an unexpected extra xattr to a file with no F2FS xattrs.
+    root_handle
+        .set_extended_attribute(
+            fio::SELINUX_CONTEXT_NAME.into(),
+            dir_selinux,
+            SetExtendedAttributeMode::Replace,
+        )
+        .await
+        .expect("restore root selinux xattr");
+    let chowned_handle =
+        StoreObjectHandle::new(vol.clone(), chowned_ino as u64, HandleOptions::default(), false);
+    chowned_handle
+        .set_extended_attribute(
+            b"user.extra".to_vec(),
+            b"unexpected".to_vec(),
+            SetExtendedAttributeMode::Create,
+        )
+        .await
+        .expect("add unexpected xattr");
+    let err = verify_once()
+        .await
+        .expect_err("verify should fail when Fxfs has an unexpected extra xattr");
+    assert!(
+        format!("{err:#}").contains("unexpected xattr set for chowned"),
+        "unexpected error: {err:#}"
+    );
+    chowned_handle
+        .remove_extended_attribute(b"user.extra".to_vec())
+        .await
+        .expect("remove unexpected xattr");
+
+    // 4. Store a >256B xattr inline; verify() must reject the wrong storage representation.
+    let mut transaction = fxfs
+        .root_store()
+        .new_transaction(
+            lock_keys![LockKey::object(vol.store_object_id(), regular_ino as u64)],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction");
+    transaction.add(
+        vol.store_object_id(),
+        Mutation::replace_or_insert_object(
+            ObjectKey::extended_attribute(regular_ino as u64, b"user.large".to_vec()),
+            ObjectValue::inline_extended_attribute(regular_large),
+        ),
+    );
+    transaction.commit().await.expect("commit");
+    let err =
+        verify_once().await.expect_err("verify should fail when >256B xattr is stored inline");
+    assert!(
+        format!("{err:#}").contains("expected out-of-line xattr user.large for regular"),
+        "unexpected error: {err:#}"
+    );
+
+    fxfs.close().await.expect("close fxfs");
+}
+
+#[fuchsia::test]
+async fn test_migrate_rejects_duplicate_xattrs() {
+    let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
+    let crypt = connect_crypt(&crypt_service, None);
+    let (fxfs, vol) = new_empty_test_fxfs(crypt).await;
+
+    let xattrs = vec![
+        XattrEntry {
+            index: XattrIndex::User,
+            name: b"dup".to_vec().into_boxed_slice(),
+            value: vec![b'a'; MAX_INLINE_XATTR_SIZE + 16].into_boxed_slice(),
+        },
+        XattrEntry {
+            index: XattrIndex::User,
+            name: b"dup".to_vec().into_boxed_slice(),
+            value: b"small".to_vec().into_boxed_slice(),
+        },
+    ];
+    let mut transaction = fxfs
+        .root_store()
+        .new_transaction(
+            lock_keys![LockKey::object(vol.store_object_id(), vol.root_directory_object_id())],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction");
+    let mut xattrs_to_copy = Vec::new();
+    let err = migrate_xattr(
+        1,
+        &xattrs,
+        0,
+        vol.root_directory_object_id(),
+        &vol,
+        &mut transaction,
+        &mut xattrs_to_copy,
+    )
+    .expect_err("migrate_xattr should reject duplicate xattr names");
+    assert!(format!("{err:#}").contains("duplicate xattr user.dup"), "unexpected error: {err:#}");
+    assert!(xattrs_to_copy.is_empty());
 
     fxfs.close().await.expect("close fxfs");
 }

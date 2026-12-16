@@ -190,7 +190,9 @@ concepts, see [System Architecture](architecture.md).
 -   **Conceptual properties**:
     -   Scoped strictly to `(SPDXID, path)` so approving a license in one
         project never approves it repo-wide.
-    -   Requires a tracking bug and description reflecting OSRB approval.
+    -   Requires an approved OSRB bug ID (Buganizer component `1477857`, never
+        a general feature or bringup bug) and a description reflecting OSRB
+        approval.
     -   The directory path `<Category>/<SPDXID>` also records the license's
         canonical category for CLI mutators (`allowlist add`).
 -   **What a License Allowlist is NOT**:

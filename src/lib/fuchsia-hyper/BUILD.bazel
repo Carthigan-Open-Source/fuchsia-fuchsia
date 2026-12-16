@@ -28,6 +28,7 @@ cml_shard(
     shard = "hyper.shard.cml",
     visibility = [
         "//src/connectivity/policy/http-client:__pkg__",
+        "//src/sys/pkg/tests/omaha-client:__pkg__",
         "//src/sys/time/httpsdate_time_source:__pkg__",
     ],
 )

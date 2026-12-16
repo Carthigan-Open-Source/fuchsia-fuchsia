@@ -27,9 +27,6 @@ rustc_binary(
         "src/utils.rs",
     ],
     binary_name = "display-tweak",
-    # Both binary_name and crate_name map to GN output_name in bazel2gn;
-    # skip crate_name so BUILD.gn does not get duplicate output_name.
-    # @bazel2gn:skip
     crate_name = "display_tweak",
     edition = "2024",
     deps = [

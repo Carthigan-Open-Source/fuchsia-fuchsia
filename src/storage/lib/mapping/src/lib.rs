@@ -10,7 +10,7 @@ pub mod protocol;
 pub mod reader;
 pub mod testing;
 
-pub use extents::{DeviceExtent, Extent, Extents, ExtentsIterator};
+pub use extents::{DeviceExtent, Extent, Extents, ExtentsBuilder, ExtentsIterator};
 pub use file::{
     BlobRegistration, DEFAULT_VERIFICATION_ALIGNMENT, DecodedBlobMetadata, DeliveryHandler, File,
     Files, NoopDeliveryHandler, TARGET_READ_AHEAD_SIZE, Transform, process_mapping_command,

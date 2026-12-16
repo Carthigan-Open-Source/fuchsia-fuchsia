@@ -147,6 +147,13 @@ struct ::fidl::internal::WireMethodTypes<::test_versions::Protocol::Foo> {
 };
 
 template <>
+struct ::fidl::internal::WireMethodTypes<::test_versions::Protocol::RenamedBar> {
+  static constexpr bool HasRequestPayload = false;
+
+  using Completer = fidl::Completer<>;
+};
+
+template <>
 struct ::fidl::internal::WireServerDispatcher<::test_versions::Protocol> final {
   WireServerDispatcher() = delete;
   static ::fidl::DispatchResult TryDispatch(::fidl::WireServer<::test_versions::Protocol>* impl, ::fidl::IncomingHeaderAndMessage& msg,
@@ -179,6 +186,23 @@ struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest
   static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };
 
+template <>
+struct ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  TransactionalRequest();
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 0 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
 namespace fidl {
 
 template <>
@@ -188,6 +212,23 @@ struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_
 
 template <>
 struct TypeTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::Foo>> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(0 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kRequest;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 0;
   static constexpr uint32_t kPrimarySize = FIDL_ALIGN(0 + sizeof(fidl_message_header_t));
@@ -234,6 +275,37 @@ template <>
 class [[nodiscard]] ::fidl::WireUnownedResult<::test_versions::Protocol::Foo> final : public ::fidl::BaseWireResult<::test_versions::Protocol::Foo> {
  public:
   explicit WireUnownedResult(::fidl::UnownedClientEnd<::test_versions::Protocol> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_versions::Protocol::Foo>* request);
+  explicit WireUnownedResult(
+      ::fit::result<::fidl::Error>&& decoded,
+      ::fidl::internal::MessageStorageViewBase* storage_view);
+
+  explicit WireUnownedResult(const ::fidl::Status& result);
+  WireUnownedResult(WireUnownedResult&&) = default;
+  WireUnownedResult(const WireUnownedResult&) = delete;
+  WireUnownedResult& operator=(WireUnownedResult&&) = default;
+  WireUnownedResult& operator=(const WireUnownedResult&) = delete;
+  ~WireUnownedResult() = default;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireResult<::test_versions::Protocol::RenamedBar> final : public ::fidl::BaseWireResult<::test_versions::Protocol::RenamedBar> {
+ public:
+  WireResult(
+      ::fidl::UnownedClientEnd<::test_versions::Protocol> client,
+      ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>* request);
+
+  explicit WireResult(const ::fidl::Status& result);
+  WireResult(WireResult&&) = delete;
+  WireResult(const WireResult&) = delete;
+  WireResult& operator=(WireResult&&) = delete;
+  WireResult& operator=(const WireResult&) = delete;
+  ~WireResult() = default;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireUnownedResult<::test_versions::Protocol::RenamedBar> final : public ::fidl::BaseWireResult<::test_versions::Protocol::RenamedBar> {
+ public:
+  explicit WireUnownedResult(::fidl::UnownedClientEnd<::test_versions::Protocol> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_versions::Protocol::RenamedBar>* request);
   explicit WireUnownedResult(
       ::fit::result<::fidl::Error>&& decoded,
       ::fidl::internal::MessageStorageViewBase* storage_view);
@@ -294,6 +366,13 @@ class ::fidl::internal::WireSyncClientImpl<::test_versions::Protocol> final : pu
   ::fidl::OneWayStatus
   Foo();
   // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+  // Allocates 32 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+  ::fidl::OneWayStatus
+  RenamedBar();
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 };
 
 template <>
@@ -305,6 +384,13 @@ class ::fidl::internal::WireSyncBufferClientImpl<::test_versions::Protocol> fina
   ::fidl::OneWayStatus
   Foo();
   // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+  // Caller provides the backing storage for FIDL message via an argument to `.buffer()`.
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+  ::fidl::OneWayStatus
+  RenamedBar();
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 };
 
 // Pure-virtual interface to be implemented by a server.
@@ -325,6 +411,11 @@ class ::fidl::WireServer<::test_versions::Protocol> : public ::fidl::internal::I
 
   virtual void Foo(
       FooCompleter::Sync& completer) = 0;
+
+  using RenamedBarCompleter = ::fidl::internal::WireCompleter<::test_versions::Protocol::RenamedBar>;
+
+  virtual void RenamedBar(
+      RenamedBarCompleter::Sync& completer) = 0;
 
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.
@@ -516,6 +607,12 @@ class ::fidl::internal::WireWeakOnewayClientImpl<::test_versions::Protocol> : pu
 
   ::fidl::OneWayStatus Foo();
   // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+  // Allocates 32 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+  ::fidl::OneWayStatus RenamedBar();
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 };
 
 template <>
@@ -534,6 +631,12 @@ class ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_versions::Protocol
 
   ::fidl::OneWayStatus Foo();
   // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+  // Caller provides the backing storage for FIDL message.
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+  ::fidl::OneWayStatus RenamedBar();
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 };
 
 template <>

@@ -17,10 +17,14 @@ llvm_libc = "//third_party/llvm-libc/src"
 scudo = "//third_party/scudo/src"
 gwp_asan = "//third_party/scudo/gwp_asan"
 
-declare_args() {
-  # **NOTE: Experimental TODO(https://fxbug.dev/42141211)**
-  # Use the llvm-libc implementations of string functions.
-  use_llvm_libc_string_functions = current_cpu != "arm64"
+if (current_cpu == "arm64") {
+  declare_args() {
+    # **NOTE: Experimental TODO(https://fxbug.dev/42141211)**
+    # Use the llvm-libc implementations of string functions.
+    use_llvm_libc_string_functions = false
+  }
+} else {
+  use_llvm_libc_string_functions = true
 }
 
 libc_configs = [

@@ -7,8 +7,7 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Run mypy in GN for downstream python_mobly_test consumers until Pyrefly
-# errors are fixed (https://fxbug.dev/570694755).
+# Run mypy in GN for downstream python_mobly_test consumers.
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "wlanix_testing",
@@ -20,9 +19,6 @@ py_library(
         "sched_scan_utils.py",
     ],
     imports = [".."],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly error in
-    # fidl_servers.py (bad-override-param-name) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/connectivity/wlan/tests/wlanix:__pkg__",

@@ -10,6 +10,7 @@
 #include <lib/fit/function.h>
 #include <lib/stdcompat/span.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/eventpair.h>
 #include <stdint.h>
 #include <zircon/compiler.h>
 
@@ -87,7 +88,7 @@ class NetworkPort : public fdf::WireServer<fuchsia_hardware_network_driver::Netw
   // reports an error.
   void RemovePort(fit::callback<void(zx_status_t)>&& on_complete) __TA_EXCLUDES(mutex_);
 
-  void SetPortOnline(bool online) __TA_EXCLUDES(mutex_);
+  void SetPortOnline(bool online, zx::eventpair wake_lease = {}) __TA_EXCLUDES(mutex_);
   bool IsOnline() const __TA_EXCLUDES(mutex_);
   uint8_t PortId() const { return port_id_; }
 

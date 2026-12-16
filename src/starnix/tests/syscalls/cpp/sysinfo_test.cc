@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <errno.h>
+#include <lib/fit/defer.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -14,13 +15,14 @@
 #include <gtest/gtest.h>
 #include <linux/sched.h>
 
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
 
 TEST(SysinfoTest, BasicSysinfo) {
   struct sysinfo info = {};
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_GT(info.mem_unit, 0U);
   if (sizeof(info.totalram) == 8) {
     EXPECT_EQ(info.mem_unit, 1U);
@@ -36,17 +38,17 @@ TEST(SysinfoTest, ProcsTracksTaskLifecycle) {
   }
 
   struct sysinfo info = {};
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   const uint16_t initial_procs = info.procs;
   ASSERT_GE(initial_procs, 1U);
 
-  // A failing clone3 for a new process (null child_tid with CLONE_CHILD_SETTID) must roll back
+  // A failing clone3 for a new process (invalid pidfd with CLONE_PIDFD) must roll back
   // and leave info.procs unchanged.
   struct clone_args ca = {};
-  ca.flags = CLONE_CHILD_SETTID;
-  ASSERT_EQ(syscall(__NR_clone3, &ca, sizeof(ca)), -1);
-  EXPECT_EQ(errno, EFAULT);
-  ASSERT_EQ(sysinfo(&info), 0);
+  ca.flags = CLONE_PIDFD;
+  ca.pidfd = 1;  // Invalid non-null user pointer.
+  ASSERT_THAT(syscall(__NR_clone3, &ca, sizeof(ca)), SyscallFailsWithErrno(EFAULT));
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs);
   while (waitpid(-1, nullptr, __WALL | WNOHANG) > 0) {
   }
@@ -62,13 +64,16 @@ TEST(SysinfoTest, ProcsTracksTaskLifecycle) {
     ready.poke();
     exit.hold();
   });
+  auto cleanup_worker = fit::defer([&] {
+    thread_exit.poker.poke();
+    worker.join();
+  });
   thread_ready.holder.hold();
 
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs + 1);
 
-  thread_exit.poker.poke();
-  worker.join();
+  cleanup_worker.call();
   // pthread_join wakes on CLONE_CHILD_CLEARTID before the kernel finishes removing the task from
   // the PID table in CurrentTask::exit; wait until the TID is no longer in the PID table.
   while (syscall(SYS_tgkill, getpid(), worker_tid, 0) == 0) {
@@ -76,41 +81,41 @@ TEST(SysinfoTest, ProcsTracksTaskLifecycle) {
   }
   EXPECT_EQ(errno, ESRCH);
 
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs);
 
   // Forking a child process must increment info.procs while the child is live.
   test_helper::Rendezvous child_ready = test_helper::MakeRendezvous();
   test_helper::Rendezvous child_exit = test_helper::MakeRendezvous();
-  pid_t child_pid = fork();
-  ASSERT_GE(child_pid, 0);
-  if (child_pid == 0) {
-    child_ready.poker.poke();
-    child_exit.holder.hold();
-    _exit(0);
-  }
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess(
+      [ready = std::move(child_ready.poker), exit = std::move(child_exit.holder)]() mutable {
+        ready.poke();
+        exit.hold();
+      });
+  ASSERT_GT(child_pid, 0);
 
   child_ready.holder.hold();
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs + 1);
 
   // Allow the child to exit and wait for it to become an unreaped zombie via WNOWAIT.
   child_exit.poker.poke();
   siginfo_t siginfo = {};
-  ASSERT_EQ(HANDLE_EINTR(waitid(P_PID, child_pid, &siginfo, WEXITED | WNOWAIT)), 0);
+  ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, child_pid, &siginfo, WEXITED | WNOWAIT)),
+              SyscallSucceeds());
   EXPECT_EQ(siginfo.si_pid, child_pid);
 
   // Once the child transitions to a zombie, info.procs must decrement back to initial_procs.
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs);
 
   // Reap the zombie and verify info.procs remains at initial_procs.
-  int status = 0;
-  ASSERT_EQ(HANDLE_EINTR(waitpid(child_pid, &status, 0)), child_pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(helper.WaitForChildren());
 
-  ASSERT_EQ(sysinfo(&info), 0);
+  ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs);
 }
 

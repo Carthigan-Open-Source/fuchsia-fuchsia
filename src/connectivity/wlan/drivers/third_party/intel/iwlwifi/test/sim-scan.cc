@@ -27,10 +27,11 @@ zx_status_t HandleScanAbort(struct iwl_trans* trans, struct iwl_host_cmd* cmd) {
     pkt->hdr.group_id = 0;
     pkt->hdr.sequence = 0;
     memcpy(pkt->data, &scan_notif, sizeof(scan_notif));
-    struct iwl_rx_cmd_buffer* rx_cmd = reinterpret_cast<struct iwl_rx_cmd_buffer*>(io_buf);
-    rx_cmd->_iobuf = io_buf;
-    rx_cmd->_offset = 0;
-    iwl_mvm_rx_umac_scan_complete_notif(mvm, rx_cmd);
+    struct iwl_rx_cmd_buffer rx_cmd = {
+        ._iobuf = io_buf,
+        ._offset = 0,
+    };
+    iwl_mvm_rx_umac_scan_complete_notif(mvm, &rx_cmd);
     iwl_iobuf_release(io_buf);
     return ZX_OK;
   }

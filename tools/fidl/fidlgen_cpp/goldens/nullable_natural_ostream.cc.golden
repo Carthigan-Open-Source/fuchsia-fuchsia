@@ -100,6 +100,36 @@ std::ostream& fidl::ostream::Formatter<::test_nullable::StructWithNullableUnion>
   os << "}";
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_nullable::StructWithNullableBoundedString>::Format(std::ostream& os, const ::test_nullable::StructWithNullableBoundedString& value) {
+  os << "test_nullable::StructWithNullableBoundedString";
+  os << "{ ";
+  os << "bounded";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::string>>(value.bounded()) << ", ";
+  os << "max_bounded";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::string>>(value.max_bounded()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_nullable::StructWithNullableBoundedVector>::Format(std::ostream& os, const ::test_nullable::StructWithNullableBoundedVector& value) {
+  os << "test_nullable::StructWithNullableBoundedVector";
+  os << "{ ";
+  os << "bounded";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::vector<int32_t>>>(value.bounded()) << ", ";
+  os << "max_bounded";
+  os << " = " << fidl::ostream::Formatted<::std::optional<::std::vector<int32_t>>>(value.max_bounded()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_nullable::RecursiveNode>::Format(std::ostream& os, const ::test_nullable::RecursiveNode& value) {
+  os << "test_nullable::RecursiveNode";
+  os << "{ ";
+  os << "value";
+  os << " = " << fidl::ostream::Formatted<int32_t>(value.value()) << ", ";
+  os << "next";
+  os << " = " << fidl::ostream::Formatted<::fidl::Box<::test_nullable::RecursiveNode>>(value.next()) << ", ";
+  os << "}";
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_nullable::SimpleUnion>::Format(std::ostream& os, const ::test_nullable::SimpleUnion& value) {
   os << "test_nullable::SimpleUnion::";
   switch (value.Which()) {
@@ -108,6 +138,20 @@ std::ostream& fidl::ostream::Formatter<::test_nullable::SimpleUnion>::Format(std
       break;
     case ::test_nullable::SimpleUnion::Tag::kB:
       os << "b(" << fidl::ostream::Formatted<float>(value.b().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_nullable::RecursiveUnion>::Format(std::ostream& os, const ::test_nullable::RecursiveUnion& value) {
+  os << "test_nullable::RecursiveUnion::";
+  switch (value.Which()) {
+    case ::test_nullable::RecursiveUnion::Tag::kValue:
+      os << "value(" << fidl::ostream::Formatted<int32_t>(value.value().value()) << ")";
+      break;
+    case ::test_nullable::RecursiveUnion::Tag::kChildren:
+      os << "children(" << fidl::ostream::Formatted<::std::vector<::fidl::Box<::test_nullable::RecursiveUnion>>>(value.children().value()) << ")";
       break;
     default:
       os << "Unknown";
@@ -185,6 +229,22 @@ std::ostream& operator<<(std::ostream& os, const ::test_nullable::SimpleUnion& v
 
 std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNullableUnion& value) {
   return fidl::ostream::Formatter<::test_nullable::StructWithNullableUnion>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNullableBoundedString& value) {
+  return fidl::ostream::Formatter<::test_nullable::StructWithNullableBoundedString>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNullableBoundedVector& value) {
+  return fidl::ostream::Formatter<::test_nullable::StructWithNullableBoundedVector>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::RecursiveNode& value) {
+  return fidl::ostream::Formatter<::test_nullable::RecursiveNode>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::RecursiveUnion& value) {
+  return fidl::ostream::Formatter<::test_nullable::RecursiveUnion>::Format(os, value);
 }
 
 #pragma clang diagnostic pop

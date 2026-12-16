@@ -14,3 +14,11 @@ pub use hr_timer_manager::*;
 pub use interval_timer::*;
 pub use timeline::*;
 pub use timers::*;
+
+use starnix_uapi::uapi;
+use starnix_uapi::user_address::UserRef;
+
+pub type TimeSpecPtr = UserRef<uapi::timespec>;
+pub type ITimerSpecPtr = UserRef<uapi::itimerspec>;
+pub type ITimerValPtr = UserRef<uapi::itimerval>;
+pub type TimeValPtr = UserRef<uapi::timeval>;

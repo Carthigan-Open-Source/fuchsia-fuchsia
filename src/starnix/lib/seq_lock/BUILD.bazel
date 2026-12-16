@@ -20,6 +20,7 @@ rustc_library(
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fuchsia-runtime",
+        "//src/starnix/lib/raw_memio",
         "//src/starnix/lib/starnix_logging",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

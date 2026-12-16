@@ -13,7 +13,6 @@
 #include <lib/driver/devicetree/visitors/registry.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/zx/resource.h>
-#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
 
@@ -74,8 +73,6 @@ zx::result<> Crosvm::CreateRoothost(const pci_dt::PciVisitor& pci_visitor,
                *pci_range.range.child_bus_address(), *pci_range.range.length(),
                (pci_range.prefetchable()) ? "" : "non-",
                (pci_range.aliased_or_below()) ? "" : "not ");
-    ZX_DEBUG_ASSERT_MSG(pci_range.address_space() == pci_dt::AddressSpace::Mmio64,
-                        "Expecting only 64 bit addresses.");
     uint64_t address = *pci_range.range.child_bus_address();
     uint64_t length = *pci_range.range.length();
 

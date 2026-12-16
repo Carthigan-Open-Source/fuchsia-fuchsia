@@ -869,6 +869,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -902,6 +904,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -935,6 +939,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -974,6 +980,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1015,6 +1023,8 @@ mod test {
                 }],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1053,6 +1063,8 @@ mod test {
                     TestTag { key: "cpu".to_string(), value: "arm64".to_string() },
                 ]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1087,6 +1099,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1117,6 +1131,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1147,6 +1163,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1177,6 +1195,8 @@ mod test {
                 cases: vec![],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -1219,6 +1239,8 @@ mod test {
                 }],
                 tags: Cow::Owned(vec![]),
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 

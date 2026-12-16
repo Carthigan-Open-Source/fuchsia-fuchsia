@@ -37,6 +37,14 @@ pub struct LightGroup {
     /// Lights that are disabled can still have their value set, but the changes may not be
     /// noticeable to the user until the condition disabling/overriding ends.
     pub disable_conditions: Vec<DisableConditions>,
+
+    /// Optional minimum brightness allowed when setting this light group's values.
+    #[serde(default)]
+    pub min_brightness: Option<f32>,
+
+    /// Optional maximum brightness allowed when setting this light group's values.
+    #[serde(default)]
+    pub max_brightness: Option<f32>,
 }
 
 impl From<LightGroup> for fidl_fuchsia_settings::LightGroup {
@@ -61,6 +69,8 @@ impl From<fidl_fuchsia_settings::LightGroup> for LightGroup {
             // These are not used in storage, but will be filled out by the controller.
             hardware_index: vec![],
             disable_conditions: vec![],
+            min_brightness: None,
+            max_brightness: None,
         }
     }
 }
@@ -245,26 +255,32 @@ mod tests {
 
     #[fuchsia::test]
     fn test_try_from_rgb() {
-        assert!(fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {
-            red: -0.0,
-            green: 0.1,
-            blue: 1.0
-        })
-        .is_ok());
+        assert!(
+            fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {
+                red: -0.0,
+                green: 0.1,
+                blue: 1.0
+            })
+            .is_ok()
+        );
 
-        assert!(fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {
-            red: 0.0 - f32::EPSILON,
-            green: 0.1,
-            blue: 0.2
-        })
-        .is_err());
+        assert!(
+            fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {
+                red: 0.0 - f32::EPSILON,
+                green: 0.1,
+                blue: 0.2
+            })
+            .is_err()
+        );
 
-        assert!(fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {
-            red: 0.3,
-            green: 1.0 + f32::EPSILON,
-            blue: 0.2
-        })
-        .is_err());
+        assert!(
+            fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {
+                red: 0.3,
+                green: 1.0 + f32::EPSILON,
+                blue: 0.2
+            })
+            .is_err()
+        );
 
         assert_eq!(
             fidl_fuchsia_hardware_light::Rgb::try_from(ColorRgb {

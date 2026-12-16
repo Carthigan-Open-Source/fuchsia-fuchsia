@@ -10,14 +10,7 @@ load(
 )
 load("//build/bazel/assembly:zedboot_image_args.bzl", "ZEDBOOT_IMAGE_ARGS", "ZEDBOOT_PLATFORM_BASE")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = [
-        "//build/bazel/assembly:__subpackages__",
-        "//products:__subpackages__",
-        "//vendor/google:__subpackages__",
-    ],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_product_configuration(
     name = "zedboot",
@@ -32,31 +25,53 @@ fuchsia_product_configuration(
         },
     },
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
-[fuchsia_product(
-    name = board,
-    board_config = "//boards:{}".format(board),
+fuchsia_product(
+    name = "x64",
+    board_config = "//boards:x64",
     platform_artifacts = ZEDBOOT_IMAGE_ARGS["platform_artifacts"],
     product_config = "//products/zedboot:zedboot",
-) for board in [
-    "x64",
-    "x64_reduced_perf_variation",
-    "arm64",
-    "qemu-arm64",
-    "vim3_recovery",
-    "riscv64",
-]]
+    visibility = ["//products:__subpackages__"],
+)
 
-# TODO(b/282896655): Remove once this is the default and OOT users have switched off of this.
-[fuchsia_product(
-    name = "{}_with_fxfs".format(board),
-    board_config = "//boards:{}".format(board),
+fuchsia_product(
+    name = "x64_reduced_perf_variation",
+    board_config = "//boards:x64_reduced_perf_variation",
     platform_artifacts = ZEDBOOT_IMAGE_ARGS["platform_artifacts"],
     product_config = "//products/zedboot:zedboot",
-) for board in [
-    "x64",
-    "arm64",
-    "vim3_recovery",
-    "riscv64",
-]]
+    visibility = ["//products:__subpackages__"],
+)
+
+fuchsia_product(
+    name = "arm64",
+    board_config = "//boards:arm64",
+    platform_artifacts = ZEDBOOT_IMAGE_ARGS["platform_artifacts"],
+    product_config = "//products/zedboot:zedboot",
+    visibility = ["//products:__subpackages__"],
+)
+
+fuchsia_product(
+    name = "qemu-arm64",
+    board_config = "//boards:qemu-arm64",
+    platform_artifacts = ZEDBOOT_IMAGE_ARGS["platform_artifacts"],
+    product_config = "//products/zedboot:zedboot",
+    visibility = ["//products:__subpackages__"],
+)
+
+fuchsia_product(
+    name = "vim3_recovery",
+    board_config = "//boards:vim3_recovery",
+    platform_artifacts = ZEDBOOT_IMAGE_ARGS["platform_artifacts"],
+    product_config = "//products/zedboot:zedboot",
+    visibility = ["//products:__subpackages__"],
+)
+
+fuchsia_product(
+    name = "riscv64",
+    board_config = "//boards:riscv64",
+    platform_artifacts = ZEDBOOT_IMAGE_ARGS["platform_artifacts"],
+    product_config = "//products/zedboot:zedboot",
+    visibility = ["//products:__subpackages__"],
+)

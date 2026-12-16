@@ -2,7 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+"""Platform constraint lists for Fuchsia Bazel targets."""
+
 load("@fuchsia_build_config//:defs.bzl", "build_config")
+
+# Public load visibility allows Fuchsia-owned BUILD.bazel files for third-party
+# projects exposed as separate Bazel repositories to load these constraints.
+visibility("public")
 
 # Use `target_compatible_with = HOST_OS_CONSTRAINTS` to specify
 # that a target definition should only be built for the host

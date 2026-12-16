@@ -107,6 +107,7 @@ fx_package(
         "//src/connectivity/network/tun/network-tun",
     ],
     visibility = [
+        "//src/connectivity/lowpan/tests/thread-integration-tests:__subpackages__",
         "//src/connectivity/network:__subpackages__",
         "//src/lib/network/fidl_fuchsia_posix_socket_ext:__pkg__",
     ],

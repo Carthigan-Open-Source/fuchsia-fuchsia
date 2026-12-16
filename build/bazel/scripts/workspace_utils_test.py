@@ -1614,6 +1614,8 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self._root = Path(self._td.name)
+        self._fuchsia_dir = self._root / "fuchsia"
+        self._fuchsia_dir.mkdir()
         self._build_dir = self._root / "out"
         self._top_dir = self._build_dir / "gen/build/bazel"
         self._workspace_dir = self._top_dir / "workspace"
@@ -1658,7 +1660,7 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
 
     def _generate(self) -> None:
         workspace_utils.generate_fuchsia_workspace(
-            self._root / "fuchsia", self._build_dir
+            self._fuchsia_dir, self._build_dir
         )
 
     def test_regenerates_only_when_inputs_change(self) -> None:
@@ -1689,26 +1691,7 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
     def test_ignores_convenience_symlinks_added_after_initial_generation(
         self,
     ) -> None:
-        test_fuchsia_dir = self._root / "fuchsia"
-        test_fuchsia_dir.mkdir(parents=True, exist_ok=True)
-        (test_fuchsia_dir / "src").mkdir()
-
-        def record_top_level(
-            generated: workspace_utils.GeneratedWorkspaceFiles,
-            top_dir: Path,
-            fuchsia_dir: Path,
-            gn_output_dir: Path,
-            git_bin_path: Path,
-            log: T.Callable[[str], None] | None = None,
-        ) -> None:
-            del top_dir, gn_output_dir, git_bin_path, log
-            for name in sorted(os.listdir(fuchsia_dir)):
-                if not workspace_utils.workspace_should_exclude_file(name):
-                    generated.record_symlink(
-                        f"workspace/{name}", fuchsia_dir / name
-                    )
-
-        self._record_fuchsia_workspace_mock.side_effect = record_top_level
+        (self._fuchsia_dir / "src").mkdir()
         self._generate()
         workspace_marker = self._workspace_dir / "marker"
         workspace_marker.write_text("")
@@ -1729,7 +1712,7 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
             "bazel-out",
             "bazel-repos",
         ):
-            (test_fuchsia_dir / name).symlink_to(self._build_dir / name)
+            (self._fuchsia_dir / name).symlink_to(self._build_dir / name)
 
         self._generate()
         self.assertTrue(workspace_marker.exists())
@@ -1742,6 +1725,65 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
             "go.sum",
         ):
             self.assertFalse(os.path.lexists(self._workspace_dir / name))
+
+    def test_toplevel_listing_change_preserves_workspace_and_external(
+        self,
+    ) -> None:
+        (self._fuchsia_dir / "src").mkdir()
+        self._generate()
+
+        module_bazel = self._workspace_dir / "MODULE.bazel"
+        os.utime(module_bazel, ns=(1000, 1000))
+        external_marker = self._external_dir / "marker"
+        external_marker.parent.mkdir(parents=True, exist_ok=True)
+        external_marker.write_text("")
+        # Bazel's own convenience symlink in workspace/ must not be pruned.
+        bazel_bin_target = self._top_dir / "output_base/execroot/_main/bin"
+        bazel_bin_link = self._workspace_dir / "bazel-bin"
+        bazel_bin_link.symlink_to(bazel_bin_target)
+        # Broken top-level checkout link (e.g. from another machine) must be pruned.
+        stale_link = self._workspace_dir / "__action_home__old"
+        build_utils.force_symlink(
+            stale_link, self._fuchsia_dir / "__action_home__old"
+        )
+
+        # Transient top-level entries (editor settings, temporary action HOME
+        # dirs) and colliding names must not invalidate generated-info.json.
+        (self._fuchsia_dir / "__action_home__123").mkdir()
+        (self._fuchsia_dir / ".vscode").mkdir()
+        (self._fuchsia_dir / "MODULE.bazel").write_text("stray")
+        self._generate()
+
+        self.assertTrue(external_marker.exists())
+        self.assertEqual(module_bazel.stat().st_mtime_ns, 1000)
+        self.assertEqual(module_bazel.read_text(), "initial")
+        self.assertTrue(os.path.islink(self._workspace_dir / ".vscode"))
+        self.assertTrue(
+            os.path.islink(self._workspace_dir / "__action_home__123")
+        )
+        self.assertTrue(os.path.islink(self._workspace_dir / "src"))
+        self.assertTrue(os.path.islink(bazel_bin_link))
+        self.assertFalse(os.path.lexists(stale_link))
+
+        # Removing a top-level checkout dir prunes only its symlink.
+        (self._fuchsia_dir / "__action_home__123").rmdir()
+        self._generate()
+        self.assertTrue(external_marker.exists())
+        self.assertEqual(module_bazel.stat().st_mtime_ns, 1000)
+        self.assertFalse(
+            os.path.lexists(self._workspace_dir / "__action_home__123")
+        )
+        self.assertTrue(os.path.islink(self._workspace_dir / ".vscode"))
+        self.assertTrue(os.path.islink(bazel_bin_link))
+
+        # A real manifest change still cleans workspace/ and externals and
+        # re-syncs top-level symlinks.
+        self._file_content = "updated"
+        self._generate()
+        self.assertFalse(external_marker.exists())
+        self.assertEqual(module_bazel.read_text(), "updated")
+        self.assertTrue(os.path.islink(self._workspace_dir / ".vscode"))
+        self.assertTrue(os.path.islink(self._workspace_dir / "src"))
 
 
 class RecordAbseilCppRepositoryTest(unittest.TestCase):

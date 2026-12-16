@@ -4,12 +4,15 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_board_input_bundle")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_prebuilt_board_input_bundle(
     name = "virtio",
     files = "@gn_targets//boards/emulation/virtio",
+    visibility = [
+        "//boards/arm64:__pkg__",
+        "//boards/qemu-arm64:__pkg__",
+        "//boards/x64:__pkg__",
+        "//build/images/guest:__pkg__",
+    ],
 )

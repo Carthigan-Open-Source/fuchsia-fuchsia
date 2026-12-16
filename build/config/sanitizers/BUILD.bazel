@@ -57,7 +57,6 @@ sanitizer_extra_options(
         "//src/graphics/lib/compute/surpass:__subpackages__",
         "//src/media/audio/drivers/intel-hda/controller:__subpackages__",
         "//src/media/codec/factory:__subpackages__",
-        "//third_party/alacritty/alacritty_terminal:__subpackages__",
         "//third_party/crashpad/src:__subpackages__",
         "//vendor:__subpackages__",
     ],

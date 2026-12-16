@@ -26,11 +26,18 @@ fbl::RefPtr<fs::Vnode> LookupAndOpen(Dir &dir, std::string_view name) {
 
 class VnodeCacheTest : public F2fsTest {
  protected:
-  VnodeCacheTest()
-      : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 0)),
-        dir_(root().CreateDir("dir")) {}
+  VnodeCacheTest() : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 0)) {}
 
-  Dir &dir() { return *dir_; }
+  // It creates the directory here, so that the test stops when the directory is not created.
+  void SetUp() override {
+    dir_ = root().CreateDir("dir");
+    ASSERT_TRUE(dir_);
+  }
+
+  Dir &dir() {
+    ZX_ASSERT(dir_);
+    return *dir_;
+  }
 
   uint32_t GetCachedVnodeCount() {
     uint32_t cached_vnode_count = 0;

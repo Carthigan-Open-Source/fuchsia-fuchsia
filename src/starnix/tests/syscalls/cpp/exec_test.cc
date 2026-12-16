@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/fsuid.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,6 +31,41 @@ std::string GetCredsBinaryPath() {
   return test_helper::GetTestResourcePath("print_uid_gid_exec_child");
 }
 
+std::string GetExecChildBinaryPath() {
+  return test_helper::GetTestResourcePath("exec_test_exec_child");
+}
+
+template <typename ExecFn>
+void RunExecChildAndVerifyReport(ExecFn&& do_exec, const std::string& expected_argv0) {
+  std::string binary = GetExecChildBinaryPath();
+  test_helper::ScopedPipe report_pipe;
+  ASSERT_TRUE(report_pipe.ReadSide().is_valid());
+  ASSERT_TRUE(report_pipe.WriteSide().is_valid());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    report_pipe.ReadSide().reset();
+    if (report_pipe.WriteSide().get() != kOutputFd) {
+      SAFE_SYSCALL(dup2(report_pipe.WriteSide().get(), kOutputFd));
+      report_pipe.WriteSide().reset();
+    }
+    char marker_env[] = "EXEC_TEST_MARKER=preserved";
+    char* const envp[] = {marker_env, nullptr};
+    do_exec(binary.c_str(), envp);
+    perror("exec");
+    _exit(EXIT_FAILURE);
+  });
+
+  report_pipe.WriteSide().reset();
+  std::string output;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(report_pipe.ReadSide().get(), &output));
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  const std::string expected =
+      "argc=1\nhas_argv0=1\nargv0=[" + expected_argv0 + "]\nargv_terminated=1\nmarker=preserved\n";
+  EXPECT_EQ(output, expected);
+}
+
 #if defined(__LP64__)
 using ElfEhdr = Elf64_Ehdr;
 using ElfPhdr = Elf64_Phdr;
@@ -50,7 +86,7 @@ constexpr uint16_t kElfMachine = EM_AARCH64;
 constexpr uint16_t kElfMachine = EM_RISCV;
 #endif
 
-test_helper::ScopedTempFD CreateTestElf(const std::vector<ElfPhdr> &phdrs) {
+test_helper::ScopedTempFD CreateTestElf(const std::vector<ElfPhdr>& phdrs) {
   ElfEhdr ehdr = {};
   ehdr.e_ident[EI_MAG0] = ELFMAG0;
   ehdr.e_ident[EI_MAG1] = ELFMAG1;
@@ -123,7 +159,7 @@ TEST(ExecTest, FsuidFsgidResetOnExec) {
     ASSERT_EQ(setfsuid(-1), 0);
     ASSERT_EQ(setfsgid(-1), 0);
 
-    char *const argv[] = {const_cast<char *>(creds_binary.c_str()), nullptr};
+    char* const argv[] = {const_cast<char*>(creds_binary.c_str()), nullptr};
     execve(creds_binary.c_str(), argv, nullptr);
     perror("execve");
     _exit(EXIT_FAILURE);
@@ -132,7 +168,7 @@ TEST(ExecTest, FsuidFsgidResetOnExec) {
   ASSERT_TRUE(helper.WaitForChildren());
 
   SAFE_SYSCALL(lseek(fd.get(), 0, SEEK_SET));
-  FILE *fp = fdopen(fd.get(), "r");
+  FILE* fp = fdopen(fd.get(), "r");
   ASSERT_NE(fp, nullptr);
   (void)fd.release();
 
@@ -162,8 +198,8 @@ TEST(ExecTest, ElfWithNoProgramHeaders) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    char *const argv[] = {const_cast<char *>(temp_file.name().c_str()), nullptr};
-    char *const envp[] = {nullptr};
+    char* const argv[] = {const_cast<char*>(temp_file.name().c_str()), nullptr};
+    char* const envp[] = {nullptr};
     EXPECT_THAT(execve(temp_file.name().c_str(), argv, envp), SyscallFailsWithErrno(ENOEXEC));
   });
   EXPECT_TRUE(helper.WaitForChildren());
@@ -180,8 +216,8 @@ TEST(ExecTest, ElfWithNoLoadSegments) {
   test_helper::ForkHelper helper;
   helper.ExpectSignal(SIGSEGV);
   helper.RunInForkedProcess([&] {
-    char *const argv[] = {const_cast<char *>(temp_file.name().c_str()), nullptr};
-    char *const envp[] = {nullptr};
+    char* const argv[] = {const_cast<char*>(temp_file.name().c_str()), nullptr};
+    char* const envp[] = {nullptr};
     execve(temp_file.name().c_str(), argv, envp);
     ADD_FAILURE() << "execve unexpectedly returned: " << strerror(errno);
   });
@@ -204,10 +240,56 @@ TEST(ExecTest, ElfWithUnalignedLoadOffset) {
   test_helper::ForkHelper helper;
   helper.ExpectSignal(SIGSEGV);
   helper.RunInForkedProcess([&] {
-    char *const argv[] = {const_cast<char *>(temp_file.name().c_str()), nullptr};
-    char *const envp[] = {nullptr};
+    char* const argv[] = {const_cast<char*>(temp_file.name().c_str()), nullptr};
+    char* const envp[] = {nullptr};
     execve(temp_file.name().c_str(), argv, envp);
     ADD_FAILURE() << "execve unexpectedly returned: " << strerror(errno);
   });
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(ExecTest, NonEmptyArgv0Preserved) {
+  RunExecChildAndVerifyReport(
+      [](const char* path, char* const* envp) {
+        char arg0[] = "hello_arg0";
+        char* const argv[] = {arg0, nullptr};
+        syscall(SYS_execve, path, argv, envp);
+      },
+      "hello_arg0");
+}
+
+TEST(ExecTest, ExecveNullArgvInjectsEmptyArgv0) {
+  RunExecChildAndVerifyReport(
+      [](const char* path, char* const* envp) {
+        char* const* null_argv = nullptr;
+        syscall(SYS_execve, path, null_argv, envp);
+      },
+      "");
+}
+
+TEST(ExecTest, ExecveEmptyArgvInjectsEmptyArgv0) {
+  RunExecChildAndVerifyReport(
+      [](const char* path, char* const* envp) {
+        char* const empty_argv[] = {nullptr};
+        syscall(SYS_execve, path, empty_argv, envp);
+      },
+      "");
+}
+
+TEST(ExecTest, ExecveatNullArgvInjectsEmptyArgv0) {
+  RunExecChildAndVerifyReport(
+      [](const char* path, char* const* envp) {
+        char* const* null_argv = nullptr;
+        syscall(SYS_execveat, AT_FDCWD, path, null_argv, envp, 0);
+      },
+      "");
+}
+
+TEST(ExecTest, ExecveatEmptyArgvInjectsEmptyArgv0) {
+  RunExecChildAndVerifyReport(
+      [](const char* path, char* const* envp) {
+        char* const empty_argv[] = {nullptr};
+        syscall(SYS_execveat, AT_FDCWD, path, empty_argv, envp, 0);
+      },
+      "");
 }

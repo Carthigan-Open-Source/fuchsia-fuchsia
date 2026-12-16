@@ -11,10 +11,7 @@ load(
     "fuchsia_partitions_configuration",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_partition(
     name = "zircon_a",
@@ -100,5 +97,11 @@ fuchsia_partitions_configuration(
         ":vbmeta_r",
         ":fvm",
         ":fxfs",
+    ],
+    visibility = [
+        "//boards/emac:__pkg__",
+        "//boards/vim3:__pkg__",
+        "//build/bazel/assembly/partitions_configurations:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
 )

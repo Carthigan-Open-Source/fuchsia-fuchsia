@@ -78,6 +78,61 @@ std::ostream& fidl::ostream::Formatter<::test_bits::EmptyBits>::Format(std::ostr
   os << ")";
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_bits::StrictUint8Bits>::Format(std::ostream& os, const ::test_bits::StrictUint8Bits& value) {
+  os << "test_bits::StrictUint8Bits";
+  os << "(";
+  bool first = true;
+  if (value & ::test_bits::StrictUint8Bits::kFirst) {
+    if (!first) os << "|";
+    first = false;
+    os << "kFirst";
+  }
+  if (value & ::test_bits::StrictUint8Bits::kLast) {
+    if (!first) os << "|";
+    first = false;
+    os << "kLast";
+  }
+  os << ")";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_bits::FlexibleUint8Bits>::Format(std::ostream& os, const ::test_bits::FlexibleUint8Bits& value) {
+  os << "test_bits::FlexibleUint8Bits";
+  os << "(";
+  bool first = true;
+  if (value & ::test_bits::FlexibleUint8Bits::kFirst) {
+    if (!first) os << "|";
+    first = false;
+    os << "kFirst";
+  }
+  if (value & ::test_bits::FlexibleUint8Bits::kLast) {
+    if (!first) os << "|";
+    first = false;
+    os << "kLast";
+  }
+  if (value.has_unknown_bits()) {
+    if (!first) os << "|";
+    os << static_cast<int>(static_cast<uint8_t>(value.unknown_bits()));
+  }
+  os << ")";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_bits::StrictUint16Bits>::Format(std::ostream& os, const ::test_bits::StrictUint16Bits& value) {
+  os << "test_bits::StrictUint16Bits";
+  os << "(";
+  bool first = true;
+  if (value & ::test_bits::StrictUint16Bits::kFirst) {
+    if (!first) os << "|";
+    first = false;
+    os << "kFirst";
+  }
+  if (value & ::test_bits::StrictUint16Bits::kLast) {
+    if (!first) os << "|";
+    first = false;
+    os << "kLast";
+  }
+  os << ")";
+  return os;
+}
 
 namespace test_bits {
 
@@ -95,6 +150,18 @@ std::ostream& operator<<(std::ostream& os, const ::test_bits::FlexibleBits& valu
 
 std::ostream& operator<<(std::ostream& os, const ::test_bits::EmptyBits& value) {
   return fidl::ostream::Formatter<::test_bits::EmptyBits>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_bits::StrictUint8Bits& value) {
+  return fidl::ostream::Formatter<::test_bits::StrictUint8Bits>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_bits::FlexibleUint8Bits& value) {
+  return fidl::ostream::Formatter<::test_bits::FlexibleUint8Bits>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_bits::StrictUint16Bits& value) {
+  return fidl::ostream::Formatter<::test_bits::StrictUint16Bits>::Format(os, value);
 }
 
 #pragma clang diagnostic pop

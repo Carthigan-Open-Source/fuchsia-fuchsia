@@ -49,6 +49,7 @@ rustc_library("starnix_sync") {
     "src/port_event.rs",
     "src/rcu_lock.rs",
     "src/rw_seq_lock.rs",
+    "src/stack_cleaner.rs",
     "src/thread_affinity.rs",
   ]
   if (starnix_sync_detect_lock_dep_cycles) {
@@ -77,7 +78,9 @@ rustc_library("starnix_sync") {
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fuchsia-rcu",
     "//src/lib/fuchsia-rcu-collections",
+    "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
+    "//src/starnix/lib/atomic_bitflags",
     "//src/starnix/lib/starnix_stack",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:scopeguard",
@@ -100,6 +103,7 @@ rustc_test("starnix_sync_lib_test") {
     "src/port_event.rs",
     "src/rcu_lock.rs",
     "src/rw_seq_lock.rs",
+    "src/stack_cleaner.rs",
     "src/thread_affinity.rs",
   ]
   features = [ "detect_lock_dep_cycles" ]
@@ -118,6 +122,7 @@ rustc_test("starnix_sync_lib_test") {
     "//src/lib/fuchsia-rcu-collections",
     "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
+    "//src/starnix/lib/atomic_bitflags",
     "//src/starnix/lib/starnix_stack",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:scopeguard",

@@ -310,6 +310,7 @@ group("non_hermetic_deps") {
     "//src/developer/ffx/plugins/target/package/explore/tests:*",
     "//src/developer/ffx/tests/target:*",
     "//src/devices/pci/drivers/pci/test/e2e/*",
+    "//src/firmware/phys/*",
     "//src/lib/elfldltl/test/*",
     "//src/memory/tools/dupefinder/tests/e2e/:*",
     "//src/security/lib/scrutiny/collector/*",
@@ -416,6 +417,7 @@ group("non_hermetic_deps") {
 
   # Products which use Bazel-based assembly have non-hermetic outputs
   visibility += [
+    "//products/gce_static_loader:*",
     "//products/microfuchsia:*",
     "//products/minimal:*",
     "//products/terminal:*",
@@ -552,6 +554,7 @@ group("deprecated_zx_wrapper_allowlist") {
     "//src/firmware/lib/abr:*",
     "//src/firmware/lib/zbi:*",
     "//src/firmware/lib/zircon_boot:*",
+    "//src/firmware/phys/lib/boot-shim:*",
     "//src/lib/cmdline:*",
     "//src/lib/elfldltl:*",
     "//src/lib/llvm-profdata:*",
@@ -577,7 +580,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//zircon/kernel/lib/boot-options:*",
     "//zircon/kernel/lib/efi:*",
     "//zircon/kernel/lib/special-sections:*",
-    "//zircon/kernel/phys/lib/boot-shim:*",
     "//zircon/kernel/phys/lib/memalloc:*",
     "//zircon/system/ulib/affine:*",
     "//zircon/system/ulib/bitmap:*",
@@ -619,7 +621,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//zircon/system/ulib/sysconfig-client:*",
     "//zircon/system/ulib/sysmem-version:*",
     "//zircon/system/ulib/task-utils:*",
-    "//zircon/system/ulib/test-exceptions:*",
     "//zircon/system/ulib/test-utils:*",
     "//zircon/system/ulib/thread-safe-deleter:*",
     "//zircon/system/ulib/trace:*",

@@ -8,5 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 current_variant_packaging_info(
     name = "current_variant_packaging_info",
-    visibility = ["//build/bazel/rules:__subpackages__"],
+    visibility = [
+        "//build/bazel/rules:__subpackages__",
+        "//build/vx:__subpackages__",
+    ],
 )

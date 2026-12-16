@@ -154,9 +154,11 @@ This document defines the canonical concepts and relationships used across
     inline in `scripts/fx`).
 -   **Metrics Engine (`metrics.py`)**: Reads and validates analytics config
     with Python's standard library (requiring no `jq`), emits opt-in notices,
-    tracks `FUCHSIA_METRICS_CALL_STACK`, and spawns detached background
-    reporting for command start, finish, build, test, and custom events
-    (invoked directly from `tools/devshell/build`, `tools/devshell/test`, and
+    tracks `FUCHSIA_METRICS_CALL_STACK`, suppresses reporting in hermetic tests
+    when `.fx/metrics.mock` (or legacy `tools/devshell/lib/metrics.sh.mock_side_effects`)
+    is present, and spawns detached background reporting for command start,
+    finish, build, test, and custom events (invoked directly from
+    `tools/devshell/build`, `tools/devshell/test`, and
     `tools/devshell/lib/metrics_custom_report.sh` via `_fx-metrics-run`).
 -   **Helpdoc Generator (`tools/devshell/helpdoc` / `helpdoc.py`)**: Generates
     categorized Markdown pages, `_toc.yaml` trees, optional `.tar.gz` archives,

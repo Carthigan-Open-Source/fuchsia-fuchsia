@@ -394,8 +394,8 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_ui_composition::Flatland> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override;
 
-  // Called just before the FIDL client receives the event of the same name, indicating that this
-  // Flatland instance should allow a |additional_present_credits| calls to Present().
+  // Called just before the FIDL client receives the event of the same name, granting
+  // `additional_present_credits` calls to `Present()` unless the session skips present credits.
   void OnNextFrameBegin(uint32_t additional_present_credits,
                         FuturePresentationInfos presentation_infos);
 
@@ -918,8 +918,9 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
     // Send `OnFramePresented` FIDL event to client.
     void SendOnFramePresented(fuchsia_scenic_scheduling::FramePresentedInfo info);
 
-    // Send `OnNextFrameBegin` FIDL event to client.
-    void SendOnNextFrameBegin(uint32_t additional_present_credits,
+    // Send `OnNextFrameBegin` FIDL event to client. `additional_present_credits` is omitted from
+    // the event table when `std::nullopt` (for sessions configured with `skips_present_credits`).
+    void SendOnNextFrameBegin(std::optional<uint32_t> additional_present_credits,
                               FuturePresentationInfos presentation_infos);
 
     void CloseConnection(fuchsia_ui_composition::FlatlandError error);

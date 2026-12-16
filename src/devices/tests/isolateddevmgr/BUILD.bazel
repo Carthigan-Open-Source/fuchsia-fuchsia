@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+load("//src/storage/fshost/testing:defs.bzl", "TEST_FSHOST_COMPONENTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "isolateddevmgr-test-driver-dml",
+    testonly = True,
+    dml = "meta/isolateddevmgr-test-driver.dml",
+    driver_name = "isolateddevmgr-test-driver",
+)
+
+driver_bind_bytecode(
+    name = "metadata-test-bind",
+    testonly = True,
+    dml = ":isolateddevmgr-test-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fidl_library(
+    name = "fuchsia.device.manager.test",
+    testonly = True,
+    srcs = ["metadata.test.fidl"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "isolateddevmgr-test-driver-driver",
+    testonly = True,
+    srcs = ["test-driver.cc"],
+    output_name = "isolateddevmgr-test-driver",
+    deps = [
+        ":fuchsia.device.manager.test_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "isolateddevmgr-test-driver",
+    testonly = True,
+    component_name = "isolateddevmgr-test-driver",
+    dml = ":isolateddevmgr-test-driver-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":isolateddevmgr-test-driver-driver",
+        ":metadata-test-bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "isolateddevmgr",
+    srcs = ["test.cc"],
+    gn_output_name = "isolateddevmgr-test",
+    deps = [
+        ":fuchsia.device.manager.test_cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/board/drivers/integration-test:fuchsia.board.test_cpp",
+        "//src/devices/testing/driver-integration-test-shim",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "isolateddevmgr-component",
+    binary = ":isolateddevmgr",
+    component_name = "isolateddevmgr",
+)
+
+fx_package(
+    name = "isolateddevmgr-test",
+    package_name = "isolateddevmgr",
+    testonly = True,
+    components = [
+        ":isolateddevmgr-test-driver",
+        "//src/devices/board/drivers/integration-test",
+        "//src/devices/bus/drivers/platform",
+    ] + DRIVER_TEST_REALM_COMPONENTS + TEST_FSHOST_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":isolateddevmgr-component"],
+)
+
+fx_test(
+    name = "isolateddevmgr-bazel-test",
+    package = ":isolateddevmgr-test",
+)

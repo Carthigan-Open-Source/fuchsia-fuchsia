@@ -4,6 +4,7 @@
 
 use anyhow::{Result, format_err};
 use flex_fuchsia_sys2 as fsys;
+use futures::future::BoxFuture;
 use moniker::{ExtendedMoniker, Moniker};
 use prettytable::format::consts::FORMAT_CLEAN;
 use prettytable::{Table, row};
@@ -155,25 +156,58 @@ impl TryFrom<fsys::RouteOutcome> for RouteOutcome {
     }
 }
 
-/// Call `RouteValidator/Route` with `moniker` and `targets`.
+/// Call `RouteValidator/RouteCapabilities` with `moniker` and `targets`.
+///
+/// `route_validator_factory` is called to connect to `RouteValidator`. If the target doesn't
+/// support `RouteValidator/RouteCapabilities` (e.g. because it's running an older version of
+/// Fuchsia), it's called again to reconnect and fall back to `RouteValidator/Route`.
 pub async fn route(
-    route_validator: &fsys::RouteValidatorProxy,
+    route_validator_factory: impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>>,
     moniker: Moniker,
     targets: Vec<fsys::RouteTarget>,
 ) -> Result<Vec<RouteReport>> {
-    let reports = match route_validator.route(moniker.as_ref(), &targets).await? {
-        Ok(reports) => reports,
-        Err(e) => {
-            return Err(format_err!(
-                "Component manager returned an unexpected error during routing: {:?}\n\
-                 The state of the component instance may have changed.\n\
-                 Please report this to the Component Framework team.",
-                e
-            ));
+    let route_validator = route_validator_factory().await?;
+    let reports = match route_validator.route_capabilities(moniker.as_ref(), &targets).await {
+        Ok(Ok(iterator)) => drain_route_report_iterator(iterator.into_proxy()).await?,
+        Ok(Err(e)) => return Err(unexpected_routing_error(e)),
+        Err(e) if e.is_closed() => {
+            // Component manager closes the connection when it receives a request for a method it
+            // doesn't support. Reconnect and fall back to the legacy method, which returns all the
+            // reports in a single message.
+            let route_validator = route_validator_factory().await?;
+            route_validator
+                .route(moniker.as_ref(), &targets)
+                .await?
+                .map_err(unexpected_routing_error)?
         }
+        Err(e) => return Err(e.into()),
     };
 
     reports.into_iter().map(|r| r.try_into()).collect()
+}
+
+fn unexpected_routing_error(e: fsys::RouteValidatorError) -> anyhow::Error {
+    format_err!(
+        "Component manager returned an unexpected error during routing: {:?}\n\
+         The state of the component instance may have changed.\n\
+         Please report this to the Component Framework team.",
+        e
+    )
+}
+
+/// Returns all the reports provided by `iterator`.
+pub(crate) async fn drain_route_report_iterator(
+    iterator: fsys::RouteReportIteratorProxy,
+) -> Result<Vec<fsys::RouteReport>, fidl::Error> {
+    let mut reports = vec![];
+    loop {
+        let mut batch = iterator.next().await?;
+        if batch.is_empty() {
+            break;
+        }
+        reports.append(&mut batch);
+    }
+    Ok(reports)
 }
 
 /// Construct a table of routes from the given route reports.
@@ -270,11 +304,13 @@ fn add_report(report: RouteReport, table: &mut Table) {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_utils::route_validator_factory;
     use assert_matches::assert_matches;
     use fidl::endpoints;
     use fuchsia_async as fasync;
     use futures::TryStreamExt;
 
+    /// Serves a `RouteValidator` connection that expects a single `RouteCapabilities` request.
     fn route_validator(
         expected_moniker: &'static str,
         expected_targets: Vec<fsys::RouteTarget>,
@@ -284,9 +320,62 @@ mod test {
             endpoints::create_proxy_and_stream::<fsys::RouteValidatorMarker>();
         fasync::Task::local(async move {
             match stream.try_next().await.unwrap().unwrap() {
-                fsys::RouteValidatorRequest::Validate { .. } => {
-                    panic!("unexpected Validate request");
+                fsys::RouteValidatorRequest::RouteCapabilities { moniker, targets, responder } => {
+                    assert_eq!(
+                        Moniker::parse_str(expected_moniker).unwrap(),
+                        Moniker::parse_str(&moniker).unwrap()
+                    );
+                    assert_eq!(expected_targets, targets);
+                    let (client, mut iterator_stream) =
+                        endpoints::create_request_stream::<fsys::RouteReportIteratorMarker>();
+                    responder.send(Ok(client)).unwrap();
+                    if !reports.is_empty() {
+                        let fsys::RouteReportIteratorRequest::Next { responder } =
+                            iterator_stream.try_next().await.unwrap().unwrap();
+                        responder.send(&reports).unwrap();
+                    }
+                    let fsys::RouteReportIteratorRequest::Next { responder } =
+                        iterator_stream.try_next().await.unwrap().unwrap();
+                    responder.send(&[]).unwrap();
                 }
+                r => {
+                    panic!("unexpected RouteValidator request: {:?}", r);
+                }
+            }
+        })
+        .detach();
+        route_validator
+    }
+
+    /// Serves a `RouteValidator` connection that is closed when it receives `RouteCapabilities`,
+    /// as it would be by a component manager that doesn't support that method.
+    fn route_validator_without_route_capabilities() -> fsys::RouteValidatorProxy {
+        let (route_validator, mut stream) =
+            endpoints::create_proxy_and_stream::<fsys::RouteValidatorMarker>();
+        fasync::Task::local(async move {
+            match stream.try_next().await.unwrap().unwrap() {
+                fsys::RouteValidatorRequest::RouteCapabilities { .. } => {
+                    // Dropping the request and the stream closes the connection.
+                }
+                r => {
+                    panic!("unexpected RouteValidator request: {:?}", r);
+                }
+            }
+        })
+        .detach();
+        route_validator
+    }
+
+    /// Serves a `RouteValidator` connection that expects a single `Route` request.
+    fn legacy_route_validator(
+        expected_moniker: &'static str,
+        expected_targets: Vec<fsys::RouteTarget>,
+        reports: Vec<fsys::RouteReport>,
+    ) -> fsys::RouteValidatorProxy {
+        let (route_validator, mut stream) =
+            endpoints::create_proxy_and_stream::<fsys::RouteValidatorMarker>();
+        fasync::Task::local(async move {
+            match stream.try_next().await.unwrap().unwrap() {
                 fsys::RouteValidatorRequest::Route { moniker, targets, responder } => {
                     assert_eq!(
                         Moniker::parse_str(expected_moniker).unwrap(),
@@ -294,6 +383,9 @@ mod test {
                     );
                     assert_eq!(expected_targets, targets);
                     responder.send(Ok(&reports)).unwrap();
+                }
+                r => {
+                    panic!("unexpected RouteValidator request: {:?}", r);
                 }
             }
         })
@@ -321,8 +413,13 @@ mod test {
             }],
         );
 
-        let mut reports =
-            route(&validator, Moniker::parse_str("./test").unwrap(), targets).await.unwrap();
+        let mut reports = route(
+            route_validator_factory(vec![validator]),
+            Moniker::parse_str("./test").unwrap(),
+            targets,
+        )
+        .await
+        .unwrap();
         assert_eq!(reports.len(), 1);
 
         let report = reports.remove(0);
@@ -386,8 +483,13 @@ mod test {
             ],
         );
 
-        let mut reports =
-            route(&validator, Moniker::parse_str("./test").unwrap(), targets).await.unwrap();
+        let mut reports = route(
+            route_validator_factory(vec![validator]),
+            Moniker::parse_str("./test").unwrap(),
+            targets,
+        )
+        .await
+        .unwrap();
         assert_eq!(reports.len(), 2);
 
         let report = reports.remove(0);
@@ -443,8 +545,13 @@ mod test {
     async fn test_no_routes() {
         let validator = route_validator("/test", vec![], vec![]);
 
-        let reports =
-            route(&validator, Moniker::parse_str("./test").unwrap(), vec![]).await.unwrap();
+        let reports = route(
+            route_validator_factory(vec![validator]),
+            Moniker::parse_str("./test").unwrap(),
+            vec![],
+        )
+        .await
+        .unwrap();
         assert!(reports.is_empty());
     }
 
@@ -459,8 +566,52 @@ mod test {
             ],
         );
 
-        let result = route(&validator, Moniker::parse_str("./test").unwrap(), vec![]).await;
+        let result = route(
+            route_validator_factory(vec![validator]),
+            Moniker::parse_str("./test").unwrap(),
+            vec![],
+        )
+        .await;
         assert_matches!(result, Err(_));
+    }
+
+    #[fuchsia::test]
+    async fn test_fallback_to_route() {
+        let targets =
+            vec![fsys::RouteTarget { decl_type: fsys::DeclType::Use, name: "fuchsia.foo".into() }];
+        let factory = route_validator_factory(vec![
+            route_validator_without_route_capabilities(),
+            legacy_route_validator(
+                "/test",
+                targets.clone(),
+                vec![fsys::RouteReport {
+                    capability: Some("fuchsia.foo.bar".into()),
+                    decl_type: Some(fsys::DeclType::Use),
+                    source_moniker: Some("/test/src".into()),
+                    error: None,
+                    outcome: Some(fsys::RouteOutcome::Success),
+                    ..Default::default()
+                }],
+            ),
+        ]);
+
+        let mut reports =
+            route(factory, Moniker::parse_str("./test").unwrap(), targets).await.unwrap();
+        assert_eq!(reports.len(), 1);
+
+        let report = reports.remove(0);
+        assert_matches!(
+            report,
+            RouteReport {
+                capability,
+                decl_type: DeclType::Use,
+                error_summary: None,
+                source_moniker: Some(m),
+                service_instances: None,
+                dictionary_entries: None,
+                outcome: RouteOutcome::Success,
+            } if capability == "fuchsia.foo.bar" && m == "/test/src"
+        );
     }
 
     #[test]

@@ -40,6 +40,10 @@ rustc_library("lib") {
   crate_name = "traceable_error"
   edition = "2024"
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/developer/ffx/*",
+  ]
   with_unit_tests = true
   deps = [ "//third_party/rust_crates:anyhow" ]
 }

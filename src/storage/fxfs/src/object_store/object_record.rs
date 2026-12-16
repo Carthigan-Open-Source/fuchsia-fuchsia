@@ -179,6 +179,11 @@ impl ObjectKeyData {
     pub fn project_usage(project_id: ProjectId) -> Self {
         Self::Project { project_id, property: ProjectProperty::Usage }
     }
+
+    /// Creates an ObjectKeyData for a per-user or per-group usage entry.
+    pub fn posix_owner_usage(owner: PosixOwner) -> Self {
+        Self::PosixOwner { owner }
+    }
 }
 
 #[derive(
@@ -396,7 +401,7 @@ impl ObjectKey {
 
     /// Creates an ObjectKey for a per-user or per-group usage entry.
     pub fn posix_owner_usage(object_id: u64, owner: PosixOwner) -> Self {
-        Self { object_id, data: ObjectKeyData::PosixOwner { owner } }
+        Self { object_id, data: ObjectKeyData::posix_owner_usage(owner) }
     }
 
     pub fn extended_attribute(object_id: u64, name: Vec<u8>) -> Self {

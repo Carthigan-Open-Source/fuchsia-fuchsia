@@ -1291,7 +1291,7 @@ magma_status_t MsdIntelDevice::MsdGetIcdList(std::vector<msd::MsdIcdInfo>* icd_i
 
   for (uint32_t i = 0; i < std::size(kSuffixes); i++) {
     icd_info[i].component_url = fbl::StringPrintf(
-        "fuchsia-pkg://fuchsia.com/libvulkan_intel_gen%s#meta/vulkan.cm", kSuffixes[i]);
+        "fuchsia-pkg://fuchsia.com/vulkan_intel%s#meta/vulkan_intel.cm", kSuffixes[i]);
     icd_info[i].support_flags = msd::ICD_SUPPORT_FLAG_VULKAN;
   }
 

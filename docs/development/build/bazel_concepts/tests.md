@@ -748,11 +748,10 @@ When Bazel tests are exported to the GN build:
 1. **Aspect Collection on Build**: Building `//build/bazel/host_tests` or
    `//build/bazel/target_tests` runs the
    `//build/bazel/debug_symbols:aspects.bzl%generate_manifest` aspect across
-   every member of the expanded `test_suite()` targets listed in
-   `extra_bazel_targets_file`.
+   every test target listed in `extra_bazel_targets_file`.
 
 2. **Per-Action Debug Manifests**: `bazel_ninja_delayed_actions.py` calls
-   `compute_debug_symbols_by_owner()` to attribute those expanded test suite
+   `compute_debug_symbols_by_owner()` to attribute those test target
    manifests back to their owning Ninja action, writing
    `obj/build/bazel/host_tests/host_tests.debug_symbols.json` and
    `obj/build/bazel/target_tests/target_tests.debug_symbols.json`.

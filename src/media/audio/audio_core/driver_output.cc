@@ -124,6 +124,13 @@ zx_status_t DriverOutput::Init() {
   return res;
 }
 
+void DriverOutput::Cleanup() {
+  TRACE_DURATION("audio", "DriverOutput::Cleanup");
+  audible_countdown_.Cancel();
+  ultrasonic_countdown_.Cancel();
+  AudioOutput::Cleanup();
+}
+
 void DriverOutput::OnWakeup() {
   TRACE_DURATION("audio", "DriverOutput::OnWakeup");
   // If we are not in the FormatsUnknown state, then we have already started the
@@ -675,11 +682,20 @@ void DriverOutput::OnDriverStartComplete() {
   }
   state_ = State::Started;
 
-  // Once we are Started, begin the device-startup idle countdown
-  if (IdlePolicy::startup_idle_countdown_duration().has_value() &&
-      !IdlePolicy::kDisableIdlePolicy) {
-    StartCountdownToDisableAudible(*IdlePolicy::startup_idle_countdown_duration());
-    StartCountdownToDisableUltrasonic(*IdlePolicy::startup_idle_countdown_duration());
+  // Once we are Started, begin the device-startup idle countdown. Arm both countdowns directly
+  // here (on the mix thread) rather than posting via StartCountdownToDisable*, because
+  // ActivateSelf() above has already exposed this device to the FIDL thread and an Enable*() task
+  // posted in response could otherwise run before a posted startup arm.
+  if (const auto startup_countdown = IdlePolicy::startup_idle_countdown_duration();
+      startup_countdown.has_value() && !IdlePolicy::kDisableIdlePolicy) {
+    if (!is_shutting_down() && *startup_countdown >= zx::sec(0)) {
+      if (supports_audible_) {
+        ArmCountdownToDisableAudible(*startup_countdown);
+      }
+      if (supports_ultrasonic_) {
+        ArmCountdownToDisableUltrasonic(*startup_countdown);
+      }
+    }
   } else {
     if constexpr (kLogIdleTimers) {
       FX_LOGS(INFO) << __FUNCTION__ << " not starting idle countdowns (idle policy disabled)";
@@ -763,7 +779,9 @@ zx_status_t DriverOutput::EnableUltrasonic() {
   return status;
 }
 
-// Called from the FIDL thread, but posts the countdown task to the device's mix thread
+// Called from the FIDL thread, so post to the device's mix thread before touching
+// `audible_countdown_` to preserve single-threaded `async::TaskBase` access and serialize with
+// `Cleanup()`.
 zx_status_t DriverOutput::StartCountdownToDisableAudible(zx::duration countdown) {
   if (is_shutting_down()) {
     return ZX_ERR_BAD_STATE;
@@ -774,24 +792,22 @@ zx_status_t DriverOutput::StartCountdownToDisableAudible(zx::duration countdown)
   } else if (!supports_audible_) {
     status = ZX_ERR_INTERNAL;
   } else {
-    // |ZX_OK| (successfully inserted, 0); |ZX_ERR_BAD_STATE| (dispatcher shutting down, -20)
-    // |ZX_ERR_NOT_SUPPORTED| (by dispatcher, -2); |ZX_ERR_ALREADY_EXISTS| (already pending, -25)
-    status = audible_countdown_.PostDelayed(mix_domain().dispatcher(), countdown);
+    mix_domain().PostTask([self = shared_from_this(), countdown] {
+      auto* driver_output = static_cast<DriverOutput*>(self.get());
+      if (driver_output->is_shutting_down()) {
+        return;
+      }
+      OBTAIN_EXECUTION_DOMAIN_TOKEN(token, &driver_output->mix_domain());
+      driver_output->ArmCountdownToDisableAudible(countdown);
+    });
   }
 
-  if constexpr (kLogIdleTimers) {
-    if (status == ZX_OK) {
-      FX_LOGS(INFO) << "DriverOutput(" << this << ")::" << __func__ << "("
-                    << countdown.get() / ZX_MSEC(1) << " ms)";
-    } else {
-      FX_PLOGS(WARNING, status) << "DriverOutput(" << this << ")::" << __func__ << "("
-                                << countdown.get() / ZX_MSEC(1) << " ms)";
-    }
-  }
   return status;
 }
 
-// Called from the FIDL thread, but posts the countdown task to the device's mix thread
+// Called from the FIDL thread, so post to the device's mix thread before touching
+// `ultrasonic_countdown_` to preserve single-threaded `async::TaskBase` access and serialize with
+// `Cleanup()`.
 zx_status_t DriverOutput::StartCountdownToDisableUltrasonic(zx::duration countdown) {
   if (is_shutting_down()) {
     return ZX_ERR_BAD_STATE;
@@ -802,19 +818,51 @@ zx_status_t DriverOutput::StartCountdownToDisableUltrasonic(zx::duration countdo
   } else if (countdown < zx::sec(0)) {
     status = ZX_ERR_INVALID_ARGS;
   } else {
-    status = ultrasonic_countdown_.PostDelayed(mix_domain().dispatcher(), countdown);
+    mix_domain().PostTask([self = shared_from_this(), countdown] {
+      auto* driver_output = static_cast<DriverOutput*>(self.get());
+      if (driver_output->is_shutting_down()) {
+        return;
+      }
+      OBTAIN_EXECUTION_DOMAIN_TOKEN(token, &driver_output->mix_domain());
+      driver_output->ArmCountdownToDisableUltrasonic(countdown);
+    });
   }
 
+  return status;
+}
+
+// Must be called from this device's Mix thread.
+void DriverOutput::ArmCountdownToDisableAudible(zx::duration countdown) {
+  // |ZX_OK| (successfully inserted, 0); |ZX_ERR_BAD_STATE| (dispatcher shutting down, -20)
+  // |ZX_ERR_NOT_SUPPORTED| (by dispatcher, -2); |ZX_ERR_ALREADY_EXISTS| (already pending, -26)
+  zx_status_t post_status = audible_countdown_.PostDelayed(mix_domain().dispatcher(), countdown);
   if constexpr (kLogIdleTimers) {
-    if (status == ZX_OK) {
-      FX_LOGS(INFO) << "DriverOutput(" << this << ")::" << __func__ << "("
+    if (post_status == ZX_OK) {
+      FX_LOGS(INFO) << "DriverOutput(" << this << ")::StartCountdownToDisableAudible("
                     << countdown.get() / ZX_MSEC(1) << " ms)";
     } else {
-      FX_PLOGS(WARNING, status) << "DriverOutput(" << this << ")::" << __func__ << "("
-                                << countdown.get() / ZX_MSEC(1) << " ms)";
+      FX_PLOGS(WARNING, post_status)
+          << "DriverOutput(" << this << ")::StartCountdownToDisableAudible("
+          << countdown.get() / ZX_MSEC(1) << " ms)";
     }
   }
-  return status;
+}
+
+// Must be called from this device's Mix thread.
+void DriverOutput::ArmCountdownToDisableUltrasonic(zx::duration countdown) {
+  // |ZX_OK| (successfully inserted, 0); |ZX_ERR_BAD_STATE| (dispatcher shutting down, -20)
+  // |ZX_ERR_NOT_SUPPORTED| (by dispatcher, -2); |ZX_ERR_ALREADY_EXISTS| (already pending, -26)
+  zx_status_t post_status = ultrasonic_countdown_.PostDelayed(mix_domain().dispatcher(), countdown);
+  if constexpr (kLogIdleTimers) {
+    if (post_status == ZX_OK) {
+      FX_LOGS(INFO) << "DriverOutput(" << this << ")::StartCountdownToDisableUltrasonic("
+                    << countdown.get() / ZX_MSEC(1) << " ms)";
+    } else {
+      FX_PLOGS(WARNING, post_status)
+          << "DriverOutput(" << this << ")::StartCountdownToDisableUltrasonic("
+          << countdown.get() / ZX_MSEC(1) << " ms)";
+    }
+  }
 }
 
 // Must be called from the same thread that posts the task (device's Mix thread)
@@ -857,6 +905,9 @@ zx_status_t DriverOutput::CancelCountdownUltrasonic() {
 
 // Must be called from the same thread that posts the task (device's Mix thread)
 void DriverOutput::CountdownExpiredAudible() {
+  if (is_shutting_down()) {
+    return;
+  }
   if constexpr (kLogIdleTimers) {
     FX_LOGS(INFO) << "DriverOutput(" << this << ")::" << __FUNCTION__;
   }
@@ -869,6 +920,9 @@ void DriverOutput::CountdownExpiredAudible() {
 
 // Called from this device's Mix thread
 void DriverOutput::CountdownExpiredUltrasonic() {
+  if (is_shutting_down()) {
+    return;
+  }
   if constexpr (kLogIdleTimers) {
     FX_LOGS(INFO) << "DriverOutput(" << this << ")::" << __FUNCTION__;
   }

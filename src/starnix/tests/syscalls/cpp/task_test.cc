@@ -507,6 +507,35 @@ TEST(Task, CloneParentInheritsExitSignal) {
   ASSERT_TRUE(grandparent_helper.WaitForChildren());
 }
 
+TEST(Task, Clone3FaultingTidPointersIgnored) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    for (uint64_t flags : {
+             static_cast<uint64_t>(CLONE_PARENT_SETTID),
+             static_cast<uint64_t>(CLONE_CHILD_SETTID),
+             static_cast<uint64_t>(CLONE_PARENT_SETTID | CLONE_CHILD_SETTID),
+         }) {
+      struct clone_args ca = {};
+      ca.flags = flags;
+      ca.exit_signal = SIGCHLD;
+      ca.parent_tid = (flags & CLONE_PARENT_SETTID) ? 1 : 0;
+      ca.child_tid = (flags & CLONE_CHILD_SETTID) ? 1 : 0;
+
+      pid_t child = ForkUsingClone3(&ca, sizeof(ca));
+      ASSERT_NE(child, -1) << strerror(errno);
+      if (child == 0) {
+        _exit(0);
+      }
+
+      int status = 0;
+      ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+      EXPECT_TRUE(WIFEXITED(status));
+      EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 static int CloneVForkFunctionSleepExit(void* param) {
   struct timespec wait{.tv_sec = 0, .tv_nsec = kCloneVforkSleepUS * 1000};
   nanosleep(&wait, nullptr);

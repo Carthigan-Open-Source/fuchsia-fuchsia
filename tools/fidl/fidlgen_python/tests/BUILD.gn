@@ -5,6 +5,7 @@
 import("//build/python/python_host_test.gni")
 import("//build/testing/host_test_data.gni")
 
+# LINT.IfChange(fidlgen_python_tests)
 python_host_test("fidlgen_python_external_library_test") {
   main_source = "test_external_library.py"
   libraries = [ "fidl:test.python.struct_python" ]
@@ -55,3 +56,4 @@ python_host_test("fidlgen_python_reserved_names_test") {
   main_source = "test_reserved_names.py"
   libraries = [ "fidl:test.python.reserved_python" ]
 }
+# LINT.ThenChange(BUILD.bazel:fidlgen_python_tests)

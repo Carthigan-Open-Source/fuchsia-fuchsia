@@ -429,7 +429,7 @@ impl Consumer {
 
 // A perfetto compatible producer that can communicate with perfetto over a socket.
 // This struct provides a Rust compatible interface over the proto defined in
-// //third_party/perfetto/protos/perfetto/ipc/producer_port.proto.
+// //third_party/perfetto/src/protos/perfetto/ipc/producer_port.proto.
 //
 // See https://perfetto.dev/docs/design-docs/api-and-abi#socket-protocol for details about the
 // protocol we implement here.

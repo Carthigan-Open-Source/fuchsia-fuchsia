@@ -15,7 +15,13 @@ from collections.abc import Collection, Sequence, Set
 from importlib.resources import as_file, files
 from typing import Any, Self
 
-from perf_publish import data, device_types, metrics_allowlist, summarize
+# `data` is a py_data_package() subpackage, which Pyrefly doesn't see.
+from perf_publish import data  # pyrefly: ignore[missing-module-attribute]
+from perf_publish import (
+    device_types,
+    metrics_allowlist,
+    summarize,
+)
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 

@@ -175,6 +175,7 @@ if (is_fuchsia) {
           "//third_party/rust_crates:ansi_term",
           "//third_party/rust_crates:assert_matches",
           "//third_party/rust_crates:maplit",
+          "//third_party/rust_crates:serde_json",
           "//third_party/rust_crates:tempfile",
           "//third_party/rust_crates:zstd",
         ]

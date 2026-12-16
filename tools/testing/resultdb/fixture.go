@@ -5,6 +5,7 @@
 package resultdb
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"log"
@@ -30,44 +31,52 @@ const FixtureCaseName = "*fixture"
 const MaxSummaryHTMLLength = 4096
 
 // classifyFixture determines whether to synthesize a *fixture result for a test
-// suite execution and what its StatusV2 should be.
+// suite execution, its StatusV2, and its FailureReason (only set for FAILED).
 //
-// A *fixture result is synthesized whenever setup and teardown outcomes are
-// reported, so that LUCI Analysis sees both passing and failing runs of the
-// *fixture to compute flake rates and detect changepoints:
-//   - setup and teardown both succeeded (e.g. with PASS, or FAIL when only
-//     test cases failed) -> PASSED, unless the suite had an INFRA_FAIL
-//   - setup or teardown failed with FAIL (intrinsic fixture failure) -> FAILED
-//   - setup or teardown failed with INFRA_FAIL (environmental or
-//     infrastructure failure) -> EXECUTION_ERRORED
+// The *fixture is derived only from the setup and teardown outcomes:
+//   - both succeeded -> PASSED
+//   - either failed -> FAILED (EXECUTION_ERRORED on INFRA_FAIL)
+//   - unknown -> not reported
 //
-// Returns STATUS_UNSPECIFIED if no *fixture should be reported. reason is only
-// set for FAILED, as the fallback failure reason (see fixtureFailureReason).
-func classifyFixture(t *runtests.TestDetails) (status resultpb.TestResult_Status, reason string) {
-	if t.Status == runtests.TestFailure {
-		if t.SetupSucceeded != nil && !*t.SetupSucceeded {
-			return resultpb.TestResult_FAILED, "Test setup failed before test cases could run."
+// Returns STATUS_UNSPECIFIED if no *fixture should be reported. For FAILED, if
+// t.FailureReason contains non-empty error messages, those are used so LUCI
+// Analysis clusters on the actual error; otherwise a fallback message is used.
+func classifyFixture(t *runtests.TestDetails) (resultpb.TestResult_Status, *resultpb.FailureReason) {
+	setupFailed := t.SetupSucceeded != nil && !*t.SetupSucceeded
+	teardownFailed := t.TeardownSucceeded != nil && !*t.TeardownSucceeded
+	if setupFailed || teardownFailed {
+		if t.Status == runtests.TestInfraFailure {
+			return resultpb.TestResult_EXECUTION_ERRORED, nil
 		}
-		if t.TeardownSucceeded != nil && !*t.TeardownSucceeded {
-			return resultpb.TestResult_FAILED, "Test teardown failed after test cases executed."
+		var kind resultpb.FailureReason_Kind
+		var fallback string
+		switch {
+		case setupFailed && t.Status == runtests.TestAborted:
+			kind = resultpb.FailureReason_TIMEOUT
+			fallback = "Test timed out or was cancelled before test cases could run."
+		case setupFailed:
+			kind = resultpb.FailureReason_CRASH
+			fallback = "Test setup failed before test cases could run."
+		case t.Status == runtests.TestAborted:
+			kind = resultpb.FailureReason_TIMEOUT
+			fallback = "Test timed out or was cancelled after test cases executed."
+		default:
+			kind = resultpb.FailureReason_ORDINARY
+			fallback = "Test teardown failed after test cases executed."
 		}
-	} else if t.Status == runtests.TestInfraFailure {
-		if t.SetupSucceeded != nil && !*t.SetupSucceeded {
-			return resultpb.TestResult_EXECUTION_ERRORED, ""
+		if t.FailureReason != nil && len(t.FailureReason.Errors) > 0 {
+			if res := toResultDBFailureReason(t.FailureReason, kind); len(res.Errors) > 0 {
+				return resultpb.TestResult_FAILED, res
+			}
 		}
-		if t.TeardownSucceeded != nil && !*t.TeardownSucceeded {
-			return resultpb.TestResult_EXECUTION_ERRORED, ""
-		}
-		// The infrastructure failure is not attributable to setup or
-		// teardown, so there is nothing to report about the *fixture.
-		return resultpb.TestResult_STATUS_UNSPECIFIED, ""
+		return resultpb.TestResult_FAILED, toResultDBFailureReason(&runtests.FailureReason{
+			Errors: []*runtests.FailureReasonError{{Message: fallback}},
+		}, kind)
 	}
-	setupSucceeded := t.SetupSucceeded != nil && *t.SetupSucceeded
-	teardownSucceeded := t.TeardownSucceeded != nil && *t.TeardownSucceeded
-	if setupSucceeded && teardownSucceeded {
-		return resultpb.TestResult_PASSED, ""
+	if t.SetupSucceeded != nil && t.TeardownSucceeded != nil {
+		return resultpb.TestResult_PASSED, nil
 	}
-	return resultpb.TestResult_STATUS_UNSPECIFIED, ""
+	return resultpb.TestResult_STATUS_UNSPECIFIED, nil
 }
 
 // hasFixture reports whether results already contain a *fixture under
@@ -84,20 +93,33 @@ func hasFixture(results []*sinkpb.TestResult, fineName string) bool {
 }
 
 // appendFixtureResult appends the *fixture result synthesized for test to
-// results, or its test ID to skipped if the ID exceeds MaxTestIDLength.
-// results must already hold all of test's other results, so that the *fixture
-// shares their fine_name and is not reported twice under the same fine_name.
-func appendFixtureResult(results []*sinkpb.TestResult, skipped []string, test *runtests.TestDetails) ([]*sinkpb.TestResult, []string) {
+// results (and a matching TestExoneration to exonerations if the *fixture failed
+// on an exonerated test), or its test ID to skipped if the ID exceeds
+// MaxTestIDLength. results must already hold all of test's other results, so
+// that the *fixture shares their fine_name and is not reported twice under the
+// same fine_name.
+func appendFixtureResult(results []*sinkpb.TestResult, exonerations []*sinkpb.TestExoneration, skipped []string, test *runtests.TestDetails) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
 	fixture, testID := synthesizeFixtureResult(results, test)
 	switch {
 	case fixture != nil:
 		if !hasFixture(results, fixture.TestIdStructured.GetFineName()) {
 			results = append(results, fixture)
+			if fixture.StatusV2 == resultpb.TestResult_FAILED && test.Status == runtests.TestExonerated {
+				exonerations = append(exonerations, &sinkpb.TestExoneration{
+					TestId:           fixture.TestId,
+					TestIdStructured: fixture.TestIdStructured,
+					ExplanationHtml: truncateEscapedHTML(
+						cmp.Or(test.ExonerationExplanation, fmt.Sprintf("Test target %s was exonerated in the test summary.", test.Name)),
+						MaxExplanationHTMLLength,
+					),
+					Reason: resultpb.ExonerationReason_OCCURS_ON_OTHER_CLS,
+				})
+			}
 		}
 	case testID != "":
 		skipped = append(skipped, testID)
 	}
-	return results, skipped
+	return results, exonerations, skipped
 }
 
 // fixtureFineName returns the fine_name of the *fixture result of a test under
@@ -156,7 +178,7 @@ func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.
 		return nil, ""
 	}
 
-	status, reason := classifyFixture(testDetail)
+	status, failureReason := classifyFixture(testDetail)
 	if status == resultpb.TestResult_STATUS_UNSPECIFIED {
 		return nil, ""
 	}
@@ -173,39 +195,15 @@ func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.
 			FineName:           fineName,
 			CaseNameComponents: []string{FixtureCaseName},
 		},
-		TestId:    testID,
-		StatusV2:  status,
-		StartTime: timestamppb.New(testDetail.StartTime),
+		TestId:        testID,
+		StatusV2:      status,
+		FailureReason: failureReason,
+		StartTime:     timestamppb.New(testDetail.StartTime),
 	}
-
-	switch status {
-	case resultpb.TestResult_FAILED:
-		r.FailureReason = fixtureFailureReason(testDetail, reason)
-	case resultpb.TestResult_EXECUTION_ERRORED:
+	if status == resultpb.TestResult_EXECUTION_ERRORED {
 		r.SummaryHtml = fixtureSummaryHTML(testDetail)
 	}
 	return r, ""
-}
-
-// fixtureFailureReason describes why the suite's setup or teardown failed.
-// If testDetail.FailureReason contains non-empty error messages, those are used
-// directly so LUCI Analysis clusters on the actual setup/teardown error;
-// otherwise the synthesized reason is used as a fallback.
-func fixtureFailureReason(testDetail *runtests.TestDetails, reason string) *resultpb.FailureReason {
-	kind := resultpb.FailureReason_ORDINARY
-	if testDetail.SetupSucceeded != nil && !*testDetail.SetupSucceeded {
-		kind = resultpb.FailureReason_CRASH
-	}
-	if testDetail.FailureReason != nil && len(testDetail.FailureReason.Errors) > 0 {
-		res := toResultDBFailureReason(testDetail.FailureReason, kind)
-		if len(res.Errors) > 0 {
-			return res
-		}
-	}
-	fr := &runtests.FailureReason{
-		Errors: []*runtests.FailureReasonError{{Message: reason}},
-	}
-	return toResultDBFailureReason(fr, kind)
 }
 
 // fixtureSummaryHTML renders the exit code and error messages of an

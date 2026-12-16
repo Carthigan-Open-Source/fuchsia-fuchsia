@@ -74,6 +74,10 @@ _VALID_PACKAGE_ROLE_CASES = [
     ),
     # FIDL TCB (`trusted`), FIDL specs (`spec`), and `fidlgen_curry` (`proof`/`test`).
     ("//sdk/vx/tcb/fidl:wire", "sdk/vx/tcb/fidl", "trusted", "Wire.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl:schema", "sdk/vx/tcb/fidl", "trusted", "Schema.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl:ir", "sdk/vx/tcb/fidl", "trusted", "Ir.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl:persist", "sdk/vx/tcb/fidl", "trusted", "Persist.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl/tests:fidl_tcb_conformance_test", "sdk/vx/tcb/fidl/tests", "", "FidlTcbConformanceTest.lean", "test"),
     ("//sdk/vx/specs/fidl:coding_table", "sdk/vx/specs/fidl", "spec", "CodingTable.lean", "spec"),
     ("//tools/fidl/fidlgen_curry/ir:ir", "tools/fidl/fidlgen_curry/ir", "", "Ir.lean", "proof"),
     ("//tools/fidl/fidlgen_curry/tests:smoke", "tools/fidl/fidlgen_curry/tests", "", "ArchitectureSmokeTest.lean", "test"),
@@ -260,6 +264,19 @@ def _lean_roles_test_impl(ctx):
         DEFAULT_ALLOWED_AXIOMS,
     )
     asserts.true(env, dup_err != None, "expected duplicate module collision to fail")
+
+    # `sorryAx` and `lcProof` must never be permitted in `allowed_axioms`.
+    for banned_ax in ("sorryAx", "lcProof"):
+        _, ax_err = build_lean_env_audit_args(
+            "//pkg:test",
+            [("sdk.vx.tcb.unicode.Utf8", "trusted", "sdk/vx/tcb/unicode/Utf8.olean")],
+            list(DEFAULT_ALLOWED_AXIOMS) + [banned_ax],
+        )
+        asserts.true(
+            env,
+            ax_err != None,
+            "expected `{}` in allowed_axioms to fail".format(banned_ax),
+        )
 
     valid_module_paths = [
         ("sdk/vx/tcb/unicode", "Utf8", "", "sdk.vx.tcb.unicode.Utf8", "sdk/vx/tcb/unicode/Utf8.lean", ""),

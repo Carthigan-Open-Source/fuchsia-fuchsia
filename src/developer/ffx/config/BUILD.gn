@@ -57,6 +57,15 @@ if (is_host) {
     edition = "2024"
     assert_no_deps = [ "//src/developer/ffx/lib/target/*" ]
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/debug/ffx_zxdb:*",
+      "//src/developer/ffx/*",
+      "//src/developer/fuchsia-controller:*",
+      "//src/lib/assembly/api:*",
+      "//src/lib/assembly/cli_args:*",
+      "//src/lib/assembly/sdk:*",
+    ]
     deps = [
       "//src/developer/ffx/command/error:lib",
       "//src/developer/ffx/config/domain:lib",

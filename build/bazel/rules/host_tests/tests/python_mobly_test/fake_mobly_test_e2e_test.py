@@ -49,6 +49,10 @@ class FakeMoblyTestE2eTest(unittest.TestCase):
             # Set on infra bots, makes the Mobly driver ignore
             # `--config-yaml-path` and look for real devices.
             env.pop("FUCHSIA_TESTBED_CONFIG", None)
+            # Set by testrunner for this test. Without removing it, the nested
+            # mobly_test_parser would overwrite this test's own summary
+            # (including its setup/teardown outcomes) with its own results.
+            env.pop("TEST_OUTPUT_SUMMARY_PATH", None)
             # Set by Fuchsia test runners, required by the Mobly driver.
             env["FUCHSIA_TEST_OUTDIR"] = test_outdir or tmp_dir
             result = subprocess.run(

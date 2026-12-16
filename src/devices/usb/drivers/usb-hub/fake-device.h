@@ -6,20 +6,38 @@
 #define SRC_DEVICES_USB_DRIVERS_USB_HUB_FAKE_DEVICE_H_
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
+#include <lib/driver/outgoing/cpp/outgoing_directory.h>
+#include <lib/zx/channel.h>
+#include <lib/zx/vmar.h>
+#include <lib/zx/vmo.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls.h>
 
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include <usb/descriptors.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
+namespace fendpoint = fuchsia_hardware_usb_endpoint;
+namespace frequest = fuchsia_hardware_usb_request;
+namespace fusb = fuchsia_hardware_usb;
 
 enum class OperationType {
   kUsbBusDeviceAdded,
   kUsbBusDeviceRemoved,
   kUsbBusSetHubInterface,
-  kUsbRequestQueue,
+  kUsbControlIn,
+  kUsbControlOut,
   kUsbEnableEndpoint,
-  kUsbCancelAll,
   kHasOps,
   kConnectDevice,
   kDisconnectDevice,
@@ -39,10 +57,16 @@ struct IOEntry;
 struct IOEntry : fbl::DoublyLinkedListable<std::unique_ptr<IOEntry>> {
   IOQueue* complete_queue;
   OperationType type;
-  uint8_t ep_address;
   void* ctx;
-  usb_request_t* request;
-  IOQueue* request_dispatch_queue;
+  uint8_t request_type = 0;
+  uint8_t request = 0;
+  uint16_t value = 0;
+  uint16_t index = 0;
+  int64_t timeout = 0;
+  uint8_t* read_buffer = nullptr;
+  const uint8_t* write_buffer = nullptr;
+  size_t transfer_size = 0;
+  size_t actual = 0;
   uint32_t port;
   zx_status_t status;
   usb_hub_descriptor_t hub_desc;
@@ -50,7 +74,6 @@ struct IOEntry : fbl::DoublyLinkedListable<std::unique_ptr<IOEntry>> {
   const usb_ss_ep_comp_descriptor_t* ss_com_desc;
   bool enable;
   usb_speed_t speed;
-  usb_request_complete_callback_t completion;
   usb_hub_interface_protocol_t hub_interface;
   bool multi_tt;
   IOEntry(IOQueue* complete_queue, OperationType type)
@@ -245,17 +268,605 @@ static void Complete(std::unique_ptr<IOEntry> entry) {
   entry->complete_queue->Insert(std::move(entry));
 }
 
+// Thread-safe fake fuchsia.hardware.usb.endpoint/Endpoint server supporting mapped VMOs and fault
+// injection. Owned via shared_ptr so asynchronous FIDL unbind callbacks cannot outlive it.
+class FakeInterruptEndpoint : public fidl::Server<fendpoint::Endpoint>,
+                              public std::enable_shared_from_this<FakeInterruptEndpoint> {
+ public:
+  enum class RegisterVmosMode : uint8_t {
+    kNormal,
+    kEmpty,
+    kExtraVmo,
+    kNoMapRight,
+  };
+
+  using SendCompletionFn = fit::function<void(std::vector<fendpoint::Completion>)>;
+  // Invoked inside QueueRequests on the environment dispatcher with `lock_` released. Returning
+  // true indicates the hook handled `req`; returning false proceeds with normal queueing.
+  using InterruptQueueHook =
+      fit::function<bool(frequest::Request&, zx::unowned_channel, SendCompletionFn)>;
+
+  explicit FakeInterruptEndpoint(fit::function<uint8_t()> port_bitmask_fn)
+      : port_bitmask_fn_(std::move(port_bitmask_fn)) {}
+
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<fendpoint::Endpoint> server_end,
+            size_t expected_max_packet) {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> old_binding;
+    {
+      fbl::AutoLock l(&lock_);
+      if (closed_) {
+        return;
+      }
+      old_binding = std::move(binding_ref_);
+      binding_ref_.reset();
+      expected_max_packet_ = expected_max_packet;
+      server_handle_ = server_end.channel().get();
+      const uint64_t gen = ++binding_generation_;
+      binding_ref_.emplace(fidl::BindServer(dispatcher, std::move(server_end), shared_from_this(),
+                                            [gen](FakeInterruptEndpoint* self, fidl::UnbindInfo,
+                                                  fidl::ServerEnd<fendpoint::Endpoint>) {
+                                              fbl::AutoLock lock(&self->lock_);
+                                              if (self->binding_generation_ == gen) {
+                                                self->binding_ref_.reset();
+                                                self->server_handle_ = ZX_HANDLE_INVALID;
+                                              }
+                                            }));
+    }
+    if (old_binding.has_value()) {
+      old_binding->Unbind();
+    }
+  }
+
+  void CloseBinding(std::optional<zx_status_t> epitaph = std::nullopt) {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    {
+      fbl::AutoLock l(&lock_);
+      local_binding = std::move(binding_ref_);
+      binding_ref_.reset();
+      server_handle_ = ZX_HANDLE_INVALID;
+      ++binding_generation_;
+    }
+    if (local_binding.has_value()) {
+      if (epitaph.has_value()) {
+        local_binding->Close(*epitaph);
+      } else {
+        local_binding->Unbind();
+      }
+    }
+  }
+
+  void Shutdown() {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    std::shared_ptr<const InterruptQueueHook> old_hook;
+    fit::function<uint8_t()> old_bitmask_fn;
+    {
+      fbl::AutoLock l(&lock_);
+      closed_ = true;
+      local_binding = std::move(binding_ref_);
+      binding_ref_.reset();
+      server_handle_ = ZX_HANDLE_INVALID;
+      ++binding_generation_;
+      old_hook = std::move(queue_hook_);
+      old_bitmask_fn = std::move(port_bitmask_fn_);
+    }
+    if (local_binding.has_value()) {
+      local_binding->Unbind();
+    }
+  }
+
+  void GetInfo(GetInfoCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+
+  void GetAlignmentInfo(GetAlignmentInfoCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+
+  void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    std::vector<fendpoint::VmoHandle> ret;
+    {
+      fbl::AutoLock l(&lock_);
+      const RegisterVmosMode mode = register_vmos_mode_.load();
+      if (mode != RegisterVmosMode::kEmpty) {
+        auto allocate_one = [&](uint64_t id, size_t size) __TA_REQUIRES(lock_) {
+          if (vmos_.contains(id) || size == 0) {
+            return;
+          }
+          zx::vmo vmo;
+          ZX_ASSERT(zx::vmo::create(size, 0, &vmo) == ZX_OK);
+          zx_vaddr_t addr = 0;
+          ZX_ASSERT(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, size,
+                                               &addr) == ZX_OK);
+          const zx_rights_t rights = (mode == RegisterVmosMode::kNoMapRight)
+                                         ? (ZX_DEFAULT_VMO_RIGHTS & ~ZX_RIGHT_MAP)
+                                         : ZX_RIGHT_SAME_RIGHTS;
+          zx::vmo duplicate;
+          ZX_ASSERT(vmo.duplicate(rights, &duplicate) == ZX_OK);
+          vmos_.emplace(id, MappedVmo(std::move(vmo), addr, size));
+          ret.push_back(std::move(fendpoint::VmoHandle().id(id).vmo(std::move(duplicate))));
+        };
+        for (const auto& vmo_info : request.vmo_ids()) {
+          if (!vmo_info.id().has_value() || !vmo_info.size().has_value()) {
+            continue;
+          }
+          const uint64_t id = *vmo_info.id();
+          const size_t size = static_cast<size_t>(*vmo_info.size());
+          allocate_one(id, size);
+          if (mode == RegisterVmosMode::kExtraVmo) {
+            uint64_t extra_id = id + 1;
+            while (vmos_.contains(extra_id)) {
+              ++extra_id;
+            }
+            allocate_one(extra_id, size);
+          }
+        }
+      }
+    }
+    completer.Reply(std::move(ret));
+  }
+
+  void UnregisterVmos(UnregisterVmosRequest& request,
+                      UnregisterVmosCompleter::Sync& completer) override {
+    fendpoint::EndpointUnregisterVmosResponse response;
+    {
+      fbl::AutoLock l(&lock_);
+      for (const uint64_t vmo_id : request.vmo_ids()) {
+        if (vmos_.erase(vmo_id) == 0) {
+          response.failed_vmo_ids().push_back(vmo_id);
+          response.errors().push_back(ZX_ERR_NOT_FOUND);
+        }
+      }
+    }
+    completer.Reply(std::move(response));
+  }
+
+  void QueueRequests(QueueRequestsRequest& request,
+                     QueueRequestsCompleter::Sync& completer) override {
+    std::shared_ptr<const InterruptQueueHook> hook;
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    zx_handle_t server_handle = ZX_HANDLE_INVALID;
+    {
+      fbl::AutoLock l(&lock_);
+      if (closed_) {
+        return;
+      }
+      if (request.req().size() != 1) {
+        invalid_request_count_++;
+      }
+      for (const auto& req : request.req()) {
+        ValidateRequestLocked(req);
+      }
+      queue_count_ += static_cast<uint32_t>(request.req().size());
+      hook = queue_hook_;
+      local_binding = binding_ref_;
+      server_handle = server_handle_;
+    }
+
+    for (auto& req : request.req()) {
+      if (hook) {
+        SendCompletionFn send = [local_binding](std::vector<fendpoint::Completion> completions) {
+          if (local_binding.has_value()) {
+            SendCompletions(*local_binding, std::move(completions));
+          }
+        };
+        if ((*hook)(req, zx::unowned_channel(server_handle), std::move(send))) {
+          continue;
+        }
+      }
+
+      std::optional<fendpoint::Completion> completion;
+      {
+        fbl::AutoLock l(&lock_);
+        if (closed_) {
+          return;
+        }
+        local_binding = binding_ref_;
+        if (unplugged_) {
+          completion = std::move(fendpoint::Completion()
+                                     .request(std::move(req))
+                                     .status(ZX_ERR_IO_REFUSED)
+                                     .transfer_size(0));
+        } else {
+          const uint8_t mask = port_bitmask_fn_ ? port_bitmask_fn_() : 0;
+          if (interrupt_pending_ || mask != 0) {
+            interrupt_pending_ = false;
+            completion =
+                BuildInterruptCompletionLocked(std::move(req), mask, interrupt_actual_.load());
+          } else {
+            ZX_ASSERT(!pending_request_.has_value());
+            pending_request_.emplace(std::move(req));
+            in_flight_.store(1, std::memory_order_release);
+            park_count_++;
+            park_cv_.Broadcast();
+          }
+        }
+      }
+      if (completion.has_value() && local_binding.has_value()) {
+        std::vector<fendpoint::Completion> batch;
+        batch.push_back(std::move(*completion));
+        SendCompletions(*local_binding, std::move(batch));
+      }
+    }
+  }
+
+  void CancelAll(CancelAllCompleter::Sync& completer) override {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    std::optional<fendpoint::Completion> completion;
+    zx_status_t status = ZX_OK;
+    {
+      fbl::AutoLock l(&lock_);
+      cancel_all_count_++;
+      status = cancel_all_status_.load();
+      // A failed CancelAll() leaves the pending request in flight.
+      if (status == ZX_OK && pending_request_.has_value()) {
+        frequest::Request req = std::move(*pending_request_);
+        pending_request_.reset();
+        in_flight_.store(0, std::memory_order_release);
+        local_binding = binding_ref_;
+        completion = std::move(fendpoint::Completion()
+                                   .request(std::move(req))
+                                   .status(ZX_ERR_CANCELED)
+                                   .transfer_size(0));
+      }
+    }
+    if (completion.has_value() && local_binding.has_value()) {
+      std::vector<fendpoint::Completion> batch;
+      batch.push_back(std::move(*completion));
+      SendCompletions(*local_binding, std::move(batch));
+    }
+    if (status != ZX_OK) {
+      completer.Reply(fit::error(status));
+      return;
+    }
+    completer.Reply(fit::ok());
+  }
+
+  void DeliverInterrupt(uint8_t mask) {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    std::optional<fendpoint::Completion> completion;
+    {
+      fbl::AutoLock l(&lock_);
+      if (pending_request_.has_value()) {
+        frequest::Request req = std::move(*pending_request_);
+        pending_request_.reset();
+        in_flight_.store(0, std::memory_order_release);
+        local_binding = binding_ref_;
+        completion = BuildInterruptCompletionLocked(std::move(req), mask, interrupt_actual_.load());
+      } else {
+        interrupt_pending_ = true;
+      }
+    }
+    if (completion.has_value() && local_binding.has_value()) {
+      std::vector<fendpoint::Completion> batch;
+      batch.push_back(std::move(*completion));
+      SendCompletions(*local_binding, std::move(batch));
+    }
+  }
+
+  void Unplug() {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    std::optional<fendpoint::Completion> completion;
+    {
+      fbl::AutoLock l(&lock_);
+      unplugged_ = true;
+      if (pending_request_.has_value()) {
+        frequest::Request req = std::move(*pending_request_);
+        pending_request_.reset();
+        in_flight_.store(0, std::memory_order_release);
+        local_binding = binding_ref_;
+        completion = std::move(fendpoint::Completion()
+                                   .request(std::move(req))
+                                   .status(ZX_ERR_IO_REFUSED)
+                                   .transfer_size(0));
+      }
+    }
+    if (completion.has_value() && local_binding.has_value()) {
+      std::vector<fendpoint::Completion> batch;
+      batch.push_back(std::move(*completion));
+      SendCompletions(*local_binding, std::move(batch));
+    }
+  }
+
+  std::optional<frequest::Request> TakePendingRequest() {
+    fbl::AutoLock l(&lock_);
+    if (!pending_request_.has_value()) {
+      return std::nullopt;
+    }
+    std::optional<frequest::Request> req = std::move(pending_request_);
+    pending_request_.reset();
+    in_flight_.store(0, std::memory_order_release);
+    return req;
+  }
+
+  void WriteVmo(uint64_t vmo_id, size_t offset, cpp20::span<const uint8_t> data) {
+    fbl::AutoLock l(&lock_);
+    auto it = vmos_.find(vmo_id);
+    ZX_ASSERT(it != vmos_.end());
+    ZX_ASSERT(offset <= it->second.size && data.size() <= it->second.size - offset);
+    if (data.empty()) {
+      return;
+    }
+    auto* dst = reinterpret_cast<uint8_t*>(it->second.addr + offset);
+    memcpy(dst, data.data(), data.size());
+    ZX_ASSERT(zx_cache_flush(dst, data.size(), ZX_CACHE_FLUSH_DATA) == ZX_OK);
+  }
+
+  void SendCustomCompletions(std::vector<fendpoint::Completion> completions) {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    {
+      fbl::AutoLock l(&lock_);
+      local_binding = binding_ref_;
+    }
+    if (local_binding.has_value()) {
+      SendCompletions(*local_binding, std::move(completions));
+    }
+  }
+
+  void SetCancelAllStatus(zx_status_t status) { cancel_all_status_.store(status); }
+  void SetRegisterVmosMode(RegisterVmosMode mode) { register_vmos_mode_.store(mode); }
+  void SetInterruptActual(size_t actual) { interrupt_actual_.store(actual); }
+
+  void SetQueueHook(InterruptQueueHook hook) {
+    std::shared_ptr<const InterruptQueueHook> wrapped =
+        hook ? std::make_shared<const InterruptQueueHook>(std::move(hook)) : nullptr;
+    {
+      fbl::AutoLock l(&lock_);
+      std::swap(queue_hook_, wrapped);
+    }
+  }
+
+  uint32_t cancel_all_count() const { return cancel_all_count_.load(); }
+  uint32_t queue_count() const { return queue_count_.load(); }
+  uint32_t invalid_request_count() const { return invalid_request_count_.load(); }
+  int32_t in_flight() const { return in_flight_.load(std::memory_order_acquire); }
+
+  uint32_t park_count() {
+    fbl::AutoLock l(&lock_);
+    return park_count_;
+  }
+
+  uint32_t WaitForParked(uint32_t target_count = 1) {
+    fbl::AutoLock l(&lock_);
+    while (park_count_ < target_count) {
+      park_cv_.Wait(&lock_);
+    }
+    return park_count_;
+  }
+
+ private:
+  struct MappedVmo {
+    zx::vmo vmo;
+    zx_vaddr_t addr = 0;
+    size_t size = 0;
+
+    MappedVmo() = default;
+    MappedVmo(zx::vmo v, zx_vaddr_t a, size_t s) : vmo(std::move(v)), addr(a), size(s) {}
+    ~MappedVmo() {
+      if (addr != 0) {
+        zx::vmar::root_self()->unmap(addr, size);
+      }
+    }
+    MappedVmo(const MappedVmo&) = delete;
+    MappedVmo& operator=(const MappedVmo&) = delete;
+    MappedVmo(MappedVmo&& other) noexcept
+        : vmo(std::move(other.vmo)), addr(other.addr), size(other.size) {
+      other.addr = 0;
+      other.size = 0;
+    }
+    MappedVmo& operator=(MappedVmo&& other) noexcept {
+      if (this != &other) {
+        if (addr != 0) {
+          zx::vmar::root_self()->unmap(addr, size);
+        }
+        vmo = std::move(other.vmo);
+        addr = other.addr;
+        size = other.size;
+        other.addr = 0;
+        other.size = 0;
+      }
+      return *this;
+    }
+  };
+
+  static void SendCompletions(const fidl::ServerBindingRef<fendpoint::Endpoint>& binding,
+                              std::vector<fendpoint::Completion> completions) {
+    fit::result<fidl::OneWayError> result =
+        fidl::SendEvent(binding)->OnCompletion(std::move(completions));
+    if (result.is_error() && result.error_value().status() != ZX_ERR_PEER_CLOSED &&
+        result.error_value().status() != ZX_ERR_CANCELED) {
+      ZX_PANIC("Unexpected OnCompletion send error: %s",
+               result.error_value().FormatDescription().c_str());
+    }
+  }
+
+  void ValidateRequestLocked(const frequest::Request& req) __TA_REQUIRES(lock_) {
+    if (!req.data().has_value() || req.data()->size() != 1 || !req.information().has_value() ||
+        !req.information()->interrupt().has_value() || req.defer_completion().value_or(false)) {
+      invalid_request_count_++;
+      return;
+    }
+    const frequest::BufferRegion& region = req.data()->at(0);
+    if (!region.vmo_id().has_value() || !vmos_.contains(*region.vmo_id()) ||
+        !region.offset().has_value() || *region.offset() != 0 || !region.size().has_value() ||
+        *region.size() != expected_max_packet_) {
+      invalid_request_count_++;
+    }
+  }
+
+  fendpoint::Completion BuildInterruptCompletionLocked(frequest::Request req, uint8_t mask,
+                                                       size_t actual) __TA_REQUIRES(lock_) {
+    if (actual > 0 && req.data().has_value() && !req.data()->empty() &&
+        req.data()->at(0).vmo_id().has_value()) {
+      auto it = vmos_.find(*req.data()->at(0).vmo_id());
+      if (it != vmos_.end()) {
+        const size_t offset = static_cast<size_t>(req.data()->at(0).offset().value_or(0));
+        if (offset < it->second.size) {
+          const size_t write_len = std::min(actual, it->second.size - offset);
+          auto* dst = reinterpret_cast<uint8_t*>(it->second.addr + offset);
+          dst[0] = mask;
+          if (write_len > 1) {
+            memset(dst + 1, 0, write_len - 1);
+          }
+          ZX_ASSERT(zx_cache_flush(dst, write_len, ZX_CACHE_FLUSH_DATA) == ZX_OK);
+        }
+      }
+    }
+    return std::move(
+        fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(actual));
+  }
+
+  std::atomic<uint32_t> cancel_all_count_ = 0;
+  std::atomic<uint32_t> queue_count_ = 0;
+  std::atomic<uint32_t> invalid_request_count_ = 0;
+  std::atomic<int32_t> in_flight_ = 0;
+  std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
+  std::atomic<RegisterVmosMode> register_vmos_mode_ = RegisterVmosMode::kNormal;
+  std::atomic<size_t> interrupt_actual_ = 1;
+
+  fbl::Mutex lock_;
+  fbl::ConditionVariable park_cv_ __TA_GUARDED(lock_);
+  uint32_t park_count_ __TA_GUARDED(lock_) = 0;
+  fit::function<uint8_t()> port_bitmask_fn_ __TA_GUARDED(lock_);
+  std::shared_ptr<const InterruptQueueHook> queue_hook_ __TA_GUARDED(lock_);
+  std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> binding_ref_ __TA_GUARDED(lock_);
+  zx_handle_t server_handle_ __TA_GUARDED(lock_) = ZX_HANDLE_INVALID;
+  uint64_t binding_generation_ __TA_GUARDED(lock_) = 0;
+  size_t expected_max_packet_ __TA_GUARDED(lock_) = 0;
+  std::map<uint64_t, MappedVmo> vmos_ __TA_GUARDED(lock_);
+  std::optional<frequest::Request> pending_request_ __TA_GUARDED(lock_);
+  bool interrupt_pending_ __TA_GUARDED(lock_) = false;
+  bool unplugged_ __TA_GUARDED(lock_) = false;
+  bool closed_ __TA_GUARDED(lock_) = false;
+};
+
+class FakeUsbServer : public fidl::Server<fusb::Usb> {
+ public:
+  explicit FakeUsbServer(std::shared_ptr<FakeInterruptEndpoint> endpoint)
+      : endpoint_(std::move(endpoint)) {}
+
+  fidl::ProtocolHandler<fusb::Usb> CreateHandler(async_dispatcher_t* dispatcher) {
+    dispatcher_ = dispatcher;
+    return bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure);
+  }
+
+  void SetExpectedEndpoint(uint8_t ep_addr, size_t max_packet) {
+    expected_endpoint_.store(ep_addr);
+    expected_max_packet_.store(max_packet);
+  }
+
+  void SetConnectStatus(zx_status_t status) { connect_status_.store(status); }
+
+  uint8_t last_connected_endpoint() const { return last_connected_endpoint_.load(); }
+  uint32_t invalid_connect_endpoint_count() const { return invalid_connect_endpoint_count_.load(); }
+
+  void ConnectToEndpoint(ConnectToEndpointRequest& request,
+                         ConnectToEndpointCompleter::Sync& completer) override {
+    const uint8_t ep_addr = request.ep_addr();
+    last_connected_endpoint_.store(ep_addr);
+    const uint8_t expected_ep = expected_endpoint_.load();
+    if (expected_ep == 0 || ep_addr != expected_ep) {
+      invalid_connect_endpoint_count_++;
+      completer.Reply(fit::error(ZX_ERR_NOT_FOUND));
+      return;
+    }
+    if (zx_status_t status = connect_status_.load(); status != ZX_OK) {
+      completer.Reply(fit::error(status));
+      return;
+    }
+    endpoint_->Bind(dispatcher_, std::move(request.ep()), expected_max_packet_.load());
+    completer.Reply(fit::ok());
+  }
+
+  void GetDeviceSpeed(GetDeviceSpeedCompleter::Sync& completer) override {
+    completer.Reply(fdescriptor::UsbSpeed::kUndefined);
+  }
+  void GetDeviceId(GetDeviceIdCompleter::Sync& completer) override { completer.Reply(0); }
+  void GetDeviceDescriptor(GetDeviceDescriptorCompleter::Sync& completer) override {
+    completer.Reply(fdescriptor::UsbDeviceDescriptor{});
+  }
+  void GetConfigurationDescriptor(GetConfigurationDescriptorRequest& request,
+                                  GetConfigurationDescriptorCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void GetStringDescriptor(GetStringDescriptorRequest& request,
+                           GetStringDescriptorCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void GetConfiguration(GetConfigurationCompleter::Sync& completer) override { completer.Reply(0); }
+  void SetConfiguration(SetConfigurationRequest& request,
+                        SetConfigurationCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void ControlTransfer(ControlTransferRequest& request,
+                       ControlTransferCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void EnableEndpoint(EnableEndpointRequest& request,
+                      EnableEndpointCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void ResetEndpoint(ResetEndpointRequest& request,
+                     ResetEndpointCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) override { completer.Reply(0); }
+  void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
+                          GetMaxTransferSizeCompleter::Sync& completer) override {
+    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fusb::Usb> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+ private:
+  std::shared_ptr<FakeInterruptEndpoint> endpoint_;
+  async_dispatcher_t* dispatcher_ = nullptr;
+  fidl::ServerBindingGroup<fusb::Usb> bindings_;
+  std::atomic<uint8_t> expected_endpoint_ = 0;
+  std::atomic<size_t> expected_max_packet_ = 0;
+  std::atomic<zx_status_t> connect_status_ = ZX_OK;
+  std::atomic<uint8_t> last_connected_endpoint_ = 0;
+  std::atomic<uint32_t> invalid_connect_endpoint_count_ = 0;
+};
+
 class FakeDevice;
 class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtocol<FakeDevice> {
  public:
+  using RegisterVmosMode = FakeInterruptEndpoint::RegisterVmosMode;
+  using SendCompletionFn = FakeInterruptEndpoint::SendCompletionFn;
+  using InterruptQueueHook = FakeInterruptEndpoint::InterruptQueueHook;
+  using ControlInCallback = fit::function<zx_status_t(
+      uint8_t request_type, uint8_t request, uint16_t value, uint16_t index, int64_t timeout,
+      uint8_t* out_read_buffer, size_t read_size, size_t* out_read_actual)>;
+  using ControlOutCallback = fit::function<zx_status_t(
+      uint8_t request_type, uint8_t request, uint16_t value, uint16_t index, int64_t timeout,
+      const uint8_t* write_buffer, size_t write_size)>;
+
   explicit FakeDevice(EmulationMode mode)
-      : loop_(&kAsyncLoopConfigNeverAttachToThread), emulation_(mode) {
+      : endpoint_(
+            std::make_shared<FakeInterruptEndpoint>([this] { return GeneratePortBitmask(); })),
+        usb_server_(endpoint_),
+        loop_(&kAsyncLoopConfigNeverAttachToThread),
+        emulation_(mode) {
     queue_.StartThread(fit::bind_member(this, &FakeDevice::MessageLoop));
-    request_completion_.StartThread(fit::bind_member(this, &FakeDevice::CompletionThread));
     outgoing_synchronous_methods_.StartThread(
         fit::bind_member(this, &FakeDevice::SynchronousDispatchThread));
     outgoing_asynchronous_methods_.StartThread(
         fit::bind_member(this, &FakeDevice::AsyncCompletionThread));
+  }
+
+  ~FakeDevice() { endpoint_->Shutdown(); }
+
+  zx::result<> ServeUsbService(async_dispatcher_t* dispatcher,
+                               fdf::OutgoingDirectory& to_driver_vfs) {
+    return to_driver_vfs.AddService<fusb::UsbService>(fusb::UsbService::InstanceHandler({
+        .device = usb_server_.CreateHandler(dispatcher),
+    }));
   }
 
   void AsyncCompletionThread() {
@@ -288,33 +899,21 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     }
   }
 
-  void CompletionThread() {
-    while (true) {
-      auto message = request_completion_.Wait();
-      switch (message->type) {
-        case OperationType::kUsbRequestQueue: {
-          if (message->request->header.ep_address != 0) {
-            interrupt_requests_in_flight_--;
-          }
-          message->completion.callback(message->completion.ctx, message->request);
-          pending_requests_--;
-          break;
-        }
-        case OperationType::kExitEventLoop:
-          Complete(std::move(message));
-          return;
-        default:
-          abort();
-      }
-    }
-  }
-
   void MessageLoop() {
     while (true) {
       auto message = queue_.Wait();
       switch (message->type) {
-        case OperationType::kUsbRequestQueue:
-          UsbRequestQueueDispatch(std::move(message));
+        case OperationType::kUsbControlIn:
+          message->status = ControlIn(message->request_type, message->request, message->value,
+                                      message->index, message->timeout, message->read_buffer,
+                                      message->transfer_size, &message->actual);
+          Complete(std::move(message));
+          break;
+        case OperationType::kUsbControlOut:
+          message->status =
+              ControlOut(message->request_type, message->request, message->value, message->index,
+                         message->timeout, message->write_buffer, message->transfer_size);
+          Complete(std::move(message));
           break;
         case OperationType::kResetPort:
           outgoing_synchronous_methods_.Insert(std::move(message));
@@ -366,16 +965,6 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
           break;
         case OperationType::kUsbBusSetHubInterface:
           UsbBusSetHubInterfaceDispatch(std::move(message));
-          break;
-        case OperationType::kUsbCancelAll:
-          message->status = UsbCancelAllDispatch(message->ep_address);
-          // A failed CancelAll() cancels nothing, so do not wait.
-          if (message->status == ZX_OK && pending_requests_) {
-            // TODO(https://fxbug.dev/42139221): Make CancelAll async
-            queue_.Insert(std::move(message));
-          } else {
-            Complete(std::move(message));
-          }
           break;
         case OperationType::kUsbEnableEndpoint:
           message->status =
@@ -441,19 +1030,61 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   }
 
   void UsbBusRequestQueue(usb_request_t* req, const usb_request_complete_callback_t* complete_cb) {
-    usb_request_complete(req, ZX_ERR_NOT_SUPPORTED, 0, complete_cb);
+    banjo_bus_request_queue_count_++;
+    if (req != nullptr) {
+      req->response.status = ZX_ERR_NOT_SUPPORTED;
+      req->response.actual = 0;
+    }
+    if (complete_cb != nullptr && complete_cb->callback != nullptr) {
+      complete_cb->callback(complete_cb->ctx, req);
+    }
   }
 
   // USB protocol implementation
   zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                            int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
                            size_t* out_read_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
+    if (synthetic_) {
+      if (control_in_callback_) {
+        return (*control_in_callback_)(request_type, request, value, index, timeout,
+                                       out_read_buffer, read_size, out_read_actual);
+      }
+      return ControlIn(request_type, request, value, index, timeout, out_read_buffer, read_size,
+                       out_read_actual);
+    }
+    auto entry = MakeSyncEntry(OperationType::kUsbControlIn);
+    entry->request_type = request_type;
+    entry->request = request;
+    entry->value = value;
+    entry->index = index;
+    entry->timeout = timeout;
+    entry->read_buffer = out_read_buffer;
+    entry->transfer_size = read_size;
+    entry = SendMessageSync(std::move(entry));
+    if (out_read_actual != nullptr) {
+      *out_read_actual = entry->actual;
+    }
+    return entry->status;
   }
 
   zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                             int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
-    return ZX_ERR_NOT_SUPPORTED;
+    if (synthetic_) {
+      if (control_out_callback_) {
+        return (*control_out_callback_)(request_type, request, value, index, timeout, write_buffer,
+                                        write_size);
+      }
+      return ControlOut(request_type, request, value, index, timeout, write_buffer, write_size);
+    }
+    auto entry = MakeSyncEntry(OperationType::kUsbControlOut);
+    entry->request_type = request_type;
+    entry->request = request;
+    entry->value = value;
+    entry->index = index;
+    entry->timeout = timeout;
+    entry->write_buffer = write_buffer;
+    entry->transfer_size = write_size;
+    return SendMessageSync(std::move(entry))->status;
   }
 
   uint8_t GeneratePortBitmask() {
@@ -624,93 +1255,15 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     }
     return ZX_ERR_NOT_SUPPORTED;
   }
-  void CompleteRequest(std::unique_ptr<IOEntry> request, zx_status_t status, zx_off_t actual) {
-    request->request->response.status = status;
-    request->request->response.actual = actual;
-    if (synthetic_) {
-      request->completion.callback(request->completion.ctx, request->request);
-      pending_requests_--;
-      return;
-    }
-    request_completion_.Insert(std::move(request));
-  }
-  void UsbRequestQueueDispatch(std::unique_ptr<IOEntry> entry) {
-    if (request_callback_) {
-      (*request_callback_)(entry->request, entry->completion);
-      return;
-    }
-    auto usb_request = entry->request;
-    if (usb_request->header.ep_address == 0) {
-      // Control request
-      if (usb_request_is_in(usb_request->setup.bm_request_type)) {
-        void* buffer;
-        usb_request_mmap(usb_request, &buffer);
-        size_t size = 0;
-        zx_status_t status =
-            ControlIn(usb_request->setup.bm_request_type, usb_request->setup.b_request,
-                      usb_request->setup.w_value, usb_request->setup.w_index, ZX_TIME_INFINITE,
-                      buffer, usb_request->setup.w_length, &size);
-        CompleteRequest(std::move(entry), status, size);
-      } else {
-        void* buffer;
-        usb_request_mmap(usb_request, &buffer);
-        size_t size = usb_request->setup.w_length;
-        zx_status_t status =
-            ControlOut(usb_request->setup.bm_request_type, usb_request->setup.b_request,
-                       usb_request->setup.w_value, usb_request->setup.w_index, ZX_TIME_INFINITE,
-                       buffer, usb_request->setup.w_length);
-        CompleteRequest(std::move(entry), status, size);
-      }
-      return;
-    }
-    if (interrupt_pending_ || GeneratePortBitmask()) {
-      interrupt_pending_ = false;
-      uint8_t* mask;
-      usb_request_mmap(usb_request, reinterpret_cast<void**>(&mask));
-      *mask = GeneratePortBitmask();
-      CompleteRequest(std::move(entry), ZX_OK, interrupt_actual_.load());
-      return;
-    }
-    {
-      if (unplugged_) {
-        CompleteRequest(std::move(entry), ZX_ERR_IO_REFUSED, 0);
-        return;
-      }
-      request_ = std::move(entry);
-      {
-        fbl::AutoLock l(&interrupt_park_lock_);
-        interrupt_park_count_++;
-        interrupt_park_cv_.Broadcast();
-      }
-    }
-  }
-
   void UsbRequestQueue(usb_request_t* request, const usb_request_complete_callback_t* completion) {
-    if (synthetic_) {
-      auto entry = MakeSyncEntry(OperationType::kUsbRequestQueue);
-      entry->request = request;
-      entry->completion = *completion;
-      UsbRequestQueueDispatch(std::move(entry));
-      return;
+    banjo_request_queue_count_++;
+    if (request != nullptr) {
+      request->response.status = ZX_ERR_NOT_SUPPORTED;
+      request->response.actual = 0;
     }
-    if (request->header.ep_address != 0) {
-      std::shared_ptr<const InterruptQueueHook> hook;
-      {
-        fbl::AutoLock l(&interrupt_queue_hook_lock_);
-        hook = interrupt_queue_hook_;
-      }
-      if (hook && (*hook)(request, completion)) {
-        return;
-      }
+    if (completion != nullptr && completion->callback != nullptr) {
+      completion->callback(completion->ctx, request);
     }
-    auto entry = MakeSyncEntry(OperationType::kUsbRequestQueue);
-    pending_requests_++;
-    if (request->header.ep_address != 0) {
-      interrupt_requests_in_flight_++;
-    }
-    entry->request = request;
-    entry->completion = *completion;
-    queue_.Insert(std::move(entry));
   }
 
   usb_speed_t UsbGetSpeed() { return emulation_.speed; }
@@ -731,11 +1284,22 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   zx_status_t UsbEnableEndpointDispatch(const usb_endpoint_descriptor_t* ep_desc,
                                         const usb_ss_ep_comp_descriptor_t* ss_com_desc,
                                         bool enable) {
+    if (!enable) {
+      if (ep_desc == nullptr || ep_desc->b_endpoint_address != interrupt_endpoint_.load()) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      disable_endpoint_count_++;
+      interrupt_endpoint_enabled_ = false;
+      return ZX_OK;
+    }
     enable_endpoint_seq_ = op_seq_.fetch_add(1) + 1;
     if (enable_endpoint_status_ != ZX_OK) {
       return enable_endpoint_status_;
     }
-    interrupt_endpoint_ = ep_desc->b_endpoint_address;
+    const uint8_t ep_addr = ep_desc->b_endpoint_address;
+    interrupt_endpoint_ = ep_addr;
+    interrupt_endpoint_enabled_ = true;
+    usb_server_.SetExpectedEndpoint(ep_addr, usb_ep_max_packet(ep_desc));
     if (ss_com_desc != nullptr) {
       enabled_ss_companion_ = *ss_com_desc;
     } else {
@@ -787,31 +1351,17 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
                                      size_t* out_string_actual) {
     return ZX_ERR_NOT_SUPPORTED;
   }
-  zx_status_t UsbCancelAllDispatch(uint8_t ep_address) {
-    if (interrupt_endpoint_ == 0 || ep_address != interrupt_endpoint_) {
-      return ZX_ERR_IO;
-    }
-    zx_status_t status = cancel_all_status_.load();
-    // A failed CancelAll() leaves the request pending.
-    if (request_ && status == ZX_OK) {
-      auto req = std::move(request_);
-      interrupt_requests_in_flight_--;
-      usb_request_complete(req->request, ZX_ERR_CANCELED, 0, &req->completion);
-      pending_requests_--;
-    }
-    return status;
-  }
-
   zx_status_t UsbCancelAll(uint8_t ep_address) {
-    cancel_all_count_++;
-    auto entry = MakeSyncEntry(OperationType::kUsbCancelAll);
-    entry->ep_address = ep_address;
-    return SendMessageSync(std::move(entry))->status;
+    banjo_cancel_all_count_++;
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
   uint64_t UsbGetCurrentFrame() { return 0; }
 
-  size_t UsbGetRequestSize() { return sizeof(usb_request_t); }
+  size_t UsbGetRequestSize() {
+    banjo_get_request_size_count_++;
+    return 0;
+  }
 
   usb_hub::UsbHubDevice* device() { return static_cast<usb_hub::UsbHubDevice*>(ctx_); }
 
@@ -859,23 +1409,9 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     return port_status_[port].CheckBit(PortStatusBit::kReset);
   }
 
-  void InterruptDispatch() {
-    if (request_) {
-      uint8_t* mask;
-      auto req = request_->request;
-      usb_request_mmap(req, reinterpret_cast<void**>(&mask));
-      *mask = GeneratePortBitmask();
-      CompleteRequest(std::move(request_), ZX_OK, interrupt_actual_.load());
-    } else {
-      interrupt_pending_ = true;
-    }
-  }
+  void InterruptDispatch() { endpoint_->DeliverInterrupt(GeneratePortBitmask()); }
 
-  void UnplugDispatch() {
-    if (request_) {
-      CompleteRequest(std::move(request_), ZX_ERR_IO_REFUSED, 0);
-    }
-  }
+  void UnplugDispatch() { endpoint_->Unplug(); }
 
   void SetSynthetic(bool synthetic) { synthetic_ = synthetic; }
 
@@ -941,17 +1477,44 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
 
   IOQueue& GetStateChangeQueue() { return state_change_queue_; }
 
-  void SetRequestCallback(
-      fit::function<void(usb_request_t*, usb_request_complete_callback_t)> callback) {
+  void SetControlInCallback(ControlInCallback callback) {
     ZX_ASSERT(synthetic_);
-    request_callback_ = std::move(callback);
+    control_in_callback_ = std::move(callback);
+  }
+
+  void SetControlOutCallback(ControlOutCallback callback) {
+    ZX_ASSERT(synthetic_);
+    control_out_callback_ = std::move(callback);
+  }
+
+  void SetServeUsbService(bool serve) { serve_usb_service_ = serve; }
+  bool serve_usb_service() const { return serve_usb_service_.load(); }
+
+  void SetConnectToEndpointStatus(zx_status_t status) { usb_server_.SetConnectStatus(status); }
+
+  void SetRegisterVmosMode(RegisterVmosMode mode) { endpoint_->SetRegisterVmosMode(mode); }
+
+  void CloseInterruptEndpoint(std::optional<zx_status_t> epitaph = std::nullopt) {
+    endpoint_->CloseBinding(epitaph);
+  }
+
+  std::optional<frequest::Request> TakePendingInterruptRequest() {
+    return endpoint_->TakePendingRequest();
+  }
+
+  void WriteInterruptVmo(uint64_t vmo_id, size_t offset, cpp20::span<const uint8_t> data) {
+    endpoint_->WriteVmo(vmo_id, offset, data);
+  }
+
+  void SendInterruptCompletions(std::vector<fendpoint::Completion> completions) {
+    endpoint_->SendCustomCompletions(std::move(completions));
   }
 
   void SetConfigureHubStatus(zx_status_t status) { configure_hub_status_ = status; }
 
   void SetEnableEndpointStatus(zx_status_t status) { enable_endpoint_status_ = status; }
 
-  void SetCancelAllStatus(zx_status_t status) { cancel_all_status_ = status; }
+  void SetCancelAllStatus(zx_status_t status) { endpoint_->SetCancelAllStatus(status); }
 
   // Sets the status returned by GetPortStatus control transfers.
   void SetGetPortStatusStatus(zx_status_t status) { get_port_status_status_ = status; }
@@ -979,22 +1542,9 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   void CompletePortReset(uint8_t port) { port_status_[port].CompleteReset(); }
 
   // Sets the length that completed interrupt requests report.
-  void SetInterruptActual(size_t actual) { interrupt_actual_ = actual; }
+  void SetInterruptActual(size_t actual) { endpoint_->SetInterruptActual(actual); }
 
-  // Optional hook invoked on the caller's thread when a non-EP0 interrupt
-  // request is queued. Returning true indicates the hook completed the request
-  // inline; returning false proceeds with normal async queuing.
-  using InterruptQueueHook =
-      fit::function<bool(usb_request_t*, const usb_request_complete_callback_t*)>;
-
-  void SetInterruptQueueHook(InterruptQueueHook hook) {
-    std::shared_ptr<const InterruptQueueHook> wrapped =
-        hook ? std::make_shared<const InterruptQueueHook>(std::move(hook)) : nullptr;
-    {
-      fbl::AutoLock l(&interrupt_queue_hook_lock_);
-      std::swap(interrupt_queue_hook_, wrapped);
-    }
-  }
+  void SetInterruptQueueHook(InterruptQueueHook hook) { endpoint_->SetQueueHook(std::move(hook)); }
 
   void SetDescriptorOverride(cpp20::span<const uint8_t> descriptor) {
     descriptor_override_ = descriptor;
@@ -1004,22 +1554,31 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   uint32_t configure_hub_seq() const { return configure_hub_seq_.load(); }
   uint32_t enable_endpoint_seq() const { return enable_endpoint_seq_.load(); }
   uint32_t power_on_seq() const { return power_on_seq_.load(); }
-  uint32_t cancel_all_count() const { return cancel_all_count_.load(); }
+  uint32_t cancel_all_count() const { return endpoint_->cancel_all_count(); }
+  uint32_t interrupt_queue_count() const { return endpoint_->queue_count(); }
+  uint32_t invalid_interrupt_request_count() const { return endpoint_->invalid_request_count(); }
+  uint8_t last_connected_endpoint() const { return usb_server_.last_connected_endpoint(); }
+  uint32_t invalid_connect_endpoint_count() const {
+    return usb_server_.invalid_connect_endpoint_count();
+  }
+  uint32_t disable_endpoint_count() const { return disable_endpoint_count_.load(); }
+  bool interrupt_endpoint_enabled() const { return interrupt_endpoint_enabled_.load(); }
+  uint32_t banjo_request_queue_count() const { return banjo_request_queue_count_.load(); }
+  uint32_t banjo_cancel_all_count() const { return banjo_cancel_all_count_.load(); }
+  uint32_t banjo_get_request_size_count() const { return banjo_get_request_size_count_.load(); }
+  uint32_t banjo_bus_request_queue_count() const { return banjo_bus_request_queue_count_.load(); }
   uint32_t get_port_status_count() const { return get_port_status_count_.load(); }
   uint32_t port_reset_count() const { return port_reset_count_.load(); }
   // Queued interrupt requests not yet handed to their completion callback.
-  int32_t interrupt_requests_in_flight() const { return interrupt_requests_in_flight_.load(); }
+  int32_t interrupt_requests_in_flight() const { return endpoint_->in_flight(); }
+  uint32_t interrupt_park_count() const { return endpoint_->park_count(); }
   // Waits until at least `target_count` interrupt requests have been parked
   // and returns the observed count.
   uint32_t WaitForInterruptParked(uint32_t target_count = 1) {
-    fbl::AutoLock l(&interrupt_park_lock_);
-    while (interrupt_park_count_ < target_count) {
-      interrupt_park_cv_.Wait(&interrupt_park_lock_);
-    }
-    return interrupt_park_count_;
+    return endpoint_->WaitForParked(target_count);
   }
   uint32_t clear_port_enable_count() const { return clear_port_enable_count_.load(); }
-  uint8_t interrupt_endpoint() const { return interrupt_endpoint_; }
+  uint8_t interrupt_endpoint() const { return interrupt_endpoint_.load(); }
   std::optional<usb_ss_ep_comp_descriptor_t> enabled_ss_companion() const {
     return enabled_ss_companion_;
   }
@@ -1039,30 +1598,28 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   std::atomic<uint32_t> configure_hub_seq_ = 0;
   std::atomic<uint32_t> enable_endpoint_seq_ = 0;
   std::atomic<uint32_t> power_on_seq_ = 0;
-  std::atomic<uint32_t> cancel_all_count_ = 0;
+  std::atomic<uint32_t> disable_endpoint_count_ = 0;
+  std::atomic<bool> interrupt_endpoint_enabled_ = false;
+  std::atomic<bool> serve_usb_service_ = true;
+  std::atomic<uint32_t> banjo_request_queue_count_ = 0;
+  std::atomic<uint32_t> banjo_cancel_all_count_ = 0;
+  std::atomic<uint32_t> banjo_get_request_size_count_ = 0;
+  std::atomic<uint32_t> banjo_bus_request_queue_count_ = 0;
   std::atomic<uint32_t> clear_port_enable_count_ = 0;
   std::atomic<zx_status_t> configure_hub_status_ = ZX_OK;
   std::atomic<zx_status_t> enable_endpoint_status_ = ZX_OK;
-  std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
   std::atomic<zx_status_t> get_port_status_status_ = ZX_OK;
   std::atomic<zx_status_t> next_port_reset_status_ = ZX_OK;
   std::atomic<bool> disconnect_on_next_port_reset_ = false;
   std::atomic<PortResetMode> next_port_reset_mode_ = PortResetMode::kImmediateEnable;
-  std::atomic<size_t> interrupt_actual_ = 1;
-  std::atomic<int32_t> interrupt_requests_in_flight_ = 0;
   std::atomic<uint32_t> get_port_status_count_ = 0;
   std::atomic<uint32_t> port_reset_count_ = 0;
-  fbl::Mutex interrupt_park_lock_;
-  fbl::ConditionVariable interrupt_park_cv_ __TA_GUARDED(interrupt_park_lock_);
-  uint32_t interrupt_park_count_ __TA_GUARDED(interrupt_park_lock_) = 0;
-  fbl::Mutex interrupt_queue_hook_lock_;
-  std::shared_ptr<const InterruptQueueHook> interrupt_queue_hook_
-      __TA_GUARDED(interrupt_queue_hook_lock_);
+  std::shared_ptr<FakeInterruptEndpoint> endpoint_;
+  FakeUsbServer usb_server_;
   std::optional<usb_ss_ep_comp_descriptor_t> enabled_ss_companion_;
   std::optional<cpp20::span<const uint8_t>> descriptor_override_;
   fbl::Mutex trace_mutex_;
   std::vector<ClearTtBufferCall> clear_tt_buffer_calls_ __TA_GUARDED(trace_mutex_);
-  std::atomic_size_t pending_requests_ = 0;
   // State change queue which is read from by a test
   IOQueue state_change_queue_;
   // Incoming request queue
@@ -1071,36 +1628,23 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   IOQueue outgoing_synchronous_methods_;
   // Queue for outgoing calls to async methods.
   IOQueue outgoing_asynchronous_methods_;
-  // Request completion queue
-  IOQueue request_completion_;
   // Indicates whether or not this test is synthetic.
   // Thread-safety: Must only be written during object construction.
   // May be read safely from any thread.
   bool synthetic_ = false;
-  // Control requests pending count
-  // Thread-safety: May be safely read or written from any thread provided that
-  // accesses are performed atomically.
-  std::atomic_int32_t control_requests_pending_ = 0;
-  // Completion event that indicates all control requests have been cleared during shutdown
-  sync_completion_t control_request_cleared_;
-  // Indicates whether or not a simulated interrupt is pending (simulated hardware register).
-  bool interrupt_pending_ = false;
   async::Loop loop_;
-  // Event waiting for an unbind to complete
-  bool unplugged_ = false;
-  std::unique_ptr<IOEntry> request_;
   fit::function<zx_status_t(uint32_t, usb_speed_t)> connect_callback_;
   // Whether or not power on is expected (simulated hardware register)
   uint8_t power_on_expected_ = 1;
   // Port status (simulated hardware register)
   PortStatus port_status_[7];
   // Interrupt endpoint set by UsbEnableEndpoint
-  uint8_t interrupt_endpoint_ = 0;
+  std::atomic<uint8_t> interrupt_endpoint_ = 0;
   void* ctx_;
   EmulationMetadata emulation_;
   usb_hub_interface_protocol_t hub_protocol_;
-  std::optional<fit::function<void(usb_request_t*, usb_request_complete_callback_t)>>
-      request_callback_;
+  std::optional<ControlInCallback> control_in_callback_;
+  std::optional<ControlOutCallback> control_out_callback_;
 };
 
 #endif  // SRC_DEVICES_USB_DRIVERS_USB_HUB_FAKE_DEVICE_H_

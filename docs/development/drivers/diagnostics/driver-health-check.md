@@ -201,11 +201,13 @@ void MyBusDriver::HealthCheck(fuchsia_driver_framework::HealthCheckRequest reque
 // May run on an IRQ or I/O dispatcher; the latch handles the hop to the driver dispatcher.
 void MyBusDriver::OnTransactionResult(zx_status_t status) {
   if (status == ZX_ERR_TIMED_OUT) {
+{% verbatim %}
     health_alert_latch_.Raise(fuchsia_driver_framework::HealthCondition{{
         .status = fuchsia_driver_framework::HealthStatus::kUnhealthy,
         .reason_code = "TRANSACTION_TIMEOUT",
         .message = "Timed out waiting for transfer completion interrupt",
     }});
+{% endverbatim %}
   } else if (status == ZX_OK) {
     health_alert_latch_.Clear("TRANSACTION_TIMEOUT");
   }

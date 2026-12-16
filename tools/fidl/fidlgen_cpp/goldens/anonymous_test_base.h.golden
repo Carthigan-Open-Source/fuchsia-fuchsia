@@ -21,6 +21,10 @@ class TestBase<::test_anonymous::SomeProtocol> : public ::fidl::Server<::test_an
                           SomeMethodCompleter::Sync& completer) {
     NotImplemented_("SomeMethod", completer);
   }
+  virtual void DeeplyNested(DeeplyNestedRequest& request,
+                            DeeplyNestedCompleter::Sync& completer) {
+    NotImplemented_("DeeplyNested", completer);
+  }
 };
 #pragma clang diagnostic pop
 

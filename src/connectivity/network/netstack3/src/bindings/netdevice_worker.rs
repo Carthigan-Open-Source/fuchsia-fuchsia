@@ -36,6 +36,7 @@ use thiserror::Error;
 use crate::bindings::devices::{NetdeviceAllocator, StaticCommonInfo, TxTask};
 use crate::bindings::interfaces_admin::{InterfaceOptions, maybe_create_local_route_tables};
 use crate::bindings::power::PowerDependencyToken;
+use crate::bindings::settings::Settings;
 use crate::bindings::stats_sampler::{InterfaceStatusBufferedState, InterfaceStatusSampler};
 use crate::bindings::sync::CoreRwLock;
 use crate::bindings::util::{IntoFidl, NeedsDataNotifier, ScopeExt as _};
@@ -110,7 +111,6 @@ pub(crate) struct NetdeviceWorker {
     task: netdevice_client::Task,
     inner: Inner,
     watch_rx_leases: bool,
-    enabled_gro_protocols: GroTransportProtocolConfig,
 }
 
 #[derive(Error, Debug)]
@@ -180,13 +180,11 @@ impl NetdeviceWorker {
             multi_vmo,
             sampled_stats_enabled: _,
             max_rolling_capture_buffer_size: _,
-            tcp_gro_enabled,
+            tcp_gro_enabled: _,
             tcp_gso_enabled: _,
+            udp_gro_enabled: _,
         } = &ctx.bindings_ctx().config;
         let watch_rx_leases = *suspend_enabled;
-        // TODO(https://fxbug.dev/555942793): Support configuring UDP GRO.
-        let enabled_gro_protocols =
-            GroTransportProtocolConfig { tcp: *tcp_gro_enabled, udp: false };
         let (session, task) = device
             .new_session_with_derivable_config(
                 "netstack3",
@@ -204,7 +202,6 @@ impl NetdeviceWorker {
             inner: Inner { device, session, state: Default::default() },
             task,
             watch_rx_leases,
-            enabled_gro_protocols,
         })
     }
 
@@ -213,13 +210,8 @@ impl NetdeviceWorker {
     }
 
     pub(crate) async fn run(self) -> Result<!, Error> {
-        let Self {
-            mut ctx,
-            inner: Inner { device: _, session, state },
-            task,
-            watch_rx_leases,
-            enabled_gro_protocols,
-        } = self;
+        let Self { mut ctx, inner: Inner { device: _, session, state }, task, watch_rx_leases } =
+            self;
         // Allow buffer shuttling to happen in other threads.
         let mut task = fasync::Scope::current().compute(task).fuse();
 
@@ -271,6 +263,12 @@ impl NetdeviceWorker {
             // significant problem since ports are seldom added or removed.
             let state = state.lock().await;
             let mut rx_buffers = ShortCircuit::new(rx_buffers.map(build_gro_input));
+            let Settings { tcp, udp, interface_defaults: _, icmp: _, device: _, ip: _ } =
+                &ctx.bindings_ctx().settings;
+            let enabled_gro_protocols = GroTransportProtocolConfig {
+                tcp: tcp.read().gro_enabled,
+                udp: udp.read().gro_enabled,
+            };
             let mut gro =
                 gro_storage.coalesce(&mut rx_buffers, enabled_gro_protocols, gro_counters);
             while let Some(item) = gro.next() {

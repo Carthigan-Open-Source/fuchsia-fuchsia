@@ -328,7 +328,12 @@ impl LinuxTouchEventParser {
                 | uapi::ABS_MT_PRESSURE
                 | uapi::ABS_MT_DISTANCE
                 | uapi::ABS_MT_TOOL_X
-                | uapi::ABS_MT_TOOL_Y => {
+                | uapi::ABS_MT_TOOL_Y
+                // Type B multitouch input streams commonly emit legacy single-touch mirror events
+                // (`ABS_X`/`ABS_Y`/`ABS_PRESSURE`) before `SYN_REPORT`.
+                | uapi::ABS_X
+                | uapi::ABS_Y
+                | uapi::ABS_PRESSURE => {
                     // We don't use these event. Just respsond Ok.
                     Ok(None)
                 }
@@ -408,7 +413,7 @@ mod touchscreen_linux_fuchsia_tests {
     }
 
     #[test_case(input_event(uapi::EV_KEY, uapi::KEY_A, 1); "unsupported keycode")]
-    #[test_case(input_event(uapi::EV_ABS, uapi::ABS_PRESSURE, 1); "unsupported ABS event")]
+    #[test_case(input_event(uapi::EV_ABS, uapi::ABS_WHEEL, 1); "unsupported ABS event")]
     #[test_case(input_event(uapi::EV_SYN, uapi::SYN_MT_REPORT, 1); "Type A")]
     #[test_case(input_event(uapi::EV_SYN, uapi::SYN_CONFIG, 1); "unsupported SYN event")]
     fn handle_input_event_error(e: uapi::input_event) {
@@ -428,6 +433,9 @@ mod touchscreen_linux_fuchsia_tests {
     #[test_case(input_event(uapi::EV_ABS, uapi::ABS_MT_DISTANCE, 1); "ignore ABS_MT_DISTANCE event")]
     #[test_case(input_event(uapi::EV_ABS, uapi::ABS_MT_TOOL_X, 1); "ignore ABS_MT_TOOL_X event")]
     #[test_case(input_event(uapi::EV_ABS, uapi::ABS_MT_TOOL_Y , 1); "ignore ABS_MT_TOOL_Y event")]
+    #[test_case(input_event(uapi::EV_ABS, uapi::ABS_X, 1); "ignore ABS_X event")]
+    #[test_case(input_event(uapi::EV_ABS, uapi::ABS_Y, 1); "ignore ABS_Y event")]
+    #[test_case(input_event(uapi::EV_ABS, uapi::ABS_PRESSURE, 1); "ignore ABS_PRESSURE event")]
     fn handle_input_event_ignore(e: uapi::input_event) {
         let mut parser = LinuxTouchEventParser::create();
         assert_eq!(parser.handle(e), Ok(None));
@@ -873,6 +881,72 @@ mod touchscreen_linux_fuchsia_tests {
             Ok(Some(futinput::TouchInputReport { contacts: Some(vec![]), ..Default::default() }))
         );
         // should remove the mapping.
+        assert_eq!(parser, LinuxTouchEventParser::default());
+    }
+
+    #[test]
+    fn type_b_multitouch_with_single_touch_mirror_events() {
+        let mut parser = LinuxTouchEventParser::create();
+
+        // Touch down: Type B multitouch events followed by legacy single-touch mirror events.
+        for e in [
+            input_event(uapi::EV_ABS, uapi::ABS_MT_SLOT, 0),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_TRACKING_ID, 1),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_POSITION_X, 100),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_POSITION_Y, 200),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_PRESSURE, 50),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_TOUCH_MAJOR, 10),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_TOUCH_MINOR, 8),
+            input_event(uapi::EV_KEY, uapi::BTN_TOUCH, 1),
+            input_event(uapi::EV_ABS, uapi::ABS_X, 100),
+            input_event(uapi::EV_ABS, uapi::ABS_Y, 200),
+            input_event(uapi::EV_ABS, uapi::ABS_PRESSURE, 50),
+        ] {
+            assert_eq!(parser.handle(e), Ok(None));
+        }
+        assert_eq!(
+            parser.handle(input_event(uapi::EV_SYN, uapi::SYN_REPORT, 0)),
+            Ok(Some(futinput::TouchInputReport {
+                contacts: Some(vec![futinput::ContactInputReport {
+                    contact_id: Some(0),
+                    position_x: Some(100),
+                    position_y: Some(200),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }))
+        );
+        assert_eq!(
+            parser,
+            LinuxTouchEventParser {
+                cached_events: vec![],
+                slot_id_to_tracking_id: SortedVecMap::from([(0, 1)]),
+                slot_id_to_contact: SortedVecMap::from([(
+                    0,
+                    futinput::ContactInputReport {
+                        contact_id: Some(0),
+                        position_x: Some(100),
+                        position_y: Some(200),
+                        ..Default::default()
+                    }
+                )]),
+                ..LinuxTouchEventParser::default()
+            }
+        );
+
+        // Touch up: lift contact with legacy mirror pressure/button release.
+        for e in [
+            input_event(uapi::EV_ABS, uapi::ABS_MT_SLOT, 0),
+            input_event(uapi::EV_ABS, uapi::ABS_MT_TRACKING_ID, -1),
+            input_event(uapi::EV_KEY, uapi::BTN_TOUCH, 0),
+            input_event(uapi::EV_ABS, uapi::ABS_PRESSURE, 0),
+        ] {
+            assert_eq!(parser.handle(e), Ok(None));
+        }
+        assert_eq!(
+            parser.handle(input_event(uapi::EV_SYN, uapi::SYN_REPORT, 0)),
+            Ok(Some(futinput::TouchInputReport { contacts: Some(vec![]), ..Default::default() }))
+        );
         assert_eq!(parser, LinuxTouchEventParser::default());
     }
 }

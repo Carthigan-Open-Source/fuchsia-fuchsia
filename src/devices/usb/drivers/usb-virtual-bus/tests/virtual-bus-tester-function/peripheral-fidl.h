@@ -62,11 +62,14 @@ class FidlTestFunction : public TestFunction,
   };
 
   zx::result<> SetFunctionInterface(bool connect) override;
+  zx_status_t DisableEndpoints();
   void QueueOut() override;
   void QueueIn(std::vector<uint8_t> data) override;
 
   void OutComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
   void InComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+
+  bool pending_endpoint_disable_ = false;
 
   fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunction> function_;
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_function::UsbFunctionInterface>>

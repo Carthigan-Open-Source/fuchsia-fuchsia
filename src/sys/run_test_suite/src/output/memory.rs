@@ -62,6 +62,8 @@ pub struct EntityReport {
     pub artifacts: Vec<(ArtifactType, InMemoryArtifact)>,
     pub directories: Vec<(DirectoryArtifactType, InMemoryDirectoryWriter)>,
     pub runner: Option<String>,
+    pub setup_succeeded: Option<bool>,
+    pub teardown_succeeded: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -96,8 +98,16 @@ impl Reporter for InMemoryReporter {
     }
 
     fn set_entity_info(&self, entity: &EntityId, info: &EntityInfo) {
+        let mut entities = self.entities.lock();
+        let entry = entities.entry(*entity).or_default();
         if let Some(runner) = &info.runner {
-            self.entities.lock().entry(*entity).or_default().runner = Some(runner.clone());
+            entry.runner = Some(runner.clone());
+        }
+        if let Some(setup_succeeded) = info.setup_succeeded {
+            entry.setup_succeeded = Some(setup_succeeded);
+        }
+        if let Some(teardown_succeeded) = info.teardown_succeeded {
+            entry.teardown_succeeded = Some(teardown_succeeded);
         }
     }
 

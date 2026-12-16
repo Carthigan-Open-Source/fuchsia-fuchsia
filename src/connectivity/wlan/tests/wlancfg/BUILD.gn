@@ -205,6 +205,7 @@ python_mobly_test("reboot_hard_test") {
     "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
   ]
   test_cases = [ "re:test_hard_reboot_.*" ]
+  timeout_secs = 650
 }
 
 python_mobly_test("suspend_resume_test") {

@@ -21,6 +21,10 @@ RSPROXY_WRAP_SH = "rsproxy-wrap.sh"
 # themselves with besproxy. Typically set by the Fuchsia build infrastructure.
 ENV_FX_INTERNAL_BAZEL_BESPROXY = "FX_INTERNAL_BAZEL_BESPROXY"
 
+# Environment variable exported by upstream rsproxy-wrap.sh pointing to the
+# active FIFO pipe used to stream build events to rsproxy.
+ENV_RSPROXY_FIFO = "RSPROXY_FIFO"
+
 
 def bin_dir(fuchsia_dir: pathlib.Path, host_tag: str) -> pathlib.Path:
     """Returns the prebuilt rsclient bin directory for the given host platform-arch tag.

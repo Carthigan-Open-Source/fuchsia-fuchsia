@@ -32,6 +32,10 @@ rustc_macro("filter_methods_macro") {
   crate_name = "filter_methods_macro"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
+  visibility = [
+    ":*",
+    "//src/starnix/kernel/core:*",
+  ]
   deps = [
     "//third_party/rust_crates:proc-macro2",
     "//third_party/rust_crates:quote",

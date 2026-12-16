@@ -25,12 +25,13 @@ load(":fidl_rust_next_library.bzl", "fidl_rust_next_library")
 load(":fidl_summary.bzl", "fidl_summary")
 
 # LINT.IfChange(determine_fidlc_versioned_arg)
-def _get_fidlc_versioned_arg(
+def get_fidlc_versioned_arg(
         library_name,
         versioned,
         category,
         stable,
-        testonly):
+        testonly,
+        package_name):
     """Determines the value of the `versioned` argument to pass to fidlc.
 
     Also determines whether compatibility tests are required.
@@ -41,11 +42,14 @@ def _get_fidlc_versioned_arg(
         category: The value of the `category` attribute.
         stable: The value of the `stable` attribute.
         testonly: The value of the `testonly` attribute.
+        package_name: The Bazel package name (without leading "//"), e.g. from
+            `native.package_name()`.
 
     Returns:
         fidlc_versioned_arg: The value of the `versioned` argument to pass to fidlc.
         requires_compatibility_tests: Whether compatibility tests are required.
     """
+
     # Assume `category` validation is done elsewhere.
 
     # All libraries in an SDK category require compatibility tests.
@@ -56,15 +60,16 @@ def _get_fidlc_versioned_arg(
     is_idk_included_publishable = \
         requires_compatibility_tests and category == "partner"
 
-    is_vendor_library = native.package_name().startswith("//vendor/")
-    if is_vendor_library:
-        if category and category != "partner":
-            fail(library_name + ": In vendor repos, only libraries in the vendor IDK should have `sdk_category` set.")
+    is_vendor_library = ("//" + package_name).startswith("//vendor/")
+    is_unversioned_vendor_idk = False
+    if is_vendor_library and category:
+        if category != "partner":
+            fail(library_name + ": In vendor repos, only libraries in the vendor IDK should have `category` set.")
         if versioned != "unversioned":
             fail(library_name + ": `versioned` must be 'unversioned' for vendor IDK libraries.")
 
         # Vendor IDK libraries are `is_idk_included_publishable` but not
-        # in the "fuchsia" namespace, not intended to be compaitibility
+        # in the "fuchsia" namespace, not intended to be compatibility
         # tested, and do not appear in allowlists. They specify
         # "unversioned" for clarity.
         if not is_idk_included_publishable:
@@ -72,8 +77,6 @@ def _get_fidlc_versioned_arg(
         requires_compatibility_tests = False
 
         is_unversioned_vendor_idk = True
-    else:
-        is_unversioned_vendor_idk = False
 
     # All stable libraries must be included in an SDK [category] and require
     # compatibility tests, but the inverse is not always true.
@@ -101,7 +104,7 @@ def _get_fidlc_versioned_arg(
         library_name in _libraries_in_unsupported_scenarios
 
     # TODO(https://fxbug.dev/364422340): Remove when the internal "zx" library is properly versioned.
-    _is_internal_zx_library = native.package_name() == "zircon/vdso" and library_name == "zx"
+    _is_internal_zx_library = package_name == "zircon/vdso" and library_name == "zx"
 
     # //sdk/banjo/fuchsia.sysmem is the only Banjo library with versioning.
     # Banjo libraries do not have an SDK category and are not marked stable,
@@ -270,12 +273,13 @@ def _fidl_library_impl(
     # in `fidl_ir()`.
     fidl_ir_target_name = name
 
-    fidlc_versioned_arg, requires_compatibility_tests = _get_fidlc_versioned_arg(
+    fidlc_versioned_arg, requires_compatibility_tests = get_fidlc_versioned_arg(
         library_name = library_name,
         versioned = versioned,
         category = category,
         stable = stable,
         testonly = testonly,
+        package_name = native.package_name(),
     )
 
     # LINT.IfChange(ir_compilation)

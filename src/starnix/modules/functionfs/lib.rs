@@ -4,11 +4,12 @@
 
 #![recursion_limit = "256"]
 
+mod adb_policy;
+mod endpoint_actor;
 mod slot_pool;
 
-use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_hardware_adb as fadb;
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_component::client::Service;
 use fuchsia_inspect as inspect;
 use futures::{FutureExt, StreamExt, pin_mut};
@@ -39,6 +40,8 @@ use starnix_uapi::{
 };
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +70,13 @@ const ADB_DIRECTORY: &str = "/svc/fuchsia.hardware.adb.Service";
 // writes occur within this time period, Starnix will be allowed to suspend.
 pub(crate) const ADB_INTERACTION_TIMEOUT: zx::Duration<zx::MonotonicTimeline> =
     zx::Duration::from_seconds(2);
+
+// Maximum time to wait for StartAdb / StopAdb control RPCs so an unresponsive driver or role
+// switch cannot stall subsequent FunctionFS sessions indefinitely.
+const ADB_CONTROL_RPC_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+
+// Delay between failed ADB device connection attempts when no watcher event wakes the loop.
+const ADB_RECONNECT_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(500);
 
 enum PendingState<T> {
     Waiting,
@@ -113,6 +123,11 @@ impl<T> PendingResult<T> {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(*self.state.lock(), PendingState::Waiting)
+    }
 }
 
 struct ReadCommand {
@@ -146,15 +161,16 @@ struct EventRecord {
 }
 
 #[derive(Default)]
-struct FunctionFsStats {
-    ep1_total_bytes_read: AtomicU64,
-    ep1_read_count: AtomicU64,
-    ep1_read_errors: AtomicU64,
-    ep1_buffer_overflow_errors: AtomicU64,
+pub(crate) struct FunctionFsStats {
+    pub(crate) ep1_total_bytes_read: AtomicU64,
+    pub(crate) ep1_read_count: AtomicU64,
+    pub(crate) ep1_read_errors: AtomicU64,
+    pub(crate) ep1_buffer_overflow_errors: AtomicU64,
 
-    ep2_total_bytes_written: AtomicU64,
-    ep2_write_count: AtomicU64,
-    ep2_write_errors: AtomicU64,
+    pub(crate) ep2_total_bytes_written: AtomicU64,
+    pub(crate) ep2_write_count: AtomicU64,
+    pub(crate) ep2_write_errors: AtomicU64,
+    pub(crate) ep2_dropped_stale_tx: AtomicU64,
 }
 
 fn create_lazy_inspect_node(
@@ -255,6 +271,7 @@ async fn handle_adb(
     message_counter: Option<OwnedMessageCounterHandle>,
     read_commands: async_channel::Receiver<ReadCommand>,
     write_commands: async_channel::Receiver<WriteCommand>,
+    closed_rx: async_channel::Receiver<Infallible>,
     state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
     stats: Arc<FunctionFsStats>,
     session_id: u64,
@@ -310,20 +327,26 @@ async fn handle_adb(
             }
         }
 
-        let mut state_locked = state.lock();
-        if state_locked.session_id == session_id {
-            let _ = state_locked.device_proxy.take();
-            state_locked.is_online = false;
-            state_locked.has_input_output_endpoints = false;
-            state_locked.adb_read_channel = None;
-            state_locked.adb_write_channel = None;
-            state_locked.event_queue.push_back(usb_functionfs_event {
-                type_: usb_functionfs_event_type_FUNCTIONFS_UNBIND as u8,
-                ..Default::default()
-            });
-            state_locked.record_event("UNBIND");
-            state_locked.waiters.notify_fd_events(FdEvents::POLLIN);
-            state_locked.waiters.notify_all();
+        let old_session = {
+            let mut state_locked = state.lock();
+            if state_locked.session_id == session_id {
+                state_locked.is_online = false;
+                state_locked.has_input_output_endpoints = false;
+                let old_session = state_locked.active_session.take();
+                state_locked.event_queue.push_back(usb_functionfs_event {
+                    type_: usb_functionfs_event_type_FUNCTIONFS_UNBIND as u8,
+                    ..Default::default()
+                });
+                state_locked.record_event("UNBIND");
+                state_locked.waiters.notify_fd_events(FdEvents::POLLIN);
+                state_locked.waiters.notify_all();
+                old_session
+            } else {
+                None
+            }
+        };
+        if let Some(session) = old_session {
+            session.close();
         }
     }
 
@@ -469,18 +492,35 @@ async fn handle_adb(
             .await;
     }
 
+    let (timeouts_sender, timeouts_receiver) = async_channel::unbounded();
     {
-        let (timeouts_sender, timeouts_receiver) = async_channel::unbounded();
         let event_future =
             handle_events(proxy.take_event_stream(), message_counter.as_deref(), state, session_id);
         let write_commands_future =
-            handle_write_commands(&proxy, timeouts_sender.clone(), write_commands, &stats);
+            handle_write_commands(&proxy, timeouts_sender.clone(), write_commands.clone(), &stats);
         let read_commands_future =
-            handle_read_commands(&proxy, timeouts_sender, read_commands, &stats);
+            handle_read_commands(&proxy, timeouts_sender, read_commands.clone(), &stats);
         let timeout_future = handle_idle_timeouts(timeouts_receiver, message_counter.as_deref());
-        futures::join!(event_future, write_commands_future, read_commands_future, timeout_future);
+        let session_future = futures::future::join4(
+            event_future,
+            write_commands_future,
+            read_commands_future,
+            timeout_future,
+        )
+        .fuse();
+        let closed_future = closed_rx.recv().fuse();
+        pin_mut!(session_future, closed_future);
+        futures::select_biased! {
+            _ = closed_future => {}
+            _ = session_future => {}
+        }
     }
+
     drop(proxy);
+    read_commands.close();
+    while read_commands.try_recv().is_ok() {}
+    write_commands.close();
+    while write_commands.try_recv().is_ok() {}
     drop(message_counter);
 }
 
@@ -539,8 +579,22 @@ impl FileSystemOps for FunctionFs {
     }
 }
 
+struct SessionChannels {
+    read_tx: async_channel::Sender<ReadCommand>,
+    write_tx: async_channel::Sender<WriteCommand>,
+    closed_tx: async_channel::Sender<Infallible>,
+}
+
+impl SessionChannels {
+    fn close(self) {
+        self.read_tx.close();
+        self.write_tx.close();
+        self.closed_tx.close();
+    }
+}
+
 #[derive(Default)]
-struct FunctionFsState {
+pub(crate) struct FunctionFsState {
     // Keeps track of the number of open FileObjects across FunctionFS endpoints (ep0, ep1, ep2).
     // When all FileObjects are closed, the filesystem resets to its initial state (`ffs->opened`).
     // See https://docs.kernel.org/usb/functionfs.html.
@@ -548,14 +602,14 @@ struct FunctionFsState {
 
     // Monotonically increasing session ID to prevent stale async event streams from
     // injecting FUNCTIONFS_UNBIND/DISABLE into a newly opened control session.
-    session_id: u64,
+    pub(crate) session_id: u64,
 
     // Whether the FunctionFS has input/output endpoints, which are /ep2 and /ep1
     // respectively. /ep0 is the control endpoint and is always available.
-    has_input_output_endpoints: bool,
+    pub(crate) has_input_output_endpoints: bool,
 
     // Whether the FunctionFS is currently online (host connected).
-    is_online: bool,
+    pub(crate) is_online: bool,
 
     // Number of times all control endpoints have closed and reset the filesystem.
     control_resets: u64,
@@ -564,21 +618,24 @@ struct FunctionFsState {
     event_history: VecDeque<EventRecord>,
     next_event_id: usize,
 
-    adb_read_channel: Option<async_channel::Sender<ReadCommand>>,
-    adb_write_channel: Option<async_channel::Sender<WriteCommand>>,
+    // Per-session read/write command channels and close signal for the currently active session.
+    active_session: Option<SessionChannels>,
 
-    // FIDL binding to the adb driver, for start and stop calls.
-    device_proxy: Option<fadb::DeviceSynchronousProxy>,
+    // Latest pending session waiting for the sequential background worker, paired with a bounded(1)
+    // wake channel so each session's `StopAdb` completes before the next session's `StartAdb`
+    // begins without queuing superseded dead sessions.
+    pending_session: Option<SessionSpec>,
+    session_wake_tx: Option<async_channel::Sender<()>>,
 
     // FunctionFs events that indicate the connection state, to be read through
     // the control endpoint.
-    event_queue: VecDeque<usb_functionfs_event>,
+    pub(crate) event_queue: VecDeque<usb_functionfs_event>,
 
-    waiters: WaitQueue,
+    pub(crate) waiters: WaitQueue,
 }
 
 impl FunctionFsState {
-    fn record_event(&mut self, event: impl Into<Cow<'static, str>>) {
+    pub(crate) fn record_event(&mut self, event: impl Into<Cow<'static, str>>) {
         if self.event_history.len() == MAX_INSPECT_EVENTS {
             self.event_history.pop_front();
         }
@@ -590,8 +647,55 @@ impl FunctionFsState {
             event: event.into(),
         });
     }
+
+    #[cfg(test)]
+    pub(crate) fn event_names(&self) -> Vec<String> {
+        self.event_history.iter().map(|r| r.event.to_string()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_active_session(&mut self) -> async_channel::Receiver<Infallible> {
+        let (read_tx, _read_rx) = async_channel::unbounded();
+        let (write_tx, _write_rx) = async_channel::unbounded();
+        let (closed_tx, closed_rx) = async_channel::bounded(1);
+        self.active_session = Some(SessionChannels { read_tx, write_tx, closed_tx });
+        closed_rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_session(&self) -> bool {
+        self.active_session.is_some()
+    }
 }
 
+#[allow(dead_code)]
+pub(crate) fn teardown_session_state(
+    state: &Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
+    session_id: u64,
+) {
+    let old_session = {
+        let mut state_locked = state.lock();
+        if state_locked.session_id != session_id {
+            return;
+        }
+        state_locked.is_online = false;
+        state_locked.has_input_output_endpoints = false;
+        let old_session = state_locked.active_session.take();
+        state_locked.event_queue.push_back(usb_functionfs_event {
+            type_: usb_functionfs_event_type_FUNCTIONFS_UNBIND as u8,
+            ..Default::default()
+        });
+        state_locked.record_event("UNBIND");
+        state_locked.waiters.notify_fd_events(FdEvents::POLLIN);
+        state_locked.waiters.notify_all();
+        old_session
+    };
+    if let Some(session) = old_session {
+        session.close();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum AdbProxyMode {
     /// Don't proxy events at all.
     None,
@@ -602,159 +706,292 @@ pub enum AdbProxyMode {
     WakeContainer,
 }
 
-async fn connect_to_device(
+struct SessionSpec {
+    read_commands: async_channel::Receiver<ReadCommand>,
+    write_commands: async_channel::Receiver<WriteCommand>,
+    closed_rx: async_channel::Receiver<Infallible>,
+    session_id: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartAdbError {
+    TimedOut,
+    DriverError(zx::Status),
+    FidlClosed,
+    FidlError(String),
+    NoDevice,
+}
+
+impl StartAdbError {
+    fn log_if_needed(&self, last_logged: &mut Option<Self>) {
+        match self {
+            Self::TimedOut => {
+                log_warn!(
+                    "Timed out after {}s waiting for StartAdb",
+                    ADB_CONTROL_RPC_TIMEOUT.into_seconds()
+                );
+                *last_logged = Some(Self::TimedOut);
+            }
+            Self::DriverError(status) => {
+                if last_logged.as_ref() != Some(self) {
+                    log_warn!("Failed to start adb driver: {status}");
+                    *last_logged = Some(Self::DriverError(*status));
+                }
+            }
+            Self::FidlError(msg) => {
+                if last_logged.as_ref() != Some(self) {
+                    log_warn!("FIDL error calling StartAdb: {msg}");
+                    *last_logged = Some(Self::FidlError(msg.clone()));
+                }
+            }
+            Self::FidlClosed | Self::NoDevice => {}
+        }
+    }
+}
+
+async fn start_adb_on_device(
+    device_proxy: fadb::DeviceProxy,
     proxy: AdbProxyMode,
 ) -> Result<
-    (fadb::DeviceSynchronousProxy, fadb::UsbAdbImpl_Proxy, Option<OwnedMessageCounterHandle>),
-    Errno,
+    (fadb::DeviceProxy, fadb::UsbAdbImpl_Proxy, Option<OwnedMessageCounterHandle>),
+    StartAdbError,
 > {
-    let service = Service::open(fadb::ServiceMarker).map_err(|_| errno!(EINVAL))?;
-    let instances = service.enumerate().await.map_err(|_| errno!(EINVAL))?;
+    let (adb_client, server_end) = fidl::endpoints::create_endpoints::<fadb::UsbAdbImpl_Marker>();
+    let (adb_channel, message_counter) = match proxy {
+        AdbProxyMode::None => (adb_client.into_channel(), None),
+        AdbProxyMode::WakeContainer => {
+            let (channel, message_counter) = create_proxy_for_wake_events_counter_zero(
+                adb_client.into_channel(),
+                "adb".to_string(),
+            );
+            (channel, Some(OwnedMessageCounter::new("adb", Some(message_counter))))
+        }
+    };
 
-    for instance in instances {
-        let Ok(device_proxy) = instance.connect_to_adb() else {
-            continue;
-        };
+    let start_res = device_proxy
+        .start_adb(server_end, None, None)
+        .map(Some)
+        .on_timeout(fasync::MonotonicInstant::after(ADB_CONTROL_RPC_TIMEOUT), || None)
+        .await;
 
-        let (adb_proxy, server_end) =
-            fidl::endpoints::create_sync_proxy::<fadb::UsbAdbImpl_Marker>();
-        let (adb_channel, message_counter) = match proxy {
-            AdbProxyMode::None => (adb_proxy.into_channel(), None),
-            AdbProxyMode::WakeContainer => {
-                let (channel, message_counter) = create_proxy_for_wake_events_counter_zero(
-                    adb_proxy.into_channel(),
-                    "adb".to_string(),
-                );
-                (channel, Some(OwnedMessageCounter::new("adb", Some(message_counter))))
-            }
-        };
-
-        let timer =
-            fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_seconds(5))).fuse();
-        let start_fut = device_proxy.start_adb(server_end, None, None).fuse();
-        pin_mut!(timer, start_fut);
-        let start_ok = futures::select! {
-            res = start_fut => matches!(res, Ok(Ok(()))),
-            _ = timer => false,
-        };
-
-        if start_ok {
-            let Ok(channel) = device_proxy.into_channel() else {
-                continue;
-            };
-            let device_proxy = fadb::DeviceSynchronousProxy::new(channel.into_zx_channel());
+    let err = match start_res {
+        Some(Ok(Ok(()))) => {
             let adb_proxy =
                 fadb::UsbAdbImpl_Proxy::new(fidl::AsyncChannel::from_channel(adb_channel));
             return Ok((device_proxy, adb_proxy, message_counter));
         }
-    }
-
-    error!(EBUSY)
-}
-
-async fn manage_adb_connection(
-    read_commands: async_channel::Receiver<ReadCommand>,
-    write_commands: async_channel::Receiver<WriteCommand>,
-    state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
-    stats: Arc<FunctionFsStats>,
-    session_id: u64,
-) {
-    let mut watcher = match Service::open(fadb::ServiceMarker) {
-        Ok(service) => service.watch().await.ok(),
-        Err(_) => None,
+        Some(Ok(Err(status))) => StartAdbError::DriverError(zx::Status::err_from_raw(status)),
+        Some(Err(err)) if err.is_closed() => StartAdbError::FidlClosed,
+        Some(Err(err)) => StartAdbError::FidlError(err.to_string()),
+        None => StartAdbError::TimedOut,
     };
 
-    loop {
-        // Verify that the session is still active.
-        {
-            let state_locked = state.lock();
-            if state_locked.session_id != session_id
-                || !state_locked.has_input_output_endpoints
-                || state_locked.num_open_file_objects == 0
-            {
-                return;
-            }
-        }
+    drop(adb_channel);
+    drop(message_counter);
+    Err(err)
+}
 
-        // Try connecting to the ADB device asynchronously.
-        if let Ok((device_proxy, adb_proxy, message_counter)) =
-            connect_to_device(AdbProxyMode::WakeContainer).await
-        {
-            {
-                let mut state_locked = state.lock();
-                if state_locked.session_id != session_id || !state_locked.has_input_output_endpoints
-                {
-                    let deadline = zx::MonotonicInstant::after(zx::Duration::from_seconds(5));
-                    if let Err(e) = device_proxy.stop_adb(deadline) {
-                        log_warn!("Failed to stop adb driver after session cancelled: {e:?}");
-                    }
-                    return;
-                }
-                state_locked.device_proxy = Some(device_proxy);
-            }
+async fn connect_to_device(
+    proxy: AdbProxyMode,
+) -> Result<
+    (fadb::DeviceProxy, fadb::UsbAdbImpl_Proxy, Option<OwnedMessageCounterHandle>),
+    StartAdbError,
+> {
+    let service = Service::open(fadb::ServiceMarker).map_err(|_| StartAdbError::NoDevice)?;
+    let instances = service.enumerate().await.map_err(|_| StartAdbError::NoDevice)?;
 
-            handle_adb(
-                adb_proxy,
-                message_counter,
-                read_commands.clone(),
-                write_commands.clone(),
-                Arc::clone(&state),
-                Arc::clone(&stats),
-                session_id,
-            )
-            .await;
-
-            {
-                let mut state_locked = state.lock();
-                if state_locked.session_id == session_id {
-                    let _ = state_locked.device_proxy.take();
-                }
-            }
-        } else {
-            // Sleep 500ms unconditionally when retrying a failed connection.
-            fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_millis(500))).await;
-        }
-
-        // Check if session ended before waiting for the next connection.
-        {
-            let state_locked = state.lock();
-            if state_locked.session_id != session_id
-                || !state_locked.has_input_output_endpoints
-                || state_locked.num_open_file_objects == 0
-            {
-                return;
-            }
-        }
-
-        // If no ADB instances currently exist, park on the watcher until an instance appears.
-        let has_instances = match Service::open(fadb::ServiceMarker) {
-            Ok(service) => {
-                service.enumerate().await.map(|instances| !instances.is_empty()).unwrap_or(false)
-            }
-            Err(_) => false,
+    let mut last_err = StartAdbError::NoDevice;
+    for instance in instances {
+        let Ok(device_proxy) = instance.connect_to_adb() else {
+            continue;
         };
-        if !has_instances {
-            if let Some(w) = watcher.as_mut() {
-                match w.next().await {
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) | None => {
-                        // Watcher stream ended or errored; re-open service watcher.
-                        watcher = match Service::open(fadb::ServiceMarker) {
-                            Ok(service) => service.watch().await.ok(),
-                            Err(_) => None,
-                        };
+        match start_adb_on_device(device_proxy, proxy).await {
+            Ok(connected) => return Ok(connected),
+            Err(err) => last_err = err,
+        }
+    }
+
+    Err(last_err)
+}
+
+async fn stop_adb_bounded(device_proxy: &fadb::DeviceProxy) {
+    // Bound StopAdb so an unresponsive driver or role switch cannot stall subsequent FunctionFS
+    // sessions indefinitely.
+    device_proxy
+        .stop_adb()
+        .map(|res| match res {
+            Ok(Ok(())) => {}
+            Ok(Err(status)) => {
+                log_warn!("Failed to stop adb driver: {}", zx::Status::err_from_raw(status));
+            }
+            Err(err) => {
+                if !err.is_closed() {
+                    log_warn!("FIDL error calling StopAdb: {err}");
+                }
+            }
+        })
+        .on_timeout(fasync::MonotonicInstant::after(ADB_CONTROL_RPC_TIMEOUT), || {
+            log_warn!(
+                "Timed out after {}s waiting for StopAdb",
+                ADB_CONTROL_RPC_TIMEOUT.into_seconds()
+            );
+        })
+        .await;
+}
+
+/// Waits `ADB_RECONNECT_RETRY_DELAY` before retrying, returning `false` immediately if `closed_rx`
+/// closes first.
+async fn wait_retry_delay(closed_rx: &async_channel::Receiver<Infallible>) -> bool {
+    closed_rx
+        .recv()
+        .map(|_| false)
+        .on_timeout(fasync::MonotonicInstant::after(ADB_RECONNECT_RETRY_DELAY), || true)
+        .await
+}
+
+fn is_session_active(
+    state: &LockDepMutex<FunctionFsState, FunctionFsStateLock>,
+    session_id: u64,
+) -> bool {
+    let state_locked = state.lock();
+    state_locked.session_id == session_id
+        && state_locked.has_input_output_endpoints
+        && state_locked.num_open_file_objects > 0
+}
+
+fn take_pending_session(
+    state: &LockDepMutex<FunctionFsState, FunctionFsStateLock>,
+    session_wake_rx: &async_channel::Receiver<()>,
+) -> Option<SessionSpec> {
+    let mut state_locked = state.lock();
+    while session_wake_rx.try_recv().is_ok() {}
+    state_locked.pending_session.take()
+}
+
+async fn run_adb_sessions<C, CFut, H, HFut, W, WFut, S>(
+    session_wake_rx: async_channel::Receiver<()>,
+    mut connect_fn: C,
+    mut has_instances_fn: H,
+    mut open_watcher_fn: W,
+    state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
+    stats: Arc<FunctionFsStats>,
+) where
+    C: FnMut() -> CFut,
+    CFut: Future<
+        Output = Result<
+            (fadb::DeviceProxy, fadb::UsbAdbImpl_Proxy, Option<OwnedMessageCounterHandle>),
+            StartAdbError,
+        >,
+    >,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = bool>,
+    W: FnMut() -> WFut,
+    WFut: Future<Output = Option<S>>,
+    S: futures::Stream + Unpin,
+{
+    loop {
+        let session = match take_pending_session(&state, &session_wake_rx) {
+            Some(session) => session,
+            None => {
+                if session_wake_rx.recv().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let SessionSpec { read_commands, write_commands, closed_rx, session_id } = session;
+        let mut last_connect_err: Option<StartAdbError> = None;
+        loop {
+            if closed_rx.is_closed() || !is_session_active(&state, session_id) {
+                break;
+            }
+
+            // Try connecting to the ADB device asynchronously.
+            match connect_fn().await {
+                Ok((device_proxy, adb_proxy, message_counter)) => {
+                    last_connect_err = None;
+                    if !closed_rx.is_closed() && is_session_active(&state, session_id) {
+                        handle_adb(
+                            adb_proxy,
+                            message_counter,
+                            read_commands.clone(),
+                            write_commands.clone(),
+                            closed_rx.clone(),
+                            Arc::clone(&state),
+                            Arc::clone(&stats),
+                            session_id,
+                        )
+                        .await;
+                    } else {
+                        drop(adb_proxy);
+                        drop(message_counter);
+                    }
+
+                    stop_adb_bounded(&device_proxy).await;
+                }
+                Err(err) => {
+                    err.log_if_needed(&mut last_connect_err);
+                    if !wait_retry_delay(&closed_rx).await {
+                        break;
                     }
                 }
-            } else {
-                fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_millis(500)))
-                    .await;
-                watcher = match Service::open(fadb::ServiceMarker) {
-                    Ok(service) => service.watch().await.ok(),
-                    Err(_) => None,
-                };
+            }
+
+            if closed_rx.is_closed() || !is_session_active(&state, session_id) {
+                break;
+            }
+
+            // If no ADB instances currently exist, open a watcher lazily so events are not
+            // buffered while connected, and park until an instance appears.
+            if !has_instances_fn().await {
+                let mut watcher: Option<S> = open_watcher_fn().await;
+                if let Some(w) = watcher.as_mut() {
+                    let closed_fut = closed_rx.recv().fuse();
+                    let watch_fut = w.next().fuse();
+                    pin_mut!(closed_fut, watch_fut);
+                    let stream_ended = futures::select_biased! {
+                        _ = closed_fut => break,
+                        item = watch_fut => item.is_none(),
+                    };
+                    drop(watcher);
+                    if stream_ended && !wait_retry_delay(&closed_rx).await {
+                        break;
+                    }
+                } else if !wait_retry_delay(&closed_rx).await {
+                    break;
+                }
             }
         }
     }
+}
+
+async fn manage_adb_sessions(
+    session_wake_rx: async_channel::Receiver<()>,
+    state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
+    stats: Arc<FunctionFsStats>,
+) {
+    run_adb_sessions(
+        session_wake_rx,
+        || connect_to_device(AdbProxyMode::WakeContainer),
+        || async {
+            match Service::open(fadb::ServiceMarker) {
+                Ok(service) => service
+                    .enumerate()
+                    .await
+                    .map(|instances| !instances.is_empty())
+                    .unwrap_or(false),
+                Err(_) => false,
+            }
+        },
+        || async {
+            let service = Service::open(fadb::ServiceMarker).ok()?;
+            let stream = service.watch().await.ok()?;
+            Some(stream.take_while(|res| futures::future::ready(res.is_ok())))
+        },
+        state,
+        stats,
+    )
+    .await;
 }
 
 #[derive(Default)]
@@ -762,6 +999,27 @@ struct FunctionFsRootDir {
     state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
     stats: Arc<FunctionFsStats>,
     _inspect_node: inspect::LazyNode,
+}
+
+impl Drop for FunctionFsRootDir {
+    fn drop(&mut self) {
+        let (session_wake_tx, pending_session, active_session) = {
+            let mut state = self.state.lock();
+            state.has_input_output_endpoints = false;
+            (
+                state.session_wake_tx.take(),
+                state.pending_session.take(),
+                state.active_session.take(),
+            )
+        };
+        if let Some(wake_tx) = session_wake_tx {
+            wake_tx.close();
+        }
+        drop(pending_session);
+        if let Some(session) = active_session {
+            session.close();
+        }
+    }
 }
 
 impl FunctionFsRootDir {
@@ -775,51 +1033,80 @@ impl FunctionFsRootDir {
         Self { state, stats, _inspect_node: inspect_node }
     }
 
-    fn create_endpoints(&self, kernel: &Kernel) -> Result<(), Errno> {
-        let mut state = self.state.lock();
+    fn prepare_session(&self) -> Option<async_channel::Receiver<()>> {
+        let (new_worker_rx, superseded_pending, old_session) = {
+            let mut state = self.state.lock();
 
-        // create_endpoints can be called multiple times as descriptors are written
-        // to the control endpoint.
-        if state.has_input_output_endpoints {
-            return Ok(());
+            // create_endpoints can be called multiple times as descriptors are written
+            // to the control endpoint.
+            if state.has_input_output_endpoints {
+                return None;
+            }
+
+            state.session_id = state.session_id.wrapping_add(1);
+            state.is_online = false;
+            let session_id = state.session_id;
+
+            let (read_command_sender, read_command_receiver) = async_channel::unbounded();
+            let (write_command_sender, write_command_receiver) = async_channel::unbounded();
+            let (closed_tx, closed_rx) = async_channel::unbounded();
+            let old_session = state.active_session.replace(SessionChannels {
+                read_tx: read_command_sender,
+                write_tx: write_command_sender,
+                closed_tx,
+            });
+            let superseded_pending = state.pending_session.replace(SessionSpec {
+                read_commands: read_command_receiver,
+                write_commands: write_command_receiver,
+                closed_rx,
+                session_id,
+            });
+
+            let mut new_worker_rx = None;
+            let wake_res = state
+                .session_wake_tx
+                .get_or_insert_with(|| {
+                    let (tx, rx) = async_channel::bounded(1);
+                    new_worker_rx = Some(rx);
+                    tx
+                })
+                .try_send(());
+            if let Err(async_channel::TrySendError::Closed(())) = wake_res {
+                log_warn!("FunctionFS ADB session worker exited unexpectedly");
+            }
+
+            state.event_queue.clear();
+            state.event_queue.push_back(usb_functionfs_event {
+                type_: usb_functionfs_event_type_FUNCTIONFS_BIND as u8,
+                ..Default::default()
+            });
+            state.record_event("BIND");
+            state.waiters.notify_fd_events(FdEvents::POLLIN);
+            state.waiters.notify_all();
+            state.has_input_output_endpoints = true;
+            state.record_event("ENDPOINTS_CREATED");
+            (new_worker_rx, superseded_pending, old_session)
+        };
+
+        drop(superseded_pending);
+        if let Some(session) = old_session {
+            session.close();
         }
+        new_worker_rx
+    }
 
-        state.session_id = state.session_id.wrapping_add(1);
-        let session_id = state.session_id;
-
-        let (read_command_sender, read_command_receiver) = async_channel::unbounded();
-        state.adb_read_channel = Some(read_command_sender);
-
-        let (write_command_sender, write_command_receiver) = async_channel::unbounded();
-        state.adb_write_channel = Some(write_command_sender);
-
-        state.event_queue.clear();
-        state.event_queue.push_back(usb_functionfs_event {
-            type_: usb_functionfs_event_type_FUNCTIONFS_BIND as u8,
-            ..Default::default()
-        });
-        state.record_event("BIND");
-        state.waiters.notify_fd_events(FdEvents::POLLIN);
-        state.waiters.notify_all();
-        state.has_input_output_endpoints = true;
-        state.record_event("ENDPOINTS_CREATED");
-
-        let state_copy = Arc::clone(&self.state);
-        let stats_copy = Arc::clone(&self.stats);
-        // Spawn background worker to watch for USB ADB hardware service and manage connection lifecycle.
-        kernel.kthreads.spawn_future(
-            move || async move {
-                manage_adb_connection(
-                    read_command_receiver,
-                    write_command_receiver,
-                    state_copy,
-                    stats_copy,
-                    session_id,
-                )
-                .await
-            },
-            "functionfs_adb_worker",
-        );
+    fn create_endpoints(&self, kernel: &Kernel) -> Result<(), Errno> {
+        if let Some(session_wake_rx) = self.prepare_session() {
+            let state_copy = Arc::clone(&self.state);
+            let stats_copy = Arc::clone(&self.stats);
+            // Spawn a single background worker to serialize connection lifecycles across sessions.
+            kernel.kthreads.spawn_future(
+                move || async move {
+                    manage_adb_sessions(session_wake_rx, state_copy, stats_copy).await
+                },
+                "functionfs_adb_worker",
+            );
+        }
 
         Ok(())
     }
@@ -856,40 +1143,32 @@ impl FunctionFsRootDir {
     }
 
     fn on_file_closed(&self, event: &'static str) {
-        let mut state = self.state.lock();
-        state.num_open_file_objects -= 1;
-        state.record_event(event);
-        if state.num_open_file_objects == 0 {
-            state.session_id = state.session_id.wrapping_add(1);
-            // When all open endpoint file objects are closed (`ffs->opened == 0`), the filesystem
-            // resets to its initial state.
-            if let Some(device_proxy) = state.device_proxy.take() {
-                // Use a bounded 5-second deadline to prevent close_control_file / adbd exit
-                // from hanging indefinitely if the ADB driver daemon or FIDL channel is hung
-                // or unbinding during a role switch.
-                let deadline = zx::MonotonicInstant::after(zx::Duration::from_seconds(5));
-                match device_proxy.stop_adb(deadline) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(status)) => {
-                        log_warn!(
-                            "Failed to stop adb driver on control reset: {}",
-                            zx::Status::err_from_raw(status)
-                        );
-                    }
-                    Err(err) => {
-                        log_warn!("FIDL error calling StopAdb on control reset: {err}");
-                    }
-                }
+        // When all open endpoint file objects are closed (`ffs->opened == 0`), the filesystem
+        // resets to its initial state and signals the session worker to stop the active ADB
+        // session.
+        let (old_session, pending_session) = {
+            let mut state = self.state.lock();
+            state.num_open_file_objects -= 1;
+            state.record_event(event);
+            if state.num_open_file_objects == 0 {
+                state.session_id = state.session_id.wrapping_add(1);
+                let old_session = state.active_session.take();
+                let pending_session = state.pending_session.take();
+                state.has_input_output_endpoints = false;
+                state.is_online = false;
+                state.event_queue.clear();
+                state.control_resets += 1;
+                state.record_event("CONTROL_RESET");
+                state.waiters.notify_all();
+                (old_session, pending_session)
+            } else {
+                (None, None)
             }
+        };
 
-            state.has_input_output_endpoints = false;
-            state.is_online = false;
-            state.adb_read_channel = None;
-            state.adb_write_channel = None;
-            state.event_queue.clear();
-            state.control_resets += 1;
-            state.record_event("CONTROL_RESET");
-            state.waiters.notify_all();
+        drop(pending_session);
+        if let Some(session) = old_session {
+            session.close();
         }
     }
 
@@ -897,7 +1176,7 @@ impl FunctionFsRootDir {
         &self,
         current_task: &CurrentTask,
         file: &FileObject,
-        extract: impl Fn(&FunctionFsState) -> Option<T>,
+        extract: impl Fn(&SessionChannels) -> T,
     ) -> Result<T, Errno> {
         let initial_session_id = self.state.lock().session_id;
         loop {
@@ -907,9 +1186,9 @@ impl FunctionFsRootDir {
                     return error!(ESHUTDOWN);
                 }
                 if state.is_online {
-                    return extract(&state).ok_or_else(|| {
+                    return state.active_session.as_ref().map(&extract).ok_or_else(|| {
                         log_warn!(
-                            "FunctionFs endpoint I/O called by task {} (pid {}), but command channel is None (ENODEV)",
+                            "FunctionFs endpoint I/O called by task {} (pid {}), but active_session is None (ENODEV)",
                             current_task.command(),
                             current_task.get_pid(),
                         );
@@ -938,8 +1217,7 @@ impl FunctionFsRootDir {
         file: &FileObject,
         data: Vec<u8>,
     ) -> Result<usize, Errno> {
-        let write_tx =
-            self.wait_until_online(current_task, file, |s| s.adb_write_channel.clone())?;
+        let write_tx = self.wait_until_online(current_task, file, |s| s.write_tx.clone())?;
 
         let pending = Arc::<PendingResult<usize>>::default();
         let guard = pending.event.begin_wait();
@@ -958,7 +1236,7 @@ impl FunctionFsRootDir {
     }
 
     fn read(&self, current_task: &CurrentTask, file: &FileObject) -> Result<Vec<u8>, Errno> {
-        let read_tx = self.wait_until_online(current_task, file, |s| s.adb_read_channel.clone())?;
+        let read_tx = self.wait_until_online(current_task, file, |s| s.read_tx.clone())?;
 
         let pending = Arc::<PendingResult<Vec<u8>>>::default();
         let guard = pending.event.begin_wait();
@@ -1118,6 +1396,10 @@ impl FileOps for FunctionFsControlEndpoint {
         Ok(data.drain())
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         file: &FileObject,
@@ -1273,6 +1555,7 @@ mod tests {
     use diagnostics_assertions::{AnyProperty, TreeAssertion, assert_data_tree};
     use fidl::endpoints::RequestStream;
     use std::pin::pin;
+    use std::task::Poll;
 
     #[fuchsia::test]
     async fn test_inspect_initial_hierarchy() {
@@ -1467,11 +1750,13 @@ mod tests {
                 state.record_event("BIND");
             }
 
+            let (_closed_tx, closed_rx) = async_channel::unbounded();
             let adb_fut = handle_adb(
                 proxy,
                 None,
                 read_receiver,
                 write_receiver,
+                closed_rx,
                 Arc::clone(&rootdir.state),
                 Arc::clone(&rootdir.stats),
                 0,
@@ -1712,11 +1997,13 @@ mod tests {
             rootdir.state.lock().session_id = 1;
             rootdir.state.lock().is_online = true;
 
+            let (_closed_tx1, closed_rx1) = async_channel::unbounded();
             let adb_fut1 = handle_adb(
                 proxy1,
                 None,
                 read_receiver1,
                 write_receiver1,
+                closed_rx1,
                 Arc::clone(&rootdir.state),
                 Arc::clone(&rootdir.stats),
                 1,
@@ -1724,12 +2011,18 @@ mod tests {
 
             // Simulate opening session 2 while session 1's async task is still running.
             // The session ID is incremented and active state is updated.
-            let (client_channel2, _server_channel2) = zx::Channel::create();
+            let (read_tx2, _read_rx2) = async_channel::unbounded();
+            let (write_tx2, _write_rx2) = async_channel::unbounded();
+            let (closed_tx2, closed_rx2) = async_channel::unbounded();
             {
                 let mut state = rootdir.state.lock();
                 state.session_id = 2;
                 state.is_online = true;
-                state.device_proxy = Some(fadb::DeviceSynchronousProxy::new(client_channel2));
+                state.active_session = Some(SessionChannels {
+                    read_tx: read_tx2,
+                    write_tx: write_tx2,
+                    closed_tx: closed_tx2,
+                });
                 state.event_queue.clear();
             }
 
@@ -1741,13 +2034,13 @@ mod tests {
             // Run adb_fut1 to completion.
             adb_fut1.await;
 
-            // Verify that the stale stream1 did NOT set is_online to false, steal session 2's
-            // device_proxy, or push UNBIND into session 2's event queue.
+            // Verify that the stale stream1 did NOT set is_online to false, close session 2's
+            // active_session, or push UNBIND into session 2's event queue.
             let state = rootdir.state.lock();
             assert!(state.is_online, "Stale session termination must not set is_online to false");
             assert!(
-                state.device_proxy.is_some(),
-                "Stale session termination must not take the active session's device_proxy"
+                state.active_session.is_some() && !closed_rx2.is_closed(),
+                "Stale session termination must not close the active session's channels"
             );
             assert!(
                 state.event_queue.is_empty(),
@@ -1775,11 +2068,13 @@ mod tests {
 
             rootdir.state.lock().session_id = 1;
 
+            let (_closed_tx1, closed_rx1) = async_channel::unbounded();
             let adb_fut1 = handle_adb(
                 proxy1,
                 None,
                 read_receiver1,
                 write_receiver1,
+                closed_rx1,
                 Arc::clone(&rootdir.state),
                 Arc::clone(&rootdir.stats),
                 1,
@@ -1835,14 +2130,16 @@ mod tests {
             let (write_sender, write_receiver) = async_channel::unbounded();
 
             // Simulate state established by create_endpoints() for session 1.
-            let (client_channel, _server_channel) = zx::Channel::create();
+            let (closed_tx, closed_rx) = async_channel::unbounded();
             {
                 let mut state = rootdir.state.lock();
                 state.session_id = 1;
                 state.has_input_output_endpoints = true;
-                state.device_proxy = Some(fadb::DeviceSynchronousProxy::new(client_channel));
-                state.adb_read_channel = Some(read_sender);
-                state.adb_write_channel = Some(write_sender);
+                state.active_session = Some(SessionChannels {
+                    read_tx: read_sender,
+                    write_tx: write_sender,
+                    closed_tx,
+                });
                 state.event_queue.push_back(usb_functionfs_event {
                     type_: usb_functionfs_event_type_FUNCTIONFS_BIND as u8,
                     ..Default::default()
@@ -1858,6 +2155,7 @@ mod tests {
                 None,
                 read_receiver,
                 write_receiver,
+                closed_rx.clone(),
                 Arc::clone(&rootdir.state),
                 Arc::clone(&rootdir.stats),
                 1,
@@ -1867,20 +2165,12 @@ mod tests {
             let state = rootdir.state.lock();
             assert!(!state.is_online);
             assert!(
-                state.device_proxy.is_none(),
-                "UNBIND must clear device_proxy for the active session"
+                state.active_session.is_none() && closed_rx.is_closed(),
+                "UNBIND must clear and close active_session for the active session"
             );
             assert!(
                 !state.has_input_output_endpoints,
                 "UNBIND must clear has_input_output_endpoints so wait_until_online aborts"
-            );
-            assert!(
-                state.adb_read_channel.is_none(),
-                "UNBIND must clear adb_read_channel so ep1 reads do not block on dead session"
-            );
-            assert!(
-                state.adb_write_channel.is_none(),
-                "UNBIND must clear adb_write_channel so ep2 writes do not block on dead session"
             );
             let events: Vec<u8> = state.event_queue.iter().map(|e| e.type_).collect();
             assert_eq!(
@@ -1907,8 +2197,8 @@ mod tests {
             let result = rootdir.create_endpoints(current_task.kernel());
             assert_eq!(result, Ok(()));
             assert!(rootdir.state.lock().has_input_output_endpoints);
-            assert!(rootdir.state.lock().adb_read_channel.is_some());
-            assert!(rootdir.state.lock().adb_write_channel.is_some());
+            assert!(rootdir.state.lock().active_session.is_some());
+            assert!(rootdir.state.lock().session_wake_tx.is_some());
             assert_eq!(
                 rootdir.state.lock().event_queue.front().map(|e| e.type_),
                 Some(usb_functionfs_event_type_FUNCTIONFS_BIND as u8)
@@ -1924,63 +2214,606 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_on_control_closed_clears_device_proxy() {
+    fn test_on_control_closed_signals_session_closed_without_blocking() {
         let inspector = inspect::Inspector::default();
         let rootdir = FunctionFsRootDir::new(inspector.root());
 
-        let (client_channel, _server_channel) = zx::Channel::create();
-        let device_proxy = fadb::DeviceSynchronousProxy::new(client_channel);
+        let (closed_tx, closed_rx) = async_channel::unbounded();
+        let (read_tx, read_rx) = async_channel::unbounded::<ReadCommand>();
+        let (write_tx, write_rx) = async_channel::unbounded::<WriteCommand>();
         {
             let mut state = rootdir.state.lock();
             state.num_open_file_objects = 1;
-            state.device_proxy = Some(device_proxy);
+            state.has_input_output_endpoints = true;
+            state.active_session = Some(SessionChannels { read_tx, write_tx, closed_tx });
         }
 
         rootdir.on_control_closed();
 
         let state = rootdir.state.lock();
         assert_eq!(state.num_open_file_objects, 0);
-        assert!(state.device_proxy.is_none(), "device_proxy should be taken by on_control_closed");
+        assert!(state.active_session.is_none());
+        assert!(closed_rx.is_closed());
+        assert!(read_rx.is_closed());
+        assert!(write_rx.is_closed());
+    }
+
+    fn setup_session_worker_harness() -> (
+        inspect::Inspector,
+        FunctionFsRootDir,
+        fadb::DeviceProxy,
+        fadb::DeviceRequestStream,
+        async_channel::Receiver<()>,
+    ) {
+        let inspector = inspect::Inspector::default();
+        let rootdir = FunctionFsRootDir::new(inspector.root());
+        let (device_proxy, device_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::DeviceMarker>();
+        rootdir.on_control_opened();
+        let session_wake_rx =
+            rootdir.prepare_session().expect("expected initial session wake receiver");
+        (inspector, rootdir, device_proxy, device_stream, session_wake_rx)
+    }
+
+    fn make_default_worker(
+        rootdir: &FunctionFsRootDir,
+        device_proxy: fadb::DeviceProxy,
+        session_wake_rx: async_channel::Receiver<()>,
+    ) -> impl Future<Output = ()> + use<> {
+        let worker_state = Arc::clone(&rootdir.state);
+        let worker_stats = Arc::clone(&rootdir.stats);
+        run_adb_sessions(
+            session_wake_rx,
+            move || start_adb_on_device(device_proxy.clone(), AdbProxyMode::None),
+            || futures::future::ready(true),
+            || futures::future::ready(Option::<futures::stream::Pending<()>>::None),
+            worker_state,
+            worker_stats,
+        )
     }
 
     #[fuchsia::test]
-    async fn test_session_change_stops_device_proxy() {
+    fn test_sequential_sessions_serialize_stop_adb_before_next_start_adb() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+
+        let mut test_fut = pin!(async {
+            let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+                setup_session_worker_harness();
+            let session1_id = rootdir.state.lock().session_id;
+            // Subsequent descriptor/string writes on an active session are a no-op.
+            assert!(rootdir.prepare_session().is_none());
+            assert_eq!(rootdir.state.lock().session_id, session1_id);
+
+            let worker_fut = make_default_worker(&rootdir, device_proxy, session_wake_rx);
+
+            let driver_fut = async move {
+                // 1. Session 1 calls StartAdb and transitions online.
+                let adb_stream1 = match device_stream.next().await {
+                    Some(Ok(fadb::DeviceRequest::StartAdb { interface, responder, .. })) => {
+                        responder.send(Ok(())).expect("send StartAdb #1 Ok");
+                        interface.into_stream()
+                    }
+                    other => panic!("Expected StartAdb #1, got {other:?}"),
+                };
+                adb_stream1
+                    .control_handle()
+                    .send_on_status_changed(fadb::StatusFlags::ONLINE)
+                    .expect("send ONLINE #1");
+                while !rootdir.state.lock().is_online {
+                    fasync::Task::local(async {}).await;
+                }
+
+                // 2. Close Session 1 -> StopAdb #1 arrives immediately without waiting on any timer.
+                rootdir.on_control_closed();
+                let stop_responder1 = match device_stream.next().await {
+                    Some(Ok(fadb::DeviceRequest::StopAdb { responder })) => responder,
+                    other => panic!("Expected StopAdb #1, got {other:?}"),
+                };
+
+                // 3. Open Session 2 while StopAdb #1 is still in flight in the driver.
+                rootdir.on_control_opened();
+                assert!(
+                    rootdir.prepare_session().is_none(),
+                    "existing session worker must be reused"
+                );
+                assert!(rootdir.state.lock().pending_session.is_some());
+
+                // Yield so worker_fut is polled after Session 2 is enqueued; StartAdb #2 must NOT
+                // arrive before StopAdb #1 completes.
+                fasync::Task::local(async {}).await;
+                assert!(device_stream.next().now_or_never().is_none());
+
+                // 4. Completing StopAdb #1 immediately unblocks StartAdb #2.
+                stop_responder1.send(Ok(())).expect("send StopAdb #1 Ok");
+                let _adb_stream2 = match device_stream.next().await {
+                    Some(Ok(fadb::DeviceRequest::StartAdb { interface, responder, .. })) => {
+                        responder.send(Ok(())).expect("send StartAdb #2 Ok");
+                        interface.into_stream()
+                    }
+                    other => panic!("Expected StartAdb #2, got {other:?}"),
+                };
+
+                // 5. Close Session 2 and drop rootdir so worker_fut exits cleanly.
+                rootdir.on_control_closed();
+                match device_stream.next().await {
+                    Some(Ok(fadb::DeviceRequest::StopAdb { responder })) => {
+                        responder.send(Ok(())).expect("send StopAdb #2 Ok");
+                    }
+                    other => panic!("Expected StopAdb #2, got {other:?}"),
+                }
+                drop(rootdir);
+            };
+
+            futures::join!(worker_fut, driver_fut);
+        });
+
+        assert!(
+            exec.run_until_stalled(&mut test_fut).is_ready(),
+            "Sequential StopAdb -> StartAdb handoff must complete without waiting on any timer"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_session_closed_during_start_adb_still_calls_stop_adb() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+        let mut worker_fut = pin!(make_default_worker(&rootdir, device_proxy, session_wake_rx));
+
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        let start_responder = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => responder,
+            other => panic!("Expected StartAdb, got {other:?}"),
+        };
+
+        // Close the session while StartAdb is still in flight.
+        rootdir.on_control_closed();
+        start_responder.send(Ok(())).expect("complete StartAdb Ok");
+
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => {
+                responder.send(Ok(())).expect("send StopAdb Ok");
+            }
+            other => panic!("Expected StopAdb after closed StartAdb, got {other:?}"),
+        }
+
+        drop(rootdir);
+        assert!(exec.run_until_stalled(&mut worker_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    fn test_stop_adb_bounded_times_out_after_5s_and_unblocks_next_session() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+        let mut worker_fut = pin!(make_default_worker(&rootdir, device_proxy, session_wake_rx));
+
+        let _ = exec.run_until_stalled(&mut worker_fut);
+        let _adb_stream1 = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb {
+                interface, responder, ..
+            }))) => {
+                responder.send(Ok(())).expect("send StartAdb #1 Ok");
+                interface.into_stream()
+            }
+            other => panic!("Expected StartAdb #1, got {other:?}"),
+        };
+        let _ = exec.run_until_stalled(&mut worker_fut);
+
+        // Close Session 1 and immediately enqueue Session 2.
+        rootdir.on_control_closed();
+        rootdir.on_control_opened();
+        assert!(rootdir.prepare_session().is_none());
+        assert!(rootdir.state.lock().pending_session.is_some());
+
+        let _ = exec.run_until_stalled(&mut worker_fut);
+        let _hung_stop_responder = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => responder,
+            other => panic!("Expected StopAdb #1, got {other:?}"),
+        };
+
+        // Just before ADB_CONTROL_RPC_TIMEOUT, StopAdb #1 is still hung so StartAdb #2 must wait.
+        exec.set_fake_time(
+            fasync::MonotonicInstant::from_nanos(0) + ADB_CONTROL_RPC_TIMEOUT
+                - zx::MonotonicDuration::from_millis(100),
+        );
+        assert!(!exec.wake_expired_timers());
+        let _ = exec.run_until_stalled(&mut worker_fut);
+        assert!(exec.run_until_stalled(&mut device_stream.next()).is_pending());
+
+        // At ADB_CONTROL_RPC_TIMEOUT, the StopAdb timeout fires and StartAdb #2 proceeds.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0) + ADB_CONTROL_RPC_TIMEOUT);
+        assert!(exec.wake_expired_timers());
+        let _ = exec.run_until_stalled(&mut worker_fut);
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => {
+                responder.send(Ok(())).expect("send StartAdb #2 Ok");
+            }
+            other => panic!("Expected StartAdb #2 after StopAdb timeout, got {other:?}"),
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_start_adb_times_out_after_5s_and_retries() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+        let mut worker_fut = pin!(make_default_worker(&rootdir, device_proxy, session_wake_rx));
+
+        // StartAdb #1 hangs without replying.
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        let _hung_start_responder = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => responder,
+            other => panic!("Expected StartAdb #1, got {other:?}"),
+        };
+
+        // Just before ADB_CONTROL_RPC_TIMEOUT, StartAdb #1 has not timed out yet.
+        exec.set_fake_time(
+            fasync::MonotonicInstant::from_nanos(0) + ADB_CONTROL_RPC_TIMEOUT
+                - zx::MonotonicDuration::from_millis(100),
+        );
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert!(exec.run_until_stalled(&mut device_stream.next()).is_pending());
+
+        // At ADB_CONTROL_RPC_TIMEOUT, StartAdb #1 times out and enters the 500ms retry delay.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0) + ADB_CONTROL_RPC_TIMEOUT);
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert!(exec.run_until_stalled(&mut device_stream.next()).is_pending());
+
+        // After ADB_RECONNECT_RETRY_DELAY, StartAdb #2 is sent and succeeds.
+        exec.set_fake_time(
+            fasync::MonotonicInstant::from_nanos(0)
+                + ADB_CONTROL_RPC_TIMEOUT
+                + ADB_RECONNECT_RETRY_DELAY,
+        );
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => {
+                responder.send(Ok(())).expect("send StartAdb #2 Ok");
+            }
+            other => panic!("Expected StartAdb #2 after timeout + retry delay, got {other:?}"),
+        }
+
+        drop(rootdir);
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => {
+                responder.send(Ok(())).expect("send StopAdb Ok");
+            }
+            other => panic!("Expected StopAdb on drop, got {other:?}"),
+        }
+        assert!(exec.run_until_stalled(&mut worker_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    fn test_lazy_watcher_waits_for_instance_and_delays_reopen_on_stream_end() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+
+        let has_instances = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let has_instances_worker = Arc::clone(&has_instances);
+        let watcher_opens = Arc::new(AtomicU64::new(0));
+        let watcher_opens_worker = Arc::clone(&watcher_opens);
+        let (w1_tx, w1_rx) = async_channel::unbounded::<()>();
+        let (w2_tx, w2_rx) = async_channel::unbounded::<()>();
+        let mut watchers = VecDeque::from([w1_rx, w2_rx]);
+
+        let worker_state = Arc::clone(&rootdir.state);
+        let worker_stats = Arc::clone(&rootdir.stats);
+        let worker_device = device_proxy.clone();
+        let mut worker_fut = pin!(run_adb_sessions(
+            session_wake_rx,
+            move || {
+                let present = has_instances_worker.load(Ordering::Relaxed);
+                let dev = worker_device.clone();
+                async move {
+                    if !present {
+                        Err(StartAdbError::NoDevice)
+                    } else {
+                        start_adb_on_device(dev, AdbProxyMode::None).await
+                    }
+                }
+            },
+            {
+                let has_instances = Arc::clone(&has_instances);
+                move || futures::future::ready(has_instances.load(Ordering::Relaxed))
+            },
+            move || {
+                watcher_opens_worker.fetch_add(1, Ordering::Relaxed);
+                futures::future::ready(watchers.pop_front().map(Box::pin))
+            },
+            worker_state,
+            worker_stats,
+        ));
+
+        // Initial connect fails (no instances), parks on retry delay WITHOUT opening watcher yet.
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(watcher_opens.load(Ordering::Relaxed), 0);
+
+        // After retry delay, !has_instances_fn() opens watcher #1 lazily.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0) + ADB_RECONNECT_RETRY_DELAY);
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(watcher_opens.load(Ordering::Relaxed), 1);
+
+        // Closing watcher #1 (item.is_none()) must wait ADB_RECONNECT_RETRY_DELAY before reopening.
+        drop(w1_tx);
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(watcher_opens.load(Ordering::Relaxed), 1);
+
+        exec.set_fake_time(
+            fasync::MonotonicInstant::from_nanos(0) + ADB_RECONNECT_RETRY_DELAY * 2
+                - zx::MonotonicDuration::from_millis(100),
+        );
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(watcher_opens.load(Ordering::Relaxed), 1);
+
+        // At 2 * retry_delay, retry timer fires -> connect fails -> retry delay -> watcher #2.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0) + ADB_RECONNECT_RETRY_DELAY * 2);
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0) + ADB_RECONNECT_RETRY_DELAY * 3);
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(watcher_opens.load(Ordering::Relaxed), 2);
+
+        // Device appears and watcher #2 yields an event -> immediate StartAdb without waiting.
+        has_instances.store(true, Ordering::Relaxed);
+        w2_tx.try_send(()).expect("notify watcher #2");
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => {
+                responder.send(Ok(())).expect("send StartAdb Ok");
+            }
+            other => panic!("Expected StartAdb after watcher event, got {other:?}"),
+        }
+
+        drop(rootdir);
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => {
+                responder.send(Ok(())).expect("send StopAdb Ok");
+            }
+            other => panic!("Expected StopAdb on drop, got {other:?}"),
+        }
+        assert!(exec.run_until_stalled(&mut worker_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    fn test_rapid_ep0_cycles_keep_only_latest_pending_session() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+        let mut worker_fut = pin!(make_default_worker(&rootdir, device_proxy, session_wake_rx));
+
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        let _adb_stream1 = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb {
+                interface, responder, ..
+            }))) => {
+                responder.send(Ok(())).expect("send StartAdb #1 Ok");
+                interface.into_stream()
+            }
+            other => panic!("Expected StartAdb #1, got {other:?}"),
+        };
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+
+        // Close session 1 and hold StopAdb #1 open while cycling ep0 rapidly multiple times.
+        rootdir.on_control_closed();
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        let stop_responder1 = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => responder,
+            other => panic!("Expected StopAdb #1, got {other:?}"),
+        };
+
+        for _ in 0..5 {
+            rootdir.on_control_opened();
+            assert!(rootdir.prepare_session().is_none());
+            rootdir.on_control_closed();
+        }
+        assert!(rootdir.state.lock().pending_session.is_none());
+
+        rootdir.on_control_opened();
+        assert!(rootdir.prepare_session().is_none());
+        let latest_id = rootdir.state.lock().session_id;
+        assert_eq!(
+            rootdir.state.lock().pending_session.as_ref().map(|s| s.session_id),
+            Some(latest_id)
+        );
+
+        // Completing StopAdb #1 launches only the latest session directly.
+        stop_responder1.send(Ok(())).expect("send StopAdb #1 Ok");
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => {
+                responder.send(Ok(())).expect("send latest StartAdb Ok");
+            }
+            other => panic!("Expected StartAdb for latest session, got {other:?}"),
+        }
+        assert!(rootdir.state.lock().pending_session.is_none());
+
+        drop(rootdir);
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => {
+                responder.send(Ok(())).expect("send final StopAdb Ok");
+            }
+            other => panic!("Expected final StopAdb, got {other:?}"),
+        }
+        assert!(exec.run_until_stalled(&mut worker_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    fn test_handle_adb_early_exit_delivers_eshutdown_to_inflight_commands() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+
         let inspector = inspect::Inspector::default();
         let rootdir = FunctionFsRootDir::new(inspector.root());
+        let (proxy, mut stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (read_tx, read_rx) = async_channel::unbounded();
+        let (write_tx, write_rx) = async_channel::unbounded();
+        let (closed_tx, closed_rx) = async_channel::unbounded();
 
-        let (client_channel, server_channel) = zx::Channel::create();
-        let device_proxy = fadb::DeviceSynchronousProxy::new(client_channel);
-
-        // Simulate session_id changed while connecting
-        let session_id = 1;
-        {
-            let mut state = rootdir.state.lock();
-            state.session_id = 2; // session_id changed!
-            state.has_input_output_endpoints = true;
-        }
-
-        // When checking session_id after connect_to_device:
-        {
-            let mut state_locked = rootdir.state.lock();
-            if state_locked.session_id != session_id || !state_locked.has_input_output_endpoints {
-                let deadline = zx::MonotonicInstant::after(zx::Duration::from_seconds(1));
-                let _ = device_proxy.stop_adb(deadline);
-            } else {
-                state_locked.device_proxy = Some(device_proxy);
-            }
-        }
-
-        // Verify stop_adb request was sent on server_channel
-        let mut stream = fadb::DeviceRequestStream::from_channel(fidl::AsyncChannel::from_channel(
-            server_channel,
+        rootdir.state.lock().session_id = 1;
+        let mut adb_fut = pin!(handle_adb(
+            proxy,
+            None,
+            read_rx,
+            write_rx,
+            closed_rx,
+            Arc::clone(&rootdir.state),
+            Arc::clone(&rootdir.stats),
+            1,
         ));
-        match stream.next().await {
-            Some(Ok(fadb::DeviceRequest::StopAdb { responder })) => {
-                responder.send(Ok(())).expect("send StopAdb response");
+
+        stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send ONLINE");
+        assert!(exec.run_until_stalled(&mut adb_fut).is_pending());
+
+        // Queue one in-flight read and one in-flight write, holding both FIDL responders.
+        let inflight_read = Arc::<PendingResult<Vec<u8>>>::default();
+        read_tx.try_send(ReadCommand { pending: inflight_read.clone() }).expect("send read");
+        let inflight_write = Arc::<PendingResult<usize>>::default();
+        write_tx
+            .try_send(WriteCommand { data: b"payload".to_vec(), pending: inflight_write.clone() })
+            .expect("send write");
+        assert!(exec.run_until_stalled(&mut adb_fut).is_pending());
+
+        let mut held_receive = None;
+        let mut held_queue_tx = None;
+        for _ in 0..2 {
+            match exec.run_until_stalled(&mut stream.next()) {
+                Poll::Ready(Some(Ok(fadb::UsbAdbImpl_Request::Receive { responder }))) => {
+                    held_receive = Some(responder);
+                }
+                Poll::Ready(Some(Ok(fadb::UsbAdbImpl_Request::QueueTx { responder, .. }))) => {
+                    held_queue_tx = Some(responder);
+                }
+                other => panic!("Unexpected request: {other:?}"),
             }
-            other => panic!("Expected StopAdb request, got {other:?}"),
         }
-        assert!(rootdir.state.lock().device_proxy.is_none());
+        assert!(held_receive.is_some());
+        assert!(held_queue_tx.is_some());
+
+        // Closing the session immediately exits handle_adb without waiting on any timer and
+        // delivers ESHUTDOWN to both in-flight commands.
+        read_tx.close();
+        write_tx.close();
+        closed_tx.close();
+        assert!(exec.run_until_stalled(&mut adb_fut).is_ready());
+
+        assert_eq!(inflight_read.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert_eq!(inflight_write.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        drop((held_receive, held_queue_tx));
+    }
+
+    #[fuchsia::test]
+    fn test_retry_delay_wakes_immediately_on_session_close_and_preemption() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_worker = Arc::clone(&attempts);
+        let worker_state = Arc::clone(&rootdir.state);
+        let worker_stats = Arc::clone(&rootdir.stats);
+        let worker_device = device_proxy.clone();
+        let mut worker_fut = pin!(run_adb_sessions(
+            session_wake_rx,
+            move || {
+                let attempt = attempts_worker.fetch_add(1, Ordering::Relaxed);
+                let dev = worker_device.clone();
+                async move {
+                    if attempt == 0 {
+                        Err(StartAdbError::DriverError(zx::Status::ALREADY_BOUND))
+                    } else {
+                        start_adb_on_device(dev, AdbProxyMode::None).await
+                    }
+                }
+            },
+            || futures::future::ready(true),
+            || futures::future::ready(Option::<futures::stream::Pending<()>>::None),
+            worker_state,
+            worker_stats,
+        ));
+
+        // Attempt 0 fails with ALREADY_BOUND and parks on the 500 ms retry timer.
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        // At 10 ms (well before ADB_RECONNECT_RETRY_DELAY), closing Session 1 and starting
+        // Session 2 must wake the retry sleep immediately without advancing to 500 ms.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000));
+        assert!(!exec.wake_expired_timers());
+        rootdir.on_control_closed();
+        rootdir.on_control_opened();
+        assert!(rootdir.prepare_session().is_none());
+        assert!(rootdir.state.lock().pending_session.is_some());
+
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb { responder, .. }))) => {
+                responder.send(Ok(())).expect("send StartAdb #2 Ok");
+            }
+            other => panic!("Expected immediate StartAdb #2 on preemption, got {other:?}"),
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_dropping_rootdir_terminates_worker_and_releases_state() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+
+        let (_inspector, rootdir, device_proxy, mut device_stream, session_wake_rx) =
+            setup_session_worker_harness();
+        let state_weak = Arc::downgrade(&rootdir.state);
+        let mut worker_fut = pin!(make_default_worker(&rootdir, device_proxy, session_wake_rx));
+
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        let _adb_stream1 = match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StartAdb {
+                interface, responder, ..
+            }))) => {
+                responder.send(Ok(())).expect("send StartAdb #1 Ok");
+                interface.into_stream()
+            }
+            other => panic!("Expected StartAdb #1, got {other:?}"),
+        };
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+
+        // Dropping FunctionFsRootDir closes session_wake_tx and active_session, breaking the Arc
+        // cycle so the worker calls StopAdb and terminates cleanly.
+        drop(rootdir);
+        assert!(exec.run_until_stalled(&mut worker_fut).is_pending());
+        match exec.run_until_stalled(&mut device_stream.next()) {
+            Poll::Ready(Some(Ok(fadb::DeviceRequest::StopAdb { responder }))) => {
+                responder.send(Ok(())).expect("send StopAdb Ok");
+            }
+            other => panic!("Expected StopAdb on rootdir drop, got {other:?}"),
+        }
+        assert!(
+            exec.run_until_stalled(&mut worker_fut).is_ready(),
+            "Worker must exit cleanly when FunctionFsRootDir drops"
+        );
+        drop(worker_fut);
+        assert!(state_weak.upgrade().is_none(), "FunctionFsState must not leak via Arc cycle");
     }
 
     #[::fuchsia::test]
@@ -2086,16 +2919,18 @@ mod tests {
                 ep2_node.create_file_ops(current_task, OpenFlags::WRONLY).expect("open ep2");
             let ep2 = FileObject::new_anonymous(current_task, ep2_ops, ep2_node, OpenFlags::WRONLY);
 
+            let (read_tx, _read_rx) = async_channel::unbounded();
             let (write_tx, write_rx) = async_channel::unbounded();
+            let (closed_tx, _closed_rx) = async_channel::unbounded();
             {
                 let mut state = rootdir.state.lock();
                 state.has_input_output_endpoints = true;
                 state.is_online = true;
-                state.adb_write_channel = Some(write_tx);
+                state.active_session = Some(SessionChannels { read_tx, write_tx, closed_tx });
             }
 
             let extracted = rootdir
-                .wait_until_online(current_task, &ep2, |s| s.adb_write_channel.clone())
+                .wait_until_online(current_task, &ep2, |s| s.write_tx.clone())
                 .expect("wait_until_online returns write channel");
             let pending = Arc::<PendingResult<usize>>::default();
             extracted
@@ -2138,12 +2973,12 @@ mod tests {
 
             let (read_tx, read_rx) = async_channel::unbounded();
             let (write_tx, write_rx) = async_channel::unbounded();
+            let (closed_tx, _closed_rx) = async_channel::unbounded();
             {
                 let mut state = rootdir.state.lock();
                 state.has_input_output_endpoints = true;
                 state.is_online = true;
-                state.adb_read_channel = Some(read_tx);
-                state.adb_write_channel = Some(write_tx);
+                state.active_session = Some(SessionChannels { read_tx, write_tx, closed_tx });
             }
             drop(read_rx);
             drop(write_rx);
@@ -2190,6 +3025,7 @@ mod tests {
             for test_write in [true, false] {
                 let (read_tx, read_rx) = async_channel::unbounded();
                 let (write_tx, write_rx) = async_channel::unbounded();
+                let (closed_tx, closed_rx) = async_channel::unbounded();
                 let read_rx_observer = read_rx.clone();
                 let write_rx_observer = write_rx.clone();
 
@@ -2210,8 +3046,7 @@ mod tests {
                     state.session_id += 1;
                     state.has_input_output_endpoints = true;
                     state.is_online = true;
-                    state.adb_read_channel = Some(read_tx);
-                    state.adb_write_channel = Some(write_tx);
+                    state.active_session = Some(SessionChannels { read_tx, write_tx, closed_tx });
                 }
 
                 let session_id = rootdir.state.lock().session_id;
@@ -2236,6 +3071,7 @@ mod tests {
                         Some(counter_handle),
                         read_rx,
                         write_rx,
+                        closed_rx,
                         Arc::clone(&state_for_worker),
                         stats_for_worker,
                         session_id,
@@ -2268,8 +3104,7 @@ mod tests {
                     // still queued.
                     {
                         let mut state = state_for_worker.lock();
-                        state.adb_read_channel = None;
-                        state.adb_write_channel = None;
+                        state.active_session = None;
                     }
                     drop(adb_fut);
                     drop(read_rx_observer);

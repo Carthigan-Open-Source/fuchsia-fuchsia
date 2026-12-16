@@ -538,6 +538,7 @@ impl Common {
             MutableBufferSlice::Memory(mut slice) => {
                 let temp_vmo = self.temp_vmo.lock().await;
                 let mut device_block = self.to_blocks(device_offset)?;
+                let mut dun = opts.inline_crypto.dun;
                 loop {
                     let to_do = std::cmp::min(TEMP_VMO_SIZE, slice.len());
                     let block_count = self.to_blocks(to_do as u64)? as u32;
@@ -552,7 +553,7 @@ impl Common {
                         vmo_offset: 0,
                         dev_offset: device_block,
                         trace_flow_id,
-                        dun: opts.inline_crypto.dun,
+                        dun,
                         slot: opts.inline_crypto.slot,
                         ..Default::default()
                     })
@@ -562,6 +563,9 @@ impl Common {
                         break;
                     }
                     device_block += block_count as u64;
+                    // The DUN is per block, so it advances with the device offset (matching how
+                    // the server splits large requests).
+                    dun = dun.wrapping_add(block_count as u64);
                     slice = &mut slice[to_do..];
                 }
             }
@@ -615,6 +619,7 @@ impl Common {
             BufferSlice::Memory(mut slice) => {
                 let temp_vmo = self.temp_vmo.lock().await;
                 let mut device_block = self.to_blocks(device_offset)?;
+                let mut dun = opts.inline_crypto.dun;
                 loop {
                     let to_do = std::cmp::min(TEMP_VMO_SIZE, slice.len());
                     let block_count = self.to_blocks(to_do as u64)? as u32;
@@ -630,7 +635,7 @@ impl Common {
                         vmo_offset: 0,
                         dev_offset: device_block,
                         trace_flow_id,
-                        dun: opts.inline_crypto.dun,
+                        dun,
                         slot: opts.inline_crypto.slot,
                         ..Default::default()
                     })
@@ -639,6 +644,7 @@ impl Common {
                         break;
                     }
                     device_block += block_count as u64;
+                    dun = dun.wrapping_add(block_count as u64);
                     slice = &slice[to_do..];
                 }
             }
@@ -1034,8 +1040,9 @@ fn update_outstanding_requests_counter(outstanding: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockClient, BlockFifoRequest, BlockFifoResponse, BufferSlice, MutableBufferSlice,
-        RemoteBlockClient, RemoteBlockClientSync, WriteOptions,
+        BlockClient, BlockFifoRequest, BlockFifoResponse, BlockIoFlag, BlockOpcode, BufferSlice,
+        InlineCryptoOptions, MutableBufferSlice, RemoteBlockClient, RemoteBlockClientSync,
+        WriteOptions,
     };
     use block_protocol::ReadOptions;
     use block_server::{BlockServer, DeviceInfo, PartitionInfo};
@@ -1487,5 +1494,85 @@ mod tests {
                 assert!(flow_id.lock().is_some());
             }
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_crypto_dun_advances_across_memory_chunks() {
+        const BLOCK_SIZE: u64 = 512; // Matches FakeBlockServer's GetInfo.
+        const BLOCKS_PER_CHUNK: u64 = super::TEMP_VMO_SIZE as u64 / BLOCK_SIZE;
+        // Chosen so that the third chunk's DUN carries into the upper 32 bits.
+        const BASE_DUN: u64 = (1 << 32) - BLOCKS_PER_CHUNK - 1;
+        const SLOT: u8 = 3;
+        const DEV_BLOCK: u64 = 2;
+        // Two full chunks plus one block, so the Memory path issues three requests.
+        const LEN: usize = super::TEMP_VMO_SIZE * 2 + BLOCK_SIZE as usize;
+
+        let (proxy, server) = fidl::endpoints::create_proxy();
+        let requests = fuchsia_sync::Mutex::new(Vec::new());
+
+        futures::join!(
+            async {
+                let block_client = RemoteBlockClient::new(proxy).await.expect("new failed");
+                let crypto = InlineCryptoOptions::enabled(SLOT, BASE_DUN);
+                let buf = vec![0xabu8; LEN];
+                block_client
+                    .write_at_with_opts(
+                        buf[..].into(),
+                        DEV_BLOCK * BLOCK_SIZE,
+                        WriteOptions { inline_crypto: crypto, ..Default::default() },
+                    )
+                    .await
+                    .expect("write_at failed");
+                let mut read_buf = vec![0u8; LEN];
+                block_client
+                    .read_at_with_opts(
+                        read_buf.as_mut_slice().into(),
+                        DEV_BLOCK * BLOCK_SIZE,
+                        ReadOptions { inline_crypto: crypto },
+                    )
+                    .await
+                    .expect("read_at failed");
+            },
+            async {
+                let fifo_handler = |request: BlockFifoRequest| -> BlockFifoResponse {
+                    let opcode = request.command.opcode;
+                    if opcode == BlockOpcode::Read.into_primitive()
+                        || opcode == BlockOpcode::Write.into_primitive()
+                    {
+                        requests.lock().push(request);
+                    }
+                    BlockFifoResponse {
+                        status: zx::sys::ZX_OK,
+                        reqid: request.reqid,
+                        ..Default::default()
+                    }
+                };
+                FakeBlockServer::new(server, |_| false, fifo_handler).run().await;
+            }
+        );
+
+        let requests = requests.into_inner();
+        let expected_chunks = [
+            (DEV_BLOCK, BLOCKS_PER_CHUNK, BASE_DUN),
+            (DEV_BLOCK + BLOCKS_PER_CHUNK, BLOCKS_PER_CHUNK, BASE_DUN + BLOCKS_PER_CHUNK),
+            (DEV_BLOCK + 2 * BLOCKS_PER_CHUNK, 1, BASE_DUN + 2 * BLOCKS_PER_CHUNK),
+        ];
+        assert_eq!(requests.len(), 2 * expected_chunks.len());
+        for (i, request) in requests.iter().enumerate() {
+            let (dev_offset, length, dun) = expected_chunks[i % expected_chunks.len()];
+            let opcode =
+                if i < expected_chunks.len() { BlockOpcode::Write } else { BlockOpcode::Read };
+            assert_eq!(request.command.opcode, opcode.into_primitive(), "request {i}");
+            assert!(
+                BlockIoFlag::from_bits_truncate(request.command.flags)
+                    .contains(BlockIoFlag::INLINE_ENCRYPTION_ENABLED),
+                "request {i}"
+            );
+            assert_eq!(request.dev_offset, dev_offset, "request {i}");
+            assert_eq!(request.length as u64, length, "request {i}");
+            assert_eq!(request.dun, dun, "request {i}");
+            assert_eq!(request.slot, SLOT, "request {i}");
+        }
+        assert!(requests[2].dun > u32::MAX as u64);
     }
 }

@@ -5,17 +5,17 @@
 //! Safe, bounds-checked FIDL v2 wire-encoding primitives
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! Replaces the per-crate duplicated wire-write and vector-write helpers from
-//! `//tools/vx/fidlgen_curry/EmitCodecRuntime.lean` with a single set of small,
-//! heap-free, panic-free, verified (`<= 60` AArch64 instructions) SDK functions.
+//! Replaces the per-crate duplicated wire-write and vector-write helpers with
+//! a single set of small, heap-free, panic-free, verified (`<= 60` AArch64
+//! instructions) SDK functions shared with `//tools/fidl/fidlgen_curry`.
 
 #![forbid(unsafe_code)]
 
 use core::mem::{align_of, offset_of, size_of};
 
+use vx_core::slice::{write_u16_le, write_u32_le, write_u64_le};
 use vx_fidl_wire::{
-    FIDL_ALLOC_ABSENT, FIDL_ALLOC_PRESENT, FIDL_ENVELOPE_FLAGS_INLINING, FIDL_HANDLE_ABSENT,
-    FIDL_HANDLE_PRESENT, FIDL_HEADER_SIZE, FIDL_MAX_VECTOR_COUNT, FIDL_VECTOR_HEADER_SIZE,
+    FIDL_HANDLE_ABSENT, FIDL_HANDLE_PRESENT, FIDL_HEADER_SIZE, FIDL_VECTOR_HEADER_SIZE,
 };
 use vx_types::ZX_CHANNEL_MAX_MSG_BYTES;
 use vx_zx::{HandleDisposition, NullableHandle, ObjectType, Rights, Status};
@@ -96,63 +96,19 @@ pub fn write_u8(buf: &mut [u8], off: usize, val: u8) -> bool {
 /// Write a little-endian `u16` at `off` in `buf`, returning `false` if out of bounds.
 #[curry::verified]
 pub fn write_u16(buf: &mut [u8], off: usize, val: u16) -> bool {
-    let Some(end) = off.checked_add(2) else {
-        return false;
-    };
-    let Some(dst) = buf.get_mut(off..end) else {
-        return false;
-    };
-    let [b0, b1] = val.to_le_bytes();
-    let [d0, d1] = dst else {
-        return false;
-    };
-    *d0 = b0;
-    *d1 = b1;
-    true
+    write_u16_le(buf, off, val)
 }
 
 /// Write a little-endian `u32` at `off` in `buf`, returning `false` if out of bounds.
 #[curry::verified]
 pub fn write_u32(buf: &mut [u8], off: usize, val: u32) -> bool {
-    let Some(end) = off.checked_add(4) else {
-        return false;
-    };
-    let Some(dst) = buf.get_mut(off..end) else {
-        return false;
-    };
-    let [b0, b1, b2, b3] = val.to_le_bytes();
-    let [d0, d1, d2, d3] = dst else {
-        return false;
-    };
-    *d0 = b0;
-    *d1 = b1;
-    *d2 = b2;
-    *d3 = b3;
-    true
+    write_u32_le(buf, off, val)
 }
 
 /// Write a little-endian `u64` at `off` in `buf`, returning `false` if out of bounds.
 #[curry::verified]
 pub fn write_u64(buf: &mut [u8], off: usize, val: u64) -> bool {
-    let Some(end) = off.checked_add(8) else {
-        return false;
-    };
-    let Some(dst) = buf.get_mut(off..end) else {
-        return false;
-    };
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = val.to_le_bytes();
-    let [d0, d1, d2, d3, d4, d5, d6, d7] = dst else {
-        return false;
-    };
-    *d0 = b0;
-    *d1 = b1;
-    *d2 = b2;
-    *d3 = b3;
-    *d4 = b4;
-    *d5 = b5;
-    *d6 = b6;
-    *d7 = b7;
-    true
+    write_u64_le(buf, off, val)
 }
 
 /// Write a canonical FIDL v2 `bool` (`0x00` or `0x01`) at `off`.
@@ -201,93 +157,10 @@ pub fn write_f64(buf: &mut [u8], off: usize, val: f64) -> bool {
 // Vector, Envelope, Union & Handle Header Writers
 // ============================================================================
 
-/// Write a canonical 16-byte FIDL vector/string header `(count, presence)` at
-/// `off`, rejecting `(!present && count != 0)` or `count > u32::MAX`.
-#[curry::verified]
-pub fn write_vec_header(buf: &mut [u8], off: usize, count: usize, present: bool) -> bool {
-    if (!present && count != 0) || count > FIDL_MAX_VECTOR_COUNT {
-        return false;
-    }
-    let Some(off8) = off.checked_add(8) else {
-        return false;
-    };
-    let presence = if present { FIDL_ALLOC_PRESENT } else { FIDL_ALLOC_ABSENT };
-    write_u64(buf, off, count as u64) && write_u64(buf, off8, presence)
-}
-
-/// Write a zero (absent) 8-byte FIDL v2 envelope at `off`.
-#[curry::verified]
-pub fn write_envelope_zero(buf: &mut [u8], off: usize) -> bool {
-    write_u64(buf, off, 0)
-}
-
-/// Write a canonical 8-byte inline FIDL v2 envelope at `off` (`num_handles <= 1`).
-#[curry::verified]
-pub fn write_envelope_inline(buf: &mut [u8], off: usize, value: u32, num_handles: u16) -> bool {
-    if num_handles > 1 {
-        return false;
-    }
-    let word = (value as u64)
-        | ((num_handles as u64) << 32)
-        | ((FIDL_ENVELOPE_FLAGS_INLINING as u64) << 48);
-    write_u64(buf, off, word)
-}
-
-/// Write a canonical 8-byte out-of-line FIDL v2 envelope at `off`
-/// (`num_bytes >= 8`, 8-byte aligned, `(num_handles * 4) <= num_bytes`).
-#[curry::verified]
-pub fn write_envelope_ool(buf: &mut [u8], off: usize, num_bytes: u32, num_handles: u16) -> bool {
-    if num_bytes < 8 || (num_bytes & 7) != 0 || ((num_handles as u32) << 2) > num_bytes {
-        return false;
-    }
-    let word = (num_bytes as u64) | ((num_handles as u64) << 32);
-    write_u64(buf, off, word)
-}
-
-/// Write an absent 16-byte optional union header (`ordinal = 0`, zero envelope) at `off`.
-#[curry::verified]
-pub fn write_union_absent(buf: &mut [u8], off: usize) -> bool {
-    let Some(off8) = off.checked_add(8) else {
-        return false;
-    };
-    write_u64(buf, off, 0) && write_envelope_zero(buf, off8)
-}
-
-/// Write a present 16-byte inline union header (`ordinal != 0`) at `off`.
-#[curry::verified]
-pub fn write_union_inline(
-    buf: &mut [u8],
-    off: usize,
-    ordinal: u64,
-    value: u32,
-    num_handles: u16,
-) -> bool {
-    if ordinal == 0 {
-        return false;
-    }
-    let Some(off8) = off.checked_add(8) else {
-        return false;
-    };
-    write_envelope_inline(buf, off8, value, num_handles) && write_u64(buf, off, ordinal)
-}
-
-/// Write a present 16-byte out-of-line union header (`ordinal != 0`) at `off`.
-#[curry::verified]
-pub fn write_union_ool(
-    buf: &mut [u8],
-    off: usize,
-    ordinal: u64,
-    num_bytes: u32,
-    num_handles: u16,
-) -> bool {
-    if ordinal == 0 {
-        return false;
-    }
-    let Some(off8) = off.checked_add(8) else {
-        return false;
-    };
-    write_envelope_ool(buf, off8, num_bytes, num_handles) && write_u64(buf, off, ordinal)
-}
+pub use vx_fidl_wire::{
+    write_envelope_inline, write_envelope_ool, write_envelope_zero, write_union_absent,
+    write_union_inline, write_union_ool, write_vec_header,
+};
 
 /// Write a 4-byte handle presence indicator at `off` and, if `handle` is valid,
 /// store it in `handles[*hcount]` and increment `*hcount`.

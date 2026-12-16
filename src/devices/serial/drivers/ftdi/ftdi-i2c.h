@@ -5,29 +5,25 @@
 #ifndef SRC_DEVICES_SERIAL_DRIVERS_FTDI_FTDI_I2C_H_
 #define SRC_DEVICES_SERIAL_DRIVERS_FTDI_FTDI_I2C_H_
 
-#include <fidl/fuchsia.hardware.ftdi/cpp/wire.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.i2c.businfo/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.i2cimpl/cpp/driver/wire.h>
+#include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
-#include <threads.h>
+#include <lib/fdf/cpp/dispatcher.h>
+#include <lib/fit/function.h>
 
 #include <vector>
-
-#include <ddktl/device.h>
-#include <ddktl/metadata_server.h>
 
 #include "ftdi-mpsse.h"
 #include "ftdi.h"
 
 namespace ftdi_mpsse {
 
-class FtdiI2c;
-using DeviceType = ddk::Device<FtdiI2c, ddk::Initializable, ddk::Unbindable>;
-
 // This class represents a single I2C bus created from 3 pins of an FTDI device.
 // It implements the standard I2cImpl driver. It is created with metadata that will
 // allow other I2C devices that exist on the bus to bind.
-class FtdiI2c : public DeviceType, public fdf::WireServer<fuchsia_hardware_i2cimpl::Device> {
+class FtdiI2c : public fdf::WireServer<fuchsia_hardware_i2cimpl::Device> {
  public:
   struct I2cLayout {
     uint32_t scl;
@@ -37,22 +33,21 @@ class FtdiI2c : public DeviceType, public fdf::WireServer<fuchsia_hardware_i2cim
   struct I2cDevice {
     uint32_t address;
   };
-  FtdiI2c(zx_device_t* parent, ftdi_serial::FtdiSerial* serial, I2cLayout layout,
-          std::vector<I2cDevice> i2c_devices)
-      : DeviceType(parent),
-        pin_layout_(layout),
-        mpsse_(serial),
-        i2c_devices_(std::move(i2c_devices)),
-        outgoing_(fdf::Dispatcher::GetCurrent()->get()) {}
 
-  static zx_status_t Create(zx_device_t* device, ftdi_serial::FtdiSerial* serial,
-                            const fuchsia_hardware_ftdi::wire::I2cBusLayout* layout,
-                            const fuchsia_hardware_ftdi::wire::I2cDevice* i2c_dev);
+  FtdiI2c(ftdi_serial::FtdiSerial* serial, I2cLayout layout, std::vector<I2cDevice> i2c_devices)
+      : pin_layout_(layout), mpsse_(serial), i2c_devices_(std::move(i2c_devices)) {}
 
-  zx_status_t Bind();
-  void DdkInit(ddk::InitTxn txn);
-  void DdkUnbind(ddk::UnbindTxn txn);
-  void DdkRelease() { delete this; }
+  // Serves fuchsia.hardware.i2cimpl/Service and I2CBusMetadata on |outgoing|, then runs Enable()
+  // asynchronously on a dedicated allow-sync-calls dispatcher and posts |on_enable_complete| back
+  // onto |driver_dispatcher|.
+  zx::result<> Start(fdf::OutgoingDirectory& outgoing, async_dispatcher_t* driver_dispatcher,
+                     fit::callback<void(zx_status_t, std::vector<fuchsia_driver_framework::Offer>)>
+                         on_enable_complete,
+                     fit::callback<void()> on_shutdown);
+
+  // Initiates asynchronous shutdown of the internal I2C dispatcher. |on_shutdown| passed to
+  // Start() is invoked once shutdown finishes.
+  void ShutdownAsync();
 
   void GetMaxTransferSize(fdf::Arena& arena,
                           GetMaxTransferSizeCompleter::Sync& completer) override {
@@ -107,18 +102,14 @@ class FtdiI2c : public DeviceType, public fdf::WireServer<fuchsia_hardware_i2cim
   void WriteI2CByteReadToBuf(size_t index, bool final_byte, std::vector<uint8_t>* buffer,
                              size_t* bytes_written);
 
-  std::optional<ddk::InitTxn> init_txn_;
-  std::atomic_bool enable_thread_started_;
-  thrd_t enable_thread_;
-
   I2cLayout pin_layout_;
   Mpsse mpsse_;
   std::vector<I2cDevice> i2c_devices_;
 
+  fdf::SynchronizedDispatcher i2c_dispatcher_;
   fdf::ServerBindingGroup<fuchsia_hardware_i2cimpl::Device> bindings_;
-  fdf::OutgoingDirectory outgoing_;
-
-  ddk::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata> metadata_server_;
+  fdf_metadata::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata> metadata_server_{
+      ftdi_serial::FtdiDevice::kI2cChildName};
 };
 
 }  // namespace ftdi_mpsse

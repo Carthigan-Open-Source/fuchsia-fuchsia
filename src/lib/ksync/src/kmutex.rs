@@ -777,25 +777,93 @@ unsafe impl<'a, Class: LockClass, M: RawLock, P: TryLockPolicy<M>>
     }
 }
 
+struct KMutexGuardEmptyInit;
+
+// SAFETY: `__pinned_init` initializes every field of `KMutexGuard` in place before returning
+// `Ok(())`. It never returns `Err`, and never moves a field after writing it.
+unsafe impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>>
+    PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible> for KMutexGuardEmptyInit
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut KMutexGuard<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: `slot` points to valid, aligned, uninitialized pinned storage for `KMutexGuard`;
+        // `LockToken::inactive()` is stored alongside `mutex = None`, so by the `token` field
+        // invariant it is not handed out while the slot is empty, and `move_into_slot`, the only
+        // function that moves a lock into an empty slot, stores a new token.
+        unsafe {
+            core::ptr::write(addr_of_mut!((*slot).mutex), None);
+            core::ptr::write(addr_of_mut!((*slot).state), P::GuardState::default());
+            core::ptr::write(addr_of_mut!((*slot).token), LockToken::inactive());
+            core::ptr::write(addr_of_mut!((*slot)._pin), PhantomPinned);
+            core::ptr::write(addr_of_mut!((*slot)._phantom), PhantomData);
+        }
+        Ok(())
+    }
+}
+
+struct KMutexGuardMoveInit<
+    'a,
+    'src,
+    'guard,
+    Class: LockClass,
+    M: RawLock,
+    P: AdoptableLockPolicy<M>,
+> {
+    // Safety invariant: if `src` holds a lock, its underlying `KMutex` satisfies
+    // `KMutexGuard::move_init_from`'s preconditions for `'a`.
+    src: Pin<&'src mut KMutexGuard<'guard, Class, M, P>>,
+    _lifetime: PhantomData<&'a KMutex<Class, M>>,
+}
+
+// SAFETY: `__pinned_init` initializes every field of `KMutexGuard` in place before returning
+// `Ok(())`, relocating any active `GuardState` from `src` into the pinned `slot`. It never returns
+// `Err`, and never moves a field after writing it.
+unsafe impl<'a, 'src, 'guard, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>>
+    PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>
+    for KMutexGuardMoveInit<'a, 'src, 'guard, Class, M, P>
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut KMutexGuard<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: `slot` points to valid, aligned, uninitialized pinned storage for `KMutexGuard`,
+        // so each field projection is valid for writes. `self.src` is pinned and exclusively
+        // borrowed, and nothing address-sensitive is moved out of it: `mutex` is taken by value
+        // and `state` is relocated only via `P::move_state`. If `src.mutex` was `Some`, the field
+        // invariants of `src` give an active, tracked `GuardState` for a lock held by this thread
+        // (what `move_state` requires of its source), and `state_addr` is a freshly defaulted,
+        // pinned slot (what it requires of its destination). The lock is then held under `slot`,
+        // and its `KMutex` satisfies `KMutexGuard`'s lifetime and validity invariants for `'a` per
+        // `self.src`'s safety invariant, which justifies `LockToken::new`. Otherwise `mutex` is
+        // `None`, and `LockToken::inactive()` is stored as in `KMutexGuardEmptyInit`.
+        unsafe {
+            let src = self.src.get_unchecked_mut();
+            let state_addr = addr_of_mut!((*slot).state);
+            core::ptr::write(state_addr, P::GuardState::default());
+            if let Some(mutex_ptr) = src.mutex.take() {
+                P::move_state(&mut src.state, &mut *state_addr);
+                core::ptr::write(addr_of_mut!((*slot).mutex), Some(mutex_ptr));
+                core::ptr::write(addr_of_mut!((*slot).token), LockToken::new());
+            } else {
+                core::ptr::write(addr_of_mut!((*slot).mutex), None);
+                core::ptr::write(addr_of_mut!((*slot).token), LockToken::inactive());
+            }
+            core::ptr::write(addr_of_mut!((*slot)._pin), PhantomPinned);
+            core::ptr::write(addr_of_mut!((*slot)._phantom), PhantomData);
+        }
+        Ok(())
+    }
+}
+
 impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a, Class, M, P> {
     /// Creates an empty (released) pinned `KMutexGuard` initialization block.
-    #[inline]
+    #[inline(always)]
     pub fn empty() -> impl PinInit<Self, core::convert::Infallible> {
-        let init_fn = move |this: *mut Self| -> Result<(), core::convert::Infallible> {
-            // SAFETY: `this` points to valid, aligned, uninitialized pinned storage for `Self`;
-            // `LockToken::inactive()` is stored alongside `mutex = None`.
-            unsafe {
-                core::ptr::write(addr_of_mut!((*this).mutex), None);
-                core::ptr::write(addr_of_mut!((*this).state), P::GuardState::default());
-                core::ptr::write(addr_of_mut!((*this).token), LockToken::inactive());
-                core::ptr::write(addr_of_mut!((*this)._pin), PhantomPinned);
-                core::ptr::write(addr_of_mut!((*this)._phantom), PhantomData);
-            }
-            Ok(())
-        };
-        // SAFETY: `init_fn` initializes every field of `KMutexGuard` in place before returning
-        // `Ok(())`.
-        unsafe { pin_init_from_closure(init_fn) }
+        KMutexGuardEmptyInit
     }
 
     /// Initializes a new pinned `KMutexGuard` by moving any active acquisition out of `src`.
@@ -805,7 +873,7 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     /// If `src` holds a lock, its underlying `KMutex` must remain valid for this acquisition as
     /// [`from_raw`](Self::from_raw) requires, and for the duration of any borrows derived from
     /// `'a` or its [`LockToken`].
-    #[inline]
+    #[inline(always)]
     unsafe fn move_init_from(
         src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
         empty_panic_msg: Option<&'static str>,
@@ -813,33 +881,16 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
         if let Some(msg) = empty_panic_msg {
             assert!(src.is_some(), "{msg}");
         }
-        let init_fn = move |this: *mut Self| -> Result<(), core::convert::Infallible> {
-            // SAFETY: `this` points to valid, aligned, uninitialized pinned storage for `Self`;
-            // `src` is pinned and exclusively borrowed; if `src` holds a lock, its `KMutex`
-            // satisfies `Self`'s lifetime and validity invariants per the caller.
-            unsafe {
-                let src = src.get_unchecked_mut();
-                let state_addr = addr_of_mut!((*this).state);
-                core::ptr::write(state_addr, P::GuardState::default());
-                if let Some(mutex_ptr) = src.mutex.take() {
-                    P::move_state(&mut src.state, &mut *state_addr);
-                    core::ptr::write(addr_of_mut!((*this).mutex), Some(mutex_ptr));
-                    core::ptr::write(addr_of_mut!((*this).token), LockToken::new());
-                } else {
-                    core::ptr::write(addr_of_mut!((*this).mutex), None);
-                    core::ptr::write(addr_of_mut!((*this).token), LockToken::inactive());
-                }
-                core::ptr::write(addr_of_mut!((*this)._pin), PhantomPinned);
-                core::ptr::write(addr_of_mut!((*this)._phantom), PhantomData);
-            }
-            Ok(())
-        };
-        // SAFETY: `init_fn` initializes every field of `KMutexGuard` in place before returning
-        // `Ok(())`, relocating any active `GuardState` from `src` into the pinned `this` slot.
-        unsafe { pin_init_from_closure(init_fn) }
+        // INVARIANT: Per `# Safety`, if `src` holds a lock, its `KMutex` satisfies this function's
+        // preconditions for `'a`, as the safety invariant of `KMutexGuardMoveInit::src` requires.
+        KMutexGuardMoveInit { src, _lifetime: PhantomData }
     }
 
     /// Releases any lock held by `self`, then moves any active acquisition from `src` into `self`.
+    ///
+    /// When both `self` and `src` hold active acquisitions, invokes
+    /// [`AdoptableLockPolicy::handoff_state`] from `self`'s state to `src`'s state before releasing
+    /// `self`.
     ///
     /// # Safety
     ///
@@ -849,11 +900,24 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     #[inline]
     unsafe fn move_into_slot(
         mut self: Pin<&mut Self>,
-        src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
+        mut src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
         empty_panic_msg: Option<&'static str>,
     ) {
         if let Some(msg) = empty_panic_msg {
             assert!(src.is_some(), "{msg}");
+        }
+        if self.is_some() && src.is_some() {
+            // SAFETY: `self` and `src` are distinct, valid, exclusive, pinned slots (`Pin<&mut _>`)
+            // holding active, currently tracked acquisitions on the calling thread. Both remain
+            // pinned in place across this call, `handoff_state` runs immediately before
+            // `self.as_mut().release()` while `src` remains held, and `src`'s state is then
+            // relocated into `self` via `P::move_state`.
+            unsafe {
+                P::handoff_state(
+                    &mut self.as_mut().get_unchecked_mut().state,
+                    &mut src.as_mut().get_unchecked_mut().state,
+                );
+            }
         }
         self.as_mut().release();
         // SAFETY: Both `self` and `src` are pinned in place and non-aliasing (`Pin<&mut _>`),
@@ -1045,18 +1109,36 @@ pub struct Adoptable<
     inner: KMutexGuard<'a, Class, M, P>,
 }
 
+struct AdoptableWrapInit<I> {
+    init: I,
+}
+
+// SAFETY: `Adoptable` is `#[repr(transparent)]` over `KMutexGuard`, so pin-initializing `inner` in
+// place initializes the entire `Adoptable` slot. By `I`'s `PinInit` contract, `init` either fully
+// initializes `inner`, upholding its pinning invariants, or fails, and its error type is
+// `Infallible`.
+unsafe impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>, I>
+    PinInit<Adoptable<'a, Class, M, P>, core::convert::Infallible> for AdoptableWrapInit<I>
+where
+    I: PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>,
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut Adoptable<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: Forwarded from `PinInit::__pinned_init`; `inner` is the sole field of the
+        // `#[repr(transparent)]` `Adoptable` at offset 0.
+        unsafe { self.init.__pinned_init(addr_of_mut!((*slot).inner)) }
+    }
+}
+
 impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, Class, M, P> {
-    #[inline]
+    #[inline(always)]
     fn wrap_init(
         init: impl PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
-        // SAFETY: `Adoptable` is `#[repr(transparent)]` over `KMutexGuard`, so pin-initializing
-        // `inner` in place initializes the entire `Adoptable` slot.
-        unsafe {
-            pin_init_from_closure(move |slot: *mut Self| {
-                init.__pinned_init(addr_of_mut!((*slot).inner))
-            })
-        }
+        AdoptableWrapInit { init }
     }
 
     #[inline]
@@ -3735,6 +3817,252 @@ mod tests {
         assert_eq!(guard.cell().v, 4);
         assert_eq!(guard.fields().cell.v, 4);
         assert_eq!(*guard.plain(), 11);
+    }
+
+    #[test]
+    fn test_adoptable_handoff_state() {
+        extern crate std;
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static EXTENSION_ACTIVE: Cell<bool> = const { Cell::new(false) };
+            static HELD_COUNT: Cell<u32> = const { Cell::new(0) };
+            static HANDOFF_COUNT: Cell<u32> = const { Cell::new(0) };
+            static CLEARED_WHILE_HELD: Cell<u32> = const { Cell::new(0) };
+        }
+
+        let extension_active = || EXTENSION_ACTIVE.with(Cell::get);
+        let handoff_count = || HANDOFF_COUNT.with(Cell::get);
+        let cleared_while_held = || CLEARED_WHILE_HELD.with(Cell::get);
+
+        #[pin_init::pin_data]
+        struct HandoffLock {
+            held: AtomicBool,
+        }
+
+        struct HandoffPolicy;
+
+        // SAFETY: Single-threaded test mock asserting strict acquire/release pairing.
+        unsafe impl LockPolicy<HandoffLock> for HandoffPolicy {
+            type AcquireArgs = ();
+            type GuardState = bool;
+
+            unsafe fn acquire(lock: &HandoffLock, state: &mut bool, _args: ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+                HELD_COUNT.with(|c| c.set(c.get() + 1));
+                *state = !EXTENSION_ACTIVE.with(|ext| ext.replace(true));
+            }
+
+            unsafe fn reacquire(lock: &HandoffLock, state: &mut bool) {
+                // SAFETY: Forwarded from the caller.
+                unsafe { Self::acquire(lock, state, ()) };
+            }
+
+            unsafe fn release(lock: &HandoffLock, state: &mut bool) {
+                assert!(lock.held.swap(false, Ordering::Release));
+                let remaining = HELD_COUNT.with(|c| {
+                    let next = c.get() - 1;
+                    c.set(next);
+                    next
+                });
+                if *state {
+                    assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+                    if remaining > 0 {
+                        CLEARED_WHILE_HELD.with(|c| c.set(c.get() + 1));
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership.
+        unsafe impl ExclusiveLockPolicy<HandoffLock> for HandoffPolicy {}
+
+        // SAFETY: Single-threaded test mock modeling `CriticalMutex`-style ownership transfer.
+        unsafe impl AdoptableLockPolicy<HandoffLock> for HandoffPolicy {
+            unsafe fn handoff_state(from: &mut bool, to: &mut bool) {
+                HANDOFF_COUNT.with(|c| c.set(c.get() + 1));
+                *to |= *from;
+                *from = false;
+            }
+        }
+
+        // SAFETY: Non-zero size and unique address per instance.
+        unsafe impl RawLock for HandoffLock {
+            type DefaultPolicy = HandoffPolicy;
+
+            unsafe fn init(
+                _class_id: *const core::ffi::c_void,
+            ) -> impl PinInit<Self, core::convert::Infallible> {
+                pin_init!(Self { held: AtomicBool::new(false) })
+            }
+
+            fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+                core::ptr::from_ref(self).cast_mut().cast()
+            }
+        }
+
+        struct NestableHandoffClass;
+        impl LockClass for NestableHandoffClass {
+            const ID: *mut core::ffi::c_void = core::ptr::null_mut();
+            const FLAGS: lockdep::LockFlags = lockdep::LOCK_FLAGS_NESTABLE;
+        }
+
+        stack_pin_init!(let m1 = KMutex::<MyClass, HandoffLock>::init());
+        stack_pin_init!(let m2 = KMutex::<MyClass, HandoffLock>::init());
+
+        // `KMutexGuard::move_from`: active -> active hands off state before releasing `m1`.
+        {
+            lock!(let mut g1 = m1.lock());
+            lock!(let mut g2 = m2.lock());
+            assert!(extension_active());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 1);
+            assert!(extension_active());
+            assert!(g1.is_locked_by(&m2));
+            assert!(g2.is_none());
+        }
+        assert!(!extension_active());
+
+        // `KMutexGuard::move_from`: active -> empty, empty -> active, and empty -> empty skip
+        // `handoff_state`.
+        {
+            lock!(let mut dst = KMutexGuard::<MyClass, HandoffLock>::empty());
+            lock!(let mut empty = KMutexGuard::<MyClass, HandoffLock>::empty());
+            dst.as_mut().move_from(empty.as_mut());
+            assert_eq!(handoff_count(), 1);
+
+            lock!(let mut src = m1.lock());
+            dst.as_mut().move_from(src.as_mut());
+            assert_eq!(handoff_count(), 1);
+            assert!(extension_active());
+
+            dst.as_mut().move_from(empty.as_mut());
+            assert_eq!(handoff_count(), 1);
+            assert!(!extension_active());
+        }
+
+        // `KMutexGuard::move_from`: active -> active with an outer extension keeps both guards'
+        // flags false so the outer extension survives final drop.
+        EXTENSION_ACTIVE.with(|ext| ext.set(true));
+        {
+            lock!(let mut g1 = m1.lock());
+            lock!(let mut g2 = m2.lock());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 2);
+            assert!(extension_active());
+        }
+        assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+
+        // `KMutexGuard::move_from`: active -> active `(from = false, to = true)` retains `g2`'s
+        // extension ownership so dropping `g1` still clears it (catches `*to = *from`).
+        EXTENSION_ACTIVE.with(|ext| ext.set(true));
+        {
+            lock!(let mut g1 = m1.lock());
+            assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+            lock!(let mut g2 = m2.lock());
+            assert!(extension_active());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 3);
+            assert!(extension_active());
+            assert!(g1.is_locked_by(&m2));
+            assert!(g2.is_none());
+        }
+        assert!(!extension_active());
+
+        // `KMutexGuard::move_from`: active -> active `(from = true, to = true)` preserves `g2`'s
+        // fresh extension across releasing `m1` and clears it on final drop.
+        {
+            lock!(let mut g1 = m1.lock());
+            assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+            lock!(let mut g2 = m2.lock());
+            assert!(extension_active());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 4);
+            assert!(extension_active());
+            assert!(g1.is_locked_by(&m2));
+            assert!(g2.is_none());
+        }
+        assert!(!extension_active());
+
+        // `KMutexGuard::adopt_from`: active -> active hands off; empty -> active skips handoff.
+        {
+            lock!(let mut g_empty = KMutexGuard::<MyClass, HandoffLock>::empty());
+            lock!(let mut a1 = m1.lock_adoptable());
+            g_empty.as_mut().adopt_from(a1.as_mut());
+            assert_eq!(handoff_count(), 4);
+            assert!(extension_active());
+
+            lock!(let mut a2 = m2.lock_adoptable());
+            g_empty.as_mut().adopt_from(a2.as_mut());
+            assert_eq!(handoff_count(), 5);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+
+        // `Adoptable::move_from`: active -> active hands off; active -> empty and empty -> active
+        // skip handoff.
+        {
+            lock!(let mut a_dst = Adoptable::<MyClass, HandoffLock>::empty());
+            lock!(let mut a_empty = Adoptable::<MyClass, HandoffLock>::empty());
+            lock!(let mut a1 = m1.lock_adoptable());
+            a_dst.as_mut().move_from(a1.as_mut());
+            assert_eq!(handoff_count(), 5);
+            assert!(extension_active());
+
+            lock!(let mut a2 = m2.lock_adoptable());
+            a_dst.as_mut().move_from(a2.as_mut());
+            assert_eq!(handoff_count(), 6);
+            assert!(extension_active());
+
+            a_dst.as_mut().move_from(a_empty.as_mut());
+            assert_eq!(handoff_count(), 6);
+            assert!(!extension_active());
+        }
+
+        // `Adoptable::take_from`: active -> active hands off; empty -> active skips handoff.
+        {
+            lock!(let mut a_dst = Adoptable::<MyClass, HandoffLock>::empty());
+            lock!(let mut g1 = m1.lock());
+            a_dst.as_mut().take_from(g1.as_mut());
+            assert_eq!(handoff_count(), 6);
+            assert!(extension_active());
+
+            lock!(let mut g2 = m2.lock());
+            a_dst.as_mut().take_from(g2.as_mut());
+            assert_eq!(handoff_count(), 7);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+
+        // `LockdepTracked` forwards `handoff_state`.
+        stack_pin_init!(let t1 = KMutex::<MyClass, crate::LockdepTracked<HandoffLock>>::init());
+        stack_pin_init!(let t2 = KMutex::<MyClass, crate::LockdepTracked<HandoffLock>>::init());
+        {
+            lock!(let mut g1 = t1.lock());
+            lock!(let mut g2 = t2.lock());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 8);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+
+        // `OrderedLockPolicy` forwards `handoff_state`.
+        type OrderedHandoff = crate::OrderedLockPolicy<HandoffPolicy>;
+        stack_pin_init!(
+            let o1 = KMutex::<NestableHandoffClass, crate::LockdepTracked<HandoffLock>>::init()
+        );
+        stack_pin_init!(
+            let o2 = KMutex::<NestableHandoffClass, crate::LockdepTracked<HandoffLock>>::init()
+        );
+        {
+            lock!(let mut g1 = o1.lock_policy_with::<OrderedHandoff>(0));
+            lock!(let mut g2 = o2.lock_policy_with::<OrderedHandoff>(1));
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 9);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+        assert_eq!(cleared_while_held(), 0);
     }
 
     #[test]

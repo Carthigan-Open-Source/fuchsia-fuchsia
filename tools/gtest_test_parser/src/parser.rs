@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use regex::Regex;
 
-use crate::schema::{FailureReason, TestCaseResult, TestStatus};
+use crate::schema::{FailureReason, ParsedOutput, TestCaseResult, TestStatus};
 
 static ANSI_ESCAPE_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap());
@@ -84,6 +84,12 @@ pub fn parse(stdout: &[u8]) -> Vec<TestCaseResult> {
 
 /// Parses stdout string from a GoogleTest program and returns structured results.
 pub fn parse_str(stdout: &str) -> Vec<TestCaseResult> {
+    parse_str_detailed(stdout).cases
+}
+
+/// Parses stdout string from a GoogleTest program and returns structured results
+/// along with whether a test case was still running at EOF.
+pub fn parse_str_detailed(stdout: &str) -> ParsedOutput {
     let mut results = Vec::new();
     let mut current_suite = String::new();
     let mut current_case = String::new();
@@ -197,6 +203,7 @@ pub fn parse_str(stdout: &str) -> Vec<TestCaseResult> {
         }
     }
 
+    let unfinished_case_at_eof = !current_case.is_empty();
     flush_unfinished_test(
         &mut results,
         &mut current_suite,
@@ -204,7 +211,7 @@ pub fn parse_str(stdout: &str) -> Vec<TestCaseResult> {
         &mut output_for_case,
     );
 
-    results
+    ParsedOutput { cases: results, unfinished_case_at_eof }
 }
 
 #[cfg(test)]
@@ -755,5 +762,26 @@ kernel panic: segmentation fault at 0xdeadbeef
             sanitize_line("2026-11-16 23:40:03.634259 [00000.078] 01166:01169>   indented"),
             "  indented"
         );
+    }
+
+    #[test]
+    fn test_parse_str_detailed_unfinished_case_at_eof() {
+        assert!(!parse_str_detailed("").unfinished_case_at_eof);
+        assert!(
+            !parse_str_detailed(
+                "[ RUN      ] Suite.Pass\n\
+                 [       OK ] Suite.Pass (1 ms)\n"
+            )
+            .unfinished_case_at_eof
+        );
+        let mid_case = parse_str_detailed(
+            "[ RUN      ] Suite.Pass\n\
+             [       OK ] Suite.Pass (1 ms)\n\
+             [ RUN      ] Suite.Crash\n\
+             segfault\n",
+        );
+        assert!(mid_case.unfinished_case_at_eof);
+        assert_eq!(mid_case.cases.len(), 2);
+        assert_eq!(mid_case.cases[1].status, TestStatus::Fail);
     }
 }

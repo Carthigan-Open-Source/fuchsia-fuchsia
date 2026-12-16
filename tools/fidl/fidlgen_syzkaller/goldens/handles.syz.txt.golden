@@ -50,6 +50,8 @@ test_handles_HandlesInLine {
     vmar_handle flags[fidl_handle_presence, int32]
     vmo_handle flags[fidl_handle_presence, int32]
     rights_handle flags[fidl_handle_presence, int32]
+    rights_basic_handle flags[fidl_handle_presence, int32]
+    optional_rights_handle flags[fidl_handle_presence, int32]
     aliased_plain_handle_field flags[fidl_handle_presence, int32]
     aliased_subtype_handle_field flags[fidl_handle_presence, int32]
     aliased_rights_handle_field flags[fidl_handle_presence, int32]
@@ -90,6 +92,8 @@ test_handles_HandlesHandles {
     vmar_handle zx_vmar
     vmo_handle zx_vmo
     rights_handle zx_vmo
+    rights_basic_handle zx_socket
+    optional_rights_handle zx_vmo
     aliased_plain_handle_field zx_handle
     aliased_subtype_handle_field zx_vmo
     aliased_rights_handle_field zx_vmo

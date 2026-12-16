@@ -6,12 +6,14 @@
 
 mod consistency_checker;
 mod generator;
+mod manifest;
 mod parser;
 
 use anyhow::{Context, Result};
 use argh::FromArgs;
-use consistency_checker::{ComponentManifest, check_consistency};
+use consistency_checker::check_consistency;
 use generator::generate_artifacts;
+use manifest::ComponentManifest;
 use parser::parse_source;
 use std::io::{self, Read};
 
@@ -77,7 +79,7 @@ fn load_mock_sources(mock_paths: &[String]) -> Result<Vec<String>> {
 struct CodeGenInputs<'a> {
     source_code: &'a str,
     mock_sources: &'a [String],
-    manifest_content: Option<&'a str>,
+    manifest_bytes: Option<&'a [u8]>,
     target_name: Option<&'a str>,
     cut_component_name: Option<&'a str>,
     cut_config_namespace: Option<&'a str>,
@@ -88,18 +90,23 @@ fn process_pipeline(inputs: CodeGenInputs<'_>) -> Result<generator::GeneratedArt
     let parse_result = parse_source(inputs.source_code, inputs.mock_sources)
         .map_err(|err| anyhow::anyhow!("Failed to parse TRF AST annotations: {}", err))?;
 
-    let manifest = inputs.manifest_content.map(ComponentManifest::parse).transpose()?;
+    let manifest = inputs
+        .manifest_bytes
+        .map(|bytes| {
+            ComponentManifest::parse_cm_bytes(bytes).context("Failed to parse component manifest")
+        })
+        .transpose()?;
 
-    let auto_routes =
-        check_consistency(&parse_result, manifest.as_ref(), inputs.cut_config_namespace.is_some())
-            .map_err(|errors| {
-                let error_messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-                anyhow::anyhow!("Manifest linting errors:\n{}", error_messages.join("\n"))
-            })?;
+    let auto_routes = check_consistency(&parse_result, manifest.as_ref()).map_err(|errors| {
+        let error_messages: Vec<String> =
+            errors.iter().map(|lint_error| lint_error.to_string()).collect();
+        anyhow::anyhow!("Manifest linting errors:\n{}", error_messages.join("\n"))
+    })?;
 
     let generated_artifacts = generate_artifacts(
         &parse_result,
         &auto_routes,
+        manifest.as_ref(),
         inputs.target_name,
         inputs.cut_component_name,
         inputs.mock_paths,
@@ -115,20 +122,20 @@ fn run_pipeline(args: Args) -> Result<()> {
     let source_code = load_primary_source(args.source.as_ref())?;
     let mock_sources = load_mock_sources(&args.mock)?;
 
-    let manifest_content = args
+    let manifest_bytes = args
         .manifest
         .as_ref()
         .or(args.manifest_pos.as_ref())
-        .map(|path| {
-            std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read manifest file at {}", path))
+        .map(|manifest_path| {
+            std::fs::read(manifest_path)
+                .with_context(|| format!("Failed to read manifest file at {}", manifest_path))
         })
         .transpose()?;
 
     let inputs = CodeGenInputs {
         source_code: &source_code,
         mock_sources: &mock_sources,
-        manifest_content: manifest_content.as_deref(),
+        manifest_bytes: manifest_bytes.as_deref(),
         target_name: args.target_name.as_deref(),
         cut_component_name: args.cut_component_name.as_deref(),
         cut_config_namespace: args.cut_config_namespace.as_deref(),
@@ -144,15 +151,18 @@ fn run_pipeline(args: Args) -> Result<()> {
         let cml_dir = out_path.join("cml");
 
         std::fs::create_dir_all(&fidl_dir)
-            .with_context(|| format!("Failed to create fidl directory in {}", dir))?;
+            .with_context(|| format!("Failed to create fidl directory in {dir}"))?;
         std::fs::create_dir_all(&src_dir)
-            .with_context(|| format!("Failed to create src directory in {}", dir))?;
+            .with_context(|| format!("Failed to create src directory in {dir}"))?;
         std::fs::create_dir_all(&cml_dir)
-            .with_context(|| format!("Failed to create cml directory in {}", dir))?;
+            .with_context(|| format!("Failed to create cml directory in {dir}"))?;
 
-        for (i, (path, mock_source)) in args.mock.iter().zip(mock_sources).enumerate() {
-            if let Some(stem) = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()) {
-                let filename = format!("mock_{i}_{stem}.rs");
+        for (mock_index, (mock_path, mock_source)) in args.mock.iter().zip(mock_sources).enumerate()
+        {
+            if let Some(file_stem) =
+                std::path::Path::new(mock_path).file_stem().and_then(|stem| stem.to_str())
+            {
+                let filename = format!("mock_{mock_index}_{file_stem}.rs");
                 std::fs::write(src_dir.join(filename), mock_source)
                     .context("Failed to write mock source file")?;
             }
@@ -213,7 +223,7 @@ mod tests {
         let inputs = CodeGenInputs {
             source_code,
             mock_sources: &[],
-            manifest_content: None,
+            manifest_bytes: None,
             target_name: Some("test_foo"),
             cut_component_name: Some("test_foo"),
             cut_config_namespace: None,
@@ -224,34 +234,78 @@ mod tests {
     }
 
     #[test]
-    fn test_process_pipeline_resolves_config_capabilities_from_cml() {
+    fn test_process_pipeline_resolves_config_capabilities_from_cm() {
         let source_code = r#"
             #[trf::test(config(switch_case = true, max_items = 16))]
             async fn test_custom_service() {}
         "#;
-        let cml = r#"
-            {
-                use: [
-                    {
-                        config: "fuchsia.sys.custom.SwitchCase",
-                        key: "switch_case",
-                        type: "bool",
+        let component = fidl_fuchsia_component_decl_common::Component {
+            uses: Some(vec![
+                fidl_fuchsia_component_decl_common::Use::Config(
+                    fidl_fuchsia_component_decl_common::UseConfiguration {
+                        source: Some(fidl_fuchsia_component_decl_common::Ref::Parent(
+                            fidl_fuchsia_component_decl_common::ParentRef {},
+                        )),
+                        source_name: Some("fuchsia.sys.custom.SwitchCase".to_string()),
+                        target_name: Some("switch_case".to_string()),
+                        type_: Some(fidl_fuchsia_component_decl_common::ConfigType {
+                            layout: fidl_fuchsia_component_decl_common::ConfigTypeLayout::Bool,
+                            parameters: Some(vec![]),
+                            constraints: vec![],
+                        }),
+                        availability: Some(
+                            fidl_fuchsia_component_decl_common::Availability::Required,
+                        ),
+                        ..Default::default()
                     },
-                    {
-                        config: "fuchsia.sys.custom.MaxItems",
-                        key: "max_items",
-                        type: "uint32",
+                ),
+                fidl_fuchsia_component_decl_common::Use::Config(
+                    fidl_fuchsia_component_decl_common::UseConfiguration {
+                        source: Some(fidl_fuchsia_component_decl_common::Ref::Parent(
+                            fidl_fuchsia_component_decl_common::ParentRef {},
+                        )),
+                        source_name: Some("fuchsia.sys.custom.MaxItems".to_string()),
+                        target_name: Some("max_items".to_string()),
+                        type_: Some(fidl_fuchsia_component_decl_common::ConfigType {
+                            layout: fidl_fuchsia_component_decl_common::ConfigTypeLayout::Uint32,
+                            parameters: Some(vec![]),
+                            constraints: vec![],
+                        }),
+                        availability: Some(
+                            fidl_fuchsia_component_decl_common::Availability::Required,
+                        ),
+                        ..Default::default()
                     },
-                ],
-                expose: [
-                    { protocol: "fuchsia.sys.custom.Service", from: "self" },
-                ],
-            }
-        "#;
+                ),
+            ]),
+            capabilities: Some(vec![fidl_fuchsia_component_decl_common::Capability::Protocol(
+                fidl_fuchsia_component_decl_common::Protocol {
+                    name: Some("fuchsia.sys.custom.Service".to_string()),
+                    source_path: Some("/svc/fuchsia.sys.custom.Service".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            exposes: Some(vec![fidl_fuchsia_component_decl_common::Expose::Protocol(
+                fidl_fuchsia_component_decl_common::ExposeProtocol {
+                    source: Some(fidl_fuchsia_component_decl_common::Ref::Self_(
+                        fidl_fuchsia_component_decl_common::SelfRef {},
+                    )),
+                    source_name: Some("fuchsia.sys.custom.Service".to_string()),
+                    target: Some(fidl_fuchsia_component_decl_common::Ref::Parent(
+                        fidl_fuchsia_component_decl_common::ParentRef {},
+                    )),
+                    target_name: Some("fuchsia.sys.custom.Service".to_string()),
+                    availability: Some(fidl_fuchsia_component_decl_common::Availability::Required),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let cm_bytes = fidl::persist(&component).expect("should persist fdecl::Component");
         let inputs = CodeGenInputs {
             source_code,
             mock_sources: &[],
-            manifest_content: Some(cml),
+            manifest_bytes: Some(&cm_bytes),
             target_name: Some("custom_trf_test"),
             cut_component_name: Some("custom_service"),
             cut_config_namespace: None,

@@ -218,7 +218,6 @@ hlcpp_visibility = [
     "//src/ui/bin/virtual_keyboard_manager:__subpackages__",
     "//src/ui/examples/simplest_sysmem:__pkg__",
     "//src/ui/input/lib/injector:__subpackages__",
-    "//src/ui/input/testing/fake_input_report_device:__pkg__",
     "//src/ui/lib/escher:__pkg__",
     "//src/ui/testing:__subpackages__",
     "//src/ui/tests/integration_graphics_tests/carnelian-pixel-tests:__pkg__",

@@ -57,7 +57,6 @@ _TYPES_NOT_REQUIRING_COMPATIBILITY = [
     # LINT.IfChange(non_compatibility_types)
     "bind_library",
     "companion_host_tool",
-    "dart_library",
     "data",
     "documentation",
     "experimental_python_e2e_test",
@@ -76,7 +75,6 @@ _TYPES_NOT_REQUIRING_COMPATIBILITY = [
 # They are built only once, in the main "PLATFORM" build.
 _TYPES_INDEPENDENT_OF_API_LEVEL_AND_CPU_ARCH = set([
     "bind_library",
-    "dart_library",
     "data",
     "version_history",
 ])
@@ -111,7 +109,7 @@ _TYPES_BUILT_AT_MULTIPLE_API_LEVELS = set([
     "sysroot",
 ])
 
-# LINT.ThenChange(build/sdk/meta/BUILD.bazel:schema_in_idk, //build/sdk/sdk_common/__init__.py:idk_atom_types)
+# LINT.ThenChange(//build/sdk/meta/BUILD.bazel:schema_in_idk, //build/sdk/sdk_common/__init__.py:idk_atom_types)
 
 _TYPES_BUILT_ONLY_IN_MAIN_PLATFORM_BUILD = (_TYPES_INDEPENDENT_OF_API_LEVEL_AND_CPU_ARCH |
                                             _TYPES_ONLY_BUILT_AT_PLATFORM_FOR_ONE_CPU_ARCH)

@@ -203,3 +203,31 @@ impl SyncPowerManager for FakeSyncPowerManager {
         Some(WakeLease::from_token(token))
     }
 }
+
+/// Asserts that at least one client handle paired with `peer` is still open.
+#[track_caller]
+pub fn assert_lease_alive(peer: &zx::EventPair) {
+    assert_eq!(
+        peer.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+        zx::WaitResult::TimedOut(zx::Signals::empty())
+    );
+}
+
+/// Asserts that all client handles paired with `peer` have been closed.
+#[track_caller]
+pub fn assert_lease_closed(peer: &zx::EventPair) {
+    assert_eq!(
+        peer.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+        zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+    );
+}
+
+/// Asserts that `lease` is paired with `peer`, is currently alive, and is the sole remaining
+/// client handle (dropping it immediately signals `EVENTPAIR_PEER_CLOSED` on `peer`).
+#[track_caller]
+pub fn assert_sole_lease_handle(lease: zx::EventPair, peer: &zx::EventPair) {
+    assert_eq!(lease.basic_info().unwrap().related_koid, peer.koid().unwrap());
+    assert_lease_alive(peer);
+    drop(lease);
+    assert_lease_closed(peer);
+}

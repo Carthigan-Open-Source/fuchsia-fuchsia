@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import ipaddress
+import re
+from typing import Literal
 
 import fidl_fuchsia_factory_lowpan as f_factory_lowpan
 import fidl_fuchsia_lowpan_device as f_lowpan_device
@@ -23,7 +26,11 @@ from honeydew.affordances.connectivity.thread.errors import (
     HoneydewThreadError,
     ThreadDeviceNotFoundError,
 )
-from honeydew.affordances.connectivity.thread.types import ThreadRole
+from honeydew.affordances.connectivity.thread.types import (
+    BorderRoutingPrefixes,
+    BorderRoutingState,
+    ThreadRole,
+)
 from honeydew.affordances.connectivity.thread.utils import ot_cli
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
@@ -43,6 +50,9 @@ _DEFAULT_NETWORK_NAME = "OpenThread"
 _DEFAULT_CLI_TIMEOUT = 30.0
 _MAKE_READY_TIMEOUT = 15.0
 _MAKE_READY_RETRY_DELAY = 0.5
+
+_PREFIX_FLAGS_RE = re.compile(r"^[a-zA-Z-]+$")
+_ROUTE_PREFERENCES = ("high", "med", "low")
 
 _FACTORY_LOOKUP_ENDPOINT = FidlEndpoint(
     _LOWPAN_MONIKER, _FACTORY_LOOKUP_CAPABILITY
@@ -532,3 +542,57 @@ class Thread(Affordance, AsyncLazyReady):
             raise HoneydewThreadError(
                 f"Device.LeaveNetwork/SetActive FIDL Error on '{self._interface_name}'"
             ) from err
+
+    @ensure_ready
+    async def get_border_routing_state(self) -> BorderRoutingState:
+        """Returns the current Border Routing Manager state (`br state`)."""
+        # TODO(https://fxbug.dev/596778717): Use FIDL instead of ot-cli once
+        # lowpan-ot-driver exposes border routing state.
+        cmd = "br state"
+        raw_output = await self._send_raw_command(cmd)
+        return ot_cli.parse_border_routing_state(cmd, raw_output)
+
+    @ensure_ready
+    async def get_omr_prefixes(self) -> BorderRoutingPrefixes:
+        """Returns local and favored off-mesh-routable (OMR) prefixes from `br omrprefix`."""
+        # TODO(https://fxbug.dev/596778717): Use FIDL instead of ot-cli once
+        # lowpan-ot-driver exposes OMR prefixes.
+        cmd = "br omrprefix"
+        raw_output = await self._send_raw_command(cmd)
+        return ot_cli.parse_br_prefixes(cmd, raw_output)
+
+    @ensure_ready
+    async def add_on_mesh_prefix(
+        self,
+        prefix: ipaddress.IPv6Network,
+        flags: str = "paros",
+        prf: Literal["high", "med", "low"] = "med",
+    ) -> None:
+        """Adds an on-mesh prefix and registers it into Thread Network Data.
+
+        Args:
+            prefix: IPv6 prefix to advertise on the mesh (e.g.
+                `ipaddress.IPv6Network("fd00:1234::/64")`).
+            flags: OpenThread prefix configuration flags (default `"paros"` for
+                preferred, SLAAC, default-route, on-mesh, stable).
+            prf: Route preference (`"high"`, `"med"`, or `"low"`).
+
+        Raises:
+            ValueError: If `prefix` has a scope ID, or `flags` or `prf` is
+                invalid.
+        """
+        if prefix.network_address.scope_id is not None:
+            raise ValueError(
+                f"On-mesh prefix must not include a scope ID: {prefix!r}"
+            )
+        if not _PREFIX_FLAGS_RE.fullmatch(flags):
+            raise ValueError(f"Invalid on-mesh prefix flags {flags!r}")
+        if prf not in _ROUTE_PREFERENCES:
+            raise ValueError(
+                f"Invalid route preference {prf!r}; expected one of {_ROUTE_PREFERENCES}"
+            )
+        # TODO(https://fxbug.dev/596778717): Use FIDL instead of ot-cli once
+        # DeviceRoute.RegisterOnMeshPrefix exposes full `paros` flags and
+        # triggers `netdata register`.
+        await self.run_ot_cli(f"prefix add {prefix} {flags} {prf}")
+        await self.run_ot_cli("netdata register")

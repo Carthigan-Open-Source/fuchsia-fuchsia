@@ -1,0 +1,96 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["main.cc"],
+    # Vulkan-Hpp uses vk::PFN_* function pointer types that differ from C PFN_*
+    # types under UBSan function sanitization. GN propagates this via
+    # //third_party/Vulkan-Loader/src:vulkan_loader_config public_configs,
+    # while Bazel //third_party/Vulkan-Loader:libvulkan sets it only in private
+    # copts (https://fxbug.dev/584843931).
+    copts = ["-fno-sanitize=function"],
+    defines = ["VULKAN_HPP_NO_EXCEPTIONS"],
+    deps = [
+        "//src/graphics/examples/vkproto/common:srcs",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/lib/vulkan"],
+        "//conditions:default": [],
+    }),
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "init-only",
+)
+
+fx_component_manifest(
+    name = "init_only_cmp_manifest",
+    testonly = True,
+    component_name = "init_only_cmp",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/init_only.cml",
+)
+
+fx_test_component(
+    name = "init_only_cmp",
+    compiled_manifest = ":init_only_cmp_manifest",
+    test_type = "vulkan",
+    deps = [
+        ":bin_packaged",
+        "//src/lib/vulkan/validation_layers",
+    ],
+)
+
+fx_package(
+    name = "init-only",
+    testonly = True,
+    test_components = [":init_only_cmp"],
+)
+
+fx_test(
+    name = "init-only_test",
+    # Mirrors `vulkan_envs` in //src/lib/vulkan/vulkan.gni.
+    environments = [
+        "//build/testing/environments:aemu_env",
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:vim3_env",
+    ] + (select({
+        # TODO(https://fxbug.dev/578611325) - address perf issues causing
+        # flakiness of graphics tests with coverage enabled.
+        "//build/bazel/config/select/is_coverage:false": [
+            "//build/testing/environments:qemu_env",
+        ],
+        "//conditions:default": [],
+    }) if target_cpu == "x64" else []),
+    package = ":init-only",
+)

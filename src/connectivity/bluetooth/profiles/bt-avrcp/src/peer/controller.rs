@@ -482,14 +482,37 @@ impl Controller {
         Err(err)
     }
 
+    /// Returns the currently set browsed player without initiating a browse connection.
+    ///
+    /// Control-channel callers (such as `Controller::GetMediaAttributes`) use this to probe
+    /// browsing state without triggering an outgoing browse connection.
     pub fn get_browsed_player(&self) -> Result<BrowsablePlayer, fidl_avrcp::BrowseControllerError> {
         // AVRCP 1.6.2 Section 6.9.3 states that `SetBrowsedPlayer` command
         // shall be sent successfully before any other commands are sent on the
         // browsing channel except GetFolderItems in the Media Player List
         // scope.
-        self.peer
-            .get_browsable_player()
-            .ok_or(fidl_avrcp::BrowseControllerError::NoAvailablePlayers)
+        let lock = self.peer.peer.read();
+        if !lock.browse_connected() {
+            return Err(fidl_avrcp::BrowseControllerError::RemoteNotConnected);
+        }
+        lock.browsable_player.clone().ok_or(fidl_avrcp::BrowseControllerError::NoAvailablePlayers)
+    }
+
+    /// Returns the currently set browsed player, or schedules a browse connection attempt and
+    /// returns `RemoteNotConnected` if the browse channel is disconnected.
+    fn get_browsed_player_or_connect(
+        &self,
+    ) -> Result<BrowsablePlayer, fidl_avrcp::BrowseControllerError> {
+        self.get_browsed_player().inspect_err(|e| {
+            if *e == fidl_avrcp::BrowseControllerError::RemoteNotConnected {
+                self.peer.request_browse_connection();
+            }
+        })
+    }
+
+    /// Clears the cached browsed player without sending a browse channel command.
+    pub fn clear_browsed_player(&self) {
+        self.peer.set_browsable_player(None);
     }
 
     pub async fn get_folder_items(
@@ -511,7 +534,7 @@ impl Controller {
         end_index: u32,
         attribute_option: fidl_avrcp::AttributeRequestOption,
     ) -> Result<Vec<fidl_avrcp::FileSystemItem>, fidl_avrcp::BrowseControllerError> {
-        let _ = self.get_browsed_player()?;
+        let _ = self.get_browsed_player_or_connect()?;
 
         let cmd = GetFolderItemsCommand::new_virtual_file_system(
             start_index,
@@ -552,7 +575,7 @@ impl Controller {
         end_index: u32,
         attribute_option: fidl_avrcp::AttributeRequestOption,
     ) -> Result<Vec<fidl_avrcp::MediaElementItem>, fidl_avrcp::BrowseControllerError> {
-        let _ = self.get_browsed_player()?;
+        let _ = self.get_browsed_player_or_connect()?;
 
         let cmd =
             GetFolderItemsCommand::new_now_playing_list(start_index, end_index, attribute_option);
@@ -575,7 +598,7 @@ impl Controller {
         &self,
         folder_uid: Option<u64>,
     ) -> Result<u32, fidl_avrcp::BrowseControllerError> {
-        let player = self.get_browsed_player()?;
+        let player = self.get_browsed_player_or_connect()?;
 
         let cmd = ChangePathCommand::new(player.uid_counter(), folder_uid)
             .map_err(|_| fidl_avrcp::BrowseControllerError::PacketEncoding)?;
@@ -593,7 +616,7 @@ impl Controller {
         uid: u64,
         scope: Scope,
     ) -> Result<(), fidl_avrcp::BrowseControllerError> {
-        let player = self.get_browsed_player()?;
+        let player = self.get_browsed_player_or_connect()?;
 
         let cmd = PlayItemCommand::new(scope, uid, player.uid_counter())?;
         let buf = self
@@ -681,11 +704,14 @@ impl Controller {
 pub mod tests {
     use super::*;
 
+    use crate::peer::MAX_CONNECTION_EST_TIME;
     use crate::peer::tests::*;
     use crate::peer_manager::TargetDelegate;
+    use fuchsia_async::DurationExt;
     use fuchsia_bluetooth::profile::avrcp::{
         AvrcpProtocolVersion, AvrcpService, AvrcpTargetFeatures,
     };
+    use test_profile_server::{ConnectChannel, TestProfileServer};
 
     use assert_matches::assert_matches;
     use async_utils::PollExt;
@@ -1215,5 +1241,122 @@ pub mod tests {
         // No further AVC commands should be sent when the peer lists zero attributes.
         exec.run_until_stalled(&mut avc_cmd_stream.try_next())
             .expect_pending("no further AVC commands expected");
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn browse_commands_schedule_reconnect_when_disconnected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        enum BrowseCmd {
+            GetFileSystemItems,
+            GetNowPlayingItems,
+            ChangeDirectory,
+            PlayItem,
+        }
+
+        for cmd in [
+            BrowseCmd::GetFileSystemItems,
+            BrowseCmd::GetNowPlayingItems,
+            BrowseCmd::ChangeDirectory,
+            BrowseCmd::PlayItem,
+        ] {
+            let (profile_proxy, mut profile_server) = TestProfileServer::create_endpoints();
+            let peer = RemotePeerHandle::spawn_peer(
+                PeerId(0x1),
+                Arc::new(TargetDelegate::new()),
+                profile_proxy,
+            );
+            peer.set_target_descriptor(AvrcpService::Target {
+                features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+                psm: Psm::AVCTP,
+                protocol_version: AvrcpProtocolVersion(1, 6),
+            });
+
+            let (local_avc, _remote_avc) = create_test_channels(transport);
+            peer.set_control_connection(AvcPeer::new(local_avc));
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(peer.is_control_connected());
+            assert!(!peer.is_browse_connected());
+
+            let controller = Controller::new(peer.clone());
+
+            // Reading the cached browsed player alone does not schedule a browse connection.
+            assert_matches!(
+                controller.get_browsed_player(),
+                Err(fidl_avrcp::BrowseControllerError::RemoteNotConnected)
+            );
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            {
+                let mut next_request_fut = pin!(profile_server.next());
+                exec.run_until_stalled(&mut next_request_fut)
+                    .expect_pending("get_browsed_player must not schedule a browse connection");
+            }
+
+            // Calling a BrowseController command while disconnected returns RemoteNotConnected
+            // and schedules an outgoing browse connection attempt.
+            match cmd {
+                BrowseCmd::GetFileSystemItems => {
+                    let mut fut = pin!(controller.get_file_system_items(
+                        0,
+                        5,
+                        AttributeRequestOption::GetAll(false),
+                    ));
+                    assert_matches!(
+                        exec.run_until_stalled(&mut fut),
+                        core::task::Poll::Ready(Err(
+                            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+                        ))
+                    );
+                }
+                BrowseCmd::GetNowPlayingItems => {
+                    let mut fut = pin!(controller.get_now_playing_items(
+                        0,
+                        5,
+                        AttributeRequestOption::GetAll(true),
+                    ));
+                    assert_matches!(
+                        exec.run_until_stalled(&mut fut),
+                        core::task::Poll::Ready(Err(
+                            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+                        ))
+                    );
+                }
+                BrowseCmd::ChangeDirectory => {
+                    let mut fut = pin!(controller.change_directory(Some(2)));
+                    assert_matches!(
+                        exec.run_until_stalled(&mut fut),
+                        core::task::Poll::Ready(Err(
+                            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+                        ))
+                    );
+                }
+                BrowseCmd::PlayItem => {
+                    let mut fut =
+                        pin!(controller.play_item(1, Scope::MediaPlayerVirtualFilesystem));
+                    assert_matches!(
+                        exec.run_until_stalled(&mut fut),
+                        core::task::Poll::Ready(Err(
+                            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+                        ))
+                    );
+                }
+            }
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            let mut connect_fut = pin!(profile_server.expect_connect_request());
+            let _browse_remote = exec
+                .run_until_stalled(&mut connect_fut)
+                .expect("expected outgoing browse connect request")
+                .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+                .accept_with_transport(transport);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(peer.is_browse_connected());
+        }
     }
 }

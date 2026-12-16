@@ -90,9 +90,11 @@ type PortHealth = table {
     /// Omitted when no port identifier is available.
     1: id string:MAX_ID_LENGTH;
     /// Indicates whether the physical USB connection is attached ([CableStatus]).
-    /// Reports `CONNECTED` when `data_role` is `HOST` or when a peripheral controller is attached,
-    /// `DISCONNECTED` when unplugged or when `data_role` is `NONE` without an attached peripheral
-    /// controller (including data-less chargers), or omitted when attachment state is unknown.
+    /// Reports `CONNECTED` when `data_role` is `HOST` on a cable-detected port or when a
+    /// peripheral controller is attached, `DISCONNECTED` when unplugged or when `data_role` is
+    /// `NONE` without an attached peripheral controller (including data-less chargers), or
+    /// omitted when attachment state is unknown (such as on fixed host-only ports without
+    /// physical cable-attach detection).
     2: cable_status CableStatus;
     /// Current USB data role reported by [`fuchsia.hardware.usb.policy/RoleWatcher`].
     /// Omitted when no role provider is connected or before the first update is received.
@@ -207,6 +209,12 @@ open protocol PolicyProvider {
 open protocol Configuration {
     /// Retrieves the current USB device descriptor and active configuration descriptors.
     ///
+    /// When no peripheral functions are currently configured (for example, after
+    /// clearing all functions via an empty `SetConfiguration` call), returns an
+    /// empty `config_descriptors` vector with `b_num_configurations == 0`,
+    /// `id_product == 0`, and an empty product string. The vendor ID and the
+    /// manufacturer and serial strings are kept.
+    ///
     /// # Errors
     ///
     /// * `ZX_ERR_NOT_SUPPORTED`: Peripheral function querying is not supported on the target
@@ -220,8 +228,12 @@ open protocol Configuration {
     /// Sets and activates a new USB peripheral function configuration.
     ///
     /// Teardown of the previous peripheral function stack occurs before initializing
-    /// and binding the newly specified functions. The call completes once the peripheral
-    /// controller and underlying function drivers are registered and ready.
+    /// and binding the newly specified functions. Passing an empty `config_descriptors`
+    /// vector tears down all active peripheral functions and leaves the peripheral
+    /// controller stopped with no functions bound; `device_desc` is ignored in that case.
+    /// Otherwise, `b_num_configurations` is set to the length of `config_descriptors`, and
+    /// the call completes once the peripheral controller and underlying function drivers
+    /// are registered and ready.
     ///
     /// # Errors
     ///

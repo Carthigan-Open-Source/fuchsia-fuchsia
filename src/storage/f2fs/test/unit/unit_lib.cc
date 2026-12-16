@@ -7,27 +7,11 @@
 #include <lib/zircon-internal/thread_annotations.h>
 
 #include <gtest/gtest.h>
-#include <safemath/checked_math.h>
-#include <safemath/safe_conversions.h>
 
 #include "src/storage/f2fs/f2fs.h"
-#include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "src/storage/lib/vfs/cpp/shared_mutex.h"
 
 namespace f2fs {
-
-void MapTester::CheckNodeLevel(F2fs *fs, VnodeF2fs *vn, uint32_t level) {
-  LockedPage ipage;
-  ASSERT_EQ(fs->GetNodeManager().GetNodePage(vn->Ino(), &ipage), ZX_OK);
-  Inode &inode = ipage->GetAddress<Node>()->i;
-
-  uint32_t i;
-  for (i = 0; i < level; ++i)
-    ASSERT_NE(inode.i_nid[i], 0U);
-
-  for (; i < kNidsPerInode; ++i)
-    ASSERT_EQ(inode.i_nid[i], 0U);
-}
 
 void MapTester::CheckNidsFree(F2fs *fs, std::unordered_set<nid_t> &nids) {
   NodeManager &nm_i = fs->GetNodeManager();
@@ -59,31 +43,6 @@ void MapTester::CheckNidsInuse(F2fs *fs, std::unordered_set<nid_t> &nids) {
     }
     ASSERT_FALSE(found);
   }
-}
-
-void MapTester::CheckBlkaddrsFree(F2fs *fs, std::unordered_set<block_t> &blkaddrs) {
-  SuperblockInfo &superblock_info = fs->GetSuperblockInfo();
-  for (auto blkaddr : blkaddrs) {
-    SegmentManager &manager = fs->GetSegmentManager();
-    const SegmentEntry &se = manager.GetSegmentEntry(manager.GetSegmentNumber(blkaddr));
-    uint32_t offset = manager.GetSegOffFromSeg0(blkaddr) & (superblock_info.GetBlocksPerSeg() - 1);
-    ASSERT_EQ(se.ckpt_valid_map.GetOne(ToMsbFirst(offset)), false);
-  }
-}
-
-void MapTester::CheckBlkaddrsInuse(F2fs *fs, std::unordered_set<block_t> &blkaddrs) {
-  SuperblockInfo &superblock_info = fs->GetSuperblockInfo();
-  for (auto blkaddr : blkaddrs) {
-    SegmentManager &manager = fs->GetSegmentManager();
-    const SegmentEntry &se = manager.GetSegmentEntry(manager.GetSegmentNumber(blkaddr));
-    uint32_t offset = manager.GetSegOffFromSeg0(blkaddr) & (superblock_info.GetBlocksPerSeg() - 1);
-    ASSERT_NE(se.ckpt_valid_map.GetOne(ToMsbFirst(offset)), false);
-  }
-}
-
-void MapTester::CheckDnodePage(NodePage &page, nid_t exp_nid) {
-  ASSERT_EQ(page.NidOfNode(), exp_nid);
-  ASSERT_EQ(page.GetBlockAddr(1U), 0U);
 }
 
 bool MapTester::IsCachedNat(NodeManager &node_manager, nid_t n) {
@@ -223,18 +182,6 @@ zx_status_t GcTester::GcDataSegment(SegmentManager &manager, const SummaryBlock 
                                     unsigned int segno, GcType gc_type) {
   std::lock_guard lock(f2fs::GetGlobalLock());
   return manager.GcDataSegment(sum_blk, segno, gc_type);
-}
-
-void DeviceTester::SetHook(F2fs *fs, DeviceTester::Hook hook) {
-  fs->GetBc().ForEachBcache([](Bcache *f2fs_device) {
-    static_cast<block_client::FakeBlockDevice *>(f2fs_device->GetDevice())->Pause();
-  });
-  fs->GetBc().ForEachBcache([hook](Bcache *f2fs_device) {
-    static_cast<block_client::FakeBlockDevice *>(f2fs_device->GetDevice())->set_hook(hook);
-  });
-  fs->GetBc().ForEachBcache([](Bcache *f2fs_device) {
-    static_cast<block_client::FakeBlockDevice *>(f2fs_device->GetDevice())->Resume();
-  });
 }
 
 }  // namespace f2fs

@@ -188,7 +188,7 @@ impl String {
     /// Reset `self` to the empty state in place, freeing any owned buffer cleanly.
     #[curry::verified]
     pub fn init_empty(&mut self) {
-        self.sealed_drop();
+        *self = Self { raw: RawVec::new_for_align(1), len: 0 };
     }
 
     /// Construct an empty [`String`] with capacity reserved for at least `cap` bytes.

@@ -123,6 +123,10 @@ _RAW_FIDL_TESTDATA_INFO = [
         "target": "//tools/fidl/fidlc/testdata:test.bitsconstants",
     },
     {
+        "name": "diamond_dependencies",
+        "target": "//tools/fidl/fidlc/testdata/diamond_dependencies:test.diamonddependencies",
+    },
+    {
         "name": "doc_comments",
         "target": "//tools/fidl/fidlc/testdata:test.doccomments",
         "build_denylist": [
@@ -276,6 +280,18 @@ _RAW_FIDL_TESTDATA_INFO = [
             # Host-side FIDL doesn't support handles
             "fidlgen_rust_next",
         ],
+    },
+    {
+        "name": "keywords",
+        "target": "//tools/fidl/fidlc/testdata:test.keywords",
+        "host_build_denylist": [
+            # TODO(https://fxbug.dev/42140981): Add ifdefs so that protocols compile on host.
+            "fidlgen_cpp",
+        ],
+    },
+    {
+        "name": "multi_file",
+        "target": "//tools/fidl/fidlc/testdata/multi_file:test.multifile",
     },
     {
         "name": "new_type",

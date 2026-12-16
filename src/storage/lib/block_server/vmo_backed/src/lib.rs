@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, anyhow};
-use block_server::async_interface::SessionManager;
+use block_server::callback_interface::SessionManager;
 use block_server::{BlockInfo, BlockServer, DeviceInfo};
 #[cfg(feature = "for-testing")]
 use fidl::endpoints::RequestStream;
@@ -14,7 +14,7 @@ use fidl_fuchsia_storage_block as fblock;
 use fs_management::filesystem::BlockConnector;
 #[cfg(feature = "for-testing")]
 use futures::StreamExt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(not(feature = "for-testing"))]
 mod data;
@@ -24,13 +24,21 @@ use data::Data;
 #[cfg(feature = "for-testing")]
 mod data_for_testing;
 #[cfg(feature = "for-testing")]
-use data_for_testing::{Data, FscryptKeys};
+pub use block_server::WriteOptions;
+#[cfg(feature = "for-testing")]
+use data_for_testing::{Data, FscryptKeys, JitterWorker};
 #[cfg(feature = "for-testing")]
 pub use data_for_testing::{Observer, WriteAction, WriteCache};
 
 /// A local server backed by a VMO.
 pub struct VmoBackedServer {
     server: BlockServer<SessionManager<Data>>,
+}
+
+impl Drop for VmoBackedServer {
+    fn drop(&mut self) {
+        self.server.session_manager().terminate_async();
+    }
 }
 
 impl VmoBackedServer {
@@ -172,6 +180,9 @@ pub struct VmoBackedServerOptions<'a> {
     /// for testing race conditions due to out-of-order block requests.
     #[cfg(feature = "for-testing")]
     pub max_jitter_usec: Option<u64>,
+    /// If true, `Block.ConnectMapper` and `Mapper.OpenSession` fail with `ZX_ERR_NOT_SUPPORTED`.
+    #[cfg(feature = "for-testing")]
+    pub disable_mapper: bool,
 }
 
 impl Default for VmoBackedServerOptions<'_> {
@@ -190,6 +201,8 @@ impl Default for VmoBackedServerOptions<'_> {
             write_tracking: false,
             #[cfg(feature = "for-testing")]
             max_jitter_usec: None,
+            #[cfg(feature = "for-testing")]
+            disable_mapper: false,
         }
     }
 }
@@ -245,26 +258,27 @@ impl VmoBackedServerOptions<'_> {
             }
             DeviceInfo::Volume(info) => DeviceInfo::Volume(info),
         };
-        Ok(VmoBackedServer {
-            server: BlockServer::new(
-                self.block_size,
-                Arc::new(Data {
-                    info,
-                    block_size: self.block_size,
-                    data,
-                    #[cfg(feature = "for-testing")]
-                    observer: self.observer,
-                    #[cfg(feature = "for-testing")]
-                    write_cache: self
-                        .write_tracking
-                        .then(|| fuchsia_sync::Mutex::new(WriteCache::new(self.block_size as u64))),
-                    #[cfg(feature = "for-testing")]
-                    max_jitter_usec: self.max_jitter_usec,
-                    #[cfg(feature = "for-testing")]
-                    fscrypt_keys: fuchsia_sync::Mutex::new(FscryptKeys::new()),
-                }),
-            ),
-        })
+        let data = Arc::new(Data {
+            info,
+            block_size: self.block_size,
+            data,
+            session_manager: OnceLock::new(),
+            #[cfg(feature = "for-testing")]
+            observer: self.observer,
+            #[cfg(feature = "for-testing")]
+            write_cache: self
+                .write_tracking
+                .then(|| fuchsia_sync::Mutex::new(WriteCache::new(self.block_size as u64))),
+            #[cfg(feature = "for-testing")]
+            jitter: self.max_jitter_usec.map(JitterWorker::new),
+            #[cfg(feature = "for-testing")]
+            fscrypt_keys: fuchsia_sync::Mutex::new(FscryptKeys::new()),
+            #[cfg(feature = "for-testing")]
+            disable_mapper: self.disable_mapper,
+        });
+        let session_manager = Arc::new(SessionManager::new(data.clone(), self.block_size));
+        let _ = data.session_manager.set(Arc::downgrade(&session_manager));
+        Ok(VmoBackedServer { server: BlockServer::new(self.block_size, session_manager) })
     }
 }
 
@@ -308,7 +322,6 @@ impl BlockClient for ClientEnd<fblock::BlockMarker> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use block_server::async_interface::Interface;
     use block_server::{InlineCryptoOptions, ReadOptions, WriteOptions};
 
     #[fuchsia::test]
@@ -331,7 +344,7 @@ mod tests {
             inline_crypto: InlineCryptoOptions::enabled(slot, 0),
             ..Default::default()
         };
-        block_interface.write(0, 1, &vmo, 0, write_opts, None).await.expect("write failed");
+        block_interface.write(0, 1, &vmo, 0, write_opts).expect("write failed");
 
         // Verify we can read it back.
         let vmo_read = Arc::new(zx::Vmo::create(block_size as u64).expect("Vmo::create failed"));
@@ -339,7 +352,7 @@ mod tests {
             inline_crypto: InlineCryptoOptions::enabled(slot, 0),
             ..Default::default()
         };
-        block_interface.read(0, 1, &vmo_read, 0, read_opts, None).await.expect("read failed");
+        block_interface.read(0, 1, &vmo_read, 0, read_opts).expect("read failed");
         let mut read_data = vec![0u8; block_size as usize];
         vmo_read.read(&mut read_data, 0).expect("Vmo::read failed");
         assert_eq!(read_data, original_data);
@@ -348,15 +361,9 @@ mod tests {
         assert_eq!(server.evict_key_slot(slot), Err(zx::Status::INVALID_ARGS));
 
         // Writing and reading from file after the key has been evicted should fail.
-        assert_eq!(
-            block_interface.read(0, 1, &vmo_read, 0, read_opts, None).await,
-            Err(zx::Status::IO)
-        );
+        assert_eq!(block_interface.read(0, 1, &vmo_read, 0, read_opts), Err(zx::Status::IO));
 
-        assert_eq!(
-            block_interface.write(0, 1, &vmo, 0, write_opts, None).await,
-            Err(zx::Status::IO)
-        );
+        assert_eq!(block_interface.write(0, 1, &vmo, 0, write_opts), Err(zx::Status::IO));
     }
 
     #[fuchsia::test]
@@ -369,5 +376,39 @@ mod tests {
             assert_eq!(slot, expected_slot);
         }
         assert_eq!(server.program_key(&key), Err(zx::Status::NO_RESOURCES));
+    }
+
+    #[fuchsia::test]
+    async fn test_disable_mapper() {
+        let server = Arc::new(
+            VmoBackedServerOptions {
+                block_size: 4096,
+                initial_contents: InitialContents::FromCapacity(16),
+                disable_mapper: true,
+                ..Default::default()
+            }
+            .build()
+            .expect("build failed"),
+        );
+
+        let block_proxy: fblock::BlockProxy = server.connect();
+        let (_mapper_client, mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperMarker>();
+        assert_eq!(
+            block_proxy.connect_mapper(mapper_server).await.expect("FIDL error on connect_mapper"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+
+        let mapper_proxy = server.connect_mapper();
+        let (_session_client, session_server) =
+            fidl::endpoints::create_endpoints::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(4096).expect("Vmo::create failed");
+        assert_eq!(
+            mapper_proxy
+                .open_session(session_server, mapping_vmo, None, None)
+                .await
+                .expect("FIDL error on open_session"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
     }
 }

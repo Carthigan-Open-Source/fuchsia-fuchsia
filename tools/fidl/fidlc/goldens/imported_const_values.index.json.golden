@@ -212,8 +212,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
         "data": "BITS_MEMBER",
-        "start_offset": 229,
-        "end_offset": 240
+        "start_offset": 400,
+        "end_offset": 411
       },
       "value": {
         "type": "identifier",
@@ -222,8 +222,8 @@
           "is_virtual": false,
           "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
           "data": "test.dependent.MyBits.MEMBER",
-          "start_offset": 265,
-          "end_offset": 293
+          "start_offset": 436,
+          "end_offset": 464
         }
       }
     },
@@ -233,8 +233,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
         "data": "BITS_MEMBER_PRIMITIVE",
-        "start_offset": 473,
-        "end_offset": 494
+        "start_offset": 644,
+        "end_offset": 665
       },
       "value": {
         "type": "identifier",
@@ -243,8 +243,8 @@
           "is_virtual": false,
           "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
           "data": "test.dependent.MyBits.MEMBER",
-          "start_offset": 502,
-          "end_offset": 530
+          "start_offset": 673,
+          "end_offset": 701
         }
       }
     },
@@ -254,8 +254,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
         "data": "ENUM_MEMBER",
-        "start_offset": 301,
-        "end_offset": 312
+        "start_offset": 472,
+        "end_offset": 483
       },
       "value": {
         "type": "identifier",
@@ -264,8 +264,8 @@
           "is_virtual": false,
           "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
           "data": "test.dependent.MyEnum.MEMBER",
-          "start_offset": 337,
-          "end_offset": 365
+          "start_offset": 508,
+          "end_offset": 536
         }
       }
     },
@@ -275,8 +275,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
         "data": "ENUM_MEMBER_PRIMITIVE",
-        "start_offset": 638,
-        "end_offset": 659
+        "start_offset": 809,
+        "end_offset": 830
       },
       "value": {
         "type": "identifier",
@@ -285,8 +285,8 @@
           "is_virtual": false,
           "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
           "data": "test.dependent.MyEnum.MEMBER",
-          "start_offset": 667,
-          "end_offset": 695
+          "start_offset": 838,
+          "end_offset": 866
         }
       }
     }
@@ -295,6 +295,58 @@
   "unions": [],
   "tables": [],
   "structs": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.importedconstvalues/MyConstBounds",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
+        "data": "MyConstBounds",
+        "start_offset": 228,
+        "end_offset": 241
+      },
+      "members": [
+        {
+          "name": "arr",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
+            "data": "arr",
+            "start_offset": 257,
+            "end_offset": 260
+          },
+          "type": {
+            "kind": "array"
+          }
+        },
+        {
+          "name": "vec",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
+            "data": "vec",
+            "start_offset": 305,
+            "end_offset": 308
+          },
+          "type": {
+            "kind": "vector"
+          }
+        },
+        {
+          "name": "str",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
+            "data": "str",
+            "start_offset": 353,
+            "end_offset": 356
+          },
+          "type": {
+            "kind": "string"
+          }
+        }
+      ]
+    },
     {
       "is_anonymous": false,
       "identifier": "test.importedconstvalues/MyStruct",

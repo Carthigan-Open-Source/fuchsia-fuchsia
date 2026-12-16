@@ -1374,8 +1374,7 @@ mod tests {
     use starnix_core::task::TaskContainer;
     use starnix_core::testing::{anon_test_file, spawn_kernel_and_run};
     use starnix_core::vfs::{
-        Anon, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Mount, WeakFileHandle,
-        WhatToMount,
+        Anon, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Namespace, WeakFileHandle,
     };
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::personality::PersonalityFlags;
@@ -1554,15 +1553,13 @@ mod tests {
         name: &str,
         open_flags: OpenFlags,
     ) -> FileHandle {
-        let fs = TmpFs::new_fs(current_task.kernel());
-        let mount = {
-            let mounts = current_task.kernel().mounts_lock();
-            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), MountpointFlags::NOEXEC)
-                .expect("mount noexec tmpfs")
-        };
-        let node = NamespaceNode::new(mount, fs.root().clone())
-            .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
-            .expect("create noexec tmpfs file");
+        let node = Namespace::new_with_flags(
+            TmpFs::new_fs(current_task.kernel()),
+            MountpointFlags::NOEXEC,
+        )
+        .root()
+        .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
+        .expect("create noexec tmpfs file");
         let reopened = {
             let rw = node.open(current_task, OpenFlags::RDWR).expect("open noexec tmpfs RW");
             rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate noexec tmpfs file");

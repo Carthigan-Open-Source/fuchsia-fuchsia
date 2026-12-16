@@ -4,8 +4,11 @@
 # found in the LICENSE file.
 
 ### Test the common fx execution flows, namely fx help and fx <subcommand>
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
 BT_FILE_DEPS=(
   "scripts/fx"
+  # TODO(https://fxbug.dev/578685714): Drop scripts/fx-help.awk once the legacy FX_PYTHON_CLI=0 soak ends.
   "scripts/fx-help.awk"
   "tools/devshell/vendor"
   "tools/devshell/lib/fx-cmd-locator.sh"
@@ -17,11 +20,13 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/platform.sh"
 )
+btf::add_fx_cli_deps || exit $?
 
 BT_SET_UP() {
   base_dir="${BT_TEMP_DIR}"
   source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
   fx="$(btf::setup_fx)"
+  btf::link_host_python3 >/dev/null || return $?
   FUCHSIA_DIR="${BT_TEMP_DIR}"
 }
 
@@ -76,6 +81,42 @@ TEST_fx-help-full() {
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help --full | grep "Run Fuchsia")" "Run Fuchsia development commands"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help --full | grep "${subcommand}")" "${subcommand}"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help --full | grep "${subcommand}")" "${summary}"
+}
+
+# TODO(https://fxbug.dev/578685714): Remove this legacy FX_PYTHON_CLI=0 soak test
+# and scripts/fx-help.awk from BT_FILE_DEPS once scripts/fx-help.awk is deleted.
+TEST_fx-help-full-legacy-bash-soak() {
+  local subcommand="mycommand_legacy"
+  local summary="Legacy bash help extraction soak test"
+  _create_subcommand "${subcommand}" "tools/devshell" "howdy!" "${summary}" "line1" "line2"
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "reg-legacy-help": {
+    "category": "Testing",
+    "summary": "Registered tool listed by legacy fx-help.awk",
+    "script": "//tools/devshell/mycommand_legacy"
+  }
+}
+EOF
+  local test_path="${PATH}"
+  if ! command -v column >/dev/null 2>&1; then
+    local stub_bin="${BT_TEMP_DIR}/stub_bin"
+    mkdir -p "${stub_bin}"
+    cat > "${stub_bin}/column" <<'EOF'
+#!/bin/bash
+tr '|' ' '
+EOF
+    chmod +x "${stub_bin}/column"
+    test_path="${stub_bin}:${PATH}"
+  fi
+  local out
+  out="$(PATH="${test_path}" FX_PYTHON_CLI=0 "${fx}" help --full)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "Run Fuchsia development commands"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "${subcommand}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "${summary}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "reg-legacy-help"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "Registered tool listed by legacy fx-help.awk"
 }
 
 # ensure that categories are normalized
@@ -315,15 +356,15 @@ TEST_fx-antigravity-quiet-build() {
 
   # Case 1: Running in antigravity, no verbose flags -> FX_BUILD_QUIET should be 1
   local out
-  out=$(ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}")
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}")
   BT_EXPECT_EQ "${out}" "FX_BUILD_QUIET=1"
 
   # Case 2: Running in antigravity, with FUCHSIA_DEVSHELL_VERBOSITY=1 -> FX_BUILD_QUIET should not be 1
-  out=$(ANTIGRAVITY_AGENT=1 FUCHSIA_DEVSHELL_VERBOSITY=1 "${fx}" "${subcommand}")
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 FUCHSIA_DEVSHELL_VERBOSITY=1 "${fx}" "${subcommand}")
   BT_EXPECT_EQ "${out}" "FX_BUILD_QUIET="
 
   # Case 3: Running in antigravity, with -x flag -> FX_BUILD_QUIET should not be 1
-  out=$(ANTIGRAVITY_AGENT=1 "${fx}" -x "${subcommand}")
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 "${fx}" -x "${subcommand}")
   BT_EXPECT_EQ "${out}" "FX_BUILD_QUIET="
 }
 
@@ -419,17 +460,12 @@ EOF
 # Ensure that ${PREBUILT_PYTHON3} in EXECUTABLE metadata is expanded, so that a
 # non-executable script is run via the declared interpreter.
 TEST_fx-executable-metadata-prebuilt-python3() {
-  local mock_python
-  mock_python="$(source "${BT_TEMP_DIR}/tools/devshell/lib/platform.sh" && echo "${PREBUILT_PYTHON3}")"
-  mkdir -p "$(dirname "${mock_python}")"
-  cat >"${mock_python}" <<'EOF'
-#!/bin/bash
-echo "ran python3: $@"
-EOF
-  chmod +x "${mock_python}"
-
   # Intentionally not executable; must be run via ${PREBUILT_PYTHON3}.
-  touch "${BT_TEMP_DIR}/tools/devshell/foo.py"
+  cat >"${BT_TEMP_DIR}/tools/devshell/foo.py" <<'EOF'
+import sys
+print("ran python3: " + " ".join(sys.argv))
+EOF
+  chmod 644 "${BT_TEMP_DIR}/tools/devshell/foo.py"
   cat >"${BT_TEMP_DIR}/tools/devshell/foo.fx" <<'EOF'
 #### CATEGORY=Other
 #### EXECUTABLE=${PREBUILT_PYTHON3} ${FUCHSIA_DIR}/tools/devshell/foo.py

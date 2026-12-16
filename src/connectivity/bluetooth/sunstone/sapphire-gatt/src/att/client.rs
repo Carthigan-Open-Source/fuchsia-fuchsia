@@ -141,7 +141,7 @@ where
     ///
     /// Updates the negotiated MTU on the underlying bearer.
     ///
-    /// see (Vol 3, Part G, Section 5.2.1) and (Vol 3, Part F, Section 3.4.2)
+    /// See Core Spec v7.0, Vol 3, Part G, Section 5.2.1 and Vol 3, Part F, Section 3.4.2.
     pub async fn exchange_mtu(&mut self) -> Result<(), ClientError> {
         let mut req_buf = [0u8; ATT_EXCHANGE_MTU_REQ_SIZE];
         let _ = AttExchangeMtuReqWriter::new(&mut req_buf[..])
@@ -187,7 +187,7 @@ where
     ///
     /// The returned zero-copy data slice borrow-maps directly over the provided `rx_buf`.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.3.
     pub async fn find_information<'a>(
         &mut self,
         starting_handle: AttributeHandle,
@@ -237,7 +237,7 @@ where
     /// end handle) of attributes with a specific 16-bit UUID type and value. Commonly used
     /// to discover the range of a specific service type (e.g. Heart Rate service).
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.3.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.3.3.
     pub async fn find_by_type_value<'a>(
         &mut self,
         starting_handle: AttributeHandle,
@@ -278,7 +278,7 @@ where
 
     /// Sends a Read Request and awaits a Read Response.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.4.1 & 3.4.4.2)
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.1 and 3.4.4.2.
     pub async fn read<'a>(
         &mut self,
         handle: AttributeHandle,
@@ -302,7 +302,7 @@ where
 
     /// Sends a Read Blob Request and awaits a Read Blob Response.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.4.3 & 3.4.4.4)
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.3 and 3.4.4.4.
     pub async fn read_blob<'a>(
         &mut self,
         handle: AttributeHandle,
@@ -338,7 +338,7 @@ where
     /// Initiates a Read By Type procedure to obtain the values of attributes with a specific
     /// attribute type (UUID).
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.4.7 & 3.4.4.8).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.7 and 3.4.4.8.
     pub async fn read_by_type<'a>(
         &mut self,
         starting_handle: AttributeHandle,
@@ -383,7 +383,7 @@ where
     /// Initiates a Read By Group Type procedure to obtain the values of attributes with a specific
     /// attribute group type (UUID).
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.4.9 & 3.4.4.10).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.4.9 and 3.4.4.10.
     pub async fn read_by_group_type<'a>(
         &mut self,
         starting_handle: AttributeHandle,
@@ -429,7 +429,7 @@ where
 
     /// Initiates a Write Request procedure to write the value of an attribute.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.5.1 & 3.4.5.2).
+    /// See Core Spec v6.0, Vol 3, Part F, Sections 3.4.5.1 and 3.4.5.2.
     pub async fn write(
         &mut self,
         attribute_handle: AttributeHandle,
@@ -462,7 +462,7 @@ where
 
     /// Initiates a Write Command procedure to write the value of an attribute without response.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.5.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.5.3.
     pub async fn write_command(
         &mut self,
         attribute_handle: AttributeHandle,
@@ -492,7 +492,7 @@ where
 
     /// Initiates a Prepare Write procedure to write a part of an attribute value.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.6.1).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.6.1.
     pub async fn prepare_write(
         &mut self,
         attribute_handle: AttributeHandle,
@@ -541,7 +541,7 @@ where
     /// provided to satisfy the transaction MTU safety guardrail and allow the caller
     /// to reuse their existing buffer without stack duplication.
     ///
-    /// see Bluetooth Core Spec v6.0 (Vol 3, Part F, Section 3.4.6.3).
+    /// See Core Spec v6.0, Vol 3, Part F, Section 3.4.6.3.
     pub async fn execute_write(
         &mut self,
         flags: ExecuteWriteFlags,

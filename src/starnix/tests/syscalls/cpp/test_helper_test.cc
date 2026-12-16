@@ -9,6 +9,7 @@
 #include <grp.h>
 #include <lib/fit/defer.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -491,6 +492,43 @@ TEST(TestHelperTest, ScopedMMapLifecycleAndAccessors) {
   EXPECT_TRUE(mapped.is_valid());
 }
 
+TEST(TestHelperTest, ScopedMMapUnmapTail) {
+  test_helper::ScopedMMap empty;
+  EXPECT_THAT(empty.UnmapTail(4096), SyscallResultIsErrno(EINVAL));
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size));
+  ASSERT_TRUE(mapped.is_valid());
+  const uintptr_t base = mapped.address();
+  EXPECT_THAT(mapped.UnmapTail(0), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(mapped.UnmapTail(4 * page_size), SyscallResultIsErrno(EINVAL));
+
+  // Unaligned tail length fails with `EINVAL` and preserves the existing mapping.
+  if (page_size > 1) {
+    EXPECT_THAT(mapped.UnmapTail(page_size - 1), SyscallResultIsErrno(EINVAL));
+    EXPECT_TRUE(mapped.is_valid());
+    EXPECT_NE(mapped.at<uint8_t>(2 * page_size), nullptr);
+    EXPECT_TRUE(test_helper::TryRead(base + 2 * page_size));
+  }
+
+  // Partial shrink unmaps the trailing page and removes it from ownership.
+  ASSERT_THAT(mapped.UnmapTail(page_size), SyscallResultIsOk());
+  EXPECT_TRUE(mapped.is_valid());
+  EXPECT_NE(mapped.at<uint8_t>(page_size), nullptr);
+  EXPECT_NONFATAL_FAILURE(EXPECT_EQ(mapped.at(2 * page_size), nullptr), "out of range");
+  EXPECT_TRUE(test_helper::TryRead(base));
+  EXPECT_TRUE(test_helper::TryRead(base + page_size));
+  EXPECT_FALSE(test_helper::TryRead(base + 2 * page_size));
+
+  // Unmapping the entire remaining length unmaps the remaining pages and invalidates the handle.
+  ASSERT_THAT(mapped.UnmapTail(2 * page_size), SyscallResultIsOk());
+  EXPECT_FALSE(mapped.is_valid());
+  EXPECT_EQ(mapped.address(), 0u);
+  EXPECT_FALSE(test_helper::TryRead(base));
+  EXPECT_FALSE(test_helper::TryRead(base + page_size));
+  EXPECT_THAT(mapped.UnmapTail(page_size), SyscallResultIsErrno(EINVAL));
+}
+
 TEST(TestHelperTest, ScopedPipeInvalidFlags) {
   std::optional<test_helper::ScopedPipe> pipe;
   EXPECT_NONFATAL_FAILURE(pipe.emplace(-1), std::strerror(EINVAL));
@@ -671,6 +709,122 @@ TEST(TestHelperTest, GetStatusFieldInKb) {
   auto self_vmsize = test_helper::GetStatusFieldInKb("/proc/self/status", "VmSize");
   ASSERT_TRUE(self_vmsize.has_value());
   EXPECT_GT(*self_vmsize, 0u);
+}
+
+TEST(TestHelperTest, ParseFieldsInKb) {
+  auto fields = test_helper::ParseFieldsInKb(
+      "00000000-ffffffffffffffff ---p 00000000 00:00 0 [rollup]\n"
+      "Rss:                  64 kB\n"
+      "Pss:                  40 kB\n"
+      "Bad:             not_kb\n");
+  EXPECT_THAT(fields, ::testing::UnorderedElementsAre(::testing::Pair("Rss", 64u),
+                                                      ::testing::Pair("Pss", 40u)));
+}
+
+constexpr std::string_view kSampleSmaps =
+    "70000000-70004000 rw-p 00000000 00:00 0                                  [anon:test]\n"
+    "Size:                 64 kB\n"
+    "Rss:                  52 kB\n"
+    "Pss:                  48 kB\n"
+    "Pss_Dirty:            44 kB\n"
+    "Shared_Clean:         40 kB\n"
+    "Shared_Dirty:         36 kB\n"
+    "Private_Clean:        32 kB\n"
+    "Private_Dirty:        28 kB\n"
+    "Referenced:           24 kB\n"
+    "Anonymous:            20 kB\n"
+    "Swap:                 16 kB\n"
+    "SwapPss:              12 kB\n"
+    "Locked:                8 kB\n"
+    "VmFlags: rd wr mr mw me ac lo\n"
+    "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n"
+    "Size:                  4 kB\n"
+    "Rss:                   0 kB\n"
+    "VmFlags:\n";
+
+TEST(TestHelperTest, FindMemoryMappingExtParsesSmapsFields) {
+  auto ext = test_helper::find_memory_mapping_ext(0x70001000u, kSampleSmaps);
+  ASSERT_TRUE(ext.has_value());
+  EXPECT_EQ(ext->pathname, "[anon:test]");
+  EXPECT_EQ(ext->size, 64u);
+  EXPECT_EQ(ext->rss, 52u);
+  EXPECT_EQ(ext->pss, 48u);
+  EXPECT_EQ(ext->pss_dirty, 44u);
+  EXPECT_EQ(ext->shared_clean, 40u);
+  EXPECT_EQ(ext->shared_dirty, 36u);
+  EXPECT_EQ(ext->private_clean, 32u);
+  EXPECT_EQ(ext->private_dirty, 28u);
+  EXPECT_EQ(ext->referenced, 24u);
+  EXPECT_EQ(ext->anonymous, 20u);
+  EXPECT_EQ(ext->swap, 16u);
+  EXPECT_EQ(ext->swap_pss, 12u);
+  EXPECT_EQ(ext->locked, 8u);
+  EXPECT_TRUE(ext->ContainsFlag("lo"));
+
+  std::ostringstream oss;
+  oss << *ext;
+  const std::string formatted = oss.str();
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\toffset:\t0x0\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tsize:\t64\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tpss_dirty:\t44\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tshared_clean:\t40\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tshared_dirty:\t36\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tprivate_clean:\t32\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tprivate_dirty:\t28\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\treferenced:\t24\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tanonymous:\t20\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tswap:\t16\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tswap_pss:\t12\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tlocked:\t8\n"));
+
+  EXPECT_EQ(test_helper::find_memory_mapping_ext(0x70001000u, "Size: 16 kB\n"), std::nullopt);
+}
+
+TEST(TestHelperTest, ParseMemoryMappingsExt) {
+  auto all = test_helper::parse_memory_mappings_ext(kSampleSmaps);
+  ASSERT_TRUE(all.has_value());
+  ASSERT_EQ(all->size(), 2u);
+  EXPECT_EQ((*all)[0].pathname, "[anon:test]");
+  EXPECT_EQ((*all)[1].pathname, "[vsyscall]");
+  EXPECT_TRUE((*all)[1].vm_flags.empty());
+
+  EXPECT_EQ(test_helper::parse_memory_mappings_ext("Size: 16 kB\n"), std::nullopt);
+  // A malformed subsequent mapping header contains a `:` in its device column (e.g. `00:00`) and
+  // must fail closed rather than being ignored as an unknown `Key: Value` line.
+  EXPECT_EQ(
+      test_helper::parse_memory_mappings_ext(
+          "70000000-70004000 rw-p 00000000 00:00 0                                  [anon:test]\n"
+          "Size:                 16 kB\n"
+          "zzzz-70008000 rw-p 00000000 00:00 0 /bad_header\n"
+          "Size:                  4 kB\n"),
+      std::nullopt);
+  // A malformed value for a recognized `kB` field must also fail closed.
+  EXPECT_EQ(
+      test_helper::parse_memory_mappings_ext(
+          "70000000-70004000 rw-p 00000000 00:00 0                                  [anon:test]\n"
+          "Size:                 bad\n"),
+      std::nullopt);
+}
+
+TEST(TestHelperTest, FindMemoryMappingPathnameColumns) {
+  auto short_header = test_helper::find_memory_mapping(
+      0x1000u, "00001000-00002000 ---p 00000000 00:00 0 [rollup]\n");
+  ASSERT_TRUE(short_header.has_value());
+  EXPECT_EQ(short_header->pathname, "[rollup]");
+
+  auto wide_header = test_helper::find_memory_mapping(
+      0xffffffffff600000ULL,
+      "ffffffffff600000-ffffffffff601000 r--p 0000000000000000 fe:01 18446744073709551615 /wide\n");
+  ASSERT_TRUE(wide_header.has_value());
+  EXPECT_EQ(wide_header->pathname, "/wide");
+
+  // Padded header: 39 chars before padding + 34 spaces reaches column 73, so two additional spaces
+  // are preserved as leading spaces in the filename.
+  auto padded_leading_spaces = test_helper::find_memory_mapping(
+      0x70000000u,
+      "70000000-70004000 rw-p 00000000 00:00 0                                    /leading spaces\n");
+  ASSERT_TRUE(padded_leading_spaces.has_value());
+  EXPECT_EQ(padded_leading_spaces->pathname, "  /leading spaces");
 }
 
 TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
@@ -1362,6 +1516,161 @@ TEST(PosixAclHelperTest, XattrWrappersRoundTripAndErrors) {
   ASSERT_THAT(FSetAcl(temp_fd.fd(), kTestXattr, entries_b), SyscallSucceeds());
   EXPECT_THAT(GetAcl(temp_fd.name(), kTestXattr), SyscallResultIsOk(entries_b));
   EXPECT_THAT(FGetAcl(temp_fd.fd(), kTestXattr), SyscallResultIsOk(entries_b));
+}
+
+TEST(CapabilitiesHelperTest, MultiCapabilityChecks) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    testing::AssertionResult single = test_helper::HasCapabilities({CAP_SYS_ADMIN});
+    EXPECT_FALSE(single);
+    EXPECT_THAT(single.message(),
+                testing::HasSubstr("Missing effective capability: CAP_SYS_ADMIN"));
+
+    testing::AssertionResult multi = test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT});
+    EXPECT_FALSE(multi);
+    EXPECT_THAT(
+        multi.message(),
+        testing::HasSubstr("Missing effective capabilities: CAP_SYS_ADMIN, CAP_SYS_CHROOT"));
+
+    testing::AssertionResult permitted = test_helper::HasPermittedCapabilities({CAP_SYS_PTRACE});
+    EXPECT_FALSE(permitted);
+    EXPECT_THAT(permitted.message(),
+                testing::HasSubstr("Missing permitted capability: CAP_SYS_PTRACE"));
+
+    testing::AssertionResult newer_caps = test_helper::HasCapabilities({38, 39, 40});
+    EXPECT_FALSE(newer_caps);
+    EXPECT_THAT(
+        newer_caps.message(),
+        testing::HasSubstr(
+            "Missing effective capabilities: CAP_PERFMON, CAP_BPF, CAP_CHECKPOINT_RESTORE"));
+
+    testing::AssertionResult invalid = test_helper::HasCapabilities({-1, 9999});
+    EXPECT_FALSE(invalid);
+    EXPECT_THAT(invalid.message(), testing::HasSubstr("CAP(-1) (invalid), CAP(9999) (invalid)"));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
+  ASSERT_TRUE(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
+  ASSERT_TRUE(test_helper::HasPermittedCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
+
+  helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    testing::AssertionResult partial =
+        test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT});
+    EXPECT_FALSE(partial);
+    EXPECT_THAT(partial.message(),
+                testing::HasSubstr("Missing effective capability: CAP_SYS_ADMIN"));
+    EXPECT_THAT(partial.message(), testing::Not(testing::HasSubstr("CAP_SYS_CHROOT")));
+    EXPECT_TRUE(test_helper::HasPermittedCapabilities({CAP_SYS_ADMIN}));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(SkipMacrosTest, PassingConditionsShortCircuit) {
+  int stream_evals = 0;
+  auto count_eval = [&stream_evals] {
+    ++stream_evals;
+    return "should not be evaluated";
+  };
+
+  std::optional<int> present = 42;
+  SKIP_UNLESS_PRIVILEGED(true) << count_eval();
+  SKIP_UNLESS_PRIVILEGED(present) << count_eval();
+  SKIP_UNLESS_PRIVILEGED(testing::AssertionSuccess()) << count_eval();
+  EXPECT_EQ(stream_evals, 0);
+}
+
+TEST(SkipMacrosTest, SkipUnlessPrivilegedBehavior) {
+  // With TEST_REQUIRE_PRIVILEGES=1, missing capabilities emit a fatal failure at the call site
+  // rather than silently skipping.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(setenv("TEST_REQUIRE_PRIVILEGES", "1", 1), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::IsPrivilegedTestEnvironment());
+    test_helper::DropAllCapabilities();
+    testing::TestPartResultArray results;
+    bool continued = false;
+    int expected_line = 0;
+    {
+      testing::ScopedFakeTestPartResultReporter reporter(
+          testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD, &results);
+      [&continued, &expected_line] {
+        expected_line = __LINE__ + 1;
+        SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}))
+            << "extra context";
+        continued = true;
+      }();
+    }
+    EXPECT_FALSE(continued);
+    ASSERT_EQ(results.size(), 1);
+    const testing::TestPartResult& result = results.GetTestPartResult(0);
+    EXPECT_EQ(result.type(), testing::TestPartResult::kFatalFailure);
+    EXPECT_STREQ(result.file_name(), __FILE__);
+    EXPECT_EQ(result.line_number(), expected_line);
+    EXPECT_THAT(result.message(),
+                testing::HasSubstr("Missing effective capabilities: CAP_SYS_ADMIN, CAP_SYS_CHROOT: "
+                                   "extra context (privileged test runner requires precondition)"));
+  });
+
+  // With TEST_REQUIRE_PRIVILEGES unset, SKIP_UNLESS_PRIVILEGED must emit GTEST_SKIP() at the call
+  // site without recording a failure.
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(unsetenv("TEST_REQUIRE_PRIVILEGES"), SyscallSucceeds());
+    ASSERT_FALSE(test_helper::IsPrivilegedTestEnvironment());
+    testing::TestPartResultArray results;
+    bool continued = false;
+    int expected_line = 0;
+    {
+      testing::ScopedFakeTestPartResultReporter reporter(
+          testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD, &results);
+      [&continued, &expected_line] {
+        expected_line = __LINE__ + 1;
+        SKIP_UNLESS_PRIVILEGED(false) << "unprivileged host skip";
+        continued = true;
+      }();
+    }
+    EXPECT_FALSE(continued);
+    ASSERT_EQ(results.size(), 1);
+    const testing::TestPartResult& result = results.GetTestPartResult(0);
+    EXPECT_EQ(result.type(), testing::TestPartResult::kSkip);
+    EXPECT_STREQ(result.file_name(), __FILE__);
+    EXPECT_EQ(result.line_number(), expected_line);
+    EXPECT_STREQ(result.message(), "Precondition not met: false: unprivileged host skip\n");
+  });
+
+  // Non-"1" values leave the environment lax, and an unstreamed invocation omits any trailing ": ".
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(setenv("TEST_REQUIRE_PRIVILEGES", "0", 1), SyscallSucceeds());
+    ASSERT_FALSE(test_helper::IsPrivilegedTestEnvironment());
+    testing::TestPartResultArray results;
+    bool continued = false;
+    int expected_line = 0;
+    {
+      testing::ScopedFakeTestPartResultReporter reporter(
+          testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD, &results);
+      [&continued, &expected_line] {
+        expected_line = __LINE__ + 1;
+        SKIP_UNLESS_PRIVILEGED(false);
+        continued = true;
+      }();
+    }
+    EXPECT_FALSE(continued);
+    ASSERT_EQ(results.size(), 1);
+    const testing::TestPartResult& result = results.GetTestPartResult(0);
+    EXPECT_EQ(result.type(), testing::TestPartResult::kSkip);
+    EXPECT_STREQ(result.file_name(), __FILE__);
+    EXPECT_EQ(result.line_number(), expected_line);
+    EXPECT_STREQ(result.message(), "Precondition not met: false\n");
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Guards the syscalls_gtest.cml environment configuration on Starnix.
+  if (test_helper::IsStarnix()) {
+    EXPECT_STREQ(getenv("TEST_REQUIRE_PRIVILEGES"), "1");
+  }
 }
 
 }  // namespace

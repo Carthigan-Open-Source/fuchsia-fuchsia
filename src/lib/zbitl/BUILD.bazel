@@ -132,6 +132,7 @@ fx_cc_library(
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
         "//vendor/google:__subpackages__",
+        "//zircon/tools/zbi:__pkg__",
     ],
     deps = [
         ":headers",

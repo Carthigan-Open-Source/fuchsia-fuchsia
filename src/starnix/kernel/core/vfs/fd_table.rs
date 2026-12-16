@@ -13,7 +13,7 @@ use fuchsia_rcu_collections::rcu_array::RcuArray;
 use linux_uapi::{FD_CLOEXEC, FIOCLEX, FIONCLEX};
 use macro_rules_attribute::apply;
 use smallvec::SmallVec;
-use starnix_sync::{FdTableMutableStateLock, LockDepRwLock, LockGuarded};
+use starnix_sync::{FdTableMutableStateLock, LockDepRwLock, LockGuarded, WriteProofToken};
 use starnix_syscalls::SyscallResult;
 use starnix_types::ownership::Releasable;
 use starnix_uapi::errors::Errno;
@@ -74,7 +74,11 @@ struct EncodedEntry {
     /// The lowest bit of `value` is the CLOEXEC bit.
     ///
     /// The remaining bits of `value` are a `FileHandle` converted to a raw pointer.
-    value: AtomicUsize,
+    ///
+    /// Writers convert the `FdTableMutableState` write guard into a `WriteProofToken` because
+    /// `EncodedEntry` lives on the heap inside `RcuArray`, outside `FdTable`'s struct address
+    /// range checked by `mutable_state::Guard::assert_owns`.
+    value: LockGuarded<AtomicUsize, FdTableMutableState>,
 }
 
 // An assert to ensure that the lowest bit of the `FileHandle` is available to store the CLOEXEC
@@ -121,7 +125,7 @@ impl EncodedEntry {
 
     /// Creates a new `EncodedEntry` from a `FdTableEntry`.
     fn new(entry: FdTableEntry) -> Self {
-        Self { value: AtomicUsize::new(Self::encode(entry.file, entry.flags)) }
+        Self { value: LockGuarded::new(AtomicUsize::new(Self::encode(entry.file, entry.flags))) }
     }
 
     /// Whether this entry contains a valid `FileHandle`.
@@ -136,13 +140,13 @@ impl EncodedEntry {
     }
 
     /// Sets the `FdFlags` for this entry, preserving the `FileHandle`.
-    fn set_flags(&self, flags: FdFlags) {
+    fn set_flags(&self, flags: FdFlags, proof: WriteProofToken<'_, FdTableMutableState>) {
+        let value = self.value.write(&proof);
         loop {
-            let old_value = self.value.load(Ordering::Relaxed);
+            let old_value = value.load(Ordering::Relaxed);
             assert!(old_value != 0);
-            let new_value = old_value & !FLAGS_MASK | (flags.bits() as usize) & FLAGS_MASK;
-            if self
-                .value
+            let new_value = (old_value & !FLAGS_MASK) | ((flags.bits() as usize) & FLAGS_MASK);
+            if value
                 .compare_exchange_weak(old_value, new_value, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
@@ -152,15 +156,20 @@ impl EncodedEntry {
     }
 
     /// Sets the `FileHandle` for this entry, preserving the `FdFlags`.
-    fn set_file(&self, id: FdTableId, file: FileHandle) {
+    fn set_file(
+        &self,
+        id: FdTableId,
+        file: FileHandle,
+        proof: WriteProofToken<'_, FdTableMutableState>,
+    ) {
         let ptr = Arc::into_raw(file) as usize;
+        let value = self.value.write(&proof);
         loop {
-            let old_value = self.value.load(Ordering::Relaxed);
+            let old_value = value.load(Ordering::Relaxed);
             assert!(old_value != 0);
             let flags = old_value & FLAGS_MASK;
             let new_value = ptr | flags;
-            if self
-                .value
+            if value
                 .compare_exchange_weak(old_value, new_value, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
@@ -185,15 +194,20 @@ impl EncodedEntry {
     }
 
     /// Sets the `FileHandle` and `FdFlags` for this entry.
-    fn set_entry(&self, id: FdTableId, entry: FdTableEntry) -> bool {
+    fn set_entry(
+        &self,
+        id: FdTableId,
+        entry: FdTableEntry,
+        proof: WriteProofToken<'_, FdTableMutableState>,
+    ) -> bool {
         // SAFETY: The value is encoded by `Self::encode`.
-        unsafe { self.set(id, Self::encode(entry.file, entry.flags)) }
+        unsafe { self.set(id, Self::encode(entry.file, entry.flags), proof) }
     }
 
     /// Makes the entry empty.
-    fn clear(&self, id: FdTableId) -> bool {
+    fn clear(&self, id: FdTableId, proof: WriteProofToken<'_, FdTableMutableState>) -> bool {
         // SAFETY: The value is zero.
-        unsafe { self.set(id, 0) }
+        unsafe { self.set(id, 0, proof) }
     }
 
     /// Sets the value of this entry to the given value.
@@ -203,8 +217,13 @@ impl EncodedEntry {
     /// # Safety
     ///
     /// The value must be encoded by `Self::encode` or be zero.
-    unsafe fn set(&self, id: FdTableId, value: usize) -> bool {
-        let old_value = self.value.swap(value, Ordering::AcqRel);
+    unsafe fn set(
+        &self,
+        id: FdTableId,
+        value: usize,
+        proof: WriteProofToken<'_, FdTableMutableState>,
+    ) -> bool {
+        let old_value = self.value.write(&proof).swap(value, Ordering::AcqRel);
         if old_value != 0 {
             // SAFETY: The value was previously encoded by `Self::encode`.
             unsafe { Self::release(id, old_value) };
@@ -217,7 +236,7 @@ impl EncodedEntry {
 
 impl Clone for EncodedEntry {
     fn clone(&self) -> Self {
-        Self { value: AtomicUsize::new(self.value.load(Ordering::Relaxed)) }
+        Self { value: LockGuarded::new(AtomicUsize::new(self.value.load(Ordering::Relaxed))) }
     }
 }
 
@@ -460,7 +479,7 @@ impl FdTableMutableState<Base = FdTable> {
     ) -> Result<bool, Errno> {
         let view = self.prepare_slot(scope, fd, rlimit)?;
         let id = self.base.id();
-        Ok(view.slice[fd.raw() as usize].set_entry(id, entry))
+        Ok(view.slice[fd.raw() as usize].set_entry(id, entry, WriteProofToken::from(&*self)))
     }
 
     /// Removes an entry from the `FdTable`.
@@ -473,7 +492,7 @@ impl FdTableMutableState<Base = FdTable> {
             return false;
         }
         let id = self.base.id();
-        let removed = view.slice[raw_fd].clear(id);
+        let removed = view.slice[raw_fd].clear(id, WriteProofToken::from(&*self));
         if removed && raw_fd < self.next_fd.raw() as usize {
             self.next_fd = *fd;
         }
@@ -484,7 +503,7 @@ impl FdTableMutableState<Base = FdTable> {
     ///
     /// Returns `Errno` if the `FdTable` does not contain an entry for the given `FdNumber`.
     fn set_fd_flags(
-        &self,
+        &mut self,
         scope: &RcuReadScope,
         fd: FdNumber,
         flags: FdFlags,
@@ -494,7 +513,7 @@ impl FdTableMutableState<Base = FdTable> {
             return error!(EBADF);
         }
         let raw_fd = fd.raw() as usize;
-        view.slice[raw_fd].set_flags(flags);
+        view.slice[raw_fd].set_flags(flags, WriteProofToken::from(&*self));
         Ok(())
     }
 
@@ -518,14 +537,15 @@ impl FdTableMutableState<Base = FdTable> {
     {
         let id = self.base.id();
         let view = self.base.read_entries(scope);
+        let proof = WriteProofToken::from(&*self);
         for (index, encoded_entry) in view.slice.iter().enumerate() {
             let fd = FdNumber::from_raw(index as i32);
             if let Some(guard) = encoded_entry.read(scope) {
                 let mut modified_flags = guard.flags();
                 if !predicate(fd, &mut modified_flags) {
-                    encoded_entry.clear(id);
+                    encoded_entry.clear(id, proof);
                 } else if modified_flags != guard.flags() {
-                    encoded_entry.set_flags(modified_flags);
+                    encoded_entry.set_flags(modified_flags, proof);
                 }
             }
         }
@@ -543,17 +563,18 @@ impl FdTableMutableState<Base = FdTable> {
     /// The predicate is called with the `FileHandle` for each entry in the `FdTable`. If the
     /// predicate returns `Some(file)`, the entry is updated with the new `FileHandle`. Otherwise,
     /// the entry is left unchanged.
-    fn remap<F>(&self, scope: &RcuReadScope, predicate: F)
+    fn remap<F>(&mut self, scope: &RcuReadScope, predicate: F)
     where
         F: Fn(&FileHandle) -> Option<FileHandle>,
     {
         let id = self.base.id();
         let view = self.base.read_entries(scope);
+        let proof = WriteProofToken::from(&*self);
         for encoded_entry in view.slice.iter() {
             if let Some(guard) = encoded_entry.read(scope) {
                 if let Some(file) = guard.to_handle() {
                     if let Some(replacement_file) = predicate(&file) {
-                        encoded_entry.set_file(id, replacement_file);
+                        encoded_entry.set_file(id, replacement_file, proof);
                     }
                 }
             }
@@ -590,8 +611,11 @@ impl ReservedFd {
         state.remove_reserved(self.fd);
         let view = self.table.read_entries(&scope);
         let id = self.table.id();
-        let existing_entry =
-            view.slice[self.fd.raw() as usize].set_entry(id, FdTableEntry { file, flags });
+        let existing_entry = view.slice[self.fd.raw() as usize].set_entry(
+            id,
+            FdTableEntry { file, flags },
+            WriteProofToken::from(&state),
+        );
         assert!(!existing_entry);
     }
 }
@@ -826,7 +850,7 @@ impl FdTable {
         fd: FdNumber,
         request: u32,
     ) -> Result<(), Errno> {
-        let state = self.write_active()?;
+        let mut state = self.write_active()?;
         let scope = RcuReadScope::new();
         let file = state.get_file(&scope, fd).ok_or_else(|| errno!(EBADF))?;
         if file.flags().contains(OpenFlags::PATH) {
@@ -847,7 +871,7 @@ impl FdTable {
     ///
     /// This operation fails if the file descriptor is not valid.
     pub fn set_fd_flags_allowing_opath(&self, fd: FdNumber, flags: FdFlags) -> Result<(), Errno> {
-        let state = self.write_active()?;
+        let mut state = self.write_active()?;
         state.set_fd_flags(&RcuReadScope::new(), fd, flags)
     }
 
@@ -916,7 +940,7 @@ impl FdTable {
         _current_task: &CurrentTask,
         predicate: F,
     ) {
-        if let Ok(state) = self.write_active() {
+        if let Ok(mut state) = self.write_active() {
             state.remap(&RcuReadScope::new(), predicate);
         }
     }
@@ -1519,6 +1543,44 @@ mod test {
             drop(reserved_to_drop);
             reserved_to_install.install(file, FdFlags::CLOEXEC);
             assert_eq!(table.reserve(&current_task).err(), Some(errno!(ESRCH)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_remap() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let replaced = SyslogFile::new_file(&current_task);
+            let replacement = SyslogFile::new_file(&current_task);
+            let untouched = SyslogFile::new_file(&current_task);
+            let replaced_ptr = Arc::as_ptr(&replaced);
+            let replaced_weak = Arc::downgrade(&replaced);
+
+            let fd_cloexec = files.add(&current_task, replaced.clone(), FdFlags::CLOEXEC).unwrap();
+            let fd_untouched =
+                files.add(&current_task, untouched.clone(), FdFlags::empty()).unwrap();
+            let fd_plain = files.add(&current_task, replaced, FdFlags::empty()).unwrap();
+
+            files.remap(&current_task, |file| {
+                (Arc::as_ptr(file) == replaced_ptr).then(|| replacement.clone())
+            });
+
+            let (file0, flags0) = files.get_allowing_opath_with_flags(fd_cloexec).unwrap();
+            assert!(Arc::ptr_eq(&file0, &replacement));
+            assert_eq!(flags0, FdFlags::CLOEXEC);
+
+            let (file1, flags1) = files.get_allowing_opath_with_flags(fd_untouched).unwrap();
+            assert!(Arc::ptr_eq(&file1, &untouched));
+            assert_eq!(flags1, FdFlags::empty());
+
+            let (file2, flags2) = files.get_allowing_opath_with_flags(fd_plain).unwrap();
+            assert!(Arc::ptr_eq(&file2, &replacement));
+            assert_eq!(flags2, FdFlags::empty());
+
+            DelayedReleaser::default().apply(&current_task);
+            assert!(replaced_weak.upgrade().is_none());
+            rcu_synchronize();
         })
         .await;
     }

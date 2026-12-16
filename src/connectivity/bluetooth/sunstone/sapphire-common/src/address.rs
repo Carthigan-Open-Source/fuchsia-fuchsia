@@ -36,7 +36,7 @@ impl AddressType {
 ///
 /// The address type MUST be included in the address and used for address comparisons.
 ///
-/// Core Spec v6.3 Vol 6 Part B Sec 1.3 says:
+/// Core Spec v6.3, Vol 6, Part B, Section 1.3 says:
 /// > Whenever two device addresses are compared, the comparison shall include
 /// > the device address type (i.e. if the two addresses have different types, they are
 /// > different even if the two 48-bit addresses are the same).

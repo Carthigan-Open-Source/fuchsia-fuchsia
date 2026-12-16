@@ -1,0 +1,77 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "test_utils",
+    testonly = True,
+    srcs = [
+        "blob_utils.cc",
+        "blobfs_test_setup.cc",
+        "unit/local_decompressor_creator.cc",
+        "unit/utils.cc",
+    ],
+    hdrs = [
+        "blob_utils.h",
+        "blobfs_test_setup.h",
+        "unit/local_decompressor_creator.h",
+        "unit/utils.h",
+    ],
+    data = ["//src/storage/blobfs/test/testdata:test_binary_resource"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/digest",
+        "//third_party/zstd",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = [
+        "//src/storage/blobfs/test/integration:__pkg__",
+        "//src/storage/lib/ftl/test:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/async-loop",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/storage/blobfs",
+        "//src/storage/blobfs:decompressor_impl",
+        "//src/storage/blobfs:delivery_blob",
+        "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_cpp",
+        "//src/storage/lib/background_loop",
+        "//src/storage/lib/block_client/cpp:fake_device",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/id_allocator",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/592360908): Verify whether blobfs_host should use target_compatible_with (was not gated by if (is_host) in GN).
+fx_cc_test_binary(
+    name = "blobfs_host",
+    srcs = ["host/host_test.cc"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/lib/stdcompat",
+        "//src/lib/chunked-compression",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/blobfs",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_test(
+    name = "blobfs_host_test",
+    binary = ":blobfs_host",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

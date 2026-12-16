@@ -33,7 +33,6 @@ use fidl_fuchsia_starnix_binder as fbinder;
 use fidl_fuchsia_unknown as funknown;
 use fs_args::MountParams;
 use fuchsia_runtime::UtcInstant;
-use linux_uapi::SYNC_IOC_MAGIC;
 use smallvec::{SmallVec, smallvec};
 use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
@@ -51,8 +50,8 @@ use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    __kernel_fsid_t, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio, fsverity_descriptor,
-    mode, off_t, statfs,
+    __kernel_fsid_t, SYNC_IOC_MERGE, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio,
+    fsverity_descriptor, mode, off_t, statfs,
 };
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -62,28 +61,8 @@ use syncio::zxio::{
     ZXIO_OBJECT_TYPE_NONE, ZXIO_OBJECT_TYPE_PACKET_SOCKET, ZXIO_OBJECT_TYPE_RAW_SOCKET,
     ZXIO_OBJECT_TYPE_STREAM_SOCKET, ZXIO_OBJECT_TYPE_SYNCHRONOUS_DATAGRAM_SOCKET,
 };
-use syncio::{
-    AllocateMode, XattrSetMode, Zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t,
-    zxio_node_attributes_t,
-};
+use syncio::{AllocateMode, XattrSetMode, Zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t};
 use zx::Counter;
-
-fn is_special(file_info: &fio::FileInfo) -> bool {
-    matches!(
-        file_info,
-        fio::FileInfo {
-            attributes:
-                Some(fio::NodeAttributes2 {
-                    mutable_attributes: fio::MutableNodeAttributes { mode: Some(mode), .. },
-                    ..
-                }),
-            ..
-        } if {
-            let mode = FileMode::from_bits(*mode);
-            mode.is_chr() || mode.is_blk() || mode.is_fifo() || mode.is_sock()
-        }
-    )
-}
 
 pub(super) fn parse_casefold_option(options: &FileSystemOptions) -> Result<bool, Errno> {
     match options.params.get(FsStr::new(b"casefold")) {
@@ -211,8 +190,6 @@ impl<I: 'static> RemoteFs<I> {
 
 const REMOTE_FS_MAGIC: u32 = u32::from_be_bytes(*b"f.io");
 const DYNAMIC_FS_BYTES_PER_INODE_FALLBACK: u64 = 16384; // 16 KiB
-const SYNC_IOC_FILE_INFO: u8 = 4;
-const SYNC_IOC_MERGE: u8 = 3;
 
 impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
@@ -320,39 +297,37 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
 /// clean if attributes are returned in `OnRepresentation`, or dirty otherwise.
 struct Factory<'a> {
     node_info: &'a mut FsNodeInfo,
-    assume_special: bool,
 }
 
 impl<'a> Factory<'a> {
-    fn new(node_info: &'a mut FsNodeInfo, assume_special: bool) -> Self {
-        Self { node_info, assume_special }
+    fn new(node_info: &'a mut FsNodeInfo) -> Self {
+        Self { node_info }
     }
 }
 
 impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
-    type Result = (Box<dyn FsNodeOps>, u64);
+    type Result = Result<(Box<dyn FsNodeOps>, u64), Errno>;
 
-    fn create_node(self, io: I, info: fio::NodeInfo) -> Self::Result {
-        let dirty = info.attributes.is_none();
-        let attrs = get_attributes(&info.attributes);
-        let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
-        update_info_from_fidl(
-            self.node_info,
-            &attrs.mutable_attributes,
-            &attrs.immutable_attributes,
-        );
-        (Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time)), id)
+    fn create_node(self, _io: I, _info: fio::NodeInfo) -> Self::Result {
+        // `Factory` is only used when opening the mount root (`PROTOCOL_DIRECTORY`) or creating
+        // children (`PROTOCOL_DIRECTORY` / `PROTOCOL_FILE`), never with `PROTOCOL_NODE`, so a
+        // `NodeInfo` representation is always unexpected from the peer.
+        error!(EIO)
     }
 
     fn create_directory(self, io: I, info: fio::DirectoryInfo) -> Self::Result {
+        if !self.node_info.mode.is_dir() {
+            return error!(EIO);
+        }
         let dirty = info.attributes.is_none();
         let attrs = get_attributes(&info.attributes);
         let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
         if let Some(mode) = attrs.mutable_attributes.mode {
             let mode = FileMode::from_bits(mode);
-            if mode.is_dir() {
-                self.node_info.mode = mode;
+            if !is_valid_file_mode(mode) || !mode.is_dir() {
+                return error!(EIO);
             }
+            self.node_info.mode = mode;
         }
         if let Some(uid) = attrs.mutable_attributes.uid {
             self.node_info.uid = uid;
@@ -365,15 +340,23 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
             &attrs.mutable_attributes,
             &attrs.immutable_attributes,
         );
-        (Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time)), id)
+        Ok((Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time)), id))
     }
 
     fn create_file(self, io: I, info: fio::FileInfo) -> Self::Result {
+        if !(self.node_info.mode.is_reg() || self.node_info.mode.is_special()) {
+            return error!(EIO);
+        }
         let dirty = info.attributes.is_none();
-        let is_special_node = self.assume_special || is_special(&info);
         let attrs = get_attributes(&info.attributes);
+        if let Some(mode) = attrs.mutable_attributes.mode {
+            let mode = FileMode::from_bits(mode);
+            if !is_valid_file_mode(mode) || mode.fmt() != self.node_info.mode.fmt() {
+                return error!(EIO);
+            }
+        }
         let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
-        let ops: Box<dyn FsNodeOps> = if is_special_node {
+        let ops: Box<dyn FsNodeOps> = if self.node_info.mode.is_special() {
             Box::new(RemoteSpecialNode::new(io, dirty, attrs.immutable_attributes.change_time))
         } else {
             Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time))
@@ -383,26 +366,14 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
             &attrs.mutable_attributes,
             &attrs.immutable_attributes,
         );
-        (ops, id)
+        Ok((ops, id))
     }
 
-    fn create_symlink(self, io: I, info: fio::SymlinkInfo) -> Self::Result {
-        let dirty = info.attributes.is_none();
-        let attrs = get_attributes(&info.attributes);
-        let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
-        let target = info.target.unwrap_or_default();
-        update_info_from_fidl(
-            self.node_info,
-            &attrs.mutable_attributes,
-            &attrs.immutable_attributes,
-        );
-        (
-            Box::new(RemoteSymlink::new(
-                BaseNode::new(io, dirty, attrs.immutable_attributes.change_time),
-                target,
-            )),
-            id,
-        )
+    fn create_symlink(self, _io: I, _info: fio::SymlinkInfo) -> Self::Result {
+        // `Factory` only handles directory mounts and directory/file creation (`mkdir`, `mknod`,
+        // `create_tmpfile`); symlinks are created directly via `SyncIo::create_symlink`, so a
+        // `SymlinkInfo` representation is unexpected here.
+        error!(EIO)
     }
 }
 
@@ -423,13 +394,23 @@ impl<'a> LookupFactory<'a> {
         &self,
         io: I,
         attributes: &fio::NodeAttributes2,
-        create_ops: impl FnOnce(I) -> Box<dyn FsNodeOps>,
+        expected_protocol: fio::NodeProtocolKinds,
+        matches_representation: impl FnOnce(FileMode) -> bool,
+        create_ops: impl FnOnce(I, FileMode) -> Box<dyn FsNodeOps>,
     ) -> Result<FsNodeHandle, Errno> {
         let fs = self.fs;
         let fio::NodeAttributes2 { mutable_attributes: mutable, immutable_attributes: immutable } =
             attributes;
 
-        let mode = get_mode_from_fidl(mutable, immutable, RemoteFs::<I>::root_rights(fs));
+        let mode = get_mode_from_fidl(
+            mutable,
+            immutable,
+            expected_protocol,
+            RemoteFs::<I>::root_rights(fs),
+        )?;
+        if !matches_representation(mode) {
+            return error!(EIO);
+        }
         if mutable.casefold.unwrap_or(false) && (!fs.has_casefold_support() || !mode.is_dir()) {
             return error!(EUCLEAN);
         }
@@ -451,12 +432,14 @@ impl<'a> LookupFactory<'a> {
             let rdev = DeviceId::from_bits(mutable.rdev.unwrap_or(0));
             let fsverity_enabled = immutable.verity_enabled.unwrap_or(false);
             let protocols = immutable.protocols.unwrap_or(fio::NodeProtocolKinds::empty());
-            // fsverity should not be enabled for non-file nodes.
-            if fsverity_enabled && !protocols.contains(fio::NodeProtocolKinds::FILE) {
+            // fsverity should not be enabled for non-regular file nodes.
+            if fsverity_enabled
+                && (!protocols.contains(fio::NodeProtocolKinds::FILE) || !mode.is_reg())
+            {
                 return error!(EINVAL);
             }
 
-            let ops = create_ops(io);
+            let ops = create_ops(io, mode);
             let child = FsNode::new_uncached(
                 node_id,
                 ops,
@@ -478,12 +461,16 @@ impl<'a> LookupFactory<'a> {
         })?;
 
         node.update_info(|info| {
+            if info.mode.fmt() != mode.fmt() {
+                return error!(EIO);
+            }
             let prev_ctime = info.time_status_change;
             update_info_from_fidl(info, mutable, immutable);
             if let Ok(base) = <&BaseNode<I>>::try_from(&**node) {
                 base.clamp_ctime(info, immutable.change_time.is_some(), prev_ctime);
             }
-        });
+            Ok(())
+        })?;
 
         Ok(node)
     }
@@ -492,27 +479,36 @@ impl<'a> LookupFactory<'a> {
 impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
     type Result = Result<FsNodeHandle, Errno>;
 
-    fn create_node(self, io: I, info: fio::NodeInfo) -> Self::Result {
-        self.get_node(io, get_attributes(&info.attributes), |io| {
-            Box::new(RemoteNode::new(io, false, None))
-        })
+    fn create_node(self, _io: I, _info: fio::NodeInfo) -> Self::Result {
+        // Lookups open entries without `PROTOCOL_NODE` (expecting directory, file, or symlink
+        // representations), so a `NodeInfo` response indicates a malformed peer representation.
+        error!(EIO)
     }
 
     fn create_directory(self, io: I, info: fio::DirectoryInfo) -> Self::Result {
-        self.get_node(io, get_attributes(&info.attributes), |io| {
-            Box::new(RemoteNode::new(io, false, None))
-        })
+        self.get_node(
+            io,
+            get_attributes(&info.attributes),
+            fio::NodeProtocolKinds::DIRECTORY,
+            |mode| mode.is_dir(),
+            |io, _mode| Box::new(RemoteNode::new(io, false, None)),
+        )
     }
 
     fn create_file(self, io: I, info: fio::FileInfo) -> Self::Result {
-        let is_special_node = is_special(&info);
-        self.get_node(io, get_attributes(&info.attributes), |io| {
-            if is_special_node {
-                Box::new(RemoteSpecialNode::new(io, false, None))
-            } else {
-                Box::new(RemoteNode::new(io, false, None))
-            }
-        })
+        self.get_node(
+            io,
+            get_attributes(&info.attributes),
+            fio::NodeProtocolKinds::FILE,
+            |mode| mode.is_reg() || mode.is_special(),
+            |io, mode| {
+                if mode.is_special() {
+                    Box::new(RemoteSpecialNode::new(io, false, None))
+                } else {
+                    Box::new(RemoteNode::new(io, false, None))
+                }
+            },
+        )
     }
 
     fn create_symlink(self, io: I, mut info: fio::SymlinkInfo) -> Self::Result {
@@ -520,9 +516,15 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
         if target.is_none() {
             return error!(EIO);
         }
-        let node = self.get_node(io, get_attributes(&info.attributes), |io| {
-            Box::new(RemoteSymlink::new(BaseNode::new(io, false, None), target.take().unwrap()))
-        })?;
+        let node = self.get_node(
+            io,
+            get_attributes(&info.attributes),
+            fio::NodeProtocolKinds::SYMLINK,
+            |mode| mode.is_lnk(),
+            |io, _mode| {
+                Box::new(RemoteSymlink::new(BaseNode::new(io, false, None), target.take().unwrap()))
+            },
+        )?;
         // Encrypted symlinks that use fscrypt can be read as encrypted links when no key is
         // available.  When no key is available, directories will not cache their entries.  When,
         // the key is subsequently provided, the next time the symlink is read, we will come through
@@ -593,10 +595,10 @@ impl<I: SyncIo> RemoteFs<I> {
                     | fio::NodeAttributesQuery::MODE
                     | fio::NodeAttributesQuery::UID
                     | fio::NodeAttributesQuery::GID,
-                Factory::new(&mut node_info, false),
+                Factory::new(&mut node_info),
             )
-            .map_err(map_sync_io_client_error)?;
-        if node_info.casefold && (!casefold || !node_info.mode.is_dir()) {
+            .map_err(map_sync_io_client_error)??;
+        if node_info.casefold && !casefold {
             return error!(EUCLEAN);
         }
 
@@ -1072,9 +1074,9 @@ impl<I: SyncIo> RemoteNode<I> {
                         | fio::NodeAttributesQuery::ID
                         | fio::NodeAttributesQuery::CASEFOLD
                         | fio::NodeAttributesQuery::ENCRYPTION_POLICY,
-                    Factory::new(&mut node_info, !(mode.is_reg() || mode.is_dir())),
+                    Factory::new(&mut node_info),
                 )
-                .map_err(|status| from_status_like_fdio!(status, name_str))
+                .map_err(|status| from_status_like_fdio!(status, name_str))?
         })?;
 
         let node_id = if RemoteFs::<I>::has_remote_ids(&fs) { node_id } else { fs.allocate_ino() };
@@ -1297,15 +1299,12 @@ fn new_remote_fs_node_file(
     if is_xattr_labeled {
         query |= fio::NodeAttributesQuery::SELINUX_CONTEXT;
     }
-    let (mutable, mut immutable) = io.attr_get(query).map_err(map_sync_io_client_error)?;
+    let (mutable, immutable) = io.attr_get(query).map_err(map_sync_io_client_error)?;
     if mutable.casefold.unwrap_or(false) {
         return error!(EUCLEAN);
     }
-    immutable.protocols.get_or_insert(if is_dir {
-        fio::NodeProtocolKinds::DIRECTORY
-    } else {
-        fio::NodeProtocolKinds::FILE
-    });
+    let expected_protocol =
+        if is_dir { fio::NodeProtocolKinds::DIRECTORY } else { fio::NodeProtocolKinds::FILE };
     let mut rights = fio::Flags::empty();
     if flags.can_read() {
         rights |= fio::PERM_READABLE;
@@ -1316,7 +1315,11 @@ fn new_remote_fs_node_file(
     if flags.can_write() {
         rights |= fio::PERM_WRITABLE;
     }
-    let mode = get_mode_from_fidl(&mutable, &immutable, rights);
+    let mode = get_mode_from_fidl(&mutable, &immutable, expected_protocol, rights)?;
+    let mode_matches = if is_dir { mode.is_dir() } else { mode.is_reg() };
+    if !mode_matches {
+        return error!(EIO);
+    }
     let mut info = FsNodeInfo::new(mode, FsCred::root());
     update_info_from_fidl(&mut info, &mutable, &immutable);
     let selinux_context = match mutable.selinux_context {
@@ -1373,41 +1376,9 @@ const NODE_INFO_ATTRIBUTES: fio::NodeAttributesQuery = fio::NodeAttributesQuery:
     .union(fio::NodeAttributesQuery::CHANGE_TIME)
     .union(fio::NodeAttributesQuery::ACCESS_TIME);
 
-/// Updates info from attrs if they are set.
+/// Updates info from FIDL attributes if they are set.
 ///
 // Keep in sync with `NODE_INFO_ATTRIBUTES`.
-pub(super) fn update_info_from_attrs(info: &mut FsNodeInfo, attrs: &zxio_node_attributes_t) {
-    // TODO - store these in FsNodeState and convert on fstat
-    if attrs.has.content_size {
-        info.size = attrs.content_size.try_into().unwrap_or(usize::MAX);
-    }
-    if attrs.has.storage_size {
-        info.blocks = usize::try_from(attrs.storage_size)
-            .unwrap_or(usize::MAX)
-            .div_ceil(DEFAULT_BYTES_PER_BLOCK)
-    }
-    info.blksize = DEFAULT_BYTES_PER_BLOCK;
-    if attrs.has.link_count {
-        info.link_count = attrs.link_count.try_into().unwrap_or(usize::MAX);
-    }
-    if attrs.has.modification_time {
-        info.time_modify =
-            UtcInstant::from_nanos(attrs.modification_time.try_into().unwrap_or(i64::MAX));
-    }
-    if attrs.has.change_time {
-        info.time_status_change =
-            UtcInstant::from_nanos(attrs.change_time.try_into().unwrap_or(i64::MAX));
-    }
-    if attrs.has.access_time {
-        info.time_access = UtcInstant::from_nanos(attrs.access_time.try_into().unwrap_or(i64::MAX));
-    }
-    // The following are only read once so they're not included in `NODE_INFO_ATTRIBUTES`.
-    if attrs.has.casefold {
-        info.casefold = attrs.casefold;
-    }
-}
-
-/// Same as `update_info_from_attr` but uses FIDL.
 fn update_info_from_fidl(
     info: &mut FsNodeInfo,
     mutable: &fio::MutableNodeAttributes,
@@ -1452,19 +1423,66 @@ fn update_info_from_fidl(
 const MODE_ATTRIBUTES: fio::NodeAttributesQuery =
     fio::NodeAttributesQuery::PROTOCOLS.union(fio::NodeAttributesQuery::MODE);
 
+const VALID_MODE_MASK: u32 = FileMode::IFMT.bits() | FileMode::PERMISSIONS.bits();
+
+const ALL_NODE_FILE_TYPE_PROTOCOLS: fio::NodeProtocolKinds = fio::NodeProtocolKinds::DIRECTORY
+    .union(fio::NodeProtocolKinds::FILE)
+    .union(fio::NodeProtocolKinds::SYMLINK);
+
+/// Validates that peer-supplied `protocols` (when present) includes `expected` and does not
+/// include any conflicting file-type protocol (`DIRECTORY`, `FILE`, or `SYMLINK`).
+fn validate_protocols(
+    protocols: Option<fio::NodeProtocolKinds>,
+    expected: fio::NodeProtocolKinds,
+) -> Result<(), Errno> {
+    let Some(protocols) = protocols else {
+        return Ok(());
+    };
+    let conflicting = ALL_NODE_FILE_TYPE_PROTOCOLS.difference(expected);
+    if !protocols.contains(expected) || protocols.intersects(conflicting) {
+        return error!(EIO);
+    }
+    Ok(())
+}
+
+/// Returns true if `mode` contains only valid POSIX mode bits (`S_IFMT | 0o7777`) and a valid
+/// POSIX file type in its `S_IFMT` bits.
+fn is_valid_file_mode(mode: FileMode) -> bool {
+    if (mode.bits() & !VALID_MODE_MASK) != 0 {
+        return false;
+    }
+    matches!(
+        mode.fmt(),
+        FileMode::IFREG
+            | FileMode::IFDIR
+            | FileMode::IFLNK
+            | FileMode::IFCHR
+            | FileMode::IFBLK
+            | FileMode::IFIFO
+            | FileMode::IFSOCK
+    )
+}
+
 // NOTE: Keep in sync with `MODE_ATTRIBUTES`.
 fn get_mode_from_fidl(
     mutable: &fio::MutableNodeAttributes,
     immutable: &fio::ImmutableNodeAttributes,
+    expected_protocol: fio::NodeProtocolKinds,
     rights: fio::Flags,
-) -> FileMode {
-    let protocols = immutable.protocols.unwrap_or(fio::NodeProtocolKinds::empty());
+) -> Result<FileMode, Errno> {
+    validate_protocols(immutable.protocols, expected_protocol)?;
+    let protocols = immutable.protocols.unwrap_or(expected_protocol);
     if protocols.contains(fio::NodeProtocolKinds::SYMLINK) {
-        // We don't set the mode for symbolic links , so we synthesize it instead.
-        FileMode::IFLNK | FileMode::ALLOW_ALL
+        // Symbolic links do not carry a mode attribute, so synthesize it instead.
+        Ok(FileMode::IFLNK | FileMode::ALLOW_ALL)
     } else if let Some(mode) = mutable.mode {
-        // If the filesystem supports POSIX mode bits, use that directly.
-        FileMode::from_bits(mode)
+        // If the filesystem supports POSIX mode bits, validate the mode bits and file type before
+        // using them so malformed remote metadata cannot construct an invalid `FsNode`.
+        let mode = FileMode::from_bits(mode);
+        if !is_valid_file_mode(mode) {
+            return error!(EIO);
+        }
+        Ok(mode)
     } else {
         // The filesystem doesn't support the `mode` attribute, so synthesize it from the protocols
         // this node supports, and the rights used to open it.
@@ -1484,7 +1502,7 @@ fn get_mode_from_fidl(
         }
         // Make sure the same permissions are granted to user, group, and other.
         permissions |= FileMode::from_bits((permissions.bits() >> 3) | (permissions.bits() >> 6));
-        mode | permissions
+        Ok(mode | permissions)
     }
 }
 
@@ -1614,6 +1632,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         mode: FileMode,
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
+        debug_assert!(mode.is_dir());
         self.create_child(
             node,
             current_task,
@@ -2687,6 +2706,10 @@ impl FileOps for RemotePipeObject {
         })
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -2781,6 +2804,11 @@ impl RemoteCounter {
     pub fn koid(&self) -> zx::Koid {
         *self.koid.get_or_init(|| self.counter.koid().unwrap())
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_koid(&self) -> bool {
+        self.koid.get().is_some()
+    }
 }
 
 impl FileOps for RemoteCounter {
@@ -2814,16 +2842,12 @@ impl FileOps for RemoteCounter {
         request: u32,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let ioctl_type = (request >> 8) as u8;
-        let ioctl_number = request as u8;
-        if ioctl_type == SYNC_IOC_MAGIC
-            && (ioctl_number == SYNC_IOC_FILE_INFO || ioctl_number == SYNC_IOC_MERGE)
-        {
+        if SyncFile::supports_ioctl(request) {
             let mut sync_points = Vec::with_capacity(1);
             let counter = self.duplicate_handle()?;
             // For other calls than SYNC_IOC_MERGE, the koid is never used, so we construct it
             // without fetching it, saving a Zircon syscall.
-            let sp = if ioctl_number == SYNC_IOC_MERGE {
+            let sp = if request == SYNC_IOC_MERGE {
                 SyncPoint::with_koid(Timeline::Hwc, counter.into(), self.koid())
             } else {
                 SyncPoint::new(Timeline::Hwc, counter.into())
@@ -2834,7 +2858,7 @@ impl FileOps for RemoteCounter {
             return sync_file.ioctl(file, current_task, request, arg);
         }
 
-        error!(EINVAL)
+        error!(ENOTTY)
     }
 }
 
@@ -5138,6 +5162,76 @@ mod test {
         }
     }
 
+    #[derive(Clone)]
+    enum MockChildRepresentation {
+        Node {
+            mode: Option<u32>,
+        },
+        Directory {
+            mode: Option<u32>,
+            protocols: Option<fio::NodeProtocolKinds>,
+            id: Option<u64>,
+        },
+        File {
+            mode: Option<u32>,
+            protocols: Option<fio::NodeProtocolKinds>,
+            id: Option<u64>,
+            verity_enabled: Option<bool>,
+        },
+        Symlink {
+            mode: Option<u32>,
+            protocols: Option<fio::NodeProtocolKinds>,
+            id: Option<u64>,
+        },
+    }
+
+    impl MockChildRepresentation {
+        fn node(mode: Option<u32>) -> Self {
+            Self::Node { mode }
+        }
+
+        fn dir(mode: Option<u32>) -> Self {
+            Self::Directory { mode, protocols: Some(fio::NodeProtocolKinds::DIRECTORY), id: None }
+        }
+
+        fn dir_with_protocols(
+            mode: Option<u32>,
+            protocols: Option<fio::NodeProtocolKinds>,
+        ) -> Self {
+            Self::Directory { mode, protocols, id: None }
+        }
+
+        fn file(mode: Option<u32>) -> Self {
+            Self::File {
+                mode,
+                protocols: Some(fio::NodeProtocolKinds::FILE),
+                id: None,
+                verity_enabled: None,
+            }
+        }
+
+        fn file_with_protocols(
+            mode: Option<u32>,
+            protocols: Option<fio::NodeProtocolKinds>,
+        ) -> Self {
+            Self::File { mode, protocols, id: None, verity_enabled: None }
+        }
+
+        fn symlink(mode: Option<u32>, protocols: Option<fio::NodeProtocolKinds>) -> Self {
+            Self::Symlink { mode, protocols, id: None }
+        }
+
+        fn with_id(mut self, node_id: u64) -> Self {
+            match &mut self {
+                Self::Node { .. } => panic!("Node representation does not support custom id"),
+                Self::Directory { id, .. } | Self::File { id, .. } | Self::Symlink { id, .. } => {
+                    *id = Some(node_id);
+                }
+            }
+            self
+        }
+    }
+
     #[derive(Default)]
     struct MockRemoteFs {
         get_attrs_count: AtomicU32,
@@ -5157,6 +5251,11 @@ mod test {
         write_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         file_stream: Option<zx::Stream>,
         backing_memory_parent_vmo: Option<zx::Vmo>,
+        use_remote_ids: bool,
+        root_representation: Option<MockChildRepresentation>,
+        child_representations: BTreeMap<String, MockChildRepresentation>,
+        create_representations: BTreeMap<String, MockChildRepresentation>,
+        tmpfile_representation: Mutex<Option<MockChildRepresentation>>,
     }
 
     impl MockRemoteFs {
@@ -5430,20 +5529,19 @@ mod test {
                                 self.create_selinux_contexts
                                     .lock()
                                     .push((path.clone(), selinux_ctx));
-                                if flags.contains(fio::Flags::PROTOCOL_DIRECTORY) {
-                                    let self_clone = Arc::clone(&self);
-                                    sub_tasks.push(fasync::Task::spawn(async move {
-                                        let (stream, control_handle) =
-                                            ServerEnd::<fio::DirectoryMarker>::new(object)
-                                                .into_stream_and_control_handle();
-                                        self_clone
-                                            .handle_directory_requests(
-                                                stream,
-                                                control_handle,
-                                                query,
-                                            )
-                                            .await;
-                                    }));
+                                let custom_create_repr = if flags
+                                    .contains(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY)
+                                {
+                                    self.tmpfile_representation.lock().clone()
+                                } else {
+                                    self.create_representations.get(&path).cloned()
+                                };
+                                if let Some(repr) = custom_create_repr {
+                                    sub_tasks.push(
+                                        self.spawn_custom_representation_handler(object, repr),
+                                    );
+                                } else if flags.contains(fio::Flags::PROTOCOL_DIRECTORY) {
+                                    sub_tasks.push(self.spawn_directory_handler(object, query));
                                 } else {
                                     let create_mode = options
                                         .create_attributes
@@ -5455,46 +5553,24 @@ mod test {
                                         create_mode,
                                     ));
                                 }
+                            } else if let Some(repr) = self.child_representations.get(&path) {
+                                sub_tasks.push(
+                                    self.spawn_custom_representation_handler(object, repr.clone()),
+                                );
                             } else if path == "file" || path == "fifo" {
                                 let mode = (path == "fifo")
                                     .then_some((FileMode::IFIFO | FileMode::ALLOW_ALL).bits());
                                 sub_tasks.push(self.spawn_file_handler(object, query, mode));
                             } else if path == "symlink" {
-                                sub_tasks.push(fasync::Task::spawn(async move {
-                                    let (mut stream, control_handle) =
-                                        ServerEnd::<fio::SymlinkMarker>::new(object)
-                                            .into_stream_and_control_handle();
-                                    let info = fio::SymlinkInfo {
-                                        attributes: Some(fio::NodeAttributes2 {
-                                            mutable_attributes: Default::default(),
-                                            immutable_attributes: fio::ImmutableNodeAttributes {
-                                                id: Some(3),
-                                                link_count: Some(1),
-                                                protocols: Some(fio::NodeProtocolKinds::SYMLINK),
-                                                ..Default::default()
-                                            },
-                                        }),
-                                        target: Some(b"dir2".to_vec()),
-                                        ..Default::default()
-                                    };
-                                    let _ = control_handle
-                                        .send_on_representation(fio::Representation::Symlink(info));
-                                    while let Some(Ok(request)) = stream.next().await {
-                                        if let fio::SymlinkRequest::Close { responder } = request {
-                                            responder.send(Ok(())).unwrap();
-                                        }
-                                    }
-                                }));
+                                sub_tasks.push(self.spawn_custom_representation_handler(
+                                    object,
+                                    MockChildRepresentation::symlink(
+                                        None,
+                                        Some(fio::NodeProtocolKinds::SYMLINK),
+                                    ),
+                                ));
                             } else if path == "dir" || path == "dir2" || path == "sub" {
-                                let self_clone = Arc::clone(&self);
-                                sub_tasks.push(fasync::Task::spawn(async move {
-                                    let (stream, control_handle) =
-                                        ServerEnd::<fio::DirectoryMarker>::new(object)
-                                            .into_stream_and_control_handle();
-                                    self_clone
-                                        .handle_directory_requests(stream, control_handle, query)
-                                        .await;
-                                }));
+                                sub_tasks.push(self.spawn_directory_handler(object, query));
                             } else {
                                 let _ = ServerEnd::<fio::NodeMarker>::new(object)
                                     .close_with_epitaph(zx::Status::NOT_FOUND);
@@ -5563,23 +5639,38 @@ mod test {
                 match request {
                     fio::DirectoryRequest::Open { path, options, object, .. } => {
                         if path == "." {
-                            let query = options.attributes.unwrap_or_default();
-                            let self_clone = Arc::clone(&self);
-                            sub_tasks.push(fasync::Task::spawn(async move {
-                                let (stream, control_handle) =
-                                    ServerEnd::<fio::DirectoryMarker>::new(object)
-                                        .into_stream_and_control_handle();
-                                self_clone
-                                    .handle_directory_requests(stream, control_handle, query)
-                                    .await;
-                            }));
+                            if let Some(repr) = &self.root_representation {
+                                sub_tasks.push(
+                                    self.spawn_custom_representation_handler(object, repr.clone()),
+                                );
+                            } else {
+                                let query = options.attributes.unwrap_or_default();
+                                sub_tasks.push(self.spawn_directory_handler(object, query));
+                            }
                         }
                     }
                     fio::DirectoryRequest::Close { responder } => {
                         responder.send(Ok(())).unwrap();
                     }
                     fio::DirectoryRequest::QueryFilesystem { responder } => {
-                        responder.send(0i32, None).unwrap();
+                        if self.use_remote_ids {
+                            let info = fio::FilesystemInfo {
+                                total_bytes: 1024 * 1024,
+                                used_bytes: 4096,
+                                total_nodes: 1000,
+                                used_nodes: 10,
+                                free_shared_pool_bytes: 0,
+                                fs_id: 42,
+                                block_size: 4096,
+                                max_filename_size: 255,
+                                fs_type: fidl_fuchsia_fs::VfsType::Erofs.into_primitive(),
+                                padding: 0,
+                                name: [0; 32],
+                            };
+                            responder.send(0i32, Some(&info)).unwrap();
+                        } else {
+                            responder.send(0i32, None).unwrap();
+                        }
                     }
                     _ => {}
                 }
@@ -5587,6 +5678,19 @@ mod test {
             for sub_task in sub_tasks {
                 let _ = sub_task.await;
             }
+        }
+
+        fn spawn_directory_handler(
+            self: &Arc<Self>,
+            object: zx::Channel,
+            query: fio::NodeAttributesQuery,
+        ) -> fasync::Task<()> {
+            let self_clone = Arc::clone(self);
+            fasync::Task::spawn(async move {
+                let (stream, control_handle) =
+                    ServerEnd::<fio::DirectoryMarker>::new(object).into_stream_and_control_handle();
+                self_clone.handle_directory_requests(stream, control_handle, query).await;
+            })
         }
 
         fn spawn_file_handler(
@@ -5600,6 +5704,130 @@ mod test {
                 let (stream, control_handle) =
                     ServerEnd::<fio::FileMarker>::new(object).into_stream_and_control_handle();
                 self_clone.handle_file_requests(stream, control_handle, query, mode).await;
+            })
+        }
+
+        fn spawn_custom_representation_handler(
+            self: &Arc<Self>,
+            object: zx::Channel,
+            representation: MockChildRepresentation,
+        ) -> fasync::Task<()> {
+            fasync::Task::spawn(async move {
+                match representation {
+                    MockChildRepresentation::Node { mode } => {
+                        let (mut stream, control_handle) =
+                            ServerEnd::<fio::NodeMarker>::new(object)
+                                .into_stream_and_control_handle();
+                        let info = fio::NodeInfo {
+                            attributes: Some(fio::NodeAttributes2 {
+                                mutable_attributes: fio::MutableNodeAttributes {
+                                    mode,
+                                    ..Default::default()
+                                },
+                                immutable_attributes: fio::ImmutableNodeAttributes {
+                                    id: Some(4),
+                                    link_count: Some(1),
+                                    ..Default::default()
+                                },
+                            }),
+                            ..Default::default()
+                        };
+                        let _ =
+                            control_handle.send_on_representation(fio::Representation::Node(info));
+                        while let Some(Ok(request)) = stream.next().await {
+                            if let fio::NodeRequest::Close { responder } = request {
+                                responder.send(Ok(())).unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    MockChildRepresentation::Directory { mode, protocols, id } => {
+                        let (mut stream, control_handle) =
+                            ServerEnd::<fio::DirectoryMarker>::new(object)
+                                .into_stream_and_control_handle();
+                        let info = fio::DirectoryInfo {
+                            attributes: Some(fio::NodeAttributes2 {
+                                mutable_attributes: fio::MutableNodeAttributes {
+                                    mode,
+                                    ..Default::default()
+                                },
+                                immutable_attributes: fio::ImmutableNodeAttributes {
+                                    id: Some(id.unwrap_or(6)),
+                                    link_count: Some(1),
+                                    protocols,
+                                    ..Default::default()
+                                },
+                            }),
+                            ..Default::default()
+                        };
+                        let _ = control_handle
+                            .send_on_representation(fio::Representation::Directory(info));
+                        while let Some(Ok(request)) = stream.next().await {
+                            if let fio::DirectoryRequest::Close { responder } = request {
+                                responder.send(Ok(())).unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    MockChildRepresentation::File { mode, protocols, id, verity_enabled } => {
+                        let (mut stream, control_handle) =
+                            ServerEnd::<fio::FileMarker>::new(object)
+                                .into_stream_and_control_handle();
+                        let info = fio::FileInfo {
+                            attributes: Some(fio::NodeAttributes2 {
+                                mutable_attributes: fio::MutableNodeAttributes {
+                                    mode,
+                                    ..Default::default()
+                                },
+                                immutable_attributes: fio::ImmutableNodeAttributes {
+                                    id: Some(id.unwrap_or(5)),
+                                    link_count: Some(1),
+                                    protocols,
+                                    verity_enabled,
+                                    ..Default::default()
+                                },
+                            }),
+                            ..Default::default()
+                        };
+                        let _ =
+                            control_handle.send_on_representation(fio::Representation::File(info));
+                        while let Some(Ok(request)) = stream.next().await {
+                            if let fio::FileRequest::Close { responder } = request {
+                                responder.send(Ok(())).unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    MockChildRepresentation::Symlink { mode, protocols, id } => {
+                        let (mut stream, control_handle) =
+                            ServerEnd::<fio::SymlinkMarker>::new(object)
+                                .into_stream_and_control_handle();
+                        let info = fio::SymlinkInfo {
+                            attributes: Some(fio::NodeAttributes2 {
+                                mutable_attributes: fio::MutableNodeAttributes {
+                                    mode,
+                                    ..Default::default()
+                                },
+                                immutable_attributes: fio::ImmutableNodeAttributes {
+                                    id: Some(id.unwrap_or(3)),
+                                    link_count: Some(1),
+                                    protocols,
+                                    ..Default::default()
+                                },
+                            }),
+                            target: Some(b"dir2".to_vec()),
+                            ..Default::default()
+                        };
+                        let _ = control_handle
+                            .send_on_representation(fio::Representation::Symlink(info));
+                        while let Some(Ok(request)) = stream.next().await {
+                            if let fio::SymlinkRequest::Close { responder } = request {
+                                responder.send(Ok(())).unwrap();
+                                break;
+                            }
+                        }
+                    }
+                }
             })
         }
 
@@ -7547,7 +7775,7 @@ mod test {
                 let server_stream = state.file_stream.as_ref().unwrap();
                 assert_eq!(server_stream.count_info().unwrap().handle_count, 1);
 
-                // Creating a special node via mknod (Factory::create_file with assume_special)
+                // Creating a special node via mknod (Factory::create_file for a special mode)
                 // must discard the duplicated stream handle.
                 let created_fifo = root
                     .create_node(
@@ -7730,5 +7958,837 @@ mod test {
         .await;
 
         fixture.close().await;
+    }
+
+    const ZERO_IFMT_MODE: u32 = 0x01a4;
+    const INVALID_IFMT_MODE: u32 = 0x31a4;
+    const UPPER_BITS_FILE_MODE: u32 = 0x1_0000 | mode!(IFREG, 0o644).bits();
+    const UPPER_BITS_DIR_MODE: u32 = 0x1_0000 | mode!(IFDIR, 0o755).bits();
+    const HIGH_BIT_FILE_MODE: u32 = 0x8000_0000 | mode!(IFREG, 0o644).bits();
+
+    #[::fuchsia::test]
+    fn test_get_mode_from_fidl_validates_ifmt() {
+        const VALID_TYPES: [FileMode; 7] = [
+            FileMode::IFREG,
+            FileMode::IFDIR,
+            FileMode::IFLNK,
+            FileMode::IFCHR,
+            FileMode::IFBLK,
+            FileMode::IFIFO,
+            FileMode::IFSOCK,
+        ];
+        const PERMISSIONS: u32 = 0o644;
+
+        let file_immutable = fio::ImmutableNodeAttributes {
+            protocols: Some(fio::NodeProtocolKinds::FILE),
+            ..Default::default()
+        };
+
+        // Check every 4-bit S_IFMT value: all 7 POSIX types succeed, and 0 plus all other
+        // non-POSIX values fail with EIO.
+        for ifmt_nibble in 0u32..=0xf {
+            let raw_mode = (ifmt_nibble << 12) | PERMISSIONS;
+            let mutable = fio::MutableNodeAttributes { mode: Some(raw_mode), ..Default::default() };
+            let result = get_mode_from_fidl(
+                &mutable,
+                &file_immutable,
+                fio::NodeProtocolKinds::FILE,
+                fio::PERM_READABLE,
+            );
+            let expected_type = FileMode::from_bits(ifmt_nibble << 12);
+            if VALID_TYPES.contains(&expected_type) {
+                assert_eq!(result, Ok(FileMode::from_bits(raw_mode)));
+            } else {
+                assert_eq!(result, error!(EIO), "expected EIO for raw mode {raw_mode:#x}");
+            }
+        }
+
+        // Zero mode with zero permissions and modes with non-zero bits above `0xffff` are rejected.
+        for bad_mode in [0, UPPER_BITS_FILE_MODE, UPPER_BITS_DIR_MODE, HIGH_BIT_FILE_MODE] {
+            let mutable = fio::MutableNodeAttributes { mode: Some(bad_mode), ..Default::default() };
+            assert_eq!(
+                get_mode_from_fidl(
+                    &mutable,
+                    &file_immutable,
+                    fio::NodeProtocolKinds::FILE,
+                    fio::PERM_READABLE,
+                ),
+                error!(EIO),
+                "expected EIO for raw mode {bad_mode:#x}"
+            );
+        }
+
+        // Conflicting peer-reported protocols are rejected with EIO.
+        let no_mode = fio::MutableNodeAttributes::default();
+        let dir_immutable = fio::ImmutableNodeAttributes {
+            protocols: Some(fio::NodeProtocolKinds::DIRECTORY),
+            ..Default::default()
+        };
+        let file_and_dir_immutable = fio::ImmutableNodeAttributes {
+            protocols: Some(fio::NodeProtocolKinds::FILE | fio::NodeProtocolKinds::DIRECTORY),
+            ..Default::default()
+        };
+        assert_eq!(
+            get_mode_from_fidl(
+                &no_mode,
+                &file_immutable,
+                fio::NodeProtocolKinds::DIRECTORY,
+                fio::PERM_READABLE,
+            ),
+            error!(EIO)
+        );
+        assert_eq!(
+            get_mode_from_fidl(
+                &no_mode,
+                &dir_immutable,
+                fio::NodeProtocolKinds::FILE,
+                fio::PERM_READABLE,
+            ),
+            error!(EIO)
+        );
+        assert_eq!(
+            get_mode_from_fidl(
+                &no_mode,
+                &file_and_dir_immutable,
+                fio::NodeProtocolKinds::FILE,
+                fio::PERM_READABLE,
+            ),
+            error!(EIO)
+        );
+
+        // When `mutable.mode` is `None`, file type is synthesized from protocols (falling back to
+        // `expected_protocol` when omitted) and rights.
+        let rw_rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+        assert_eq!(
+            get_mode_from_fidl(&no_mode, &file_immutable, fio::NodeProtocolKinds::FILE, rw_rights,),
+            Ok(mode!(IFREG, 0o666))
+        );
+        assert_eq!(
+            get_mode_from_fidl(
+                &no_mode,
+                &dir_immutable,
+                fio::NodeProtocolKinds::DIRECTORY,
+                fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+            ),
+            Ok(mode!(IFDIR, 0o555))
+        );
+        let empty_immutable = fio::ImmutableNodeAttributes::default();
+        assert_eq!(
+            get_mode_from_fidl(
+                &no_mode,
+                &empty_immutable,
+                fio::NodeProtocolKinds::FILE,
+                fio::PERM_READABLE,
+            ),
+            Ok(mode!(IFREG, 0o444))
+        );
+        assert_eq!(
+            get_mode_from_fidl(
+                &no_mode,
+                &empty_immutable,
+                fio::NodeProtocolKinds::DIRECTORY,
+                fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+            ),
+            Ok(mode!(IFDIR, 0o555))
+        );
+
+        // Symlink protocol (explicit or via `expected_protocol` fallback) synthesizes
+        // `IFLNK | ALLOW_ALL` even if `mutable.mode` is unset, non-0777, or malformed.
+        let symlink_immutable = fio::ImmutableNodeAttributes {
+            protocols: Some(fio::NodeProtocolKinds::SYMLINK),
+            ..Default::default()
+        };
+        let non_0777_symlink_mutable = fio::MutableNodeAttributes {
+            mode: Some(mode!(IFLNK, 0o600).bits()),
+            ..Default::default()
+        };
+        let bad_mode_mutable =
+            fio::MutableNodeAttributes { mode: Some(ZERO_IFMT_MODE), ..Default::default() };
+        for immutable in [&symlink_immutable, &empty_immutable] {
+            for mutable in [&no_mode, &non_0777_symlink_mutable, &bad_mode_mutable] {
+                assert_eq!(
+                    get_mode_from_fidl(
+                        mutable,
+                        immutable,
+                        fio::NodeProtocolKinds::SYMLINK,
+                        fio::PERM_READABLE,
+                    ),
+                    Ok(FileMode::IFLNK | FileMode::ALLOW_ALL)
+                );
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_lookup_rejects_invalid_ifmt() {
+        let eio_cases = vec![
+            ("zero_ifmt", MockChildRepresentation::file(Some(ZERO_IFMT_MODE))),
+            ("invalid_ifmt", MockChildRepresentation::file(Some(INVALID_IFMT_MODE))),
+            ("upper_bits", MockChildRepresentation::file(Some(UPPER_BITS_FILE_MODE))),
+            ("file_ifdir", MockChildRepresentation::file(Some(mode!(IFDIR, 0o755).bits()))),
+            ("file_iflnk", MockChildRepresentation::file(Some(mode!(IFLNK, 0o777).bits()))),
+            ("dir_zero_ifmt", MockChildRepresentation::dir(Some(ZERO_IFMT_MODE))),
+            ("dir_invalid_ifmt", MockChildRepresentation::dir(Some(INVALID_IFMT_MODE))),
+            ("dir_upper_bits", MockChildRepresentation::dir(Some(UPPER_BITS_DIR_MODE))),
+            ("dir_ifreg", MockChildRepresentation::dir(Some(mode!(IFREG, 0o644).bits()))),
+            ("dir_iflnk", MockChildRepresentation::dir(Some(mode!(IFLNK, 0o777).bits()))),
+            ("dir_ififo", MockChildRepresentation::dir(Some(mode!(IFIFO, 0o644).bits()))),
+            ("node_repr", MockChildRepresentation::node(Some(mode!(IFREG, 0o644).bits()))),
+            (
+                "file_dir_protocol",
+                MockChildRepresentation::file_with_protocols(
+                    None,
+                    Some(fio::NodeProtocolKinds::DIRECTORY),
+                ),
+            ),
+            (
+                "file_symlink_protocol",
+                MockChildRepresentation::file_with_protocols(
+                    None,
+                    Some(fio::NodeProtocolKinds::SYMLINK),
+                ),
+            ),
+            (
+                "file_fifo_symlink_protocol",
+                MockChildRepresentation::file_with_protocols(
+                    Some(mode!(IFIFO, 0o644).bits()),
+                    Some(fio::NodeProtocolKinds::SYMLINK),
+                ),
+            ),
+            (
+                "file_file_and_dir_protocol",
+                MockChildRepresentation::file_with_protocols(
+                    Some(mode!(IFREG, 0o644).bits()),
+                    Some(fio::NodeProtocolKinds::FILE | fio::NodeProtocolKinds::DIRECTORY),
+                ),
+            ),
+            (
+                "dir_file_protocol",
+                MockChildRepresentation::dir_with_protocols(
+                    Some(mode!(IFDIR, 0o755).bits()),
+                    Some(fio::NodeProtocolKinds::FILE),
+                ),
+            ),
+            (
+                "dir_dir_and_file_protocol",
+                MockChildRepresentation::dir_with_protocols(
+                    Some(mode!(IFDIR, 0o755).bits()),
+                    Some(fio::NodeProtocolKinds::DIRECTORY | fio::NodeProtocolKinds::FILE),
+                ),
+            ),
+            (
+                "dir_dir_and_symlink_protocol",
+                MockChildRepresentation::dir_with_protocols(
+                    Some(mode!(IFDIR, 0o755).bits()),
+                    Some(fio::NodeProtocolKinds::DIRECTORY | fio::NodeProtocolKinds::SYMLINK),
+                ),
+            ),
+            (
+                "symlink_file_protocol_ifreg",
+                MockChildRepresentation::symlink(
+                    Some(mode!(IFREG, 0o644).bits()),
+                    Some(fio::NodeProtocolKinds::FILE),
+                ),
+            ),
+            (
+                "symlink_file_and_symlink_protocol",
+                MockChildRepresentation::symlink(
+                    None,
+                    Some(fio::NodeProtocolKinds::SYMLINK | fio::NodeProtocolKinds::FILE),
+                ),
+            ),
+            (
+                "symlink_dir_and_symlink_protocol",
+                MockChildRepresentation::symlink(
+                    None,
+                    Some(fio::NodeProtocolKinds::SYMLINK | fio::NodeProtocolKinds::DIRECTORY),
+                ),
+            ),
+        ];
+        let einval_cases = vec![(
+            "fifo_with_verity",
+            MockChildRepresentation::File {
+                mode: Some(mode!(IFIFO, 0o644).bits()),
+                protocols: Some(fio::NodeProtocolKinds::FILE),
+                id: None,
+                verity_enabled: Some(true),
+            },
+        )];
+        let ok_cases = vec![
+            ("none_mode", MockChildRepresentation::file(None), mode!(IFREG, 0o666)),
+            (
+                "file_no_protocol_none_mode",
+                MockChildRepresentation::file_with_protocols(None, None),
+                mode!(IFREG, 0o666),
+            ),
+            ("dir_none_mode", MockChildRepresentation::dir(None), mode!(IFDIR, 0o666)),
+            (
+                "dir_no_protocol_none_mode",
+                MockChildRepresentation::dir_with_protocols(None, None),
+                mode!(IFDIR, 0o666),
+            ),
+            (
+                "valid_reg",
+                MockChildRepresentation::file(Some(mode!(IFREG, 0o644).bits())),
+                mode!(IFREG, 0o644),
+            ),
+            (
+                "valid_fifo",
+                MockChildRepresentation::file(Some(mode!(IFIFO, 0o644).bits())),
+                mode!(IFIFO, 0o644),
+            ),
+            (
+                "valid_chr",
+                MockChildRepresentation::file(Some(mode!(IFCHR, 0o666).bits())),
+                mode!(IFCHR, 0o666),
+            ),
+            (
+                "valid_blk",
+                MockChildRepresentation::file(Some(mode!(IFBLK, 0o660).bits())),
+                mode!(IFBLK, 0o660),
+            ),
+            (
+                "valid_sock",
+                MockChildRepresentation::file(Some(mode!(IFSOCK, 0o755).bits())),
+                mode!(IFSOCK, 0o755),
+            ),
+            (
+                "dir_valid",
+                MockChildRepresentation::dir(Some(mode!(IFDIR, 0o750).bits())),
+                mode!(IFDIR, 0o750),
+            ),
+            (
+                "symlink",
+                MockChildRepresentation::symlink(None, Some(fio::NodeProtocolKinds::SYMLINK)),
+                FileMode::IFLNK | FileMode::ALLOW_ALL,
+            ),
+            (
+                "symlink_no_protocol_none_mode",
+                MockChildRepresentation::symlink(None, None),
+                FileMode::IFLNK | FileMode::ALLOW_ALL,
+            ),
+            (
+                "symlink_no_protocol_non_0777_mode",
+                MockChildRepresentation::symlink(Some(mode!(IFLNK, 0o600).bits()), None),
+                FileMode::IFLNK | FileMode::ALLOW_ALL,
+            ),
+            (
+                "symlink_no_protocol_ifdir",
+                MockChildRepresentation::symlink(Some(mode!(IFDIR, 0o755).bits()), None),
+                FileMode::IFLNK | FileMode::ALLOW_ALL,
+            ),
+        ];
+
+        let child_representations: BTreeMap<String, MockChildRepresentation> = eio_cases
+            .iter()
+            .chain(einval_cases.iter())
+            .map(|(name, repr)| ((*name).to_string(), repr.clone()))
+            .chain(ok_cases.iter().map(|(name, repr, _)| ((*name).to_string(), repr.clone())))
+            .collect();
+        let eio_names: Vec<&'static str> = eio_cases.into_iter().map(|(name, _)| name).collect();
+        let einval_names: Vec<&'static str> =
+            einval_cases.into_iter().map(|(name, _)| name).collect();
+        let ok_expected: Vec<(&'static str, FileMode)> =
+            ok_cases.into_iter().map(|(name, _, mode)| (name, mode)).collect();
+
+        MockRemoteFs { child_representations, ..MockRemoteFs::default() }
+            .run_test(async move |current_task, _state, root| {
+                // Single-component and pipelined lookups returning invalid S_IFMT, upper mode
+                // bits, `NodeInfo`, or a mode/protocol disagreeing with the FIDL `Representation`
+                // fail cleanly with EIO.
+                for name in eio_names {
+                    let err = root
+                        .lookup_child(
+                            current_task,
+                            &mut LookupContext::new(SymlinkMode::NoFollow),
+                            name.into(),
+                        )
+                        .expect_err("lookup with invalid or mismatched mode must fail");
+                    assert_eq!(err, errno!(EIO), "expected EIO for {name}");
+
+                    let results = root.entry.get_children_pipelined(
+                        current_task,
+                        &root.mount,
+                        &["dir".into(), name.into()],
+                    );
+                    assert_eq!(results.len(), 2);
+                    assert!(results[0].is_ok());
+                    assert_eq!(
+                        results[1].as_ref().err(),
+                        Some(&errno!(EIO)),
+                        "expected pipelined EIO for {name}"
+                    );
+                }
+
+                // fsverity must not be enabled on non-regular files (such as FIFOs).
+                for name in einval_names {
+                    let err = root
+                        .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                        .expect_err("fsverity on special node must fail");
+                    assert_eq!(err, errno!(EINVAL), "expected EINVAL for {name}");
+                }
+
+                // Valid POSIX modes and omitted `mode`/`protocols` matching their representations
+                // succeed with the expected preserved or synthesized mode bits.
+                for (name, expected_mode) in ok_expected {
+                    let node = root
+                        .lookup_child(
+                            current_task,
+                            &mut LookupContext::new(SymlinkMode::NoFollow),
+                            name.into(),
+                        )
+                        .expect("lookup with valid attributes should succeed");
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        expected_mode,
+                        "unexpected mode for {name}"
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_lookup_rejects_cached_node_ifmt_mismatch() {
+        const SHARED_NODE_ID: u64 = 42;
+        const SHARED_SPECIAL_NODE_ID: u64 = 43;
+        let child_representations = BTreeMap::from([
+            (
+                "cached_reg".to_string(),
+                MockChildRepresentation::file(Some(mode!(IFREG, 0o644).bits()))
+                    .with_id(SHARED_NODE_ID),
+            ),
+            (
+                "alias_dir".to_string(),
+                MockChildRepresentation::dir(Some(mode!(IFDIR, 0o755).bits()))
+                    .with_id(SHARED_NODE_ID),
+            ),
+            (
+                "alias_symlink".to_string(),
+                MockChildRepresentation::symlink(None, Some(fio::NodeProtocolKinds::SYMLINK))
+                    .with_id(SHARED_NODE_ID),
+            ),
+            (
+                "alias_fifo".to_string(),
+                MockChildRepresentation::file(Some(mode!(IFIFO, 0o644).bits()))
+                    .with_id(SHARED_NODE_ID),
+            ),
+            (
+                "alias_reg".to_string(),
+                MockChildRepresentation::file(Some(mode!(IFREG, 0o600).bits()))
+                    .with_id(SHARED_NODE_ID),
+            ),
+            (
+                "cached_fifo".to_string(),
+                MockChildRepresentation::file(Some(mode!(IFIFO, 0o640).bits()))
+                    .with_id(SHARED_SPECIAL_NODE_ID),
+            ),
+            (
+                "alias_chr".to_string(),
+                MockChildRepresentation::file(Some(mode!(IFCHR, 0o666).bits()))
+                    .with_id(SHARED_SPECIAL_NODE_ID),
+            ),
+        ]);
+
+        MockRemoteFs { use_remote_ids: true, child_representations, ..MockRemoteFs::default() }
+            .run_test(async |current_task, _state, root| {
+                let cached = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "cached_reg".into())
+                    .expect("initial lookup failed");
+                assert_eq!(cached.entry.node.ino, SHARED_NODE_ID);
+                assert!(cached.entry.node.is_reg());
+                assert_eq!(cached.entry.node.info().mode, mode!(IFREG, 0o644));
+
+                // Looking up another entry reporting the same remote ID with a different S_IFMT
+                // must fail cleanly with EIO instead of reusing or mutating the cached node.
+                for name in ["alias_dir", "alias_symlink", "alias_fifo"] {
+                    let err = root
+                        .lookup_child(
+                            current_task,
+                            &mut LookupContext::new(SymlinkMode::NoFollow),
+                            name.into(),
+                        )
+                        .expect_err("cached node S_IFMT mismatch must fail");
+                    assert_eq!(err, errno!(EIO), "expected EIO for {name}");
+                }
+                assert_eq!(cached.entry.node.info().mode, mode!(IFREG, 0o644));
+
+                // Looking up a hard link with the same remote ID and matching S_IFMT succeeds and
+                // reuses the cached node.
+                let hard_link = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "alias_reg".into())
+                    .expect("hard link with matching S_IFMT should succeed");
+                assert!(Arc::ptr_eq(&cached.entry.node, &hard_link.entry.node));
+
+                // A cached special node (`IFIFO`) must also reject another special `S_IFMT`
+                // (`IFCHR`) sharing the same remote ID without mutating its cached mode.
+                let cached_fifo = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "cached_fifo".into())
+                    .expect("initial FIFO lookup failed");
+                assert_eq!(cached_fifo.entry.node.ino, SHARED_SPECIAL_NODE_ID);
+                assert_eq!(cached_fifo.entry.node.info().mode, mode!(IFIFO, 0o640));
+
+                let err = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "alias_chr".into())
+                    .expect_err("cached special node S_IFMT mismatch must fail");
+                assert_eq!(err, errno!(EIO));
+                assert_eq!(cached_fifo.entry.node.info().mode, mode!(IFIFO, 0o640));
+            })
+            .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_factory_rejects_mismatched_representations() {
+        let node_repr = MockChildRepresentation::node(Some(mode!(IFDIR, 0o755).bits()));
+        let dir_repr = MockChildRepresentation::dir(Some(mode!(IFDIR, 0o755).bits()));
+        let reg_file_repr = MockChildRepresentation::file(Some(mode!(IFREG, 0o644).bits()));
+        let special_file_repr = MockChildRepresentation::file(Some(mode!(IFIFO, 0o644).bits()));
+        let chr_file_repr = MockChildRepresentation::file(Some(mode!(IFCHR, 0o666).bits()));
+        let dir_mode_file_repr = MockChildRepresentation::file(Some(mode!(IFDIR, 0o755).bits()));
+        let zero_ifmt_file_repr = MockChildRepresentation::file(Some(ZERO_IFMT_MODE));
+        let invalid_ifmt_file_repr = MockChildRepresentation::file(Some(INVALID_IFMT_MODE));
+        let upper_bits_file_repr = MockChildRepresentation::file(Some(UPPER_BITS_FILE_MODE));
+        let symlink_repr =
+            MockChildRepresentation::symlink(None, Some(fio::NodeProtocolKinds::SYMLINK));
+
+        // Child creation (`mkdir`, `mknod`, `create_tmpfile`) rejects mismatched representations
+        // and malformed/mismatched `FileInfo` modes with EIO.
+        let reject_cases = vec![
+            ("mkdir_node", mode!(IFDIR, 0o755), node_repr.clone()),
+            ("mkdir_file", mode!(IFDIR, 0o755), reg_file_repr.clone()),
+            ("mkdir_symlink", mode!(IFDIR, 0o755), symlink_repr.clone()),
+            ("reg_node", mode!(IFREG, 0o644), node_repr.clone()),
+            ("reg_dir", mode!(IFREG, 0o644), dir_repr.clone()),
+            ("reg_symlink", mode!(IFREG, 0o644), symlink_repr.clone()),
+            ("reg_special", mode!(IFREG, 0o644), special_file_repr.clone()),
+            ("reg_ifdir_mode", mode!(IFREG, 0o644), dir_mode_file_repr.clone()),
+            ("reg_zero_ifmt", mode!(IFREG, 0o644), zero_ifmt_file_repr.clone()),
+            ("reg_invalid_ifmt", mode!(IFREG, 0o644), invalid_ifmt_file_repr.clone()),
+            ("reg_upper_bits", mode!(IFREG, 0o644), upper_bits_file_repr.clone()),
+            ("fifo_node", mode!(IFIFO, 0o644), node_repr.clone()),
+            ("fifo_dir", mode!(IFIFO, 0o644), dir_repr.clone()),
+            ("fifo_symlink", mode!(IFIFO, 0o644), symlink_repr.clone()),
+            ("fifo_reg_mode", mode!(IFIFO, 0o644), reg_file_repr.clone()),
+            ("fifo_chr_mode", mode!(IFIFO, 0o644), chr_file_repr),
+            ("fifo_ifdir_mode", mode!(IFIFO, 0o644), dir_mode_file_repr.clone()),
+            ("fifo_zero_ifmt", mode!(IFIFO, 0o644), zero_ifmt_file_repr.clone()),
+            ("fifo_invalid_ifmt", mode!(IFIFO, 0o644), invalid_ifmt_file_repr.clone()),
+            ("fifo_upper_bits", mode!(IFIFO, 0o644), upper_bits_file_repr.clone()),
+        ];
+        let accept_cases = vec![
+            ("reg_valid", mode!(IFREG, 0o644), reg_file_repr),
+            ("fifo_valid", mode!(IFIFO, 0o644), special_file_repr.clone()),
+        ];
+
+        let create_representations: BTreeMap<String, MockChildRepresentation> = reject_cases
+            .iter()
+            .chain(accept_cases.iter())
+            .map(|(name, _, repr)| ((*name).to_string(), repr.clone()))
+            .collect();
+        let reject_checks: Vec<(&'static str, FileMode)> =
+            reject_cases.into_iter().map(|(name, mode, _)| (name, mode)).collect();
+        let accept_checks: Vec<(&'static str, FileMode)> =
+            accept_cases.into_iter().map(|(name, mode, _)| (name, mode)).collect();
+
+        MockRemoteFs { create_representations, ..MockRemoteFs::default() }
+            .run_test(async move |current_task, state, root| {
+                for (name, create_mode) in reject_checks {
+                    let err = root
+                        .create_node(current_task, name.into(), create_mode, DeviceId::NONE)
+                        .expect_err("create_node with mismatched representation must fail");
+                    assert_eq!(err, errno!(EIO), "expected EIO for {name}");
+                }
+
+                // Matching `FileInfo` modes succeed for both regular and special node creation.
+                for (name, create_mode) in accept_checks {
+                    let node = root
+                        .create_node(current_task, name.into(), create_mode, DeviceId::NONE)
+                        .expect("create_node with matching mode should succeed");
+                    assert_eq!(
+                        node.entry.node.info().mode.fmt(),
+                        create_mode.fmt(),
+                        "unexpected S_IFMT for {name}"
+                    );
+                }
+
+                for repr in [
+                    node_repr,
+                    dir_repr,
+                    symlink_repr,
+                    special_file_repr,
+                    dir_mode_file_repr,
+                    zero_ifmt_file_repr,
+                    invalid_ifmt_file_repr,
+                    upper_bits_file_repr,
+                ] {
+                    *state.tmpfile_representation.lock() = Some(repr);
+                    let err = root
+                        .create_tmpfile(current_task, mode!(IFREG, 0o644), OpenFlags::RDWR)
+                        .expect_err("create_tmpfile with mismatched representation must fail");
+                    assert_eq!(err, errno!(EIO));
+                }
+            })
+            .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_fs_root_rejects_invalid_ifmt_mode() {
+        const VALID_ROOT_MODE: FileMode = mode!(IFDIR, 0o750);
+        let spawn_root = |root_representation: MockChildRepresentation| {
+            let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
+            let state = Arc::new(MockRemoteFs {
+                root_representation: Some(root_representation),
+                ..MockRemoteFs::default()
+            });
+            let server_task = fasync::Task::spawn(state.run(stream));
+            (client, server_task)
+        };
+
+        let mut bad_clients = Vec::new();
+        let mut servers = Vec::new();
+        for (label, repr) in [
+            ("zero_ifmt", MockChildRepresentation::dir(Some(ZERO_IFMT_MODE))),
+            ("invalid_ifmt", MockChildRepresentation::dir(Some(INVALID_IFMT_MODE))),
+            ("upper_bits", MockChildRepresentation::dir(Some(UPPER_BITS_DIR_MODE))),
+            ("dir_ifreg_mode", MockChildRepresentation::dir(Some(mode!(IFREG, 0o644).bits()))),
+            ("node_repr", MockChildRepresentation::node(Some(mode!(IFDIR, 0o755).bits()))),
+            ("file_repr", MockChildRepresentation::file(Some(mode!(IFREG, 0o644).bits()))),
+            (
+                "symlink_repr",
+                MockChildRepresentation::symlink(None, Some(fio::NodeProtocolKinds::SYMLINK)),
+            ),
+        ] {
+            let (client, server_task) = spawn_root(repr);
+            bad_clients.push((label, client));
+            servers.push(server_task);
+        }
+
+        let (valid_client, valid_server) =
+            spawn_root(MockChildRepresentation::dir(Some(VALID_ROOT_MODE.bits())));
+        let (none_client, none_server) = spawn_root(MockChildRepresentation::dir(None));
+        servers.push(valid_server);
+        servers.push(none_server);
+
+        spawn_kernel_and_run(async move |current_task| {
+            for (label, client) in bad_clients {
+                let err = RemoteFs::new_fs(
+                    current_task.kernel(),
+                    client.into_channel(),
+                    FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                    fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .expect_err("mount with invalid root representation or mode must fail");
+                assert_eq!(err, errno!(EIO), "expected EIO for root case {label}");
+            }
+
+            let valid_fs = RemoteFs::new_fs(
+                current_task.kernel(),
+                valid_client.into_channel(),
+                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("mount with valid IFDIR root mode should succeed");
+            assert_eq!(valid_fs.root().node.info().mode, VALID_ROOT_MODE);
+
+            let none_fs = RemoteFs::new_fs(
+                current_task.kernel(),
+                none_client.into_channel(),
+                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("mount with None root mode should succeed");
+            assert_eq!(none_fs.root().node.info().mode, mode!(IFDIR, 0o777));
+        })
+        .await;
+
+        for server_task in servers {
+            server_task.await;
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_new_remote_file_rejects_invalid_ifmt() {
+        let spawn_mock = |is_dir: bool,
+                          mode: Option<u32>,
+                          protocols: Option<fio::NodeProtocolKinds>| {
+            let (client, server) = zx::Channel::create();
+            let server_thread = std::thread::spawn(move || {
+                let mut executor = fasync::LocalExecutor::default();
+                executor.run_singlethreaded(async move {
+                    if is_dir {
+                        let mut stream =
+                            ServerEnd::<fio::DirectoryMarker>::new(server).into_stream();
+                        let mut sub_tasks = Vec::new();
+                        while let Some(Ok(request)) = stream.next().await {
+                            match request {
+                                fio::DirectoryRequest::Query { responder } => {
+                                    responder
+                                        .send(fio::DirectoryMarker::PROTOCOL_NAME.as_bytes())
+                                        .unwrap();
+                                }
+                                fio::DirectoryRequest::GetAttributes { responder, .. } => {
+                                    let mutable =
+                                        fio::MutableNodeAttributes { mode, ..Default::default() };
+                                    let immutable = fio::ImmutableNodeAttributes {
+                                        id: Some(11),
+                                        link_count: Some(1),
+                                        protocols,
+                                        ..Default::default()
+                                    };
+                                    responder.send(Ok((&mutable, &immutable))).unwrap();
+                                }
+                                fio::DirectoryRequest::Clone { request, .. } => {
+                                    sub_tasks.push(fasync::Task::local(async move {
+                                        let mut stream = ServerEnd::<fio::DirectoryMarker>::new(
+                                            request.into_channel(),
+                                        )
+                                        .into_stream();
+                                        while let Some(Ok(request)) = stream.next().await {
+                                            if let fio::DirectoryRequest::Close { responder } =
+                                                request
+                                            {
+                                                responder.send(Ok(())).unwrap();
+                                                break;
+                                            }
+                                        }
+                                    }));
+                                }
+                                fio::DirectoryRequest::Close { responder } => {
+                                    responder.send(Ok(())).unwrap();
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        for sub_task in sub_tasks {
+                            sub_task.await;
+                        }
+                    } else {
+                        let mut stream = ServerEnd::<fio::FileMarker>::new(server).into_stream();
+                        while let Some(Ok(request)) = stream.next().await {
+                            match request {
+                                fio::FileRequest::Query { responder } => {
+                                    responder
+                                        .send(fio::FileMarker::PROTOCOL_NAME.as_bytes())
+                                        .unwrap();
+                                }
+                                fio::FileRequest::Describe { responder } => {
+                                    responder.send(fio::FileInfo::default()).unwrap();
+                                }
+                                fio::FileRequest::GetAttributes { responder, .. } => {
+                                    let mutable =
+                                        fio::MutableNodeAttributes { mode, ..Default::default() };
+                                    let immutable = fio::ImmutableNodeAttributes {
+                                        id: Some(10),
+                                        link_count: Some(1),
+                                        protocols,
+                                        ..Default::default()
+                                    };
+                                    responder.send(Ok((&mutable, &immutable))).unwrap();
+                                }
+                                fio::FileRequest::Close { responder } => {
+                                    responder.send(Ok(())).unwrap();
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            });
+            (client, server_thread)
+        };
+
+        spawn_kernel_and_run(async move |current_task| {
+            // Reject invalid S_IFMT, upper mode bits, mismatched POSIX file types, and conflicting
+            // protocols on both file and directory channels.
+            for (is_dir, mode, protocols) in [
+                (false, Some(ZERO_IFMT_MODE), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(INVALID_IFMT_MODE), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(UPPER_BITS_FILE_MODE), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(mode!(IFDIR, 0o755).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(mode!(IFLNK, 0o777).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(mode!(IFCHR, 0o666).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(mode!(IFBLK, 0o660).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(mode!(IFIFO, 0o644).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (false, Some(mode!(IFSOCK, 0o755).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (false, None, Some(fio::NodeProtocolKinds::SYMLINK)),
+                (false, None, Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (false, Some(mode!(IFREG, 0o644).bits()), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (
+                    false,
+                    Some(mode!(IFREG, 0o644).bits()),
+                    Some(fio::NodeProtocolKinds::FILE | fio::NodeProtocolKinds::DIRECTORY),
+                ),
+                (
+                    false,
+                    Some(mode!(IFREG, 0o644).bits()),
+                    Some(fio::NodeProtocolKinds::FILE | fio::NodeProtocolKinds::SYMLINK),
+                ),
+                (false, Some(mode!(IFREG, 0o644).bits()), Some(fio::NodeProtocolKinds::empty())),
+                (true, Some(ZERO_IFMT_MODE), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, Some(INVALID_IFMT_MODE), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, Some(UPPER_BITS_DIR_MODE), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, Some(mode!(IFREG, 0o644).bits()), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, Some(mode!(IFLNK, 0o777).bits()), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, Some(mode!(IFIFO, 0o644).bits()), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, Some(mode!(IFCHR, 0o666).bits()), Some(fio::NodeProtocolKinds::DIRECTORY)),
+                (true, None, Some(fio::NodeProtocolKinds::FILE)),
+                (true, None, Some(fio::NodeProtocolKinds::SYMLINK)),
+                (true, Some(mode!(IFDIR, 0o755).bits()), Some(fio::NodeProtocolKinds::FILE)),
+                (
+                    true,
+                    Some(mode!(IFDIR, 0o755).bits()),
+                    Some(fio::NodeProtocolKinds::DIRECTORY | fio::NodeProtocolKinds::FILE),
+                ),
+                (
+                    true,
+                    Some(mode!(IFDIR, 0o755).bits()),
+                    Some(fio::NodeProtocolKinds::DIRECTORY | fio::NodeProtocolKinds::SYMLINK),
+                ),
+                (true, Some(mode!(IFDIR, 0o755).bits()), Some(fio::NodeProtocolKinds::empty())),
+            ] {
+                let (client, server_thread) = spawn_mock(is_dir, mode, protocols);
+                let err = new_remote_file(current_task, client.into(), OpenFlags::RDONLY)
+                    .expect_err("new_remote_file with invalid mode or protocols must fail");
+                assert_eq!(
+                    err,
+                    errno!(EIO),
+                    "expected EIO for is_dir={is_dir} mode={mode:?} protocols={protocols:?}"
+                );
+                server_thread.join().expect("mock server thread panicked");
+            }
+
+            // Valid modes and `None` mode/protocols succeed on both file and directory channels.
+            for (is_dir, mode, protocols, expected_mode) in [
+                (false, None, Some(fio::NodeProtocolKinds::FILE), mode!(IFREG, 0o444)),
+                (false, None, None, mode!(IFREG, 0o444)),
+                (
+                    false,
+                    Some(mode!(IFREG, 0o644).bits()),
+                    Some(fio::NodeProtocolKinds::FILE),
+                    mode!(IFREG, 0o644),
+                ),
+                (true, None, Some(fio::NodeProtocolKinds::DIRECTORY), mode!(IFDIR, 0o555)),
+                (true, None, None, mode!(IFDIR, 0o555)),
+                (
+                    true,
+                    Some(mode!(IFDIR, 0o755).bits()),
+                    Some(fio::NodeProtocolKinds::DIRECTORY),
+                    mode!(IFDIR, 0o755),
+                ),
+            ] {
+                let (client, server_thread) = spawn_mock(is_dir, mode, protocols);
+                let file = new_remote_file(current_task, client.into(), OpenFlags::RDONLY)
+                    .expect("new_remote_file with valid attributes should succeed");
+                assert_eq!(file.node().is_dir(), is_dir);
+                assert_eq!(file.node().is_reg(), !is_dir);
+                assert_eq!(file.node().info().mode, expected_mode);
+                drop(file);
+                current_task.trigger_delayed_releaser();
+                server_thread.join().expect("mock server thread panicked");
+            }
+        })
+        .await;
     }
 }

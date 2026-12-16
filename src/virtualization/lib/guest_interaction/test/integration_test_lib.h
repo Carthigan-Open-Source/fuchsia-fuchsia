@@ -6,6 +6,7 @@
 #define SRC_VIRTUALIZATION_LIB_GUEST_INTERACTION_TEST_INTEGRATION_TEST_LIB_H_
 
 #include <fidl/fuchsia.virtualization/cpp/fidl.h>
+#include <lib/zx/socket.h>
 
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "src/virtualization/tests/lib/fake_netstack.h"
@@ -29,12 +30,12 @@ class GuestInteractionTest : public gtest::RealLoopFixture {
   void SetUp() override;
   void TearDown() override;
 
-  void GetHostVsockEndpoint(fidl::ServerEnd<fuchsia_virtualization::HostVsockEndpoint> endpoint);
+  zx::socket TakeVsockSocket() { return std::move(vsock_socket_); }
 
  private:
   std::optional<component_testing::RealmRoot> realm_root_;
   fidl::SyncClient<fuchsia_virtualization::DebianGuestManager> guest_manager_;
-  fidl::SyncClient<fuchsia_virtualization::Guest> guest_;
+  zx::socket vsock_socket_;
   FakeNetstack fake_netstack_;
 };
 

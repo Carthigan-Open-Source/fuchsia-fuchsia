@@ -370,6 +370,8 @@ unsafe extern "C" {
         policy_size: u32,
     ) -> zx_status_t;
 
+    pub fn zx_job_suspend(handle: zx_handle_t, token: *mut zx_handle_t) -> zx_status_t;
+
     pub fn zx_ktrace_control(
         handle: zx_handle_t,
         action: u32,

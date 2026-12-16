@@ -1,0 +1,84 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "vendor-helper-intel",
+    testonly = True,
+    srcs = ["vendor_helper_intel.cc"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/graphics/drivers/msd-intel-gen/include",
+        "//src/graphics/magma/tests/integration:vendor_helper_interface",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vendor-helper-intel_packaged_bin",
+    testonly = True,
+    binary = ":vendor-helper-intel",
+    binary_name = "vendor-helper-intel",
+)
+
+fx_component_manifest(
+    name = "vendor-helper_manifest",
+    testonly = True,
+    component_name = "vendor-helper",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/vendor-helper.cml",
+)
+
+fx_component(
+    name = "vendor-helper",
+    testonly = True,
+    compiled_manifest = ":vendor-helper_manifest",
+    deps = [":vendor-helper-intel_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "test-component_manifest",
+    testonly = True,
+    component_name = "magma-conformance-tests",
+    includes = ["//src/graphics/magma/tests/integration:meta/magma_conformance_tests.shard"],
+    manifest = "meta/magma-conformance-tests-intel.cml",
+)
+
+fx_test_component(
+    name = "test-component",
+    compiled_manifest = ":test-component_manifest",
+    test_type = "system",
+)
+
+fx_package(
+    name = "magma-conformance-tests-intel",
+    testonly = True,
+    components = [":vendor-helper"],
+    subpackages = ["//src/graphics/magma/tests/integration:magma-conformance-tests-child"],
+    test_components = [":test-component"],
+)
+
+fx_test(
+    name = "magma-conformance-tests-intel_test",
+    # Mirrors `magma_intel_gpu_envs` in //src/graphics/lib/magma/gnbuild/magma.gni.
+    environments = ["//build/testing/environments:nuc11_env"],
+    max_log_severity = "ERROR",
+    package = ":magma-conformance-tests-intel",
+)

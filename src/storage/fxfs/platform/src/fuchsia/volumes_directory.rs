@@ -9,7 +9,7 @@ use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::fxblob::BlobDirectory;
 use crate::fuchsia::memory_pressure::{MemoryPressureLevel, MemoryPressureMonitor};
 use crate::fuchsia::profile::new_profile_state;
-use crate::fuchsia::remote_volume::UnmountFn;
+use crate::fuchsia::remote_volume::{REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION, UnmountFn};
 use crate::fuchsia::volume::{FxVolume, FxVolumeAndRoot, MemoryPressureConfig, RootDir};
 use crate::fuchsia::{FxRemoteVolume, RemoteCrypt};
 use anyhow::{Context, Error, anyhow, ensure};
@@ -311,10 +311,21 @@ impl MountedVolumesGuard<'_> {
         // mutable layer concurrently with or after the flush.
         self.volumes_directory.root_volume.filesystem().graveyard().flush().await;
 
-        // The remote volume client only receives the immutable persistent layer files via
-        // `get_layer_set()`, not the in-memory mutable layer. Flush the store first so that any
-        // mutations in the mutable layer (e.g. from journal replay on unlock or graveyard reaping)
-        // are written to a persistent layer.
+        // If the volume still contains records older than `REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION`,
+        // upgrade it with a major compaction so any `legacy_allocated_size` fields are split out into
+        // `ObjectKey::allocated_size` before mounting as a remote volume.
+        if !store.filesystem().options().read_only
+            && store.tree().get_earliest_version() < REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION
+        {
+            store
+                .flush_with_reason(FlushReason::UpgradeVersion)
+                .await
+                .context("failed to upgrade volume before remote mount")?;
+        }
+        // Always flush the in-memory mutable layer (since the client only receives persistent layer
+        // files). A concurrent background `UpgradeVersion` flush spawned by `RootVolume::volume()`
+        // can finish before the check above while graveyard reaping wrote into the new mutable
+        // layer, so this cannot be an `else`.
         store
             .flush_with_reason(FlushReason::Journal(ForceMajor::False))
             .await
@@ -322,7 +333,6 @@ impl MountedVolumesGuard<'_> {
         assert_eq!(store.tree().mutable_layer().len(), 0, "Mutable layer should be empty");
 
         let guid = store.guid();
-        let root_dir_id = store.root_directory_object_id();
         let sequence = next_mount_sequence();
         let fs_id = zx::Event::create().koid()?.raw_koid();
 
@@ -358,8 +368,14 @@ impl MountedVolumesGuard<'_> {
             self.volumes_directory.memory_pressure_config,
             Some(unmount_fn),
         )?;
-        let initial_layers = match remote_vol.get_layer_set() {
-            Ok(layers) => layers,
+        let (info, initial_layers) = match async {
+            let info = remote_vol.volume_info()?;
+            let initial_layers = remote_vol.get_layer_set().await?;
+            Ok::<_, Error>((info, initial_layers))
+        }
+        .await
+        {
+            Ok(res) => res,
             Err(e) => {
                 remote_vol.terminate().await;
                 return Err(e);
@@ -376,11 +392,6 @@ impl MountedVolumesGuard<'_> {
             MountedVolumeKind::Remote(remote_vol.clone()),
         );
         remote_vol.serve(server_end.into_stream());
-        let info = ffxfs::VolumeInfo {
-            store_object_id,
-            root_directory_object_id: root_dir_id,
-            block_size: store.filesystem().block_size().get(),
-        };
 
         Ok((info, initial_layers, guid))
     }
@@ -1779,6 +1790,8 @@ mod tests {
     use crate::fuchsia::driver_pager::TestVmoDriverPager;
     use crate::fuchsia::fxblob::testing::new_blob_fixture;
     use crate::fuchsia::memory_pressure::MemoryPressureLevel;
+    use crate::fuchsia::remote_volume::DEFAULT_FIFO_CAPACITY_SLOTS;
+    use crate::fuchsia::remote_volume::tests::RemoteVolumeClient;
     use crate::fuchsia::testing::{
         self, TestFixture, close_file_checked, open_dir_checked, open_file_checked,
     };
@@ -1798,13 +1811,13 @@ mod tests {
     use fuchsia_async::{TimeoutExt, unblock};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
     use fuchsia_fs::file;
-    use futures::future::join_all;
-    use futures::{TryStreamExt, join};
+    use futures::future::{FusedFuture, join_all};
+    use futures::{FutureExt, TryStreamExt, join};
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{
         FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem,
     };
-    use fxfs::fsck::{FsckOptions, fsck, fsck_volume_with_options, fsck_with_options};
+    use fxfs::fsck::{FsckOptions, fsck, fsck_volume, fsck_volume_with_options, fsck_with_options};
     use fxfs::lock_keys;
     use fxfs::object_handle::{INVALID_OBJECT_ID, ObjectHandle};
     use fxfs::object_store::allocator::Allocator;
@@ -1813,17 +1826,19 @@ mod tests {
     use fxfs::object_store::volume::root_volume;
     use fxfs::object_store::{
         AttributeId, AttributeKey, BytesAndNodes, NewChildStoreOptions, ObjectDescriptor,
-        ObjectKey, ObjectStore, ObjectValue,
+        ObjectKey, ObjectStore, ObjectValue, StoreOptions,
     };
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use refaults_vmo::PageFaultCounter;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Weak};
+    use std::task::Poll;
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use storage_units::{BlockSize, page_size};
+    use transaction_fifo::{FIFO_CLOSED_SIGNAL, FifoError};
     use vfs::execution_scope::ExecutionScope;
     use vfs::temp_clone::TempClonable;
     use zx::Status;
@@ -4595,10 +4610,17 @@ mod tests {
 
         let (remote_proxy, remote_server_end) =
             fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
-        volumes_directory
+        let (volume_info, _initial_layers, _guid) = volumes_directory
             .mount_remote_volume("query_fs_vol", None, remote_server_end)
             .await
             .expect("mount_remote_volume failed");
+        let reserved_fifo_credits = transaction_fifo::FifoWriter::<()>::new(
+            volume_info.fifo,
+            volume_info.fifo_capacity_slots,
+        )
+        .expect("FifoWriter::new failed")
+        .available_metadata_space();
+        assert!(reserved_fifo_credits > 0);
 
         let remote_info = remote_proxy
             .query_filesystem()
@@ -4621,14 +4643,23 @@ mod tests {
         assert!(close_res.is_ok());
 
         // Remount locally and verify the remote query matches what local
-        // `fuchsia.io/Node.QueryFilesystem` reports (modulo the per-mount `fs_id`).
+        // `fuchsia.io/Node.QueryFilesystem` reports, modulo the per-mount `fs_id` and the
+        // per-store FIFO metadata credit reservation held while remotely mounted (and released
+        // on `Close()`).
         let local_vol = volumes_directory
             .mount_volume("query_fs_vol", None, false)
             .await
             .expect("mount_volume failed");
         let local_info = local_vol.volume().filesystem_info_for_volume();
         assert_ne!(remote_info.fs_id, local_info.fs_id);
-        assert_eq!(remote_info, fio::FilesystemInfo { fs_id: remote_info.fs_id, ..local_info });
+        assert_eq!(
+            remote_info,
+            fio::FilesystemInfo {
+                fs_id: remote_info.fs_id,
+                used_bytes: local_info.used_bytes + reserved_fifo_credits,
+                ..local_info
+            }
+        );
 
         volumes_directory.terminate().await;
         filesystem.close().await.expect("close failed");
@@ -4828,7 +4859,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_mount_remote_volume_encrypted_lifecycle() {
-        use fxfs_insecure_crypto::new_insecure_crypt;
         let (filesystem, volumes_directory) = test_setup().await;
         let crypt = Arc::new(new_insecure_crypt());
 
@@ -4978,6 +5008,7 @@ mod tests {
                 unsafe {
                     VmoLayerObject::new(
                         layer_file.vmo,
+                        layer_file.lease,
                         layer_file.object_id,
                         filesystem.block_size(),
                     )
@@ -5091,6 +5122,7 @@ mod tests {
                 unsafe {
                     VmoLayerObject::new(
                         layer_file.vmo,
+                        layer_file.lease,
                         layer_file.object_id,
                         filesystem.block_size(),
                     )
@@ -5120,7 +5152,7 @@ mod tests {
     async fn test_remote_volume_unmount_under_critical_memory_pressure_does_not_deadlock() {
         use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
 
-        let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+        let device = DeviceHolder::new(FakeDevice::new(65536, 512));
         let filesystem = FxFilesystemBuilder::new()
             .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)
@@ -5228,7 +5260,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_mount_remote_volume_uses_standalone_remote_mount() {
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
         let crypt = Arc::new(new_insecure_crypt());
 
         let store_id = {
@@ -5286,9 +5318,108 @@ mod tests {
         filesystem.close().await.expect("close failed");
     }
 
+    async fn create_and_unmount_volume(
+        volumes_directory: &Arc<VolumesDirectory>,
+        name: &str,
+        crypt: Option<Arc<dyn Crypt>>,
+        options: CreateOptions,
+    ) -> u64 {
+        let vol =
+            volumes_directory.create_and_mount_volume(name, crypt, false, options).await.unwrap();
+        let store_id = vol.volume().store().store_object_id();
+        volumes_directory.lock().await.unmount(store_id).await.unwrap();
+        store_id
+    }
+
+    async fn mount_encrypted_remote_client(
+        volumes_directory: &Arc<VolumesDirectory>,
+        name: &str,
+        crypt: &Arc<dyn Crypt>,
+    ) -> RemoteVolumeClient {
+        let (proxy, server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (info, _layers, _guid) =
+            volumes_directory.mount_remote_volume(name, Some(crypt.clone()), server).await.unwrap();
+        RemoteVolumeClient::from_volume_info(proxy, info)
+    }
+
+    #[fuchsia::test]
+    async fn test_mount_remote_volume_populates_volume_info_for_all_modes() {
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+
+        // 1. Unencrypted volume.
+        let unenc_store = volumes_directory
+            .root_volume
+            .new_volume("unenc_vol", NewChildStoreOptions::default())
+            .await
+            .unwrap();
+        let unenc_base = unenc_store.last_object_id();
+        let (unenc_proxy, unenc_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (unenc_info, _layers, _guid) = volumes_directory
+            .mount_remote_volume("unenc_vol", None, unenc_server)
+            .await
+            .expect("mount unenc_vol");
+        assert_eq!(unenc_info.store_object_id, unenc_store.store_object_id());
+        assert_eq!(unenc_info.root_directory_object_id, unenc_store.root_directory_object_id());
+        assert_eq!(
+            unenc_info.graveyard_directory_object_id,
+            unenc_store.graveyard_directory_object_id()
+        );
+        assert_eq!(unenc_info.fifo_capacity_slots, DEFAULT_FIFO_CAPACITY_SLOTS);
+        assert!(!unenc_info.fifo.basic_info().unwrap().rights.contains(zx::Rights::SET_PROPERTY));
+        let unenc_client = RemoteVolumeClient::from_volume_info(unenc_proxy, unenc_info);
+        assert_eq!(
+            unenc_client.alloc_object_ids(2).await.unwrap(),
+            vec![unenc_base + 1, unenc_base + 2]
+        );
+        unenc_client.proxy.close().await.unwrap().unwrap();
+
+        // 2. Encrypted volume.
+        create_and_unmount_volume(
+            &volumes_directory,
+            "enc_vol",
+            Some(crypt.clone()),
+            CreateOptions::default(),
+        )
+        .await;
+        let enc_client = mount_encrypted_remote_client(&volumes_directory, "enc_vol", &crypt).await;
+        assert!(
+            !enc_client.fifo_vmo.basic_info().unwrap().rights.contains(zx::Rights::SET_PROPERTY)
+        );
+        let enc_ids = enc_client.alloc_object_ids(2).await.unwrap();
+        assert_eq!(enc_ids.len(), 2);
+        assert_ne!(enc_ids[0], enc_ids[1]);
+        assert!(enc_ids.iter().all(|&id| id != INVALID_OBJECT_ID));
+        enc_client.proxy.close().await.unwrap().unwrap();
+
+        // 3. Low32Bit volume.
+        create_and_unmount_volume(
+            &volumes_directory,
+            "low32_vol",
+            None,
+            CreateOptions { restrict_inode_ids_to_32_bit: Some(true), ..Default::default() },
+        )
+        .await;
+        let (low32_proxy, low32_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (low32_info, _layers, _guid) = volumes_directory
+            .mount_remote_volume("low32_vol", None, low32_server)
+            .await
+            .expect("mount low32_vol");
+        assert!(!low32_info.fifo.basic_info().unwrap().rights.contains(zx::Rights::SET_PROPERTY));
+        let low32_client = RemoteVolumeClient::from_volume_info(low32_proxy, low32_info);
+        let low32_ids = low32_client.alloc_object_ids(2).await.unwrap();
+        assert_eq!(low32_ids.len(), 2);
+        assert_ne!(low32_ids[0], low32_ids[1]);
+        assert!(low32_ids.iter().all(|&id| id != INVALID_OBJECT_ID && id <= u32::MAX as u64));
+        low32_client.proxy.close().await.unwrap().unwrap();
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.unwrap();
+    }
+
     #[fuchsia::test]
     async fn test_remote_volume_profiles_and_install_collision() {
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
 
         let local_vol = volumes_directory
             .create_and_mount_volume("local_vol", None, false, CreateOptions::default())
@@ -5352,7 +5483,7 @@ mod tests {
     async fn test_critical_pressure_flush_racing_sibling_encrypted_unmount() {
         use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
 
-        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let device = DeviceHolder::new(FakeDevice::new(65536, 512));
         let filesystem = FxFilesystemBuilder::new()
             .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)
@@ -5608,10 +5739,17 @@ mod tests {
         volumes_directory.terminate().await;
         filesystem.close().await.unwrap();
     }
+    fn assert_volume_info_metadata_eq(lhs: &ffxfs::VolumeInfo, rhs: &ffxfs::VolumeInfo) {
+        assert_eq!(lhs.store_object_id, rhs.store_object_id);
+        assert_eq!(lhs.root_directory_object_id, rhs.root_directory_object_id);
+        assert_eq!(lhs.graveyard_directory_object_id, rhs.graveyard_directory_object_id);
+        assert_eq!(lhs.block_size, rhs.block_size);
+        assert_eq!(lhs.fifo_capacity_slots, rhs.fifo_capacity_slots);
+    }
 
     #[fuchsia::test]
     async fn test_create_and_mount_remote_volume_unencrypted_and_remount() {
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
 
         let (remote_proxy, remote_server_end) =
             fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
@@ -5654,7 +5792,7 @@ mod tests {
             .mount_remote_volume("create_remote_vol", None, remote_server_end2)
             .await
             .expect("mount_remote_volume failed");
-        assert_eq!(info2, info);
+        assert_volume_info_metadata_eq(&info2, &info);
         assert_eq!(guid2, guid);
 
         let close_res = remote_proxy2.close().await.expect("close FIDL failed");
@@ -5666,7 +5804,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_create_and_mount_remote_volume_encrypted() {
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
         let crypt = Arc::new(new_insecure_crypt());
 
         let (remote_proxy, remote_server_end) =
@@ -5699,7 +5837,7 @@ mod tests {
             .mount_remote_volume("enc_create_remote", Some(crypt), remote_server_end2)
             .await
             .expect("mount_remote_volume failed");
-        assert_eq!(info2, info);
+        assert_volume_info_metadata_eq(&info2, &info);
         assert_eq!(guid2, guid);
         assert!(store.is_unlocked());
 
@@ -5713,7 +5851,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_create_and_mount_remote_volume_options() {
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
         let expected_guid = [0x42u8; 16];
 
         let (remote_proxy, remote_server_end) =
@@ -5776,7 +5914,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_mount_remote_volume_rejects_as_blob() {
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
 
         let (remote_proxy, remote_server_end) =
             fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
@@ -6054,5 +6192,138 @@ mod tests {
         .await
         .expect("expected fsck to pass after handle_check repair");
         writable_fs.close().await.expect("close writable_fs failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_remote_volume_teardown_drains_fifo_and_awaits_inflight_rpc() {
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
+        let store_id = create_and_unmount_volume(
+            &volumes_directory,
+            "teardown_vol",
+            Some(crypt.clone()),
+            CreateOptions::default(),
+        )
+        .await;
+
+        let mut expected_ids = Vec::new();
+
+        // 1. Channel EOF (dropping proxy without `Close()`) drains pending FIFO, signals closed,
+        // and unmounts cleanly.
+        {
+            let remote =
+                mount_encrypted_remote_client(&volumes_directory, "teardown_vol", &crypt).await;
+            let file_id = remote.alloc_object_id().await;
+            let tx = remote.make_create_encrypted_file_tx(crypt.as_ref(), file_id, "eof_f").await;
+            remote.write_tx(&tx).unwrap();
+            let RemoteVolumeClient { proxy, fifo_vmo, writer, .. } = remote;
+            drop(proxy);
+            fasync::OnSignals::new(&fifo_vmo, FIFO_CLOSED_SIGNAL).await.unwrap();
+            assert_eq!(writer.lock().write_transaction(&tx.into()), Err(FifoError::BadState));
+            while volumes_directory.lock().await.has_mount(store_id) {
+                fasync::Timer::new(Duration::from_millis(5)).await;
+            }
+            expected_ids.push(file_id);
+        }
+
+        // 2. `unmount(store_id)` (with pipelined `Close()`) and `terminate()` both await an
+        // in-flight `GetBackingMemory`, drain subsequent queued FIFO entries before `lock_mount`,
+        // and signal `FIFO_CLOSED_SIGNAL`.
+        for (is_terminate, name_a, name_b) in
+            [(false, "file_a", "file_b"), (true, "file_c", "file_d")]
+        {
+            let remote =
+                mount_encrypted_remote_client(&volumes_directory, "teardown_vol", &crypt).await;
+            let (file_a, file_b) = (remote.alloc_object_id().await, remote.alloc_object_id().await);
+
+            let remote_vol = {
+                let mounted = volumes_directory.mounted_volumes.lock();
+                match &mounted.get(&store_id).expect("volume not mounted").kind {
+                    super::MountedVolumeKind::Remote(remote) => remote.clone(),
+                    super::MountedVolumeKind::Local(_) => panic!("expected remote volume mount"),
+                }
+            };
+
+            // Create and sync `file_a` first so it exists in the store, then hold a node-cache
+            // `Placeholder` on `file_a` so `GetBackingMemory(file_a)` blocks in-flight inside
+            // `request_scope`.
+            let tx_a = remote.make_create_encrypted_file_tx(crypt.as_ref(), file_a, name_a).await;
+            remote.write_tx(&tx_a).unwrap();
+            remote.proxy.sync(file_a).await.unwrap().unwrap();
+
+            let pin_a = remote_vol.pin_object_for_test(file_a).await;
+
+            let mut get_vmo_fut = remote
+                .proxy
+                .get_backing_memory(file_a, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .fuse();
+            while !remote_vol.has_placeholder_waiter_for_test(file_a) {
+                if let Poll::Ready(early) = futures::poll!(&mut get_vmo_fut) {
+                    panic!("GetBackingMemory({name_a}) completed early while pinned: {early:?}");
+                }
+                fasync::Timer::new(Duration::from_millis(1)).await;
+            }
+            assert!(futures::poll!(&mut get_vmo_fut).is_pending());
+
+            let tx_b = remote.make_create_encrypted_file_tx(crypt.as_ref(), file_b, name_b).await;
+            remote.write_tx(&tx_b).unwrap();
+
+            let mut close_fut = (!is_terminate).then(|| remote.proxy.close().fuse());
+            for _ in 0..5 {
+                if let Some(cf) = close_fut.as_mut()
+                    && !cf.is_terminated()
+                {
+                    let _ = futures::poll!(cf);
+                }
+                fasync::Timer::new(Duration::from_millis(2)).await;
+            }
+
+            let vd_clone = volumes_directory.clone();
+            let mut teardown_fut = Box::pin(async move {
+                if is_terminate {
+                    vd_clone.terminate().await;
+                } else {
+                    vd_clone.lock().await.unmount(store_id).await.expect("unmount failed");
+                }
+            });
+            assert!(futures::poll!(&mut teardown_fut).is_pending());
+
+            drop(pin_a);
+            let vmo_a = get_vmo_fut
+                .await
+                .expect("in-flight GetBackingMemory must not be aborted")
+                .expect("GetBackingMemory failed");
+            drop(vmo_a);
+
+            teardown_fut.await;
+            if let Some(cf) = close_fut {
+                let _ = cf.await;
+            }
+            remote.wait_for_closed_signal().await;
+            expected_ids.extend([file_a, file_b]);
+        }
+
+        drop(volumes_directory);
+        filesystem.close().await.unwrap();
+        let device = filesystem.take_device().await;
+        device.reopen(false);
+        let filesystem = FxFilesystemBuilder::new().open(device).await.unwrap();
+        let root_vol = root_volume(filesystem.clone()).await.unwrap();
+        let store = root_vol
+            .volume(
+                "teardown_vol",
+                StoreOptions { crypt: Some(crypt.clone()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        for &oid in &expected_ids {
+            assert!(
+                store.tree().find(&ObjectKey::object(oid)).await.unwrap().is_some(),
+                "file {oid} must survive teardown"
+            );
+        }
+        fsck(filesystem.clone()).await.expect("fsck failed");
+        fsck_volume(&filesystem, store_id, Some(crypt)).await.expect("fsck_volume failed");
+        filesystem.close().await.unwrap();
     }
 }

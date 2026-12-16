@@ -15,9 +15,9 @@ Public headers expose these functions and types in `namespace zxdump_collector`:
   archive in a single pass and streams level-1 zstd compressed bytes into a
   `zx::socket`.
 - `ClassifyAspaces`, `IsSharedChildMapping`, `ExtractRestrictedStateAddrs`,
-  `GetStackPointer`, `IsRelroMapping`, `ShouldDumpWritableMapping`,
-  `FindSharedOwner` (`zxdump_collector.h`): Pure helpers that classify shared
-  address spaces and filter memory segments.
+  `GetStackPointer`, `IsRelroMapping`, `HasMatchingLoadMappings`,
+  `ShouldDumpWritableMapping`, `FindSharedOwner` (`zxdump_collector.h`): Pure
+  helpers that classify shared address spaces and filter memory segments.
 - `ZxdumpSuspender` (`zxdump_suspender.h`): Suspends a single process or all
   direct processes of a job using raw `zx::suspend_token` handles, waits for
   threads to become quiescent, and releases tokens in priority order

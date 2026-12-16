@@ -187,6 +187,32 @@ static_assert(std::is_standard_layout_v<::test_anonymous::wire::SomeProtocolSome
 static_assert(offsetof(::test_anonymous::wire::SomeProtocolSomeMethodResponse, bits_member) == 0);
 static_assert(sizeof(::test_anonymous::wire::SomeProtocolSomeMethodResponse) == ::fidl::TypeTraits<::test_anonymous::wire::SomeProtocolSomeMethodResponse>::kPrimarySize);
 
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_anonymous::wire::StructWithOptionalInlineUnion* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (kIsMemcpyCompatible) {
+    memcpy(position.As<void>(), value, sizeof(::test_anonymous::wire::StructWithOptionalInlineUnion));
+  } else {
+    internal::WireCodingTraits<::fidl::WireOptional<::test_anonymous::wire::OptUnion>, fidl::internal::WireCodingConstraintUnion<true>, IsRecursive>::Encode(encoder, &value->opt_union, position + 0, recursion_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (!Base::are_members_memcpy_compatible) {
+    internal::WireCodingTraits<::fidl::WireOptional<::test_anonymous::wire::OptUnion>, fidl::internal::WireCodingConstraintUnion<true>, IsRecursive>::Decode(
+        decoder, position + 0, recursion_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_anonymous::wire::StructWithOptionalInlineUnion>);
+static_assert(offsetof(::test_anonymous::wire::StructWithOptionalInlineUnion, opt_union) == 0);
+static_assert(sizeof(::test_anonymous::wire::StructWithOptionalInlineUnion) == ::fidl::TypeTraits<::test_anonymous::wire::StructWithOptionalInlineUnion>::kPrimarySize);
+
 ::test_anonymous::wire::Expression::Expression() : ordinal_(::test_anonymous::wire::Expression::Ordinal::Invalid), envelope_{} {}
 auto ::test_anonymous::wire::Expression::Which() const -> ::test_anonymous::wire::Expression::Tag {
   ZX_ASSERT(!has_invalid_tag());
@@ -648,6 +674,408 @@ template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeP
 template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSomeMethodResult, ::fidl::internal::WireCodingConstraintUnion<false>, false>;
 template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSomeMethodResult, ::fidl::internal::WireCodingConstraintUnion<true>, true>;
 template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolSomeMethodResult, ::fidl::internal::WireCodingConstraintUnion<true>, false>;
+
+::test_anonymous::wire::InnerChoice::InnerChoice() : ordinal_(::test_anonymous::wire::InnerChoice::Ordinal::Invalid), envelope_{} {}
+auto ::test_anonymous::wire::InnerChoice::Which() const -> ::test_anonymous::wire::InnerChoice::Tag {
+  ZX_ASSERT(!has_invalid_tag());
+  switch (ordinal_) {
+    case ::test_anonymous::wire::InnerChoice::Ordinal::kLeaf:
+      return static_cast<::test_anonymous::wire::InnerChoice::Tag>(ordinal_);
+    default:
+      return ::test_anonymous::wire::InnerChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+}
+
+void ::test_anonymous::wire::InnerChoice::SizeAndOffsetAssertionHelper() {
+  static_assert(sizeof(InnerChoice) == sizeof(fidl_union_t));
+  static_assert(offsetof(InnerChoice, ordinal_) == offsetof(fidl_union_t, tag));
+  static_assert(offsetof(InnerChoice, envelope_) == offsetof(fidl_union_t, envelope));
+}
+
+bool test_anonymous::wire::InnerChoice::has_invalid_tag() const { return ordinal_ == ::test_anonymous::wire::InnerChoice::Ordinal::Invalid; }
+
+bool test_anonymous::wire::InnerChoice::is_leaf() const { return ordinal_ == ::test_anonymous::wire::InnerChoice::Ordinal::kLeaf; }
+::test_anonymous::wire::InnerChoice test_anonymous::wire::InnerChoice::WithLeaf(::fidl::ObjectView<::test_anonymous::wire::LeafTable> val) {
+  InnerChoice result;
+  result.ordinal_ = ::test_anonymous::wire::InnerChoice::Ordinal::kLeaf;
+  result.envelope_.As<::test_anonymous::wire::LeafTable>().set_data(std::move(val));
+  return result;
+}
+
+::test_anonymous::wire::LeafTable& test_anonymous::wire::InnerChoice::leaf() {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::InnerChoice::Ordinal::kLeaf);
+  return envelope_.As<::test_anonymous::wire::LeafTable>().get_data();
+}
+const ::test_anonymous::wire::LeafTable& test_anonymous::wire::InnerChoice::leaf() const {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::InnerChoice::Ordinal::kLeaf);
+  return envelope_.As<::test_anonymous::wire::LeafTable>().get_data();
+}
+
+static_assert(std::is_standard_layout_v<::test_anonymous::wire::InnerChoice>);
+
+template <typename Constraint, bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, Constraint, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_anonymous::wire::InnerChoice* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  fidl_union_t* u = reinterpret_cast<fidl_union_t*>(value);
+
+  if (unlikely(u->tag == 0)) {
+    if constexpr (Constraint::is_optional) {
+      *position.As<fidl_union_t>() = {};
+      return;
+    }
+    encoder->SetError(::fidl::internal::kCodingErrorInvalidUnionTag);
+    return;
+  }
+
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(encoder, 1);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  *position.As<fidl_union_tag_t>() = u->tag;
+
+  size_t encode_inline_size;
+  switch (u->tag) {
+    case 1:  // ::test_anonymous::wire::InnerChoice::Tag::kLeaf
+      encode_inline_size = ::fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+      break;
+    default:
+      encode_inline_size = 0;
+      break;
+  }
+  ::fidl::internal::EncodeFn<IsRecursive> encode_fn;
+  switch (u->tag) {
+    case 1:  // ::test_anonymous::wire::InnerChoice::Tag::kLeaf
+      encode_fn = ::fidl::internal::MakeEncodeFn<::test_anonymous::wire::LeafTable, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+      break;
+    default:
+      encode_fn = nullptr;
+      break;
+  }
+  WireEncodeEnvelope(encode_inline_size, encode_fn, encoder, &u->envelope, position + sizeof(fidl_union_tag_t), inner_depth);
+}
+
+template <typename Constraint, bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, Constraint, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::test_anonymous::wire::InnerChoice::Tag tag = *position.As<::test_anonymous::wire::InnerChoice::Tag>();
+  if (unlikely(static_cast<uint64_t>(tag) == 0)) {
+    if constexpr (!Constraint::is_optional) {
+      decoder->SetError(::fidl::internal::kCodingErrorInvalidUnionTag);
+      return;
+    }
+    if (*(position + sizeof(fidl_union_tag_t)).As<uint64_t>() != 0) {
+      decoder->SetError(::fidl::internal::kCodingErrorZeroTagButNonZeroEnvelope);
+    }
+    return;
+  }
+
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(decoder, 1);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  size_t decode_inline_size;
+  switch (tag) {
+    case ::test_anonymous::wire::InnerChoice::Tag::kLeaf:
+      decode_inline_size = ::fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+      break;
+    default:
+      decode_inline_size = 0;
+      break;
+  }
+  DecodeFn<IsRecursive> decode_fn;
+  switch (tag) {
+    case ::test_anonymous::wire::InnerChoice::Tag::kLeaf:
+      decode_fn = ::fidl::internal::MakeDecodeFn<::test_anonymous::wire::LeafTable, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+      break;
+    default:
+      decode_fn = nullptr;
+      break;
+  }
+  ::fidl::internal::WireDecodeFlexibleEnvelope(decode_inline_size, decode_fn, decoder, position + sizeof(fidl_union_tag_t), inner_depth);
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, ::fidl::internal::WireCodingConstraintUnion<false>, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, ::fidl::internal::WireCodingConstraintUnion<false>, false>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, ::fidl::internal::WireCodingConstraintUnion<true>, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, ::fidl::internal::WireCodingConstraintUnion<true>, false>;
+
+::test_anonymous::wire::OuterChoice::OuterChoice() : ordinal_(::test_anonymous::wire::OuterChoice::Ordinal::Invalid), envelope_{} {}
+auto ::test_anonymous::wire::OuterChoice::Which() const -> ::test_anonymous::wire::OuterChoice::Tag {
+  ZX_ASSERT(!has_invalid_tag());
+  switch (ordinal_) {
+    case ::test_anonymous::wire::OuterChoice::Ordinal::kInner:
+      return static_cast<::test_anonymous::wire::OuterChoice::Tag>(ordinal_);
+    default:
+      return ::test_anonymous::wire::OuterChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+}
+
+void ::test_anonymous::wire::OuterChoice::SizeAndOffsetAssertionHelper() {
+  static_assert(sizeof(OuterChoice) == sizeof(fidl_union_t));
+  static_assert(offsetof(OuterChoice, ordinal_) == offsetof(fidl_union_t, tag));
+  static_assert(offsetof(OuterChoice, envelope_) == offsetof(fidl_union_t, envelope));
+}
+
+bool test_anonymous::wire::OuterChoice::has_invalid_tag() const { return ordinal_ == ::test_anonymous::wire::OuterChoice::Ordinal::Invalid; }
+
+bool test_anonymous::wire::OuterChoice::is_inner() const { return ordinal_ == ::test_anonymous::wire::OuterChoice::Ordinal::kInner; }
+::test_anonymous::wire::OuterChoice test_anonymous::wire::OuterChoice::WithInner(::fidl::ObjectView<::test_anonymous::wire::InnerChoice> val) {
+  OuterChoice result;
+  result.ordinal_ = ::test_anonymous::wire::OuterChoice::Ordinal::kInner;
+  result.envelope_.As<::test_anonymous::wire::InnerChoice>().set_data(std::move(val));
+  return result;
+}
+
+::test_anonymous::wire::InnerChoice& test_anonymous::wire::OuterChoice::inner() {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::OuterChoice::Ordinal::kInner);
+  return envelope_.As<::test_anonymous::wire::InnerChoice>().get_data();
+}
+const ::test_anonymous::wire::InnerChoice& test_anonymous::wire::OuterChoice::inner() const {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::OuterChoice::Ordinal::kInner);
+  return envelope_.As<::test_anonymous::wire::InnerChoice>().get_data();
+}
+
+static_assert(std::is_standard_layout_v<::test_anonymous::wire::OuterChoice>);
+
+template <typename Constraint, bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, Constraint, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_anonymous::wire::OuterChoice* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  fidl_union_t* u = reinterpret_cast<fidl_union_t*>(value);
+
+  if (unlikely(u->tag == 0)) {
+    if constexpr (Constraint::is_optional) {
+      *position.As<fidl_union_t>() = {};
+      return;
+    }
+    encoder->SetError(::fidl::internal::kCodingErrorInvalidUnionTag);
+    return;
+  }
+
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(encoder, 1);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  *position.As<fidl_union_tag_t>() = u->tag;
+
+  size_t encode_inline_size;
+  switch (u->tag) {
+    case 1:  // ::test_anonymous::wire::OuterChoice::Tag::kInner
+      encode_inline_size = ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>::kInlineSize;
+      break;
+    default:
+      encode_inline_size = 0;
+      break;
+  }
+  ::fidl::internal::EncodeFn<IsRecursive> encode_fn;
+  switch (u->tag) {
+    case 1:  // ::test_anonymous::wire::OuterChoice::Tag::kInner
+      encode_fn = ::fidl::internal::MakeEncodeFn<::test_anonymous::wire::InnerChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>();
+      break;
+    default:
+      encode_fn = nullptr;
+      break;
+  }
+  WireEncodeEnvelope(encode_inline_size, encode_fn, encoder, &u->envelope, position + sizeof(fidl_union_tag_t), inner_depth);
+}
+
+template <typename Constraint, bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, Constraint, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::test_anonymous::wire::OuterChoice::Tag tag = *position.As<::test_anonymous::wire::OuterChoice::Tag>();
+  if (unlikely(static_cast<uint64_t>(tag) == 0)) {
+    if constexpr (!Constraint::is_optional) {
+      decoder->SetError(::fidl::internal::kCodingErrorInvalidUnionTag);
+      return;
+    }
+    if (*(position + sizeof(fidl_union_tag_t)).As<uint64_t>() != 0) {
+      decoder->SetError(::fidl::internal::kCodingErrorZeroTagButNonZeroEnvelope);
+    }
+    return;
+  }
+
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(decoder, 1);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  size_t decode_inline_size;
+  switch (tag) {
+    case ::test_anonymous::wire::OuterChoice::Tag::kInner:
+      decode_inline_size = ::fidl::internal::WireCodingTraits<::test_anonymous::wire::InnerChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>::kInlineSize;
+      break;
+    default:
+      decode_inline_size = 0;
+      break;
+  }
+  DecodeFn<IsRecursive> decode_fn;
+  switch (tag) {
+    case ::test_anonymous::wire::OuterChoice::Tag::kInner:
+      decode_fn = ::fidl::internal::MakeDecodeFn<::test_anonymous::wire::InnerChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>();
+      break;
+    default:
+      decode_fn = nullptr;
+      break;
+  }
+  ::fidl::internal::WireDecodeFlexibleEnvelope(decode_inline_size, decode_fn, decoder, position + sizeof(fidl_union_tag_t), inner_depth);
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, ::fidl::internal::WireCodingConstraintUnion<false>, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, ::fidl::internal::WireCodingConstraintUnion<false>, false>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, ::fidl::internal::WireCodingConstraintUnion<true>, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, ::fidl::internal::WireCodingConstraintUnion<true>, false>;
+
+::test_anonymous::wire::OptUnion::OptUnion() : ordinal_(::test_anonymous::wire::OptUnion::Ordinal::Invalid), envelope_{} {}
+::test_anonymous::wire::OptUnion::Tag test_anonymous::wire::OptUnion::Which() const {
+  ZX_ASSERT(!has_invalid_tag());
+  return static_cast<::test_anonymous::wire::OptUnion::Tag>(ordinal_);
+}
+
+void ::test_anonymous::wire::OptUnion::SizeAndOffsetAssertionHelper() {
+  static_assert(sizeof(OptUnion) == sizeof(fidl_union_t));
+  static_assert(offsetof(OptUnion, ordinal_) == offsetof(fidl_union_t, tag));
+  static_assert(offsetof(OptUnion, envelope_) == offsetof(fidl_union_t, envelope));
+}
+
+bool test_anonymous::wire::OptUnion::has_invalid_tag() const { return ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::Invalid; }
+
+bool test_anonymous::wire::OptUnion::is_a() const { return ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::kA; }
+::test_anonymous::wire::OptUnion test_anonymous::wire::OptUnion::WithA(uint32_t val) {
+  OptUnion result;
+  result.ordinal_ = ::test_anonymous::wire::OptUnion::Ordinal::kA;
+  result.envelope_.As<uint32_t>().set_data(std::move(val));
+  return result;
+}
+
+uint32_t& test_anonymous::wire::OptUnion::a() {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::kA);
+  return envelope_.As<uint32_t>().get_data();
+}
+const uint32_t& test_anonymous::wire::OptUnion::a() const {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::kA);
+  return envelope_.As<uint32_t>().get_data();
+}
+
+bool test_anonymous::wire::OptUnion::is_b() const { return ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::kB; }
+::test_anonymous::wire::OptUnion test_anonymous::wire::OptUnion::WithB(::fidl::ObjectView<::fidl::StringView> val) {
+  OptUnion result;
+  result.ordinal_ = ::test_anonymous::wire::OptUnion::Ordinal::kB;
+  result.envelope_.As<::fidl::StringView>().set_data(std::move(val));
+  return result;
+}
+
+::fidl::StringView& test_anonymous::wire::OptUnion::b() {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::kB);
+  return envelope_.As<::fidl::StringView>().get_data();
+}
+const ::fidl::StringView& test_anonymous::wire::OptUnion::b() const {
+  ZX_ASSERT(ordinal_ == ::test_anonymous::wire::OptUnion::Ordinal::kB);
+  return envelope_.As<::fidl::StringView>().get_data();
+}
+
+static_assert(std::is_standard_layout_v<::test_anonymous::wire::OptUnion>);
+
+template <typename Constraint, bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, Constraint, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_anonymous::wire::OptUnion* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  fidl_union_t* u = reinterpret_cast<fidl_union_t*>(value);
+
+  if (unlikely(u->tag == 0)) {
+    if constexpr (Constraint::is_optional) {
+      *position.As<fidl_union_t>() = {};
+      return;
+    }
+    encoder->SetError(::fidl::internal::kCodingErrorInvalidUnionTag);
+    return;
+  }
+
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(encoder, 1);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  *position.As<fidl_union_tag_t>() = u->tag;
+
+  size_t encode_inline_size;
+  switch (u->tag) {
+    case 1:  // ::test_anonymous::wire::OptUnion::Tag::kA
+      encode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+      break;
+    case 2:  // ::test_anonymous::wire::OptUnion::Tag::kB
+      encode_inline_size = ::fidl::internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<false>, IsRecursive>::kInlineSize;
+      break;
+    default:
+      encode_inline_size = 0;
+      break;
+  }
+  ::fidl::internal::EncodeFn<IsRecursive> encode_fn;
+  switch (u->tag) {
+    case 1:  // ::test_anonymous::wire::OptUnion::Tag::kA
+      encode_fn = ::fidl::internal::MakeEncodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+      break;
+    case 2:  // ::test_anonymous::wire::OptUnion::Tag::kB
+      encode_fn = ::fidl::internal::MakeEncodeFn<::fidl::StringView, fidl::internal::WireCodingConstraintString<false>, IsRecursive>();
+      break;
+    default:
+      encode_fn = nullptr;
+      break;
+  }
+  WireEncodeEnvelope(encode_inline_size, encode_fn, encoder, &u->envelope, position + sizeof(fidl_union_tag_t), inner_depth);
+}
+
+template <typename Constraint, bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, Constraint, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::test_anonymous::wire::OptUnion::Tag tag = *position.As<::test_anonymous::wire::OptUnion::Tag>();
+  if (unlikely(static_cast<uint64_t>(tag) == 0)) {
+    if constexpr (!Constraint::is_optional) {
+      decoder->SetError(::fidl::internal::kCodingErrorInvalidUnionTag);
+      return;
+    }
+    if (*(position + sizeof(fidl_union_tag_t)).As<uint64_t>() != 0) {
+      decoder->SetError(::fidl::internal::kCodingErrorZeroTagButNonZeroEnvelope);
+    }
+    return;
+  }
+
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(decoder, 1);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  size_t decode_inline_size;
+  switch (tag) {
+    case ::test_anonymous::wire::OptUnion::Tag::kA:
+      decode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+      break;
+    case ::test_anonymous::wire::OptUnion::Tag::kB:
+      decode_inline_size = ::fidl::internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<false>, IsRecursive>::kInlineSize;
+      break;
+    default:
+      decode_inline_size = 0;
+      break;
+  }
+  DecodeFn<IsRecursive> decode_fn;
+  switch (tag) {
+    case ::test_anonymous::wire::OptUnion::Tag::kA:
+      decode_fn = ::fidl::internal::MakeDecodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+      break;
+    case ::test_anonymous::wire::OptUnion::Tag::kB:
+      decode_fn = ::fidl::internal::MakeDecodeFn<::fidl::StringView, fidl::internal::WireCodingConstraintString<false>, IsRecursive>();
+      break;
+    default:
+      decode_fn = nullptr;
+      break;
+  }
+  ::fidl::internal::WireDecodeStrictEnvelope(decode_inline_size, decode_fn, decoder, position + sizeof(fidl_union_tag_t), inner_depth);
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, ::fidl::internal::WireCodingConstraintUnion<false>, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, ::fidl::internal::WireCodingConstraintUnion<false>, false>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, ::fidl::internal::WireCodingConstraintUnion<true>, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OptUnion, ::fidl::internal::WireCodingConstraintUnion<true>, false>;
 
 bool ::fidl::WireTableFrame<::test_anonymous::wire::FunctionApplication>::HasUnknownData() const {
   if (!reserved_1_.IsZeroEnvelope()) {
@@ -1165,5 +1593,378 @@ template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::Table
 template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::TableMember, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
 static_assert(std::is_standard_layout_v<::test_anonymous::wire::TableMember>);
+
+bool ::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>::HasUnknownData() const {
+  return false;
+}
+
+uint64_t fidl::WireTableFrame<::test_anonymous::wire::LeafTable>::ComputeMaxOrdinal() const {
+  uint64_t max_ordinal = 0;
+  if (!val_.has_data()) {
+    max_ordinal = 1;
+  }
+  return max_ordinal;
+}
+
+::test_anonymous::wire::LeafTable::LeafTable(::fidl::AnyArena& allocator)
+    : frame_ptr_(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>(allocator)) {}
+
+::test_anonymous::wire::LeafTable::LeafTable(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>&& frame)
+    : frame_ptr_(std::move(frame)) {}
+
+void test_anonymous::wire::LeafTable::Allocate(::fidl::AnyArena& allocator) {
+  max_ordinal_ = 0;
+  frame_ptr_ = ::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>(allocator);
+}
+void test_anonymous::wire::LeafTable::Init(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>&& frame_ptr) {
+  max_ordinal_ = 0;
+  frame_ptr_ = std::move(frame_ptr);
+}
+
+bool ::test_anonymous::wire::LeafTable::IsEmpty() const { return max_ordinal_ == 0; }
+
+bool ::test_anonymous::wire::LeafTable::HasUnknownData() const {
+  if (max_ordinal_ > 1) {
+    return true;
+  }
+  if (frame_ptr_ == nullptr) {
+    return false;
+  }
+  return frame_ptr_->HasUnknownData();
+}
+
+uint32_t& test_anonymous::wire::LeafTable::val() const {
+  ZX_ASSERT(has_val());
+  return frame_ptr_->val_.get_data();
+}
+
+bool test_anonymous::wire::LeafTable::has_val() const {
+  return max_ordinal_ >= 1 && frame_ptr_->val_.has_data();
+}
+
+::test_anonymous::wire::LeafTable& test_anonymous::wire::LeafTable::clear_val() {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->val_.clear_data();
+  max_ordinal_ = frame_ptr_->ComputeMaxOrdinal();
+  return *this;
+}
+
+::test_anonymous::wire::LeafTable& test_anonymous::wire::LeafTable::set_val(uint32_t elem) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->val_.set_data(std::move(elem));
+  max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(1));
+  return *this;
+}
+
+::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable> test_anonymous::wire::LeafTable::Builder(::fidl::AnyArena& arena) {
+  return ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>(arena);
+}
+::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable> test_anonymous::wire::LeafTable::ExternalBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>> frame) {
+  return ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>(std::move(frame));
+}
+
+template <typename BuilderImpl>
+fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl>::WireTableBaseBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>&& frame)
+    : table_(std::move(frame)) {}
+
+template <typename BuilderImpl>
+::test_anonymous::wire::LeafTable fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl>::Build() {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  ::test_anonymous::wire::LeafTable t = std::move(table_);
+  // Poison this builder to prevent accidental reuse.
+  table_.frame_ptr_ = nullptr;
+  return t;
+}
+template <typename BuilderImpl>
+bool fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl>::has_val() const {
+  return table_.has_val();
+}
+
+template <typename BuilderImpl>
+void fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl>::clear_val() {
+  table_.clear_val();
+}
+
+template <typename BuilderImpl>
+uint32_t& fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl>::val() const {
+  return table_.val();
+}
+template <typename BuilderImpl>
+BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, BuilderImpl>::val(uint32_t elem) {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  table_.frame_ptr_->val_.set_data(std::move(elem));
+  table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(1));
+  return *static_cast<BuilderImpl*>(this);
+}
+
+template class fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>>;
+template class fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::LeafTable, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>>;
+
+::fidl::WireTableBuilder<::test_anonymous::wire::LeafTable>::WireTableBuilder(::fidl::AnyArena& arena)
+    : Base(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>(arena)),
+      arena_(arena) {}
+
+::fidl::WireTableExternalBuilder<::test_anonymous::wire::LeafTable>::WireTableExternalBuilder(::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>* frame)
+    : Base(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::LeafTable>>::FromExternal(frame)) {}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_anonymous::wire::LeafTable* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(encoder, 2);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  ::fidl::internal::WirePosition vector_position;
+  if (Base::PreworkResult::kEarlyExit ==
+      Base::PrepareForBodyEncode(encoder, value, position, &vector_position)) {
+    return;
+  }
+
+  fidl_vector_t* vec = reinterpret_cast<fidl_vector_t*>(value);
+  fidl_envelope_t* envelopes = static_cast<fidl_envelope_t*>(vec->data);
+  for (size_t i = 0; i < vec->count; i++) {
+    size_t encode_inline_size = 0;
+    switch (i) {
+      case 0:
+        encode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+        break;
+    }
+    ::fidl::internal::EncodeFn<IsRecursive> encode_fn = nullptr;
+    switch (i) {
+      case 0:
+        encode_fn = ::fidl::internal::MakeEncodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+        break;
+    }
+    WirePosition envelope_position = vector_position + i * sizeof(fidl_envelope_t);
+    WireEncodeEnvelope(encode_inline_size, encode_fn, encoder, &envelopes[i], envelope_position, inner_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(decoder, 2);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  ::fidl::internal::WirePosition vector_position;
+  if (Base::PreworkResult::kEarlyExit == Base::DecodePrework(decoder, position, &vector_position)) {
+    return;
+  }
+
+  fidl_vector_t* vec = position.As<fidl_vector_t>();
+  for (size_t i = 0; i < vec->count; i++) {
+    size_t decode_inline_size = 0;
+    switch (i) {
+      case 0:
+        decode_inline_size = ::fidl::internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::kInlineSize;
+        break;
+    }
+    DecodeFn<IsRecursive> decode_fn = nullptr;
+    switch (i) {
+      case 0:
+        decode_fn = ::fidl::internal::MakeDecodeFn<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>();
+        break;
+    }
+    ::fidl::internal::WireDecodeOptionalEnvelope(decode_inline_size, decode_fn, decoder, vector_position + i * sizeof(fidl_envelope_t), inner_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::LeafTable, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_anonymous::wire::LeafTable>);
+
+bool ::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>::HasUnknownData() const {
+  return false;
+}
+
+uint64_t fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>::ComputeMaxOrdinal() const {
+  uint64_t max_ordinal = 0;
+  if (!outer_.has_data()) {
+    max_ordinal = 1;
+  }
+  return max_ordinal;
+}
+
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest(::fidl::AnyArena& allocator)
+    : frame_ptr_(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>(allocator)) {}
+
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>&& frame)
+    : frame_ptr_(std::move(frame)) {}
+
+void test_anonymous::wire::SomeProtocolDeeplyNestedRequest::Allocate(::fidl::AnyArena& allocator) {
+  max_ordinal_ = 0;
+  frame_ptr_ = ::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>(allocator);
+}
+void test_anonymous::wire::SomeProtocolDeeplyNestedRequest::Init(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>&& frame_ptr) {
+  max_ordinal_ = 0;
+  frame_ptr_ = std::move(frame_ptr);
+}
+
+bool ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest::IsEmpty() const { return max_ordinal_ == 0; }
+
+bool ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest::HasUnknownData() const {
+  if (max_ordinal_ > 1) {
+    return true;
+  }
+  if (frame_ptr_ == nullptr) {
+    return false;
+  }
+  return frame_ptr_->HasUnknownData();
+}
+
+::test_anonymous::wire::OuterChoice& test_anonymous::wire::SomeProtocolDeeplyNestedRequest::outer() const {
+  ZX_ASSERT(has_outer());
+  return frame_ptr_->outer_.get_data();
+}
+
+bool test_anonymous::wire::SomeProtocolDeeplyNestedRequest::has_outer() const {
+  return max_ordinal_ >= 1 && frame_ptr_->outer_.has_data();
+}
+
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest& test_anonymous::wire::SomeProtocolDeeplyNestedRequest::clear_outer() {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->outer_.clear_data();
+  max_ordinal_ = frame_ptr_->ComputeMaxOrdinal();
+  return *this;
+}
+
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest& test_anonymous::wire::SomeProtocolDeeplyNestedRequest::set_outer(::fidl::ObjectView<::test_anonymous::wire::OuterChoice> elem) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->outer_.set_data(elem);
+  max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(1));
+  return *this;
+}
+
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest& test_anonymous::wire::SomeProtocolDeeplyNestedRequest::set_outer(std::nullptr_t) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->outer_.set_data(nullptr);
+  return *this;
+}
+
+::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> test_anonymous::wire::SomeProtocolDeeplyNestedRequest::Builder(::fidl::AnyArena& arena) {
+  return ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>(arena);
+}
+::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest> test_anonymous::wire::SomeProtocolDeeplyNestedRequest::ExternalBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>> frame) {
+  return ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>(std::move(frame));
+}
+
+template <typename BuilderImpl>
+fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl>::WireTableBaseBuilder(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>&& frame)
+    : table_(std::move(frame)) {}
+
+template <typename BuilderImpl>
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl>::Build() {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest t = std::move(table_);
+  // Poison this builder to prevent accidental reuse.
+  table_.frame_ptr_ = nullptr;
+  return t;
+}
+template <typename BuilderImpl>
+bool fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl>::has_outer() const {
+  return table_.has_outer();
+}
+
+template <typename BuilderImpl>
+void fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl>::clear_outer() {
+  table_.clear_outer();
+}
+
+template <typename BuilderImpl>
+::test_anonymous::wire::OuterChoice& fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl>::outer() const {
+  return table_.outer();
+}
+template <typename BuilderImpl>
+BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, BuilderImpl>::outer(Wrapper_Ignore_Me_<::fidl::ObjectView<::test_anonymous::wire::OuterChoice>> elem) {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  ZX_DEBUG_ASSERT(elem.value.get() != nullptr);
+  table_.frame_ptr_->outer_.set_data(elem.value);
+  table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(1));
+  return *static_cast<BuilderImpl*>(this);
+}
+
+template class fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+template class fidl::internal::WireTableBaseBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>;
+
+::fidl::WireTableBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>::WireTableBuilder(::fidl::AnyArena& arena)
+    : Base(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>(arena)),
+      arena_(arena) {}
+
+::fidl::WireTableExternalBuilder<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>::WireTableExternalBuilder(::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>* frame)
+    : Base(::fidl::ObjectView<::fidl::WireTableFrame<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>>::FromExternal(frame)) {}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(encoder, 2);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  ::fidl::internal::WirePosition vector_position;
+  if (Base::PreworkResult::kEarlyExit ==
+      Base::PrepareForBodyEncode(encoder, value, position, &vector_position)) {
+    return;
+  }
+
+  fidl_vector_t* vec = reinterpret_cast<fidl_vector_t*>(value);
+  fidl_envelope_t* envelopes = static_cast<fidl_envelope_t*>(vec->data);
+  for (size_t i = 0; i < vec->count; i++) {
+    size_t encode_inline_size = 0;
+    switch (i) {
+      case 0:
+        encode_inline_size = ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>::kInlineSize;
+        break;
+    }
+    ::fidl::internal::EncodeFn<IsRecursive> encode_fn = nullptr;
+    switch (i) {
+      case 0:
+        encode_fn = ::fidl::internal::MakeEncodeFn<::test_anonymous::wire::OuterChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>();
+        break;
+    }
+    WirePosition envelope_position = vector_position + i * sizeof(fidl_envelope_t);
+    WireEncodeEnvelope(encode_inline_size, encode_fn, encoder, &envelopes[i], envelope_position, inner_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  ::fidl::internal::RecursionDepth<IsRecursive> inner_depth = recursion_depth.Add(decoder, 2);
+  if (!inner_depth.IsValid()) {
+    return;
+  }
+
+  ::fidl::internal::WirePosition vector_position;
+  if (Base::PreworkResult::kEarlyExit == Base::DecodePrework(decoder, position, &vector_position)) {
+    return;
+  }
+
+  fidl_vector_t* vec = position.As<fidl_vector_t>();
+  for (size_t i = 0; i < vec->count; i++) {
+    size_t decode_inline_size = 0;
+    switch (i) {
+      case 0:
+        decode_inline_size = ::fidl::internal::WireCodingTraits<::test_anonymous::wire::OuterChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>::kInlineSize;
+        break;
+    }
+    DecodeFn<IsRecursive> decode_fn = nullptr;
+    switch (i) {
+      case 0:
+        decode_fn = ::fidl::internal::MakeDecodeFn<::test_anonymous::wire::OuterChoice, fidl::internal::WireCodingConstraintUnion<false>, IsRecursive>();
+        break;
+    }
+    ::fidl::internal::WireDecodeOptionalEnvelope(decode_inline_size, decode_fn, decoder, vector_position + i * sizeof(fidl_envelope_t), inner_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>);
 
 #pragma clang diagnostic pop

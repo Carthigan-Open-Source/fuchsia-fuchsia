@@ -5,19 +5,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"syscall"
 
-	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
-	"go.fuchsia.dev/fuchsia/tools/lib/subprocess"
 	"go.fuchsia.dev/fuchsia/tools/rust_test_parser"
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
 	"go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
@@ -37,37 +31,22 @@ func mainImpl() (int, error) {
 	// Parse any global flags (e.g. those for glog)
 	flag.Parse()
 
-	args := flag.Args()
-
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 
-	var testErr error
-	var retCode int
-	stdoutForParsing := new(bytes.Buffer)
-	testStdout := io.MultiWriter(os.Stdout, stdoutForParsing)
-	r := &subprocess.Runner{Env: os.Environ()}
-	fmt.Fprintf(os.Stdout, "Running %s\n", args[0])
-	if err := r.Run(ctx, args, subprocess.RunOptions{Stdout: testStdout}); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			retCode = exitErr.ExitCode()
-		} else {
-			retCode = 1
-		}
-		testErr = fmt.Errorf("Error running test: %w", err)
-	}
-
-	if outputSummaryPath := os.Getenv(constants.TestOutputSummaryPathEnvKey); outputSummaryPath != "" {
-		cases := rust_test_parser.Parse(stdoutForParsing.Bytes())
-		result := runtests.TestResult{
-			Cases: cases,
-		}
-		if err := jsonutil.WriteToFile(outputSummaryPath, result); err != nil {
-			return retCode, fmt.Errorf("Error writing output: %w", err)
-		}
-	}
-	return retCode, testErr
+	return runtests.RunTestParser(
+		ctx,
+		flag.Args(),
+		os.Stdout,
+		os.Getenv(constants.TestOutputSummaryPathEnvKey),
+		func(stdout []byte, runErr error, canceledBeforeStart bool) runtests.TestResult {
+			result := runtests.TestResult{Cases: rust_test_parser.Parse(stdout)}
+			if !canceledBeforeStart {
+				result.SetLifecycleFromRunError(runErr, 101)
+			}
+			return result
+		},
+	)
 }
 
 func main() {

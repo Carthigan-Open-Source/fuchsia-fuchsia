@@ -8,6 +8,7 @@ import dataclasses
 import ipaddress
 import json
 import os
+import time
 import unittest
 from collections.abc import Callable
 from typing import Any
@@ -1441,6 +1442,164 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    async def test_health_check_and_wait_with_unavailable_transports(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+    ) -> None:
+        """Testcase for runtime transport availability in health_check and wait methods."""
+        try:
+            self.fd_fc_obj.ffx.set_available(False)
+            self.fd_fc_obj.health_check()
+            mock_ffx_check_connection.assert_not_called()
+            mock_fc_check_connection.assert_called_once_with(
+                self.fd_fc_obj.fuchsia_controller,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            self.assertIn(
+                "ffx=skipped", self.fd_fc_obj._health_check_leg_statuses
+            )
+
+            with self.assertRaises(errors.NotEnabledError):
+                self.fd_fc_obj.wait_for_offline()
+            with self.assertRaises(errors.NotEnabledError):
+                await self.fd_fc_obj.wait_for_online()
+
+            mock_ffx_check_connection.reset_mock()
+            mock_fc_check_connection.reset_mock()
+
+            self.fd_fc_obj.ffx.set_available(True)
+            self.fd_fc_obj.fuchsia_controller.set_available(False)
+            self.fd_fc_obj.health_check()
+            mock_ffx_check_connection.assert_called_once_with(
+                self.fd_fc_obj.ffx,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            mock_fc_check_connection.assert_not_called()
+            self.assertIn(
+                "fc=skipped", self.fd_fc_obj._health_check_leg_statuses
+            )
+
+            mock_ffx_check_connection.reset_mock()
+            mock_fc_check_connection.reset_mock()
+
+            self.fd_fc_obj.ffx.set_available(False)
+            self.fd_fc_obj.health_check()
+            mock_ffx_check_connection.assert_not_called()
+            mock_fc_check_connection.assert_not_called()
+            self.assertIn(
+                "ffx=skipped", self.fd_fc_obj._health_check_leg_statuses
+            )
+            self.assertIn(
+                "fc=skipped", self.fd_fc_obj._health_check_leg_statuses
+            )
+
+            mock_ffx_check_connection.reset_mock()
+            mock_fc_check_connection.reset_mock()
+
+            self.fd_fc_obj.ffx.set_available(True)
+            self.fd_fc_obj.fuchsia_controller.set_available(True)
+            self.fd_fc_obj.health_check()
+            mock_ffx_check_connection.assert_called_once()
+            mock_fc_check_connection.assert_called_once()
+        finally:
+            self.fd_fc_obj.ffx.set_available(True)
+            self.fd_fc_obj.fuchsia_controller.set_available(True)
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "get_target_address",
+        return_value=custom_types.UsbAddress(target_id=99),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "create_context",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    def test_resolve_device_address_skips_fc_reconnect_when_fc_unavailable(
+        self,
+        mock_fc_check_connection: mock.Mock,
+        mock_fc_create_context: mock.Mock,
+        mock_ffx_check_connection: mock.Mock,
+        mock_get_target_address: mock.Mock,
+    ) -> None:
+        """Verifies resolve_device_address updates FC target without reconnecting when FC is unavailable."""
+        _ = self.fd_fc_obj.ffx
+        _ = self.fd_fc_obj.fuchsia_controller
+        mock_fc_check_connection.reset_mock()
+        mock_fc_create_context.reset_mock()
+        mock_ffx_check_connection.reset_mock()
+        try:
+            self.fd_fc_obj.fuchsia_controller.set_available(False)
+            self.fd_fc_obj.resolve_device_address()
+            mock_get_target_address.assert_called_once_with(
+                self.fd_fc_obj.ffx, refresh=True
+            )
+            self.assertEqual(
+                self.fd_fc_obj.fuchsia_controller._target, "usb:cid:99"
+            )
+            mock_fc_create_context.assert_not_called()
+            mock_fc_check_connection.assert_not_called()
+            self.assertEqual(mock_ffx_check_connection.call_count, 2)
+        finally:
+            self.fd_fc_obj.fuchsia_controller.set_available(True)
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "create_context",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    async def test_on_device_boot_and_boot_id_when_fc_unavailable(
+        self,
+        mock_fc_check_connection: mock.Mock,
+        mock_fc_create_context: mock.Mock,
+        mock_ffx_check_connection: mock.Mock,
+    ) -> None:
+        """Verifies on_device_boot skips FC create_context and boot_id propagates NotEnabledError when FC is unavailable."""
+        _ = self.fd_fc_obj.ffx
+        _ = self.fd_fc_obj.fuchsia_controller
+        mock_fc_check_connection.reset_mock()
+        mock_fc_create_context.reset_mock()
+        mock_ffx_check_connection.reset_mock()
+        try:
+            self.fd_fc_obj.fuchsia_controller.set_available(False)
+            await self.fd_fc_obj.on_device_boot()
+            mock_fc_create_context.assert_not_called()
+            mock_fc_check_connection.assert_not_called()
+            mock_ffx_check_connection.assert_called_once()
+
+            with self.assertRaises(errors.NotEnabledError):
+                await self.fd_fc_obj.boot_id()
+        finally:
+            self.fd_fc_obj.fuchsia_controller.set_available(True)
+
+    @mock.patch.object(
         serial_transport.Serial,
         "send_and_recv",
         return_value="USB Policy: OK\n[usb-cli:DONE]",
@@ -1605,6 +1764,138 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_fc_check_connection.assert_called_once_with(
             self.fd_fc_obj.fuchsia_controller,
             timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
+
+    def test_connection_check_timeout(self) -> None:
+        """Testcase for FuchsiaDevice._connection_check_timeout()."""
+        with mock.patch.object(
+            time, "monotonic", autospec=True, return_value=100.0
+        ):
+            self.assertEqual(
+                self.fd_fc_obj._connection_check_timeout(200.0),
+                fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            self.assertEqual(
+                self.fd_fc_obj._connection_check_timeout(112.9),
+                12,
+            )
+            with self.assertRaises(errors.HoneydewTimeoutError):
+                self.fd_fc_obj._connection_check_timeout(100.9)
+
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_check_connections_deducts_ffx_elapsed_for_fc(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+    ) -> None:
+        """Testcase for _check_connections() deducting ffx elapsed time from fc timeout."""
+        now = [0.0]
+
+        def advance_ffx(*_args: Any, **_kwargs: Any) -> None:
+            now[0] += 25.0
+
+        mock_ffx_check_connection.side_effect = advance_ffx
+
+        with mock.patch.object(
+            time, "monotonic", autospec=True, side_effect=lambda: now[0]
+        ):
+            self.fd_fc_obj._check_connections(timeout=40.0)
+
+        mock_ffx_check_connection.assert_called_once_with(
+            self.fd_fc_obj.ffx,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
+        mock_fc_check_connection.assert_called_once_with(
+            self.fd_fc_obj.fuchsia_controller,
+            timeout=15,
+        )
+
+    @mock.patch.object(
+        serial_transport.Serial,
+        "send_and_recv",
+        return_value="USB Policy: OK\n[usb-cli:DONE]",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_fails_when_fc_has_less_than_one_second_left(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+        mock_serial_send_and_recv: mock.Mock,
+    ) -> None:
+        """Testcase for health_check() wrapping _connection_check_timeout HoneydewTimeoutError."""
+        del mock_serial_send_and_recv
+        now = [0.0]
+
+        def exhaust_budget(*_args: Any, **_kwargs: Any) -> None:
+            now[0] += (
+                fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS
+                - fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
+                - 0.5
+            )
+
+        mock_ffx_check_connection.side_effect = exhaust_budget
+
+        with (
+            mock.patch.object(
+                time, "monotonic", autospec=True, side_effect=lambda: now[0]
+            ),
+            self.assertRaises(errors.HealthCheckError) as context,
+        ):
+            self.fd_fc_obj.health_check()
+
+        self.assertIsInstance(
+            context.exception.__cause__, errors.HoneydewTimeoutError
+        )
+        self.assertIn("[leg=fc", str(context.exception))
+        mock_fc_check_connection.assert_not_called()
+
+    @mock.patch.object(
+        common,
+        "time_limit",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "_check_connections",
+        autospec=True,
+    )
+    def test_health_check_passes_remaining_timeout_budget(
+        self,
+        mock_check_connections: mock.Mock,
+        mock_time_limit: mock.Mock,
+    ) -> None:
+        """Testcase for health_check() passing time-limit minus margin minus elapsed."""
+        del mock_time_limit
+        # 1st call captures start_time (10.0); 2nd call before _check_connections (13.5) -> elapsed = 3.5.
+        clock = iter([10.0, 13.5])
+
+        with mock.patch.object(
+            time,
+            "monotonic",
+            autospec=True,
+            side_effect=lambda: next(clock),
+        ):
+            self.fd_fc_obj.health_check()
+
+        expected_timeout = (
+            fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS
+            - fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
+            - 3.5
+        )
+        mock_check_connections.assert_called_once_with(
+            self.fd_fc_obj,
+            timeout=expected_timeout,
         )
 
     @mock.patch.object(

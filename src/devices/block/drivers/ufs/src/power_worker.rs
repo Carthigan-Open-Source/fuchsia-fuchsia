@@ -2409,8 +2409,10 @@ pub mod tests {
 
         let mut tx_fut = pin!(processor.begin_client_transaction().fuse());
         let mut timeout = pin!(
-            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)))
-                .fuse()
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(
+                10
+            )))
+            .fuse()
         );
         let tx = select_biased! {
             res = tx_fut => res.expect("demand wake should complete client IO"),

@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+    license_text = "src/LICENSE",
+)
+
+# LINT.IfChange
+fx_cc_library(
+    name = "mali_profiler",
+    srcs = [
+        "src/hwcpipe.cpp",
+        "src/hwcpipe_log.h",
+        "src/vendor/arm/mali/hwc.hpp",
+        "src/vendor/arm/mali/hwc_names.hpp",
+        "src/vendor/arm/mali/mali_profiler_magma.cpp",
+        "src/vendor/arm/mali/mali_profiler_magma.h",
+    ],
+    hdrs = [
+        "src/cpu_profiler.h",
+        "src/gpu_profiler.h",
+        "src/hwcpipe.h",
+        "src/value.h",
+    ],
+    copts = [
+        "-Wno-extra-semi",
+        "-Wno-conversion",
+        "-Wno-deprecated-anon-enum-enum-conversion",
+    ],
+    defines = ["HWCPIPE_NO_JSON"],
+    # HWCPipe uses exceptions to report errors, so they must be left enabled.
+    disable_build_flags = ["//build/config:no_exceptions"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//src/graphics/drivers/msd-arm-mali/include",
+        "//src/graphics/lib/magma/src/libmagma",
+        "//zircon/system/ulib/zx",
+    ],
+    includes = ["src"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/examples/vkproto/transaction-elimination-test:__pkg__",
+        "//src/graphics/lib/magma/src/tools/mali-performance-counters:__pkg__",
+        "//src/graphics/tests/mali_vulkan_test:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

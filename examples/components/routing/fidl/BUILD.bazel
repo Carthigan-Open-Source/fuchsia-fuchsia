@@ -19,6 +19,7 @@ fidl_library(
         "//sdk/lib/driver/async-helpers/cpp:__pkg__",
         "//src/lib/fuchsia-component-test/tests:__subpackages__",
         "//src/sys:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
 )
 # [END fidl_echo]

@@ -18,8 +18,8 @@ bool AreJbitsEqual(const CvsdParams& params) {
   return false;
 }
 
-// Calculates the new step size based on Bluetooth Core v5.3 section
-// 9.2 CVSD CODEC, equations 16 and 17.
+// Calculates the new step size based on Bluetooth Core Spec v5.3, Vol 2, Part B,
+// Section 9.2 (CVSD codec, equations 16 and 17).
 double GetNewStepSize(const CvsdParams& params) {
   // EQ 16 and EQ 17.
   // If J bits in the last K output bits are equal, step size is incremented
@@ -40,8 +40,8 @@ double GetNewStepSize(const CvsdParams& params) {
   return new_delta;
 }
 
-// Calculates the new accumulator value based on Bluetooth Core v5.3 section
-// 9.2 CVSD CODEC equations.
+// Calculates the new accumulator value based on Bluetooth Core Spec v5.3, Vol 2, Part B,
+// Section 9.2 (CVSD codec equations).
 double GetNewAccumulator(const CvsdParams& params, const uint8_t& bit) {
   double new_accum = params.accumulator;
   new_accum += (bit) ? -params.step_size : params.step_size;

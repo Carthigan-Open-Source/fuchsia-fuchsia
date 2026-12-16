@@ -44,6 +44,20 @@ rustc_library("rust") {
   crate_name = "version_history"
   edition = "2024"
   rustflags = [ "-Dunused_results" ]
+  visibility = [
+    ":*",
+    "//build/assembly/tools/assembly_config:*",
+    "//src/developer/ffx/*",
+    "//src/developer/remote-control/runner:*",
+    "//src/lib/assembly/*",
+    "//src/lib/fuchsia-component-test/realm_builder_server:*",
+    "//src/lib/versioning/version-history/*",
+    "//src/sys/component_manager/*",
+    "//src/sys/lib/cm_config:*",
+    "//src/sys/lib/fidl-fuchsia-component-abi-ext:*",
+    "//src/sys/lib/routing:*",
+    "//src/sys/pkg/*",
+  ]
   with_unit_tests = true
   deps = [
     "//third_party/rust_crates:anyhow",

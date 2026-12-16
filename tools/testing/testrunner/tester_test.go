@@ -420,6 +420,59 @@ func TestSubprocessTester(t *testing.T) {
 		})
 	}
 
+	t.Run("clears parser lifecycle outcomes on skipped_test_exit_code", func(t *testing.T) {
+		var summaryPath string
+		runner := &fakeCmdRunner{
+			runErrs: []error{exit77Err},
+			onRun: func(context.Context) {
+				summary := runtests.TestResult{
+					Cases:             []runtests.TestCaseResult{{DisplayName: "Suite.Skipped", Status: runtests.TestSkipped}},
+					SetupSucceeded:    new(true),
+					TeardownSucceeded: new(false),
+					ExitCode:          new(77),
+				}
+				b, err := json.Marshal(summary)
+				if err != nil {
+					t.Errorf("json.Marshal(summary) failed: %s", err)
+					return
+				}
+				if err := os.WriteFile(summaryPath, b, 0o600); err != nil {
+					t.Errorf("os.WriteFile(%q) failed: %s", summaryPath, err)
+				}
+			},
+		}
+		oldNewRunner := newRunner
+		t.Cleanup(func() {
+			newRunner = oldNewRunner
+		})
+		newRunner = func(dir string, env []string) cmdRunner {
+			summaryPath = envLookup(env, constants.TestOutputSummaryPathEnvKey)
+			return runner
+		}
+
+		tester := SubprocessTester{
+			localOutputDir: tmpDir,
+			testRuns:       make(map[string]subprocessTestRun),
+		}
+		outDir := filepath.Join(tmpDir, "skipped_with_summary")
+		test := testsharder.Test{
+			Test: build.Test{Path: "uninstrumented_test", SkippedTestExitCode: 77},
+		}
+		testResult, err := tester.Test(context.Background(), test, io.Discard, io.Discard, outDir)
+		if err != nil {
+			t.Fatalf("tester.Test got unexpected error: %s", err)
+		}
+		if testResult.Status != runtests.TestSkipped {
+			t.Errorf("Status = %v, want %v", testResult.Status, runtests.TestSkipped)
+		}
+		if testResult.SetupSucceeded != nil || testResult.TeardownSucceeded != nil {
+			t.Errorf("got SetupSucceeded=%v, TeardownSucceeded=%v, want nil, nil", testResult.SetupSucceeded, testResult.TeardownSucceeded)
+		}
+		if len(testResult.Cases) != 1 || testResult.Cases[0].DisplayName != "Suite.Skipped" {
+			t.Errorf("unexpected Cases: %+v", testResult.Cases)
+		}
+	})
+
 	t.Run("power cycles target on exit code 40 in ProcessResult", func(t *testing.T) {
 		exit40Err := exec.Command("sh", "-c", "exit 40").Run()
 		t.Setenv(botanistconstants.NodenameEnvKey, "device-nodename")
@@ -566,6 +619,30 @@ func TestSubprocessTester(t *testing.T) {
 		if !foundWritableUSBMount {
 			t.Errorf("expected writable --bindmount %s in nsjail command, got %v", wantUSBMount, runner.lastCmd)
 		}
+	})
+
+	t.Run("concurrent setTestRun and getTestRun are race-free", func(t *testing.T) {
+		tester := &SubprocessTester{}
+		test := testsharder.Test{Test: build.Test{Path: "concurrent_test"}}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for i := range 100 {
+					tester.setTestRun(test, subprocessTestRun{
+						populateBareLifecycle: i%2 == 0,
+					})
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range 100 {
+					_ = tester.getTestRun(test)
+				}
+			}()
+		}
+		wg.Wait()
 	})
 }
 
@@ -2685,9 +2762,11 @@ func TestProcessTestResult(t *testing.T) {
 	runResultData := ffxutil.TestRunResult{
 		Suites: []ffxutil.SuiteResult{
 			{
-				Outcome:     ffxutil.TestFailed,
-				Name:        "fuchsia-pkg://foo#meta/bar.cm",
-				ArtifactDir: "suite_artifacts",
+				Outcome:           ffxutil.TestFailed,
+				Name:              "fuchsia-pkg://foo#meta/bar.cm",
+				ArtifactDir:       "suite_artifacts",
+				SetupSucceeded:    new(true),
+				TeardownSucceeded: new(false),
 				Cases: []ffxutil.CaseResult{
 					{
 						Outcome:     ffxutil.TestFailed,
@@ -2756,6 +2835,13 @@ func TestProcessTestResult(t *testing.T) {
 
 	if testDetails.Status != runtests.TestFailure {
 		t.Errorf("got test status %v, want %v", testDetails.Status, runtests.TestFailure)
+	}
+
+	if diff := cmp.Diff(testDetails.SetupSucceeded, new(true)); diff != "" {
+		t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(testDetails.TeardownSucceeded, new(false)); diff != "" {
+		t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
 	}
 
 	if len(testDetails.Cases) != 3 {
@@ -2845,10 +2931,11 @@ func TestProcessTestResultCaseStatus(t *testing.T) {
 
 type reconnectTestTarget struct {
 	fuchsiaTarget
-	ffxInstance *targets.FFXInstance
-	ipv6Addr    *net.IPAddr
-	nodename    string
-	serialNum   string
+	ffxInstance    *targets.FFXInstance
+	ipv6Addr       *net.IPAddr
+	nodename       string
+	serialNum      string
+	resolveIPCalls int
 }
 
 func (t *reconnectTestTarget) GetFFX() *targets.FFXInstance { return t.ffxInstance }
@@ -2856,6 +2943,10 @@ func (t *reconnectTestTarget) GetSharedData() string        { return t.ffxInstan
 func (t *reconnectTestTarget) Nodename() string             { return t.nodename }
 func (t *reconnectTestTarget) SerialNumber() string         { return t.serialNum }
 func (t *reconnectTestTarget) IPv6() (*net.IPAddr, error)   { return t.ipv6Addr, nil }
+func (t *reconnectTestTarget) ResolveIP() error {
+	t.resolveIPCalls++
+	return nil
+}
 
 // newReconnectHarness returns an FFXTester for an emulator-like target whose
 // address changes to fe80::2%qemu on reconnect, along with the target's
@@ -2911,70 +3002,72 @@ func newReconnectHarness(t *testing.T) (*ffxutil.FFXInstance, *reconnectTestTarg
 	return realFFX, target, tester
 }
 
-func TestFFXTesterReconnect_UpdatesRegisteredTargets(t *testing.T) {
+// TestFFXTesterReconnect_Targets checks how Reconnect behaves when the initial
+// reconnect attempt fails. Reconnect never writes the registry and skips mDNS
+// re-resolution for `id:<serial>` targets, since botanist keeps their registry
+// entries current with `ffx target registry watch`.
+func TestFFXTesterReconnect_Targets(t *testing.T) {
 	peer := ffxutil.RegisteredTarget{Nodename: "fuchsia-peer-1", ID: "PEER-001", Address: "192.168.42.10"}
+	emulator := ffxutil.RegisteredTarget{Nodename: targets.DefaultEmulatorNodename, ID: "EM-REBOOT1", Address: "fe80::1%qemu"}
 	for _, tc := range []struct {
 		name      string
 		nodename  string
 		serialNum string
 		existing  []ffxutil.RegisteredTarget
-		want      []ffxutil.RegisteredTarget
 		// noExperiment disables use_serial_target_id.
 		noExperiment bool
 		// ffxTarget is the target's ffx target before reconnecting, or empty
 		// for its IP address.
 		ffxTarget string
+		// wantErr is whether Reconnect is expected to return an error.
+		wantErr bool
+		// wantResolveIPCalls is how many times ResolveIP should be called.
+		wantResolveIPCalls int
 		// wantTarget is the target's ffx target after reconnecting.
 		wantTarget string
 	}{
 		{
 			// configureAndRegisterTarget targets devices with a serial number
-			// by `id:<serial>`.
-			name:      "updates_matching_target_and_preserves_peers",
-			nodename:  targets.DefaultEmulatorNodename,
-			serialNum: "EM-REBOOT1",
-			ffxTarget: "id:EM-REBOOT1",
-			existing: []ffxutil.RegisteredTarget{
-				peer,
-				{Nodename: targets.DefaultEmulatorNodename, ID: "EM-REBOOT1", Address: "fe80::1%qemu"},
-			},
-			want: []ffxutil.RegisteredTarget{
-				peer,
-				{Nodename: targets.DefaultEmulatorNodename, ID: "EM-REBOOT1", Address: "fe80::2%qemu"},
-			},
-			// A target addressed by serial number keeps that target, and ffx
-			// finds the new address through the registry.
-			wantTarget: "id:EM-REBOOT1",
+			// by `id:<serial>`. Botanist's registry watch updates the address,
+			// so Reconnect returns the wait failure directly without
+			// re-resolving over mDNS.
+			name:               "registry_target_does_not_re_resolve",
+			nodename:           targets.DefaultEmulatorNodename,
+			serialNum:          "EM-REBOOT1",
+			ffxTarget:          "id:EM-REBOOT1",
+			existing:           []ffxutil.RegisteredTarget{peer, emulator},
+			wantErr:            true,
+			wantResolveIPCalls: 0,
+			wantTarget:         "id:EM-REBOOT1",
 		},
 		{
-			// Without the experiment, the target keeps its IP address target
-			// and the registry is left alone.
-			name:         "without_experiment_repoints_target",
-			nodename:     targets.DefaultEmulatorNodename,
-			serialNum:    "EM-REBOOT1",
-			existing:     []ffxutil.RegisteredTarget{peer},
-			want:         []ffxutil.RegisteredTarget{peer},
-			noExperiment: true,
-			wantTarget:   "fe80::2%qemu",
+			// Without the experiment, the target keeps its IP address target.
+			name:               "without_experiment_repoints_target",
+			nodename:           targets.DefaultEmulatorNodename,
+			serialNum:          "EM-REBOOT1",
+			existing:           []ffxutil.RegisteredTarget{peer},
+			noExperiment:       true,
+			wantResolveIPCalls: 1,
+			wantTarget:         "fe80::2%qemu",
 		},
 		{
 			// Without the experiment, a target addressed as `id:<serial>`
 			// (as force_ffx_usb devices are) is still pointed at the new IP
 			// address.
-			name:         "without_experiment_repoints_id_target",
-			nodename:     targets.DefaultEmulatorNodename,
-			serialNum:    "EM-REBOOT1",
-			existing:     []ffxutil.RegisteredTarget{peer},
-			want:         []ffxutil.RegisteredTarget{peer},
-			noExperiment: true,
-			ffxTarget:    "id:EM-REBOOT1",
-			wantTarget:   "fe80::2%qemu",
+			name:               "without_experiment_repoints_id_target",
+			nodename:           targets.DefaultEmulatorNodename,
+			serialNum:          "EM-REBOOT1",
+			existing:           []ffxutil.RegisteredTarget{peer},
+			noExperiment:       true,
+			ffxTarget:          "id:EM-REBOOT1",
+			wantResolveIPCalls: 1,
+			wantTarget:         "fe80::2%qemu",
 		},
 		{
-			name:       "unidentifiable_target_not_registered",
-			existing:   []ffxutil.RegisteredTarget{peer},
-			want:       []ffxutil.RegisteredTarget{peer},
-			wantTarget: "fe80::2%qemu",
+			name:               "unidentifiable_target",
+			existing:           []ffxutil.RegisteredTarget{peer},
+			wantResolveIPCalls: 1,
+			wantTarget:         "fe80::2%qemu",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2991,8 +3084,12 @@ func TestFFXTesterReconnect_UpdatesRegisteredTargets(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if err := tester.Reconnect(t.Context()); err != nil {
-				t.Fatalf("Reconnect() unexpected error: %s", err)
+			err := tester.Reconnect(t.Context())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Reconnect() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if target.resolveIPCalls != tc.wantResolveIPCalls {
+				t.Errorf("ResolveIP() called %d times, want %d", target.resolveIPCalls, tc.wantResolveIPCalls)
 			}
 			if got := target.GetFFX().GetTarget(); got != tc.wantTarget {
 				t.Errorf("Reconnect() target.GetFFX().GetTarget() = %q, want %q", got, tc.wantTarget)
@@ -3001,8 +3098,95 @@ func TestFFXTesterReconnect_UpdatesRegisteredTargets(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadRegisteredTargets() failed: %s", err)
 			}
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("LoadRegisteredTargets() mismatch (-want +got):\n%s", diff)
+			if diff := cmp.Diff(tc.existing, got); diff != "" {
+				t.Errorf("LoadRegisteredTargets() changed by Reconnect (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestFFXTesterReconnect_SyncsAddressWithRegistry checks that when ffx reaches
+// an `id:<serial>` target at once because botanist's registry watch already
+// recorded its new address, Reconnect still points the environment and testbed
+// config at that address.
+func TestFFXTesterReconnect_SyncsAddressWithRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// registered is the target's address in the registry.
+		registered string
+		// wantAddr is the device address in the environment and testbed config
+		// after reconnecting.
+		wantAddr string
+	}{
+		{name: "changed_address", registered: "fe80::2%qemu", wantAddr: "fe80::2%qemu"},
+		{name: "address_with_port", registered: "[fe80::2%qemu]:8022", wantAddr: "fe80::2%qemu"},
+		{name: "unchanged_address", registered: "fe80::1%qemu", wantAddr: "fe80::1%qemu"},
+		{name: "non_ip_address", registered: "usb:cid:3", wantAddr: "fe80::1%qemu"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			realFFX, target, tester := newReconnectHarness(t)
+			// The registry is already current, so ffx reaches the target at once.
+			ffxTesterReconnect = func(_ *FFXTester, _ context.Context) error { return nil }
+			realFFX.SetTarget("id:EM-REBOOT1")
+			t.Setenv(botanistconstants.DeviceAddrEnvKey, "fe80::1%qemu")
+			t.Setenv(botanistconstants.IPv6AddrEnvKey, "fe80::1%qemu")
+			testbedConfigPath := filepath.Join(t.TempDir(), "testbed.json")
+			t.Setenv(botanistconstants.TestbedConfigEnvKey, testbedConfigPath)
+			tester.testbedConfig = []any{
+				targets.FuchsiaTestbedConfig{
+					Nodename: targets.DefaultEmulatorNodename,
+					IPv6:     "fe80::1%qemu",
+				},
+			}
+			initialTestbed, err := json.Marshal(tester.testbedConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(testbedConfigPath, initialTestbed, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			registered := []ffxutil.RegisteredTarget{
+				{Nodename: targets.DefaultEmulatorNodename, ID: "EM-REBOOT1", Address: tc.registered},
+			}
+			if err := realFFX.RegisterTargets(registered); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tester.Reconnect(t.Context()); err != nil {
+				t.Fatalf("Reconnect() unexpected error: %s", err)
+			}
+			if got := os.Getenv(botanistconstants.DeviceAddrEnvKey); got != tc.wantAddr {
+				t.Errorf("%s = %q, want %q", botanistconstants.DeviceAddrEnvKey, got, tc.wantAddr)
+			}
+			if got := os.Getenv(botanistconstants.IPv6AddrEnvKey); got != tc.wantAddr {
+				t.Errorf("%s = %q, want %q", botanistconstants.IPv6AddrEnvKey, got, tc.wantAddr)
+			}
+			testbedBytes, err := os.ReadFile(testbedConfigPath)
+			if err != nil {
+				t.Fatalf("failed to read testbed config: %s", err)
+			}
+			var gotTestbed []targets.FuchsiaTestbedConfig
+			if err := json.Unmarshal(testbedBytes, &gotTestbed); err != nil {
+				t.Fatalf("failed to unmarshal testbed config: %s", err)
+			}
+			wantTestbed := []targets.FuchsiaTestbedConfig{
+				{
+					Nodename: targets.DefaultEmulatorNodename,
+					IPv6:     tc.wantAddr,
+				},
+			}
+			if diff := cmp.Diff(wantTestbed, gotTestbed); diff != "" {
+				t.Errorf("testbed config mismatch (-want +got):\n%s", diff)
+			}
+			if got := target.GetFFX().GetTarget(); got != "id:EM-REBOOT1" {
+				t.Errorf("Reconnect() target.GetFFX().GetTarget() = %q, want %q", got, "id:EM-REBOOT1")
+			}
+			got, err := realFFX.LoadRegisteredTargets()
+			if err != nil {
+				t.Fatalf("LoadRegisteredTargets() failed: %s", err)
+			}
+			if diff := cmp.Diff(registered, got); diff != "" {
+				t.Errorf("LoadRegisteredTargets() changed by Reconnect (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -73,7 +73,16 @@ def _fix(edits, applicability = "safe"):
         ],
     }
 
-def _run_ruff(files, diagnostics):
+def _run_ruff(files, diagnostics, **kwargs):
+    """Runs ruff_lint with mocked diagnostics.
+
+    Files given as plain strings are affected but have no changed lines, so
+    their findings are warnings. Use testing.file() to set changed lines.
+    """
+    files = {
+        path: testing.file(spec, affected_lines = []) if type(spec) == "string" else spec
+        for path, spec in files.items()
+    }
     return testing.run(
         _ruff_lint,
         files = files,
@@ -83,6 +92,7 @@ def _run_ruff(files, diagnostics):
                 stdout = json.encode(diagnostics),
             ),
         ],
+        **kwargs
     )
 
 def test_ruff_lint_safe_fix():
@@ -202,3 +212,82 @@ def test_ruff_lint_no_python_files():
     # No exec_mocks: fails if ruff is run.
     res = testing.run(_ruff_lint, files = {"foo.txt": "hello\n"})
     asserts.eq(res.findings, ())
+
+def _undefined_name(filepath, row = 1):
+    return _diag(filepath, "F821", "Undefined name `x`", (row, 7), (row, 8))
+
+def test_ruff_lint_changed_lines_are_errors():
+    """Findings on lines the change adds or modifies are errors; others are warnings."""
+    res = _run_ruff(
+        {
+            "foo.py": testing.file(
+                "print(x)\nprint(x)\n",
+                affected_lines = [(2, "print(x)")],
+            ),
+        },
+        [_undefined_name("foo.py", 1), _undefined_name("foo.py", 2)],
+    )
+    asserts.eq(
+        [(f.line, f.level) for f in res.findings],
+        [(1, "warning"), (2, "error")],
+    )
+    asserts.true("on a line this change adds or modifies" in res.findings[1].message)
+    asserts.true("`# noqa: F821`" in res.findings[1].message)
+    asserts.true("This is an error" not in res.findings[0].message)
+
+def test_ruff_lint_multiline_finding():
+    """A finding is an error if any line of its span is changed."""
+    res = _run_ruff(
+        {
+            "foo.py": testing.file(
+                "def f():\n    pass\n",
+                affected_lines = [(2, "    pass")],
+            ),
+        },
+        [_diag("foo.py", "B999", "Multi-line finding", (1, 1), (2, 9))],
+    )
+    asserts.eq([f.level for f in res.findings], ["error"])
+
+def test_ruff_lint_new_file_is_error():
+    """Every line of a new file is a changed line."""
+    res = _run_ruff(
+        {"new.py": testing.file("x = 1\nprint(x)\nprint(y)\n", action = "A")},
+        [_undefined_name("new.py", 3)],
+    )
+    asserts.eq([(f.filepath, f.level) for f in res.findings], [("new.py", "error")])
+
+def test_ruff_lint_nested_repo_is_warning():
+    """In nested repositories, all findings are warnings."""
+    res = _run_ruff(
+        {"new.py": testing.file("print(x)\n", action = "A")},
+        [_undefined_name("new.py")],
+        subdir = "vendor/foo",
+        vars = {"fuchsia_dir": "../.."},
+    )
+    asserts.eq([(f.filepath, f.level) for f in res.findings], [("new.py", "warning")])
+
+def test_ruff_lint_file_errors_in_touched_files():
+    """Syntax and I/O errors are errors in any file the change touches.
+
+    They can be reported past the last line (an unclosed bracket at EOF) or at
+    line 1 (E902), which needn't be a changed line, and `# noqa` doesn't apply
+    to them.
+    """
+    res = _run_ruff(
+        {
+            "eof.py": testing.file("x = (\n", affected_lines = [(1, "x = (")]),
+            "io.py": testing.file("x = 1\ny = 2\n", affected_lines = [(2, "y = 2")]),
+            "untouched.py": testing.file("x = (\n", action = ""),
+        },
+        [
+            _diag("eof.py", "invalid-syntax", "unexpected EOF while parsing", (2, 1), (2, 1)),
+            _diag("io.py", "E902", "Permission denied", (1, 1), (1, 1)),
+            _diag("untouched.py", "invalid-syntax", "unexpected EOF while parsing", (2, 1), (2, 1)),
+        ],
+    )
+    asserts.eq(
+        [(f.filepath, f.level) for f in res.findings],
+        [("eof.py", "error"), ("io.py", "error"), ("untouched.py", "warning")],
+    )
+    for f in res.findings:
+        asserts.true("noqa" not in f.message)

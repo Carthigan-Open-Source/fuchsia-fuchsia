@@ -95,6 +95,10 @@ impl Interface for PartitionBackend {
         passthrough.serve(stream).await
     }
 
+    fn supports_mapper(&self) -> bool {
+        !self.offset_map.is_empty() && self.partition.gpt().is_some_and(|gpt| gpt.has_mapper())
+    }
+
     fn open_mapper_session(
         session_manager: Arc<SessionManager<Self>>,
         session: ServerEnd<fblock::MapperSessionMarker>,

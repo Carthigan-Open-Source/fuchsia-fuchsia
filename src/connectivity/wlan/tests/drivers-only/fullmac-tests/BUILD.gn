@@ -17,6 +17,7 @@ rust_wlan_integration_test("fullmac-tests") {
     "//sdk/rust/zx",
     "//src/connectivity/wlan/lib/common/rust/:wlan-common",
     "//src/connectivity/wlan/lib/ieee80211",
+    "//src/connectivity/wlan/lib/power_manager:power_manager_testing",
     "//src/connectivity/wlan/lib/rsn:wlan-rsn",
     "//src/connectivity/wlan/tests/drivers-only/common",
     "//src/connectivity/wlan/tests/helpers/fullmac-helpers",

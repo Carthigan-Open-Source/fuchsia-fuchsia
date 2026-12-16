@@ -245,6 +245,21 @@ fx_packaged_binary(
 )
 
 fx_cc_binary(
+    name = "failed-fd-child",
+    testonly = True,
+    srcs = ["fdio_failed_fd_child.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/fdio"],
+)
+
+fx_packaged_binary(
+    name = "failed-fd-child_packaged_bin",
+    testonly = True,
+    binary = ":failed-fd-child",
+    binary_name = "failed-fd-child",
+)
+
+fx_cc_binary(
     name = "hello-world",
     testonly = True,
     srcs = ["hello.cc"],
@@ -334,6 +349,7 @@ fx_test_component(
         ":chroot-child_packaged_bin",
         ":cwd-child_packaged_bin",
         ":echo-args_packaged_bin",
+        ":failed-fd-child_packaged_bin",
         ":fdio-test_packaged_bin",
         ":hello-world_packaged_bin",
         ":no-startup-cwd-child_packaged_bin",

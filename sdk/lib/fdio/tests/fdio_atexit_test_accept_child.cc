@@ -25,8 +25,9 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  zx::unowned_channel unowned_handle(handle);
   int fd;
-  zx_status_t status = fdio_fd_create(handle.get(), &fd);
+  zx_status_t status = fdio_fd_create(handle.release(), &fd);
   if (status != ZX_OK) {
     printf("failed to create file descriptor: %s\n", zx_status_get_string(status));
     return 1;
@@ -55,13 +56,13 @@ int main(int argc, char** argv) {
   // unwind this process cleanly. This machinery is in the server.
 
   // We need to wait for the accept call to come in.
-  status = handle.wait_one(ZX_USER_SIGNAL_0, zx::time::infinite(), nullptr);
+  status = unowned_handle->wait_one(ZX_USER_SIGNAL_0, zx::time::infinite(), nullptr);
   if (status != ZX_OK) {
     printf("failed to wait for accept call: %s\n", zx_status_get_string(status));
     return 1;
   }
 
-  status = handle.signal_peer(0, ZX_USER_SIGNAL_0);
+  status = unowned_handle->signal_peer(0, ZX_USER_SIGNAL_0);
   if (status != ZX_OK) {
     printf("failed to signal peer: %s\n", zx_status_get_string(status));
     return 1;

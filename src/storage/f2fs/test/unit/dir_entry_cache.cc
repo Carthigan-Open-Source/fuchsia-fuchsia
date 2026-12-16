@@ -104,7 +104,7 @@ TEST_F(DirEntryCacheTest, CacheDataValidation) {
     size_t bit_pos = 0;
     while ((bit_pos = dentry_bitmap.FindNextBit(bit_pos)) < kNrDentryInBlock) {
       DirEntry *de = &dentry_block->dentry[bit_pos];
-      uint32_t slots = (LeToCpu(de->name_len) + kNameLen - 1) / kNameLen;
+      uint32_t slots = (de->name_len + kNameLen - 1) / kNameLen;
 
       // If child name is found in the block, check if contents are valid
       if (std::string(reinterpret_cast<char *>(dentry_block->filename[bit_pos]),

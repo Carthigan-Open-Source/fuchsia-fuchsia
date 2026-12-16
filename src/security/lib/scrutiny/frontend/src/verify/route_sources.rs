@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Error, Result, anyhow};
 use capability_source::CapabilitySource;
+use cm_fidl_analyzer::component_instance::{ComponentInstanceForAnalyzer, PackageOrigin};
 use cm_fidl_analyzer::component_model::{AnalyzerModelError, ComponentModelForAnalyzer};
 use cm_fidl_analyzer::route::VerifyRouteResult;
 use cm_fidl_analyzer::{PkgUrlMatch, match_absolute_component_urls};
@@ -12,7 +13,7 @@ use cm_types::{HandleType, Name, Path, Url};
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use futures::FutureExt;
 use moniker::Moniker;
-use routing::component_instance::ComponentInstanceInterface;
+use routing::component_instance::{ComponentInstanceInterface, ExtendedInstanceInterface};
 use scrutiny_collection::core::{Component, ComponentSource, Components};
 use scrutiny_collection::model::DataModel;
 use scrutiny_collection::v2_component_model::V2ComponentModel;
@@ -25,6 +26,10 @@ use std::sync::Arc;
 use thiserror::Error as ThisError;
 
 const MISSING_TARGET_INSTANCE: &str = "Target instance is missing from component model";
+const EMPTY_ANY_OF_GROUP: &str = "any_of group must contain at least one target specification";
+const MISSING_ANY_OF_TARGET: &str =
+    "None of the target instances in any_of group exist in component model";
+const DUPLICATE_TARGET_INSTANCE: &str = "Duplicate target_node_path in route sources config";
 const GATHER_FAILED: &str = "Target instance failed to gather routes_to_skip and routes_to_verify";
 const ROUTE_LISTS_INCOMPLETE: &str = "Component route skip list + verify list incomplete";
 const ROUTE_LISTS_OVERLAP: &str = "Component route skip list + verify list contains duplicates";
@@ -38,25 +43,97 @@ pub struct RouteSourcesRequest {
     pub input: String,
 }
 
-/// Content of a request to a `RouteSourcesController`, containing an exhuastive
+/// Content of a request to a `RouteSourcesController`, containing an exhaustive
 /// list of routes to zero or more component instances.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteSourcesConfig {
-    pub component_routes: Vec<RouteSourcesSpec>,
+    pub component_routes: Vec<RouteSourcesEntry>,
+}
+
+/// An entry in `component_routes`: either a single required component target or
+/// an `any_of` soft-transition group where at least one member must exist and
+/// every existing member is verified.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum RouteSourcesEntry {
+    Component(RouteSourcesSpec),
+    AnyOf(RouteSourcesAnyOf),
+}
+
+#[cfg(test)]
+impl RouteSourcesEntry {
+    fn as_component(&self) -> &RouteSourcesSpec {
+        match self {
+            Self::Component(spec) => spec,
+            Self::AnyOf(_) => panic!("expected RouteSourcesEntry::Component"),
+        }
+    }
+}
+
+/// Flat wire representation of [`RouteSourcesEntry`] so serde reports precise
+/// field-level errors and enforces `deny_unknown_fields` without buffering into
+/// untagged `Content`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteSourcesEntryWire {
+    target_node_path: Option<Moniker>,
+    routes_to_skip: Option<Vec<UseSpec>>,
+    routes_to_verify: Option<Vec<RouteMatch>>,
+    any_of: Option<Vec<RouteSourcesSpec>>,
+}
+
+impl<'de> Deserialize<'de> for RouteSourcesEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = RouteSourcesEntryWire::deserialize(deserializer)?;
+        match (wire.any_of, wire.target_node_path, wire.routes_to_skip, wire.routes_to_verify) {
+            (Some(any_of), None, None, None) => Ok(Self::AnyOf(RouteSourcesAnyOf { any_of })),
+            (None, Some(target_node_path), Some(routes_to_skip), Some(routes_to_verify)) => {
+                Ok(Self::Component(RouteSourcesSpec {
+                    target_node_path,
+                    routes_to_skip,
+                    routes_to_verify,
+                }))
+            }
+            (Some(_), _, _, _) => Err(serde::de::Error::custom(
+                "`any_of` cannot be combined with `target_node_path`, `routes_to_skip`, or `routes_to_verify`",
+            )),
+            (None, target_node_path, routes_to_skip, routes_to_verify) => {
+                if target_node_path.is_none() {
+                    Err(serde::de::Error::missing_field("target_node_path"))
+                } else if routes_to_skip.is_none() {
+                    Err(serde::de::Error::missing_field("routes_to_skip"))
+                } else if routes_to_verify.is_none() {
+                    Err(serde::de::Error::missing_field("routes_to_verify"))
+                } else {
+                    unreachable!()
+                }
+            }
+        }
+    }
+}
+
+/// A soft-transition group of alternative component route specifications (e.g.,
+/// old and new monikers during a component rename/move). At least one listed
+/// component must exist in the component tree, and every existing member in the
+/// group is fully verified.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSourcesAnyOf {
+    pub any_of: Vec<RouteSourcesSpec>,
 }
 
 /// Specification of all routes to a component instance in the component tree.
 /// Each route must be listed, either to be verified or skipped by the verifier.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteSourcesSpec {
     /// TODO(https://fxbug.dev/42053778): rename to `target_moniker`.
     /// `Moniker` of the component instance whose routes are to be verified.
     pub target_node_path: Moniker,
-    /// If true, verification of the component instance will be skipped if the
-    /// component instance does not exist in the component tree.
-    /// Allows soft transitions of adding/removing/renaming components.
-    #[serde(default)]
-    pub skip_if_target_node_missing: bool,
     /// Routes that are expected to be present, but do not require verification.
     pub routes_to_skip: Vec<UseSpec>,
     /// Route specification and route source matching information for routes
@@ -67,6 +144,7 @@ pub struct RouteSourcesSpec {
 /// Input query type for matching routes by target. Usually, either a `path` or
 /// a `name` or a `source_name` is specified.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct UseSpec {
     /// Route capability types.
     #[serde(rename = "use_type")]
@@ -113,6 +191,7 @@ impl Matches<UseDecl> for UseSpec {
 
 /// Input query type for matching routes by target and source.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(from = "RouteMatchWire")]
 pub struct RouteMatch {
     /// Route information to match an entry in the component instance `uses`
     /// array.
@@ -124,11 +203,43 @@ pub struct RouteMatch {
     source: SourceSpec,
 }
 
+/// Flat wire representation of [`RouteMatch`] so serde can enforce
+/// `deny_unknown_fields` (which serde forbids combining with `#[serde(flatten)]`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteMatchWire {
+    use_type: CapabilityTypeName,
+    use_path: Option<Path>,
+    use_numbered_handle: Option<HandleType>,
+    use_name: Option<Name>,
+    use_source_name: Option<Name>,
+    source_node_path: Moniker,
+    source_name: Name,
+}
+
+impl From<RouteMatchWire> for RouteMatch {
+    fn from(wire: RouteMatchWire) -> Self {
+        Self {
+            target: UseSpec {
+                type_name: wire.use_type,
+                path: wire.use_path,
+                numbered_handle: wire.use_numbered_handle,
+                name: wire.use_name,
+                source_name: wire.use_source_name,
+            },
+            source: SourceSpec {
+                moniker: wire.source_node_path,
+                capability: SourceDeclSpec { name: wire.source_name },
+            },
+        }
+    }
+}
+
 /// Input query type for matching a route source.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SourceSpec {
-    /// `Moniker` prefix expected at the source instance.
-    /// TODO(https://fxbug.dev/42053778): Rename serde key to to `source_moniker`.
+    /// Exact `Moniker` expected at the source instance.
+    /// TODO(https://fxbug.dev/42053778): Rename serde key to `source_moniker`.
     #[serde(rename = "source_node_path")]
     moniker: Moniker,
     /// Capability declaration expected at the source instance.
@@ -136,29 +247,22 @@ pub struct SourceSpec {
     capability: SourceDeclSpec,
 }
 
-/// Input query type for matching a capability declaration. Usually, either a
-// `path` or a `name` is specified.
+/// Input query type for matching a capability declaration at the route source.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceDeclSpec {
-    /// Path designated in capability declaration, if any.
-    #[serde(rename = "source_path_prefix")]
-    pub path_prefix: Option<Path>,
-    /// Name designated in capability declaration, if any.
+    /// Name designated in capability declaration.
     #[serde(rename = "source_name")]
-    pub name: Option<Name>,
+    pub name: Name,
 }
 
-/// Match a `CapabilityDecl` to a `SourceDeclSpec`. Only the `name` is matched because matching
-/// `path_prefix` requires complete capability route.
+/// Match a `CapabilityDecl` to a `SourceDeclSpec`.
 impl Matches<CapabilityDecl> for SourceDeclSpec {
     const NAME: &'static str = "source declaration spec";
     const OTHER_NAME: &'static str = "capability declaration";
 
     fn matches(&self, other: &CapabilityDecl) -> Result<bool> {
-        Ok(match &self.name {
-            Some(name) => name == other.name(),
-            None => true,
-        })
+        Ok(&self.name == other.name())
     }
 }
 
@@ -356,24 +460,45 @@ fn match_component_url(
 }
 
 fn check_pkg_source(
-    using_node: &Moniker,
+    moniker: &Moniker,
     component_model: &Arc<ComponentModelForAnalyzer>,
     components: &Vec<Component>,
 ) -> Result<(), RouteSourceError> {
     let instance = component_model
-        .get_instance(using_node)
-        .map_err(|_e| RouteSourceError::MonikerNotFoundInTree(using_node.clone()))?;
+        .get_instance(moniker)
+        .map_err(|_e| RouteSourceError::MonikerNotFoundInTree(moniker.clone()))?;
 
-    let parsed_instance_pkg_url = AbsoluteComponentUrl::parse(instance.url().as_str()).ok();
+    // Subpackage components inherit trust provenance from the nearest
+    // top-level resolving superpackage along their actual resolution chain,
+    // rather than from a single global source on the shared subpackage hash.
+    let mut pkg_instance = instance;
+    while matches!(pkg_instance.package_origin(), PackageOrigin::Subpackage(_)) {
+        match pkg_instance.try_get_parent() {
+            Ok(ExtendedInstanceInterface::Component(parent)) => {
+                pkg_instance = parent;
+            }
+            Ok(ExtendedInstanceInterface::AboveRoot(_)) | Err(_) => {
+                return Err(RouteSourceError::ComponentInstanceLookupByUrlFailed(
+                    pkg_instance.url().to_string(),
+                ));
+            }
+        }
+    }
+
+    let parsed_instance_pkg_url = AbsoluteComponentUrl::parse(pkg_instance.url().as_str()).ok();
     let matches: Vec<&Component> = components
         .iter()
         .filter(|component| {
-            match_component_url(instance.url(), parsed_instance_pkg_url.as_ref(), &component.url)
+            match_component_url(
+                pkg_instance.url(),
+                parsed_instance_pkg_url.as_ref(),
+                &component.url,
+            )
         })
         .collect();
     if matches.len() == 0 {
         return Err(RouteSourceError::ComponentInstanceLookupByUrlFailed(
-            instance.url().to_string(),
+            pkg_instance.url().to_string(),
         ));
     }
     if matches.len() > 1 {
@@ -385,7 +510,7 @@ fn check_pkg_source(
     match &matches[0].source {
         ComponentSource::ZbiBootfs | ComponentSource::StaticPackage(_) => Ok(()),
         source => Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
-            using_node.clone(),
+            moniker.clone(),
             source.clone(),
         )),
     }
@@ -409,20 +534,14 @@ fn process_verify_result<'a>(
             {
                 let capability: CapabilityDecl =
                     capability.try_into().map_err(|_| RouteSourceError::MissingSourceCapability)?;
-                let matches_result: Result<Vec<bool>> =
-                    vec![route.route_match.source.capability.matches(&capability)]
-                        .into_iter()
-                        .collect();
-                let source = Source { moniker, capability };
-                match matches_result {
-                    Ok(source_and_cap_res) => {
-                        if source_and_cap_res[0] {
-                            Ok(source)
-                        } else {
-                            Err(RouteSourceError::RouteMismatch(source))
-                        }
-                    }
-                    Err(_) => Err(RouteSourceError::RouteMismatch(source)),
+                let moniker_matches = moniker == route.route_match.source.moniker;
+                let capability_matches =
+                    route.route_match.source.capability.matches(&capability).unwrap_or(false);
+                if moniker_matches && capability_matches {
+                    check_pkg_source(&moniker, component_model, components)?;
+                    Ok(Source { moniker, capability })
+                } else {
+                    Err(RouteSourceError::RouteMismatch(Source { moniker, capability }))
                 }
             } else {
                 Err(RouteSourceError::MissingSourceCapability)
@@ -449,53 +568,119 @@ impl RouteSourcesController {
         Ok(VerifyRouteSourcesResults { deps, results })
     }
 
+    fn verify_spec(
+        component_routes: &RouteSourcesSpec,
+        target_instance: &Arc<ComponentInstanceForAnalyzer>,
+        component_model: &Arc<ComponentModelForAnalyzer>,
+        components: &Vec<Component>,
+    ) -> Result<Vec<VerifyRouteSourcesResult>> {
+        let target_moniker = &component_routes.target_node_path;
+        let (_, routes_to_verify) =
+            gather_routes(component_routes, target_instance.decl_for_testing(), target_moniker)
+                .context(format!(
+                    "{}; target instance: {}",
+                    GATHER_FAILED,
+                    target_moniker.clone()
+                ))?;
+
+        let mut component_results = Vec::new();
+        for route in routes_to_verify.into_iter() {
+            // For some capabilities, a single use declaration can result in 2 route verifications
+            // (e.g. for storage capabilities, we check routing for both the storage capability itself
+            // and for its backing directory capability.)
+            for verify_result in component_model
+                .check_use_capability(route.use_decl, target_instance)
+                .now_or_never()
+                .unwrap()
+            {
+                let result =
+                    process_verify_result(verify_result, &route, component_model, components);
+                let query = route.route_match.clone();
+                component_results.push(VerifyRouteSourcesResult { query, result });
+            }
+        }
+        Ok(component_results)
+    }
+
     fn run(
         component_model: &Arc<ComponentModelForAnalyzer>,
         components: &Vec<Component>,
         config: &RouteSourcesConfig,
     ) -> Result<HashMap<String, Vec<VerifyRouteSourcesResult>>> {
         let mut results = HashMap::new();
-        for component_routes in config.component_routes.iter() {
-            let target_moniker = &component_routes.target_node_path;
-            let target_instance = match component_model.get_instance(target_moniker) {
-                Ok(target_instance) => target_instance,
-                Err(routing::error::ComponentInstanceError::InstanceNotFound { .. })
-                    if component_routes.skip_if_target_node_missing =>
-                {
-                    continue;
+        let mut seen_targets: HashSet<Moniker> = HashSet::new();
+
+        for entry in config.component_routes.iter() {
+            match entry {
+                RouteSourcesEntry::Component(component_routes) => {
+                    let target_moniker = &component_routes.target_node_path;
+                    if !seen_targets.insert(target_moniker.clone()) {
+                        return Err(anyhow!(
+                            "{}; target instance: {}",
+                            DUPLICATE_TARGET_INSTANCE,
+                            target_moniker
+                        ));
+                    }
+                    let target_instance =
+                        component_model.get_instance(target_moniker).context(format!(
+                            "{}; target instance: {}",
+                            MISSING_TARGET_INSTANCE, target_moniker,
+                        ))?;
+                    let component_results = Self::verify_spec(
+                        component_routes,
+                        &target_instance,
+                        component_model,
+                        components,
+                    )?;
+                    results.insert(target_moniker.to_string(), component_results);
                 }
-                e @ Err(_) => e.context(format!(
-                    "{}; target instance: {}",
-                    MISSING_TARGET_INSTANCE, target_moniker,
-                ))?,
-            };
-
-            let (_, routes_to_verify) =
-                gather_routes(component_routes, target_instance.decl_for_testing(), target_moniker)
-                    .context(format!(
-                        "{}; target instance: {}",
-                        GATHER_FAILED,
-                        target_moniker.clone()
-                    ))?;
-
-            let mut component_results = Vec::new();
-            for route in routes_to_verify.into_iter() {
-                // For some capabilities, a single use declaration can result in 2 route verifications
-                // (e.g. for storage capabilities, we check routing for both the storage capability itself
-                // and for its backing directory capability.)
-                for verify_result in component_model
-                    .check_use_capability(route.use_decl, &target_instance)
-                    .now_or_never()
-                    .unwrap()
-                {
-                    let result =
-                        process_verify_result(verify_result, &route, component_model, components);
-                    let query = route.route_match.clone();
-                    component_results.push(VerifyRouteSourcesResult { query, result });
+                RouteSourcesEntry::AnyOf(group) => {
+                    if group.any_of.is_empty() {
+                        return Err(anyhow!("{}", EMPTY_ANY_OF_GROUP));
+                    }
+                    let mut matched_count = 0usize;
+                    for component_routes in group.any_of.iter() {
+                        let target_moniker = &component_routes.target_node_path;
+                        if !seen_targets.insert(target_moniker.clone()) {
+                            return Err(anyhow!(
+                                "{}; target instance: {}",
+                                DUPLICATE_TARGET_INSTANCE,
+                                target_moniker
+                            ));
+                        }
+                        match component_model.get_instance(target_moniker) {
+                            Ok(target_instance) => {
+                                matched_count += 1;
+                                let component_results = Self::verify_spec(
+                                    component_routes,
+                                    &target_instance,
+                                    component_model,
+                                    components,
+                                )?;
+                                results.insert(target_moniker.to_string(), component_results);
+                            }
+                            Err(routing::error::ComponentInstanceError::InstanceNotFound {
+                                ..
+                            }) => continue,
+                            Err(err) => {
+                                return Err(err).context(format!(
+                                    "{}; target instance: {}",
+                                    MISSING_TARGET_INSTANCE, target_moniker,
+                                ));
+                            }
+                        }
+                    }
+                    if matched_count == 0 {
+                        let candidates: Vec<String> =
+                            group.any_of.iter().map(|s| s.target_node_path.to_string()).collect();
+                        return Err(anyhow!(
+                            "{}; candidates: [{}]",
+                            MISSING_ANY_OF_TARGET,
+                            candidates.join(", ")
+                        ));
+                    }
                 }
             }
-
-            results.insert(target_moniker.to_string(), component_results);
         }
         Ok(results)
     }
@@ -504,8 +689,9 @@ impl RouteSourcesController {
 #[cfg(test)]
 mod tests {
     use super::{
-        AbsoluteComponentUrl, MISSING_TARGET_INSTANCE, Matches, ROUTE_LISTS_INCOMPLETE,
-        ROUTE_LISTS_OVERLAP, RouteMatch, RouteSourcesConfig, RouteSourcesController,
+        AbsoluteComponentUrl, DUPLICATE_TARGET_INSTANCE, EMPTY_ANY_OF_GROUP, MISSING_ANY_OF_TARGET,
+        MISSING_TARGET_INSTANCE, Matches, ROUTE_LISTS_INCOMPLETE, ROUTE_LISTS_OVERLAP, RouteMatch,
+        RouteSourcesAnyOf, RouteSourcesConfig, RouteSourcesController, RouteSourcesEntry,
         RouteSourcesSpec, SourceDeclSpec, SourceSpec, UseSpec, match_component_url,
     };
     use crate::verify::route_sources::{RouteSourceError, Source, VerifyRouteSourcesResult};
@@ -955,12 +1141,11 @@ mod tests {
         let components = &data_model.get::<Components>()?.entries;
         // Vacuous request: Confirms that @root_url uses no input capabilities.
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::root(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
 
@@ -976,71 +1161,17 @@ mod tests {
         let components = &data_model.get::<Components>()?.entries;
         // Request checking routes of a component instance that does not exist.
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("does/not/exist").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         // Not using `err_start_with` because matching `err` string, not
         // `err.root_cause()` string; `MISSING_TARGET_INSTANCE` is the last context
         // attached to the error, which originates elsewhere.
         assert!(err.to_string().starts_with(MISSING_TARGET_INSTANCE));
-
-        Ok(())
-    }
-
-    #[fuchsia::test]
-    fn test_component_routes_missing_target_ignored() -> Result<()> {
-        let data_model = valid_two_instance_two_dir_tree_model(Some(
-            valid_two_instance_two_dir_components_model(None)?,
-        ))?;
-        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
-        let components = &data_model.get::<Components>()?.entries;
-        // Request checking routes of a component instance that does not exist.
-        let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
-                target_node_path: Moniker::parse_str("does/not/exist").unwrap(),
-                skip_if_target_node_missing: true,
-                routes_to_skip: vec![],
-                // This route will not be verified but verification itself will succeed because
-                // the target node does not exist in the topology and skip_if_target_node_missing
-                // is true.
-                routes_to_verify: vec![
-                    // config.component_routes[0].routes_to_verify[0]:
-                    // Match route:
-                    //   @one_dir_provider_url
-                    //     -> @root_url
-                    //     -> @one_dir_user_url.
-                    RouteMatch {
-                        target: UseSpec {
-                            type_name: CapabilityTypeName::Directory,
-                            path: Some(Path::from_str("/data/from/provider").unwrap()),
-                            name: None,
-                            source_name: None,
-                            numbered_handle: None,
-                        },
-                        source: SourceSpec {
-                            moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
-                        },
-                    },
-                ],
-            }],
-        };
-        let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
-        assert_eq!(result, hashmap! {});
 
         Ok(())
     }
@@ -1055,12 +1186,11 @@ mod tests {
         // Request fails because not all capabilities used by @two_dir_user_url
         // are listed in `routes_to_skip` + `routes_to_verify`.
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config,));
         assert!(err.root_cause().to_string().starts_with(ROUTE_LISTS_INCOMPLETE));
@@ -1078,9 +1208,8 @@ mod tests {
         // Successful request that confirms but does not verify sources on all capabilities used by
         // @two_dir_user_url.
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1098,7 +1227,7 @@ mod tests {
                     },
                 ],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
         assert_eq!(
@@ -1124,9 +1253,8 @@ mod tests {
         // new routes are added to `routes_to_skip` config first, then added to
         // the corresponding component manifest.
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1151,7 +1279,7 @@ mod tests {
                     },
                 ],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
         assert_eq!(
@@ -1172,9 +1300,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     // Skip @root_url -> @two_dir_user_url route.
                     UseSpec {
@@ -1201,20 +1328,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
 
@@ -1223,9 +1341,9 @@ mod tests {
             hashmap! {
                 "two_dir_user".to_string() => vec![
                     VerifyRouteSourcesResult{
-                        query: config.component_routes[0].routes_to_verify[0].clone(),
+                        query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
                         result: Ok(Source {
-                            moniker: config.component_routes[0].routes_to_verify[0].source.moniker.clone(),
+                            moniker: config.component_routes[0].as_component().routes_to_verify[0].source.moniker.clone(),
                             capability: DirectoryDecl{
                                 name: "provider_dir".parse().unwrap(),
                                 source_path: Some(Path::from_str("/data/to/user").unwrap()),
@@ -1241,80 +1359,6 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_match_some_routes_partial_path() -> Result<()> {
-        let data_model = valid_two_instance_two_dir_tree_model(Some(
-            valid_two_instance_two_dir_components_model(None)?,
-        ))?;
-        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
-        let components = &data_model.get::<Components>()?.entries;
-        let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
-                target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
-                routes_to_skip: vec![
-                    // Skip @root_url -> @two_dir_user_url route.
-                    UseSpec {
-                        type_name: CapabilityTypeName::Directory,
-                        path: Some(Path::from_str("/data/from/root").unwrap()),
-                        name: None,
-                        source_name: None,
-                        numbered_handle: None,
-                    },
-                ],
-                routes_to_verify: vec![
-                    // config.component_routes[0].routes_to_verify[0]:
-                    // Match route:
-                    //   @one_dir_provider_url
-                    //     -> @root_url
-                    //     -> @one_dir_user_url.
-                    RouteMatch {
-                        target: UseSpec {
-                            type_name: CapabilityTypeName::Directory,
-                            path: Some(Path::from_str("/data/from/provider").unwrap()),
-                            name: None,
-                            source_name: None,
-                            numbered_handle: None,
-                        },
-                        source: SourceSpec {
-                            moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match partial path with some (not all) routed
-                                // subdirs.
-                                path_prefix: Some(
-                                    Path::from_str("/data/to/user/provider_subdir/root_subdir")
-                                        .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
-                        },
-                    },
-                ],
-            }],
-        };
-        let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
-        assert_eq!(
-            result,
-            hashmap! {
-                    "two_dir_user".to_string() => vec![
-                        VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[0].clone(),
-                            result: Ok(Source {
-                                moniker: config.component_routes[0].routes_to_verify[0].source.moniker.clone(),
-                                capability: DirectoryDecl{
-                                    name: "provider_dir".parse().unwrap(),
-                                    source_path: Some(Path::from_str("/data/to/user").unwrap()),
-                                    rights: fio::Operations::CONNECT,
-                                }.into(),
-                            })
-                        }
-                    ],
-            }
-        );
-
-        Ok(())
-    }
-
-    #[fuchsia::test]
     fn test_match_all_routes() -> Result<()> {
         let data_model = valid_two_instance_two_dir_tree_model(Some(
             valid_two_instance_two_dir_components_model(None)?,
@@ -1322,9 +1366,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![
                     // config.component_routes[0].routes_to_verify[0]:
@@ -1339,14 +1382,7 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::root(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str("/data/to/user/root_subdir/user_subdir")
-                                        .unwrap(),
-                                ),
-                                name: Some("root_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
                         },
                     },
                     // config.component_routes[0].routes_to_verify[1]:
@@ -1364,20 +1400,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
         assert_eq!(
@@ -1385,9 +1412,9 @@ mod tests {
             hashmap! {
                     "two_dir_user".to_string() => vec![
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[0].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
                             result: Ok(Source {
-                                moniker: config.component_routes[0].routes_to_verify[0].source.moniker.clone(),
+                                moniker: config.component_routes[0].as_component().routes_to_verify[0].source.moniker.clone(),
                                 capability: DirectoryDecl{
                                     name: "root_dir".parse().unwrap(),
                                     source_path: Some(Path::from_str("/data/to/user").unwrap()),
@@ -1396,9 +1423,9 @@ mod tests {
                             })
                         },
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[1].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[1].clone(),
                             result: Ok(Source {
-                                moniker: config.component_routes[0].routes_to_verify[1].source.moniker.clone(),
+                                moniker: config.component_routes[0].as_component().routes_to_verify[1].source.moniker.clone(),
                                 capability: DirectoryDecl{
                                     name: "provider_dir".parse().unwrap(),
                                     source_path: Some(Path::from_str("/data/to/user").unwrap()),
@@ -1423,16 +1450,14 @@ mod tests {
         let config = RouteSourcesConfig {
             component_routes: vec![
                 // Match empty set of routes used by @root_url.
-                RouteSourcesSpec {
+                RouteSourcesEntry::Component(RouteSourcesSpec {
                     target_node_path: Moniker::root(),
-                    skip_if_target_node_missing: false,
                     routes_to_skip: vec![],
                     routes_to_verify: vec![],
-                },
+                }),
                 // Match all routes used by @two_dir_user_url.
-                RouteSourcesSpec {
+                RouteSourcesEntry::Component(RouteSourcesSpec {
                     target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                    skip_if_target_node_missing: false,
                     routes_to_skip: vec![],
                     routes_to_verify: vec![
                         // config.component_routes[1].routes_to_verify[0]:
@@ -1447,13 +1472,7 @@ mod tests {
                             },
                             source: SourceSpec {
                                 moniker: Moniker::root(),
-                                capability: SourceDeclSpec {
-                                    path_prefix: Some(
-                                        Path::from_str("/data/to/user/root_subdir/user_subdir")
-                                            .unwrap(),
-                                    ),
-                                    name: Some("root_dir".parse().unwrap()),
-                                },
+                                capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
                             },
                         },
                         // config.component_routes[1].routes_to_verify[1]:
@@ -1472,18 +1491,12 @@ mod tests {
                             source: SourceSpec {
                                 moniker: Moniker::parse_str("one_dir_provider").unwrap(),
                                 capability: SourceDeclSpec {
-                                    path_prefix: Some(
-                                        Path::from_str(
-                                            "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                        )
-                                        .unwrap(),
-                                    ),
-                                    name: Some("provider_dir".parse().unwrap()),
+                                    name: "provider_dir".parse().unwrap(),
                                 },
                             },
                         },
                     ],
-                },
+                }),
             ],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
@@ -1493,9 +1506,9 @@ mod tests {
                     ".".to_string() => vec![] as Vec<VerifyRouteSourcesResult>,
                     "two_dir_user".to_string() => vec![
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[1].routes_to_verify[0].clone(),
+                            query: config.component_routes[1].as_component().routes_to_verify[0].clone(),
                             result: Ok(Source {
-                                moniker: config.component_routes[1].routes_to_verify[0].source.moniker.clone(),
+                                moniker: config.component_routes[1].as_component().routes_to_verify[0].source.moniker.clone(),
                                 capability: DirectoryDecl{
                                     name: "root_dir".parse().unwrap(),
                                     source_path: Some(Path::from_str("/data/to/user").unwrap()),
@@ -1504,9 +1517,9 @@ mod tests {
                             })
                         },
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[1].routes_to_verify[1].clone(),
+                            query: config.component_routes[1].as_component().routes_to_verify[1].clone(),
                             result: Ok(Source {
-                                moniker: config.component_routes[1].routes_to_verify[1].source.moniker.clone(),
+                                moniker: config.component_routes[1].as_component().routes_to_verify[1].source.moniker.clone(),
                                 capability: DirectoryDecl{
                                     name: "provider_dir".parse().unwrap(),
                                     source_path: Some(Path::from_str("/data/to/user").unwrap()),
@@ -1530,9 +1543,8 @@ mod tests {
         let components = &data_model.get::<Components>()?.entries;
         let source_name = "routed_from_provider";
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1552,7 +1564,7 @@ mod tests {
                     },
                 ],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         // List appears incomplete because `routes_to_skip[0]` fails to match,
@@ -1582,9 +1594,8 @@ mod tests {
         let target_path = format!("{}/{}", target_dirname, target_basename);
         let source_name = "routed_from_provider";
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1606,7 +1617,7 @@ mod tests {
                     },
                 ],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         // List appears incomplete because `routes_to_skip[0]` fails to match,
@@ -1635,9 +1646,8 @@ mod tests {
         let bad_basename = "exist";
         let bad_path = format!("{}/{}", bad_dirname, bad_basename);
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1666,7 +1676,7 @@ mod tests {
                     },
                 ],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
         assert_eq!(result, hashmap! {"two_dir_user".to_string() => vec![]});
@@ -1683,9 +1693,8 @@ mod tests {
         let components = &data_model.get::<Components>()?.entries;
         let dup_name = "/data/from/root";
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1712,7 +1721,7 @@ mod tests {
                     },
                 ],
                 routes_to_verify: vec![],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         err_starts_with!(err, ROUTE_LISTS_OVERLAP);
@@ -1728,9 +1737,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![UseSpec {
                     type_name: CapabilityTypeName::Directory,
                     path: Some(Path::from_str("/data/from/root").unwrap()),
@@ -1749,15 +1757,7 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                     // Intentional error: Duplicate match for same
@@ -1772,14 +1772,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                path_prefix: Some(Path::from_str("/data/to/user").unwrap()),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         err_starts_with!(err, ROUTE_LISTS_OVERLAP);
@@ -1796,9 +1793,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     UseSpec {
                         type_name: CapabilityTypeName::Directory,
@@ -1828,19 +1824,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         err_starts_with!(err, ROUTE_LISTS_OVERLAP);
@@ -1857,9 +1845,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![
                     // Intentional error: No match for `/data/from/root`. That
                     // way number of routes to skip + number of routes to verify
@@ -1885,19 +1872,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
         err_contains!(err, ROUTE_LISTS_OVERLAP);
@@ -1914,9 +1893,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![
                     // config.component_routes[0].routes_to_verify[0]:
@@ -1931,14 +1909,7 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::root(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str("/data/to/user/root_subdir/user_subdir")
-                                        .unwrap(),
-                                ),
-                                name: Some("root_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
                         },
                     },
                     // config.component_routes[0].routes_to_verify[1]:
@@ -1956,20 +1927,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
         assert_eq!(
@@ -1977,11 +1939,11 @@ mod tests {
             hashmap! {
                     "two_dir_user".to_string() => vec![
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[0].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
                             result: Err(RouteSourceError::ComponentInstanceLookupByUrlFailed(make_test_url("two_dir_user").to_string())),
                         },
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[1].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[1].clone(),
                             result: Err(RouteSourceError::ComponentInstanceLookupByUrlFailed(make_test_url("two_dir_user").to_string())),
                         }
                     ],
@@ -2000,9 +1962,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![
                     // config.component_routes[0].routes_to_verify[0]:
@@ -2017,14 +1978,7 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::root(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str("/data/to/user/root_subdir/user_subdir")
-                                        .unwrap(),
-                                ),
-                                name: Some("root_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
                         },
                     },
                     // config.component_routes[0].routes_to_verify[1]:
@@ -2042,20 +1996,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
         assert_eq!(
@@ -2063,11 +2008,11 @@ mod tests {
             hashmap! {
                     "two_dir_user".to_string() => vec![
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[0].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
                             result: Err(RouteSourceError::MultipleComponentsWithSameUrl(duplicate_components.clone())),
                         },
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[1].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[1].clone(),
                             result: Err(RouteSourceError::MultipleComponentsWithSameUrl(duplicate_components)),
                         }
                     ],
@@ -2086,9 +2031,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![],
                 routes_to_verify: vec![
                     // config.component_routes[0].routes_to_verify[0]:
@@ -2103,14 +2047,7 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::root(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str("/data/to/user/root_subdir/user_subdir")
-                                        .unwrap(),
-                                ),
-                                name: Some("root_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
                         },
                     },
                     // config.component_routes[0].routes_to_verify[1]:
@@ -2128,20 +2065,11 @@ mod tests {
                         },
                         source: SourceSpec {
                             moniker: Moniker::parse_str("one_dir_provider").unwrap(),
-                            capability: SourceDeclSpec {
-                                // Match complete path with routed subdirs.
-                                path_prefix: Some(
-                                    Path::from_str(
-                                        "/data/to/user/provider_subdir/root_subdir/user_subdir",
-                                    )
-                                    .unwrap(),
-                                ),
-                                name: Some("provider_dir".parse().unwrap()),
-                            },
+                            capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
                         },
                     },
                 ],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
 
@@ -2150,13 +2078,13 @@ mod tests {
             hashmap! {
                     "two_dir_user".to_string() => vec![
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[0].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
                             result: Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
                                 Moniker::parse_str("two_dir_user").unwrap(),
                                 untrusted_source.clone())),
                         },
                         VerifyRouteSourcesResult{
-                            query: config.component_routes[0].routes_to_verify[1].clone(),
+                            query: config.component_routes[0].as_component().routes_to_verify[1].clone(),
                             result: Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
                                 Moniker::parse_str("two_dir_user").unwrap(),
                                 untrusted_source)),
@@ -2190,9 +2118,8 @@ mod tests {
         let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
         let components = &data_model.get::<Components>()?.entries;
         let config = RouteSourcesConfig {
-            component_routes: vec![RouteSourcesSpec {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
                 target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
-                skip_if_target_node_missing: false,
                 routes_to_skip: vec![UseSpec {
                     type_name: CapabilityTypeName::Directory,
                     path: Some(Path::from_str("/data/from/provider").unwrap()),
@@ -2210,15 +2137,10 @@ mod tests {
                     },
                     source: SourceSpec {
                         moniker: Moniker::root(),
-                        capability: SourceDeclSpec {
-                            path_prefix: Some(
-                                Path::from_str("/data/to/user/root_subdir/user_subdir").unwrap(),
-                            ),
-                            name: Some("root_dir".parse().unwrap()),
-                        },
+                        capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
                     },
                 }],
-            }],
+            })],
         };
         let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
 
@@ -2227,9 +2149,9 @@ mod tests {
             hashmap! {
                 "two_dir_user".to_string() => vec![
                     VerifyRouteSourcesResult{
-                        query: config.component_routes[0].routes_to_verify[0].clone(),
+                        query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
                         result: Ok(Source {
-                            moniker: config.component_routes[0].routes_to_verify[0].source.moniker.clone(),
+                            moniker: config.component_routes[0].as_component().routes_to_verify[0].source.moniker.clone(),
                             capability: DirectoryDecl{
                                 name: "root_dir".parse().unwrap(),
                                 source_path: Some(Path::from_str("/data/to/user").unwrap()),
@@ -2284,5 +2206,738 @@ mod tests {
         assert!(!match_component_url(&boot_url, parsed_boot.as_ref(), &other_boot_url));
         // Pkg component does not match bootfs instance.
         assert!(!match_component_url(&boot_url, parsed_boot.as_ref(), &pinned_pkg_url));
+    }
+
+    #[fuchsia::test]
+    fn test_route_mismatch_wrong_source_moniker() -> Result<()> {
+        let data_model = valid_two_instance_two_dir_tree_model(Some(
+            valid_two_instance_two_dir_components_model(None)?,
+        ))?;
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+
+        // Capability `/data/from/provider` is actually provided by `one_dir_provider`,
+        // not `.` (root). Even though `source_name` matches `"provider_dir"`, the
+        // moniker mismatch must produce `RouteSourceError::RouteMismatch`.
+        let config = RouteSourcesConfig {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
+                target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
+                routes_to_skip: vec![UseSpec {
+                    type_name: CapabilityTypeName::Directory,
+                    path: Some(Path::from_str("/data/from/root").unwrap()),
+                    name: None,
+                    source_name: None,
+                    numbered_handle: None,
+                }],
+                routes_to_verify: vec![RouteMatch {
+                    target: UseSpec {
+                        type_name: CapabilityTypeName::Directory,
+                        path: Some(Path::from_str("/data/from/provider").unwrap()),
+                        name: None,
+                        source_name: None,
+                        numbered_handle: None,
+                    },
+                    source: SourceSpec {
+                        moniker: Moniker::root(),
+                        capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
+                    },
+                }],
+            })],
+        };
+
+        let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        assert_eq!(
+            result,
+            hashmap! {
+                "two_dir_user".to_string() => vec![
+                    VerifyRouteSourcesResult {
+                        query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
+                        result: Err(RouteSourceError::RouteMismatch(Source {
+                            moniker: Moniker::parse_str("one_dir_provider").unwrap(),
+                            capability: DirectoryDecl {
+                                name: "provider_dir".parse().unwrap(),
+                                source_path: Some(Path::from_str("/data/to/user").unwrap()),
+                                rights: fio::Operations::CONNECT,
+                            }.into(),
+                        })),
+                    },
+                ],
+            }
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_verify_untrusted_provider_source() -> Result<()> {
+        let data_model = fake_data_model();
+        let untrusted_provider_source = ComponentSource::Package(Hash::from([9u8; HASH_SIZE]));
+        let components = vec![
+            create_component(&*DEFAULT_ROOT_URL, ComponentSource::ZbiBootfs),
+            create_component(
+                &make_test_url("two_dir_user"),
+                ComponentSource::StaticPackage(Hash::from([0u8; HASH_SIZE])),
+            ),
+            create_component(&make_test_url("one_dir_provider"), untrusted_provider_source.clone()),
+        ];
+        data_model.set(Components { entries: components })?;
+        let data_model = valid_two_instance_two_dir_tree_model(Some(data_model))?;
+
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+        let config = RouteSourcesConfig {
+            component_routes: vec![RouteSourcesEntry::Component(RouteSourcesSpec {
+                target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
+                routes_to_skip: vec![UseSpec {
+                    type_name: CapabilityTypeName::Directory,
+                    path: Some(Path::from_str("/data/from/root").unwrap()),
+                    name: None,
+                    source_name: None,
+                    numbered_handle: None,
+                }],
+                routes_to_verify: vec![RouteMatch {
+                    target: UseSpec {
+                        type_name: CapabilityTypeName::Directory,
+                        path: Some(Path::from_str("/data/from/provider").unwrap()),
+                        name: None,
+                        source_name: None,
+                        numbered_handle: None,
+                    },
+                    source: SourceSpec {
+                        moniker: Moniker::parse_str("one_dir_provider").unwrap(),
+                        capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
+                    },
+                }],
+            })],
+        };
+
+        let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        assert_eq!(
+            result,
+            hashmap! {
+                "two_dir_user".to_string() => vec![
+                    VerifyRouteSourcesResult {
+                        query: config.component_routes[0].as_component().routes_to_verify[0].clone(),
+                        result: Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                            Moniker::parse_str("one_dir_provider").unwrap(),
+                            untrusted_provider_source,
+                        )),
+                    },
+                ],
+            }
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_route_match_rejects_unknown_fields_and_source_path_prefix() {
+        let with_dead_prefix = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/two_dir_user",
+                    routes_to_skip: [],
+                    routes_to_verify: [
+                        {
+                            use_type: "directory",
+                            use_path: "/data/from/provider",
+                            source_node_path: "/one_dir_provider",
+                            source_name: "provider_dir",
+                            source_path_prefix: "/data/to/user",
+                        },
+                    ],
+                },
+            ],
+        }"#;
+        assert!(serde_json5::from_str::<RouteSourcesConfig>(with_dead_prefix).is_err());
+
+        let with_typo = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/two_dir_user",
+                    routes_to_skip: [],
+                    routes_to_verify: [
+                        {
+                            use_type: "directory",
+                            use_path: "/data/from/provider",
+                            source_node_path: "/one_dir_provider",
+                            source_name: "provider_dir",
+                            bogus_field: true,
+                        },
+                    ],
+                },
+            ],
+        }"#;
+        assert!(serde_json5::from_str::<RouteSourcesConfig>(with_typo).is_err());
+
+        let missing_source_name = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/two_dir_user",
+                    routes_to_skip: [],
+                    routes_to_verify: [
+                        {
+                            use_type: "directory",
+                            use_path: "/data/from/provider",
+                            source_node_path: "/one_dir_provider",
+                        },
+                    ],
+                },
+            ],
+        }"#;
+        assert!(serde_json5::from_str::<RouteSourcesConfig>(missing_source_name).is_err());
+
+        // Valid RouteMatch deserializes and round-trips through JSON cleanly.
+        let valid = r#"{
+            use_type: "directory",
+            use_path: "/data/from/provider",
+            source_node_path: "/one_dir_provider",
+            source_name: "provider_dir",
+        }"#;
+        let parsed: RouteMatch = serde_json5::from_str(valid).expect("valid RouteMatch");
+        let serialized = serde_json::to_string(&parsed).expect("serialize RouteMatch");
+        let round_tripped: RouteMatch =
+            serde_json5::from_str(&serialized).expect("round-trip RouteMatch");
+        assert_eq!(parsed, round_tripped);
+    }
+
+    #[fuchsia::test]
+    fn test_any_of_verifies_present_member_and_ignores_absent_member() -> Result<()> {
+        let data_model = valid_two_instance_two_dir_tree_model(Some(
+            valid_two_instance_two_dir_components_model(None)?,
+        ))?;
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+
+        let verified_query = RouteMatch {
+            target: UseSpec {
+                type_name: CapabilityTypeName::Directory,
+                path: Some(Path::from_str("/data/from/provider").unwrap()),
+                name: None,
+                source_name: None,
+                numbered_handle: None,
+            },
+            source: SourceSpec {
+                moniker: Moniker::parse_str("one_dir_provider").unwrap(),
+                capability: SourceDeclSpec { name: "provider_dir".parse().unwrap() },
+            },
+        };
+        let config = RouteSourcesConfig {
+            component_routes: vec![RouteSourcesEntry::AnyOf(RouteSourcesAnyOf {
+                any_of: vec![
+                    RouteSourcesSpec {
+                        target_node_path: Moniker::parse_str("does/not/exist").unwrap(),
+                        routes_to_skip: vec![],
+                        routes_to_verify: vec![verified_query.clone()],
+                    },
+                    RouteSourcesSpec {
+                        target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
+                        routes_to_skip: vec![UseSpec {
+                            type_name: CapabilityTypeName::Directory,
+                            path: Some(Path::from_str("/data/from/root").unwrap()),
+                            name: None,
+                            source_name: None,
+                            numbered_handle: None,
+                        }],
+                        routes_to_verify: vec![verified_query.clone()],
+                    },
+                ],
+            })],
+        };
+
+        let result = ok_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        assert_eq!(
+            result,
+            hashmap! {
+                "two_dir_user".to_string() => vec![VerifyRouteSourcesResult {
+                    query: verified_query,
+                    result: Ok(Source {
+                        moniker: Moniker::parse_str("one_dir_provider").unwrap(),
+                        capability: DirectoryDecl {
+                            name: "provider_dir".parse().unwrap(),
+                            source_path: Some(Path::from_str("/data/to/user").unwrap()),
+                            rights: fio::Operations::CONNECT,
+                        }.into(),
+                    }),
+                }],
+            }
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_any_of_verifies_all_present_members() -> Result<()> {
+        let data_model = valid_two_instance_two_dir_tree_model(Some(
+            valid_two_instance_two_dir_components_model(None)?,
+        ))?;
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+
+        // Both `.` and `two_dir_user` exist in the tree. Even though `.` already
+        // matched cleanly, `two_dir_user` MUST still be verified (and fail when its
+        // route lists are incomplete).
+        let config = RouteSourcesConfig {
+            component_routes: vec![RouteSourcesEntry::AnyOf(RouteSourcesAnyOf {
+                any_of: vec![
+                    RouteSourcesSpec {
+                        target_node_path: Moniker::root(),
+                        routes_to_skip: vec![],
+                        routes_to_verify: vec![],
+                    },
+                    RouteSourcesSpec {
+                        target_node_path: Moniker::parse_str("two_dir_user").unwrap(),
+                        routes_to_skip: vec![],
+                        routes_to_verify: vec![],
+                    },
+                ],
+            })],
+        };
+
+        let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        err_starts_with!(err, ROUTE_LISTS_INCOMPLETE);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_any_of_fails_closed_when_all_targets_missing() -> Result<()> {
+        let data_model = valid_two_instance_two_dir_tree_model(Some(
+            valid_two_instance_two_dir_components_model(None)?,
+        ))?;
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+
+        let config = RouteSourcesConfig {
+            component_routes: vec![RouteSourcesEntry::AnyOf(RouteSourcesAnyOf {
+                any_of: vec![
+                    RouteSourcesSpec {
+                        target_node_path: Moniker::parse_str("does/not/exist/a").unwrap(),
+                        routes_to_skip: vec![],
+                        routes_to_verify: vec![],
+                    },
+                    RouteSourcesSpec {
+                        target_node_path: Moniker::parse_str("does/not/exist/b").unwrap(),
+                        routes_to_skip: vec![],
+                        routes_to_verify: vec![],
+                    },
+                ],
+            })],
+        };
+
+        let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        assert!(err.to_string().starts_with(MISSING_ANY_OF_TARGET), "unexpected error: {err:#}");
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_any_of_empty_group_fails_closed() -> Result<()> {
+        let data_model = valid_two_instance_two_dir_tree_model(Some(
+            valid_two_instance_two_dir_components_model(None)?,
+        ))?;
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+
+        let config = RouteSourcesConfig {
+            component_routes: vec![RouteSourcesEntry::AnyOf(RouteSourcesAnyOf { any_of: vec![] })],
+        };
+
+        let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        assert!(err.to_string().starts_with(EMPTY_ANY_OF_GROUP), "unexpected error: {err:#}");
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_duplicate_target_node_path_fails_closed() -> Result<()> {
+        let data_model = valid_two_instance_two_dir_tree_model(Some(
+            valid_two_instance_two_dir_components_model(None)?,
+        ))?;
+        let component_model = &data_model.get::<V2ComponentModel>()?.component_model;
+        let components = &data_model.get::<Components>()?.entries;
+
+        let config = RouteSourcesConfig {
+            component_routes: vec![
+                RouteSourcesEntry::Component(RouteSourcesSpec {
+                    target_node_path: Moniker::root(),
+                    routes_to_skip: vec![],
+                    routes_to_verify: vec![],
+                }),
+                RouteSourcesEntry::AnyOf(RouteSourcesAnyOf {
+                    any_of: vec![RouteSourcesSpec {
+                        target_node_path: Moniker::root(),
+                        routes_to_skip: vec![],
+                        routes_to_verify: vec![],
+                    }],
+                }),
+            ],
+        };
+
+        let err = err_unwrap!(RouteSourcesController::run(component_model, components, &config));
+        assert!(
+            err.to_string().starts_with(DUPLICATE_TARGET_INSTANCE),
+            "unexpected error: {err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_subpackage_provenance_follows_resolution_chain() -> Result<()> {
+        let trusted_hash = Hash::from([0x11; HASH_SIZE]);
+        let bootfs_hash = Hash::from([0x12; HASH_SIZE]);
+        let untrusted_hash = Hash::from([0x13; HASH_SIZE]);
+        let untrusted_other_hash = Hash::from([0x14; HASH_SIZE]);
+        let sub_hash = Hash::from([0x22; HASH_SIZE]);
+        let nested_hash = Hash::from([0x33; HASH_SIZE]);
+
+        let trusted_unpinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/trusted#meta/trusted.cm")).unwrap();
+        let trusted_pinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/trusted/0?hash={trusted_hash}#meta/trusted.cm"))
+                .unwrap();
+        let bootfs_url = Url::new("fuchsia-boot:///boot-pkg#meta/boot.cm").unwrap();
+        let untrusted_unpinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/untrusted#meta/untrusted.cm")).unwrap();
+        let untrusted_pinned_url = Url::new(format!(
+            "{TEST_URL_PREFIX}/untrusted/0?hash={untrusted_hash}#meta/untrusted.cm"
+        ))
+        .unwrap();
+        let untrusted_other_unpinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/untrusted-other#meta/untrusted_other.cm")).unwrap();
+        let untrusted_other_pinned_url = Url::new(format!(
+            "{TEST_URL_PREFIX}/untrusted-other/0?hash={untrusted_other_hash}#meta/untrusted_other.cm"
+        ))
+        .unwrap();
+
+        let root_decl = ComponentDeclBuilder::new()
+            .program(ProgramDecl {
+                runner: Some("some_runner".parse().unwrap()),
+                ..ProgramDecl::default()
+            })
+            .capability(
+                CapabilityBuilder::directory()
+                    .name("root_dir")
+                    .path("/data/to/user")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("root_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Self_)
+                    .target_static_child("trusted")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("root_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Self_)
+                    .target_static_child("bootfs")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("root_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Self_)
+                    .target_static_child("untrusted")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("trusted").url(trusted_unpinned_url.as_str()))
+            .child(ChildBuilder::new().name("bootfs").url(bootfs_url.as_str()))
+            .child(ChildBuilder::new().name("untrusted").url(untrusted_unpinned_url.as_str()))
+            .build();
+
+        let trusted_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("sub")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("host")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("sub").url("subpkg#meta/sub.cm"))
+            .child(ChildBuilder::new().name("host").url("subpkg#meta/host.cm"))
+            .build();
+        let single_sub_parent_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("sub")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("sub").url("subpkg#meta/sub.cm"))
+            .build();
+        let untrusted_other_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("nested")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("nested").url("nested#meta/nested.cm"))
+            .build();
+
+        let sub_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::directory()
+                    .name("routed_dir")
+                    .path("/data/routed")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("nested")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("nested").url("nested#meta/nested.cm"))
+            .build();
+        let host_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("untrusted_abs")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(
+                ChildBuilder::new()
+                    .name("untrusted_abs")
+                    .url(untrusted_other_unpinned_url.as_str()),
+            )
+            .build();
+        let nested_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::directory()
+                    .name("routed_dir")
+                    .path("/data/routed")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .build();
+
+        let decls = hashmap! {
+            DEFAULT_ROOT_URL.clone() => (root_decl, None),
+            trusted_pinned_url.clone() => (trusted_decl, None),
+            bootfs_url.clone() => (single_sub_parent_decl.clone(), None),
+            untrusted_pinned_url.clone() => (single_sub_parent_decl, None),
+            untrusted_other_pinned_url.clone() => (untrusted_other_decl, None),
+        };
+        let subpkg_catalog = cm_fidl_analyzer::component_model::SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                trusted_hash => hashmap! {
+                    "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+                },
+                bootfs_hash => hashmap! {
+                    "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+                },
+                untrusted_hash => hashmap! {
+                    "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+                },
+                untrusted_other_hash => hashmap! {
+                    "nested".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => nested_hash,
+                },
+                sub_hash => hashmap! {
+                    "nested".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => nested_hash,
+                },
+            },
+            bootfs_package_hashes: hashmap! {
+                "boot-pkg".to_string() => bootfs_hash,
+            },
+            subpackage_decls: hashmap! {
+                (sub_hash, "meta/sub.cm".to_string()) => (sub_decl, None),
+                (sub_hash, "meta/host.cm".to_string()) => (host_decl, None),
+                (nested_hash, "meta/nested.cm".to_string()) => (nested_decl, None),
+            },
+        };
+        let build_result = ModelBuilderForAnalyzer::new(DEFAULT_ROOT_URL.clone())
+            .with_subpackages(subpkg_catalog)
+            .build(
+                decls,
+                Arc::new(RuntimeConfig::default()),
+                Arc::new(component_id_index::Index::default()),
+            );
+        assert!(build_result.errors.is_empty(), "errors: {:?}", build_result.errors);
+        let component_model = build_result.model.unwrap();
+
+        let components = vec![
+            create_component(&DEFAULT_ROOT_URL, ComponentSource::ZbiBootfs),
+            create_component(&trusted_pinned_url, ComponentSource::StaticPackage(trusted_hash)),
+            create_component(&bootfs_url, ComponentSource::ZbiBootfs),
+            create_component(&untrusted_pinned_url, ComponentSource::Package(untrusted_hash)),
+            create_component(
+                &untrusted_other_pinned_url,
+                ComponentSource::Package(untrusted_other_hash),
+            ),
+        ];
+
+        let make_spec = |moniker: &str| {
+            RouteSourcesEntry::Component(RouteSourcesSpec {
+                target_node_path: Moniker::parse_str(moniker).unwrap(),
+                routes_to_skip: vec![],
+                routes_to_verify: vec![RouteMatch {
+                    target: UseSpec {
+                        type_name: CapabilityTypeName::Directory,
+                        path: Some(Path::from_str("/data/routed").unwrap()),
+                        name: None,
+                        source_name: None,
+                        numbered_handle: None,
+                    },
+                    source: SourceSpec {
+                        moniker: Moniker::root(),
+                        capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
+                    },
+                }],
+            })
+        };
+
+        let config = RouteSourcesConfig {
+            component_routes: vec![
+                make_spec("trusted/sub"),
+                make_spec("trusted/sub/nested"),
+                make_spec("bootfs/sub"),
+                make_spec("bootfs/sub/nested"),
+                make_spec("untrusted/sub"),
+                make_spec("untrusted/sub/nested"),
+                make_spec("trusted/host/untrusted_abs/nested"),
+            ],
+        };
+
+        let res = ok_unwrap!(RouteSourcesController::run(&component_model, &components, &config));
+
+        // Subpackages resolved under StaticPackage and ZbiBootfs superpackages pass.
+        assert!(res["trusted/sub"][0].result.is_ok());
+        assert!(res["trusted/sub/nested"][0].result.is_ok());
+        assert!(res["bootfs/sub"][0].result.is_ok());
+        assert!(res["bootfs/sub/nested"][0].result.is_ok());
+
+        // The exact same subpackage hashes resolved under an untrusted Package
+        // superpackage fail closed - sharing a hash with StaticPackage/ZbiBootfs
+        // must not launder trust provenance.
+        assert_eq!(
+            res["untrusted/sub"][0].result,
+            Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                Moniker::parse_str("untrusted/sub").unwrap(),
+                ComponentSource::Package(untrusted_hash),
+            ))
+        );
+        assert_eq!(
+            res["untrusted/sub/nested"][0].result,
+            Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                Moniker::parse_str("untrusted/sub/nested").unwrap(),
+                ComponentSource::Package(untrusted_hash),
+            ))
+        );
+
+        // Walking parents must stop at the nearest TopLevel resolving superpackage
+        // (`untrusted_abs`), not inherit trust from an enclosing StaticPackage.
+        assert_eq!(
+            res["trusted/host/untrusted_abs/nested"][0].result,
+            Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                Moniker::parse_str("trusted/host/untrusted_abs/nested").unwrap(),
+                ComponentSource::Package(untrusted_other_hash),
+            ))
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_config_rejects_skip_if_target_node_missing_and_parses_any_of() {
+        let legacy_skip = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/does/not/exist",
+                    skip_if_target_node_missing: true,
+                    routes_to_skip: [],
+                    routes_to_verify: [],
+                },
+            ],
+        }"#;
+        let err = serde_json5::from_str::<RouteSourcesConfig>(legacy_skip)
+            .expect_err("legacy skip_if_target_node_missing must be rejected");
+        assert!(err.to_string().contains("skip_if_target_node_missing"), "unexpected err: {err}");
+
+        let mixed_any_of = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/a",
+                    routes_to_skip: [],
+                    routes_to_verify: [],
+                    any_of: [],
+                },
+            ],
+        }"#;
+        assert!(serde_json5::from_str::<RouteSourcesConfig>(mixed_any_of).is_err());
+
+        let unknown_top_level = r#"{
+            component_routes: [],
+            extra_field: true,
+        }"#;
+        assert!(serde_json5::from_str::<RouteSourcesConfig>(unknown_top_level).is_err());
+
+        let valid_any_of = r#"{
+            component_routes: [
+                {
+                    any_of: [
+                        {
+                            target_node_path: "/old/moniker",
+                            routes_to_skip: [],
+                            routes_to_verify: [],
+                        },
+                        {
+                            target_node_path: "/new/moniker",
+                            routes_to_skip: [],
+                            routes_to_verify: [],
+                        },
+                    ],
+                },
+            ],
+        }"#;
+        let parsed =
+            serde_json5::from_str::<RouteSourcesConfig>(valid_any_of).expect("valid any_of config");
+        assert_eq!(parsed.component_routes.len(), 1);
+        assert!(matches!(parsed.component_routes[0], RouteSourcesEntry::AnyOf(_)));
+    }
+
+    #[fuchsia::test]
+    fn test_use_spec_rejects_unknown_fields() {
+        let with_source_name_typo = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/core/pkg-resolver",
+                    routes_to_skip: [
+                        {
+                            use_type: "protocol",
+                            source_name: "fuchsia.logger.LogSink",
+                            use_numbered_handle: 0x3D,
+                        },
+                    ],
+                    routes_to_verify: [],
+                },
+            ],
+        }"#;
+        let err = serde_json5::from_str::<RouteSourcesConfig>(with_source_name_typo)
+            .expect_err("unknown field source_name inside UseSpec must be rejected");
+        assert!(err.to_string().contains("source_name"), "unexpected err: {err}");
     }
 }

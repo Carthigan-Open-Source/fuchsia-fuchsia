@@ -1,0 +1,196 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.rebind.test",
+    testonly = True,
+    srcs = ["rebind.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+dml_outputs(
+    name = "rebind_child-dml",
+    dml = "meta/rebind_child.dml",
+    driver_name = "rebind_child",
+)
+
+driver_bind_bytecode(
+    name = "child_bind",
+    testonly = True,
+    bind_output = "rebind_child.bindbc",
+    dml = ":rebind_child-dml",
+)
+
+cc_driver(
+    name = "child_driver",
+    testonly = True,
+    srcs = ["rebind_child.cc"],
+    output_name = "rebind_child",
+    deps = [
+        ":fuchsia.rebind.test_cpp",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:symbols",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "child_driver_component",
+    testonly = True,
+    dml = ":rebind_child-dml",
+    deps = [
+        ":child_bind",
+        ":child_driver",
+    ],
+)
+
+dml_outputs(
+    name = "rebind_parent-dml",
+    dml = "meta/rebind_parent.dml",
+    driver_name = "rebind_parent",
+)
+
+driver_bind_bytecode(
+    name = "parent_bind",
+    testonly = True,
+    bind_output = "rebind_parent.bindbc",
+    dml = ":rebind_parent-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "parent_driver",
+    testonly = True,
+    srcs = ["rebind_parent.cc"],
+    output_name = "rebind_parent",
+    deps = [
+        ":fuchsia.rebind.test_cpp",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:symbols",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "parent_driver_component",
+    testonly = True,
+    dml = ":rebind_parent-dml",
+    deps = [
+        ":parent_bind",
+        ":parent_driver",
+    ],
+)
+
+rustc_test(
+    name = "rebind_test",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    link_deps = ["//sdk/lib/syslog/cpp"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.rebind.test_rust",
+        "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "rebind_test_component",
+    binary = ":rebind_test",
+    component_name = "rebind_test",
+)
+
+fx_unittest_component(
+    name = "rebind_test_rustdm_component",
+    binary = ":rebind_test",
+    component_name = "rebind_test-rustdm",
+)
+
+fx_package(
+    name = "package",
+    package_name = "rebind_test",
+    components = [
+        ":child_driver_component",
+        ":parent_driver_component",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":rebind_test_component"],
+)
+
+fx_test(
+    name = "rebind-test",
+    package = ":package",
+)
+
+fx_package(
+    name = "package-rust",
+    package_name = "rebind_test-rustdm",
+    components = [
+        ":child_driver_component",
+        ":parent_driver_component",
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":rebind_test_rustdm_component"],
+)
+
+fx_test(
+    name = "rebind-test-rustdm",
+    package = ":package-rust",
+)

@@ -28,8 +28,8 @@ import("//build/icu/config.gni")
 import("//build/icu/icu_assembly_input_bundle.gni")
 import("//bundles/assembly/bazel_inputs/export_kernel.gni")
 import("//bundles/assembly/platform_aibs.gni")
+import("//src/firmware/phys/qemu.gni")
 import("//third_party/sbase/binaries.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 _AIB_TOOLS_DEPS = [
   # The tools need to build the AIBs and platform_artifacts containers
@@ -113,17 +113,7 @@ group("component_manager_with_tracing") {
 }
 
 group("component_manager_with_tracing_and_heapdump") {
-  deps = [ ":component_manager_with_tracing_and_heapdump.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package(
-    "component_manager_with_tracing_and_heapdump.bootfs_files_package") {
-  deps = [ "//src/sys/component_manager:bootfs_with_tracing_and_heapdump" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "component_manager_with_tracing_and_heapdump.bootfs_files_package.bazel_input") {
-  package = ":component_manager_with_tracing_and_heapdump.bootfs_files_package"
+  deps = []
 }
 
 group("kernel_args_forwarder") {
@@ -213,7 +203,6 @@ group("usb_host_drivers") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-ecm:package",
     "//bundles/assembly/bazel_inputs/src/devices/block/drivers/usb-mass-storage:package",
-    "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/usb-cdc-acm:package",
   ]
 }
 
@@ -280,7 +269,7 @@ group("bus_pci_driver") {
 }
 
 group("realtek_8211f_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/realtek-8211f:package" ]
+  deps = []
 }
 
 group("xhci_driver") {
@@ -292,7 +281,7 @@ group("usb_bus_driver") {
 }
 
 group("fake_battery_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/testing/fake-battery:fake_battery" ]
+  deps = []
 }
 
 group("fake_power_sensor") {
@@ -305,9 +294,7 @@ group("fake_display_stack_host") {
 }
 
 group("sdmmc_driver") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/devices/block/drivers/sdmmc:package",
-  ]
+  deps = []
 }
 
 group("sdhci_driver") {
@@ -445,7 +432,7 @@ group("paver_legacy") {
 }
 
 group("auto_slot_committer") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/auto-slot-committer:package" ]
+  deps = []
 }
 
 group("paver_shards_bootstrap") {
@@ -473,6 +460,10 @@ group("virtcon") {
 }
 
 group("devscreen") {
+  deps = []
+}
+
+group("gce_netboot_fetcher") {
   deps = []
 }
 
@@ -505,16 +496,7 @@ group("sl4f") {
 }
 
 group("clock_development_tools") {
-  deps = [ ":clock_development_tools.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("clock_development_tools.bootfs_files_package") {
-  deps = [ "//src/devices/clock/bin/clock:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "clock_development_tools.bootfs_files_package.bazel_input") {
-  package = ":clock_development_tools.bootfs_files_package"
+  deps = []
 }
 
 group("partitioning_tools") {
@@ -811,10 +793,7 @@ group("diagnostics_triage_detect_mali") {
 }
 
 group("driver_framework_common") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/devices/bin/devfs:package",
-    "//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager/devfs:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/devices/bin/devfs:package" ]
 }
 
 group("driver_framework_rust") {
@@ -869,7 +848,7 @@ group("usb_adb_function") {
 }
 
 group("fastbootd_usb_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/firmware/fastboot-usb:package" ]
+  deps = []
 }
 
 group("nanohub_support") {
@@ -906,13 +885,11 @@ group("testing_support") {
 }
 
 group("camera") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/camera/bin/device:camera_device" ]
+  deps = []
 }
 
 group("factory_data") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/factory/factory_store_providers" ]
+  deps = []
 }
 
 group("fshost_common") {
@@ -1089,7 +1066,7 @@ group("wlan_softmac_support") {
 }
 
 group("wlan_virtio_hwsim_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlan-virtio-hwsim:package" ]
+  deps = []
 }
 
 group("wlan_wlanix") {
@@ -1381,10 +1358,7 @@ group("fonts") {
 }
 
 group("fonts_hermetic") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/fonts/asset_providers:provider.package",
-    "//bundles/assembly/bazel_inputs/src/fonts/asset_providers:server.package",
-  ]
+  deps = []
 }
 
 group("tee_manager") {

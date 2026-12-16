@@ -22,6 +22,9 @@
     capabilities: [
         { service: "fuchsia.hardware.block.volume.Service" },
     ],
+    use: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+    ],
     expose: [
         {
             service: [ "fuchsia.hardware.block.volume.Service" ],

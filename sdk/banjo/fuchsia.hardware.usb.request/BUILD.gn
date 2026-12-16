@@ -39,9 +39,7 @@ fidl("fuchsia.hardware.usb.request") {
     "//sdk/banjo/fuchsia.hardware.usb.hci:*",
     "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/*",
-    "//src/devices/serial/drivers/ftdi:*",
     "//src/devices/usb/*",
-    "//src/media/audio/drivers/usb-audio:*",
   ]
   public_deps = [
     "//sdk/banjo/ddk.hw.physiter",

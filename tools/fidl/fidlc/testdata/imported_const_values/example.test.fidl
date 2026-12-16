@@ -8,6 +8,12 @@ using test.dependent;
 @attr4(test.dependent.MY_FALSE)
 type MyStruct = struct {};
 
+type MyConstBounds = struct {
+    arr array<uint8, test.dependent.MY_UINT32>;
+    vec vector<uint8>:test.dependent.MY_UINT32;
+    str string:test.dependent.MY_UINT32;
+};
+
 const BITS_MEMBER test.dependent.MyBits = test.dependent.MyBits.MEMBER;
 const ENUM_MEMBER test.dependent.MyEnum = test.dependent.MyEnum.MEMBER;
 

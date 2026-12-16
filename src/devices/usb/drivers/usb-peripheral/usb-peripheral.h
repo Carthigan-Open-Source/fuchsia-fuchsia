@@ -22,6 +22,7 @@
 #include <lib/zx/channel.h>
 #include <zircon/errors.h>
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <optional>
@@ -299,11 +300,16 @@ class UsbPeripheral : public fdf::DriverBase2,
                          fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> ep,
                          fit::callback<void(zx_status_t)> callback);
   void DisconnectEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback);
+  void DisconnectFunctionEndpoint(size_t function_index, uint8_t ep_address,
+                                  fit::callback<void(zx_status_t)> callback);
 
   const usb_device_descriptor_info_t& device_desc() { return device_desc_; }
   void SetBcdUsbForTesting(uint16_t bcd_usb) { device_desc_.bcd_usb = htole16(bcd_usb); }
   bool HasActiveFunctionsForTesting() const { return HasActiveFunctions(); }
   size_t functions_count_for_testing() const { return functions_.size(); }
+  size_t allocated_strings_count_for_testing() const {
+    return std::ranges::count_if(strings_, [](const StringDescriptor& s) { return s.allocated; });
+  }
 
   // Updates host connection status and, on disconnect, drains `UsbFunction::Unconfigure()` across
   // all functions before transitioning back to `kPeripheralReady`.
@@ -460,6 +466,8 @@ class UsbPeripheral : public fdf::DriverBase2,
     std::vector<fuchsia_hardware_usb_function::EndpointResource> endpoints;
     ResourceAllocations allocations;
     std::vector<uint8_t> allocated_strings;
+    static_assert(USB_MAX_EPS <= 32, "connected_endpoints_mask assumes at most 32 endpoints");
+    uint32_t connected_endpoints_mask = 0;
     size_t endpoint_index = 0;
     size_t connect_index = 0;
     fit::callback<void(zx::result<ResourceAllocations>)> callback;
@@ -491,9 +499,17 @@ class UsbPeripheral : public fdf::DriverBase2,
                                  fit::callback<void(zx::result<uint8_t>)> callback);
   void ConnectEndpoints(std::shared_ptr<AllocContext> ctx);
   void ConnectNextEndpoint(std::shared_ptr<AllocContext> ctx);
+  struct EndpointTeardownTarget {
+    uint8_t ep_index;
+    uint8_t ep_address;
+    std::optional<size_t> owner_function;
+    bool disconnect = true;
+    bool cancel_on_not_supported = false;
+  };
   void RollbackAllocations(std::shared_ptr<AllocContext> ctx,
                            fit::callback<void()> on_complete = {});
-  std::vector<uint8_t> RollbackLocalAllocations(std::shared_ptr<AllocContext> ctx);
+  std::vector<EndpointTeardownTarget> RollbackLocalAllocations(
+      const std::shared_ptr<AllocContext>& ctx);
 
   // Allocates an endpoint by choosing the best fit from the static list of endpoints
   // reported by the DCI driver via GetHardwareInfo.
@@ -508,7 +524,14 @@ class UsbPeripheral : public fdf::DriverBase2,
                                   uint8_t* out_address);
   zx_status_t AllocStringDesc(std::optional<size_t> function_index, std::string desc,
                               uint8_t* out_index);
-  void FreeEndpointInternal(uint8_t index, std::string_view context);
+  void DisconnectEndpointForTeardown(uint8_t ep_address,
+                                     fit::callback<void(zx_status_t)> on_complete = {});
+  void FreeEndpointInternal(uint8_t ep_addr, std::string_view context,
+                            fit::callback<void()> on_complete = {});
+  void TeardownEndpoints(const std::vector<EndpointTeardownTarget>& targets,
+                         std::string_view context, fit::callback<void()> on_batch_complete = {});
+  void OnEndpointDisconnectedForTeardown(uint8_t ep_index, zx_status_t status);
+  void OnEndpointTeardownComplete(uint8_t ep_index, fit::callback<void()> on_batch_complete = {});
 
   bool HasActiveFunctions() const;
   bool AllFunctionsRegistered() const;
@@ -538,6 +561,21 @@ class UsbPeripheral : public fdf::DriverBase2,
   usb_device_descriptor_info_t device_desc_ = {};
   // Map from endpoint index to function index.
   std::optional<size_t> endpoint_map_[USB_MAX_EPS];
+  enum class EndpointTeardownState : uint8_t {
+    kIdle,
+    kDisconnecting,
+    kDisconnected,
+  };
+  struct EndpointTeardownEntry {
+    EndpointTeardownState state = EndpointTeardownState::kIdle;
+    std::optional<size_t> owner_function;
+    zx_status_t disconnect_status = ZX_OK;
+    std::vector<fit::callback<void(zx_status_t)>> disconnect_waiters;
+  };
+  std::array<EndpointTeardownEntry, USB_MAX_EPS> endpoint_teardown_ = {};
+  size_t pending_endpoint_teardowns_ = 0;
+  std::vector<fit::callback<void()>> pending_endpoint_teardown_callbacks_;
+  bool check_all_functions_cleared_pending_ = false;
   // Strings for USB string descriptors.
   std::vector<StringDescriptor> strings_;
   // List of usb_function_t.

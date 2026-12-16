@@ -27,10 +27,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -39,6 +41,14 @@
 #include <thread>
 #include <utility>
 #include <vector>
+// Extra headers for ProcMeminfoTest.
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+
+#include <linux/magic.h>
+
+#include "third_party/android/platform/bionic/libc/kernel/uapi/linux/ashmem.h"
+// End Extra headers.
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -68,8 +78,102 @@ void AssertFsuidInProcfsStatus(uid_t fsuid) {
               testing::ContainsRegex(std::format("Uid:\t[0-9]+\t[0-9]+\t[0-9]+\t{}\n", fsuid)));
 }
 
-std::string GetExecChildBinaryPath() {
-  return test_helper::GetTestResourcePath("procfs_test_exec_child");
+std::string GetExecChildBinaryPath(std::string_view proc_path = ProcTestBase::kProc) {
+  std::string binary_path = test_helper::GetTestResourcePath("procfs_test_exec_child");
+  if (access(binary_path.c_str(), X_OK) == 0) {
+    return binary_path;
+  }
+  std::array<char, 4096> exe_buf = {};
+  std::string self_exe = std::string(proc_path) + "/self/exe";
+  ssize_t exe_len = readlink(self_exe.c_str(), exe_buf.data(), exe_buf.size() - 1);
+  if (exe_len > 0) {
+    std::string_view exe_view(exe_buf.data(), static_cast<size_t>(exe_len));
+    size_t slash = exe_view.rfind('/');
+    if (slash != std::string_view::npos) {
+      std::string sibling = std::string(exe_view.substr(0, slash + 1)) + "procfs_test_exec_child";
+      if (access(sibling.c_str(), X_OK) == 0) {
+        return sibling;
+      }
+    }
+  }
+  return binary_path;
+}
+
+testing::AssertionResult ReadExactFromFd(int fd, void* dst, size_t len) {
+  char* out = static_cast<char*>(dst);
+  size_t offset = 0;
+  while (offset < len) {
+    ssize_t n = HANDLE_EINTR(read(fd, out + offset, len - offset));
+    if (n < 0) {
+      return testing::AssertionFailure() << "read from fd failed: " << strerror(errno);
+    }
+    if (n == 0) {
+      return testing::AssertionFailure()
+             << "unexpected EOF reading from fd (got " << offset << " bytes)";
+    }
+    offset += static_cast<size_t>(n);
+  }
+  return testing::AssertionSuccess();
+}
+
+testing::AssertionResult WaitForChildPoke(int fd) {
+  char buf[5] = {};
+  testing::AssertionResult res = ReadExactFromFd(fd, buf, sizeof(buf));
+  if (!res) {
+    return res;
+  }
+  if (std::string_view(buf, sizeof(buf)) != std::string_view("poke", sizeof(buf))) {
+    return testing::AssertionFailure() << "unexpected child handshake bytes";
+  }
+  return testing::AssertionSuccess();
+}
+
+struct ProcfsExecChild {
+  pid_t pid = -1;
+  test_helper::ScopedPipe stdout_pipe;
+  test_helper::ScopedPipe stdin_pipe;
+};
+
+testing::AssertionResult SpawnProcfsExecChild(test_helper::ForkHelper& fork_helper,
+                                              std::string_view proc_path,
+                                              std::initializer_list<const char*> extra_args,
+                                              std::initializer_list<const char*> env,
+                                              ProcfsExecChild* child) {
+  std::string binary_path = GetExecChildBinaryPath(proc_path);
+  std::vector<char*> argv;
+  argv.reserve(extra_args.size() + 2);
+  argv.push_back(const_cast<char*>(binary_path.c_str()));
+  for (const char* arg : extra_args) {
+    argv.push_back(const_cast<char*>(arg));
+  }
+  argv.push_back(nullptr);
+
+  std::vector<char*> envp;
+  envp.reserve(env.size() + 1);
+  for (const char* entry : env) {
+    envp.push_back(const_cast<char*>(entry));
+  }
+  envp.push_back(nullptr);
+
+  child->pid = fork_helper.RunInForkedProcess([child, &binary_path, &argv, &envp] {
+    SAFE_SYSCALL(dup2(child->stdin_pipe.ReadSide().get(), STDIN_FILENO));
+    child->stdin_pipe.ReadSide().reset();
+    child->stdin_pipe.WriteSide().reset();
+    SAFE_SYSCALL(dup2(child->stdout_pipe.WriteSide().get(), STDOUT_FILENO));
+    child->stdout_pipe.ReadSide().reset();
+    child->stdout_pipe.WriteSide().reset();
+
+    SAFE_SYSCALL(execve(binary_path.c_str(), argv.data(), envp.data()));
+    _exit(EXIT_FAILURE);
+  });
+
+  child->stdin_pipe.ReadSide().reset();
+  child->stdout_pipe.WriteSide().reset();
+
+  if (child->pid < 0) {
+    return testing::AssertionFailure() << "RunInForkedProcess failed";
+  }
+  return WaitForChildPoke(child->stdout_pipe.ReadSide().get());
 }
 
 class ProcUptimeTest : public ProcTestBase {
@@ -166,6 +270,148 @@ TEST_F(ProcUptimeTest, UptimeByChar) {
 
 class ProcMeminfoTest : public ProcTestBase {
  protected:
+  using MeminfoMap = std::map<std::string, uint64_t>;
+
+  MeminfoMap ParseMeminfo() const {
+    std::string contents;
+    EXPECT_TRUE(files::ReadFileToString(proc_path() + "/meminfo", &contents));
+    MeminfoMap fields;
+    std::istringstream stream(contents);
+    std::string line;
+    while (std::getline(stream, line)) {
+      if (line.empty()) {
+        continue;
+      }
+      size_t colon = line.find(':');
+      if (colon == std::string::npos) {
+        continue;
+      }
+      std::string key = line.substr(0, colon);
+      std::istringstream rest(line.substr(colon + 1));
+      uint64_t value = 0;
+      std::string unit;
+      if (rest >> value) {
+        fields[key] = value;
+        if (rest >> unit) {
+          EXPECT_EQ(unit, "kB") << line;
+        }
+      }
+    }
+    return fields;
+  }
+
+  static void CheckMeminfoInvariants(const MeminfoMap& fields) {
+    auto get = [&](const char* key) -> uint64_t {
+      auto it = fields.find(key);
+      EXPECT_NE(it, fields.end()) << "Missing /proc/meminfo key: " << key;
+      return it == fields.end() ? 0 : it->second;
+    };
+    const uint64_t mem_total = get("MemTotal");
+    const uint64_t mem_free = get("MemFree");
+    const uint64_t mem_available = get("MemAvailable");
+    const uint64_t buffers = get("Buffers");
+    const uint64_t cached = get("Cached");
+    const uint64_t swap_cached = get("SwapCached");
+    const uint64_t active_anon = get("Active(anon)");
+    const uint64_t inactive_anon = get("Inactive(anon)");
+    const uint64_t active_file = get("Active(file)");
+    const uint64_t inactive_file = get("Inactive(file)");
+    const uint64_t swap_total = get("SwapTotal");
+    const uint64_t swap_free = get("SwapFree");
+    const uint64_t shmem = get("Shmem");
+
+    EXPECT_GT(mem_total, 0u);
+    EXPECT_LE(mem_free, mem_total);
+    EXPECT_LE(mem_available, mem_total);
+    EXPECT_LE(swap_free, swap_total);
+    EXPECT_GE(cached, shmem);
+    // On real Linux, concurrent allocations/reclaim between line formats can differ by a few
+    // pages, whereas on Starnix all fields come from one clamped snapshot.
+    const uint64_t lru_lists = active_anon + inactive_anon + active_file + inactive_file;
+    if (test_helper::IsStarnix()) {
+      EXPECT_EQ(buffers, 0u);
+      EXPECT_EQ(swap_cached, 0u);
+      EXPECT_LE(cached, active_file + inactive_file + shmem);
+      EXPECT_LE(mem_free + lru_lists, mem_total);
+    } else {
+      EXPECT_LE(mem_free + lru_lists, mem_total + 1024);
+    }
+  }
+
+  template <typename Predicate>
+  MeminfoMap PollMeminfoUntil(Predicate&& pred, std::chrono::milliseconds timeout) const {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    MeminfoMap fields = ParseMeminfo();
+    while (!pred(fields) && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      fields = ParseMeminfo();
+    }
+    return fields;
+  }
+
+  static void TouchPages(void* addr, size_t size, size_t page_size) {
+    auto* p = static_cast<volatile uint8_t*>(addr);
+    for (size_t offset = 0; offset < size; offset += page_size) {
+      p[offset] = 0xAB;
+    }
+  }
+
+  void VerifyShmemAllocationAndFree(const char* label, fit::function<void*(size_t)> allocate,
+                                    fit::function<void(void*, size_t)> release) {
+    constexpr size_t kAllocBytes = 8 * 1024 * 1024;
+    constexpr uint64_t kMinDeltaKb = 7 * 1024;
+    constexpr uint64_t kMaxResidualKb = 512;
+    constexpr auto kTimeout = std::chrono::seconds(5);
+    const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+
+    MeminfoMap before = ParseMeminfo();
+    ASSERT_TRUE(before.contains("Shmem")) << label;
+    CheckMeminfoInvariants(before);
+    const uint64_t before_shmem = before["Shmem"];
+
+    void* mapping = allocate(kAllocBytes);
+    ASSERT_NE(mapping, nullptr) << label;
+    ASSERT_NE(mapping, MAP_FAILED) << label;
+    auto cleanup = fit::defer([&] {
+      if (mapping != nullptr && mapping != MAP_FAILED) {
+        release(mapping, kAllocBytes);
+      }
+    });
+    TouchPages(mapping, kAllocBytes, page_size);
+
+    if (test_helper::IsStarnix()) {
+      MeminfoMap after_alloc = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second >= before_shmem + kMinDeltaKb;
+          },
+          kTimeout);
+      CheckMeminfoInvariants(after_alloc);
+      ASSERT_GE(after_alloc["Shmem"], before_shmem + kMinDeltaKb) << label;
+    } else {
+      // On a shared Linux CQ host, /proc/meminfo Shmem is global across concurrent processes, so
+      // only verify invariants after touching pages instead of asserting exact global deltas.
+      CheckMeminfoInvariants(ParseMeminfo());
+    }
+
+    release(mapping, kAllocBytes);
+    mapping = nullptr;
+    cleanup.cancel();
+
+    if (test_helper::IsStarnix()) {
+      MeminfoMap after_free = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second <= before_shmem + kMaxResidualKb;
+          },
+          kTimeout);
+      CheckMeminfoInvariants(after_free);
+      EXPECT_LE(after_free["Shmem"], before_shmem + kMaxResidualKb) << label;
+    } else {
+      CheckMeminfoInvariants(ParseMeminfo());
+    }
+  }
+
   std::vector<std::string> ReadMeminfoKeys() const {
     std::string contents;
     EXPECT_TRUE(files::ReadFileToString(proc_path() + "/meminfo", &contents)) << strerror(errno);
@@ -196,8 +442,9 @@ TEST_F(ProcMeminfoTest, MeminfoFieldOrder) {
   // Verify relative (subsequence) order against Linux's /proc/meminfo output, allowing additional
   // Linux-only keys between these fields.
   const std::vector<const char*> expected_order = {
-      "MemTotal",     "MemFree",        "MemAvailable", "Buffers",        "Cached",    "SwapCached",
-      "Active(anon)", "Inactive(anon)", "Active(file)", "Inactive(file)", "SwapTotal", "SwapFree",
+      "MemTotal",   "MemFree",      "MemAvailable",   "Buffers",      "Cached",
+      "SwapCached", "Active(anon)", "Inactive(anon)", "Active(file)", "Inactive(file)",
+      "SwapTotal",  "SwapFree",     "Shmem",
   };
   std::optional<size_t> prev_index;
   const char* prev_key = nullptr;
@@ -211,6 +458,319 @@ TEST_F(ProcMeminfoTest, MeminfoFieldOrder) {
     }
     prev_index = it->second;
     prev_key = key;
+  }
+}
+
+TEST_F(ProcMeminfoTest, MeminfoHasLinuxFieldsAndInvariants) {
+  const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+  fbl::unique_fd memfd(test_helper::MemFdCreate("procfs_meminfo_fields", 0));
+  ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+  ASSERT_THAT(ftruncate(memfd.get(), static_cast<off_t>(page_size)), SyscallSucceeds());
+  void* addr = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd.get(), 0);
+  ASSERT_NE(addr, MAP_FAILED) << strerror(errno);
+  auto unmap_guard = fit::defer([&] { EXPECT_THAT(munmap(addr, page_size), SyscallSucceeds()); });
+  TouchPages(addr, page_size, page_size);
+
+  MeminfoMap fields = ParseMeminfo();
+  for (const char* key :
+       {"MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "SwapCached", "Active(anon)",
+        "Inactive(anon)", "Active(file)", "Inactive(file)", "SwapTotal", "SwapFree", "Shmem"}) {
+    EXPECT_TRUE(fields.contains(key)) << "Missing key: " << key;
+  }
+  EXPECT_GT(fields["Shmem"], 0u);
+  CheckMeminfoInvariants(fields);
+}
+
+TEST_F(ProcMeminfoTest, MeminfoShmemTracksAllocationsAndFrees) {
+  // 1. memfd_create + MAP_SHARED.
+  {
+    fbl::unique_fd memfd;
+    ASSERT_NO_FATAL_FAILURE(VerifyShmemAllocationAndFree(
+        "memfd",
+        [&](size_t size) -> void* {
+          memfd.reset(test_helper::MemFdCreate("procfs_meminfo_shmem", 0));
+          if (!memfd.is_valid()) {
+            ADD_FAILURE() << strerror(errno);
+            return MAP_FAILED;
+          }
+          if (ftruncate(memfd.get(), static_cast<off_t>(size)) != 0) {
+            ADD_FAILURE() << strerror(errno);
+            return MAP_FAILED;
+          }
+          void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd.get(), 0);
+          EXPECT_NE(addr, MAP_FAILED) << strerror(errno);
+          return addr;
+        },
+        [&](void* addr, size_t size) {
+          EXPECT_THAT(munmap(addr, size), SyscallSucceeds());
+          memfd.reset();
+        }));
+  }
+
+  // 1b. memfd_create + MAP_PRIVATE CoW promotion after close(fd) preserves parent Shmem until
+  // munmap.
+  {
+    constexpr size_t kAllocBytes = 8 * 1024 * 1024;
+    constexpr uint64_t kMinDeltaKb = 7 * 1024;
+    constexpr uint64_t kMaxResidualKb = 512;
+    const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+
+    MeminfoMap before = ParseMeminfo();
+    CheckMeminfoInvariants(before);
+    const uint64_t before_shmem = before["Shmem"];
+
+    fbl::unique_fd memfd(test_helper::MemFdCreate("procfs_meminfo_cow", 0));
+    ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+    ASSERT_THAT(ftruncate(memfd.get(), static_cast<off_t>(kAllocBytes)), SyscallSucceeds());
+    void* shared = mmap(nullptr, kAllocBytes, PROT_READ | PROT_WRITE, MAP_SHARED, memfd.get(), 0);
+    ASSERT_NE(shared, MAP_FAILED) << strerror(errno);
+    TouchPages(shared, kAllocBytes, page_size);
+    ASSERT_THAT(munmap(shared, kAllocBytes), SyscallSucceeds());
+
+    void* priv = mmap(nullptr, kAllocBytes, PROT_READ, MAP_PRIVATE, memfd.get(), 0);
+    ASSERT_NE(priv, MAP_FAILED) << strerror(errno);
+    auto unmap_priv =
+        fit::defer([&] { EXPECT_THAT(munmap(priv, kAllocBytes), SyscallSucceeds()); });
+    memfd.reset();
+    ASSERT_THAT(mprotect(priv, page_size, PROT_READ | PROT_WRITE), SyscallSucceeds());
+    static_cast<volatile uint8_t*>(priv)[0] = 0xCC;
+
+    if (test_helper::IsStarnix()) {
+      MeminfoMap after_cow = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second >= before_shmem + kMinDeltaKb;
+          },
+          std::chrono::seconds(5));
+      CheckMeminfoInvariants(after_cow);
+      EXPECT_GE(after_cow["Shmem"], before_shmem + kMinDeltaKb) << "memfd_private_cow";
+    }
+    unmap_priv.call();
+    if (test_helper::IsStarnix()) {
+      MeminfoMap after_free = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second <= before_shmem + kMaxResidualKb;
+          },
+          std::chrono::seconds(5));
+      CheckMeminfoInvariants(after_free);
+      EXPECT_LE(after_free["Shmem"], before_shmem + kMaxResidualKb) << "memfd_private_cow";
+    }
+  }
+
+  // 2. tmpfs file (+ tmpfs -o noswap where supported).
+  if (test_helper::HasSysAdmin()) {
+    for (const char* options : {static_cast<const char*>(nullptr), "noswap"}) {
+      test_helper::ScopedTempDir dir;
+      if (mount("tmpfs", dir.path().c_str(), "tmpfs", 0, options) != 0) {
+        if (options != nullptr) {
+          // Linux does not support `-o noswap`; only Starnix does.
+          EXPECT_FALSE(test_helper::IsStarnix()) << strerror(errno);
+          continue;
+        }
+        FAIL() << "mount(tmpfs) failed: " << strerror(errno);
+      }
+      auto unmount_dir =
+          fit::defer([&] { EXPECT_THAT(umount(dir.path().c_str()), SyscallSucceeds()); });
+      std::string file_path = dir.path() + "/shmem_test_file";
+      fbl::unique_fd fd(open(file_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600));
+      ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+      auto unlink_file =
+          fit::defer([&] { EXPECT_THAT(unlink(file_path.c_str()), SyscallSucceeds()); });
+      ASSERT_NO_FATAL_FAILURE(VerifyShmemAllocationAndFree(
+          options == nullptr ? "tmpfs" : "tmpfs_noswap",
+          [&](size_t size) -> void* {
+            if (ftruncate(fd.get(), static_cast<off_t>(size)) != 0) {
+              ADD_FAILURE() << strerror(errno);
+              return MAP_FAILED;
+            }
+            void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+            EXPECT_NE(addr, MAP_FAILED) << strerror(errno);
+            return addr;
+          },
+          [&](void* addr, size_t size) {
+            EXPECT_THAT(munmap(addr, size), SyscallSucceeds());
+            fd.reset();
+            unlink_file.call();
+          }));
+    }
+  } else {
+    struct statfs shm_stat = {};
+    if (statfs("/dev/shm", &shm_stat) == 0 && shm_stat.f_type == TMPFS_MAGIC) {
+      std::string file_path = "/dev/shm/procfs_meminfo_test_XXXXXX";
+      fbl::unique_fd fd(mkstemp(file_path.data()));
+      ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+      auto unlink_file = fit::defer([&] { unlink(file_path.c_str()); });
+      ASSERT_NO_FATAL_FAILURE(VerifyShmemAllocationAndFree(
+          "tmpfs_dev_shm",
+          [&](size_t size) -> void* {
+            if (ftruncate(fd.get(), static_cast<off_t>(size)) != 0) {
+              ADD_FAILURE() << strerror(errno);
+              return MAP_FAILED;
+            }
+            void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+            EXPECT_NE(addr, MAP_FAILED) << strerror(errno);
+            return addr;
+          },
+          [&](void* addr, size_t size) {
+            EXPECT_THAT(munmap(addr, size), SyscallSucceeds());
+            fd.reset();
+            unlink_file.call();
+          }));
+    }
+  }
+
+  // 3. MAP_SHARED | MAP_ANONYMOUS.
+  ASSERT_NO_FATAL_FAILURE(VerifyShmemAllocationAndFree(
+      "map_shared_anonymous",
+      [](size_t size) -> void* {
+        void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        EXPECT_NE(addr, MAP_FAILED) << strerror(errno);
+        return addr;
+      },
+      [](void* addr, size_t size) { EXPECT_THAT(munmap(addr, size), SyscallSucceeds()); }));
+
+  // 4. /dev/zero MAP_SHARED.
+  {
+    fbl::unique_fd zero_fd(open("/dev/zero", O_RDWR));
+    ASSERT_TRUE(zero_fd.is_valid()) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(VerifyShmemAllocationAndFree(
+        "dev_zero_shared",
+        [&](size_t size) -> void* {
+          void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, zero_fd.get(), 0);
+          EXPECT_NE(addr, MAP_FAILED) << strerror(errno);
+          return addr;
+        },
+        [](void* addr, size_t size) { EXPECT_THAT(munmap(addr, size), SyscallSucceeds()); }));
+  }
+
+  // 5. /dev/ashmem where available (MAP_SHARED, fresh MAP_PRIVATE non-inflation, and
+  // MAP_PRIVATE alongside MAP_SHARED isolation + Shmem release).
+  if (access("/dev/ashmem", F_OK) == 0) {
+    ASSERT_NO_FATAL_FAILURE(VerifyShmemAllocationAndFree(
+        "ashmem",
+        [](size_t size) -> void* {
+          fbl::unique_fd fd(open("/dev/ashmem", O_RDWR));
+          if (!fd.is_valid()) {
+            ADD_FAILURE() << strerror(errno);
+            return MAP_FAILED;
+          }
+          if (ioctl(fd.get(), ASHMEM_SET_SIZE, size) != 0) {
+            ADD_FAILURE() << strerror(errno);
+            return MAP_FAILED;
+          }
+          void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+          EXPECT_NE(addr, MAP_FAILED) << strerror(errno);
+          // Closing fd after mmap keeps the ashmem VMO mapped until munmap.
+          return addr;
+        },
+        [](void* addr, size_t size) { EXPECT_THAT(munmap(addr, size), SyscallSucceeds()); }));
+
+    constexpr size_t kAllocBytes = 8 * 1024 * 1024;
+    constexpr uint64_t kMinDeltaKb = 7 * 1024;
+    constexpr uint64_t kMaxResidualKb = 512;
+    const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+
+    // 5a. Fresh MAP_PRIVATE ashmem maps anonymously (locking size and returning zeros on read())
+    // and must not inflate Shmem when touched.
+    {
+      MeminfoMap before = ParseMeminfo();
+      CheckMeminfoInvariants(before);
+      const uint64_t before_shmem = before["Shmem"];
+
+      fbl::unique_fd fd(open("/dev/ashmem", O_RDWR));
+      ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+      ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, kAllocBytes), SyscallSucceeds());
+      void* priv_only =
+          mmap(nullptr, kAllocBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0);
+      ASSERT_NE(priv_only, MAP_FAILED) << strerror(errno);
+      auto unmap_priv_only =
+          fit::defer([&] { EXPECT_THAT(munmap(priv_only, kAllocBytes), SyscallSucceeds()); });
+      EXPECT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, 2 * kAllocBytes), SyscallFailsWithErrno(EINVAL));
+      char byte = 0x5A;
+      EXPECT_THAT(read(fd.get(), &byte, 1), SyscallSucceedsWithValue(1));
+      EXPECT_EQ(byte, 0);
+      fd.reset();
+      TouchPages(priv_only, kAllocBytes, page_size);
+
+      if (test_helper::IsStarnix()) {
+        MeminfoMap after = PollMeminfoUntil(
+            [&](const MeminfoMap& m) {
+              auto it = m.find("Shmem");
+              return it != m.end() && it->second <= before_shmem + kMaxResidualKb;
+            },
+            std::chrono::seconds(5));
+        CheckMeminfoInvariants(after);
+        EXPECT_LE(after["Shmem"], before_shmem + kMaxResidualKb) << "ashmem_private_only";
+      } else {
+        CheckMeminfoInvariants(ParseMeminfo());
+      }
+    }
+
+    // 5b. MAP_PRIVATE on an already-MAP_SHARED ashmem fd maps anonymously (zero-filled and
+    // isolated from MAP_SHARED) and does not retain the shared backing VMO in Shmem after
+    // MAP_SHARED is unmapped and the fd is closed.
+    MeminfoMap before = ParseMeminfo();
+    CheckMeminfoInvariants(before);
+    const uint64_t before_shmem = before["Shmem"];
+
+    fbl::unique_fd fd(open("/dev/ashmem", O_RDWR));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, kAllocBytes), SyscallSucceeds());
+    void* shared = mmap(nullptr, kAllocBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+    ASSERT_NE(shared, MAP_FAILED) << strerror(errno);
+    auto unmap_shared =
+        fit::defer([&] { EXPECT_THAT(munmap(shared, kAllocBytes), SyscallSucceeds()); });
+    TouchPages(shared, kAllocBytes, page_size);
+    static_cast<volatile uint8_t*>(shared)[0] = 0x11;
+
+    if (test_helper::IsStarnix()) {
+      MeminfoMap while_shared = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second >= before_shmem + kMinDeltaKb;
+          },
+          std::chrono::seconds(5));
+      CheckMeminfoInvariants(while_shared);
+      EXPECT_GE(while_shared["Shmem"], before_shmem + kMinDeltaKb) << "ashmem_shared_before_unmap";
+    }
+
+    void* priv = mmap(nullptr, kAllocBytes, PROT_READ, MAP_PRIVATE, fd.get(), 0);
+    ASSERT_NE(priv, MAP_FAILED) << strerror(errno);
+    auto unmap_priv =
+        fit::defer([&] { EXPECT_THAT(munmap(priv, kAllocBytes), SyscallSucceeds()); });
+    fd.reset();
+    ASSERT_THAT(mprotect(priv, kAllocBytes, PROT_READ | PROT_WRITE), SyscallSucceeds());
+    EXPECT_EQ(static_cast<volatile uint8_t*>(priv)[0], 0u);
+    static_cast<volatile uint8_t*>(priv)[0] = 0xCC;
+    EXPECT_EQ(static_cast<volatile uint8_t*>(shared)[0], 0x11u);
+    unmap_shared.call();
+
+    if (test_helper::IsStarnix()) {
+      MeminfoMap after_shared_unmap = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second <= before_shmem + kMaxResidualKb;
+          },
+          std::chrono::seconds(5));
+      CheckMeminfoInvariants(after_shared_unmap);
+      EXPECT_LE(after_shared_unmap["Shmem"], before_shmem + kMaxResidualKb)
+          << "ashmem_private_after_shared_unmap";
+    }
+
+    TouchPages(priv, kAllocBytes, page_size);
+    if (test_helper::IsStarnix()) {
+      MeminfoMap after_priv_touch = PollMeminfoUntil(
+          [&](const MeminfoMap& m) {
+            auto it = m.find("Shmem");
+            return it != m.end() && it->second <= before_shmem + kMaxResidualKb;
+          },
+          std::chrono::seconds(5));
+      CheckMeminfoInvariants(after_priv_touch);
+      EXPECT_LE(after_priv_touch["Shmem"], before_shmem + kMaxResidualKb)
+          << "ashmem_private_touched_after_shared_unmap";
+    }
+    unmap_priv.call();
   }
 }
 
@@ -2363,36 +2923,16 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
     GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
   }
 
+  static constexpr char kPreExecEnv[] = "PROC_MM_TEST_PRE_EXEC_ENV=1";
+  static constexpr char kPostExecEnv[] = "PROC_MM_TEST_POST_EXEC_ENV=1";
+
   test_helper::ForkHelper fork_helper;
-  test_helper::ScopedPipe child_stdout;
-  test_helper::ScopedPipe child_stdin;
-  test_helper::Rendezvous fork_ready = test_helper::MakeRendezvous();
-  test_helper::Rendezvous exec_ready = test_helper::MakeRendezvous();
-  pid_t child_pid = fork_helper.RunInForkedProcess(
-      [child_stdout = &child_stdout.WriteSide(), child_stdin = &child_stdin.ReadSide(),
-       fork_ready = std::move(fork_ready.poker),
-       exec_ready = std::move(exec_ready.holder)]() mutable {
-        // Inform the test that the fork succeeded.
-        fork_ready.poke();
-
-        // Use the pipes for stdin & stdout. Stderr remains unchanged, to allow error output.
-        SAFE_SYSCALL(dup2(child_stdin->get(), STDIN_FILENO));
-        child_stdin->reset();
-        SAFE_SYSCALL(dup2(child_stdout->get(), STDOUT_FILENO));
-        child_stdout->reset();
-
-        // Wait for the test to indicate that it's ready for the child to exec.
-        exec_ready.hold();
-
-        // exec the test binary.
-        std::string binary_path = GetExecChildBinaryPath();
-        char* const argv[] = {const_cast<char*>(binary_path.c_str()), nullptr};
-        SAFE_SYSCALL(execve(binary_path.c_str(), argv, nullptr));
-        _exit(EXIT_FAILURE);
-      });
-
-  // Wait for the child to indicate that it was forked.
-  fork_ready.holder.hold();
+  ProcfsExecChild child;
+  // Exec into the helper in `--reexec` mode with a non-empty pre-exec environment so
+  // `/proc/<pid>/environ` is populated even when the test runner starts with an empty envp.
+  ASSERT_TRUE(SpawnProcfsExecChild(fork_helper, proc_path(), {"--reexec", kPostExecEnv},
+                                   {kPreExecEnv}, &child));
+  const pid_t child_pid = child.pid;
 
   const std::string_view file_name = GetParam();
   const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
@@ -2434,10 +2974,18 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   };
 
   uintptr_t pre_vaddr = 0;
+  std::string initial_contents;
   if (is_offset_indexed) {
     std::optional<uintptr_t> vaddr = find_readable_vaddr();
     ASSERT_TRUE(vaddr.has_value());
     pre_vaddr = *vaddr;
+  } else {
+    ASSERT_TRUE(files::ReadFileToString(path, &initial_contents));
+    ASSERT_THAT(initial_contents.size(), testing::Gt(0u));
+    if (file_name == "environ") {
+      ASSERT_NE(initial_contents.find(kPreExecEnv), std::string::npos);
+      ASSERT_EQ(initial_contents.find(kPostExecEnv), std::string::npos);
+    }
   }
 
   // Open handles before exec:
@@ -2460,10 +3008,11 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   fbl::unique_fd tid_fd(SAFE_SYSCALL(open(tid_path.c_str(), O_RDONLY)));
   ASSERT_TRUE(tid_fd.is_valid());
 
-  // Trigger the exec and wait for the child to indicate that it's ready.
-  exec_ready.poker.poke();
-  test_helper::Rendezvous child_ready = test_helper::MakeRendezvous(std::move(child_stdout));
-  child_ready.holder.hold();
+  // Trigger the second execve (into post-exec env) and wait for the new image to start.
+  char trigger = 'g';
+  ASSERT_THAT(HANDLE_EINTR(write(child.stdin_pipe.WriteSide().get(), &trigger, 1)),
+              SyscallSucceedsWithValue(1));
+  ASSERT_TRUE(WaitForChildPoke(child.stdout_pipe.ReadSide().get()));
 
   uintptr_t post_vaddr = 0;
   if (is_offset_indexed) {
@@ -2472,7 +3021,7 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
     post_vaddr = *vaddr;
   }
 
-  // Verify that a freshly opened FD sees the new post-exec address space.
+  // Verify that a freshly opened FD sees the new post-exec image's data.
   fbl::unique_fd post_fd(SAFE_SYSCALL(open(path.c_str(), O_RDONLY)));
   ASSERT_TRUE(post_fd.is_valid());
   std::string post_exec_contents;
@@ -2483,6 +3032,12 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   }
   ASSERT_THAT(post_exec_contents.size(), testing::Gt(0u));
   post_fd.reset();
+  if (file_name == "environ") {
+    EXPECT_NE(post_exec_contents.find(kPostExecEnv), std::string::npos);
+    EXPECT_EQ(post_exec_contents.find(kPreExecEnv), std::string::npos);
+  } else if (file_name == "auxv") {
+    EXPECT_NE(post_exec_contents, initial_contents);
+  }
 
   auto check_pre_exec_fd = [&](int pre_fd) -> testing::AssertionResult {
     if (file_name == "smaps_rollup") {
@@ -2515,7 +3070,23 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
       return testing::AssertionFailure()
              << "ReadFileDescriptorToString failed: " << strerror(errno);
     }
-    if (!contents.empty()) {
+    if (contents == post_exec_contents) {
+      return testing::AssertionFailure()
+             << "pre-exec " << file_name << " matched post-exec contents (" << contents.size()
+             << " bytes)";
+    }
+    if (file_name == "auxv" && !test_helper::IsStarnix()) {
+      // On Linux, `auxv_read()` copies from `mm->saved_auxv` on the `mm_struct` pinned at open
+      // time without checking `mmget_not_zero()`, so it returns the pre-exec auxv rather than EOF.
+      // Starnix intentionally omits `mm->saved_auxv` caching and reads user memory from the pinned
+      // `MemoryManager`, which is torn down on `execve()` (matching `environ`, `maps`, and
+      // `smaps`).
+      if (contents != initial_contents) {
+        return testing::AssertionFailure()
+               << "expected pre-exec auxv on Linux, got size=" << contents.size()
+               << ", expected size=" << initial_contents.size();
+      }
+    } else if (!contents.empty()) {
       return testing::AssertionFailure()
              << "expected EOF after execve, got " << contents.size() << " bytes";
     }
@@ -2533,15 +3104,94 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   reread_fd.reset();
   tid_fd.reset();
 
-  // Let the child exit.
-  test_helper::Rendezvous child_exit = test_helper::MakeRendezvous(std::move(child_stdin));
-  child_exit.poker.poke();
+  // Close the write side of child's stdin to let the child exit.
+  child.stdin_pipe.WriteSide().reset();
 
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
 INSTANTIATE_TEST_SUITE_P(ProcMmTest, ProcMmTest,
-                         ::testing::Values("maps", "smaps", "smaps_rollup", "pagemap", "mem"),
+                         ::testing::Values("maps", "smaps", "smaps_rollup", "pagemap", "mem",
+                                           "environ", "auxv"),
+                         [](const auto& info) { return info.param; });
+
+class ProcMmWorkerExitTest : public ProcTestBase,
+                             public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(ProcMmWorkerExitTest, ReadWorkerFdAfterWorkerExit) {
+  static constexpr char kWorkerEnv[] = "PROC_MM_WORKER_EXIT_ENV=1";
+
+  test_helper::ForkHelper fork_helper;
+  ProcfsExecChild child;
+  ASSERT_TRUE(SpawnProcfsExecChild(fork_helper, proc_path(), {"--worker"}, {kWorkerEnv}, &child));
+  const pid_t child_pid = child.pid;
+
+  pid_t worker_tid = 0;
+  ASSERT_TRUE(ReadExactFromFd(child.stdout_pipe.ReadSide().get(), &worker_tid, sizeof(worker_tid)));
+  ASSERT_GT(worker_tid, 0);
+  ASSERT_NE(worker_tid, child_pid);
+
+  const std::string_view file_name = GetParam();
+  std::string pid_path = fxl::StringPrintf("%s/%d/%s", proc_path().c_str(), child_pid, GetParam());
+  std::string worker_tid_dir =
+      fxl::StringPrintf("%s/%d/task/%d", proc_path().c_str(), child_pid, worker_tid);
+  std::string worker_file_path = fxl::StringPrintf("%s/%s", worker_tid_dir.c_str(), GetParam());
+
+  std::string expected_contents;
+  ASSERT_TRUE(files::ReadFileToString(pid_path, &expected_contents));
+  ASSERT_FALSE(expected_contents.empty());
+  if (file_name == "environ") {
+    EXPECT_NE(expected_contents.find(kWorkerEnv), std::string::npos);
+  }
+
+  fbl::unique_fd reread_worker_fd(SAFE_SYSCALL(open(worker_file_path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(reread_worker_fd.is_valid());
+  std::string before_exit_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(reread_worker_fd.get(), &before_exit_contents));
+  EXPECT_EQ(before_exit_contents, expected_contents);
+
+  fbl::unique_fd unread_worker_fd(SAFE_SYSCALL(open(worker_file_path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(unread_worker_fd.is_valid());
+
+  // Tell the worker thread to exit and wait until both pthread_join() completes and the worker
+  // entry disappears from `/proc/<pid>/task/<worker_tid>`.
+  char trigger = 'x';
+  ASSERT_THAT(HANDLE_EINTR(write(child.stdin_pipe.WriteSide().get(), &trigger, 1)),
+              SyscallSucceedsWithValue(1));
+
+  char done = 0;
+  ASSERT_TRUE(ReadExactFromFd(child.stdout_pipe.ReadSide().get(), &done, sizeof(done)));
+  ASSERT_EQ(done, 'd');
+
+  for (int attempt = 0; attempt < 30000 && access(worker_tid_dir.c_str(), F_OK) == 0; ++attempt) {
+    usleep(1000);
+  }
+  EXPECT_THAT(access(worker_tid_dir.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(open(worker_file_path.c_str(), O_RDONLY), SyscallFailsWithErrno(ENOENT));
+
+  // Verify the thread group is still alive and already-open worker descriptors keep reading the
+  // process `environ` / `auxv`.
+  std::string pid_dir = fxl::StringPrintf("%s/%d", proc_path().c_str(), child_pid);
+  ASSERT_THAT(access(pid_dir.c_str(), F_OK), SyscallSucceeds());
+
+  ASSERT_THAT(lseek(reread_worker_fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  std::string after_exit_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(reread_worker_fd.get(), &after_exit_contents));
+  EXPECT_EQ(after_exit_contents, expected_contents);
+
+  std::string unread_after_exit_contents;
+  ASSERT_TRUE(
+      files::ReadFileDescriptorToString(unread_worker_fd.get(), &unread_after_exit_contents));
+  EXPECT_EQ(unread_after_exit_contents, expected_contents);
+
+  reread_worker_fd.reset();
+  unread_worker_fd.reset();
+  child.stdin_pipe.WriteSide().reset();
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+INSTANTIATE_TEST_SUITE_P(ProcMmWorkerExitTest, ProcMmWorkerExitTest,
+                         ::testing::Values("environ", "auxv"),
                          [](const auto& info) { return info.param; });
 
 struct ProcfsAccessParam {
@@ -4588,6 +5238,68 @@ TEST_F(ProcfsTest, FdInfoFileRequiresPtraceReadAccess) {
 
   target_exit.poker.poke();
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcfsTest, PtraceCheckedNodesRejectChmod) {
+  const pid_t pid = getpid();
+  for (const char* entry : {"environ", "auxv", "maps", "smaps", "smaps_rollup", "mem", "pagemap"}) {
+    const std::string path = fxl::StringPrintf("%s/%d/%s", proc_path().c_str(), pid, entry);
+    SCOPED_TRACE(path);
+
+    struct stat before{};
+    ASSERT_THAT(stat(path.c_str(), &before), SyscallSucceeds());
+
+    fbl::unique_fd fd(open(path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    for (mode_t mode : {static_cast<mode_t>(0555), static_cast<mode_t>(before.st_mode & 0777u)}) {
+      SCOPED_TRACE(fxl::StringPrintf("mode=0%o", mode));
+
+      EXPECT_THAT(chmod(path.c_str(), mode), SyscallFailsWithErrno(EPERM));
+      struct stat after_chmod{};
+      ASSERT_THAT(stat(path.c_str(), &after_chmod), SyscallSucceeds());
+      EXPECT_EQ(after_chmod.st_mode, before.st_mode);
+
+      EXPECT_THAT(fchmod(fd.get(), mode), SyscallFailsWithErrno(EPERM));
+      struct stat after_fchmod{};
+      ASSERT_THAT(fstat(fd.get(), &after_fchmod), SyscallSucceeds());
+      EXPECT_EQ(after_fchmod.st_mode, before.st_mode);
+    }
+
+    // Non-mode updates (`chown`/`fchown` and `utimensat`/`futimens`) must remain permitted.
+    EXPECT_THAT(chown(path.c_str(), before.st_uid, before.st_gid), SyscallSucceeds());
+    EXPECT_THAT(fchown(fd.get(), before.st_uid, before.st_gid), SyscallSucceeds());
+
+    const struct timespec utimens_times[2] = {
+        {.tv_sec = 12345, .tv_nsec = 0},
+        {.tv_sec = 67890, .tv_nsec = 0},
+    };
+    EXPECT_THAT(utimensat(AT_FDCWD, path.c_str(), utimens_times, 0), SyscallSucceeds());
+    struct stat after_utimens{};
+    ASSERT_THAT(stat(path.c_str(), &after_utimens), SyscallSucceeds());
+    EXPECT_EQ(after_utimens.st_atim.tv_sec, 12345);
+    EXPECT_EQ(after_utimens.st_mtim.tv_sec, 67890);
+
+    const struct timespec futimens_times[2] = {
+        {.tv_sec = 23456, .tv_nsec = 0},
+        {.tv_sec = 78901, .tv_nsec = 0},
+    };
+    EXPECT_THAT(futimens(fd.get(), futimens_times), SyscallSucceeds());
+    struct stat after_futimens{};
+    ASSERT_THAT(fstat(fd.get(), &after_futimens), SyscallSucceeds());
+    EXPECT_EQ(after_futimens.st_atim.tv_sec, 23456);
+    EXPECT_EQ(after_futimens.st_mtim.tv_sec, 78901);
+
+    const struct timespec restore_times[2] = {before.st_atim, before.st_mtim};
+    EXPECT_THAT(futimens(fd.get(), restore_times), SyscallSucceeds());
+
+    if (std::string_view(entry) == "mem") {
+      fbl::unique_fd mem_fd(open(path.c_str(), O_RDWR | O_TRUNC));
+      ASSERT_TRUE(mem_fd.is_valid()) << strerror(errno);
+      EXPECT_THAT(ftruncate(mem_fd.get(), 0), SyscallSucceeds());
+      EXPECT_THAT(truncate(path.c_str(), 0), SyscallSucceeds());
+    }
+  }
 }
 
 }  // namespace

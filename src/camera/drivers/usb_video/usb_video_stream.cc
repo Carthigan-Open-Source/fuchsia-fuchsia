@@ -26,33 +26,9 @@
 
 #include <fbl/algorithm.h>
 #include <fbl/auto_lock.h>
-#include <usb/usb-request.h>
 
 #include "src/camera/drivers/usb_video/descriptors.h"
 namespace camera::usb_video {
-
-RequestTask::RequestTask(usb_request_t* req, UsbVideoStream* context)
-    : req_(*req), context_(context) {
-  this->state = ASYNC_STATE_INIT;
-  this->handler = RequestTask::AsyncTaskHandler;
-
-  if (req->response.actual == 0 || req->response.status != ZX_OK) {
-    return;
-  }
-  data_.resize(req->response.actual);
-  [[maybe_unused]] auto copy_result =
-      usb_request_copy_from(req, data_.data(), req->response.actual, 0);
-  req_.virt = reinterpret_cast<uintptr_t>(data_.data());
-  req_.offset = 0;
-  req_.vmo_handle = ZX_HANDLE_INVALID;
-}
-
-//  static
-void RequestTask::AsyncTaskHandler(async_dispatcher_t* dispatcher, async_task_t* task,
-                                   zx_status_t status) {
-  auto request_task = static_cast<RequestTask*>(task);
-  request_task->context_->HandleRequest(request_task);
-}
 
 UsbVideoStream::UsbVideoStream()
     : fdf::DriverBase2(kDriverName),
@@ -80,6 +56,13 @@ zx::result<> UsbVideoStream::Start(fdf::DriverContext context) {
   usb_protocol_t usb;
   usb_client->GetProto(&usb);
 
+  zx::result<fidl::ClientEnd<fuchsia_hardware_usb::Usb>> usb_fidl =
+      incoming->Connect<fuchsia_hardware_usb::UsbService::Device>();
+  if (usb_fidl.is_error()) {
+    fdf::error("Failed to connect to usb fidl service: {}", usb_fidl);
+    return usb_fidl.take_error();
+  }
+
   usb_desc_iter_t iter;
   if (zx_status_t status = usb_desc_iter_init(&usb, &iter); status != ZX_OK) {
     return zx::error(status);
@@ -94,22 +77,30 @@ zx::result<> UsbVideoStream::Start(fdf::DriverContext context) {
   }
   // Parsed all descriptors successfully.
   usb_state_.emplace(usb, std::move(*streams_or));
+  if (zx_status_t status = usb_state_->Init(*usb_fidl, dispatcher()); status != ZX_OK) {
+    fdf::error("Failed to initialize usb endpoint client: {}", zx_status_get_string(status));
+    usb_state_.reset();
+    return zx::error(status);
+  }
 
   fuchsia_hardware_camera::Service::InstanceHandler handler({
-      .device =
-          [this, dispatcher = fidl_dispatch_loop_->dispatcher()](
-              fidl::ServerEnd<fuchsia_hardware_camera::Device> server_end) {
-            async::PostTask(dispatcher,
-                            [this, dispatcher, server_end = std::move(server_end)]() mutable {
-                              bindings_.AddBinding(dispatcher, std::move(server_end), this,
-                                                   fidl::kIgnoreBindingClosure);
-                            });
-          },
+      .device = [this, dispatcher = fidl_dispatch_loop_->dispatcher()](
+                    fidl::ServerEnd<fuchsia_hardware_camera::Device> server_end) {
+        async::PostTask(dispatcher,
+                        [this, dispatcher, server_end = std::move(server_end)]() mutable {
+                          bindings_.AddBinding(dispatcher, std::move(server_end), this,
+                                               fidl::kIgnoreBindingClosure);
+                        });
+      },
   });
   zx::result add_result =
       outgoing()->AddService<fuchsia_hardware_camera::Service>(std::move(handler));
   if (add_result.is_error()) {
     fdf::error("Failed to advertise camera service");
+    if (usb_state_.has_value()) {
+      usb_state_->Close();
+      usb_state_.reset();
+    }
     return add_result.take_error();
   }
 
@@ -215,6 +206,12 @@ zx_status_t UsbVideoStream::CreateStream(fuchsia::sysmem::BufferCollectionInfo b
     return ZX_ERR_INVALID_ARGS;
   }
 
+  if (buffer_collection.buffer_count > std::size(buffer_collection.vmos)) {
+    fdf::error("buffer count {} exceeds max {}", buffer_collection.buffer_count,
+               std::size(buffer_collection.vmos));
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   // Clear any previous frame state.
   current_frame_ = nullptr;
   frame_number_ = 0;
@@ -268,6 +265,10 @@ zx_status_t UsbVideoStream::SetStreaming(bool stream) {
     return ZX_ERR_BAD_STATE;
   }
   is_streaming_ = stream;
+  if (is_streaming_ && on_streaming_started_for_test_) {
+    fit::closure cb = std::move(on_streaming_started_for_test_);
+    cb();
+  }
   return ZX_OK;
 }
 
@@ -284,6 +285,9 @@ void UsbVideoStream::HandleUnbind(async_dispatcher_t* dispatcher, async::TaskBas
     }
     OnStreamingShutdown();
     callback = std::move(*unbind_callback_);
+  }
+  if (usb_state_.has_value()) {
+    usb_state_->Close();
   }
   // This may destroy |this|, so nothing below may touch any member.
   callback();
@@ -309,27 +313,17 @@ void UsbVideoStream::CheckCurrentFrame() {
   }
 }
 
-void UsbVideoStream::HandleRequest(RequestTask* task) {
-  RequestComplete(task->req());
-  fbl::AutoLock lock(&req_list_lock_);
-  for (auto it = req_list_.begin(); it != req_list_.end(); ++it) {
-    if (&(*it) == task) {
-      req_list_.erase(it);
-      return;
-    }
-  }
+void UsbVideoStream::PostRequestCompleteTask(std::vector<uint8_t> data) {
+  const uint64_t generation = stream_generation_.load(std::memory_order_acquire);
+  async::PostTask(
+      fidl_dispatch_loop_->dispatcher(),
+      [this, data = std::move(data), generation]() mutable { RequestComplete(data, generation); });
 }
 
-void UsbVideoStream::PostRequestCompleteTask(usb_request_t* req) {
-  fbl::AutoLock lock(&req_list_lock_);
-  req_list_.emplace_back(req, this);
-  req_list_.back().deadline = async_now(fidl_dispatch_loop_->dispatcher());
-  if (async_post_task(fidl_dispatch_loop_->dispatcher(), &req_list_.back()) != ZX_OK) {
-    req_list_.pop_back();
+void UsbVideoStream::RequestComplete(std::span<const uint8_t> data, uint64_t stream_generation) {
+  if (stream_generation != stream_generation_.load(std::memory_order_acquire)) {
+    return;
   }
-}
-
-void UsbVideoStream::RequestComplete(usb_request_t* req) {
   // Check the current state:
   if (!stream_binding_.is_bound()) {
     fdf::error("Received usb request but we are no longer streaming!");
@@ -337,7 +331,7 @@ void UsbVideoStream::RequestComplete(usb_request_t* req) {
   }
 
   CheckCurrentFrame();
-  auto status = current_frame_->ProcessPayload(req);
+  auto status = current_frame_->ProcessPayload(data);
   // ZX_ERR_STOP and ZX_ERR_NEXT both indicate that the current frame is complete.
   if (status == ZX_ERR_STOP || status == ZX_ERR_NEXT) {
     fdf::debug("Process payload returned {}, the the frame is complete.",
@@ -367,7 +361,7 @@ void UsbVideoStream::RequestComplete(usb_request_t* req) {
       // make another VideoFrame to populate current_frame_:
       CheckCurrentFrame();
       // need to re-process request:
-      zx_status_t next_status = current_frame_->ProcessPayload(req);
+      zx_status_t next_status = current_frame_->ProcessPayload(data);
       // This is the first frame, and one request is not allowed to span two frames,
       // So we should never get ZX_ERR_NEXT here.
       ZX_ASSERT(next_status != ZX_ERR_NEXT);

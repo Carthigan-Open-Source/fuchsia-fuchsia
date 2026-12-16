@@ -539,6 +539,19 @@ See also [lockup detector](/zircon/kernel/lib/lockup_detector/README.md).
 
 When 0, heartbeat detection is disabled.
 
+### kernel.lockup-detector.scheduler-dump-timeout-ms=\<u64>
+
+**Default:** `0xa`
+
+The maximum amount of time to wait to acquire a suspect CPU's scheduler queue
+lock when dumping lockup diagnostics before skipping the scheduler dump.
+
+Kept separate from `kernel.lockup-detector.diagnostic-query-timeout-ms`, which
+governs fatal cross-CPU context queries (and may be raised far higher to avoid
+query timeouts).
+
+When 0, only a single non-blocking acquisition attempt is made.
+
 ### kernel.memory-limit-dbg=\<bool>
 
 **Default:** `true`
@@ -977,6 +990,25 @@ under load at the cost of using more memory when the system is idle.
 When enabled, platforms with energy models register initial boot performance limits
 (e.g. locking to maximum rate or setting boot performance OPPs) to ensure responsive
 performance during system boot until userspace updates limits.
+
+### kernel.power.cpu-idle=\<bool>
+
+**Default:** `false`
+
+When enabled, the kernel idle/power thread selects deep processor and domain
+idle states from the registered energy model (for example, one registered by a
+platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
+PSCI CPU_SUSPEND idle states are supported; states that stop the local
+architectural timer are skipped.
+
+### kernel.power.opp-down-hysteresis-us=\<u64>
+
+**Default:** `0x1f4`
+
+Minimum duration, in microseconds, that a power domain's clamped demand must remain
+below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
+explicit rate limit changes still take effect immediately. Set to 0 to disable down-scale
+hysteresis. Values above 100000 (100 ms) are clamped to 100000.
 
 ### kernel.power.rppm=\<bool>
 

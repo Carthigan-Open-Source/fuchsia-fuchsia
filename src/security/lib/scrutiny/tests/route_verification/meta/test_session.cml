@@ -15,5 +15,9 @@
             name: "component_with_collection",
             url: "fuchsia-pkg://fuchsia.com/package_for_scrutiny_testing#meta/component_with_collection.cm",
         },
+        {
+            name: "subpackaged_component_with_broken_use",
+            url: "subpackage_for_scrutiny_testing#meta/component_with_broken_use.cm",
+        },
     ],
 }

@@ -11,7 +11,6 @@
 #include <lib/ddk/debug.h>  // nogncheck
 #endif
 
-#include <lib/operation/helpers/algorithm.h>
 #include <lib/operation/helpers/intrusive_double_list.h>
 #include <zircon/assert.h>
 #include <zircon/compiler.h>
@@ -19,7 +18,10 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
+
+#include <safemath/checked_math.h>
 
 namespace operation {
 
@@ -124,13 +126,13 @@ class OperationBase {
   OperationType* operation() const { return operation_; }
 
   static constexpr size_t OperationSize(size_t parent_op_size) {
-    return operation::round_up(parent_op_size, kAlignment) + sizeof(NodeType);
+    return CheckedOperationSize(parent_op_size).ValueOrDie();
   }
 
   // Returns private node stored inline without creating a wrapper object.
   static NodeType* PeekNode(OperationType* operation, size_t parent_op_size) {
     ZX_DEBUG_ASSERT(operation != nullptr);
-    size_t offset = operation::round_up(parent_op_size, kAlignment);
+    size_t offset = NodeOffset(parent_op_size);
     return reinterpret_cast<NodeType*>(reinterpret_cast<uintptr_t>(operation) + offset);
   }
 
@@ -152,7 +154,7 @@ class OperationBase {
  protected:
   OperationBase(OperationType* operation, size_t parent_op_size, bool allow_destruct = true)
       : operation_(operation),
-        node_offset_(operation::round_up(parent_op_size, kAlignment)),
+        node_offset_(NodeOffset(parent_op_size)),
         allow_destruct_(allow_destruct) {
     ZX_DEBUG_ASSERT(operation != nullptr);
   }
@@ -175,12 +177,28 @@ class OperationBase {
   OperationBase(const OperationBase& other) = delete;
   OperationBase& operator=(const OperationBase& other) = delete;
 
+  // Returns the total size of the operation, which is `parent_op_size` rounded up to `kAlignment`
+  // plus the size of the private node. The result is invalid if the computation overflows.
+  static constexpr safemath::CheckedNumeric<size_t> CheckedOperationSize(size_t parent_op_size) {
+    return ((safemath::CheckedNumeric<size_t>(parent_op_size) + (kAlignment - 1)) &
+            ~(kAlignment - 1)) +
+           sizeof(NodeType);
+  }
+
   OperationType* operation_;
   zx_off_t node_offset_;
   bool allow_destruct_;
 
  private:
+  // `alignof()` is always a power of two, so `CheckedOperationSize()` can round up with a mask.
   static constexpr size_t kAlignment = alignof(NodeType);
+
+  // Returns the offset of the private node. Derived from the checked total size so that the end of
+  // the private node, `offset + sizeof(NodeType)`, is also known not to overflow.
+  static constexpr size_t NodeOffset(size_t parent_op_size) {
+    return static_cast<size_t>(CheckedOperationSize(parent_op_size).ValueOrDie()) -
+           sizeof(NodeType);
+  }
 };
 
 template <typename D, typename OperationTraits, typename Storage = void>
@@ -192,7 +210,10 @@ class Operation : public OperationBase<D, OperationTraits, void, Storage> {
 
   // Creates a new operation with payload space of data_size.
   static std::optional<D> Alloc(size_t parent_op_size) {
-    const size_t op_size = BaseClass::OperationSize(parent_op_size);
+    size_t op_size;
+    if (!BaseClass::CheckedOperationSize(parent_op_size).AssignIfValid(&op_size)) {
+      return std::nullopt;
+    }
     OperationType* op = OperationTraits::Alloc(op_size);
     if (op == nullptr) {
       return std::nullopt;

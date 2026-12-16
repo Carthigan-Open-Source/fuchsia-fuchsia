@@ -138,6 +138,10 @@ impl FileOps for SocketFile {
         self.sendmsg(current_task, file, data, None, vec![], SocketMessageFlags::empty())
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

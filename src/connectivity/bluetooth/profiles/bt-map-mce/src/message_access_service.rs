@@ -11,7 +11,7 @@ use bt_obex::header::{Header, HeaderSet};
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_map as fidl_map;
 use fuchsia_bluetooth::types::Channel;
-use fuchsia_sync::Mutex;
+use futures::lock::Mutex;
 use log::trace;
 use uuid::{Uuid, uuid};
 
@@ -24,63 +24,27 @@ const NOTIFICATION_TYPE: &str = "x-bt/MAP-NotificationRegistration";
 /// put a filler byte in the body/end of body header.
 const PUT_FILLER_BYTES: &'static [u8] = &[0x30];
 
-/// Manages the OBEX client connection to the peer's MAS server.
-pub struct MasInstance {
+struct MasState {
     obex_client: ObexClient,
-    mas_config: MasConfig,
     // Whether or not SetNotificationRegistration is turned 'on'
-    notification: Mutex<bool>,
+    notification_registered: bool,
 }
 
-impl MasInstance {
-    /// Given the OBEX connection channel and the MAS configuration,
-    /// creates a new MAS instance.
-    pub fn create(channel: Channel, mas_config: MasConfig) -> Self {
-        let type_ = match mas_config.connection_params() {
-            &bredr::ConnectParameters::L2cap(_) => TransportType::L2cap,
-            &bredr::ConnectParameters::Rfcomm(_) => TransportType::Rfcomm,
-        };
-        Self {
-            obex_client: ObexClient::new(channel, type_),
-            mas_config,
-            notification: Default::default(),
-        }
-    }
-
-    pub fn id(&self) -> u8 {
-        self.mas_config.instance_id()
-    }
-
-    pub fn features(&self) -> MapSupportedFeatures {
-        self.mas_config.features()
-    }
-
-    pub fn notification_registered(&self) -> bool {
-        *self.notification.lock()
-    }
-
-    /// Returns whether or not there is an ongoing OBEX connection.
-    pub fn is_obex_connected(&self) -> bool {
-        self.obex_client.is_connected()
-    }
-
-    /// Returns whether or not the underlying transport is connected.
-    pub fn is_transport_connected(&self) -> bool {
-        self.obex_client.is_transport_connected()
-    }
-
+impl MasState {
     /// Make OBEX connection to the MAS server.
     // See MAP v1.4.2 section 6.4.1.
-    pub async fn connect(&self) -> Result<(), Error> {
-        if self.is_obex_connected() {
-            trace!("OBEX connection already established for MAS instance {}", self.id());
+    async fn connect(&mut self, mas_config: &MasConfig) -> Result<(), Error> {
+        if self.obex_client.is_connected() {
+            trace!(
+                "OBEX connection already established for MAS instance {}",
+                mas_config.instance_id()
+            );
             return Ok(());
         }
 
         // Target UUID based on MAP v1.4.2 Section 6.3.
         let mut app_params = vec![];
-        if self
-            .mas_config
+        if mas_config
             .features()
             .contains(MapSupportedFeatures::MAPSUPPORTEDFEATURES_IN_CONNECT_REQUEST)
         {
@@ -102,11 +66,68 @@ impl MasInstance {
         }
         Ok(())
     }
+}
+
+/// Manages the OBEX client connection to the peer's MAS server.
+pub struct MasInstance {
+    mas_config: MasConfig,
+    inner: Mutex<MasState>,
+}
+
+impl MasInstance {
+    /// Given the OBEX connection channel and the MAS configuration,
+    /// creates a new MAS instance.
+    pub fn create(channel: Channel, mas_config: MasConfig) -> Self {
+        let type_ = match mas_config.connection_params() {
+            &bredr::ConnectParameters::L2cap(_) => TransportType::L2cap,
+            &bredr::ConnectParameters::Rfcomm(_) => TransportType::Rfcomm,
+        };
+        Self {
+            mas_config,
+            inner: Mutex::new(MasState {
+                obex_client: ObexClient::new(channel, type_),
+                notification_registered: false,
+            }),
+        }
+    }
+
+    pub fn id(&self) -> u8 {
+        self.mas_config.instance_id()
+    }
+
+    pub fn features(&self) -> MapSupportedFeatures {
+        self.mas_config.features()
+    }
+
+    #[cfg(test)]
+    pub fn notification_registered(&self) -> bool {
+        self.inner.try_lock().expect("not locked").notification_registered
+    }
+
+    /// Returns whether or not there is an ongoing OBEX connection.
+    #[cfg(test)]
+    pub fn is_obex_connected(&self) -> bool {
+        self.inner.try_lock().expect("not locked").obex_client.is_connected()
+    }
+
+    /// Returns whether or not the underlying transport is connected.
+    pub fn is_transport_connected(&self) -> bool {
+        // If an OBEX operation is currently in progress (lock held), treat the transport as
+        // active until the operation completes.
+        self.inner.try_lock().map_or(true, |state| state.obex_client.is_transport_connected())
+    }
+
+    /// Make OBEX connection to the MAS server.
+    // See MAP v1.4.2 section 6.4.1.
+    pub async fn connect(&self) -> Result<(), Error> {
+        self.inner.lock().await.connect(&self.mas_config).await
+    }
 
     /// Send notification register ON/OFF on a MAS instance.
     // See MAP v1.4.2 section 6.4.1.
     pub async fn set_register_notification(&self, on: bool) -> Result<(), Error> {
-        if self.notification_registered() == on {
+        let mut state = self.inner.lock().await;
+        if state.notification_registered == on {
             return Ok(());
         }
 
@@ -117,8 +138,8 @@ impl MasInstance {
         }
 
         // If we're not connected, first connect.
-        if !self.is_obex_connected() {
-            let _ = self.connect().await?;
+        if !state.obex_client.is_connected() {
+            let _ = state.connect(&self.mas_config).await?;
         }
 
         // See MAP v1.4.2 section 5.2.
@@ -128,9 +149,9 @@ impl MasInstance {
             Header::ApplicationParameters(app_params.into()),
         ])?;
 
-        let put_op = self.obex_client.put()?;
+        let put_op = state.obex_client.put()?;
         let _ = put_op.write_final(PUT_FILLER_BYTES, headers).await?;
-        *self.notification.lock() = on;
+        state.notification_registered = on;
 
         Ok(())
     }
@@ -158,7 +179,7 @@ impl From<&MasInstance> for fidl_map::MasInstance {
 pub(crate) mod tests {
     use super::*;
 
-    use async_test_helpers::expect_stream_item;
+    use async_test_helpers::{expect_stream_item, expect_stream_pending};
     use async_utils::PollExt;
     use bt_channel_test_support::{Transport, create_test_channels};
     use bt_map::MessageType;
@@ -331,7 +352,7 @@ pub(crate) mod tests {
             let _ = exec.run_until_stalled(&mut conn_fut).expect("complete").expect("no error");
         }
         assert_eq!(
-            mas_instance.obex_client.connection_id(),
+            mas_instance.inner.try_lock().expect("not locked").obex_client.connection_id(),
             Some(CONNECTION_ID.try_into().unwrap())
         );
         assert!(mas_instance.is_obex_connected());
@@ -448,5 +469,110 @@ pub(crate) mod tests {
             let request = RequestPacket::decode(&request_raw[..]).expect("can decode request");
             assert_eq!(request.code(), &OpCode::PutFinal);
         }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn concurrent_set_register_notification_serializes(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mas_instance, mut remote) = mas_instance_with_obex_connection(&mut exec, transport);
+
+        // Two concurrent requests with the same target value (`true`) serialize cleanly; the
+        // second sees `notification_registered == true` and does not send a duplicate PUT.
+        {
+            let fut1 = mas_instance.set_register_notification(true);
+            let mut fut1 = pin!(fut1);
+            let fut2 = mas_instance.set_register_notification(true);
+            let mut fut2 = pin!(fut2);
+
+            exec.run_until_stalled(&mut fut1).expect_pending("first request waiting for response");
+            exec.run_until_stalled(&mut fut2).expect_pending("second request waiting for lock");
+
+            let request_raw = expect_stream_item(&mut exec, &mut remote).expect("first request");
+            let request = RequestPacket::decode(&request_raw[..]).expect("can decode request");
+            assert_eq!(request.code(), &OpCode::PutFinal);
+            expect_stream_pending(&mut exec, &mut remote);
+
+            exec.run_until_stalled(&mut pin!(send_ok_response(&mut remote, vec![], vec![])))
+                .expect("response should complete");
+
+            exec.run_until_stalled(&mut fut1).expect("first complete").expect("no error");
+            exec.run_until_stalled(&mut fut2).expect("second complete").expect("no error");
+            expect_stream_pending(&mut exec, &mut remote);
+        }
+        assert!(mas_instance.notification_registered());
+
+        // Two conflicting concurrent requests (`false` then `true`) serialize in order.
+        {
+            let fut1 = mas_instance.set_register_notification(false);
+            let mut fut1 = pin!(fut1);
+            let fut2 = mas_instance.set_register_notification(true);
+            let mut fut2 = pin!(fut2);
+
+            exec.run_until_stalled(&mut fut1).expect_pending("unregister waiting for response");
+            exec.run_until_stalled(&mut fut2).expect_pending("re-register waiting for lock");
+
+            let request_raw = expect_stream_item(&mut exec, &mut remote).expect("unregister put");
+            let request = RequestPacket::decode(&request_raw[..]).expect("can decode request");
+            assert_eq!(request.code(), &OpCode::PutFinal);
+            assert_eq!(
+                request.headers().get(&HeaderIdentifier::ApplicationParameters),
+                Some(&Header::ApplicationParameters(
+                    vec![(NOTIFICATION_STATUS_TAG_ID, vec![0x0u8])].into()
+                ))
+            );
+
+            exec.run_until_stalled(&mut pin!(send_ok_response(&mut remote, vec![], vec![])))
+                .expect("response should complete");
+
+            exec.run_until_stalled(&mut fut1).expect("unregister complete").expect("no error");
+            exec.run_until_stalled(&mut fut2).expect_pending("register waiting for response");
+
+            let request_raw = expect_stream_item(&mut exec, &mut remote).expect("register put");
+            let request = RequestPacket::decode(&request_raw[..]).expect("can decode request");
+            assert_eq!(request.code(), &OpCode::PutFinal);
+            assert_eq!(
+                request.headers().get(&HeaderIdentifier::ApplicationParameters),
+                Some(&Header::ApplicationParameters(
+                    vec![(NOTIFICATION_STATUS_TAG_ID, vec![0x1u8])].into()
+                ))
+            );
+
+            exec.run_until_stalled(&mut pin!(send_ok_response(&mut remote, vec![], vec![])))
+                .expect("response should complete");
+
+            exec.run_until_stalled(&mut fut2).expect("register complete").expect("no error");
+        }
+        assert!(mas_instance.notification_registered());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn is_transport_connected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mas_instance, remote) = mas_instance_with_obex_connection(&mut exec, transport);
+        assert!(mas_instance.is_transport_connected());
+
+        {
+            let fut = mas_instance.set_register_notification(true);
+            let mut fut = pin!(fut);
+            exec.run_until_stalled(&mut fut).expect_pending("waiting for response");
+            assert!(mas_instance.is_transport_connected());
+
+            // While an operation holds the lock, treat transport as connected even if peer drops.
+            drop(remote);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(mas_instance.is_transport_connected());
+
+            let _ = exec
+                .run_until_stalled(&mut fut)
+                .expect("should finish with error")
+                .expect_err("peer disconnected");
+        }
+
+        // Once the operation completes and releases the lock, closed transport is reported.
+        assert!(!mas_instance.is_transport_connected());
     }
 }

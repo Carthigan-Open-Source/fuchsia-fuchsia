@@ -47,9 +47,6 @@ fx_cc_library(
         "@platforms//os:fuchsia": ["fvm_check.h"],
         "//conditions:default": [],
     }),
-    # fvm_check.cc includes <gpt/guid.h>, which uses workspace-root angled
-    # `#include <src/lib/uuid/uuid.h>`; GN adds `-I.` via default_include_dirs.
-    copts = ["-I."],  # @bazel2gn:skip
     implementation_deps = [
         "//sdk/lib/fit",
         "//sdk/lib/stdcompat",

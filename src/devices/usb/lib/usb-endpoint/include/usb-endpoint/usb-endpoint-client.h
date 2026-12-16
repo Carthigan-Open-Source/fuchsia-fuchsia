@@ -47,9 +47,17 @@ class EndpointClientBase {
   // mapped upon addition to the pool. Note that all functions specified in EndpointClient expect
   // that the requests have been previously mapped and the mapped addresses are saved and managed
   // by EndpointClient.
-  size_t AddRequests(size_t req_count, size_t size);
+  size_t AddRequests(size_t req_count, size_t size) __TA_EXCLUDES(mutex_);
   std::optional<usb::FidlRequest> GetRequest() { return free_reqs_.Get(); }
   void PutRequest(usb::FidlRequest&& request) { free_reqs_.Put(std::move(request)); }
+
+  // Removes and unmaps all requests currently in the free pool and unregisters their VMOs with the
+  // endpoint server in batches of at most `kVmoVectorMax`. Requests currently in flight (not in the
+  // free pool) are unaffected. Mappings still held through a live `usb::MappedVmo` stay mapped
+  // until the last owner releases them. When unbound or after `Close()` initiates teardown, server
+  // VMO unregistration is skipped (relying on server unbind to reclaim VMOs) and `ZX_OK` is
+  // returned.
+  zx_status_t DeleteFreeRequests() __TA_EXCLUDES(mutex_);
 
   // Queues `requests` on the endpoint via the wire client. All requests must originate from
   // `GetRequest()`, because if `client_` is unbound or the one-way FIDL send fails, all requests
@@ -166,20 +174,32 @@ class EndpointClientBase {
       fidl::AnyTeardownObserver teardown_observer, bool drain_existing) __TA_REQUIRES(mutex_);
 
  private:
+  // Owns the VMAR mapping of one registered VMO. Defined in usb-endpoint-client.cc.
+  struct MappedVmoEntry;
+
   // Unmaps and removes all requests currently in |free_reqs_|.
   zx_status_t UnmapFreeRequestsLocked() __TA_REQUIRES(mutex_);
+
+  // Drains all requests currently in |free_reqs_|, erasing their entries from |vmo_mapped_addrs_|
+  // and returning both the VMO IDs to unregister and the extracted mapping owners to drop outside
+  // |mutex_|.
+  std::pair<std::vector<uint64_t>, std::vector<std::shared_ptr<MappedVmoEntry>>>
+  DrainFreeRequestsLocked(zx_status_t* unmap_status) __TA_REQUIRES(mutex_);
+
+  // Synchronously unregisters |vmo_ids| on |client| in chunks of at most `kVmoVectorMax`.
+  // Callers should clone |client_| under |mutex_| and invoke this without holding |mutex_|.
+  static zx_status_t UnregisterVmosSync(
+      const fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint>& client,
+      std::span<const uint64_t> vmo_ids);
 
   // Registers vmo_count VMOs with size vmo_size. Maps these VMOs and inserts corresponding requests
   // into the free_reqs_ pool. Returns the number of VMOs successfully registered. Called by
   // AddRequests.
-  size_t RegisterVmos(size_t vmo_count, size_t vmo_size);
+  size_t RegisterVmos(size_t vmo_count, size_t vmo_size) __TA_EXCLUDES(mutex_);
 
   fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client_;
 
   std::mutex mutex_;
-
-  // Owns the VMAR mapping of one registered VMO. Defined in usb-endpoint-client.cc.
-  struct MappedVmoEntry;
 
   // Removes the mapping of |buffer|'s VMO from |vmo_mapped_addrs_|. The VMO is unmapped once every
   // usb::MappedVmo previously returned for it by get_mapped() has also been released.
@@ -201,8 +221,12 @@ class EndpointClientBase {
   // in-flight usb::MappedVmo, is released.
   std::map<uint64_t, std::shared_ptr<MappedVmoEntry>> vmo_mapped_addrs_ __TA_GUARDED(mutex_);
 
-  // Ensures CloseBase() invokes client_.AsyncTeardown() at most once.
+  // Ensures CloseBaseLocked() invokes client_.AsyncTeardown() at most once.
   bool teardown_initiated_ __TA_GUARDED(mutex_) = false;
+
+  // Incremented under |mutex_| whenever |client_| is closed or rebound so in-flight
+  // RegisterVmos() batches from a prior binding do not publish VMOs after Close() or Init().
+  uint64_t binding_generation_ __TA_GUARDED(mutex_) = 0;
 
   // Internal buffer_id counter used to produce unique buffer_ids for `RegisterVmos`.
   std::atomic_uint32_t buffer_id_ = 0;

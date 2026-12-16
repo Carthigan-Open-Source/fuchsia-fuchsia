@@ -17,8 +17,8 @@ rustc_library(
     crate_name = "ext4_metadata",
     edition = "2024",
     visibility = [
-        "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/lib/starnix_container:__pkg__",
+        "//src/starnix/modules/remote_bundle:__pkg__",
         "//src/starnix/tools/tar_to_pkg:__pkg__",
         "//src/storage/benchmarks/starnix:__pkg__",
         "//src/storage/ext4/lib/ext4_extract:__pkg__",

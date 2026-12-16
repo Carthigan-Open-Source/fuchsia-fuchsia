@@ -22,6 +22,9 @@ namespace internal {
       .field_of_channel = WireNaturalConversionTraits<::zx::channel, ::zx::channel>::ToNatural(std::move(src.field_of_channel)),
       .field_of_client_end = WireNaturalConversionTraits<::zx::channel, ::zx::channel>::ToNatural(std::move(src.field_of_client_end)),
       .field_of_nullable_client_end = WireNaturalConversionTraits<::zx::channel, ::zx::channel>::ToNatural(std::move(src.field_of_nullable_client_end)),
+      .field_of_nullable_string = WireNaturalConversionTraits<::fidl::StringView, ::std::optional<::std::string>>::ToNatural(std::move(src.field_of_nullable_string)),
+      .field_of_nullable_vec = WireNaturalConversionTraits<::fidl::VectorView<::fidl::StringView>, ::std::optional<::std::vector<::std::string>>>::ToNatural(std::move(src.field_of_nullable_vec)),
+      .field_of_nullable_bounded_vec = WireNaturalConversionTraits<::fidl::VectorView<::fidl::StringView>, ::std::optional<::std::vector<::std::string>>>::ToNatural(std::move(src.field_of_nullable_bounded_vec)),
   }};
 }
 ::test_aliases::wire::ExampleOfUseOfAliases WireNaturalConversionTraits<::test_aliases::wire::ExampleOfUseOfAliases, ::test_aliases::ExampleOfUseOfAliases>::ToWire(fidl::AnyArena& arena, ::test_aliases::ExampleOfUseOfAliases src) {
@@ -34,6 +37,9 @@ namespace internal {
       .field_of_channel = WireNaturalConversionTraits<::zx::channel, ::zx::channel>::ToWire(arena, std::move(src.field_of_channel())),
       .field_of_client_end = WireNaturalConversionTraits<::zx::channel, ::zx::channel>::ToWire(arena, std::move(src.field_of_client_end())),
       .field_of_nullable_client_end = WireNaturalConversionTraits<::zx::channel, ::zx::channel>::ToWire(arena, std::move(src.field_of_nullable_client_end())),
+      .field_of_nullable_string = WireNaturalConversionTraits<::fidl::StringView, ::std::optional<::std::string>>::ToWire(arena, std::move(src.field_of_nullable_string())),
+      .field_of_nullable_vec = WireNaturalConversionTraits<::fidl::VectorView<::fidl::StringView>, ::std::optional<::std::vector<::std::string>>>::ToWire(arena, std::move(src.field_of_nullable_vec())),
+      .field_of_nullable_bounded_vec = WireNaturalConversionTraits<::fidl::VectorView<::fidl::StringView>, ::std::optional<::std::vector<::std::string>>>::ToWire(arena, std::move(src.field_of_nullable_bounded_vec())),
   };
 }
 

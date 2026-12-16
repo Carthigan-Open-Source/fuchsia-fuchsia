@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//tools/fidl/fidlc/testdata/fidl_golden_library.gni")
+
+# LINT.IfChange
+fidl_golden_library("test.diamonddependencies") {
+  sources = [ "top.test.fidl" ]
+  public_deps = [
+    ":test.diamonddependencies.bottom",
+    ":test.diamonddependencies.left",
+    ":test.diamonddependencies.right",
+  ]
+}
+
+fidl_golden_library("test.diamonddependencies.left") {
+  sources = [ "left.test.fidl" ]
+  public_deps = [ ":test.diamonddependencies.bottom" ]
+}
+
+fidl_golden_library("test.diamonddependencies.right") {
+  sources = [ "right.test.fidl" ]
+  public_deps = [ ":test.diamonddependencies.bottom" ]
+}
+
+fidl_golden_library("test.diamonddependencies.bottom") {
+  sources = [ "bottom.test.fidl" ]
+}
+# LINT.ThenChange(BUILD.bazel)

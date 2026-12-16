@@ -229,10 +229,8 @@ if (is_fuchsia) {
     public_configs = [ ":includes" ]
     visibility = [
       ":*",
-      "//src/connectivity/bluetooth/hci/transport/usb:*",
       "//src/connectivity/ethernet/drivers/aml-ethernet:*",
       "//src/connectivity/ethernet/drivers/asix-88179:*",
-      "//src/connectivity/ethernet/drivers/asix-88772b:*",
       "//src/devices/block/drivers/usb-mass-storage:*",
       "//src/devices/board/drivers/astro:*",
       "//src/devices/board/drivers/nelson:*",
@@ -242,7 +240,6 @@ if (is_fuchsia) {
       "//src/devices/serial/drivers/usb-cdc-acm:*",
       "//src/devices/usb/lib/usb-endpoint:*",
       "//src/devices/usb/lib/usb/tests:*",
-      "//src/devices/usb/testing/descriptor-builder:*",
       "//src/devices/usb/testing/usb-virtual-bus-launcher:*",
     ]
     public_deps = [
@@ -290,9 +287,13 @@ if (is_fuchsia) {
       ":*",
       "//src/camera/drivers/usb_video:*",
       "//src/camera/drivers/usb_video/tests:*",
+      "//src/connectivity/bluetooth/hci/transport/usb:*",
       "//src/connectivity/ethernet/drivers/asix-88179:*",
+      "//src/connectivity/ethernet/drivers/asix-88772b:*",
       "//src/connectivity/ethernet/drivers/usb-cdc-ecm:*",
       "//src/devices/block/drivers/usb-mass-storage:*",
+      "//src/devices/serial/drivers/ftdi:*",
+      "//src/devices/serial/drivers/ftdi/test:*",
       "//src/devices/serial/drivers/usb-cdc-acm:*",
       "//src/devices/usb/drivers/usb-bus:*",
       "//src/devices/usb/drivers/usb-composite:*",

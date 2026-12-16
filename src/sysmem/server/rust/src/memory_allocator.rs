@@ -438,6 +438,7 @@ impl MemoryAllocator for SystemRamMemoryAllocator {
         _buffer_collection_id: u64,
         _buffer_index: u32,
     ) -> Result<zx::Vmo, zx::Status> {
+        fuchsia_trace::duration!(c"gfx", c"SystemRamMemoryAllocator::Allocate", "size_bytes" => raw_vmo_size);
         let page_size = u64::from(zx::system_get_page_size());
         debug_assert_eq!(raw_vmo_size % page_size, 0, "raw_vmo_size: {raw_vmo_size:#x}");
         debug_assert_eq!(
@@ -534,6 +535,7 @@ impl MemoryAllocator for ContiguousSystemRamMemoryAllocator {
         _buffer_collection_id: u64,
         _buffer_index: u32,
     ) -> Result<zx::Vmo, zx::Status> {
+        fuchsia_trace::duration!(c"gfx", c"ContiguousSystemRamMemoryAllocator::Allocate", "size_bytes" => raw_vmo_size);
         let page_size = u64::from(zx::system_get_page_size());
         debug_assert_eq!(raw_vmo_size % page_size, 0, "raw_vmo_size: {raw_vmo_size:#x}");
         debug_assert_eq!(

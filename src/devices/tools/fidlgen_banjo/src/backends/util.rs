@@ -363,6 +363,7 @@ pub fn handle_type_to_cpp_str(ty: &HandleSubtype) -> String {
         HandleSubtype::Bti => String::from("zx::bti"),
         HandleSubtype::Channel => String::from("zx::channel"),
         HandleSubtype::Clock => String::from("zx::clock"),
+        HandleSubtype::Counter => String::from("zx::counter"),
         HandleSubtype::Debuglog => String::from("zx::handle"),
         HandleSubtype::Event => String::from("zx::event"),
         HandleSubtype::EventPair => String::from("zx::eventpair"),

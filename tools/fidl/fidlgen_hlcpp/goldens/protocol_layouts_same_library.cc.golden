@@ -234,6 +234,8 @@ void UnionPayload::Decode(::fidl::Decoder* _decoder, UnionPayload* value, size_t
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::UnionPayload::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -509,6 +511,8 @@ void ComposedProtocolTwoWayAnonComposedRequest::Decode(::fidl::Decoder* _decoder
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::ComposedProtocolTwoWayAnonComposedRequest::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -911,6 +915,8 @@ void ComposedProtocol_TwoWayAnonComposedWithError_Response::Decode(::fidl::Decod
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::ComposedProtocol_TwoWayAnonComposedWithError_Response::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1101,6 +1107,8 @@ void ComposedProtocol_TwoWayAnonComposedWithError_Result::Decode(::fidl::Decoder
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::ComposedProtocol_TwoWayAnonComposedWithError_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1264,6 +1272,8 @@ void ComposedProtocolOnAnonComposedRequest::Decode(::fidl::Decoder* _decoder, Co
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::ComposedProtocolOnAnonComposedRequest::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1454,6 +1464,8 @@ void ComposedProtocol_TwoWayNamedComposedWithError_Result::Decode(::fidl::Decode
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::ComposedProtocol_TwoWayNamedComposedWithError_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1659,6 +1671,8 @@ void MainProtocol_TwoWayLocalWithError_Result::Decode(::fidl::Decoder* _decoder,
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::MainProtocol_TwoWayLocalWithError_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1962,6 +1976,8 @@ void MainProtocolTwoWayAnonRequest::Decode(::fidl::Decoder* _decoder, MainProtoc
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::MainProtocolTwoWayAnonRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -1994,6 +2010,7 @@ MainProtocolTwoWayAnonRequest& MainProtocolTwoWayAnonRequest::set_b(bool value) 
 }
 MainProtocolTwoWayAnonRequest& MainProtocolTwoWayAnonRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::protocollayoutssamelibrary::MainProtocolTwoWayAnonRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -2392,6 +2409,8 @@ void MainProtocol_TwoWayAnonWithError_Response::Decode(::fidl::Decoder* _decoder
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::MainProtocol_TwoWayAnonWithError_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2424,6 +2443,7 @@ MainProtocol_TwoWayAnonWithError_Response& MainProtocol_TwoWayAnonWithError_Resp
 }
 MainProtocol_TwoWayAnonWithError_Response& MainProtocol_TwoWayAnonWithError_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::protocollayoutssamelibrary::MainProtocol_TwoWayAnonWithError_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -2597,6 +2617,8 @@ void MainProtocol_TwoWayAnonWithError_Result::Decode(::fidl::Decoder* _decoder, 
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::MainProtocol_TwoWayAnonWithError_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2773,6 +2795,8 @@ void MainProtocolOnAnonRequest::Decode(::fidl::Decoder* _decoder, MainProtocolOn
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::protocollayoutssamelibrary::MainProtocolOnAnonRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2805,6 +2829,7 @@ MainProtocolOnAnonRequest& MainProtocolOnAnonRequest::set_b(bool value) {
 }
 MainProtocolOnAnonRequest& MainProtocolOnAnonRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::protocollayoutssamelibrary::MainProtocolOnAnonRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }

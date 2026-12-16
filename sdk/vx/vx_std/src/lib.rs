@@ -6,7 +6,7 @@
 //!
 //! Depends strictly on `//sdk/vx/vx_core` (Layer 0) and `//sdk/vx/vx_alloc`
 //! (Layer 1) with **zero `vx_zx`**, **zero FIDL**, and **zero `//src/vx/`**
-//! dependencies. Connects to fiber-local / standalone runtime services solely
+//! dependencies. Connects to runtime services solely
 //! via link-time C-ABI symbols (`__vx_alloc`, `__vx_dealloc`, `__vx_hash_seed`,
 //! `__vx_exit`).
 #![no_std]

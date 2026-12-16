@@ -14,6 +14,7 @@ load(
 load("//build/bazel/rules/tests:rules.bzl", "build_for_host")
 load(":fidl_cc_linking_test.bzl", "fidl_cc_linking_test")
 load(":hlcpp_visibility_test.bzl", "hlcpp_visibility_test")
+load(":vendor_fidl_library_test.bzl", "vendor_fidl_library_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -47,6 +48,10 @@ filegroup(
 
 hlcpp_visibility_test(
     name = "hlcpp_visibility_test",
+)
+
+vendor_fidl_library_test_suite(
+    name = "vendor_fidl_library_tests",
 )
 
 fidl_cc_linking_test(
@@ -102,6 +107,7 @@ test_suite(
         ":fidl_driver_cpp_lazy_linking_test",
         ":fidl_hlcpp_lazy_linking_test",
         ":fostr_fidl_lazy_linking_test",
+        ":vendor_fidl_library_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -207,19 +213,17 @@ filegroup(
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
-        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_common",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain_flex",
-        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_flex",
         # fuchsia.sysmem2 uses zx.Rights, which is only supported on Fuchsia in fidl_next_codec;
         # exercise host Rust next bindings on fuchsia.math instead.
-        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_common",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain_next",
-        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next_convert",
         "//sdk/testing/fidl/types_tests:test.types_python",
-        "//sdk/testing/fidl/types_tests:test.types_rust",
+        "//sdk/testing/fidl/types_tests:test.types_rust_common",
         "//sdk/testing/fidl/types_tests:test.types_rust_fdomain",
 
         # Banjo Rust bindings on host.

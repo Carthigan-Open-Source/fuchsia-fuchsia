@@ -23,7 +23,10 @@ package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["meta/fonts.cml"],
-    visibility = ["//src/fonts/tests/integration:__pkg__"],
+    visibility = [
+        "//src/fonts/asset_providers:__pkg__",
+        "//src/fonts/tests/integration:__pkg__",
+    ],
 )
 
 rustc_binary(

@@ -78,7 +78,7 @@ pub struct Tracee<'a> {
 
 impl<'a> Tracee<'a> {
     /// Verifies that `tracer` is the attached tracer task of `pid`.
-    pub(crate) fn new(tracer: &'a mut CurrentTask, pid: &Pid) -> Result<Self, Errno> {
+    pub fn new(tracer: &'a mut CurrentTask, pid: &Pid) -> Result<Self, Errno> {
         let task = pid.get_task()?;
         let is_tracer =
             task.ptracer_task().is_some_and(|tracer_task| Arc::ptr_eq(&tracer_task, &tracer.task));

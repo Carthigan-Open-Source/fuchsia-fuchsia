@@ -19,6 +19,8 @@
 #include <zircon/syscalls/system.h>
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -102,6 +104,9 @@ class TestShutdownManager : public driver_manager::ShutdownManager {
   }
 
   bool system_powerctl_called() const { return system_powerctl_called_->signaled(); }
+
+  // Overrides how long the shutdown manager waits for logs to be flushed.
+  void set_log_flush_timeout(zx::duration timeout) { log_flush_timeout_ = timeout; }
   std::optional<uint32_t> system_powerctl_cmd() const { return system_powerctl_cmd_; }
 
  private:
@@ -116,6 +121,11 @@ class TestShutdownManager : public driver_manager::ShutdownManager {
   void Exit(int status) override {
     // Do nothing.
   }
+
+  zx::duration LogFlushTimeout() const override {
+    return log_flush_timeout_.value_or(driver_manager::ShutdownManager::LogFlushTimeout());
+  }
+
   // Node remover used by the shutdown manager.
   std::unique_ptr<MockNodeRemover> node_remover_;
 
@@ -130,6 +140,9 @@ class TestShutdownManager : public driver_manager::ShutdownManager {
 
   // Completion signal for when the shutdown manager has called `system_powerctl()`.
   std::shared_ptr<libsync::Completion> system_powerctl_called_;
+
+  // If set, overrides how long the shutdown manager waits for logs to be flushed.
+  std::optional<zx::duration> log_flush_timeout_;
 };
 
 class FakePowerResource : public fidl::WireServer<fuchsia_kernel::PowerResource> {
@@ -158,14 +171,26 @@ class FakeLogFlusher : public fidl::WireServer<fuchsia_diagnostics::LogFlusher> 
   ~FakeLogFlusher() override {}
   void WaitUntilFlushed(WaitUntilFlushedCompleter::Sync& completer) override {
     flushed_ = true;
+    received_request_->Signal();
+    if (!reply_) {
+      // Model an unresponsive server: keep the request pending without replying.
+      pending_completers_.push_back(completer.ToAsync());
+      return;
+    }
     completer.Reply();
   }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_diagnostics::LogFlusher> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
   bool flushed() const { return flushed_; }
+  void set_reply(bool reply) { reply_ = reply; }
+  std::shared_ptr<libsync::Completion> received_request() const { return received_request_; }
 
  private:
   bool flushed_ = false;
+  bool reply_ = true;
+  // Signaled when a WaitUntilFlushed request is received.
+  std::shared_ptr<libsync::Completion> received_request_ = std::make_shared<libsync::Completion>();
+  std::vector<WaitUntilFlushedCompleter::Async> pending_completers_;
 };
 
 class SvcRedirection {
@@ -243,6 +268,10 @@ class Incoming {
   }
 
   bool LogsFlushed() const { return log_flusher_.flushed(); }
+  void SetLogFlusherReplies(bool reply) { log_flusher_.set_reply(reply); }
+  std::shared_ptr<libsync::Completion> LogFlushRequestReceived() const {
+    return log_flusher_.received_request();
+  }
 
  private:
   FakePowerResource power_;
@@ -278,6 +307,17 @@ class ShutdownManagerTest : public ::testing::Test {
   }
 
   bool LogsFlushed() { return incoming_->SyncCall(&Incoming::LogsFlushed); }
+
+  void SetLogFlusherReplies(bool reply) {
+    incoming_->SyncCall([reply](Incoming* incoming) { incoming->SetLogFlusherReplies(reply); });
+  }
+
+  // Blocks until the log flusher has received a WaitUntilFlushed request.
+  void WaitForLogFlushRequest() {
+    std::shared_ptr<libsync::Completion> completion =
+        incoming_->SyncCall(&Incoming::LogFlushRequestReceived);
+    completion->Wait();
+  }
 
   fidl::WireSyncClient<fuchsia_process_lifecycle::Lifecycle> StartShutdownManager(
       fuchsia_system_state::SystemPowerState state) {
@@ -386,6 +426,33 @@ TEST_F(ShutdownManagerTest, Reboot) {
     EXPECT_TRUE(manager->system_powerctl_called());
     EXPECT_EQ(ZX_SYSTEM_POWERCTL_REBOOT, manager->system_powerctl_cmd());
   });
+}
+
+// Verifies that an unresponsive LogFlusher cannot prevent the shutdown manager from rebooting the
+// system.
+TEST_F(ShutdownManagerTest, RebootWhenLogFlusherDoesNotReply) {
+  SetLogFlusherReplies(false);
+  fidl::WireSyncClient<fuchsia_process_lifecycle::Lifecycle> client =
+      StartShutdownManager(fuchsia_system_state::SystemPowerState::kRebootRecovery);
+  // Don't wait the full production timeout for a reply that will never come.
+  AssertShutdownManager(
+      [](TestShutdownManager* manager) { manager->set_log_flush_timeout(zx::msec(100)); });
+
+  fidl::OneWayStatus stop_result = client->Stop();
+  ASSERT_TRUE(stop_result.ok()) << stop_result.FormatDescription();
+  WaitForShutdownAllRequest();
+  TriggerAllNodesRemoved();
+
+  // The shutdown manager should give up waiting for the logs to be flushed and still call
+  // `system_powerctl(ZX_SYSTEM_POWERCTL_REBOOT_RECOVERY)`.
+  WaitForSystemPowerctl();
+  AssertShutdownManager([](TestShutdownManager* manager) {
+    EXPECT_TRUE(manager->system_powerctl_called());
+    EXPECT_EQ(ZX_SYSTEM_POWERCTL_REBOOT_RECOVERY, manager->system_powerctl_cmd());
+  });
+
+  // The flush request was sent and is still pending.
+  WaitForLogFlushRequest();
 }
 
 }  // namespace

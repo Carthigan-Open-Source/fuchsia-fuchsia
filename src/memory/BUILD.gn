@@ -20,7 +20,6 @@ group("tests") {
     "sampler:tests",
     "stacktrack:tests",
     "tests",
-    "thrasher:tests",
     "tools:tests",
   ]
 }

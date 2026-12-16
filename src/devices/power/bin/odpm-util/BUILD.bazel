@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -48,8 +50,23 @@ fx_unittest_package(
     unit_tests = [":bin_test"],
 )
 
-# Kept as a prebuilt package for board assembly until the package is migrated to
-# Bazel (https://fxbug.dev/583936559).
+fx_packaged_binary(
+    name = "odpm_util_packaged_bin",
+    binary = ":bin",
+    binary_name = "odpm_util",
+)
+
+fx_package(
+    name = "package",
+    package_name = "odpm_util",
+    package_repository_name = "fuchsia.com",
+    resources = [":odpm_util_packaged_bin"],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Kept as a prebuilt package wrapper around GN `odpm_util` for downstream SDK
+# board input bundles until they switch directly to `:package` via
+# `board_input_bundle_from_fuchsia_platform` (https://fxbug.dev/583936559).
 # @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "odpm_util",

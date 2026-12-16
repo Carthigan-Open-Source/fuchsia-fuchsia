@@ -73,7 +73,7 @@ fn print_info(super_parser: &SuperParser) -> Result<(), Error> {
             println!("    First Extent Index: {}", first_extent_index);
             println!("    Number of Extents: {}", num_extents);
             let extents = slot.extent_locations_for_partition(name)?;
-            let extent_ranges: Vec<_> = extents.iter().map(|e| e.0.clone()).collect();
+            let extent_ranges: Vec<_> = extents.into_iter().map(|e| e.map(|r| r.0)).collect();
             println!("    Extents (bytes): {:?}", extent_ranges);
         }
         println!();

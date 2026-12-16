@@ -94,8 +94,11 @@ func TestCoverage(t *testing.T) {
 			"-summary-only",
 			"-format=text",
 			"-instr-profile", indexedProfile,
-			*coverageTestBinary,
 		}
+		if supportsExclusionMarkersFlag(*llvmCov) {
+			args = append(args, "-respect-coverage-exclusion-markers=false")
+		}
+		args = append(args, *coverageTestBinary)
 		exportOutput, err := exec.Command(*llvmCov, args...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("llvm-cov export failed: %s", string(exportOutput))
@@ -426,4 +429,12 @@ func getTargetTester(t *testing.T, testOutDir string) testrunner.Tester {
 	}
 
 	return tester
+}
+
+// supportsExclusionMarkersFlag reports whether llvm-cov supports
+// -respect-coverage-exclusion-markers. Newer llvm-cov enables LCOV exclusion
+// markers by default and fails if any mapped source file is absent on disk.
+func supportsExclusionMarkersFlag(tool string) bool {
+	out, err := exec.Command(tool, "export", "--help").CombinedOutput()
+	return err == nil && strings.Contains(string(out), "respect-coverage-exclusion-markers")
 }

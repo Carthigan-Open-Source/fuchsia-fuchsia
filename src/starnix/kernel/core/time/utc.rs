@@ -251,8 +251,7 @@ pub fn duplicate_real_utc_clock_handle() -> Result<UtcClockHandle, zx::Status> {
 ///
 /// [backstop]: https://fuchsia.dev/fuchsia-src/concepts/kernel/time/utc/behavior#differences_from_other_operating_systems
 pub fn utc_now() -> UtcInstant {
-    #[cfg(test)]
-    {
+    if UTC_CLOCK_OVERRIDE_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         if let Some(test_time) = UTC_CLOCK_OVERRIDE_FOR_TESTING
             .with(|cell| cell.borrow().as_ref().map(|test_clock| test_clock.read().unwrap()))
         {
@@ -269,8 +268,7 @@ pub fn utc_now() -> UtcInstant {
 /// - zx::BootInstant: estimated boot time;
 /// - bool: true if the system UTC clock has been started.
 pub fn estimate_boot_deadline_from_utc(utc: UtcInstant) -> (zx::BootInstant, bool) {
-    #[cfg(test)]
-    {
+    if UTC_CLOCK_OVERRIDE_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         if let Some(test_time) = UTC_CLOCK_OVERRIDE_FOR_TESTING.with(|cell| {
             cell.borrow().as_ref().map(|test_clock| {
                 test_clock.get_details().unwrap().reference_to_synthetic.apply_inverse(utc)
@@ -282,37 +280,48 @@ pub fn estimate_boot_deadline_from_utc(utc: UtcInstant) -> (zx::BootInstant, boo
     (*UTC_CLOCK).estimate_boot_time(utc)
 }
 
-#[cfg(test)]
+// Counts active thread-local overrides so production lookups take a fast path and skip TLS access
+// when no override is installed. `Relaxed` ordering is sufficient because the overriding thread
+// writes its own TLS slot before incrementing, and other threads only inspect their own TLS and
+// fall back to the real clock.
+static UTC_CLOCK_OVERRIDE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 thread_local! {
     static UTC_CLOCK_OVERRIDE_FOR_TESTING: std::cell::RefCell<Option<UtcClockHandle>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
-/// A guard that temporarily overrides the UTC clock for testing.
+/// A guard that temporarily overrides the UTC clock for the current thread.
 ///
-/// When this guard is created, it replaces the global UTC clock with a test clock. When the guard
-/// is dropped, the original clock is restored.
-#[cfg(test)]
+/// Test-only: do not use in production code.
+///
+/// When this guard is created, it temporarily overrides the UTC clock for the current thread with
+/// a test clock. When the guard is dropped, the original clock is restored.
+#[doc(hidden)]
 pub struct UtcClockOverrideGuard(());
 
-#[cfg(test)]
 impl UtcClockOverrideGuard {
     /// Creates a new `UtcClockOverrideGuard`.
     ///
-    /// This function replaces the global UTC clock with `test_clock`. The original clock is
-    /// restored when the returned guard is dropped.
+    /// Test-only: do not use in production code.
+    ///
+    /// This function overrides the UTC clock for the current thread with `test_clock`. The original
+    /// clock is restored when the returned guard is dropped.
+    #[doc(hidden)]
     pub fn new(test_clock: UtcClockHandle) -> Self {
         UTC_CLOCK_OVERRIDE_FOR_TESTING.with(|cell| {
             assert_eq!(*cell.borrow(), None); // We don't expect a previously set clock override when using this type.
             *cell.borrow_mut() = Some(test_clock);
         });
+        UTC_CLOCK_OVERRIDE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(())
     }
 }
 
-#[cfg(test)]
 impl Drop for UtcClockOverrideGuard {
     fn drop(&mut self) {
+        UTC_CLOCK_OVERRIDE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         UTC_CLOCK_OVERRIDE_FOR_TESTING.with(|cell| {
             *cell.borrow_mut() = None;
         });

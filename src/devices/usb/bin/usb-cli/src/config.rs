@@ -125,9 +125,6 @@ fn validate_functions(funcs: &[String], config_idx: Option<usize>) -> Result<(),
 }
 
 fn validate_config(config: UsbConfigJson) -> Result<UsbConfigJson, Error> {
-    if config.configurations.is_empty() {
-        bail!("Configuration must specify at least one configuration");
-    }
     if config.configurations.len() > MAX_CONFIGURATIONS {
         bail!(
             "Configuration exceeds maximum of {} configurations (got {})",
@@ -141,13 +138,21 @@ fn validate_config(config: UsbConfigJson) -> Result<UsbConfigJson, Error> {
     if config.id_vendor == Some(0) {
         bail!("USB Vendor ID (id_vendor) cannot be 0");
     }
+    if config.configurations.is_empty()
+        && (config.id_vendor.is_some() || config.id_product.is_some() || config.product.is_some())
+    {
+        bail!(
+            "id_vendor, id_product, and product cannot be set with an empty configuration; \
+             the device identity is only applied with at least one configuration"
+        );
+    }
     Ok(config)
 }
 
 pub fn load_config_input(input: &str) -> Result<UsbConfigJson, Error> {
     let input = input.trim();
-    if input.is_empty() {
-        bail!("Configuration input cannot be empty");
+    if input.is_empty() || input.eq_ignore_ascii_case("none") {
+        return validate_config(UsbConfigJson::from_configurations(vec![]));
     }
 
     let config = if input.starts_with('{') {
@@ -207,6 +212,10 @@ pub fn update_device_descriptor(
     num_configurations: u8,
 ) -> (peripheral::DeviceDescriptor, bool) {
     device_desc.b_num_configurations = num_configurations;
+    if config.configurations.is_empty() {
+        // usb-policy ignores the descriptor for an empty configuration.
+        return (device_desc, false);
+    }
 
     if let Some(vid) = config.id_vendor {
         device_desc.id_vendor = vid;
@@ -299,10 +308,31 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_config_rejected() {
-        assert!(load_config_input("").is_err());
-        assert!(load_config_input("   ").is_err());
+    fn test_empty_and_none_configs_supported() -> Result<(), Error> {
+        for empty_input in ["", "   ", "none", "NONE", " none ", r#"{"configurations": []}"#] {
+            let config = load_config_input(empty_input)?;
+            assert!(
+                config.configurations.is_empty(),
+                "expected empty configurations for {empty_input:?}, got {config:?}"
+            );
+            let resolved = resolve_config_descriptors(&config)?;
+            assert!(resolved.is_empty());
+        }
+        // Malformed comma-only input (no valid function names) is still rejected.
         assert!(load_config_input(",,,").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_config_rejects_identity_overrides() {
+        for input in [
+            r#"{"configurations": [], "id_product": 4660}"#,
+            r#"{"configurations": [], "product": "X"}"#,
+            r#"{"configurations": [], "id_vendor": 6353}"#,
+        ] {
+            load_config_input(input)
+                .expect_err(&format!("identity overrides with no configurations: {input}"));
+        }
     }
 
     #[test]
@@ -688,10 +718,21 @@ mod tests {
         let json_unsupported = r#"{"configurations": [["custom_unknown_function"]]}"#;
         let config_unsupported = load_config_input(json_unsupported)?;
         let (updated_unsupported, derived_unsupported) =
-            update_device_descriptor(&config_unsupported, base_desc, 1);
+            update_device_descriptor(&config_unsupported, base_desc.clone(), 1);
         assert!(!derived_unsupported);
         assert_eq!(updated_unsupported.id_product, 0xa029);
         assert_eq!(updated_unsupported.product, "CDC Ethernet & VSOCK Bridge");
+
+        // An empty configuration only sets the configuration count; usb-policy ignores the
+        // rest of the descriptor and the driver resets PID and product itself.
+        let config_empty = load_config_input("none")?;
+        let (updated_empty, derived_empty) =
+            update_device_descriptor(&config_empty, base_desc.clone(), 0);
+        assert!(!derived_empty);
+        assert_eq!(
+            updated_empty,
+            peripheral::DeviceDescriptor { b_num_configurations: 0, ..base_desc }
+        );
         Ok(())
     }
 

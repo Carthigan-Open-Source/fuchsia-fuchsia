@@ -15,19 +15,19 @@ use sapphire_emboss::att::AttHeader;
 
 /// The default starting ATT MTU size defined by the BT Core Spec
 ///
-/// see (Vol 3, Part G, Section 5.2.1)
+/// See Core Spec v7.0, Vol 3, Part G, Section 5.2.1.
 pub const DEFAULT_STARTING_MTU: u16 = 23;
 
 /// The maximum attribute value size defined by the Bluetooth specification.
 ///
-/// see (Vol 3, Part F, Section 3.2.9)
+/// See Core Spec v7.0, Vol 3, Part F, Section 3.2.9.
 pub const MAX_ATTRIBUTE_SIZE: usize = 512;
 
 /// The maximum supported ATT MTU size, accommodating the maximum attribute value
 /// size (512 bytes) plus the maximum header overhead for a Find By Type Value Request (7 bytes:
 /// 1 byte opcode + 2 bytes start handle + 2 bytes end handle + 2 bytes UUID type).
 ///
-/// see (Vol 3, Part F, Section 3.2.9) and (Vol 3, Part F, Section 3.4.2)
+/// See Core Spec v7.0, Vol 3, Part F, Sections 3.2.9 and 3.4.2.
 pub const MAX_SUPPORTED_MTU: usize = MAX_ATTRIBUTE_SIZE + 7;
 
 /// ATT Packet Transmission Errors.
@@ -43,7 +43,7 @@ pub enum BearerSendError {
 ///
 /// `PacketTooLarge` and `InvalidOpcode` require notifying the peer with an ATT Error Response PDU.
 ///
-/// see (Vol 3, Part F, 3.4.1.1)
+/// See Core Spec v7.0, Vol 3, Part F, Section 3.4.1.1.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BearerRecvError {
     #[error("Underlying logical link was closed")]

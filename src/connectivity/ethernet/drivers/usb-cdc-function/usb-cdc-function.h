@@ -240,6 +240,7 @@ class UsbCdcFunction : public fdf::DriverBase2,
   bool online_ = false;
   bool netdevice_started_ = false;
   bool configured_ = false;
+  bool pending_endpoint_disable_ = false;
   bool pending_notification_ = false;
   fdescriptor::UsbSpeed speed_ = fdescriptor::UsbSpeed::kUndefined;
 

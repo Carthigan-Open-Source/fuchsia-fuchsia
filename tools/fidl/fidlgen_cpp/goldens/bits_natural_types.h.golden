@@ -49,6 +49,30 @@ struct internal::NaturalCodingTraits<::test_bits::EmptyBits, ::fidl::internal::N
   static void Encode(internal::NaturalEncoder* encoder, ::test_bits::EmptyBits* value, size_t offset, size_t recursion_depth);
   static void Decode(internal::NaturalDecoder* decoder, ::test_bits::EmptyBits* value, size_t offset, size_t recursion_depth);
 };
+template <>
+struct internal::NaturalCodingTraits<::test_bits::StrictUint8Bits, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint8_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_bits::StrictUint8Bits* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_bits::StrictUint8Bits* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_bits::FlexibleUint8Bits, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint8_t);
+  static constexpr bool kIsMemcpyCompatible = true;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_bits::FlexibleUint8Bits* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_bits::FlexibleUint8Bits* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_bits::StrictUint16Bits, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint16_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_bits::StrictUint16Bits* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_bits::StrictUint16Bits* value, size_t offset, size_t recursion_depth);
+};
 
 #pragma clang diagnostic pop
 

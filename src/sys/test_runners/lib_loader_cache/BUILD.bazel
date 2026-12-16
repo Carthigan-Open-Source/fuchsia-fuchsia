@@ -88,7 +88,10 @@ fx_package(
     name = "lib_loader_runner_cache",
     components = [":lib_loader_runner_cache_cmp"],
     package_repository_name = "fuchsia.com",
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//sdk/ctf/tests/examples/fidl/fuchsia.examples/rust:__pkg__",
+    ],
 )
 
 # TODO(https://fxbug.dev/42085293): bazel2gn does not support resources on fx_unittest_package; the GN copy is kept above the sentinel in BUILD.gn.

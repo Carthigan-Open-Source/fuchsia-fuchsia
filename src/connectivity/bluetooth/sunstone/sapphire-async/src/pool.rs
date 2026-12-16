@@ -24,7 +24,7 @@
 //!   over a [`StorageFamily`]. The underlying storage is initialized once during [`UnsafePool::new`]
 //!   and is never reallocated or moved.
 //! - **Intrusive Free List**: Unallocated slots form an intrusive singly-linked list
-//!   threaded through the `next_free` indices of free slots, terminating at [`END`].
+//!   threaded through the `next_free` indices of free slots, terminating at `END`.
 //! - **Fine-Grained Synchronization**: The pool's mutex protects only the `next_free`
 //!   head index and the linking metadata. Claiming pops a slot index from the head, and
 //!   unclaiming pushes the slot index back onto the head.
@@ -37,7 +37,7 @@
 use core::cell::UnsafeCell;
 
 use sapphire_collections::AllocError;
-use sapphire_collections::storage::StorageFamily;
+use sapphire_collections::storage::{ArrayStorage, DefaultStorageFamily, StorageFamily};
 use sapphire_collections::vec::Vec;
 
 use crate::semaphore::Semaphore;
@@ -50,14 +50,14 @@ pub mod refcounted;
 pub use guarded::{ObjectGuard, Pool as GuardedPool};
 pub use refcounted::{Pool as RcPool, RcPoolCfg, RoSlotGuard, RwSlotGuard};
 
-/// Configuration trait for customizing a [`Pool`]'s storage and synchronization strategy.
+/// Configuration trait for customizing a pool's storage and synchronization strategy.
 pub trait PoolCfg {
-    /// The storage family used to back the pool's contiguous buffer (e.g. heap-allocated
-    /// [`Global`](sapphire_collections::storage::Global) or stack-allocated inline arrays).
+    /// The storage family used to back the pool's contiguous buffer, such as heap-allocated
+    /// `Global` or stack-allocated [`ArrayStorage`].
     type Storage: StorageFamily;
 
-    /// The raw mutual exclusion primitive used to serialize access to the free list
-    /// (e.g. `SpinMutex`, `SingleThreadMutex`, or parking_lot's `RawMutex`).
+    /// The raw mutual exclusion type that serializes access to the free list, such as
+    /// `SpinMutex`, `SingleThreadMutex`, or parking_lot's `RawMutex`.
     type Mutex: RawMutex;
 }
 
@@ -125,6 +125,14 @@ where
 {
 }
 
+impl<T: Default, const N: usize, Cfg: PoolCfg<Storage = ArrayStorage<N>>> Default
+    for UnsafePool<T, Cfg>
+{
+    fn default() -> Self {
+        Self::new(N).expect("ArrayStorage<N> allocates N slots")
+    }
+}
+
 impl<T, Cfg: PoolCfg> UnsafePool<T, Cfg> {
     /// Creates a new object pool with capacity for `count` elements.
     ///
@@ -137,17 +145,31 @@ impl<T, Cfg: PoolCfg> UnsafePool<T, Cfg> {
     /// capacity.
     pub fn new(count: usize) -> Result<Self, AllocError>
     where
-        Vec<PoolSlot<T>, Cfg::Storage>: Default,
+        Cfg::Storage: DefaultStorageFamily,
         T: Default,
     {
-        let mut objects = Vec::new();
+        Self::new_with(count, T::default)
+    }
+
+    /// Creates an object pool with capacity for `count` elements initialized by `init`.
+    ///
+    /// Calls `init` once for each slot from index `0` up to `count`. Links the initial free list
+    /// so claims hand out slots starting from the last index down to `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AllocError`] if the backing storage cannot allocate `count` slots.
+    pub fn new_with(count: usize, mut init: impl FnMut() -> T) -> Result<Self, AllocError>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        let mut objects = Vec::new_in(Cfg::Storage::default_storage());
         let mut next_free = END;
         objects.try_resize_with(count, |i| {
-            let slot = PoolSlot::new(T::default(), next_free);
+            let slot = PoolSlot::new(init(), next_free);
             next_free = i;
             slot
         })?;
-
         Ok(Self { objects, next_free: Mutex::new(next_free), free_objects: Semaphore::new(count) })
     }
 
@@ -259,7 +281,11 @@ mod tests {
         type Storage = Global;
         type Mutex = SingleThreadMutex;
     }
+    impl RcPoolCfg for TestCfg {
+        type Atomics = sapphire_sync::atomic::SingleThreadAtomics;
+    }
 
+    /// Verifies basic `try_claim`, raw slot reads/writes, unclaiming, and reclamation on `UnsafePool`.
     #[test]
     fn test_thin_pool_basic() {
         let pool = UnsafePool::<i32, TestCfg>::new(3).expect("pool creation succeeds");
@@ -305,6 +331,7 @@ mod tests {
         assert!(pool.try_claim().is_none());
     }
 
+    /// Verifies that a zero-capacity `UnsafePool` has length 0, reports empty, and rejects claims.
     #[test]
     fn test_thin_pool_zero_capacity() {
         let pool = UnsafePool::<i32, TestCfg>::new(0).expect("zero-capacity pool creation");
@@ -313,6 +340,7 @@ mod tests {
         assert!(pool.try_claim().is_none());
     }
 
+    /// Verifies that unclaiming all slots in reverse order restores full `UnsafePool` capacity.
     #[test]
     fn test_thin_pool_reclaim_all() {
         let pool = UnsafePool::<u32, TestCfg>::new(5).expect("pool creation");
@@ -334,6 +362,7 @@ mod tests {
         assert!(pool.try_claim().is_none());
     }
 
+    /// Verifies that async `claim` resolves immediately when slots are available.
     #[test]
     fn test_thin_pool_async_claim_immediate() {
         let pool = UnsafePool::<i32, TestCfg>::new(2).expect("pool creation succeeds");
@@ -354,6 +383,7 @@ mod tests {
         });
     }
 
+    /// Verifies that async `claim` stalls when exhausted and wakes once a slot is unclaimed.
     #[test]
     fn test_thin_pool_async_claim_blocks_until_unclaim() {
         let pool = UnsafePool::<i32, TestCfg>::new(1).expect("pool creation succeeds");
@@ -378,6 +408,7 @@ mod tests {
         });
     }
 
+    /// Verifies that multiple async `claim` waiters wake sequentially as slots are unclaimed.
     #[test]
     fn test_thin_pool_async_multiple_waiters() {
         let pool = UnsafePool::<usize, TestCfg>::new(1).expect("pool creation succeeds");
@@ -408,6 +439,7 @@ mod tests {
         });
     }
 
+    /// Verifies that cancelling a pending async `claim` hands the released slot to the next waiter.
     #[test]
     fn test_thin_pool_async_claim_cancellation() {
         use futures::future::FutureExt;
@@ -448,5 +480,84 @@ mod tests {
 
             unsafe { pool.unclaim(claimed) };
         });
+    }
+
+    fn build_external_guarded<T: Default, Cfg: PoolCfg>(count: usize) -> GuardedPool<T, Cfg>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        GuardedPool::new(count).expect("guarded pool allocates")
+    }
+
+    fn build_external_rc<T: Default, Cfg: RcPoolCfg>(count: usize) -> RcPool<T, Cfg>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        RcPool::new(count).expect("rc pool allocates")
+    }
+
+    fn build_external_guarded_bytes<const N: usize, Cfg: PoolCfg>(
+        count: usize,
+    ) -> GuardedPool<[u8; N], Cfg>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        GuardedPool::new_with(count, || [0u8; N]).expect("guarded byte pool allocates")
+    }
+
+    fn build_external_rc_bytes<const N: usize, Cfg: RcPoolCfg>(count: usize) -> RcPool<[u8; N], Cfg>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        RcPool::new_with(count, || [0u8; N]).expect("rc byte pool allocates")
+    }
+
+    /// Verifies that `UnsafePool::default` with `ArrayStorage<N>` pre-allocates all `N` slots.
+    #[test]
+    fn test_default_array_storage() {
+        struct ArrayCfg;
+        impl PoolCfg for ArrayCfg {
+            type Storage = ArrayStorage<3>;
+            type Mutex = SingleThreadMutex;
+        }
+
+        let default_unsafe = UnsafePool::<u32, ArrayCfg>::default();
+        assert_eq!(default_unsafe.len(), 3);
+        let u0 = default_unsafe.try_claim().expect("slot 0 claims");
+        let u1 = default_unsafe.try_claim().expect("slot 1 claims");
+        let u2 = default_unsafe.try_claim().expect("slot 2 claims");
+        assert!(default_unsafe.try_claim().is_none());
+        // SAFETY: `u0`, `u1`, and `u2` were claimed from `default_unsafe` and have no aliases.
+        unsafe {
+            default_unsafe.unclaim(u0);
+            default_unsafe.unclaim(u1);
+            default_unsafe.unclaim(u2);
+        }
+    }
+
+    /// Verifies that external generic helpers can construct pools using only `DefaultStorageFamily`.
+    #[test]
+    fn test_external_generic_default_storage_family_bounds() {
+        let guarded = build_external_guarded::<u64, TestCfg>(2);
+        let mut g = guarded.try_claim().expect("guarded claim succeeds");
+        *g = 77;
+        assert_eq!(*g, 77);
+
+        let rc = build_external_rc::<u64, TestCfg>(2);
+        let mut rw = rc.try_claim().expect("rc claim succeeds");
+        *rw = 88;
+        let ro = rw.share();
+        assert_eq!(*ro, 88);
+
+        let guarded_bytes = build_external_guarded_bytes::<64, TestCfg>(2);
+        let mut gb = guarded_bytes.try_claim().expect("64-byte guarded claim succeeds");
+        gb[63] = 0x5A;
+        assert_eq!(gb[63], 0x5A);
+
+        let rc_bytes = build_external_rc_bytes::<64, TestCfg>(2);
+        let mut rcb = rc_bytes.try_claim().expect("64-byte rc claim succeeds");
+        rcb[63] = 0xA5;
+        let ro_bytes = rcb.share();
+        assert_eq!(ro_bytes[63], 0xA5);
     }
 }

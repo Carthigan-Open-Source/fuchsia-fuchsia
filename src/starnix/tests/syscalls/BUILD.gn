@@ -58,6 +58,7 @@ _syscall_deps_inputs =
       # C++ executable helpers (built with target_linux_toolchain)
       "$_target_linux_out_dir/clone_exec_helper",
       "$_target_linux_out_dir/custom_pt_interp_child",
+      "$_target_linux_out_dir/exec_test_exec_child",
       "$_target_linux_out_dir/exit_zero",
       "$_target_linux_out_dir/extended_pstate_initial_state_child",
       "$_target_linux_out_dir/print_helper",
@@ -88,6 +89,7 @@ _syscall_deps_inputs =
     ]
 
 _test_helper_executables = [
+  "cpp:exec_test_exec_child",
   "cpp:extended_pstate_initial_state_child",
   "cpp:print_uid_gid_exec_child",
   "cpp:procfs_test_exec_child",

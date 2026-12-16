@@ -360,16 +360,16 @@ class DentryTest : public testing::TestWithParam<bool> {
     if (IsInlineDir()) {
       // Inline entries stay in the inode block.
       ASSERT_NO_FATAL_FAILURE(SetNameLength(node_block.get<uint8_t>(), image, name_len));
-      ASSERT_EQ(fsck.WriteBlock(&node_block, node_info->blk_addr), ZX_OK);
+      ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info->blk_addr), ZX_OK);
     } else {
       const Inode &inode = node_block->i;
       const size_t extra_isize =
-          (inode.i_inline & kExtraAttr) ? LeToCpu(inode.i_extra_isize) / sizeof(uint32_t) : 0;
-      const block_t dentry_block_addr = LeToCpu(inode.i_addr[extra_isize]);
+          (inode.i_inline & kExtraAttr) ? inode.i_extra_isize / sizeof(uint32_t) : 0;
+      const block_t dentry_block_addr = inode.i_addr[extra_isize];
       BlockBuffer<DentryBlock> dentry_block;
-      ASSERT_EQ(fsck.ReadBlock(&dentry_block, dentry_block_addr), ZX_OK);
+      ASSERT_EQ(fsck.ReadBlock(dentry_block.get(), dentry_block_addr), ZX_OK);
       ASSERT_NO_FATAL_FAILURE(SetNameLength(dentry_block.get<uint8_t>(), image, name_len));
-      ASSERT_EQ(fsck.WriteBlock(&dentry_block, dentry_block_addr), ZX_OK);
+      ASSERT_EQ(fsck.WriteBlock(dentry_block.get(), dentry_block_addr), ZX_OK);
     }
 
     *fsck_status = fsck.Run();
@@ -430,9 +430,9 @@ class DentryTest : public testing::TestWithParam<bool> {
   void SetNameLength(uint8_t *block, const DirImage &image, uint16_t name_len) {
     const std::string_view block_view(reinterpret_cast<const char *>(block), kBlockSize);
     const DirEntry child = {
-        .hash_code = CpuToLe(DentryHash(image.child_name)),
-        .ino = CpuToLe(image.child_ino),
-        .name_len = CpuToLe(static_cast<uint16_t>(image.child_name.length())),
+        .hash_code = DentryHash(image.child_name),
+        .ino = image.child_ino,
+        .name_len = static_cast<uint16_t>(image.child_name.length()),
     };
     const size_t entry_offset = block_view.find(
         std::string_view(reinterpret_cast<const char *>(&child), offsetof(DirEntry, file_type)));
@@ -442,9 +442,9 @@ class DentryTest : public testing::TestWithParam<bool> {
 
     DirEntry entry;
     std::memcpy(&entry, &block[entry_offset], sizeof(entry));
-    entry.name_len = CpuToLe(name_len);
+    entry.name_len = name_len;
     // The name of the last slot in a dentry block ends at the end of |block|.
-    entry.hash_code = CpuToLe(DentryHash(block_view.substr(name_offset, name_len)));
+    entry.hash_code = DentryHash(block_view.substr(name_offset, name_len));
     std::memcpy(&block[entry_offset], &entry, sizeof(entry));
   }
 

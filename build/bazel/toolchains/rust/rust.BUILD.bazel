@@ -29,14 +29,23 @@ host_triple = build_config.host_target_triple
 # libstd shared library at runtime. Expose it per CPU so that packaging rules
 # can select the right one. The file name embeds a hash that changes on every
 # toolchain roll, hence the generated constants.
-[
-    filegroup(
-        name = "libstd_dist_" + cpu,
-        srcs = [dist],
-        visibility = ["//visibility:public"],
-    )
-    for cpu, dist in rust_constants.libstd_dist.items()
-]
+filegroup(
+    name = "libstd_dist_arm64",
+    srcs = [rust_constants.libstd_dist["arm64"]],
+    visibility = ["@//build/bazel/toolchains/rust:__pkg__"],
+)
+
+filegroup(
+    name = "libstd_dist_riscv64",
+    srcs = [rust_constants.libstd_dist["riscv64"]],
+    visibility = ["@//build/bazel/toolchains/rust:__pkg__"],
+)
+
+filegroup(
+    name = "libstd_dist_x64",
+    srcs = [rust_constants.libstd_dist["x64"]],
+    visibility = ["@//build/bazel/toolchains/rust:__pkg__"],
+)
 
 # Debug symbols for the prebuilt runtime libraries above, laid out as a
 # .build-id directory in the same way as the prebuilt Clang toolchain.

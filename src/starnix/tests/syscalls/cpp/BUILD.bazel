@@ -45,6 +45,7 @@ fx_cc_library(
         "binder/provider.h",
         "binder_helper.h",
         "capabilities_helper.h",
+        "cgroup_test_base.h",
         "fault_test.h",
         "fault_test_suite.h",
         "io_uring_helper.h",
@@ -183,6 +184,17 @@ fx_cc_binary(
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
     deps = [":test_utils"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "exec_test_exec_child",
+    testonly = True,
+    srcs = ["exec_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
 )
 
 # GN target omits tool_paths.json entry.

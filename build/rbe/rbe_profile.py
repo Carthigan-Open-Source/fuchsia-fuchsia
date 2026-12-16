@@ -20,6 +20,9 @@ from build.python.modules.serialization import serialization
 from build.scripts import service_profile
 
 DEFAULT_RBE_SERVICE = "grpcs://remotebuildexecution.googleapis.com:443"
+DEFAULT_RBE_ENDPOINT = service_profile.parse_grpc_uri(
+    DEFAULT_RBE_SERVICE, field_name="rbe_service"
+)
 
 # Environment variables used for serialization and child process communication.
 # RBE_instance, RBE_service, RBE_cas_service, RBE_service_no_security,
@@ -96,9 +99,7 @@ _PROFILES_DIR = pathlib.Path("build/rbe/profiles")
 # Path relative to fuchsia directory for the active sticky RBE profile JSON config.
 _CONFIG_PATH = pathlib.Path(".fx/config/rbe_profile.json")
 
-_JSONPrimitive = str | int | float | bool | None
-JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
-JSONObject = dict[str, JSONValue]
+type JSONObject = service_profile.JSONObject
 
 
 def _has_glob_magic(part: str) -> bool:
@@ -144,12 +145,6 @@ def _validate_remote_exec_root(
             f"(only fixed-depth single-segment globs are allowed), got '{root}'"
         )
     return _normalize_posix_abspath(root)
-
-
-def _optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
-    """Returns a non-empty environment value or None if absent/empty."""
-    value = environ.get(key)
-    return value if value is not None and value != "" else None
 
 
 def _parse_optional_int(raw: str | None, env_var: str) -> int | None:
@@ -238,7 +233,7 @@ class RbeProfile:
     # LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/fuchsia_platform_build.bzl:rbe_worker_pools)
     profile_name: str
     os_family: str
-    auth_type: str = "google"
+    auth_type: str = service_profile.ProfileAuthType.GOOGLE
     rbe_service: str = DEFAULT_RBE_SERVICE
     cas_service: str | None = None
     tls_ca_cert: str | None = None
@@ -258,7 +253,7 @@ class RbeProfile:
         # Pre-populate the cached_property slots so serialization.py does not
         # see annotated fields while repeated accesses avoid re-parsing URIs.
         object.__setattr__(self, "rbe_endpoint", rbe_endpoint)
-        if rbe_endpoint.no_security and self.auth_type == "google":
+        if rbe_endpoint.no_security and self.uses_google_auth:
             raise ValueError(
                 "Plaintext 'grpc://' rbe_service cannot be used when auth_type "
                 "is 'google'; use 'grpcs://' or set auth_type to 'none'"
@@ -293,7 +288,7 @@ class RbeProfile:
         _validate_compression_threshold(self.compression_threshold)
         # Non-Google backends (auth_type != "google") may use any REAPI
         # instance name (including "", "main", or "default").
-        if self.auth_type == "google" and not self.rbe_instance.startswith(
+        if self.uses_google_auth and not self.rbe_instance.startswith(
             "projects/"
         ):
             raise ValueError(
@@ -414,13 +409,19 @@ class RbeProfile:
         )
 
     @property
+    def uses_google_auth(self) -> bool:
+        """Returns True if this profile authenticates with Google Cloud."""
+        return self.auth_type == service_profile.ProfileAuthType.GOOGLE
+
+    @property
+    def auth_disabled(self) -> bool:
+        """Returns True if this profile explicitly disables authentication."""
+        return self.auth_type == service_profile.ProfileAuthType.NONE
+
+    @property
     def quota_project(self) -> str:
         """Extracts the GCP project ID from rbe_instance, or empty string if not found."""
-        if self.rbe_instance.startswith("projects/"):
-            parts = self.rbe_instance.split("/")
-            if len(parts) >= 2:
-                return parts[1]
-        return ""
+        return service_profile.extract_gcp_project_id(self.rbe_instance)
 
     def to_env_dict(
         self, *, fuchsia_dir: pathlib.Path | None = None
@@ -472,7 +473,9 @@ class RbeProfile:
         try:
             return serialization.instance_from_dict(cls, data)
         except (KeyError, TypeError) as e:
-            raise ValueError(f"Validation failed when parsing RbeProfile: {e}.")
+            raise ValueError(
+                f"Validation failed when parsing RbeProfile: {e}."
+            ) from e
 
     @classmethod
     def from_env_dict(cls, environ: Mapping[str, str]) -> "RbeProfile":
@@ -505,19 +508,27 @@ class RbeProfile:
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"Failed to decode worker pools JSON from environment: {e}"
-            )
+            ) from e
         missing_pools = _REQUIRED_WORKER_POOLS - set(worker_pools.keys())
         if missing_pools:
             raise ValueError(
                 f"worker_pools in environment is missing required pool entries: {sorted(missing_pools)}"
             )
 
-        auth_type = environ.get(_ENV_AUTH_TYPE, "google")
+        auth_type = environ.get(
+            _ENV_AUTH_TYPE, service_profile.ProfileAuthType.GOOGLE
+        )
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         rbe_service = environ.get(_ENV_RBE_SERVICE_URI, DEFAULT_RBE_SERVICE)
-        cas_service = _optional_nonempty(environ, _ENV_CAS_SERVICE_URI)
-        tls_ca_cert = _optional_nonempty(environ, _ENV_TLS_CA_CERT)
-        tls_server_name = _optional_nonempty(environ, _ENV_TLS_SERVER_NAME)
+        cas_service = service_profile.optional_nonempty(
+            environ, _ENV_CAS_SERVICE_URI
+        )
+        tls_ca_cert = service_profile.optional_nonempty(
+            environ, _ENV_TLS_CA_CERT
+        )
+        tls_server_name = service_profile.optional_nonempty(
+            environ, _ENV_TLS_SERVER_NAME
+        )
         compression_threshold = _parse_optional_int(
             environ.get(_ENV_RECLIENT_COMPRESSION_THRESHOLD),
             _ENV_RECLIENT_COMPRESSION_THRESHOLD,
@@ -539,7 +550,7 @@ class RbeProfile:
         )
 
 
-def _has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
+def has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
     """Returns True if `environ` carries internal serialized profile variables."""
     return any(k in environ for k in _INTERNAL_SERIALIZED_ENV_VARS)
 
@@ -550,13 +561,13 @@ def load(
     name: str | None = None,
 ) -> RbeProfile:
     """Loads the active RBE profile, prioritizing env variables over on-disk files."""
-    if _has_serialized_profile_env(environ) and name is None:
+    if has_serialized_profile_env(environ) and name is None:
         return RbeProfile.from_env_dict(environ)
 
     try:
         return _MANAGER.load(fuchsia_dir, environ, name=name)
     except FileNotFoundError as e:
-        raise ValueError(f"Unknown RBE profile '{name}': {e}")
+        raise ValueError(f"Unknown RBE profile '{name}': {e}") from e
 
 
 def load_if_present(
@@ -568,7 +579,7 @@ def load_if_present(
     Still raises ValueError for malformed serialized environment variables,
     invalid profile JSON, or an unknown ENV_PROFILE_NAME override.
     """
-    if _has_serialized_profile_env(environ):
+    if has_serialized_profile_env(environ):
         return RbeProfile.from_env_dict(environ)
 
     try:
@@ -629,4 +640,4 @@ main = _MANAGER.main
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:], dict(os.environ)))
+    sys.exit(main(sys.argv[1:], os.environ))

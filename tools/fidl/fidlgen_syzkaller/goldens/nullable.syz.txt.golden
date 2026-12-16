@@ -34,6 +34,28 @@ test_nullable_SimpleProtocolAddResponseOutOfLine {
 test_nullable_SimpleProtocolAddResponseHandles {
     void void
 } [packed]
+test_nullable_StructWithNullableBoundedStringInLine {
+    boundedInLine fidl_string
+    max_boundedInLine fidl_string
+} [packed]
+test_nullable_StructWithNullableBoundedStringOutOfLine {
+    boundedOutOfLine fidl_aligned[stringnoz]
+    max_boundedOutOfLine fidl_aligned[stringnoz]
+} [packed]
+test_nullable_StructWithNullableBoundedStringHandles {
+    void void
+} [packed]
+test_nullable_StructWithNullableBoundedVectorInLine {
+    boundedInLine fidl_vector
+    max_boundedInLine fidl_vector
+} [packed]
+test_nullable_StructWithNullableBoundedVectorOutOfLine {
+    boundedOutOfLine array[int32]
+    max_boundedOutOfLine array[int32]
+} [packed]
+test_nullable_StructWithNullableBoundedVectorHandles {
+    void void
+} [packed]
 test_nullable_StructWithNullableHandleInLine {
     val flags[fidl_handle_presence, int32]
 } [packed]

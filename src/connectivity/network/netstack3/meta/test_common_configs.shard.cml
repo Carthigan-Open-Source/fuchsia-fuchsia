@@ -52,6 +52,13 @@
             default: true,
         },
         {
+            config: "fuchsia.netstack3.UdpGroEnabled",
+            key: "udp_gro_enabled",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+        {
             config: "fuchsia.power.SuspendEnabled",
             key: "suspend_enabled",
             type: "bool",

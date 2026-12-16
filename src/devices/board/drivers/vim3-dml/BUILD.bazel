@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/drivers:board_dml_outputs.bzl", "board_dml_outputs")
@@ -209,12 +208,12 @@ fx_cc_binary(
 )
 
 # This is the target that will be referenced by board input bundle.
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
+fx_package(
     name = "package",
-    archive = "@gn_targets//src/devices/board/drivers/vim3-dml:package",
-    drivers = [
-        "meta/vim3-dml.cm",
+    package_name = "vim3-dml",
+    components = [":component"],
+    visibility = [
+        "//boards/emac:__pkg__",
+        "//boards/vim3:__pkg__",
     ],
-    visibility = ["//boards/emac:__pkg__"],
 )

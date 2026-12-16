@@ -62,6 +62,8 @@ type Context struct {
 	SkipNinjaNoopCheck bool `protobuf:"varint,12,opt,name=skip_ninja_noop_check,json=skipNinjaNoopCheck,proto3" json:"skip_ninja_noop_check,omitempty"`
 	// Absolute path to PGO profile data file.
 	PgoProfilePath string `protobuf:"bytes,13,opt,name=pgo_profile_path,json=pgoProfilePath,proto3" json:"pgo_profile_path,omitempty"`
+	// Path to directory that contains an alternate version of rust-bindgen.
+	RustBindgenDir string `protobuf:"bytes,14,opt,name=rust_bindgen_dir,json=rustBindgenDir,proto3" json:"rust_bindgen_dir,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -187,6 +189,13 @@ func (x *Context) GetPgoProfilePath() string {
 	return ""
 }
 
+func (x *Context) GetRustBindgenDir() string {
+	if x != nil {
+		return x.RustBindgenDir
+	}
+	return ""
+}
+
 type Context_ChangedFile struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Relative path to the file within the checkout.
@@ -236,7 +245,7 @@ var File_context_proto protoreflect.FileDescriptor
 
 const file_context_proto_rawDesc = "" +
 	"\n" +
-	"\rcontext.proto\x12\x04fint\"\xbe\x04\n" +
+	"\rcontext.proto\x12\x04fint\"\xe8\x04\n" +
 	"\aContext\x12!\n" +
 	"\fcheckout_dir\x18\x01 \x01(\tR\vcheckoutDir\x12\x1b\n" +
 	"\tbuild_dir\x18\x02 \x01(\tR\bbuildDir\x12!\n" +
@@ -251,7 +260,8 @@ const file_context_proto_rawDesc = "" +
 	" \x01(\bR\x0fcollectCoverage\x12\x1b\n" +
 	"\tjob_count\x18\v \x01(\x05R\bjobCount\x121\n" +
 	"\x15skip_ninja_noop_check\x18\f \x01(\bR\x12skipNinjaNoopCheck\x12(\n" +
-	"\x10pgo_profile_path\x18\r \x01(\tR\x0epgoProfilePath\x1a!\n" +
+	"\x10pgo_profile_path\x18\r \x01(\tR\x0epgoProfilePath\x12(\n" +
+	"\x10rust_bindgen_dir\x18\x0e \x01(\tR\x0erustBindgenDir\x1a!\n" +
 	"\vChangedFile\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04pathB5Z3go.fuchsia.dev/fuchsia/tools/integration/fint/protob\x06proto3"
 

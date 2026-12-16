@@ -6,10 +6,16 @@ use anyhow::Result;
 use fidl_fuchsia_boot as fboot;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_component_runtime as fruntime;
+use fuchsia_async as fasync;
 use fuchsia_component::client;
-use fuchsia_component::runtime::{Data, DataValue, Dictionary, DictionaryRouterReceiver};
-use fuchsia_component::server::ServiceFs;
-use futures::{FutureExt, StreamExt};
+use fuchsia_component::escrow::EscrowOperation;
+use fuchsia_component::runtime::{Data, DataValue, Dictionary};
+use fuchsia_component::server::{Item, ServiceFs};
+use fuchsia_runtime::{HandleInfo, HandleType};
+use futures::{StreamExt, TryStreamExt};
+use std::pin::pin;
+
+const IDLE_TIMEOUT: fasync::MonotonicDuration = fasync::MonotonicDuration::from_seconds(5);
 
 async fn initialize_dictionary(
     boot_args: fboot::ArgumentsProxy,
@@ -103,31 +109,58 @@ enum IncomingRequest {
 
 #[fuchsia::main(logging = true)]
 async fn main() -> Result<()> {
-    let boot_args = client::connect_to_protocol::<fboot::ArgumentsMarker>()?;
-    let capabilities_proxy = client::connect_to_protocol::<fruntime::CapabilitiesMarker>()?;
-    let dictionary = initialize_dictionary(boot_args, capabilities_proxy).await?;
+    let escrow_operation = EscrowOperation::new();
+    escrow_operation.watch_for_stop()?;
+
+    let dictionary = match fuchsia_runtime::take_startup_handle(HandleInfo::new(
+        HandleType::EscrowedDictionary,
+        0,
+    )) {
+        Some(handle) => zx::EventPair::from(handle).into(),
+        None => {
+            let boot_args = client::connect_to_protocol::<fboot::ArgumentsMarker>()?;
+            let capabilities_proxy = client::connect_to_protocol::<fruntime::CapabilitiesMarker>()?;
+            initialize_dictionary(boot_args, capabilities_proxy).await?
+        }
+    };
 
     let mut fs = ServiceFs::new_local();
     fs.dir("svc").add_fidl_service(IncomingRequest::Router);
     fs.take_and_serve_directory_handle()?;
-    fs.for_each_concurrent(None, move |request: IncomingRequest| {
-        let dictionary = dictionary.clone();
-        async move {
-            match request {
-                IncomingRequest::Router(stream) => {
-                    let dictionary = dictionary.clone();
-                    DictionaryRouterReceiver::from(stream)
-                        .handle_with(move |_request, _instance_token| {
-                            futures::future::ready(Ok(Some(dictionary.clone()))).boxed()
-                        })
-                        .await;
+    fs.until_stalled(IDLE_TIMEOUT)
+        .map(Ok::<_, anyhow::Error>)
+        .try_for_each_concurrent(None, move |item| {
+            let dictionary = dictionary.clone();
+            let escrow_operation = escrow_operation.clone();
+            async move {
+                match item {
+                    Item::Request(IncomingRequest::Router(stream), _active_guard) => {
+                        let (stream, stalled) = detect_stall::until_stalled(stream, IDLE_TIMEOUT);
+                        {
+                            let mut stream = pin!(stream);
+                            while let Ok(Some(request)) = stream.try_next().await {
+                                if let fruntime::DictionaryRouterRequest::Route {
+                                    handle,
+                                    responder,
+                                    ..
+                                } = request
+                                {
+                                    dictionary.associate_with_handle(handle).await;
+                                    let _ = responder.send(Ok(fruntime::RouterResponse::Success));
+                                }
+                            }
+                        }
+                        let _ = stalled.await;
+                    }
+                    Item::Stalled(outgoing_directory) => {
+                        escrow_operation.with_dictionary(dictionary);
+                        escrow_operation.run(outgoing_directory.into())?;
+                    }
                 }
+                Ok(())
             }
-        }
-    })
-    .await;
-
-    Ok(())
+        })
+        .await
 }
 
 #[cfg(test)]

@@ -110,6 +110,8 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     return zx::error(ZX_ERR_INTERNAL);
   }
   bulk_out_ep_.set_state(RebindableEndpointClient::State::kBound);
+  bulk_out_ep_.SetOnError(
+      [this](zx_status_t) { bulk_out_ep_.set_state(RebindableEndpointClient::State::kUnbound); });
 
   status = bulk_in_ep_.Init(std::move(ep_in_client_), dispatcher());
   if (status != ZX_OK) {
@@ -121,6 +123,8 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     return zx::error(ZX_ERR_INTERNAL);
   }
   bulk_in_ep_.set_state(RebindableEndpointClient::State::kBound);
+  bulk_in_ep_.SetOnError(
+      [this](zx_status_t) { bulk_in_ep_.set_state(RebindableEndpointClient::State::kUnbound); });
 
   zx::result<> start_result = TestFunction::Start(std::move(context));
   if (start_result.is_error()) {
@@ -148,11 +152,45 @@ void FidlTestFunction::Control(ControlRequest& request, ControlCompleter::Sync& 
   completer.Reply(zx::ok(std::move(resp)));
 }
 
+zx_status_t FidlTestFunction::DisableEndpoints() {
+  zx_status_t status = ZX_OK;
+  for (const uint8_t ep_addr :
+       {descriptor_.bulk_out.b_endpoint_address, descriptor_.bulk_in.b_endpoint_address}) {
+    fidl::Result result = function_->DisableEndpoint({ep_addr});
+    if (result.is_error()) {
+      const zx_status_t err = result.error_value().is_framework_error()
+                                  ? result.error_value().framework_error().status()
+                                  : result.error_value().domain_error();
+      if (err != ZX_ERR_PEER_CLOSED && err != ZX_ERR_CANCELED && err != ZX_ERR_IO_NOT_PRESENT) {
+        fdf::error("DisableEndpoint 0x{:02x} failed {}", ep_addr,
+                   result.error_value().FormatDescription().c_str());
+        if (status == ZX_OK) {
+          status = err;
+        }
+      }
+    }
+  }
+  pending_endpoint_disable_ = (status != ZX_OK);
+  return status;
+}
+
 void FidlTestFunction::SetConfigured(SetConfiguredRequest& request,
                                      SetConfiguredCompleter::Sync& completer) {
   if (request.configured()) {
     if (configured_) {
       completer.Reply(zx::ok());
+      return;
+    }
+    if (pending_endpoint_disable_) {
+      if (zx_status_t status = DisableEndpoints(); status != ZX_OK) {
+        completer.Reply(zx::error(status));
+        return;
+      }
+    }
+    if (bulk_out_ep_.state() != RebindableEndpointClient::State::kBound ||
+        bulk_in_ep_.state() != RebindableEndpointClient::State::kBound) {
+      fdf::error("Cannot configure while endpoint is unbound");
+      completer.Reply(zx::error(ZX_ERR_PEER_CLOSED));
       return;
     }
     fuchsia_hardware_usb_function::EndpointConfiguration config;
@@ -183,7 +221,16 @@ void FidlTestFunction::SetConfigured(SetConfiguredRequest& request,
         function_->ConfigureEndpoint({descriptor_.bulk_in.b_endpoint_address, std::move(config)});
     if (result.is_error()) {
       fdf::error("ConfigureEndpoint failed {}", result.error_value().FormatDescription().c_str());
-      std::ignore = function_->DisableEndpoint({descriptor_.bulk_out.b_endpoint_address});
+      fidl::Result disable_res =
+          function_->DisableEndpoint({descriptor_.bulk_out.b_endpoint_address});
+      if (disable_res.is_error()) {
+        const zx_status_t err = disable_res.error_value().is_framework_error()
+                                    ? disable_res.error_value().framework_error().status()
+                                    : disable_res.error_value().domain_error();
+        if (err != ZX_ERR_PEER_CLOSED && err != ZX_ERR_CANCELED && err != ZX_ERR_IO_NOT_PRESENT) {
+          pending_endpoint_disable_ = true;
+        }
+      }
       completer.Reply(zx::error(result.error_value().is_framework_error()
                                     ? result.error_value().framework_error().status()
                                     : ZX_ERR_INTERNAL));
@@ -193,24 +240,7 @@ void FidlTestFunction::SetConfigured(SetConfiguredRequest& request,
 
   } else {
     configured_ = false;
-    zx_status_t status = ZX_OK;
-    for (const uint8_t ep_addr :
-         {descriptor_.bulk_out.b_endpoint_address, descriptor_.bulk_in.b_endpoint_address}) {
-      fidl::Result result = function_->DisableEndpoint({ep_addr});
-      if (result.is_error()) {
-        const zx_status_t err = result.error_value().is_framework_error()
-                                    ? result.error_value().framework_error().status()
-                                    : result.error_value().domain_error();
-        if (err != ZX_ERR_PEER_CLOSED && err != ZX_ERR_CANCELED && err != ZX_ERR_IO_NOT_PRESENT) {
-          fdf::error("DisableEndpoint 0x{:02x} failed {}", ep_addr,
-                     result.error_value().FormatDescription().c_str());
-          if (status == ZX_OK) {
-            status = err;
-          }
-        }
-      }
-    }
-    completer.Reply(zx::make_result(status));
+    completer.Reply(zx::make_result(DisableEndpoints()));
     return;
   }
   completer.Reply(zx::ok());
@@ -445,6 +475,8 @@ void FidlTestFunction::ConnectEndpoint(ConnectEndpointRequest& request,
     return;
   }
 
+  ep.SetOnError(nullptr);
+  ep.set_state(State::kUnbound);
   ep.ResetClient();
   zx_status_t status = ep.Init(std::move(endpoints->client), dispatcher());
   if (status != ZX_OK) {
@@ -456,6 +488,7 @@ void FidlTestFunction::ConnectEndpoint(ConnectEndpointRequest& request,
     return;
   }
   ep.set_state(State::kBound);
+  ep.SetOnError([&ep](zx_status_t) { ep.set_state(State::kUnbound); });
   completer.Reply(zx::ok());
 }
 

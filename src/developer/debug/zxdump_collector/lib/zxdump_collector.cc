@@ -32,6 +32,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <fbl/algorithm.h>
@@ -183,6 +184,48 @@ zx::result<std::optional<size_t>> FindSharedOwner(std::span<const AspaceLayout> 
     return zx::error(ZX_ERR_NOT_FOUND);
   }
   return zx::ok(owner);
+}
+
+// Uses covering-range lookup rather than exact base matching because adjacent PT_LOAD segments can
+// share a boundary page or be merged into one contiguous mapping.
+bool HasMatchingLoadMappings(std::span<const zx_info_maps_t> mappings, uint64_t elf_base,
+                             std::span<const ElfLoadSegment> load_segments, uint64_t page_size) {
+  if (page_size == 0) {
+    return false;
+  }
+  const uint64_t page_mask = ~(page_size - 1);
+  std::optional<uint64_t> first_load_vaddr;
+
+  for (const ElfLoadSegment& seg : load_segments) {
+    if (seg.memsz == 0) {
+      continue;
+    }
+    const uint64_t seg_vaddr = seg.vaddr & page_mask;
+    if (!first_load_vaddr) {
+      first_load_vaddr = seg_vaddr;
+    }
+    if (seg_vaddr < *first_load_vaddr) {
+      return false;
+    }
+    const uint64_t offset = seg_vaddr - *first_load_vaddr;
+    if (offset > UINT64_MAX - elf_base) {
+      return false;
+    }
+    const uint64_t expected_addr = elf_base + offset;
+
+    auto it = std::ranges::upper_bound(mappings, expected_addr, {}, &zx_info_maps_t::base);
+    if (it == mappings.begin()) {
+      return false;
+    }
+    --it;
+    if (expected_addr < it->base || expected_addr - it->base >= it->size) {
+      return false;
+    }
+    if (seg.execute && (it->u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE) == 0) {
+      return false;
+    }
+  }
+  return first_load_vaddr.has_value();
 }
 
 namespace {
@@ -381,14 +424,35 @@ void AppendThreadPointers(
   }
 }
 
+std::vector<ElfLoadSegment> ExtractLoadSegments(const zxdump::AnyElfPhdrsBuffer& phdrs_buffer) {
+  return std::visit(
+      [](const auto& buffer) {
+        std::vector<ElfLoadSegment> result;
+        for (const auto& phdr : *buffer) {
+          using Phdr = std::decay_t<decltype(phdr)>;
+          if (phdr.type == elfldltl::ElfPhdrType::kLoad && phdr.memsz > 0) {
+            result.push_back({
+                .vaddr = phdr.vaddr,
+                .memsz = phdr.memsz,
+                .execute = (phdr.flags & Phdr::kExecute) != 0,
+            });
+          }
+        }
+        return result;
+      },
+      phdrs_buffer);
+}
+
 // Segment pruning policy using SegmentDisposition::filesz only:
 // - Unreadable mappings (guard pages) are elided.
 // - Writable and non-executable RELRO mappings follow ShouldDumpWritableMapping.
-// - Read-only ELF mappings keep their leading pages up to the GNU build ID note.
-// - Other read-only mappings are elided.
-zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t page_size,
+// - Loaded read-only ELF mappings keep their leading pages up to the GNU build ID note.
+// - Non-executable raw ELF file mappings and other read-only mappings are elided.
+zxdump::SegmentCallback MakeSegmentPruner(zxdump::Process& process,
+                                          std::vector<zx_info_maps_t> mappings, uint64_t page_size,
                                           const AspaceLayout& layout, ThreadPointers pointers) {
-  return [&dump, page_size, layout, pointers = std::move(pointers)](
+  return [&process, mappings = std::move(mappings), page_size, layout,
+          pointers = std::move(pointers)](
              zxdump::SegmentDisposition segment, const zx_info_maps_t& mapping,
              const zx_info_vmo_t& vmo) -> fit::result<zxdump::Error, zxdump::SegmentDisposition> {
     if (segment.filesz == 0 || (mapping.u.mapping.mmu_flags & ZX_VM_PERM_READ) == 0) {
@@ -402,14 +466,21 @@ zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t pa
       return fit::ok(segment);
     }
     if (zxdump::IsLikelyElfMapping(mapping)) {
-      if (auto note = dump.FindBuildIdNote(mapping); note.is_ok() && *note) {
-        if (note->vaddr >= mapping.base && note->vaddr - mapping.base <= segment.filesz &&
-            note->size <= segment.filesz - (note->vaddr - mapping.base)) {
-          segment.note = *note;
-          segment.filesz = std::min(
-              segment.filesz,
-              fbl::round_up((segment.note->vaddr - mapping.base) + segment.note->size, page_size));
-          return fit::ok(segment);
+      if (auto phdrs = zxdump::DetectElf(process, mapping);
+          phdrs.is_ok() && !phdrs->empty() &&
+          HasMatchingLoadMappings(mappings, mapping.base, ExtractLoadSegments(*phdrs), page_size)) {
+        if (auto identity = zxdump::DetectElfIdentity(process, mapping, *phdrs);
+            identity.is_ok() && identity->build_id.size > 0) {
+          const zxdump::SegmentDisposition::Note& note = identity->build_id;
+          if (note.vaddr >= mapping.base && note.vaddr - mapping.base <= segment.filesz &&
+              note.size <= segment.filesz - (note.vaddr - mapping.base)) {
+            segment.note = note;
+            segment.filesz =
+                std::min(segment.filesz,
+                         fbl::round_up((segment.note->vaddr - mapping.base) + segment.note->size,
+                                       page_size));
+            return fit::ok(segment);
+          }
         }
       }
     }
@@ -481,8 +552,16 @@ zx_status_t CollectAndWriteProcess(const SuspendedProcess& proc, uint64_t page_s
                    << threads.error_value().op_;
     return ErrorStatus(threads.error_value());
   }
-  auto size =
-      dump.CollectProcess(MakeSegmentPruner(dump, page_size, proc.layout, std::move(pointers)));
+  std::vector<zx_info_maps_t> mappings;
+  if (auto maps = process.get_info<ZX_INFO_PROCESS_MAPS>(); maps.is_ok()) {
+    for (const zx_info_maps_t& entry : *maps) {
+      if (entry.type == ZX_INFO_MAPS_TYPE_MAPPING) {
+        mappings.push_back(entry);
+      }
+    }
+  }
+  auto size = dump.CollectProcess(
+      MakeSegmentPruner(process, std::move(mappings), page_size, proc.layout, std::move(pointers)));
   if (size.is_error()) {
     FX_LOGS(ERROR) << "Cannot collect process " << process.koid() << ": " << size.error_value().op_;
     return ErrorStatus(size.error_value());

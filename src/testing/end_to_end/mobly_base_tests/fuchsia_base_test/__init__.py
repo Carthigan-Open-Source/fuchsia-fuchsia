@@ -5,16 +5,20 @@
 
 import asyncio
 import enum
+import hashlib
 import inspect
 import logging
 import os
 import pathlib
+import re
 import time
 import typing
-from typing import Any, Dict, ParamSpec, TypeVar
+from collections.abc import Callable
+from typing import Any, ParamSpec, TypeVar
 
 import fuchsia_async_extension
 import mobly_logger_extension  # noqa: F401  # Patches the Mobly logger on import.
+from fuchsia_base_test import requirements
 from honeydew import errors
 from honeydew.affordances.ui_navigation import errors as ui_navigation_errors
 from honeydew.auxiliary_devices.power_switch import power_switch
@@ -47,9 +51,13 @@ _DEVICE_REACHABLE_TIMEOUT_SEC: int = 10
 _ADB_BUGREPORT_CHECK_TIMEOUT_SECS: float = 10.0
 # Timeout of the ADB connection check before collecting Android diagnostics.
 _ANDROID_DIAGNOSTICS_ADB_CHECK_TIMEOUT_SECS: float = 10.0
-# Per-command timeout for Android failure diagnostics (screenshot, logcat,
-# dumpsys) so a wedged binder service or compositor cannot stall `on_fail()`.
+# Per-command timeout for Android failure diagnostics and requirement failure
+# diagnostics (screenshot, logcat, dumpsys) so a wedged binder service or
+# compositor cannot stall `on_fail()` or test setup.
 _ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS: float = 15.0
+# Maximum character length of the sanitized requirement key segment in failure
+# diagnostic filenames so timestamps and suffixes never exceed 255 bytes.
+_MAX_REQUIREMENT_DIAGNOSTIC_KEY_LEN: int = 80
 
 
 def _is_unknown_ui_state_failure(record: TestResultRecord) -> bool:
@@ -193,6 +201,20 @@ class FuchsiaTestCases(fuchsia_async_extension.TestCases):
     def screenshot_file_path(self, screenshot_name: str) -> pathlib.Path:
         return self.test.screenshot_file_path(screenshot_name)
 
+    async def ensure(self, *reqs: requirements.Requirement) -> None:
+        """Satisfies requirements imperatively; see `FuchsiaBaseTest.ensure()`."""
+        await self.test.ensure(*reqs)
+
+    def requirement_value(self, target: requirements.RequirementTarget) -> Any:
+        """Returns a satisfied requirement value; see `FuchsiaBaseTest.requirement_value()`."""
+        return self.test.requirement_value(target)
+
+    def invalidate_requirement(
+        self, target: requirements.RequirementTarget
+    ) -> None:
+        """Marks satisfied requirements as unsatisfied; see `FuchsiaBaseTest.invalidate_requirement()`."""
+        self.test.invalidate_requirement(target)
+
 
 class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
     """Async Fuchsia-specific base test class
@@ -207,6 +229,14 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         android_diagnostics_on: `android_diagnostics_on` test param value
             converted into AndroidDiagnosticsOn Enum.
 
+    Requirements declared with `requirements.requires()` on the test class are
+    satisfied in `setup_class`, test-scoped and test method requirements in
+    `setup_test`, and all of them are released in `teardown_class`. A
+    class-scoped requirement holds until `teardown_class` however it was first
+    satisfied (declared or with `ensure()`): if it is invalidated, e.g. because
+    a device booted and it does not survive a reboot, it is satisfied again in
+    the next `setup_test`. Tests without requirements are unaffected.
+
     Optional Mobly Test Params:
         snapshot_on (str): One of "teardown_class", "teardown_class_on_fail",
             "teardown_test", "on_fail".
@@ -218,6 +248,11 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         android_diagnostics_on (str): One of "teardown_test_on_fail", "never".
             Only applies to Android devices.
             Default value is "never".
+        skip_requirements (str | list[str]): Requirements to skip in local
+            runs, by class name or key (e.g. "SettingEnabled('foo')"), or
+            "*" / "all" to skip all of them. Either a comma-separated string
+            or a list; keys with more than one identity field need the list
+            form. Ignored in infra. Default is to skip none.
     """
 
     fuchsia_devices: list[fuchsia_device.FuchsiaDevice] = []
@@ -229,6 +264,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
     # collect these diagnostics on failure. Enable once tests move to
     # FuchsiaBaseTest.
     android_diagnostics_on: AndroidDiagnosticsOn = AndroidDiagnosticsOn.NEVER
+    skip_requirements: frozenset[str] = frozenset()
 
     def __init__(
         self, mobly_configs: mobly_config_parser.TestRunConfig
@@ -239,6 +275,41 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         self._teardown_class_artifacts: str = f"{self.log_path}/teardown_class"
         self._any_test_failed: bool = False
         self._devices_not_healthy: bool = False
+        self._requirement_runner = requirements.RequirementRunner(
+            self, on_failure=self._capture_requirement_failure_diagnostics
+        )
+        self._requirement_hooked_devices: set[int] = set()
+        self._current_test_method: Callable[..., Any] | None = None
+
+    # Mobly's BaseTestClass.exec_one_test returns TestResultRecord at runtime
+    # but lacks type annotations, so Pyrefly infers `-> None`.
+    def exec_one_test(  # pyrefly: ignore[bad-override]
+        self,
+        test_name: str,
+        test_method: Callable[..., Any],
+        record: TestResultRecord | None = None,
+    ) -> TestResultRecord:
+        """Executes one test while remembering its bound test method.
+
+        Storing `_current_test_method` allows `setup_test()` to collect
+        method-level `@requires(...)` even when Mobly rewrites
+        `current_test_info.name` for retry or repeat iterations.
+
+        Args:
+            test_name: Name of the test case being executed.
+            test_method: Bound test method for the test case.
+            record: Optional existing Mobly `TestResultRecord` to populate.
+
+        Returns:
+            The Mobly `TestResultRecord` returned by `super().exec_one_test()`.
+        """
+        previous = self._current_test_method
+        self._current_test_method = test_method
+        try:
+            result: Any = super().exec_one_test(test_name, test_method, record)
+            return typing.cast(TestResultRecord, result)
+        finally:
+            self._current_test_method = previous
 
     async def setup_class(self) -> None:
         """setup_class is called once before running tests.
@@ -246,6 +317,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         It does the following things:
             * Reads user params passed to the test
             * Instantiates all fuchsia devices into self.fuchsia_devices (as async devices)
+            * Satisfies class-scoped requirements
         """
 
         self._process_metric_user_params()
@@ -255,12 +327,17 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         )
         self.dut = self.fuchsia_devices[0]
 
+        await self._satisfy_requirements(
+            self._requirement_runner.collect_class_requirements()
+        )
+
     async def setup_test(self) -> None:
         """setup_test is called once before running each test.
 
         It does the following things:
             * Stores the current test case path into self.test_case_path
             * Logs a info message onto device that test case has started.
+            * Satisfies test-scoped, test method and invalidated requirements
         """
         self._devices_not_healthy = False
 
@@ -271,6 +348,13 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             message=f"Started executing '{self.current_test_info.name}' "
             f"Lacewing test case...",
             level=custom_types.LEVEL.INFO,
+        )
+
+        self._requirement_runner.invalidate_test_scoped()
+        await self._satisfy_requirements(
+            self._requirement_runner.collect_test_requirements(
+                test_method=self._current_test_method
+            )
         )
 
     async def teardown_test(self) -> None:
@@ -316,6 +400,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
               it under "<log_path>/teardown_class" directory if
               `adb_bugreport_on` test param is set to "teardown_class" or
               "teardown_class_on_fail".
+            * Releases all satisfied requirements in reverse order.
             * Powers on the configured power switch outlet and USB power hub
               port of any Fuchsia device that is no longer reachable, so that
               a test which leaves a device powered off does not poison the
@@ -341,8 +426,120 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 directory=self._teardown_class_artifacts
             )
 
+        # Released after the artifacts above are collected, so that they show
+        # the state the tests ran in rather than the state after cleanup.
+        try:
+            await self._requirement_runner.release_all()
+        finally:
+            for device in self.fuchsia_devices:
+                await self._power_on_aux_devices_if_unreachable(device)
+
+    async def ensure(self, *reqs: requirements.Requirement) -> None:
+        """Satisfies requirements imperatively, e.g. from a test method.
+
+        Already satisfied requirements are skipped. Requirements satisfied this
+        way are released in `teardown_class`.
+
+        Args:
+            *reqs: Requirements to satisfy.
+
+        Raises:
+            errors.FatalDeviceError: If a requirement raises one.
+            signals.TestSignal: If a requirement raises a Mobly signal.
+            signals.TestError: If a requirement cannot be satisfied.
+        """
+        await self._satisfy_requirements(list(reqs))
+
+    def invalidate_requirement(
+        self, target: requirements.RequirementTarget
+    ) -> None:
+        """Marks satisfied requirements as unsatisfied.
+
+        Use this after a test undoes a requirement's state. Class-scoped
+        requirements are satisfied again in the next `setup_test`, and
+        test-scoped ones before the next test that declares them.
+
+        Args:
+            target: Requirement instance, class, key/class name string, or
+                predicate.
+        """
+        self._requirement_runner.invalidate(target)
+
+    def requirement_value(self, target: requirements.RequirementTarget) -> Any:
+        """Returns the value returned by a satisfied requirement's `ensure()`.
+
+        Args:
+            target: Requirement instance, class, key/class name string, or
+                predicate. If several satisfied requirements match, see
+                `requirements.RequirementRunner.value()` for which one wins.
+
+        Returns:
+            The value returned by the matching requirement's `ensure()`.
+
+        Raises:
+            KeyError: If no matching requirement is currently satisfied.
+        """
+        return self._requirement_runner.value(target)
+
+    def _capture_requirement_failure_diagnostics(
+        self, req: requirements.Requirement
+    ) -> None:
+        """Best-effort screenshot and logcat dump across devices on failure."""
+        if not getattr(self, "fuchsia_devices", None):
+            return
+        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.key).strip("_")
+        if len(safe_key) > _MAX_REQUIREMENT_DIAGNOSTIC_KEY_LEN:
+            key_hash = hashlib.sha256(req.key.encode()).hexdigest()[:8]
+            stem = safe_key[: _MAX_REQUIREMENT_DIAGNOSTIC_KEY_LEN - 9].rstrip(
+                "_"
+            )
+            safe_key = f"{stem}_{key_hash}" if stem else key_hash
         for device in self.fuchsia_devices:
-            await self._power_on_aux_devices_if_unreachable(device)
+            prefix = f"requirement_{safe_key}_failed_{device.device_name}"
+            try:
+                screenshot_path = self.screenshot_file_path(prefix)
+            except RuntimeError as err:
+                _LOGGER.warning(
+                    "Skipping requirement failure diagnostics: %s", err
+                )
+                return
+            self._capture_device_screenshot(
+                device, screenshot_path, context=req.key
+            )
+            if isinstance(device, android_device.AndroidDevice):
+                logcat_path = self.timestamped_output_file_path(
+                    f"{prefix}_logcat", "txt"
+                )
+                self._capture_android_logcat_dump(
+                    device, logcat_path, context=req.key
+                )
+
+    async def _satisfy_requirements(
+        self, reqs: list[requirements.Requirement]
+    ) -> None:
+        """Satisfies requirements, invalidating them on device boot."""
+        if not reqs:
+            return
+        for device in self.fuchsia_devices:
+            if id(device) in self._requirement_hooked_devices:
+                continue
+            self._requirement_hooked_devices.add(id(device))
+            invalidate = self._requirement_runner.invalidate_volatile
+            device.register_for_on_device_boot(invalidate)
+            if isinstance(device, android_device.AndroidDevice):
+                try:
+                    session = device.android_session
+                except (errors.NotSupportedError, errors.NotEnabledError) as e:
+                    # E.g. ADB is disabled. Device boots still invalidate.
+                    _LOGGER.debug(
+                        "Not invalidating requirements on Android session "
+                        "changes of %s: %s",
+                        device.device_name,
+                        e,
+                    )
+                else:
+                    session.register_session_change_callback(invalidate)
+        await self._requirement_runner.satisfy(reqs)
 
     async def _power_on_aux_devices_if_unreachable(
         self, device: fuchsia_device.FuchsiaDevice
@@ -661,35 +858,11 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 "Collecting Android diagnostics of %s...", fx_device.device_name
             )
             black_screen: bool = self._save_failure_screenshot(fx_device)
-            try:
-                fx_device.adb.check_connection(
-                    timeout=_ANDROID_DIAGNOSTICS_ADB_CHECK_TIMEOUT_SECS,
-                    attempts=1,
-                )
-            except errors.HoneydewError as err:
-                _LOGGER.warning(
-                    "Skipping the logcat dump and UI dumpsys of %s, since its "
-                    "ADB connection is not responding: %s",
-                    fx_device.device_name,
-                    err,
-                )
-                continue
             logcat_path: pathlib.Path = self.timestamped_output_file_path(
                 f"logcat_{fx_device.device_name}", "txt"
             )
-            try:
-                fx_device.diagnostics.save_logcat_dump(
-                    directory=logcat_path.parent,
-                    file=logcat_path.name,
-                    timeout=_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS,
-                    attempts=1,
-                )
-            except (OSError, errors.HoneydewError) as err:
-                _LOGGER.exception(
-                    "Unable to save logcat dump of %s. Failed with error: %s",
-                    fx_device.device_name,
-                    err,
-                )
+            if not self._capture_android_logcat_dump(fx_device, logcat_path):
+                continue
             if not (unknown_ui_state or black_screen):
                 continue
             try:
@@ -708,30 +881,102 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                     err,
                 )
 
-    def _save_failure_screenshot(
-        self, fx_device: android_device.AndroidDevice
+    def _capture_android_logcat_dump(
+        self,
+        fx_device: android_device.AndroidDevice,
+        logcat_path: pathlib.Path,
+        *,
+        context: str | None = None,
     ) -> bool:
-        """Saves a screenshot of an Android device on test failure.
+        """Checks ADB reachability and saves a logcat dump, best-effort.
 
         Args:
-            fx_device: Android device to take the screenshot of.
+            fx_device: Android device to capture the logcat dump from.
+            logcat_path: Destination logcat file path.
+            context: Optional failure context label for log messages.
+
+        Returns:
+            True if ADB was reachable and a logcat dump was attempted, False if
+            ADB is unavailable or unresponsive.
+
+        Raises:
+            errors.FatalDeviceError: If a fatal device error occurs.
+        """
+        try:
+            fx_device.adb.check_connection(
+                timeout=_ANDROID_DIAGNOSTICS_ADB_CHECK_TIMEOUT_SECS,
+                attempts=1,
+            )
+        except (errors.NotSupportedError, errors.NotEnabledError) as err:
+            _LOGGER.debug(
+                "Skipping the logcat dump of %s (ADB disabled/unsupported): %s",
+                fx_device.device_name,
+                err,
+            )
+            return False
+        except errors.FatalDeviceError:
+            raise
+        except errors.HoneydewError as err:
+            _LOGGER.warning(
+                "Skipping the logcat dump%s of %s, since its ADB connection "
+                "is not responding: %s",
+                f" for {context}" if context else " and UI dumpsys",
+                fx_device.device_name,
+                err,
+            )
+            return False
+        try:
+            logcat_path.parent.mkdir(parents=True, exist_ok=True)
+            fx_device.diagnostics.save_logcat_dump(
+                directory=logcat_path.parent,
+                file=logcat_path.name,
+                timeout=_ANDROID_DIAGNOSTICS_COMMAND_TIMEOUT_SECS,
+                attempts=1,
+            )
+        except errors.FatalDeviceError:
+            raise
+        except (OSError, errors.HoneydewError) as err:
+            _LOGGER.exception(
+                "Unable to save logcat dump of %s%s. Failed with error: %s",
+                fx_device.device_name,
+                f" for {context}" if context else "",
+                err,
+            )
+        return True
+
+    def _capture_device_screenshot(
+        self,
+        fx_device: fuchsia_device.FuchsiaDevice,
+        screenshot_path: pathlib.Path,
+        *,
+        context: str | None = None,
+    ) -> bool:
+        """Captures and saves a screenshot of a Fuchsia device, best-effort.
+
+        Args:
+            fx_device: Device to take the screenshot of.
+            screenshot_path: Destination PNG path.
+            context: Optional failure context label for log messages.
 
         Returns:
             True if the screenshot was taken and is all black, False otherwise.
+
+        Raises:
+            errors.FatalDeviceError: If a fatal device error occurs.
         """
-        screenshot_path: pathlib.Path = self.screenshot_file_path(
-            f"failure_{fx_device.device_name}"
-        )
         # Skip immediately if RCS is unreachable; bound the screenshot command
         # itself in case the compositor is wedged.
         try:
             fx_device.ffx.check_connection(
                 timeout=_DEVICE_REACHABLE_TIMEOUT_SEC
             )
+        except errors.FatalDeviceError:
+            raise
         except errors.HoneydewError as err:
             _LOGGER.warning(
-                "Skipping the screenshot of %s, since it is not responding: %s",
+                "Skipping the screenshot of %s%s, since it is not responding: %s",
                 fx_device.device_name,
+                f" for {context}" if context else "",
                 err,
             )
             return False
@@ -742,11 +987,19 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             # teardown_test() removes the test case directory if it is empty.
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
             screenshot.save(str(screenshot_path))
-        except (OSError, ValueError, errors.HoneydewError) as err:
+        except errors.FatalDeviceError:
+            raise
+        except errors.FIDL_ERRORS + (
+            errors.HoneydewError,
+            OSError,
+            RuntimeError,
+            ValueError,
+        ) as err:
             # `ValueError` is raised on failure to decode or encode the image.
             _LOGGER.exception(
-                "Unable to save screenshot of %s. Failed with error: %s",
+                "Unable to save screenshot of %s%s. Failed with error: %s",
                 fx_device.device_name,
+                f" for {context}" if context else "",
                 err,
             )
             return False
@@ -758,6 +1011,25 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 fx_device.device_name,
             )
         return black_screen
+
+    def _save_failure_screenshot(
+        self, fx_device: android_device.AndroidDevice
+    ) -> bool:
+        """Saves a screenshot of an Android device on test failure.
+
+        Args:
+            fx_device: Android device to take the screenshot of.
+
+        Returns:
+            True if the screenshot was taken and is all black, False otherwise.
+
+        Raises:
+            errors.FatalDeviceError: If a fatal device error occurs.
+        """
+        screenshot_path: pathlib.Path = self.screenshot_file_path(
+            f"failure_{fx_device.device_name}"
+        )
+        return self._capture_device_screenshot(fx_device, screenshot_path)
 
     def _get_controller_configs(
         self, controller_type: str
@@ -790,7 +1062,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         identifier_value: str,
         controller_type: str = "FuchsiaDevice",
     ) -> Any | None:
-        config: Dict[str, Any] = self._get_device_config(
+        config: dict[str, Any] = self._get_device_config(
             controller_type=controller_type,
             identifier_key=identifier_key,
             identifier_value=identifier_value,
@@ -898,3 +1170,16 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 )
         except ValueError as e:
             raise signals.TestAbortClass("invalid metric user_param") from e
+
+        skip_entries: frozenset[str] = frozenset()
+        if requirements.SKIP_REQUIREMENTS_PARAM in self.user_params:
+            try:
+                skip_entries = requirements.parse_skip_requirements(
+                    self.user_params[requirements.SKIP_REQUIREMENTS_PARAM]
+                )
+            except ValueError as e:
+                raise signals.TestAbortClass(
+                    f"invalid {requirements.SKIP_REQUIREMENTS_PARAM} user_param"
+                ) from e
+        self.skip_requirements = skip_entries
+        self._requirement_runner.set_skip_requirements(skip_entries)

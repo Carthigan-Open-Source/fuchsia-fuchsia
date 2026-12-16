@@ -2,8 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -13,10 +14,18 @@ rustc_binary(
     edition = "2024",
 )
 
-host_rustc_test(
+rustc_test(
     name = "fidl_crates_bin_test",
     crate = ":fidl_crates_bin",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//examples/fidl/fuchsia.examples:fuchsia.examples_rust",
     ],
+)
+
+fx_unittest_package(
+    name = "fidl_crates_tests",
+    unit_tests = [":fidl_crates_bin_test"],
 )

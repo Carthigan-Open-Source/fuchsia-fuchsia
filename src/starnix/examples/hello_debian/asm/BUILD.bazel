@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+# hello_debian.S contains AArch64-only assembly, so restrict this binary and
+# its consumers to arm64 so they are not built on x64 or riscv64.
+fx_cc_binary(
+    name = "bin_bin",
+    srcs = ["hello_debian.S"],
+    copts = ["-fPIC"],
+    disable_build_flags = [
+        "//build/config/linux:default-pie",
+        "//build/config/linux:implicit-host-libs",
+    ],
+    disable_instrumentation = True,
+    linkopts = [
+        "-static-pie",
+        "-nostdlib",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+)
+
+linux_resource(
+    name = "bin",
+    src = ":bin_bin",
+    dest = "data/tests/hello_debian_asm",
+    target_compatible_with = ["@platforms//cpu:arm64"],
+)
+
+fx_component_manifest(
+    name = "hello_debian_asm_manifest",
+    component_name = "hello_debian_asm",
+    manifest = "meta/hello_debian_asm.cml",
+)
+
+fx_component(
+    name = "hello_debian_asm",
+    compiled_manifest = ":hello_debian_asm_manifest",
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    deps = [":bin"],
+)
+
+# LINT.IfChange
+fx_package(
+    name = "hello_debian_asm_package",
+    package_name = "hello_debian_asm",
+    components = [":hello_debian_asm"],
+    target_compatible_with = [
+        "@platforms//os:fuchsia",
+        "@platforms//cpu:arm64",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

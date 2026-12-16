@@ -6,6 +6,11 @@ use enumn::N;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
 
 pub const XATTR_MAGIC: u32 = 0xF2F52011;
+/// Default number of 4-byte `i_addr` slots reserved for inline xattrs when
+/// `FEATURE_FLEXIBLE_INLINE_XATTR` is not enabled (`DEFAULT_INLINE_XATTR_ADDRS` in Linux).
+pub const DEFAULT_INLINE_XATTR_ADDRS: usize = 50;
+/// Default byte size reserved for inline xattrs (`DEFAULT_INLINE_XATTR_ADDRS * 4`).
+pub const DEFAULT_INLINE_XATTR_SIZE: usize = DEFAULT_INLINE_XATTR_ADDRS * 4;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug, Immutable, KnownLayout, FromBytes, IntoBytes, Unaligned)]
@@ -72,21 +77,91 @@ pub fn decode_xattr(raw_data: &[u8]) -> Result<Vec<XattrEntry>, Error> {
         if entry.name_index > 0 {
             let index =
                 Index::n(entry.name_index).ok_or_else(|| anyhow!("Unexpected xattr index"))?;
-            ensure!(
-                (entry.name_len as usize + entry.value_size as usize) <= rest.len(),
-                "invalid name_len/value_size in xattr"
-            );
-            let padding_len = 3 - (entry.name_len as usize + entry.value_size as usize + 3) % 4;
-            // TODO(https://fxbug.dev/450685631): Add a test for xattr padding.
+            let name_len = entry.name_len as usize;
+            let value_len = entry.value_size as usize;
+            let entry_len = (name_len + value_len).next_multiple_of(4);
+            ensure!(entry_len <= rest.len(), "invalid name_len/value_size in xattr");
 
-            let name = rest[..entry.name_len as usize].to_owned().into_boxed_slice();
-            rest = &rest[entry.name_len as usize..];
-            let value = rest[..entry.value_size as usize].to_owned().into_boxed_slice();
-            rest = &rest[entry.value_size as usize + padding_len..];
+            let name = rest[..name_len].to_owned().into_boxed_slice();
+            let value = rest[name_len..name_len + value_len].to_owned().into_boxed_slice();
+            rest = &rest[entry_len..];
             entries.push(XattrEntry { index, name, value });
         } else {
             break;
         }
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_xattrs(entries: &[(Index, &[u8], &[u8])]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let header = XattrHeader { magic: XATTR_MAGIC, ref_count: 1, _reserved: [0; 4] };
+        raw.extend_from_slice(header.as_bytes());
+        for &(index, name, value) in entries {
+            let raw_entry = RawXattrEntry {
+                name_index: index as u8,
+                name_len: name.len().try_into().unwrap(),
+                value_size: value.len().try_into().unwrap(),
+            };
+            raw.extend_from_slice(raw_entry.as_bytes());
+            raw.extend_from_slice(name);
+            raw.extend_from_slice(value);
+            raw.resize(raw.len().next_multiple_of(4), 0);
+        }
+        // End-of-entries marker (`name_index == 0`).
+        raw.extend_from_slice(&[0u8; std::mem::size_of::<RawXattrEntry>()]);
+        raw
+    }
+
+    #[test]
+    fn test_decode_empty_and_invalid_magic() {
+        assert_eq!(decode_xattr(&[]).unwrap(), vec![]);
+        assert!(decode_xattr(&[0u8; 4]).is_err());
+
+        let bad_header = XattrHeader { magic: 0xdeadbeef, ref_count: 1, _reserved: [0; 4] };
+        assert_eq!(decode_xattr(bad_header.as_bytes()).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn test_decode_security_and_user_xattrs_with_padding() {
+        let selinux_label = b"u:object_r:system_data_file:s0\0";
+        let sehash = [0xabu8; 20];
+        let large_value = vec![b'x'; 300];
+        let entries: &[(Index, &[u8], &[u8])] = &[
+            (Index::Security, b"selinux", selinux_label),
+            (Index::Security, b"sehash", &sehash),
+            (Index::User, b"p1", b"a"),
+            (Index::User, b"p2", b"ab"),
+            (Index::User, b"p3", b"abc"),
+            (Index::User, b"p4", b"abcd"),
+            (Index::User, b"large", &large_value),
+        ];
+
+        let decoded = decode_xattr(&encode_xattrs(entries)).expect("decode_xattr");
+        let expected: Vec<XattrEntry> = entries
+            .iter()
+            .map(|&(index, name, value)| XattrEntry {
+                index,
+                name: name.into(),
+                value: value.into(),
+            })
+            .collect();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn test_decode_truncated_padding_returns_error() {
+        let mut raw = Vec::new();
+        let header = XattrHeader { magic: XATTR_MAGIC, ref_count: 1, _reserved: [0; 4] };
+        raw.extend_from_slice(header.as_bytes());
+        // name_len(1) + value_size(1) = 2 bytes, requiring 2 bytes of padding; omit the padding.
+        let entry = RawXattrEntry { name_index: Index::User as u8, name_len: 1, value_size: 1 };
+        raw.extend_from_slice(entry.as_bytes());
+        raw.extend_from_slice(b"av");
+        assert!(decode_xattr(&raw).is_err());
+    }
 }

@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors.
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
+# Bazel, so the kernel-only dependencies are emitted in GN via raw_attribute.
+# @bazel2gn:raw_attribute:if (is_kernel) { public_deps = [ "//zircon/kernel/lib/ktl", "//zircon/kernel/lib/libc" ] }
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = ["include/lib/linux-initramfs/initramfs.h"],
+)
+
+fx_cc_library(
+    name = "linux-initramfs",
+    srcs = ["initramfs.cc"],
+    visibility = [
+        "//src/firmware/phys/lib:__pkg__",
+        "//src/firmware/phys/linuxboot-runtime:__pkg__",
+    ],
+    deps = [":headers"],
+)
+
+fx_cc_test_binary(
+    name = "linux-initramfs-unittests",
+    srcs = ["initramfs-tests.cc"],
+    deps = [
+        ":linux-initramfs",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_test(
+    name = "linux-initramfs-unittests_host_test",
+    binary = ":linux-initramfs-unittests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

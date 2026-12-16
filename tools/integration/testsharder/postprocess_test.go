@@ -1989,3 +1989,56 @@ func TestWithTargetDuration_RandomShardPartitioning(t *testing.T) {
 		}
 	})
 }
+
+func TestLongestShardDuration(t *testing.T) {
+	durations := NewTestDurationsMap([]build.TestDuration{
+		{Name: "test_a", MedianDuration: 10 * time.Second},
+		{Name: "test_b", MedianDuration: 20 * time.Second},
+		{Name: "test_fast", MedianDuration: 10 * time.Millisecond},
+		{Name: "test_skipped", MedianDuration: 5 * time.Minute},
+	})
+
+	t.Run("empty shards", func(t *testing.T) {
+		if got := LongestShardDuration(nil, durations); got != 0 {
+			t.Errorf("got %v, want 0", got)
+		}
+	})
+
+	t.Run("excludes skipped shards and respects runs and StopRepeatingAfterSecs", func(t *testing.T) {
+		shards := []*Shard{
+			{
+				Name: "shard1",
+				Tests: []Test{
+					{Test: build.Test{Name: "test_a"}},
+					// StopOnSuccess defaults minRequiredRuns to 1 even if Runs > 1.
+					{Test: build.Test{Name: "test_b"}, Runs: 3, RunAlgorithm: StopOnSuccess},
+				},
+			},
+			{
+				Name: "multiplied:shard2",
+				Tests: []Test{
+					// 3 * 10s = 30s, plus 2 * 20s capped to 25s -> 55s total.
+					{Test: build.Test{Name: "test_a"}, Runs: 3, RunAlgorithm: StopOnFailure},
+					{Test: build.Test{Name: "test_b"}, Runs: 2, RunAlgorithm: StopOnFailure, StopRepeatingAfterSecs: 25},
+				},
+			},
+			{
+				Name: "shard3",
+				Tests: []Test{
+					// 10 * 10ms = 100ms, smaller than StopRepeatingAfterSecs=60s.
+					{Test: build.Test{Name: "test_fast"}, Runs: 10, RunAlgorithm: StopOnFailure, StopRepeatingAfterSecs: 60},
+				},
+			},
+			{
+				Name:      "hermetic:skipped",
+				Skippable: true,
+				Tests: []Test{
+					{Test: build.Test{Name: "test_skipped"}},
+				},
+			},
+		}
+		if got, want := LongestShardDuration(shards, durations), 55*time.Second; got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+}

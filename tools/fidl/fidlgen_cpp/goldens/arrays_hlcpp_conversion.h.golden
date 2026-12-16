@@ -26,6 +26,16 @@ struct HLCPPToNaturalTraits<::test::arrays::StructSmallArray> {
   static inline ::test_arrays::StructSmallArray Convert(::test::arrays::StructSmallArray&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_arrays::StructConstSizedArray> {
+  using HLCPPType = ::test::arrays::StructConstSizedArray;
+  static inline ::test::arrays::StructConstSizedArray Convert(::test_arrays::StructConstSizedArray&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::arrays::StructConstSizedArray> {
+  using NaturalType = ::test_arrays::StructConstSizedArray;
+  static inline ::test_arrays::StructConstSizedArray Convert(::test::arrays::StructConstSizedArray&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_arrays::StructLargeArray> {
   using HLCPPType = ::test::arrays::StructLargeArray;
   static inline ::test::arrays::StructLargeArray Convert(::test_arrays::StructLargeArray&&);
@@ -84,6 +94,17 @@ struct HLCPPToNaturalTraits<::test::arrays::UnionLargeArray> {
 
 ::test_arrays::StructSmallArray HLCPPToNaturalTraits<::test::arrays::StructSmallArray>::Convert(::test::arrays::StructSmallArray&& value) {
   return ::test_arrays::StructSmallArray{{
+      .a = ::fidl::HLCPPToNatural(std::move(value.a)),
+  }};
+}
+::test::arrays::StructConstSizedArray NaturalToHLCPPTraits<::test_arrays::StructConstSizedArray>::Convert(::test_arrays::StructConstSizedArray&& value) {
+  ::test::arrays::StructConstSizedArray hlcpp;
+  hlcpp.a = ::fidl::NaturalToHLCPP(std::move(value.a()));
+  return hlcpp;
+}
+
+::test_arrays::StructConstSizedArray HLCPPToNaturalTraits<::test::arrays::StructConstSizedArray>::Convert(::test::arrays::StructConstSizedArray&& value) {
+  return ::test_arrays::StructConstSizedArray{{
       .a = ::fidl::HLCPPToNatural(std::move(value.a)),
   }};
 }

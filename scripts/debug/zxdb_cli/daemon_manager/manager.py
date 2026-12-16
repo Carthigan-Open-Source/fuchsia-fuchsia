@@ -12,6 +12,7 @@ import signal
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -47,6 +48,7 @@ _STOP_GRACE_PERIOD_SECS = 20.0
 _SIGTERM_GRACE_PERIOD_SECS = _STOP_GRACE_PERIOD_SECS
 _SIGTERM_FALLBACK_GRACE_SECS = 3.0
 _HANDSHAKE_TIMEOUT_SECS = 10.0
+_READY_POLL_INTERVAL_SECS = 0.02
 
 
 class DaemonManagerError(Exception):
@@ -346,7 +348,7 @@ class DaemonManager:
         port: int | None = None,
         connect_to_existing: bool = False,
         startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT_SECS,
-        spawn_fn: Callable[[int], subprocess.Popen[bytes]] | None = None,
+        spawn_fn: Callable[[Path], subprocess.Popen[bytes]] | None = None,
         session_id: str | None = None,
         *,
         reuse_existing_daemon: bool | None = None,
@@ -507,7 +509,9 @@ class DaemonManager:
             )
         await self._send_start_request(connect=connect, timeout=timeout)
 
-    def _spawn_daemon_process(self, write_fd: int) -> subprocess.Popen[bytes]:
+    def _spawn_daemon_process(
+        self, ready_fifo: Path
+    ) -> subprocess.Popen[bytes]:
         """Spawns the zxdb-daemon process in the background using FxCmd."""
         fx_cmd = FxCmd()
         args = ["zxdb-daemon"]
@@ -520,8 +524,7 @@ class DaemonManager:
             ).strip():
                 args.append(f"--runtime-dir={runtime_dir}")
 
-        os.set_inheritable(write_fd, True)
-        args.append(f"--ready-fd={write_fd}")
+        args.append(f"--ready-fifo={ready_fifo}")
 
         command_line = fx_cmd.command_line(*args)
 
@@ -534,7 +537,6 @@ class DaemonManager:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-                pass_fds=[write_fd],
                 env=os.environ | {"XDG_RUNTIME_DIR": str(xdg_root)},
             )
 
@@ -543,15 +545,17 @@ class DaemonManager:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            pass_fds=[write_fd],
         )
 
     async def _wait_for_ready_signal(
-        self, read_fd: int, timeout: float | None = None
+        self,
+        read_fd: int,
+        timeout: float | None = None,
+        proc: subprocess.Popen[bytes] | None = None,
     ) -> None:
-        """Waits for the ready signal byte on the non-blocking pipe read end."""
+        """Waits for the ready signal byte on the non-blocking FIFO or pipe read end."""
         loop = asyncio.get_running_loop()
-        future = loop.create_future()
+        future: asyncio.Future[bytes] = loop.create_future()
 
         os.set_blocking(read_fd, False)
 
@@ -562,7 +566,7 @@ class DaemonManager:
                     if data == b"":
                         future.set_exception(
                             DaemonCrashError(
-                                "Daemon exited prematurely and closed the sync pipe."
+                                "Daemon exited prematurely and closed the readiness channel."
                             )
                         )
                     else:
@@ -573,7 +577,35 @@ class DaemonManager:
                 if not future.done():
                     future.set_exception(e)
 
+        async def _watch_process_exit() -> None:
+            assert proc is not None
+            while not future.done():
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    # Drain one non-blocking read in case the daemon signaled
+                    # readiness just before exiting.
+                    try:
+                        data = os.read(read_fd, 1)
+                    except OSError:
+                        data = b""
+                    if not future.done():
+                        if data:
+                            future.set_result(data)
+                        else:
+                            future.set_exception(
+                                DaemonCrashError(
+                                    f"Daemon exited prematurely (code {exit_code}) before signaling readiness."
+                                )
+                            )
+                    return
+                await asyncio.sleep(_READY_POLL_INTERVAL_SECS)
+
         loop.add_reader(read_fd, on_read)
+        watch_task = (
+            asyncio.create_task(_watch_process_exit())
+            if proc is not None
+            else None
+        )
         try:
             effective_timeout = (
                 self.startup_timeout if timeout is None else timeout
@@ -585,6 +617,11 @@ class DaemonManager:
             )
         finally:
             loop.remove_reader(read_fd)
+            if watch_task is not None:
+                if not watch_task.done():
+                    watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
 
     async def _send_start_request(
         self,
@@ -729,7 +766,7 @@ class DaemonManager:
         """
         deadline = time.monotonic() + max(self.startup_timeout, 0.0)
         read_fd = -1
-        write_fd = -1
+        ready_dir: tempfile.TemporaryDirectory[str] | None = None
         proc: subprocess.Popen[bytes] | None = None
         startup_success = False
 
@@ -739,19 +776,22 @@ class DaemonManager:
                 return None
 
             _remaining_budget(deadline)
-            read_fd, write_fd = os.pipe()
+            ready_parent_dir = session.get_runtime_base_dir(ensure_exists=True)
+            ready_dir = tempfile.TemporaryDirectory(
+                prefix="zxdb-ready-", dir=ready_parent_dir
+            )
+            ready_fifo = Path(ready_dir.name) / "ready.fifo"
+            os.mkfifo(ready_fifo, 0o600)
+            read_fd = os.open(ready_fifo, os.O_RDWR | os.O_NONBLOCK)
 
             if self.spawn_fn is not None:
-                proc = self.spawn_fn(write_fd)
+                proc = self.spawn_fn(ready_fifo)
             else:
-                proc = self._spawn_daemon_process(write_fd)
-
-            os.close(write_fd)
-            write_fd = -1
+                proc = self._spawn_daemon_process(ready_fifo)
 
             try:
                 await self._wait_for_ready_signal(
-                    read_fd, timeout=_remaining_budget(deadline)
+                    read_fd, timeout=_remaining_budget(deadline), proc=proc
                 )
             except DaemonCrashError as err:
                 if self._is_target_socket_live():
@@ -793,16 +833,20 @@ class DaemonManager:
             return proc
 
         finally:
-            if write_fd != -1:
-                try:
-                    os.close(write_fd)
-                except OSError:
-                    pass
             if read_fd != -1:
                 try:
                     os.close(read_fd)
                 except OSError:
                     pass
+            if ready_dir is not None:
+                try:
+                    ready_dir.cleanup()
+                except OSError as e:
+                    _LOGGER.warning(
+                        "Failed to clean up readiness directory %s: %s",
+                        ready_dir.name,
+                        e,
+                    )
 
             if not startup_success and proc is not None:
                 try:

@@ -6,9 +6,13 @@
 
 //! Utilities for tests that interact with fidl.
 
+#[cfg(target_os = "fuchsia")]
 use fidl::endpoints::{Proxy, Request, RequestStream, create_proxy_and_stream};
+#[cfg(target_os = "fuchsia")]
 use fuchsia_async::Task;
+#[cfg(target_os = "fuchsia")]
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
+#[cfg(target_os = "fuchsia")]
 use log::error;
 
 /// FDomain versions of the utilities in this crate.
@@ -71,6 +75,7 @@ pub mod fdomain {
 
 /// Utility that spawns a new task to handle requests of a particular type, requiring a
 /// singlethreaded executor. The requests are handled one at a time.
+#[cfg(target_os = "fuchsia")]
 pub fn spawn_local_stream_handler<P, F, Fut>(f: F) -> P
 where
     P: Proxy,
@@ -84,6 +89,7 @@ where
 
 /// Utility that spawns a new task to handle requests of a particular type. The request handler
 /// must be threadsafe. The requests are handled one at a time.
+#[cfg(target_os = "fuchsia")]
 pub fn spawn_stream_handler<P, F, Fut>(f: F) -> P
 where
     P: Proxy,
@@ -95,6 +101,7 @@ where
     proxy
 }
 
+#[cfg(target_os = "fuchsia")]
 fn for_each_or_log<St, F, Fut>(stream: St, mut f: F) -> impl Future<Output = ()>
 where
     St: RequestStream,
@@ -108,10 +115,14 @@ where
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use super::fdomain;
+    #[cfg(target_os = "fuchsia")]
+    use super::{spawn_local_stream_handler, spawn_stream_handler};
     use fdomain_test_placeholders::{EchoProxy as FEchoProxy, EchoRequest as FEchoRequest};
+    #[cfg(target_os = "fuchsia")]
     use fidl_test_placeholders::{EchoProxy, EchoRequest};
 
+    #[cfg(target_os = "fuchsia")]
     #[fuchsia::test]
     async fn test_spawn_local_stream_handler() {
         let f = |req| {
@@ -127,6 +138,7 @@ mod test {
         assert_eq!(res, Some("goodbye world".to_string()));
     }
 
+    #[cfg(target_os = "fuchsia")]
     #[fuchsia::test(threads = 2)]
     async fn test_spawn_stream_handler() {
         let f = |req| {

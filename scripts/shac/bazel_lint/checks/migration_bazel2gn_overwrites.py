@@ -149,13 +149,6 @@ def _is_known_unresolved_path_overwrite(line: str) -> bool:
     ):
         return True
 
-    # TODO(https://fxbug.dev/584478342): Remove once external repository @fuchsia_perfetto_protos
-    # mapping is resolved.
-    if bz_lbl.startswith("@fuchsia_perfetto_protos//:") and gn_val.startswith(
-        "//third_party/perfetto/"
-    ):
-        return True
-
     return False
 
 

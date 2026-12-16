@@ -168,13 +168,13 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGc) {
   auto files = MakeGcTriggerCondition(env_, 5, false);
 
   auto hook = [](const BlockFifoRequest &_req, const zx::vmo *_vmo) { return ZX_ERR_PEER_CLOSED; };
-  DeviceTester::SetHook(&fs(), hook);
+  env_.SetDeviceHook(hook);
   size_t to_secure = files.size() * kFileBlocks * kInvalidRatio / 100;
   ASSERT_EQ(StartGc(fs(), safemath::checked_cast<uint32_t>(to_secure)).error_value(),
             ZX_ERR_PEER_CLOSED);
   ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-  DeviceTester::SetHook(&fs(), nullptr);
+  env_.SetDeviceHook(nullptr);
 }
 
 TEST_F(GcTest, CheckpointDiskReadFailOnGcPreFree) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -188,10 +188,10 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGcPreFree) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   fs().GetSegmentManager().LocateDirtySegment(prefree_segno + 1, DirtyType::kPre);
 
-  DeviceTester::SetHook(&fs(), hook);
+  env_.SetDeviceHook(hook);
   ASSERT_EQ(StartGc(fs()).error_value(), ZX_ERR_PEER_CLOSED);
 
-  DeviceTester::SetHook(&fs(), nullptr);
+  env_.SetDeviceHook(nullptr);
 }
 
 TEST_F(GcTest, PageColdData) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -343,7 +343,7 @@ TEST_F(GcTest, InvalidSummaryOfDataBlock) {
   Summary invalid_version = valid_summary;
   ++invalid_version.version;
   Summary invalid_offset = valid_summary;
-  invalid_offset.ofs_in_node = CpuToLe(uint16_t{1});
+  invalid_offset.ofs_in_node = uint16_t{1};
   for (const Summary &invalid_summary : {invalid_version, invalid_offset}) {
     summary = invalid_summary;
     EXPECT_EQ(GcTester::DoGarbageCollect(segment_manager, segno, GcType::kFgGc), ZX_ERR_BAD_STATE);
@@ -388,7 +388,7 @@ TEST_F(GcTest, InvalidSummaryOfNodeBlock) {
 
   // GC does not move a node when a summary entry has its nid, but the block of the entry is not
   // that of the node.
-  summary.nid = CpuToLe(safemath::checked_cast<nid_t>(root()->Ino()));
+  summary.nid = safemath::checked_cast<nid_t>(root()->Ino());
   EXPECT_EQ(GcTester::DoGarbageCollect(segment_manager, segno, GcType::kFgGc), ZX_OK);
   summary = valid_summary;
 

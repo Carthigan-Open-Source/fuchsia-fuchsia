@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! FLS-seeded collections (`HashMap`, `HashSet`, sealed `Key` trait, and the
+//! Runtime-seeded collections (`HashMap`, `HashSet`, sealed `Key` trait, and the
 //! two non-generic verified cores [`RawU64Map`] and [`RawBytesMap`]).
 
 pub mod hash_map;

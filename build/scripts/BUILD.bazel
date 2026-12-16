@@ -161,6 +161,7 @@ py_library(
         ":properties",
         ":pstree",
         ":python_subprocess",
+        ":service_profile",
         ":signal_utils",
         ":top_build_wrap",
         "//build/api:debug_symbols",

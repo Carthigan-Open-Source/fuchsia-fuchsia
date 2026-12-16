@@ -24,6 +24,7 @@ mod server_impl;
 mod target;
 
 use server_impl::serve_impl_validate_args;
+pub use server_impl::{ServerValidationError, validate_strict_target};
 
 // The output is untagged and OK is flattened to match
 // the legacy output. One day, we'll update the schema and
@@ -108,7 +109,11 @@ pub enum RepoStartError {
     ServerStartTimeout(#[source] server::WaitForStartError),
 }
 
+// `--no-device` starts the server without talking to a target, so a target is
+// optional at CLI validation time; `serve_impl_validate_args` still requires
+// `--target` in strict mode when `--no-device` is not passed.
 #[derive(FfxTool)]
+#[target(Optional)]
 #[main_error(RepoStartError)]
 pub struct ServerStartTool {
     #[command]
@@ -319,5 +324,13 @@ mod tests {
         let res = tool.main(writer).await;
         assert!(res.is_err());
         assert!(matches!(res.unwrap_err(), RepoStartError::MutuallyExclusiveArgs));
+    }
+
+    #[fuchsia::test]
+    async fn test_server_start_target_need_optional() {
+        assert_eq!(
+            <ServerStartTool as fho::FfxTool<RepoStartError>>::target_need(),
+            fho::TargetNeed::Optional
+        );
     }
 }

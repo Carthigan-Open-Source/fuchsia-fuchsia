@@ -6,5 +6,5 @@
 # Chromium specific targets in a client project's GN file etc.
 build_with_chromium = false
 
-perfetto_root_path = "//third_party/perfetto/"
+perfetto_root_path = "//third_party/perfetto/src/"
 perfetto_build_with_embedder = true

@@ -15,8 +15,8 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
-# This requires python pb2 in build/rbe/proto (generated).
-from api.log import log_pb2
+# Generated locally by build/rbe/proto/refresh.sh, so not visible in Bazel.
+from api.log import log_pb2  # pyrefly: ignore[missing-import]
 from build.rbe import cl_utils, fuchsia, remotetool, reproxy_logs
 
 _SCRIPT_BASENAME = Path(__file__).name

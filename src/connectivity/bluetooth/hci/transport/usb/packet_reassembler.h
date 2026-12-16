@@ -5,7 +5,6 @@
 #ifndef SRC_CONNECTIVITY_BLUETOOTH_HCI_TRANSPORT_USB_PACKET_REASSEMBLER_H_
 #define SRC_CONNECTIVITY_BLUETOOTH_HCI_TRANSPORT_USB_PACKET_REASSEMBLER_H_
 
-#include <lib/ddk/debug.h>
 #include <lib/fit/function.h>
 #include <lib/stdcompat/span.h>
 #include <zircon/assert.h>

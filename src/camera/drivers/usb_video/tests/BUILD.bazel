@@ -1,0 +1,127 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "constants",
+    testonly = True,
+    hdrs = ["fake_uvc_constants.h"],
+)
+
+dml_outputs(
+    name = "fake_uvc_function-dml",
+    testonly = True,
+    dml = "meta/fake_uvc_function.dml",
+    driver_name = "fake_uvc_function",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+driver_bind_bytecode(
+    name = "fake_uvc_function_bind",
+    testonly = True,
+    dml = ":fake_uvc_function-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+cc_driver(
+    name = "fake_uvc_function_driver",
+    testonly = True,
+    srcs = [
+        "fake_uvc_function.cc",
+        "fake_uvc_function.h",
+    ],
+    output_name = "fake_uvc_function",
+    deps = [
+        ":constants",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:video",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+    ],
+)
+
+driver_component(
+    name = "fake_uvc_function",
+    testonly = True,
+    dml = ":fake_uvc_function-dml",
+    deps = [
+        ":fake_uvc_function_bind",
+        ":fake_uvc_function_driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "usb_video_integration_test_bin",
+    srcs = ["usb_video_integration_test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":constants",
+        "//sdk/fidl/fuchsia.camera:fuchsia.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "usb_video_integration_test-component",
+    binary = ":usb_video_integration_test_bin",
+    component_name = "usb_video_integration_test",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "usb_video_integration_test-pkg",
+    package_name = "usb_video_integration_test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":fake_uvc_function",
+        "//src/camera/drivers/usb_video:driver",
+        "//src/devices/usb/drivers/usb-bus",
+        "//src/devices/usb/drivers/usb-composite",
+        "//src/devices/usb/drivers/usb-peripheral:driver",
+        "//src/devices/usb/drivers/usb-virtual-bus",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    tags = ["manual"],
+    test_components = [":usb_video_integration_test-component"],
+)
+
+fx_test(
+    name = "usb_video_integration_test",
+    # usb-virtual-bus-launcher cancels usb-peripheral's Events channel during
+    # teardown, causing usb-peripheral to log an ERROR unrelated to usb_video.
+    max_log_severity = "ERROR",
+    package = ":usb_video_integration_test-pkg",
+)

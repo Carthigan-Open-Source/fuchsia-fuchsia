@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import unittest
 from unittest import mock
 
@@ -18,7 +19,11 @@ from honeydew.affordances.connectivity.thread.errors import (
     HoneydewThreadError,
     ThreadDeviceNotFoundError,
 )
-from honeydew.affordances.connectivity.thread.types import ThreadRole
+from honeydew.affordances.connectivity.thread.types import (
+    BorderRoutingPrefixes,
+    BorderRoutingState,
+    ThreadRole,
+)
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
@@ -246,7 +251,64 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         self.thread._ot_cli_socket = mock_socket
         self.thread._ready = True
         with self.assertRaises(HoneydewThreadError):
-            await self.thread.run_ot_cli("state")
+            await self.thread.get_border_routing_state()
+
+    async def test_border_routing_and_prefix_methods(self) -> None:
+        self.thread._ready = True
+        with mock.patch.object(
+            self.thread,
+            "_send_raw_command",
+            new=mock.AsyncMock(
+                side_effect=[
+                    "running\r\nDone\r\n",
+                    "Local: fd11:22::/64\r\nFavored: fd33:44::/64 prf:low\r\nDone\r\n",
+                ]
+            ),
+        ) as mock_send:
+            self.assertEqual(
+                await self.thread.get_border_routing_state(),
+                BorderRoutingState.RUNNING,
+            )
+            self.assertEqual(
+                await self.thread.get_omr_prefixes(),
+                BorderRoutingPrefixes(
+                    local=ipaddress.IPv6Network("fd11:22::/64"),
+                    favored=ipaddress.IPv6Network("fd33:44::/64"),
+                ),
+            )
+            self.assertSequenceEqual(
+                mock_send.await_args_list,
+                (
+                    mock.call("br state"),
+                    mock.call("br omrprefix"),
+                ),
+            )
+
+        prefix = ipaddress.IPv6Network("fd00:1234::/64")
+        with mock.patch.object(
+            self.thread, "run_ot_cli", new=mock.AsyncMock(return_value="")
+        ) as mock_run:
+            await self.thread.add_on_mesh_prefix(
+                prefix, flags="paros", prf="high"
+            )
+            self.assertSequenceEqual(
+                mock_run.await_args_list,
+                (
+                    mock.call("prefix add fd00:1234::/64 paros high"),
+                    mock.call("netdata register"),
+                ),
+            )
+
+        with self.assertRaises(ValueError):
+            await self.thread.add_on_mesh_prefix(
+                ipaddress.IPv6Network("fe80::%eth0/64")
+            )
+        with self.assertRaises(ValueError):
+            await self.thread.add_on_mesh_prefix(prefix, flags="paros\nreset")
+        with self.assertRaises(ValueError):
+            await self.thread.add_on_mesh_prefix(
+                prefix, prf="invalid"  # type: ignore[arg-type]
+            )
 
 
 if __name__ == "__main__":

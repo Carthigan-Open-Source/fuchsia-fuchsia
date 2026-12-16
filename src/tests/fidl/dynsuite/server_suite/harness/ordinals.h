@@ -21,7 +21,20 @@ because the harness is designed to never use the bindings-under-test.
 */
 
 // Target ordinals
+const uint64_t kOrdinal_ClosedTarget_OnEventNoPayload = 6037591167107935426lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventStructPayload = 6739182781945406056lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventTablePayload = 5220060165837851280lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventUnionPayload = 4735157778066891200lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventTransferableSignalableEvent = 2742764047203170037lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventByteVector = 5524366114968205968lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventHandleVector = 8466321686802183651lu;
 const uint64_t kOrdinal_ClosedTarget_OneWayNoPayload = 462698674125537694lu;
+const uint64_t kOrdinal_ClosedTarget_OneWayStructPayload = 6256773686931404391lu;
+const uint64_t kOrdinal_ClosedTarget_OneWayTablePayload = 216575122587286165lu;
+const uint64_t kOrdinal_ClosedTarget_OneWayUnionPayload = 8680742788408812104lu;
+const uint64_t kOrdinal_ClosedTarget_OneWaySignalableEvent = 8484195316204810229lu;
+const uint64_t kOrdinal_ClosedTarget_OneWayByteVector = 2481775038873399589lu;
+const uint64_t kOrdinal_ClosedTarget_OneWayHandleVector = 707250344717562676lu;
 const uint64_t kOrdinal_ClosedTarget_TwoWayNoPayload = 6618634609655918175lu;
 const uint64_t kOrdinal_ClosedTarget_TwoWayStructPayload = 3546419415198665872lu;
 const uint64_t kOrdinal_ClosedTarget_TwoWayTablePayload = 7142567342575659946lu;
@@ -30,10 +43,20 @@ const uint64_t kOrdinal_ClosedTarget_TwoWayResult = 806800322701855052lu;
 const uint64_t kOrdinal_ClosedTarget_GetHandleRights = 1195943399487699944lu;
 const uint64_t kOrdinal_ClosedTarget_GetSignalableEventRights = 475344252578913711lu;
 const uint64_t kOrdinal_ClosedTarget_EchoAsTransferableSignalableEvent = 6829189580925709472lu;
+const uint64_t kOrdinal_ClosedTarget_CreateEventWithoutTransferRight = 2471454501760960776lu;
 const uint64_t kOrdinal_ClosedTarget_ByteVectorSize = 1174084469162245669lu;
 const uint64_t kOrdinal_ClosedTarget_HandleVectorSize = 5483915628125979959lu;
 const uint64_t kOrdinal_ClosedTarget_CreateNByteVector = 2219580753158511713lu;
 const uint64_t kOrdinal_ClosedTarget_CreateNHandleVector = 2752855654734922045lu;
+const uint64_t kOrdinal_ClosedTarget_ByteAndHandleVectorSize = 1057443463954930997lu;
+const uint64_t kOrdinal_ClosedTarget_CreateNByteAndHandleVector = 2409869448187688803lu;
+const uint64_t kOrdinal_ClosedTarget_DeferredTwoWay = 346648046806144842lu;
+const uint64_t kOrdinal_ClosedTarget_OpenChild = 9126319891400025235lu;
+const uint64_t kOrdinal_ChildTarget_Echo = 3630667884251654193lu;
+const uint64_t kOrdinal_AjarTarget_StrictEvent = 2401183543630171037lu;
+const uint64_t kOrdinal_AjarTarget_FlexibleEvent = 4726429902807568761lu;
+const uint64_t kOrdinal_AjarTarget_StrictOneWay = 800111156998830058lu;
+const uint64_t kOrdinal_AjarTarget_StrictTwoWay = 9200155339418959789lu;
 const uint64_t kOrdinal_OpenTarget_StrictEvent = 538454334407181957lu;
 const uint64_t kOrdinal_OpenTarget_FlexibleEvent = 4889200613481231166lu;
 const uint64_t kOrdinal_OpenTarget_StrictOneWay = 2656433164255935131lu;

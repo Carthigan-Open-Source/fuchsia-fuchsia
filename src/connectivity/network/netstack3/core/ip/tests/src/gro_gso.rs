@@ -4,12 +4,13 @@
 
 //! Property tests for the GRO → GSO round trip.
 //!
-//! GRO (device layer) coalesces received TCP segments into frames that exceed
-//! the MTU, and GSO (IP layer) splits them back up on egress using the
-//! [`netstack3_base::GsoInfo`] GRO attached. The property under test is that any sequence of
-//! TCP-over-IP packets fed through GRO and then GSO comes out byte-for-byte
-//! identical, in order, within each GRO flow. GRO may legitimately reorder
-//! packets *across* GRO flows, so the comparison is per GRO flow.
+//! GRO (device layer) coalesces received TCP segments and UDP datagrams into
+//! frames that exceed the MTU, and GSO (IP layer) splits them back up on egress
+//! using the [`netstack3_base::GsoInfo`] GRO attached. The property under test
+//! is that any sequence of TCP/UDP-over-IP packets fed through GRO and then GSO
+//! comes out byte-for-byte identical, in order, within each GRO flow. GRO may
+//! legitimately reorder packets *across* GRO flows, so the comparison is per
+//! GRO flow.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -27,7 +28,9 @@ use netstack3_device::{
 };
 use netstack3_ip::GsoIpExt;
 use netstack3_ip::testutil::segment_packet_bytes;
-use packet::{Buf, EitherSerializer, NestableSerializer, ParsablePacket as _, Serializer};
+use packet::{
+    Buf, EitherSerializer, NestableSerializer, ParsablePacket as _, ReusableBuffer, Serializer,
+};
 use packet_formats::ip::{DscpAndEcn, FragmentOffset, IpProto};
 use packet_formats::ipv4::options::Ipv4Option;
 use packet_formats::ipv4::{
@@ -44,9 +47,11 @@ use packet_formats::tcp::options::{TcpOptionsBuilder, TcpSackBlock, TimestampOpt
 use packet_formats::tcp::{
     MAX_HDR_LEN as MAX_TCP_HDR_LEN, TcpSegmentBuilder, TcpSegmentBuilderWithOptions,
 };
+use packet_formats::udp::{HEADER_BYTES as UDP_HDR_LEN, UdpPacketBuilder};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError};
 use proptest_support::failed_seeds_no_std;
+use test_case::test_case;
 
 /// A pure IP GRO target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +145,7 @@ impl ExtHdrs {
     }
 }
 
-/// The per-flow header fields that segments of a flow share by default.
+/// The per-flow header fields that packets of a flow share by default.
 ///
 /// Aside from [`IpFlowSpec::V6`]'s `flowlabel` and extension headers (which,
 /// together with the connection tuple, form GRO's flow identity), these are
@@ -154,7 +159,26 @@ struct FlowSpec {
     ttl: u8,
     dscp_and_ecn: DscpAndEcn,
     ip: IpFlowSpec,
-    tcp: TcpFlowSpec,
+    transport: TransportFlowSpec,
+}
+
+/// Which transport protocol(s) to include in a generated [`Scenario`].
+#[derive(Clone, Copy, Debug)]
+enum TransportMode {
+    Tcp,
+    Udp,
+    Mixed,
+}
+
+/// The transport-layer baseline fields of a [`FlowSpec`].
+#[derive(Clone, Debug)]
+enum TransportFlowSpec {
+    Tcp(TcpFlowSpec),
+    Udp {
+        /// IPv4 only: whether this flow's datagrams carry a UDP checksum by
+        /// default.
+        checksummed: bool,
+    },
 }
 
 /// The IP version-specific header fields of a [`FlowSpec`].
@@ -168,7 +192,7 @@ enum IpFlowSpec {
     V6 {
         /// Part of GRO's flow identity.
         flowlabel: u32,
-        /// The extension headers the flow's segments carry (part of GRO's flow
+        /// The extension headers the flow's packets carry (part of GRO's flow
         /// identity).
         ext_hdrs: ExtHdrs,
     },
@@ -185,7 +209,7 @@ struct TcpFlowSpec {
     sack: bool,
 }
 
-/// The payload length of a segment relative to its flow's `gso_size`.
+/// The payload length of a packet relative to its flow's `gso_size`.
 #[derive(Clone, Copy, Debug)]
 enum PayloadLen {
     /// Exactly `gso_size`: mergeable and keeps the flow open.
@@ -193,17 +217,19 @@ enum PayloadLen {
     /// `1..gso_size`: mergeable and terminates the flow. Same as `Full` when
     /// `gso_size` is 1.
     Short(u16),
-    /// A pure ACK: never merged.
+    /// An empty payload (e.g. a pure TCP ACK or empty UDP datagram): never
+    /// merged.
     Empty,
     /// More than `gso_size`: can't be merged into an open flow.
     Oversized(u16),
 }
 
-/// One segment of a batch, described relative to its flow's baseline.
+/// One packet of a batch, described relative to its flow's baseline.
 #[derive(Clone, Debug)]
-struct SegmentSpec {
+struct PacketSpec {
     flow: usize,
     payload_len: PayloadLen,
+    /// TCP only.
     tcp_flags: TcpFlags,
     perturbations: Perturbations,
     /// Whether GRO is handed the buffer as contiguous; otherwise it has to
@@ -211,7 +237,7 @@ struct SegmentSpec {
     contiguous: bool,
 }
 
-/// The TCP flags of a [`SegmentSpec`].
+/// The TCP flags of a [`PacketSpec`].
 #[derive(Clone, Copy, Debug)]
 struct TcpFlags {
     psh: bool,
@@ -221,25 +247,25 @@ struct TcpFlags {
     urg: bool,
 }
 
-/// Deviations of a [`SegmentSpec`] from its flow's baseline.
+/// Deviations of a [`PacketSpec`] from its flow's baseline.
 ///
 /// Most fields break one of GRO's merge conditions without changing the flow's
 /// identity, so that both "merge" and "flush" paths are explored. `ext_hdr` and
-/// `ipv4_options` may move the segment out of the flow's active GRO slot
+/// `ipv4_options` may move the packet out of the flow's active GRO slot
 /// (either to another flow or to immediate pass-through).
 #[derive(Clone, Copy, Debug)]
 struct Perturbations {
-    /// Increment the TCP ACK number by 1, breaking merging while staying in the
-    /// same GRO flow.
-    bump_ack: bool,
     /// Increment the IP TTL / Hop Limit by 1, breaking merging while staying in
     /// the same GRO flow.
     bump_ttl: bool,
-    /// Increment the TCP Timestamp option's TSval by 1 (when present), breaking
-    /// merging while staying in the same GRO flow.
+    /// TCP only: increment the TCP ACK number by 1, breaking merging while
+    /// staying in the same GRO flow.
+    bump_ack: bool,
+    /// TCP only: increment the TCP Timestamp option's TSval by 1 (when
+    /// present), breaking merging while staying in the same GRO flow.
     bump_timestamp: bool,
-    /// Advance the TCP sequence number by 1 byte before serializing, creating a
-    /// sequence gap that prevents merging into an open GRO segment.
+    /// TCP only: advance the TCP sequence number by 1 byte before serializing,
+    /// creating a sequence gap that prevents merging into an open GRO flow.
     seq_gap: bool,
     /// IPv4 only: advance the IPv4 ID out of sequence so it breaks merging for
     /// both [`Ipv4IdMode::Fixed`] and [`Ipv4IdMode::Incrementing`].
@@ -251,16 +277,20 @@ struct Perturbations {
     /// different GRO flow (or making it ineligible for GRO if it includes a
     /// Fragment header).
     ext_hdr: Option<ExtHdrs>,
+    /// IPv4 UDP only: flip whether the datagram carries a UDP checksum relative
+    /// to its flow's baseline, breaking merging while staying in the same GRO
+    /// flow.
+    flip_checksummed: bool,
 }
 
 /// A generated input sequence for [`gro_then_gso_is_identity`].
 #[derive(Clone, Debug)]
 struct Scenario {
-    /// Distinct connections/flows referenced by index from [`SegmentSpec::flow`].
+    /// Distinct connections/flows referenced by index from [`PacketSpec::flow`].
     flows: Vec<FlowSpec>,
     /// Receive batches passed sequentially to [`GroBufferStorage::coalesce`].
-    /// Each batch can interleave segments from any flow in `flows`.
-    batches: Vec<Vec<SegmentSpec>>,
+    /// Each batch can interleave packets from any flow in `flows`.
+    batches: Vec<Vec<PacketSpec>>,
 }
 
 /// Generates an IPv6 extension header chain: none half of the time, otherwise
@@ -274,25 +304,36 @@ fn ext_hdrs() -> impl Strategy<Value = ExtHdrs> {
 }
 
 prop_compose! {
-    fn flow_spec(ip_version: IpVersion)(
+    fn flow_spec(ip_version: IpVersion, transport_mode: TransportMode)(
         gso_size in prop_oneof![
-            // Typical segment sizes.
+            // Typical payload sizes.
             8 => 1u16..=1500,
-            // Jumbo-ish sizes, so a handful of segments reach GRO's maximum
+            // Jumbo-ish sizes, so a handful of packets reach GRO's maximum
             // frame length.
             2 => 1500u16..=9000,
         ],
         ttl in any::<u8>(),
         (dscp, ecn) in (0u8..=63, 0u8..=3),
         ip in ip_flow_spec(ip_version),
-        tcp in tcp_flow_spec(),
+        transport in transport_flow_spec(transport_mode),
     ) -> FlowSpec {
         FlowSpec {
             gso_size: NonZeroU16::new(gso_size).unwrap(),
             ttl,
             dscp_and_ecn: DscpAndEcn::new(dscp, ecn),
             ip,
-            tcp,
+            transport,
+        }
+    }
+}
+
+fn transport_flow_spec(transport_mode: TransportMode) -> BoxedStrategy<TransportFlowSpec> {
+    let udp = any::<bool>().prop_map(|checksummed| TransportFlowSpec::Udp { checksummed });
+    match transport_mode {
+        TransportMode::Tcp => tcp_flow_spec().prop_map(TransportFlowSpec::Tcp).boxed(),
+        TransportMode::Udp => udp.boxed(),
+        TransportMode::Mixed => {
+            prop_oneof![tcp_flow_spec().prop_map(TransportFlowSpec::Tcp), udp].boxed()
         }
     }
 }
@@ -335,10 +376,10 @@ prop_compose! {
     }
 }
 
-/// How segments in a batch are distributed across flows.
+/// How packets in a batch are distributed across flows.
 #[derive(Clone, Copy, Debug)]
 enum FlowDistribution {
-    /// Biased towards the first flow so that long runs of mergeable segments
+    /// Biased towards the first flow so that long runs of mergeable packets
     /// are common; the remaining flows exercise interleaving.
     HotFlow,
     /// Spread uniformly across all flows so that, with enough flows, GRO's
@@ -346,11 +387,11 @@ enum FlowDistribution {
     Uniform,
 }
 
-/// Generates a segment belonging to one of `num_flows` flows.
-fn segment_spec(
+/// Generates a packet belonging to one of `num_flows` flows.
+fn packet_spec(
     num_flows: usize,
     flow_distribution: FlowDistribution,
-) -> impl Strategy<Value = SegmentSpec> {
+) -> impl Strategy<Value = PacketSpec> {
     let flow = match flow_distribution {
         FlowDistribution::HotFlow => prop_oneof![3 => Just(0usize), 1 => 0..num_flows].boxed(),
         FlowDistribution::Uniform => (0..num_flows).boxed(),
@@ -362,7 +403,7 @@ fn segment_spec(
         1 => any::<u16>().prop_map(PayloadLen::Oversized),
     ];
     (flow, payload_len, tcp_flags(), perturbations(), any::<bool>()).prop_map(
-        |(flow, payload_len, tcp_flags, perturbations, contiguous)| SegmentSpec {
+        |(flow, payload_len, tcp_flags, perturbations, contiguous)| PacketSpec {
             flow,
             payload_len,
             tcp_flags,
@@ -373,7 +414,7 @@ fn segment_spec(
 }
 
 /// Probability of each individually rare perturbation; they are rare so that
-/// most segments actually merge.
+/// most packets actually merge.
 const RARE: f64 = 0.02;
 
 fn rare() -> impl Strategy<Value = bool> {
@@ -401,6 +442,7 @@ prop_compose! {
         ipv4_options in rare(),
         perturb_ext_hdr in rare(),
         alt_ext_hdr in ext_hdrs(),
+        flip_checksummed in rare(),
     ) -> Perturbations {
         Perturbations {
             bump_ack,
@@ -410,6 +452,7 @@ prop_compose! {
             id_gap,
             ipv4_options,
             ext_hdr: perturb_ext_hdr.then_some(alt_ext_hdr),
+            flip_checksummed,
         }
     }
 }
@@ -423,9 +466,12 @@ const MAX_FLOWS: usize = GRO_MAX_ACTIVE_FLOWS + 4;
 const MAX_BATCHES: usize = 3;
 /// Large enough that a batch spread uniformly across more flows than GRO's
 /// flow cache holds typically has enough flows active at once to evict.
-const MAX_SEGMENTS_PER_BATCH: usize = 64;
+const MAX_PACKETS_PER_BATCH: usize = 64;
 
-fn scenario(ip_version: IpVersion) -> impl Strategy<Value = Scenario> {
+fn scenario(
+    ip_version: IpVersion,
+    transport_mode: TransportMode,
+) -> impl Strategy<Value = Scenario> {
     prop_oneof![Just(FlowDistribution::HotFlow), Just(FlowDistribution::Uniform)]
         .prop_flat_map(move |flow_distribution| {
             // `FlowDistribution::Uniform` exists to fill GRO's flow cache,
@@ -435,13 +481,16 @@ fn scenario(ip_version: IpVersion) -> impl Strategy<Value = Scenario> {
                 FlowDistribution::HotFlow => 1..=MAX_FLOWS,
                 FlowDistribution::Uniform => GRO_MAX_ACTIVE_FLOWS..=MAX_FLOWS,
             };
-            (Just(flow_distribution), prop::collection::vec(flow_spec(ip_version), num_flows))
+            (
+                Just(flow_distribution),
+                prop::collection::vec(flow_spec(ip_version, transport_mode), num_flows),
+            )
         })
         .prop_flat_map(|(flow_distribution, flows)| {
             let batches = prop::collection::vec(
                 prop::collection::vec(
-                    segment_spec(flows.len(), flow_distribution),
-                    1..=MAX_SEGMENTS_PER_BATCH,
+                    packet_spec(flows.len(), flow_distribution),
+                    1..=MAX_PACKETS_PER_BATCH,
                 ),
                 1..=MAX_BATCHES,
             );
@@ -450,7 +499,7 @@ fn scenario(ip_version: IpVersion) -> impl Strategy<Value = Scenario> {
         .prop_map(|(flows, batches)| Scenario { flows, batches })
 }
 
-/// Per-flow state that advances as the flow's segments are built.
+/// Per-flow state that advances as the flow's packets are built.
 struct FlowCursor {
     seq: u32,
     id: u16,
@@ -465,12 +514,11 @@ const DST_PORT: NonZeroU16 = NonZeroU16::new(80).unwrap();
 /// flow in GRO's output.
 const FIRST_SRC_PORT: u16 = 10_000;
 
-/// Serializes `segment` as a TCP-over-IP packet and advances `cursor`.
-fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec) -> Vec<u8> {
-    let FlowSpec { gso_size, ttl, dscp_and_ecn, ip: ip_spec, tcp } = flow;
-    let TcpFlowSpec { seq_start: _, ack, win, timestamp, sack } = tcp;
-    let SegmentSpec { flow: flow_index, payload_len, tcp_flags, perturbations, contiguous: _ } =
-        segment;
+/// Serializes `packet` as a TCP- or UDP-over-IP packet and advances `cursor`.
+fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, packet: &PacketSpec) -> Vec<u8> {
+    let FlowSpec { gso_size, ttl, dscp_and_ecn, ip: ip_spec, transport } = flow;
+    let PacketSpec { flow: flow_index, payload_len, tcp_flags, perturbations, contiguous: _ } =
+        packet;
     let TcpFlags { psh, fin, urg } = *tcp_flags;
     let Perturbations {
         bump_ack,
@@ -480,6 +528,7 @@ fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec)
         id_gap,
         ipv4_options,
         ext_hdr: ext_hdr_override,
+        flip_checksummed,
     } = perturbations;
 
     let ip_spec = match *ip_spec {
@@ -489,6 +538,10 @@ fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec)
         }
     };
     let gso_size = gso_size.get();
+    let max_transport_hdr_len = match transport {
+        TransportFlowSpec::Tcp(_) => MAX_TCP_HDR_LEN,
+        TransportFlowSpec::Udp { .. } => UDP_HDR_LEN,
+    };
     let payload_len = match *payload_len {
         PayloadLen::Full => gso_size,
         // `1..gso_size` is empty when `gso_size == 1`; fall back to `Full`.
@@ -503,16 +556,17 @@ fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec)
         PayloadLen::Oversized(n) => {
             // Bounds oversized payloads so that the IP length field (IPv4
             // total length, which includes the IPv4 header, or IPv6 payload
-            // length, which includes extension headers) fits in `u16` even
-            // with a maximal TCP header.
+            // length, which includes extension headers) fits in `u16`.
             const IPV4_ROUTER_ALERT_LEN: usize = 4;
             let non_payload_len = match ip_spec {
                 IpFlowSpec::V4 { .. } => {
                     IPV4_HDR_LEN
                         + if *ipv4_options { IPV4_ROUTER_ALERT_LEN } else { 0 }
-                        + MAX_TCP_HDR_LEN
+                        + max_transport_hdr_len
                 }
-                IpFlowSpec::V6 { ext_hdrs, .. } => ext_hdrs.serialized_len() + MAX_TCP_HDR_LEN,
+                IpFlowSpec::V6 { ext_hdrs, .. } => {
+                    ext_hdrs.serialized_len() + max_transport_hdr_len
+                }
             };
             let max_payload_len = u16::try_from(usize::from(u16::MAX) - non_payload_len).unwrap();
             gso_size.saturating_add(n).saturating_add(1).min(max_payload_len)
@@ -524,7 +578,7 @@ fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec)
     }
     if *id_gap {
         // Must advance by at least 2 so an `Ipv4IdMode::Fixed` flow doesn't
-        // mistake the second segment for `Ipv4IdMode::Incrementing`.
+        // mistake the second packet for `Ipv4IdMode::Incrementing`.
         cursor.id = cursor.id.wrapping_add(7);
     }
     let seq = cursor.seq;
@@ -541,58 +595,110 @@ fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec)
         .collect();
 
     let src_port = NonZeroU16::new(FIRST_SRC_PORT + u16::try_from(*flow_index).unwrap()).unwrap();
-    let ack = ack.wrapping_add(u32::from(*bump_ack));
-    let win = *win;
     let ttl = ttl.wrapping_add(u8::from(*bump_ttl));
     let dscp_and_ecn = *dscp_and_ecn;
-    let timestamp = timestamp.map(|ts_val| {
-        TimestampOption::new(ts_val.wrapping_add(u32::from(*bump_timestamp)), ts_val)
-    });
-    // Option bytes must be identical across a flow's segments to merge.
-    let sack_blocks = [TcpSackBlock::new(ack.wrapping_add(10), ack.wrapping_add(20))];
-    let options = TcpOptionsBuilder {
-        timestamp,
-        sack_blocks: sack.then_some(&sack_blocks[..]),
-        ..Default::default()
+    let ip_proto = match transport {
+        TransportFlowSpec::Tcp(_) => IpProto::Tcp,
+        TransportFlowSpec::Udp { .. } => IpProto::Udp,
     };
-    macro_rules! serialize {
-        ($src_ip:expr, $dst_ip:expr, $s:ident => $wrap:expr) => {{
+
+    fn serialize_outer<S: Serializer<NetworkSerializationContext, Buffer: ReusableBuffer>>(
+        s: S,
+    ) -> Vec<u8> {
+        s.serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .map_err(|(err, _serializer)| err)
+            .expect("serialize packet")
+            .unwrap_b()
+            .into_inner()
+    }
+
+    fn serialize_v4<S>(ip: Ipv4PacketBuilder, ipv4_options: bool, inner: S) -> Vec<u8>
+    where
+        S: NestableSerializer + Serializer<NetworkSerializationContext, Buffer: ReusableBuffer>,
+    {
+        if ipv4_options {
+            let ip = Ipv4PacketBuilderWithOptions::new(ip, [Ipv4Option::RouterAlert { data: 0 }])
+                .expect("create IPv4 options builder");
+            serialize_outer(inner.wrap_in(ip))
+        } else {
+            serialize_outer(inner.wrap_in(ip))
+        }
+    }
+
+    fn serialize_v6<S>(ip: Ipv6PacketBuilder, ext_hdrs: ExtHdrs, inner: S) -> Vec<u8>
+    where
+        S: NestableSerializer + Serializer<NetworkSerializationContext, Buffer: ReusableBuffer>,
+    {
+        serialize_outer(ext_hdrs.wrap_in(ip, inner))
+    }
+
+    macro_rules! serialize_tcp {
+        ($src_ip:expr, $dst_ip:expr, $tcp_spec:expr, $serialize_ip:expr) => {{
+            let TcpFlowSpec { seq_start: _, ack, win, timestamp, sack } = $tcp_spec;
+            let ack = ack.wrapping_add(u32::from(*bump_ack));
+            let timestamp = timestamp.map(|ts_val| {
+                TimestampOption::new(ts_val.wrapping_add(u32::from(*bump_timestamp)), ts_val)
+            });
+            // Option bytes must be identical across a flow's segments to merge.
+            let sack_blocks = [TcpSackBlock::new(ack.wrapping_add(10), ack.wrapping_add(20))];
+            let options = TcpOptionsBuilder {
+                timestamp,
+                sack_blocks: sack.then_some(&sack_blocks[..]),
+                ..Default::default()
+            };
             let mut tcp =
-                TcpSegmentBuilder::new($src_ip, $dst_ip, src_port, DST_PORT, seq, Some(ack), win);
+                TcpSegmentBuilder::new($src_ip, $dst_ip, src_port, DST_PORT, seq, Some(ack), *win);
             tcp.psh(psh);
             tcp.fin(fin);
             tcp.urg(urg);
             let tcp = TcpSegmentBuilderWithOptions::new(tcp, options).expect("options fit");
-            let $s = Buf::new(&mut payload[..], ..).wrap_in(tcp);
-            $wrap
-                .serialize_vec_outer(&mut NetworkSerializationContext::default())
-                .map_err(|(err, _serializer)| err)
-                .expect("serialize packet")
-                .unwrap_b()
-                .into_inner()
+            ($serialize_ip)(Buf::new(&mut payload[..], ..).wrap_in(tcp))
         }};
     }
 
     match ip_spec {
         IpFlowSpec::V4 { df, id_start: _, id_mode: _ } => {
-            let mut ip = Ipv4PacketBuilder::new(SRC_IP_V4, DST_IP_V4, ttl, IpProto::Tcp.into());
+            let mut ip = Ipv4PacketBuilder::new(SRC_IP_V4, DST_IP_V4, ttl, ip_proto.into());
             ip.dscp_and_ecn(dscp_and_ecn);
             ip.df_flag(df);
             ip.id(id);
-            if *ipv4_options {
-                let ip =
-                    Ipv4PacketBuilderWithOptions::new(ip, [Ipv4Option::RouterAlert { data: 0 }])
-                        .expect("create IPv4 options builder");
-                serialize!(SRC_IP_V4, DST_IP_V4, s => s.wrap_in(ip))
-            } else {
-                serialize!(SRC_IP_V4, DST_IP_V4, s => s.wrap_in(ip))
+            match transport {
+                TransportFlowSpec::Tcp(tcp_spec) => serialize_tcp!(
+                    SRC_IP_V4,
+                    DST_IP_V4,
+                    tcp_spec,
+                    |s| serialize_v4(ip, *ipv4_options, s)
+                ),
+                TransportFlowSpec::Udp { checksummed } => {
+                    let udp = if *checksummed ^ *flip_checksummed {
+                        UdpPacketBuilder::new(SRC_IP_V4, DST_IP_V4, Some(src_port), DST_PORT)
+                    } else {
+                        UdpPacketBuilder::new_unchecksummed(
+                            SRC_IP_V4,
+                            DST_IP_V4,
+                            Some(src_port),
+                            DST_PORT,
+                        )
+                    };
+                    serialize_v4(ip, *ipv4_options, Buf::new(&mut payload[..], ..).wrap_in(udp))
+                }
             }
         }
         IpFlowSpec::V6 { flowlabel, ext_hdrs } => {
-            let mut ip = Ipv6PacketBuilder::new(SRC_IP_V6, DST_IP_V6, ttl, IpProto::Tcp.into());
+            let mut ip = Ipv6PacketBuilder::new(SRC_IP_V6, DST_IP_V6, ttl, ip_proto.into());
             ip.dscp_and_ecn(dscp_and_ecn);
             ip.flowlabel(flowlabel);
-            serialize!(SRC_IP_V6, DST_IP_V6, s => ext_hdrs.wrap_in(ip, s))
+            match transport {
+                TransportFlowSpec::Tcp(tcp_spec) => {
+                    serialize_tcp!(SRC_IP_V6, DST_IP_V6, tcp_spec, |s| serialize_v6(
+                        ip, ext_hdrs, s
+                    ))
+                }
+                TransportFlowSpec::Udp { checksummed: _ } => {
+                    let udp = UdpPacketBuilder::new(SRC_IP_V6, DST_IP_V6, Some(src_port), DST_PORT);
+                    serialize_v6(ip, ext_hdrs, Buf::new(&mut payload[..], ..).wrap_in(udp))
+                }
+            }
         }
     }
 }
@@ -600,7 +706,7 @@ fn build_packet(flow: &FlowSpec, cursor: &mut FlowCursor, segment: &SegmentSpec)
 /// Identifies the GRO flow a packet belongs to, i.e. a sequence of packets
 /// whose relative order GRO must preserve.
 ///
-/// All of a flow's segments share the same header fields that make up GRO's
+/// All of a flow's packets share the same header fields that make up GRO's
 /// flow identity, except for IPv4 options and IPv6 extension headers, which
 /// [`Perturbations::ipv4_options`] and [`Perturbations::ext_hdr`] may
 /// change. GRO treats packets with different extension headers as separate
@@ -618,43 +724,49 @@ struct GroFlowKey {
 impl GroFlowKey {
     fn new(ip_version: IpVersion, packet: &[u8]) -> Self {
         let mut view = packet;
-        let (ip_headers, tcp_offset) = match ip_version {
+        let (ip_headers, transport_offset) = match ip_version {
             IpVersion::V4 => {
                 let ip = Ipv4Packet::parse(&mut view, ()).expect("valid IPv4 packet");
-                let tcp_offset = ip.header_len();
-                (packet[IPV4_HDR_LEN..tcp_offset].to_vec(), tcp_offset)
+                let transport_offset = ip.header_len();
+                (packet[IPV4_HDR_LEN..transport_offset].to_vec(), transport_offset)
             }
             IpVersion::V6 => {
                 let ip = Ipv6Packet::parse(&mut view, ()).expect("valid IPv6 packet");
-                let tcp_offset = ip.header_len();
+                let transport_offset = ip.header_len();
                 let mut key = Vec::new();
-                if tcp_offset > IPV6_FIXED_HDR_LEN {
+                if transport_offset > IPV6_FIXED_HDR_LEN {
                     key.push(ip.next_header());
-                    key.extend_from_slice(&packet[IPV6_FIXED_HDR_LEN..tcp_offset]);
+                    key.extend_from_slice(&packet[IPV6_FIXED_HDR_LEN..transport_offset]);
                 }
-                (key, tcp_offset)
+                (key, transport_offset)
             }
         };
-        let src_port = u16::from_be_bytes([packet[tcp_offset], packet[tcp_offset + 1]]);
+        let src_port = u16::from_be_bytes([packet[transport_offset], packet[transport_offset + 1]]);
         Self { flow: usize::from(src_port - FIRST_SRC_PORT), ip_headers }
     }
 }
 
 #[ip_test(I)]
-fn gro_then_gso_is_identity<I: GsoIpExt>() {
+#[test_case(TransportMode::Tcp; "tcp")]
+#[test_case(TransportMode::Udp; "udp")]
+#[test_case(TransportMode::Mixed; "mixed")]
+fn gro_then_gso_is_identity<I: GsoIpExt>(transport_mode: TransportMode) {
     proptest!(
         Config {
             // Add all failed seeds here.
             failure_persistence: failed_seeds_no_std!(),
             ..Config::default()
         },
-        |(scenario in scenario(I::VERSION))| {
+        |(scenario in scenario(I::VERSION, transport_mode))| {
             let Scenario { flows, batches } = scenario;
 
             let mut cursors: Vec<_> = flows
                 .iter()
                 .map(|flow| FlowCursor {
-                    seq: flow.tcp.seq_start,
+                    seq: match &flow.transport {
+                        TransportFlowSpec::Tcp(tcp) => tcp.seq_start,
+                        TransportFlowSpec::Udp { .. } => 0,
+                    },
                     id: match flow.ip {
                         IpFlowSpec::V4 { id_start, .. } => id_start,
                         IpFlowSpec::V6 { .. } => 0,
@@ -670,15 +782,15 @@ fn gro_then_gso_is_identity<I: GsoIpExt>() {
 
                 let items: Vec<_> = batch
                     .iter()
-                    .map(|segment| {
+                    .map(|packet| {
                         let bytes =
-                            build_packet(&flows[segment.flow], &mut cursors[segment.flow], segment);
+                            build_packet(&flows[packet.flow], &mut cursors[packet.flow], packet);
                         expected
                             .entry(GroFlowKey::new(I::VERSION, &bytes))
                             .or_default()
                             .push(bytes.clone());
                         GroInputItem {
-                            buffer: TestBuffer { bytes, contiguous: segment.contiguous },
+                            buffer: TestBuffer { bytes, contiguous: packet.contiguous },
                             target: PureIpTarget(I::VERSION),
                             checksum_offload: ChecksumRxOffloading::Offloaded(None),
                         }
@@ -687,8 +799,7 @@ fn gro_then_gso_is_identity<I: GsoIpExt>() {
 
                 let mut gro = storage.coalesce(
                     items.into_iter(),
-                    // TODO(https://fxbug.dev/555942793): Run this test against UDP as well.
-                    GroTransportProtocolConfig { tcp: true, udp: false },
+                    GroTransportProtocolConfig { tcp: true, udp: true },
                     &counters,
                 );
                 while let Some(mut item) = gro.next() {

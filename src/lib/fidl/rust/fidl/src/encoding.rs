@@ -9,7 +9,9 @@
 pub use static_assertions::const_assert_eq;
 
 use crate::endpoints::ProtocolMarker;
-use crate::handle::{HandleDisposition, HandleInfo, HandleOp, NullableHandle, ObjectType, Rights};
+#[cfg(target_os = "fuchsia")]
+use crate::handle::{HandleDisposition, HandleInfo, HandleOp, NullableHandle};
+use crate::handle::{ObjectType, Rights};
 use crate::time::{Instant, Ticks, Timeline};
 use crate::{Error, MethodType, Result};
 use bitflags::bitflags;
@@ -302,189 +304,197 @@ pub trait Decode<T: TypeMarker, D>: 'static + Sized {
 // Resource Dialects
 ////////////////////////////////////////////////////////////////////////////////
 
-/// Box around an async channel. Needed to implement `ResourceDialect` for
-/// `DefaultFuchsiaResourceDialect` but not so useful for that case.
-#[derive(Debug)]
-pub struct FuchsiaProxyBox(crate::AsyncChannel);
+#[cfg(target_os = "fuchsia")]
+pub use fuchsia_dialect::*;
 
-impl FuchsiaProxyBox {
-    /// Future that returns when the channel is closed.
-    pub fn on_closed(&self) -> crate::OnSignalsRef<'_> {
-        self.0.on_closed()
-    }
+#[cfg(target_os = "fuchsia")]
+mod fuchsia_dialect {
+    use super::*;
 
-    /// See [`crate::AsyncChannel::read_etc`]
-    pub fn read_etc(
-        &self,
-        cx: &mut std::task::Context<'_>,
-        bytes: &mut Vec<u8>,
-        handles: &mut Vec<crate::HandleInfo>,
-    ) -> std::task::Poll<Result<(), crate::Status>> {
-        self.0.read_etc(cx, bytes, handles)
-    }
+    /// Box around an async channel. Needed to implement `ResourceDialect` for
+    /// `DefaultFuchsiaResourceDialect` but not so useful for that case.
+    #[derive(Debug)]
+    pub struct FuchsiaProxyBox(crate::AsyncChannel);
 
-    /// Signal peer
-    pub fn signal_peer(
-        &self,
-        clear: crate::Signals,
-        set: crate::Signals,
-    ) -> Result<(), zx_status::Status> {
-        use crate::Peered;
-        self.0.as_ref().signal_peer(clear, set)
-    }
-}
-
-impl ProxyChannelBox<DefaultFuchsiaResourceDialect> for FuchsiaProxyBox {
-    fn write_etc(
-        &self,
-        bytes: &[u8],
-        handles: &mut [HandleDisposition<'static>],
-    ) -> Result<(), Option<zx_status::Status>> {
-        self.0
-            .write_etc(bytes, handles)
-            .map_err(|x| Some(x).filter(|x| *x != zx_status::Status::PEER_CLOSED))
-    }
-
-    fn recv_etc_from(
-        &self,
-        ctx: &mut std::task::Context<'_>,
-        buf: &mut crate::MessageBufEtc,
-    ) -> std::task::Poll<Result<(), Option<zx_status::Status>>> {
-        self.0
-            .recv_etc_from(ctx, buf)
-            .map_err(|x| Some(x).filter(|x| *x != zx_status::Status::PEER_CLOSED))
-    }
-
-    fn is_closed(&self) -> bool {
-        self.0.is_closed()
-    }
-
-    #[cfg(not(target_os = "fuchsia"))]
-    fn closed_reason(&self) -> Option<String> {
-        self.0.closed_reason()
-    }
-
-    fn unbox(self) -> <DefaultFuchsiaResourceDialect as ResourceDialect>::ProxyChannel {
-        self.0
-    }
-
-    fn as_channel(&self) -> &<DefaultFuchsiaResourceDialect as ResourceDialect>::ProxyChannel {
-        &self.0
-    }
-}
-
-/// The default [`ResourceDialect`]. Encodes everything into a channel
-/// MessageBuf for sending via channels between Fuchsia services.
-#[derive(Debug, Default, Copy, Clone)]
-pub struct DefaultFuchsiaResourceDialect;
-impl ResourceDialect for DefaultFuchsiaResourceDialect {
-    type Handle = NullableHandle;
-    type MessageBufEtc = crate::MessageBufEtc;
-    type ProxyChannel = crate::AsyncChannel;
-
-    #[inline]
-    fn with_tls_buf<R>(f: impl FnOnce(&mut TlsBuf<Self>) -> R) -> R {
-        thread_local!(static TLS_BUF: RefCell<TlsBuf<DefaultFuchsiaResourceDialect>> =
-            RefCell::new(TlsBuf::default()));
-        TLS_BUF.with(|buf| f(&mut buf.borrow_mut()))
-    }
-}
-
-impl MessageBufFor<DefaultFuchsiaResourceDialect> for crate::MessageBufEtc {
-    fn new() -> crate::MessageBufEtc {
-        let mut ret = crate::MessageBufEtc::new();
-        ret.ensure_capacity_bytes(MIN_BUF_BYTES_SIZE);
-        ret
-    }
-
-    fn shrink_bytes_to_fit(&mut self) {
-        self.shrink_bytes_to_fit();
-    }
-
-    fn split_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<HandleInfo>) {
-        self.split_mut()
-    }
-}
-
-impl ProxyChannelFor<DefaultFuchsiaResourceDialect> for crate::AsyncChannel {
-    type Boxed = FuchsiaProxyBox;
-    type Error = zx_status::Status;
-    type HandleDisposition = HandleDisposition<'static>;
-
-    fn boxed(self) -> FuchsiaProxyBox {
-        FuchsiaProxyBox(self)
-    }
-
-    fn write_etc(
-        &self,
-        bytes: &[u8],
-        handles: &mut [HandleDisposition<'static>],
-    ) -> Result<(), Option<zx_status::Status>> {
-        self.write_etc(bytes, handles)
-            .map_err(|x| Some(x).filter(|x| *x != zx_status::Status::PEER_CLOSED))
-    }
-}
-
-impl HandleDispositionFor<DefaultFuchsiaResourceDialect> for HandleDisposition<'static> {
-    fn from_handle(handle: NullableHandle, object_type: ObjectType, rights: Rights) -> Self {
-        HandleDisposition::new(HandleOp::Move(handle), object_type, rights, Ok(()))
-    }
-}
-
-impl HandleFor<DefaultFuchsiaResourceDialect> for NullableHandle {
-    type HandleInfo = HandleInfo;
-
-    fn invalid() -> Self {
-        NullableHandle::invalid()
-    }
-
-    fn is_invalid(&self) -> bool {
-        self.is_invalid()
-    }
-}
-
-impl HandleInfoFor<DefaultFuchsiaResourceDialect> for HandleInfo {
-    fn consume(
-        &mut self,
-        expected_object_type: ObjectType,
-        expected_rights: Rights,
-    ) -> Result<NullableHandle> {
-        let handle_info = std::mem::replace(
-            self,
-            HandleInfo::new(NullableHandle::invalid(), ObjectType::NONE, Rights::NONE),
-        );
-        let received_object_type = handle_info.object_type;
-        if expected_object_type != ObjectType::NONE
-            && received_object_type != ObjectType::NONE
-            && expected_object_type != received_object_type
-        {
-            return Err(Error::IncorrectHandleSubtype {
-                expected: expected_object_type,
-                received: received_object_type,
-            });
+    impl FuchsiaProxyBox {
+        /// Future that returns when the channel is closed.
+        pub fn on_closed(&self) -> crate::OnSignalsRef<'_> {
+            self.0.on_closed()
         }
 
-        let received_rights = handle_info.rights;
-        if expected_rights != Rights::SAME_RIGHTS
-            && received_rights != Rights::SAME_RIGHTS
-            && expected_rights != received_rights
-        {
-            if !received_rights.contains(expected_rights) {
-                return Err(Error::MissingExpectedHandleRights {
-                    missing_rights: expected_rights - received_rights,
+        /// See [`crate::AsyncChannel::read_etc`]
+        pub fn read_etc(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            bytes: &mut Vec<u8>,
+            handles: &mut Vec<crate::HandleInfo>,
+        ) -> std::task::Poll<Result<(), crate::Status>> {
+            self.0.read_etc(cx, bytes, handles)
+        }
+
+        /// Signal peer
+        pub fn signal_peer(
+            &self,
+            clear: crate::Signals,
+            set: crate::Signals,
+        ) -> Result<(), zx_status::Status> {
+            use crate::Peered;
+            self.0.as_ref().signal_peer(clear, set)
+        }
+    }
+
+    impl ProxyChannelBox<DefaultFuchsiaResourceDialect> for FuchsiaProxyBox {
+        fn write_etc(
+            &self,
+            bytes: &[u8],
+            handles: &mut [HandleDisposition<'static>],
+        ) -> Result<(), Option<zx_status::Status>> {
+            self.0
+                .write_etc(bytes, handles)
+                .map_err(|x| Some(x).filter(|x| *x != zx_status::Status::PEER_CLOSED))
+        }
+
+        fn recv_etc_from(
+            &self,
+            ctx: &mut std::task::Context<'_>,
+            buf: &mut crate::MessageBufEtc,
+        ) -> std::task::Poll<Result<(), Option<zx_status::Status>>> {
+            self.0
+                .recv_etc_from(ctx, buf)
+                .map_err(|x| Some(x).filter(|x| *x != zx_status::Status::PEER_CLOSED))
+        }
+
+        fn is_closed(&self) -> bool {
+            self.0.is_closed()
+        }
+
+        #[cfg(not(target_os = "fuchsia"))]
+        fn closed_reason(&self) -> Option<String> {
+            self.0.closed_reason()
+        }
+
+        fn unbox(self) -> <DefaultFuchsiaResourceDialect as ResourceDialect>::ProxyChannel {
+            self.0
+        }
+
+        fn as_channel(&self) -> &<DefaultFuchsiaResourceDialect as ResourceDialect>::ProxyChannel {
+            &self.0
+        }
+    }
+
+    /// The default [`ResourceDialect`]. Encodes everything into a channel
+    /// MessageBuf for sending via channels between Fuchsia services.
+    #[derive(Debug, Default, Copy, Clone)]
+    pub struct DefaultFuchsiaResourceDialect;
+    impl ResourceDialect for DefaultFuchsiaResourceDialect {
+        type Handle = NullableHandle;
+        type MessageBufEtc = crate::MessageBufEtc;
+        type ProxyChannel = crate::AsyncChannel;
+
+        #[inline]
+        fn with_tls_buf<R>(f: impl FnOnce(&mut TlsBuf<Self>) -> R) -> R {
+            thread_local!(static TLS_BUF: RefCell<TlsBuf<DefaultFuchsiaResourceDialect>> =
+                RefCell::new(TlsBuf::default()));
+            TLS_BUF.with(|buf| f(&mut buf.borrow_mut()))
+        }
+    }
+
+    impl MessageBufFor<DefaultFuchsiaResourceDialect> for crate::MessageBufEtc {
+        fn new() -> crate::MessageBufEtc {
+            let mut ret = crate::MessageBufEtc::new();
+            ret.ensure_capacity_bytes(MIN_BUF_BYTES_SIZE);
+            ret
+        }
+
+        fn shrink_bytes_to_fit(&mut self) {
+            self.shrink_bytes_to_fit();
+        }
+
+        fn split_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<HandleInfo>) {
+            self.split_mut()
+        }
+    }
+
+    impl ProxyChannelFor<DefaultFuchsiaResourceDialect> for crate::AsyncChannel {
+        type Boxed = FuchsiaProxyBox;
+        type Error = zx_status::Status;
+        type HandleDisposition = HandleDisposition<'static>;
+
+        fn boxed(self) -> FuchsiaProxyBox {
+            FuchsiaProxyBox(self)
+        }
+
+        fn write_etc(
+            &self,
+            bytes: &[u8],
+            handles: &mut [HandleDisposition<'static>],
+        ) -> Result<(), Option<zx_status::Status>> {
+            self.write_etc(bytes, handles)
+                .map_err(|x| Some(x).filter(|x| *x != zx_status::Status::PEER_CLOSED))
+        }
+    }
+
+    impl HandleDispositionFor<DefaultFuchsiaResourceDialect> for HandleDisposition<'static> {
+        fn from_handle(handle: NullableHandle, object_type: ObjectType, rights: Rights) -> Self {
+            HandleDisposition::new(HandleOp::Move(handle), object_type, rights, Ok(()))
+        }
+    }
+
+    impl HandleFor<DefaultFuchsiaResourceDialect> for NullableHandle {
+        type HandleInfo = HandleInfo;
+
+        fn invalid() -> Self {
+            NullableHandle::invalid()
+        }
+
+        fn is_invalid(&self) -> bool {
+            self.is_invalid()
+        }
+    }
+
+    impl HandleInfoFor<DefaultFuchsiaResourceDialect> for HandleInfo {
+        fn consume(
+            &mut self,
+            expected_object_type: ObjectType,
+            expected_rights: Rights,
+        ) -> Result<NullableHandle> {
+            let handle_info = std::mem::replace(
+                self,
+                HandleInfo::new(NullableHandle::invalid(), ObjectType::NONE, Rights::NONE),
+            );
+            let received_object_type = handle_info.object_type;
+            if expected_object_type != ObjectType::NONE
+                && received_object_type != ObjectType::NONE
+                && expected_object_type != received_object_type
+            {
+                return Err(Error::IncorrectHandleSubtype {
+                    expected: expected_object_type,
+                    received: received_object_type,
                 });
             }
-            return match handle_info.handle.replace_handle(expected_rights) {
-                Ok(r) => Ok(r),
-                Err(status) => Err(Error::HandleReplace(status)),
-            };
-        }
-        Ok(handle_info.handle)
-    }
 
-    #[inline(always)]
-    fn drop_in_place(&mut self) {
-        *self = HandleInfo::new(NullableHandle::invalid(), ObjectType::NONE, Rights::NONE);
+            let received_rights = handle_info.rights;
+            if expected_rights != Rights::SAME_RIGHTS
+                && received_rights != Rights::SAME_RIGHTS
+                && expected_rights != received_rights
+            {
+                if !received_rights.contains(expected_rights) {
+                    return Err(Error::MissingExpectedHandleRights {
+                        missing_rights: expected_rights - received_rights,
+                    });
+                }
+                return match handle_info.handle.replace_handle(expected_rights) {
+                    Ok(r) => Ok(r),
+                    Err(status) => Err(Error::HandleReplace(status)),
+                };
+            }
+            Ok(handle_info.handle)
+        }
+
+        #[inline(always)]
+        fn drop_in_place(&mut self) {
+            *self = HandleInfo::new(NullableHandle::invalid(), ObjectType::NONE, Rights::NONE);
+        }
     }
 }
 
@@ -624,6 +634,10 @@ impl HandleInfoFor<NoHandleResourceDialect> for NoHandles {
 /// A resource dialect which doesn't support handles at all.
 #[cfg(target_os = "fuchsia")]
 pub type NoHandleResourceDialect = DefaultFuchsiaResourceDialect;
+
+/// Default dialect when compiling for host (no handles).
+#[cfg(not(target_os = "fuchsia"))]
+pub type DefaultFuchsiaResourceDialect = NoHandleResourceDialect;
 
 ////////////////////////////////////////////////////////////////////////////////
 // Helper functions
@@ -2203,6 +2217,7 @@ fn check_string_length(actual_bytes: usize, max_bytes: usize) -> Result<()> {
 // Handles
 ////////////////////////////////////////////////////////////////////////////////
 
+#[cfg(target_os = "fuchsia")]
 impl<T: From<NullableHandle> + Into<NullableHandle>> EncodableAsHandle for T {
     type Dialect = DefaultFuchsiaResourceDialect;
 }
@@ -3630,7 +3645,7 @@ pub fn with_tls_encoded<T: TypeMarker, D: ResourceDialect, Out>(
 // Tests
 ////////////////////////////////////////////////////////////////////////////////
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "fuchsia"))]
 mod test {
     use super::*;
     use crate::handle::convert_handle_dispositions_to_infos;

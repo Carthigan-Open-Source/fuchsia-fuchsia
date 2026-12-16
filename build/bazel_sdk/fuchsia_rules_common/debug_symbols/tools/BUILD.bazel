@@ -14,6 +14,14 @@ py_library(
     target_compatible_with = HOST_CONSTRAINTS,
 )
 
+py_library(
+    name = "elf_strip_lib",
+    srcs = ["elf_strip.py"],
+    imports = ["../.."],
+    target_compatible_with = HOST_CONSTRAINTS,
+    deps = [":pylib_elf_info"],
+)
+
 py_binary(
     name = "elf_strip",
     srcs = ["elf_strip.py"],

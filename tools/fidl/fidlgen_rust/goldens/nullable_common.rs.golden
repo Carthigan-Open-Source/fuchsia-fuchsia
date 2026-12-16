@@ -18,6 +18,14 @@ pub struct Int32Wrapper {
 
 impl fidl::Persistable for Int32Wrapper {}
 
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RecursiveNode {
+    pub value: i32,
+    pub next: Option<Box<RecursiveNode>>,
+}
+
+impl fidl::Persistable for RecursiveNode {}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(C)]
 pub struct SimpleProtocolAddRequest {
@@ -34,6 +42,22 @@ pub struct SimpleProtocolAddResponse {
 }
 
 impl fidl::Persistable for SimpleProtocolAddResponse {}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct StructWithNullableBoundedString {
+    pub bounded: Option<String>,
+    pub max_bounded: Option<String>,
+}
+
+impl fidl::Persistable for StructWithNullableBoundedString {}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct StructWithNullableBoundedVector {
+    pub bounded: Option<Vec<i32>>,
+    pub max_bounded: Option<Vec<i32>>,
+}
+
+impl fidl::Persistable for StructWithNullableBoundedVector {}
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StructWithNullableString {
@@ -62,6 +86,61 @@ pub struct StructWithNullableVector {
 }
 
 impl fidl::Persistable for StructWithNullableVector {}
+
+#[derive(Clone, Debug)]
+pub enum RecursiveUnion {
+    Value(i32),
+    Children(Vec<Option<Box<RecursiveUnion>>>),
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: u64,
+    },
+}
+
+/// Pattern that matches an unknown `RecursiveUnion` member.
+#[macro_export]
+macro_rules! RecursiveUnionUnknown {
+    () => {
+        _
+    };
+}
+
+// Custom PartialEq so that unknown variants are not equal to themselves.
+impl PartialEq for RecursiveUnion {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(x), Self::Value(y)) => *x == *y,
+            (Self::Children(x), Self::Children(y)) => *x == *y,
+            _ => false,
+        }
+    }
+}
+
+impl RecursiveUnion {
+    #[inline]
+    pub fn ordinal(&self) -> u64 {
+        match *self {
+            Self::Value(_) => 1,
+            Self::Children(_) => 2,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn unknown_variant_for_testing() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0 }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+impl fidl::Persistable for RecursiveUnion {}
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum SimpleUnion {
@@ -179,6 +258,115 @@ mod internal {
             unsafe {
                 std::ptr::copy_nonoverlapping(buf_ptr, self as *mut Self as *mut u8, 4);
             }
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for RecursiveNode {
+        type Borrowed<'a> = &'a Self;
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for RecursiveNode {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            8
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            16
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<RecursiveNode, D>
+        for &RecursiveNode
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<RecursiveNode>(offset);
+            // Delegate to tuple encoding.
+            fidl::encoding::Encode::<RecursiveNode, D>::encode(
+                (
+                    <i32 as fidl::encoding::ValueTypeMarker>::borrow(&self.value),
+                    <fidl::encoding::Boxed<RecursiveNode> as fidl::encoding::ValueTypeMarker>::borrow(&self.next),
+                ),
+                encoder, offset, _depth
+            )
+        }
+    }
+    unsafe impl<
+        D: fidl::encoding::ResourceDialect,
+        T0: fidl::encoding::Encode<i32, D>,
+        T1: fidl::encoding::Encode<fidl::encoding::Boxed<RecursiveNode>, D>,
+    > fidl::encoding::Encode<RecursiveNode, D> for (T0, T1)
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<RecursiveNode>(offset);
+            // Zero out padding regions. There's no need to apply masks
+            // because the unmasked parts will be overwritten by fields.
+            unsafe {
+                let ptr = encoder.buf.as_mut_ptr().add(offset).offset(0);
+                (ptr as *mut u64).write_unaligned(0);
+            }
+            // Write the fields.
+            self.0.encode(encoder, offset + 0, depth)?;
+            self.1.encode(encoder, offset + 8, depth)?;
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for RecursiveNode {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self {
+                value: fidl::new_empty!(i32, D),
+                next: fidl::new_empty!(fidl::encoding::Boxed<RecursiveNode>, D),
+            }
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            // Verify that padding bytes are zero.
+            let ptr = unsafe { decoder.buf.as_ptr().add(offset).offset(0) };
+            let padval = unsafe { (ptr as *const u64).read_unaligned() };
+            let mask = 0xffffffff00000000u64;
+            let maskedval = padval & mask;
+            if maskedval != 0 {
+                return Err(fidl::Error::NonZeroPadding {
+                    padding_start: offset + 0 + ((mask as u64).trailing_zeros() / 8) as usize,
+                });
+            }
+            fidl::decode!(i32, D, &mut self.value, decoder, offset + 0, _depth)?;
+            fidl::decode!(
+                fidl::encoding::Boxed<RecursiveNode>,
+                D,
+                &mut self.next,
+                decoder,
+                offset + 8,
+                _depth
+            )?;
             Ok(())
         }
     }
@@ -377,6 +565,230 @@ mod internal {
             unsafe {
                 std::ptr::copy_nonoverlapping(buf_ptr, self as *mut Self as *mut u8, 4);
             }
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for StructWithNullableBoundedString {
+        type Borrowed<'a> = &'a Self;
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for StructWithNullableBoundedString {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            8
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            32
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect>
+        fidl::encoding::Encode<StructWithNullableBoundedString, D>
+        for &StructWithNullableBoundedString
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<StructWithNullableBoundedString>(offset);
+            // Delegate to tuple encoding.
+            fidl::encoding::Encode::<StructWithNullableBoundedString, D>::encode(
+                (
+                    <fidl::encoding::Optional<fidl::encoding::BoundedString<16>> as fidl::encoding::ValueTypeMarker>::borrow(&self.bounded),
+                    <fidl::encoding::Optional<fidl::encoding::UnboundedString> as fidl::encoding::ValueTypeMarker>::borrow(&self.max_bounded),
+                ),
+                encoder, offset, _depth
+            )
+        }
+    }
+    unsafe impl<
+        D: fidl::encoding::ResourceDialect,
+        T0: fidl::encoding::Encode<fidl::encoding::Optional<fidl::encoding::BoundedString<16>>, D>,
+        T1: fidl::encoding::Encode<fidl::encoding::Optional<fidl::encoding::UnboundedString>, D>,
+    > fidl::encoding::Encode<StructWithNullableBoundedString, D> for (T0, T1)
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<StructWithNullableBoundedString>(offset);
+            // Zero out padding regions. There's no need to apply masks
+            // because the unmasked parts will be overwritten by fields.
+            // Write the fields.
+            self.0.encode(encoder, offset + 0, depth)?;
+            self.1.encode(encoder, offset + 16, depth)?;
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D>
+        for StructWithNullableBoundedString
+    {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self {
+                bounded: fidl::new_empty!(
+                    fidl::encoding::Optional<fidl::encoding::BoundedString<16>>,
+                    D
+                ),
+                max_bounded: fidl::new_empty!(
+                    fidl::encoding::Optional<fidl::encoding::UnboundedString>,
+                    D
+                ),
+            }
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            // Verify that padding bytes are zero.
+            fidl::decode!(
+                fidl::encoding::Optional<fidl::encoding::BoundedString<16>>,
+                D,
+                &mut self.bounded,
+                decoder,
+                offset + 0,
+                _depth
+            )?;
+            fidl::decode!(
+                fidl::encoding::Optional<fidl::encoding::UnboundedString>,
+                D,
+                &mut self.max_bounded,
+                decoder,
+                offset + 16,
+                _depth
+            )?;
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for StructWithNullableBoundedVector {
+        type Borrowed<'a> = &'a Self;
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for StructWithNullableBoundedVector {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            8
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            32
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect>
+        fidl::encoding::Encode<StructWithNullableBoundedVector, D>
+        for &StructWithNullableBoundedVector
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<StructWithNullableBoundedVector>(offset);
+            // Delegate to tuple encoding.
+            fidl::encoding::Encode::<StructWithNullableBoundedVector, D>::encode(
+                (
+                    <fidl::encoding::Optional<fidl::encoding::Vector<i32, 16>> as fidl::encoding::ValueTypeMarker>::borrow(&self.bounded),
+                    <fidl::encoding::Optional<fidl::encoding::UnboundedVector<i32>> as fidl::encoding::ValueTypeMarker>::borrow(&self.max_bounded),
+                ),
+                encoder, offset, _depth
+            )
+        }
+    }
+    unsafe impl<
+        D: fidl::encoding::ResourceDialect,
+        T0: fidl::encoding::Encode<fidl::encoding::Optional<fidl::encoding::Vector<i32, 16>>, D>,
+        T1: fidl::encoding::Encode<fidl::encoding::Optional<fidl::encoding::UnboundedVector<i32>>, D>,
+    > fidl::encoding::Encode<StructWithNullableBoundedVector, D> for (T0, T1)
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<StructWithNullableBoundedVector>(offset);
+            // Zero out padding regions. There's no need to apply masks
+            // because the unmasked parts will be overwritten by fields.
+            // Write the fields.
+            self.0.encode(encoder, offset + 0, depth)?;
+            self.1.encode(encoder, offset + 16, depth)?;
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D>
+        for StructWithNullableBoundedVector
+    {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self {
+                bounded: fidl::new_empty!(
+                    fidl::encoding::Optional<fidl::encoding::Vector<i32, 16>>,
+                    D
+                ),
+                max_bounded: fidl::new_empty!(
+                    fidl::encoding::Optional<fidl::encoding::UnboundedVector<i32>>,
+                    D
+                ),
+            }
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            // Verify that padding bytes are zero.
+            fidl::decode!(
+                fidl::encoding::Optional<fidl::encoding::Vector<i32, 16>>,
+                D,
+                &mut self.bounded,
+                decoder,
+                offset + 0,
+                _depth
+            )?;
+            fidl::decode!(
+                fidl::encoding::Optional<fidl::encoding::UnboundedVector<i32>>,
+                D,
+                &mut self.max_bounded,
+                decoder,
+                offset + 16,
+                _depth
+            )?;
             Ok(())
         }
     }
@@ -750,6 +1162,172 @@ mod internal {
                 offset + 0,
                 _depth
             )?;
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for RecursiveUnion {
+        type Borrowed<'a> = &'a Self;
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for RecursiveUnion {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            8
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            16
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<RecursiveUnion, D>
+        for &RecursiveUnion
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<RecursiveUnion>(offset);
+            encoder.write_num::<u64>(self.ordinal(), offset);
+            match self {
+                RecursiveUnion::Value(ref val) => fidl::encoding::encode_in_envelope::<i32, D>(
+                    <i32 as fidl::encoding::ValueTypeMarker>::borrow(val),
+                    encoder,
+                    offset + 8,
+                    _depth,
+                ),
+                RecursiveUnion::Children(ref val) => {
+                    fidl::encoding::encode_in_envelope::<
+                        fidl::encoding::UnboundedVector<
+                            fidl::encoding::OptionalUnion<RecursiveUnion>,
+                        >,
+                        D,
+                    >(
+                        <fidl::encoding::UnboundedVector<
+                            fidl::encoding::OptionalUnion<RecursiveUnion>,
+                        > as fidl::encoding::ValueTypeMarker>::borrow(val),
+                        encoder,
+                        offset + 8,
+                        _depth,
+                    )
+                }
+                RecursiveUnion::__SourceBreaking { .. } => Err(fidl::Error::UnknownUnionTag),
+            }
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for RecursiveUnion {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::__SourceBreaking { unknown_ordinal: 0 }
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            mut depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            #[allow(unused_variables)]
+            let next_out_of_line = decoder.next_out_of_line();
+            let handles_before = decoder.remaining_handles();
+            let (ordinal, inlined, num_bytes, num_handles) =
+                fidl::encoding::decode_union_inline_portion(decoder, offset)?;
+
+            let member_inline_size =
+                match ordinal {
+                    1 => <i32 as fidl::encoding::TypeMarker>::inline_size(decoder.context),
+                    2 => <fidl::encoding::UnboundedVector<
+                        fidl::encoding::OptionalUnion<RecursiveUnion>,
+                    > as fidl::encoding::TypeMarker>::inline_size(
+                        decoder.context
+                    ),
+                    0 => return Err(fidl::Error::UnknownUnionTag),
+                    _ => num_bytes as usize,
+                };
+
+            if inlined != (member_inline_size <= 4) {
+                return Err(fidl::Error::InvalidInlineBitInEnvelope);
+            }
+            let _inner_offset;
+            if inlined {
+                decoder.check_inline_envelope_padding(offset + 8, member_inline_size)?;
+                _inner_offset = offset + 8;
+            } else {
+                depth.increment()?;
+                _inner_offset = decoder.out_of_line_offset(member_inline_size)?;
+            }
+            match ordinal {
+                1 => {
+                    #[allow(irrefutable_let_patterns)]
+                    if let RecursiveUnion::Value(_) = self {
+                        // Do nothing, read the value into the object
+                    } else {
+                        // Initialize `self` to the right variant
+                        *self = RecursiveUnion::Value(fidl::new_empty!(i32, D));
+                    }
+                    #[allow(irrefutable_let_patterns)]
+                    if let RecursiveUnion::Value(ref mut val) = self {
+                        fidl::decode!(i32, D, val, decoder, _inner_offset, depth)?;
+                    } else {
+                        unreachable!()
+                    }
+                }
+                2 => {
+                    #[allow(irrefutable_let_patterns)]
+                    if let RecursiveUnion::Children(_) = self {
+                        // Do nothing, read the value into the object
+                    } else {
+                        // Initialize `self` to the right variant
+                        *self = RecursiveUnion::Children(fidl::new_empty!(
+                            fidl::encoding::UnboundedVector<
+                                fidl::encoding::OptionalUnion<RecursiveUnion>,
+                            >,
+                            D
+                        ));
+                    }
+                    #[allow(irrefutable_let_patterns)]
+                    if let RecursiveUnion::Children(ref mut val) = self {
+                        fidl::decode!(
+                            fidl::encoding::UnboundedVector<
+                                fidl::encoding::OptionalUnion<RecursiveUnion>,
+                            >,
+                            D,
+                            val,
+                            decoder,
+                            _inner_offset,
+                            depth
+                        )?;
+                    } else {
+                        unreachable!()
+                    }
+                }
+                #[allow(deprecated)]
+                ordinal => {
+                    for _ in 0..num_handles {
+                        decoder.drop_next_handle()?;
+                    }
+                    *self = RecursiveUnion::__SourceBreaking { unknown_ordinal: ordinal };
+                }
+            }
+            if !inlined && decoder.next_out_of_line() != next_out_of_line + (num_bytes as usize) {
+                return Err(fidl::Error::InvalidNumBytesInEnvelope);
+            }
+            if handles_before != decoder.remaining_handles() + (num_handles as usize) {
+                return Err(fidl::Error::InvalidNumHandlesInEnvelope);
+            }
             Ok(())
         }
     }

@@ -207,6 +207,8 @@ void ExampleUseOfErrorSyntax_CallWhichMayFail_Result::Decode(::fidl::Decoder* _d
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -444,6 +446,8 @@ void ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -683,6 +687,8 @@ void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Decode(::fidl::
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }

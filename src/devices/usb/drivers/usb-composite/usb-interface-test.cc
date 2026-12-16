@@ -10,10 +10,13 @@
 #include <lib/sync/completion.h>
 #include <lib/zx/time.h>
 
+#include <cstring>
 #include <queue>
+#include <string_view>
 #include <vector>
 
 #include <fbl/alloc_checker.h>
+#include <fbl/auto_lock.h>
 #include <zxtest/zxtest.h>
 
 #include "src/devices/usb/drivers/usb-composite/test-helper.h"
@@ -130,6 +133,11 @@ class UsbInterfaceTest : public zxtest::Test {
   }
 
   uint8_t last_interface_id() { return dut_->last_interface_id_.load(std::memory_order_acquire); }
+
+  void SetInterfaceDescriptors(fbl::Array<uint8_t> new_descriptors) {
+    fbl::AutoLock lock(composite_->lock());
+    dut_->descriptors_ = std::move(new_descriptors);
+  }
 
  protected:
   MockUsb usb_;
@@ -1131,6 +1139,13 @@ TEST_F(NoAssociationInterfaceTest, ClaimInterfaceTest) {
   EXPECT_BYTES_EQ(desc, &kTestInterface, sizeof(kTestInterface));
   EXPECT_BYTES_EQ(desc + sizeof(kTestInterface), &config_storage.intf1, kIntf1Len);
 
+  auto fidl_desc = fidl_client_->GetDescriptors();
+  ASSERT_TRUE(fidl_desc.is_ok());
+  ASSERT_EQ(fidl_desc->descriptors().size(), sizeof(kTestInterface) + kIntf1Len);
+  EXPECT_BYTES_EQ(fidl_desc->descriptors().data(), &kTestInterface, sizeof(kTestInterface));
+  EXPECT_BYTES_EQ(fidl_desc->descriptors().data() + sizeof(kTestInterface), &config_storage.intf1,
+                  kIntf1Len);
+
   // Switching alt setting on interface 0 still disables ep1/ep2 cleanly across reallocation.
   usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2, {}, false);
   usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_alt1, {}, true);
@@ -1156,6 +1171,154 @@ TEST_F(NoAssociationInterfaceTest, GetDescriptorsTest) {
   usb_client_.GetDescriptors(buffer, sizeof(kTestInterface), &actual);
   EXPECT_EQ(actual, sizeof(kTestInterface));
   EXPECT_BYTES_EQ(buffer, &kTestInterface, sizeof(kTestInterface));
+}
+
+TEST_F(NoAssociationInterfaceTest, FidlGetDescriptorsTest) {
+  InitTest();
+
+  auto res = fidl_client_->GetDescriptors();
+  ASSERT_TRUE(res.is_ok());
+  ASSERT_EQ(res->descriptors().size(), sizeof(kTestInterface));
+  EXPECT_BYTES_EQ(res->descriptors().data(), &kTestInterface, sizeof(kTestInterface));
+
+  // Exact kMaxDescriptorLen boundary succeeds.
+  {
+    constexpr size_t kMaxLen = fuchsia_hardware_usb::kMaxDescriptorLen;
+    std::vector<uint8_t> expected(kMaxLen);
+    fbl::AllocChecker ac;
+    auto* raw = new (&ac) uint8_t[kMaxLen];
+    ASSERT_TRUE(ac.check());
+    for (size_t i = 0; i < kMaxLen; ++i) {
+      expected[i] = static_cast<uint8_t>((i * 31u) & 0xffu);
+    }
+    memcpy(raw, expected.data(), kMaxLen);
+    SetInterfaceDescriptors(fbl::Array<uint8_t>(raw, kMaxLen));
+
+    auto max_res = fidl_client_->GetDescriptors();
+    ASSERT_TRUE(max_res.is_ok());
+    ASSERT_EQ(max_res->descriptors().size(), expected.size());
+    EXPECT_BYTES_EQ(max_res->descriptors().data(), expected.data(), expected.size());
+  }
+
+  // Exceeding kMaxDescriptorLen returns ZX_ERR_OUT_OF_RANGE.
+  {
+    constexpr size_t kOversizeLen = fuchsia_hardware_usb::kMaxDescriptorLen + 1;
+    fbl::AllocChecker ac;
+    auto* raw = new (&ac) uint8_t[kOversizeLen];
+    ASSERT_TRUE(ac.check());
+    memset(raw, 0, kOversizeLen);
+    SetInterfaceDescriptors(fbl::Array<uint8_t>(raw, kOversizeLen));
+
+    auto oversize_res = fidl_client_->GetDescriptors();
+    ASSERT_TRUE(oversize_res.is_error());
+    ASSERT_TRUE(oversize_res.error_value().is_domain_error());
+    EXPECT_EQ(oversize_res.error_value().domain_error(), ZX_ERR_OUT_OF_RANGE);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(usb_.VerifyAndClear());
+}
+
+TEST_F(NoAssociationInterfaceTest, FidlGetStringDescriptorTest) {
+  InitTest();
+
+  constexpr uint16_t kLangEn = 0x0409;
+  constexpr uint16_t kLangFr = 0x040c;
+  auto to_bytes = [](std::string_view s) {
+    return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(s.data()),
+                                reinterpret_cast<const uint8_t*>(s.data()) + s.size());
+  };
+
+  // Fallback language ID (actual_lang_id != requested lang_id) with multi-byte UTF-8.
+  usb_.ExpectGetStringDescriptor(ZX_OK, 2, kLangFr, kLangEn, to_bytes("Caf\xC3\xA9"));
+  {
+    auto res = fidl_client_->GetStringDescriptor({2, kLangFr});
+    ASSERT_TRUE(res.is_ok());
+    EXPECT_EQ(std::string_view(res->descriptor()), "Caf\xC3\xA9");
+    EXPECT_EQ(res->actual_lang_id(), kLangEn);
+  }
+
+  // desc_id == 0 is rejected without calling parent usb_.
+  {
+    auto res = fidl_client_->GetStringDescriptor({0, kLangEn});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Parent errors propagate unchanged.
+  usb_.ExpectGetStringDescriptor(ZX_ERR_IO_REFUSED, 1, kLangEn, 0, {});
+  {
+    auto res = fidl_client_->GetStringDescriptor({1, kLangEn});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_REFUSED);
+  }
+
+  // Post-removal calls fail with ZX_ERR_IO_NOT_PRESENT without calling parent usb_.
+  dut_->AsyncRemove();
+  {
+    auto res = fidl_client_->GetStringDescriptor({1, kLangEn});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(usb_.VerifyAndClear());
+}
+
+TEST_F(NoAssociationInterfaceTest, FidlGetCurrentFrameTest) {
+  InitTest();
+
+  constexpr uint64_t kFrame = 0x123456789abcULL;
+  usb_.ExpectGetCurrentFrame(kFrame);
+  auto res = fidl_client_->GetCurrentFrame();
+  ASSERT_TRUE(res.is_ok());
+  EXPECT_EQ(res->frame(), kFrame);
+
+  ASSERT_NO_FATAL_FAILURE(usb_.VerifyAndClear());
+}
+
+TEST_F(NoAssociationInterfaceTest, FidlGetMaxTransferSizeTest) {
+  InitTest();
+
+  constexpr uint8_t kOwnedAlt0In = kTestInterface.ep1.b_endpoint_address;   // 0x81
+  constexpr uint8_t kOwnedAlt0Out = kTestInterface.ep2.b_endpoint_address;  // 0x02
+
+  for (auto [ep_address, expected_size] :
+       {std::pair<uint8_t, uint64_t>{0x00, 64}, {kOwnedAlt0In, 4096}}) {
+    usb_.ExpectGetMaxTransferSize(expected_size, ep_address);
+    auto res = fidl_client_->GetMaxTransferSize({ep_address});
+    ASSERT_TRUE(res.is_ok(), "GetMaxTransferSize(0x%02x) failed", ep_address);
+    EXPECT_EQ(res->size(), expected_size);
+  }
+
+  // Parent returning 0 transfer capacity maps to ZX_ERR_IO_NOT_PRESENT.
+  usb_.ExpectGetMaxTransferSize(0, kOwnedAlt0Out);
+  {
+    auto res = fidl_client_->GetMaxTransferSize({kOwnedAlt0Out});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  // Foreign endpoint (0x82) is rejected without calling parent usb_.
+  {
+    auto res = fidl_client_->GetMaxTransferSize({0x82});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Post-removal call rejects owned endpoints without calling parent usb_.
+  dut_->AsyncRemove();
+  {
+    auto res = fidl_client_->GetMaxTransferSize({kOwnedAlt0In});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(usb_.VerifyAndClear());
 }
 
 TEST_F(NoAssociationInterfaceTest, GetAdditionalDescriptorsTest) {
@@ -1450,6 +1613,16 @@ TEST_F(AssociationInterfaceTest, AccessControlTest) {
   ASSERT_TRUE(res.is_error());
   ASSERT_TRUE(res.error_value().is_domain_error());
   EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(AssociationInterfaceTest, FidlGetDescriptorsTest) {
+  InitTest();
+
+  auto res = fidl_client_->GetDescriptors();
+  ASSERT_TRUE(res.is_ok());
+  ASSERT_EQ(res->descriptors().size(), sizeof(kTestInterfaceAssociation));
+  EXPECT_BYTES_EQ(res->descriptors().data(), &kTestInterfaceAssociation,
+                  sizeof(kTestInterfaceAssociation));
 }
 
 // Alternative Interface Association creation using Device Descriptor class/subclass/protocol.

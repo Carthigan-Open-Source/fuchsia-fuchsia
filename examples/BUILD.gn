@@ -53,7 +53,6 @@ if (is_fuchsia) {
     tests = [ "//examples/..." ]
     exclude_tests = [
       # Host tests, run by the :host_tests suite instead.
-      "//examples/fidl/rust/...",
       "//examples/fuzzers/cpp/...",
       "//examples/fuzzers/rust/...",
 
@@ -67,7 +66,6 @@ if (is_host) {
   # The Bazel host tests.
   bazel_test_suite("host_tests") {
     tests = [
-      "//examples/fidl/rust/...",
       "//examples/fuzzers/cpp/...",
       "//examples/fuzzers/rust/...",
     ]

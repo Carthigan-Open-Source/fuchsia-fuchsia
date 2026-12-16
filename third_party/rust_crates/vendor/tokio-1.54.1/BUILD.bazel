@@ -123,7 +123,7 @@ rust_library(
     deps = [
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
-        "//third_party/rust_crates/vendor/pin-project-lite-0.2.17:pin_project_lite",
+        "//third_party/rust_crates/vendor/pin-project-lite-0.2.19:pin_project_lite",
         "//third_party/rust_crates/vendor/socket2-0.6.5:socket2",
     ] + select({
         "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [

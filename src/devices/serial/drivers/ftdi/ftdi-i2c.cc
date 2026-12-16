@@ -4,29 +4,30 @@
 
 #include "ftdi-i2c.h"
 
-#include <fidl/fuchsia.hardware.ftdi/cpp/wire.h>
-#include <inttypes.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/device.h>
-#include <lib/ddk/driver.h>
-#include <stdlib.h>
-#include <unistd.h>
+#include <lib/async/cpp/task.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+#include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/defer.h>
+#include <lib/sync/completion.h>
+#include <zircon/assert.h>
+#include <zircon/status.h>
 
+#include <atomic>
+#include <cstring>
+#include <memory>
 #include <vector>
-
-#include "ftdi.h"
 
 namespace ftdi_mpsse {
 
 zx_status_t FtdiI2c::Enable() {
   zx_status_t status = mpsse_.Sync();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "ftdi_i2c: mpsse failed to sync %d", status);
+    fdf::error("ftdi_i2c: mpsse failed to sync: {}", zx_status_get_string(status));
     return status;
   }
   status = mpsse_.FlushGpio();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "ftdi_i2c: mpsse failed flush GPIO");
+    fdf::error("ftdi_i2c: mpsse failed flush GPIO: {}", zx_status_get_string(status));
     return status;
   }
 
@@ -50,91 +51,114 @@ zx_status_t FtdiI2c::Enable() {
   if (status != ZX_OK) {
     return status;
   }
-  status = mpsse_.Write(buffer.data(), buffer.size());
-
-  return ZX_OK;
+  return mpsse_.Write(buffer.data(), buffer.size());
 }
 
-zx_status_t FtdiI2c::Bind() {
-  {
-    fuchsia_hardware_i2cimpl::Service::InstanceHandler handler({
-        .device = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->get(),
-                                          fidl::kIgnoreBindingClosure),
-    });
-    auto result = outgoing_.AddService<fuchsia_hardware_i2cimpl::Service>(std::move(handler));
-    if (result.is_error()) {
-      zxlogf(ERROR, "AddService failed: %s", result.status_string());
-      return result.error_value();
-    }
-  }
-
-  auto [directory_client, directory_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
-
-  {
-    auto result = outgoing_.Serve(std::move(directory_server));
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to serve the outgoing directory: %s", result.status_string());
-      return result.error_value();
-    }
-  }
-
-  std::array fidl_service_offers = {
-      ddk::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata>::kFidlServiceName,
-  };
-  std::array<const char*, 1> runtime_service_offers{fuchsia_hardware_i2cimpl::Service::Name};
-  zx_status_t status = DdkAdd(ddk::DeviceAddArgs("ftdi-i2c")
-                                  .set_outgoing_dir(directory_client.TakeChannel())
-                                  .set_fidl_service_offers(fidl_service_offers)
-                                  .set_runtime_service_offers(runtime_service_offers));
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to add device: %s", zx_status_get_string(status));
-    return status;
-  }
-
+zx::result<> FtdiI2c::Start(
+    fdf::OutgoingDirectory& outgoing, async_dispatcher_t* driver_dispatcher,
+    fit::callback<void(zx_status_t, std::vector<fuchsia_driver_framework::Offer>)>
+        on_enable_complete,
+    fit::callback<void()> on_shutdown) {
   std::vector<fuchsia_hardware_i2c_businfo::I2CChannel> i2c_channels;
+  i2c_channels.reserve(i2c_devices_.size());
   for (const auto& i2c_device : i2c_devices_) {
     i2c_channels.emplace_back(fuchsia_hardware_i2c_businfo::I2CChannel{
-        {.address{static_cast<uint16_t>(i2c_device.address)}}});
+        {.address = static_cast<uint16_t>(i2c_device.address)}});
   }
   fuchsia_hardware_i2c_businfo::I2CBusMetadata metadata{{
       .channels = std::move(i2c_channels),
       .bus_id = 0,
   }};
 
-  status = metadata_server_.SetMetadata(metadata);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to set metadata: %s", zx_status_get_string(status));
-    return status;
+  if (zx::result<> result = metadata_server_.Serve(outgoing, driver_dispatcher, metadata);
+      result.is_error()) {
+    fdf::error("Failed to serve I2C metadata: {}", result);
+    return result.take_error();
   }
-  status = metadata_server_.Serve(outgoing_, fdf::Dispatcher::GetCurrent()->async_dispatcher());
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to serve metadata: %s", zx_status_get_string(status));
-    return status;
+  auto remove_metadata = fit::defer([&outgoing] {
+    [[maybe_unused]] zx::result<> res = outgoing.component().RemoveService(
+        fuchsia_hardware_i2c_businfo::I2CBusMetadata::kSerializableName,
+        ftdi_serial::FtdiDevice::kI2cChildName);
+  });
+
+  {
+    fuchsia_hardware_i2cimpl::Service::InstanceHandler handler({
+        .device = [this](fdf::ServerEnd<fuchsia_hardware_i2cimpl::Device> server_end) {
+          async::PostTask(i2c_dispatcher_.async_dispatcher(),
+                          [this, server_end = std::move(server_end)] mutable {
+                            bindings_.AddBinding(i2c_dispatcher_.get(), std::move(server_end), this,
+                                                 fidl::kIgnoreBindingClosure);
+                          });
+        },
+    });
+    zx::result<> result = outgoing.AddService<fuchsia_hardware_i2cimpl::Service>(
+        std::move(handler), ftdi_serial::FtdiDevice::kI2cChildName);
+    if (result.is_error()) {
+      fdf::error("AddService for i2cimpl failed: {}", result);
+      return result.take_error();
+    }
+  }
+  auto remove_i2cimpl = fit::defer([&outgoing] {
+    [[maybe_unused]] zx::result<> res = outgoing.RemoveService<fuchsia_hardware_i2cimpl::Service>(
+        ftdi_serial::FtdiDevice::kI2cChildName);
+  });
+
+  struct ShutdownState {
+    sync_completion_t done{};
+    std::atomic<bool> suppress_callback{false};
+  };
+  auto shutdown_state = std::make_shared<ShutdownState>();
+
+  zx::result dispatcher = fdf::SynchronizedDispatcher::Create(
+      fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, ftdi_serial::FtdiDevice::kI2cChildName,
+      [shutdown_state, on_shutdown = std::move(on_shutdown)](fdf_dispatcher_t*) mutable {
+        if (!shutdown_state->suppress_callback.load() && on_shutdown) {
+          on_shutdown();
+        }
+        sync_completion_signal(&shutdown_state->done);
+      });
+  if (dispatcher.is_error()) {
+    fdf::error("Failed to create I2C dispatcher: {}", dispatcher);
+    return dispatcher.take_error();
+  }
+  i2c_dispatcher_ = std::move(*dispatcher);
+
+  std::vector<fuchsia_driver_framework::Offer> offers;
+  offers.push_back(
+      fdf::MakeOffer2<fuchsia_hardware_i2cimpl::Service>(ftdi_serial::FtdiDevice::kI2cChildName));
+  if (std::optional offer = metadata_server_.CreateOffer(); offer.has_value()) {
+    offers.push_back(std::move(*offer));
   }
 
-  return ZX_OK;
+  zx_status_t post_status = async::PostTask(
+      i2c_dispatcher_.async_dispatcher(),
+      [this, driver_dispatcher, on_enable_complete = std::move(on_enable_complete),
+       offers = std::move(offers)] mutable {
+        zx_status_t enable_status = Enable();
+        async::PostTask(driver_dispatcher, [on_enable_complete = std::move(on_enable_complete),
+                                            offers = std::move(offers), enable_status] mutable {
+          if (on_enable_complete) {
+            on_enable_complete(enable_status, std::move(offers));
+          }
+        });
+      });
+  if (post_status != ZX_OK) {
+    fdf::error("Failed to post I2C enable task: {}", zx_status_get_string(post_status));
+    shutdown_state->suppress_callback.store(true);
+    i2c_dispatcher_.ShutdownAsync();
+    sync_completion_wait(&shutdown_state->done, ZX_TIME_INFINITE);
+    return zx::error(post_status);
+  }
+
+  remove_i2cimpl.cancel();
+  remove_metadata.cancel();
+  return zx::ok();
 }
 
-void FtdiI2c::DdkInit(ddk::InitTxn txn) {
-  // We will reply to the init txn once the device is ready to become visible
-  // and able to be unbound.
-  init_txn_ = std::move(txn);
-
-  auto f = [](void* arg) -> int {
-    auto dev = reinterpret_cast<FtdiI2c*>(arg);
-    dev->enable_thread_started_ = true;
-    zx_status_t status = dev->Enable();
-    dev->init_txn_->Reply(status);  // Make the device visible and able to be unbound.
-    return status;
-  };
-
-  int rc = thrd_create_with_name(&enable_thread_, f, this, "ftdi-i2c-enable-thread");
-  if (rc != thrd_success) {
-    init_txn_->Reply(ZX_ERR_INTERNAL);
-    return;
+void FtdiI2c::ShutdownAsync() {
+  if (i2c_dispatcher_.get() != nullptr) {
+    i2c_dispatcher_.ShutdownAsync();
   }
-  // If the thread was created successfully, it will reply to the |init_txn_| once
-  // |Enable| completes, which will make the device visible and able to be unbound.
 }
 
 // This adds the command to set SCL and SDA high into buffer. It must be called
@@ -174,10 +198,11 @@ void FtdiI2c::WriteI2CByteReadToBuf(size_t index, bool final_byte, std::vector<u
   size_t temp_written = 0;
   size_t new_index = index;
   if (final_byte) {
-    memcpy(buffer->data() + new_index, kI2cReadFinalByteCommand, sizeof(kI2cReadFinalByteCommand));
+    std::memcpy(buffer->data() + new_index, kI2cReadFinalByteCommand,
+                sizeof(kI2cReadFinalByteCommand));
     new_index += sizeof(kI2cReadFinalByteCommand);
   } else {
-    memcpy(buffer->data() + new_index, kI2cReadOneByteCommand, sizeof(kI2cReadOneByteCommand));
+    std::memcpy(buffer->data() + new_index, kI2cReadOneByteCommand, sizeof(kI2cReadOneByteCommand));
     new_index += sizeof(kI2cReadOneByteCommand);
   }
   mpsse_.SetGpio(pin_layout_.scl, Mpsse::Direction::OUT, Mpsse::Level::LOW);
@@ -185,14 +210,6 @@ void FtdiI2c::WriteI2CByteReadToBuf(size_t index, bool final_byte, std::vector<u
   mpsse_.GpioWriteCommandToBuffer(new_index, buffer, &temp_written);
   new_index += temp_written;
   *bytes_written = new_index - index;
-}
-
-void FtdiI2c::DdkUnbind(ddk::UnbindTxn txn) {
-  if (enable_thread_started_) {
-    enable_thread_started_ = false;
-    thrd_join(enable_thread_, NULL);
-  }
-  txn.Reply();
 }
 
 zx_status_t FtdiI2c::Transact(uint8_t bus_address, std::vector<uint8_t> write_data,
@@ -242,7 +259,7 @@ zx_status_t FtdiI2c::Transact(uint8_t bus_address, std::vector<uint8_t> write_da
   transaction_index += bytes_written;
 
   if (is_read) {
-    zx_status_t status = WriteIdleToBuf(transaction_index, &transaction, &bytes_written);
+    status = WriteIdleToBuf(transaction_index, &transaction, &bytes_written);
     if (status != ZX_OK) {
       return status;
     }
@@ -254,7 +271,8 @@ zx_status_t FtdiI2c::Transact(uint8_t bus_address, std::vector<uint8_t> write_da
     }
     transaction_index += bytes_written;
 
-    WriteI2CByteWriteToBuf(transaction_index, static_cast<uint8_t>(bus_address << 1 | 0x1),
+    WriteI2CByteWriteToBuf(transaction_index,
+                           static_cast<uint8_t>((static_cast<uint32_t>(bus_address) << 1u) | 0x1u),
                            &transaction, &bytes_written);
     transaction_index += bytes_written;
     expected_reads++;
@@ -274,7 +292,7 @@ zx_status_t FtdiI2c::Transact(uint8_t bus_address, std::vector<uint8_t> write_da
     transaction_index += bytes_written;
   }
 
-  // Ask for response immediately
+  // Ask for response immediately.
   transaction[transaction_index++] = kI2cCommandFinishTransaction;
 
   if (transaction_index != transaction.size()) {
@@ -295,14 +313,14 @@ zx_status_t FtdiI2c::Transact(uint8_t bus_address, std::vector<uint8_t> write_da
   // Check each response byte to see if its an ACK (zero) or NACK (non-zero).
   for (size_t i = 0; i < response.size() - read_size; i++) {
     if ((response[i] & 0x1) != 0) {
-      zxlogf(INFO, "Ftdi-i2c: Received NACK on byte %ld (data=%d)", i, response[i]);
+      fdf::info("Ftdi-i2c: Received NACK on byte {} (data={})", i, response[i]);
       return ZX_ERR_INTERNAL;
     }
   }
 
   // Copy the read information.
   if (read_size) {
-    memcpy(read_data->data(), response.data() + (response.size() - read_size), read_size);
+    std::memcpy(read_data->data(), response.data() + (response.size() - read_size), read_size);
   }
 
   return ZX_OK;
@@ -387,7 +405,7 @@ void FtdiI2c::Transact(TransactRequestView request, fdf::Arena& arena,
       read_data.resize(total_read_bytes);
       status = Transact(static_cast<uint8_t>(request->op[i].address), write_data, &read_data);
       if (status != ZX_OK) {
-        zxlogf(ERROR, "I2c transact failed with %d", status);
+        fdf::error("I2c transact failed: {}", zx_status_get_string(status));
         return completer.buffer(arena).ReplyError(status);
       }
 
@@ -422,33 +440,7 @@ void FtdiI2c::Transact(TransactRequestView request, fdf::Arena& arena,
 void FtdiI2c::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_i2cimpl::Device> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {
-  zxlogf(ERROR, "Unknown method %lu", metadata.method_ordinal);
-}
-
-zx_status_t FtdiI2c::Create(zx_device_t* device, ftdi_serial::FtdiSerial* const serial,
-                            const fuchsia_hardware_ftdi::wire::I2cBusLayout* layout,
-                            const fuchsia_hardware_ftdi::wire::I2cDevice* i2c_dev) {
-  // Note: This driver has only been tested on one set of pins.
-  if (layout->scl != 0 && layout->sda_out != 1 && layout->sda_in != 2) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  ftdi_mpsse::FtdiI2c::I2cLayout i2c_layout;
-  i2c_layout.scl = layout->scl;
-  i2c_layout.sda_out = layout->sda_out;
-  i2c_layout.sda_in = layout->sda_in;
-
-  std::vector<ftdi_mpsse::FtdiI2c::I2cDevice> i2c_devices(1);
-  i2c_devices[0].address = i2c_dev->address;
-
-  auto dev = std::make_unique<ftdi_mpsse::FtdiI2c>(device, serial, i2c_layout, i2c_devices);
-  zx_status_t status = dev->Bind();
-  if (status == ZX_OK) {
-    // devmgr is now in charge of the memory for dev
-    dev.release();
-  }
-
-  return ZX_OK;
+  fdf::error("Unknown method {}", metadata.method_ordinal);
 }
 
 }  // namespace ftdi_mpsse

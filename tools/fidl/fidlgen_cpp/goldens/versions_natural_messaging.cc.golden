@@ -55,6 +55,12 @@ constexpr inline uint64_t kProtocol_Foo_Ordinal = 6231434419097198905lu;
 
 [[maybe_unused]]
 constexpr inline ::fidl::MessageDynamicFlags kProtocol_Foo_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
+[[maybe_unused]]
+constexpr inline uint64_t kProtocol_RenamedBar_Ordinal = 1821519276973830236lu;
+
+[[maybe_unused]]
+constexpr inline ::fidl::MessageDynamicFlags kProtocol_RenamedBar_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
 }  // namespace test_versions
 
 // api-coverage-fidl-name:test.versions/Protocol.Foo
@@ -69,6 +75,18 @@ fidl::internal::NaturalClientImpl<::test_versions::Protocol>::Foo() const {
 }
 // api-coverage-fidl-name:test.versions/Protocol.Foo:end
 
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+::fit::result<::fidl::OneWayError>
+fidl::internal::NaturalClientImpl<::test_versions::Protocol>::RenamedBar() const {
+  ::fidl::internal::NaturalMessageEncoder _encoder{
+      &::fidl::internal::ChannelTransport::VTable, ::test_versions::kProtocol_RenamedBar_Ordinal, ::test_versions::kProtocol_RenamedBar_DynamicFlags};
+  ::fidl::OutgoingMessage _encoded_message = _encoder.GetMessage();
+  ::fidl::OneWayStatus status = client_base().SendOneWay(_encoded_message);
+  return ::fidl::internal::ToFitxResult(status);
+}
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
+
 // api-coverage-fidl-name:test.versions/Protocol.Foo
 
 ::fit::result<::fidl::OneWayError>
@@ -80,6 +98,18 @@ fidl::internal::NaturalSyncClientImpl<::test_versions::Protocol>::Foo() {
   return ::fidl::internal::ToFitxResult(::fidl::OneWayStatus{msg});
 }
 // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+::fit::result<::fidl::OneWayError>
+fidl::internal::NaturalSyncClientImpl<::test_versions::Protocol>::RenamedBar() {
+  ::fidl::internal::NaturalMessageEncoder encoder{
+      &::fidl::internal::ChannelTransport::VTable, ::test_versions::kProtocol_RenamedBar_Ordinal, ::test_versions::kProtocol_RenamedBar_DynamicFlags};
+  ::fidl::OutgoingMessage msg = encoder.GetMessage();
+  msg.Write(_client_end().handle());
+  return ::fidl::internal::ToFitxResult(::fidl::OneWayStatus{msg});
+}
+// api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 
 ::fidl::UnownedClientEnd<::test_versions::Protocol> fidl::internal::NaturalSyncClientImpl<::test_versions::Protocol>::_client_end() const {
   return ::fidl::UnownedClientEnd<::test_versions::Protocol>(
@@ -144,10 +174,26 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::NaturalServerDispatcher<
           return ::fidl::Status::Ok();
         },
     },
+    {
+        ::test_versions::kProtocol_RenamedBar_Ordinal,
+        [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+           internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+          ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+              msg, metadata);
+          if (decoded.is_error()) {
+            return decoded.error_value();
+          }
+          ::fidl::internal::NaturalCompleter<::test_versions::Protocol::RenamedBar>::Sync completer(txn);
+          static_cast<::fidl::Server<::test_versions::Protocol>*>(interface)->RenamedBar(
+
+              completer);
+          return ::fidl::Status::Ok();
+        },
+    },
 };
 
 const ::fidl::internal::MethodEntry* fidl::internal::NaturalServerDispatcher<::test_versions::Protocol>::entries_end_ =
-    &entries_[1];
+    &entries_[2];
 const ::fidl::internal::UnknownMethodHandlerEntry fidl::internal::NaturalServerDispatcher<::test_versions::Protocol>::unknown_method_handler_entry_ = {
     .openness = ::fidl::internal::Openness::kOpen,
     .dispatch = [](void* interface, uint64_t method_ordinal,

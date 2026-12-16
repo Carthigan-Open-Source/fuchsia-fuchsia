@@ -8,38 +8,36 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-_sources = [
-    "src/errors.rs",
-    "src/header.rs",
-    "src/lib.rs",
-    "src/reader.rs",
-    "src/writer.rs",
-]
-
-_deps = [
-    "//sdk/rust/zx",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-runtime",
-    "//src/lib/fuchsia-sync",
-    "//src/storage/fxfs:lib",
-    "//src/storage/lib/ptr_slice",
-    "//third_party/rust_crates/vendor:bincode",
-    "//third_party/rust_crates/vendor:bitflags",
-    "//third_party/rust_crates/vendor:serde",
-    "//third_party/rust_crates/vendor:thiserror",
-]
-
 rustc_library(
     name = "transaction_fifo",
-    srcs = _sources,
+    srcs = [
+        "src/errors.rs",
+        "src/header.rs",
+        "src/lib.rs",
+        "src/reader.rs",
+        "src/writer.rs",
+    ],
     edition = "2024",
     visibility = [
         "//src/starnix:__subpackages__",
         "//src/storage/fxfs:__subpackages__",
     ],
-    deps = _deps,
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/storage/fxfs:lib",
+        "//src/storage/lib/ptr_slice",
+        "//third_party/rust_crates/vendor:bincode",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
 )
 
+# Tests are discovered via //src/storage:bazel_tests.
+# @bazel2gn:skip
 rustc_test(
     name = "transaction_fifo_test",
     crate = ":transaction_fifo",
@@ -51,6 +49,7 @@ rustc_test(
     ],
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "transaction-fifo-tests",
     unit_tests = [":transaction_fifo_test"],

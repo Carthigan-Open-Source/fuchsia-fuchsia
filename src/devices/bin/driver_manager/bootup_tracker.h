@@ -7,7 +7,9 @@
 
 #include <lib/async/cpp/task.h>
 
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace driver_manager {
@@ -27,12 +29,16 @@ class BootupTracker {
   // Starts the bootup tracker timeout task.
   void Start();
 
-  // Called when there's a new request to start a driver for the given node.
+  // Called when there's a new request to start a driver for the given node. Replaces any request
+  // that is already outstanding for the same node. Requests from different nodes are tracked
+  // separately, even if their monikers collide.
   void NotifyNewStartRequest(std::string node_moniker, std::string driver_url,
                              std::weak_ptr<Node> node = {});
 
-  // Called when a start driver request is completed for the given node.
-  void NotifyStartComplete(std::string node_moniker);
+  // Called when a start driver request is completed for the given node. Only clears the request
+  // made by the same node (as passed to `NotifyNewStartRequest`), so a different node with a
+  // colliding moniker cannot clear another node's request.
+  void NotifyStartComplete(std::string node_moniker, std::weak_ptr<Node> node = {});
 
   // Called when the ongoing bind state in the bind manager has changed.
   void NotifyBindingChanged();
@@ -65,8 +71,10 @@ class BootupTracker {
     std::weak_ptr<Node> node;
   };
 
-  // Contains all outstanding start requests. Maps the node's component moniker to a driver url.
-  std::unordered_map<std::string, StartRequest> outstanding_start_requests_;
+  // Contains all outstanding start requests, keyed by the node's component moniker. Distinct nodes
+  // can have colliding monikers, so there may be more than one request per moniker, but at most one
+  // per node.
+  std::unordered_multimap<std::string, StartRequest> outstanding_start_requests_;
 
   BindManager* bind_manager_;
 

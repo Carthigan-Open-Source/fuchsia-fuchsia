@@ -20,20 +20,21 @@ use starnix_core::device::kobject::DeviceMetadata;
 use starnix_core::device::mem::{DevRandom, mem_device_init};
 use starnix_core::device::{DeviceMode, simple_device_ops};
 use starnix_core::fs::devtmpfs::dev_tmp_fs;
-use starnix_core::fs::fuchsia::{RemoteBundle, new_remote_fs, new_remote_vol};
+use starnix_core::fs::fuchsia::{new_remote_fs, new_remote_vol};
 use starnix_core::fs::sysfs::sys_fs;
 use starnix_core::fs::tmpfs::tmp_fs;
 use starnix_core::task::{Kernel, ThreadLockupDetector};
 use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pipe::register_pipe_fs;
+use starnix_cpu_class::register_cpu_devices;
 use starnix_logging::log_error;
 pub use starnix_module_registry::{FnModule, ModuleRegistry, Modules, StarnixModule};
 use starnix_modules_android_usb::usb_device_init;
 use starnix_modules_ashmem::ashmem_device_init;
 use starnix_modules_battery_manager::battery_manager_device_init;
 use starnix_modules_binderfs::BinderFs;
-use starnix_modules_cgroupfs::{CgroupV1Fs, cgroup2_fs};
-use starnix_modules_debugfs::debug_fs;
+use starnix_modules_cgroupfs::{CgroupV1Fs, CgroupV2Fs};
+use starnix_modules_debugfs::DebugFs;
 use starnix_modules_device_mapper::{create_device_mapper, device_mapper_init};
 pub use starnix_modules_devpts::create_main_and_replica;
 use starnix_modules_devpts::{dev_pts_fs, tty_device_init};
@@ -63,15 +64,16 @@ pub use starnix_modules_overlayfs::OverlayStack;
 use starnix_modules_overlayfs::new_overlay_fs;
 use starnix_modules_power_residency::init_power_residency_device;
 use starnix_modules_procfs::proc_fs;
-use starnix_modules_pstore::pstore_fs;
+use starnix_modules_pstore::PstoreFs;
 pub use starnix_modules_remote_block_device::{
     RemoteBlockDeviceRegistry, remote_block_device_init,
 };
+pub use starnix_modules_remote_bundle::RemoteBundle;
 use starnix_modules_rtc::rtc_device_init;
 use starnix_modules_selinuxfs::selinux_fs;
 use starnix_modules_system_mode::init_system_mode;
 use starnix_modules_touch_power_policy::TouchPowerPolicyDevice;
-use starnix_modules_tracefs::trace_fs;
+use starnix_modules_tracefs::TraceFs;
 use starnix_modules_tun::DevTun;
 use starnix_modules_usbfs::usbfs_init;
 use starnix_modules_wakeup_test::register_wakeup_test_device;
@@ -245,9 +247,7 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
             rtc_device_init(kernel)?;
             Ok(())
         }))
-        // TODO(https://fxbug.dev/572704645): Switch "soc" back to `.register(...)` once Android
-        // container manifests roll with explicit `"soc"` enabled.
-        .register_default(FnModule::with_args("soc", soc::validate_args, |kernel, args| {
+        .register(FnModule::with_args("soc", soc::validate_args, |kernel, args| {
             soc::module_init(kernel, args)
         }))
         .register(FnModule::no_args("system_mode", |kernel| {
@@ -388,6 +388,7 @@ pub fn init_common_devices(kernel: &Kernel) -> Result<(), Errno> {
     )?;
     mem_device_init(kernel)?;
     tty_device_init(kernel)?;
+    register_cpu_devices(kernel);
     Ok(())
 }
 
@@ -396,11 +397,15 @@ pub fn register_common_file_systems(kernel: &Kernel) {
     registry.register(b"binder".into(), FileSystemTypeFlags::empty(), BinderFs::new_fs);
     registry.register(b"bpf".into(), FileSystemTypeFlags::empty(), BpfFs::new_fs);
     registry.register(b"cgroup".into(), FileSystemTypeFlags::empty(), CgroupV1Fs::new_fs);
-    registry.register(b"cgroup2".into(), FileSystemTypeFlags::empty(), cgroup2_fs);
+    registry.register_singleton(
+        b"cgroup2".into(),
+        FileSystemTypeFlags::empty(),
+        CgroupV2Fs::new_fs,
+    );
     // Cpusets use the generic cgroup (v1) subsystem.
     // From https://docs.kernel.org/admin-guide/cgroup-v1/cpusets.html
     registry.register(b"cpuset".into(), FileSystemTypeFlags::empty(), CgroupV1Fs::new_fs_cpuset);
-    registry.register(b"debugfs".into(), FileSystemTypeFlags::empty(), debug_fs);
+    registry.register_singleton(b"debugfs".into(), FileSystemTypeFlags::empty(), DebugFs::new_fs);
     registry.register(b"devpts".into(), FileSystemTypeFlags::empty(), dev_pts_fs);
     if kernel.features.devtmpfs {
         registry.register(b"devtmpfs".into(), FileSystemTypeFlags::empty(), dev_tmp_fs);
@@ -413,14 +418,14 @@ pub fn register_common_file_systems(kernel: &Kernel) {
     registry.register(b"overlay".into(), FileSystemTypeFlags::empty(), new_overlay_fs);
     register_pipe_fs(registry.as_ref());
     registry.register(b"proc".into(), FileSystemTypeFlags::empty(), proc_fs);
-    registry.register(b"pstore".into(), FileSystemTypeFlags::empty(), pstore_fs);
+    registry.register_singleton(b"pstore".into(), FileSystemTypeFlags::empty(), PstoreFs::new_fs);
     registry.register(b"remotefs".into(), FileSystemTypeFlags::empty(), new_remote_fs);
     registry.register(b"remotevol".into(), FileSystemTypeFlags::empty(), new_remote_vol);
     registry.register(b"remote_bundle".into(), FileSystemTypeFlags::empty(), RemoteBundle::new_fs);
     registry.register(b"selinuxfs".into(), FileSystemTypeFlags::empty(), selinux_fs);
     registry.register(b"sysfs".into(), FileSystemTypeFlags::empty(), sys_fs);
     registry.register(b"tmpfs".into(), FileSystemTypeFlags::empty(), tmp_fs);
-    registry.register(b"tracefs".into(), FileSystemTypeFlags::empty(), trace_fs);
+    registry.register_singleton(b"tracefs".into(), FileSystemTypeFlags::empty(), TraceFs::new_fs);
 }
 
 pub fn register_common_syscalls(kernel: &Kernel) {

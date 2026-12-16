@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use bstr::BString;
+use fuchsia_rcu::RcuDroppable;
 use selinux_policy_derive::{Parse, Serialize};
 use thiserror::Error;
 
@@ -17,7 +18,7 @@ use crate::NullessByteStr;
 /// Used both in parsed binary policy structures (such as initial SIDs, `fs_use_*`, and
 /// `genfscon` rules) and at runtime when mapping userspace security context strings to
 /// [`crate::SecurityId`]s.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Parse, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Parse, RcuDroppable, Serialize)]
 pub struct SecurityContext {
     user: UserId,
     role: RoleId,

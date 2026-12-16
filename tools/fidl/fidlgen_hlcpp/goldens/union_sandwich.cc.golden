@@ -107,6 +107,8 @@ void UnionSize8Alignment4::Decode(::fidl::Decoder* _decoder, UnionSize8Alignment
       ::fidl::Decode(_decoder, &value->variant_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unionsandwich::UnionSize8Alignment4::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -297,6 +299,8 @@ void UnionSize12Alignment4::Decode(::fidl::Decoder* _decoder, UnionSize12Alignme
       ::fidl::Decode(_decoder, &value->variant_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unionsandwich::UnionSize12Alignment4::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -523,6 +527,8 @@ void UnionSize24Alignment8::Decode(::fidl::Decoder* _decoder, UnionSize24Alignme
       ::fidl::Decode(_decoder, &value->variant_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unionsandwich::UnionSize24Alignment8::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -715,6 +721,8 @@ void UnionSize36Alignment4::Decode(::fidl::Decoder* _decoder, UnionSize36Alignme
       ::fidl::Decode(_decoder, &value->variant_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unionsandwich::UnionSize36Alignment4::Tag::Invalid):
+      break;
     default: {
       break;
     }

@@ -22,8 +22,25 @@ namespace driver_manager {
 
 class PowerManager;
 
-// AllDriversElement is an ElementRunner server that handles leasing all leaf driver nodes in
-// the system.
+// AllDriversElement is an ElementRunner server that represents the aggregate power state of all
+// operational drivers in the system by maintaining power dependencies on all power-enabled leaf
+// driver nodes.
+//
+// Startup lifecycle:
+//   - PowerManager creates AllDrivers at initial level 0 with no initial lease once required
+//     upstream tokens (CPU and, if configured, DF-Storage) arrive and hands its dependency token
+//     to System Activity Governor (SAG). Because AllDrivers has no leaf driver dependencies yet,
+//     Power Broker satisfies SAG's boot_control lease immediately without waiting for
+//     BootupTracker.
+//   - While the startup transition is incomplete, each bound driver node retains its own
+//     startup_lease_ (OnNodeBound() returns early), keeping drivers powered on.
+//   - TryCompleteStartupTransition() transfers leaf startup leases into AddDependency() calls once
+//     both BootupTracker signals OnBootupComplete() and Power Broker has activated AllDrivers
+//     above level 0 (via SAG's boot_control lease).
+//   - |has_activated_| is latched monotonically so the transition still completes if
+//     BootControl.SetBootComplete() returns AllDrivers to level 0 before OnBootupComplete().
+//   - If SAG never activates AllDrivers (e.g., AddExecutionStateDependency fails), the transition
+//     does not run and drivers retain their startup leases so they stay powered on.
 class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementRunner>,
                           public std::enable_shared_from_this<AllDriversElement> {
  public:
@@ -46,7 +63,7 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
   };
 
   AllDriversElement(PowerManager* power_manager, std::weak_ptr<Node> root,
-                    zx::eventpair bootup_lease = {}, async_dispatcher_t* dispatcher = nullptr);
+                    async_dispatcher_t* dispatcher = nullptr);
 
   void SetLevel(SetLevelRequestView request, SetLevelCompleter::Sync& completer) override;
 
@@ -58,20 +75,21 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
   // ElementRunner server endpoint to the dispatcher passed during construction.
   void AttachElement(PowerElementHandles handles);
 
-  // Marks driver bootup complete and triggers the initial leaf-driver dependency sweep once the
-  // element is at the active power level.
+  // Marks driver bootup complete and triggers the initial leaf-driver dependency sweep if
+  // AllDrivers has already been activated.
   void OnBootupComplete();
 
-  // Called by DriverRunner whenever a new node is bound. If the node is a leaf driver, adds a
-  // power dependency on the node to the AllDrivers element, passing the startup lease to be held
-  // until the dependency addition completes.
+  // Called by DriverRunner whenever a new node is bound. Before the startup transition is complete,
+  // returns early so |node| retains its startup lease until TryCompleteStartupTransition().
+  // Afterwards, drops non-leaf/hermetic/suspended leases immediately and holds a newly bound leaf's
+  // startup lease until its own AddDependency completes.
   void OnNodeBound(std::shared_ptr<const Node> node);
 
-  // Called by DriverRunner whenever a node is unbinding. If the node was the target of an active
-  // suspend session, cancels the suspend session and restores power dependencies for any bound
-  // leaf descendants in its subtree. If the node was a leaf driver, traverses up the topology to
-  // find the closest bound ancestor(s) and adds a power dependency on any bound ancestor that is
-  // now a leaf driver.
+  // Called by DriverRunner whenever a node is unbinding. Once the startup transition is complete,
+  // if the node was the target of an active suspend session, cancels the suspend session and
+  // restores power dependencies for any bound leaf descendants in its subtree. If the node was a
+  // leaf driver, traverses up the topology to find the closest bound ancestor(s) and adds a power
+  // dependency on any bound ancestor that is now a leaf driver.
   void OnNodeUnbinding(std::shared_ptr<const Node> node);
 
   // Returns true if a power dependency on |node| has already been added to the AllDrivers element.
@@ -93,33 +111,34 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
                            zx::eventpair token, fit::callback<void(zx::result<>)> cb);
 
  private:
-  // Traverses the topology bottom-up (post-order) to identify leaf driver nodes and adds
-  // power dependencies on them, passing their startup leases to be dropped once the dependencies
-  // are added. Should only be called once when the system first switches to the "on" level.
-  void CompleteStartupTransition();
+  // Completes the initial leaf-driver startup transition once both criteria hold:
+  //   - BootupTracker has signaled OnBootupComplete() (|bootup_complete_|).
+  //   - Power Broker has raised AllDrivers above level 0 at least once (|has_activated_|), which
+  //     also implies AttachElement() has bound |element_control_| and |element_runner_bindings_|.
+  //
+  // Traverses the topology bottom-up (post-order) to drop non-leaf startup leases and transfer
+  // each leaf driver's startup lease into its AddDependency() call.
+  void TryCompleteStartupTransition();
 
   // Processes startup transition logic for a single |node|:
   // If the node does not have a power element, does nothing.
   // Otherwise, retrieves the node's startup lease.
   //   - If |has_power_enabled_descendant| is false (the node is a power-enabled leaf driver
-  //     instance), adds a power dependency on the node and passes the startup lease.
-  //   - If |has_power_enabled_descendant| is true, the node is not a leaf; its startup lease is
-  //     dropped.
+  //     instance), transfers its startup lease into an AddDependency call.
+  //   - If |has_power_enabled_descendant| is true, its startup lease is immediately dropped since
+  //     its descendant leaves (processed earlier in post-order DFS) will keep it powered.
   void ProcessStartupNode(const std::shared_ptr<const Node>& node,
-                          bool has_power_enabled_descendant,
-                          const std::shared_ptr<zx::eventpair>& bootup_lease);
+                          bool has_power_enabled_descendant);
 
   // Adds a power dependency on a leaf driver node to the AllDrivers element.
-  // The optional |startup_lease| and |bootup_lease| are held until the AddDependency call completes
-  // asynchronously, preventing the node and AllDrivers from dropping power before the dependency is
-  // established. |bootup_lease| is only set during the startup transition.
+  // The optional |startup_lease| is held until the AddDependency call completes asynchronously,
+  // preventing the node from dropping power before the dependency is established.
   // Adding a dependency that already exists is harmless: Power Broker rejects it with
   // ALREADY_EXISTS, which is treated as success.
   // The optional |cb| is called with the result once the AddDependency call completes.
   void AddDependency(const std::shared_ptr<const Node>& node,
                      std::optional<zx::eventpair> startup_lease = std::nullopt,
-                     fit::callback<void(zx::result<>)> cb = nullptr,
-                     std::shared_ptr<zx::eventpair> bootup_lease = nullptr);
+                     fit::callback<void(zx::result<>)> cb = nullptr);
 
   // Removes a power dependency on a node from the AllDrivers element.
   // Callers must erase |node| from |dependencies_| synchronously before calling this method and
@@ -195,19 +214,18 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementRunner> element_runner_bindings_;
   fidl::Client<fuchsia_power_broker::ElementControl> element_control_;
 
-  // The current power level of this element. 0 represents low power, 1 represents the active/on
-  // state.
-  uint32_t current_level_ = 0;
+  // Set to true once Power Broker first transitions this element above its initial level 0 (when
+  // SAG acquires boot_control). Latched monotonically so TryCompleteStartupTransition() still runs
+  // if BootControl.SetBootComplete() returns AllDrivers to level 0 before OnBootupComplete()
+  // arrives. Also implies AttachElement() has already bound |element_control_| and
+  // |element_runner_bindings_|.
+  bool has_activated_ = false;
 
   // Set to true once BootupTracker signals that initial driver binding has settled.
   bool bootup_complete_ = false;
 
   // Set to true when the element completes its initial leaf-driver startup transition.
   bool transition_complete_ = false;
-
-  // Initial lease keeping AllDrivers at level 1 until OnBootupComplete() establishes all leaf
-  // driver dependencies.
-  zx::eventpair bootup_lease_;
 
   // A weak pointer to the root of the node topology, used to discover all nodes during the
   // startup transition.

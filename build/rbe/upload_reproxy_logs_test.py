@@ -11,9 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from api.log import log_pb2
-from api.stat import stat_pb2
-from api.stats import stats_pb2
+# Generated locally by build/rbe/proto/refresh.sh, so not visible in Bazel.
+from api.log import log_pb2  # pyrefly: ignore[missing-import]
+from api.stat import stat_pb2  # pyrefly: ignore[missing-import]
+from api.stats import stats_pb2  # pyrefly: ignore[missing-import]
 from build.rbe import reproxy_logs, upload_reproxy_logs
 
 # Most tests here are testing for python syntax/semantic errors.

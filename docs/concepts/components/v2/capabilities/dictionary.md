@@ -453,14 +453,11 @@ Finally, we need to expose the dictionary created earlier with a
 {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/dictionaries/provider/src/main.rs" region_tag="serve" adjust_indentation="auto" %}
 ```
 
-The [`DictionaryRouter`][fidl-runtime-router] request handler clones the dictionary
+In the `handle_with` closure above, the
+[`DictionaryRouter`][fidl-runtime-router] request handler clones the dictionary
 reference and returns it because the framework may call `DictionaryRouter.Route`
 multiple times. Cloning the `Dictionary` duplicates the dictionary *handle*
 without copying the inner contents.
-
-```json5
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/dictionaries/provider/src/main.rs" region_tag="request" adjust_indentation="auto" %}
-```
 
 ##### Client
 

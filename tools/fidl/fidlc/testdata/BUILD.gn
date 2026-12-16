@@ -30,6 +30,7 @@ standalone_libraries = [
   "handles.test.fidl",
   "inheritance_with_recursive_decl.test.fidl",
   "inheritance.test.fidl",
+  "keywords.test.fidl",
   "new_type.test.fidl",
   "nonzero.test.fidl",
   "nullable.test.fidl",

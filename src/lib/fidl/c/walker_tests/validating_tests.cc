@@ -214,16 +214,14 @@ TEST(BufferTooSmall, validate_v2_overflow_buffer_on_FidlAlign) {
   };
   // Field.
   const FidlStructElement element = {
-      .field =
-          {
-              .header =
-                  {
-                      .element_type = kFidlStructElementType_Field,
-                      .is_resource = kFidlIsResource_NotResource,
-                  },
-              .offset_v2 = 0,
-              .field_type = &element_field_type,
+      .field = {
+          .header = {
+              .element_type = kFidlStructElementType_Field,
+              .is_resource = kFidlIsResource_NotResource,
           },
+          .offset_v2 = 0,
+          .field_type = &element_field_type,
+      },
   };
   // Struct.
   const FidlCodedStruct type = {
@@ -542,6 +540,23 @@ TEST(Unions, validate_v2_flexible_union_unknown_ordinal) {
       &fidl_test_coding_SampleFlexibleUnionStructTable, bytes, sizeof(bytes), 0, &error);
   EXPECT_EQ(status, ZX_OK);
   EXPECT_NULL(error);
+}
+
+TEST(Unions, validate_v2_flexible_union_invalid_uint32_max_ordinal) {
+  alignas(FIDL_ALIGNMENT) uint8_t bytes[] = {
+      0xff, 0xff, 0xff, 0xff,                          // invalid ordinal (UINT32_MAX)
+      0x00, 0x00, 0x00, 0x00,                          // upper 32 bits
+      0x08, 0x00, 0x00, 0x00,                          // envelope: # of bytes
+      0x00, 0x00, 0x00, 0x00,                          // envelope: # of handles & flags
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,  // fake out-of-line data
+  };
+
+  const char* error = nullptr;
+  auto status = internal__fidl_validate__v2__may_break(
+      &fidl_test_coding_SampleFlexibleUnionStructTable, bytes, sizeof(bytes), 0, &error);
+  EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
+  EXPECT_NOT_NULL(error);
+  EXPECT_STREQ(error, "union has invalid ordinal");
 }
 
 TEST(Primitives, validate_v2_invalid_bool) {

@@ -102,6 +102,7 @@ fuchsia_driver_component("usb-virtual-bus") {
     "//src/connectivity/*",
     "//src/developer/*",
     "//src/devices/*",
+    "//src/media/*",
     "//src/starnix/*",
     "//src/ui/*",
     "//vendor/google/*",

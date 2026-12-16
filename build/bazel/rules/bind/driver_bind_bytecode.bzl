@@ -14,6 +14,7 @@ visibility([
     "//examples/...",
     "//sdk/...",
     "//src/...",
+    "//tools/...",
     "//vendor/...",
     "//zircon/...",
 ])

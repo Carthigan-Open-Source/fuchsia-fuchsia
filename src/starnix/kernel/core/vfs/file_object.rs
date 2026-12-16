@@ -18,10 +18,10 @@ use crate::vfs::fsverity::{
 };
 pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
-    ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
-    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
-    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode,
-    RecordLockCommand, RecordLockOwner,
+    AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode, FdTableId,
+    FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef, FsNodeAttrFlags,
+    FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode, RecordLockCommand,
+    RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -806,6 +806,16 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         error!(ENOTDIR)
     }
 
+    /// Returns whether this file supports monitoring with `epoll(7)`.
+    ///
+    /// Implementations returning `true` must ensure [`Self::wait_async`] always returns `Some(...)`
+    /// (using [`WaitCanceler::new_noop`] for unmonitored masks or states). Implementations that
+    /// override [`Self::wait_async`] only for internal `blocking_op` waits (such as
+    /// `/proc/sys/net` directories) should keep returning `false`. Defaults to `false`.
+    fn supports_epoll(&self) -> bool {
+        false
+    }
+
     /// Establish a one-shot, edge-triggered, asynchronous wait for the given FdEvents for the
     /// given file and task. Returns `None` if this file does not support blocking waits.
     ///
@@ -814,6 +824,7 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     /// query_events after calling this.
     ///
     /// If your file does not support blocking waits, leave this as the default implementation.
+    /// Implementations that support `epoll(7)` must also override [`Self::supports_epoll`].
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -1132,6 +1143,10 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         sink: &mut dyn DirentSink,
     ) -> Result<(), Errno> {
         self.deref().readdir(file, current_task, sink)
+    }
+
+    fn supports_epoll(&self) -> bool {
+        self.deref().supports_epoll()
     }
 
     fn wait_async(
@@ -2256,6 +2271,9 @@ impl FileOps for ProxyFileOps {
     fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
         self.0.ops().flush(&self.0, current_task);
     }
+    fn supports_epoll(&self) -> bool {
+        self.0.ops().supports_epoll()
+    }
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -2548,7 +2566,7 @@ pub struct FileObjectState {
     /// The NamespaceNode associated with this FileObject.
     ///
     /// Represents the name the process used to open this file.
-    pub name: ActiveNamespaceNode,
+    pub name: NamespaceNode,
 
     pub fs: FileSystemHandle,
 
@@ -2609,7 +2627,7 @@ impl FileObjectState {
 
     /// Returns false if the file was opened from a "noexec" mount.
     pub fn can_exec(&self) -> bool {
-        !self.name.to_passive().mount.flags().contains(MountFlags::NOEXEC)
+        !self.name.mount.flags().contains(MountFlags::NOEXEC)
     }
 
     // Notifies watchers on the current node and its parent about an event.
@@ -2704,7 +2722,7 @@ impl FileObject {
                 state: FileObjectState {
                     weak_handle: RcuWeakFileHandle(weak_handle.clone()),
                     id,
-                    name: name.into_active(),
+                    name,
                     fs,
                     offset: RcuAtomic::new(0),
                     flags: AtomicOpenFlags::new(file_flags),
@@ -3703,6 +3721,11 @@ impl FileObject {
         Ok(())
     }
 
+    /// Returns whether this file supports monitoring with `epoll(7)`.
+    pub fn supports_epoll(&self) -> bool {
+        self.ops().supports_epoll()
+    }
+
     /// Wait on the specified events and call the EventHandler when ready
     pub fn wait_async(
         &self,
@@ -4197,7 +4220,7 @@ mod tests {
             assert!(file.node().has_no_privileges());
             assert!(!file.node().info().mode.contains(FileMode::ISUID));
 
-            let mount = file.name.to_passive().mount;
+            let mount = file.name.mount.clone();
             file.node()
                 .chmod(&current_task, &mount, FileMode::from_bits(MODE_REGULAR_SUID))
                 .expect("chmod");
@@ -4247,7 +4270,7 @@ mod tests {
                     },
                 ],
             };
-            let mount = file.name.to_passive().mount;
+            let mount = file.name.mount.clone();
             let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
             file.node()
                 .set_xattr(&current_task, &mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)
@@ -9036,7 +9059,7 @@ mod tests {
                     },
                 ],
             };
-            let mount = file.name.to_passive().mount;
+            let mount = file.name.mount.clone();
             let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
             file.node()
                 .set_xattr(current_task, &mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)

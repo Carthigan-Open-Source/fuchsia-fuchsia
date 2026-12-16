@@ -9,23 +9,19 @@ use starnix_uapi::from_status_like_fdio;
 use starnix_uapi::open_flags::OpenFlags;
 
 mod remote;
-mod remote_bundle;
 #[cfg(test)]
 mod remote_posix_acl_tests;
 mod remote_unix_domain_socket;
 mod remote_volume;
 mod syslog;
-mod timer;
 
 pub mod sync_file;
 pub mod zxio;
 
 pub use remote::*;
-pub use remote_bundle::RemoteBundle;
 pub use remote_unix_domain_socket::*;
 pub use remote_volume::*;
 pub use syslog::*;
-pub use timer::*;
 
 /// Creates a [`FileHandle`] from a [`zx::NullableHandle`].
 ///

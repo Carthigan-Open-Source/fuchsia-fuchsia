@@ -92,9 +92,16 @@ class WlanFullmacImplIfcBridgeServer
         ForwardResult<WlanFullmacImplIfc::RoamConf>(completer.ToAsync()));
   }
   void RoamStartInd(RoamStartIndRequest& request, RoamStartIndCompleter::Sync& completer) override {
+    WLAN_TRACE_DURATION();
+    bridge_client_->RoamStartInd(std::move(request))
+        .Then(ForwardResult<WlanFullmacImplIfc::RoamStartInd>(completer.ToAsync()));
   }
   void RoamResultInd(RoamResultIndRequest& request,
-                     RoamResultIndCompleter::Sync& completer) override {}
+                     RoamResultIndCompleter::Sync& completer) override {
+    WLAN_TRACE_DURATION();
+    bridge_client_->RoamResultInd(std::move(request))
+        .Then(ForwardResult<WlanFullmacImplIfc::RoamResultInd>(completer.ToAsync()));
+  }
   void AuthInd(AuthIndRequest& request, AuthIndCompleter::Sync& completer) override {
     WLAN_TRACE_DURATION();
     bridge_client_->AuthInd(request).Then(

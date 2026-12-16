@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -27,6 +28,7 @@
 #include <linux/prctl.h>
 
 #include "src/lib/files/file.h"
+#include "src/lib/fxl/strings/join_strings.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -46,6 +48,73 @@ int CapSet(const __user_cap_data_struct (&caps)[_LINUX_CAPABILITY_U32S_3]) {
 
 bool IsValidCap(int cap) { return cap >= 0 && CAP_TO_INDEX(cap) < _LINUX_CAPABILITY_U32S_3; }
 
+std::string CapabilityName(int cap) {
+  switch (cap) {
+#define CAP_CASE(name) \
+  case name:           \
+    return #name
+    CAP_CASE(CAP_CHOWN);
+    CAP_CASE(CAP_DAC_OVERRIDE);
+    CAP_CASE(CAP_DAC_READ_SEARCH);
+    CAP_CASE(CAP_FOWNER);
+    CAP_CASE(CAP_FSETID);
+    CAP_CASE(CAP_KILL);
+    CAP_CASE(CAP_SETGID);
+    CAP_CASE(CAP_SETUID);
+    CAP_CASE(CAP_SETPCAP);
+    CAP_CASE(CAP_LINUX_IMMUTABLE);
+    CAP_CASE(CAP_NET_BIND_SERVICE);
+    CAP_CASE(CAP_NET_BROADCAST);
+    CAP_CASE(CAP_NET_ADMIN);
+    CAP_CASE(CAP_NET_RAW);
+    CAP_CASE(CAP_IPC_LOCK);
+    CAP_CASE(CAP_IPC_OWNER);
+    CAP_CASE(CAP_SYS_MODULE);
+    CAP_CASE(CAP_SYS_RAWIO);
+    CAP_CASE(CAP_SYS_CHROOT);
+    CAP_CASE(CAP_SYS_PTRACE);
+    CAP_CASE(CAP_SYS_PACCT);
+    CAP_CASE(CAP_SYS_ADMIN);
+    CAP_CASE(CAP_SYS_BOOT);
+    CAP_CASE(CAP_SYS_NICE);
+    CAP_CASE(CAP_SYS_RESOURCE);
+    CAP_CASE(CAP_SYS_TIME);
+    CAP_CASE(CAP_SYS_TTY_CONFIG);
+    CAP_CASE(CAP_MKNOD);
+    CAP_CASE(CAP_LEASE);
+    CAP_CASE(CAP_AUDIT_WRITE);
+    CAP_CASE(CAP_AUDIT_CONTROL);
+    CAP_CASE(CAP_SETFCAP);
+    CAP_CASE(CAP_MAC_OVERRIDE);
+    CAP_CASE(CAP_MAC_ADMIN);
+    CAP_CASE(CAP_SYSLOG);
+    CAP_CASE(CAP_WAKE_ALARM);
+    CAP_CASE(CAP_BLOCK_SUSPEND);
+    CAP_CASE(CAP_AUDIT_READ);
+#ifdef CAP_PERFMON
+    CAP_CASE(CAP_PERFMON);
+#else
+    case 38:
+      return "CAP_PERFMON";
+#endif
+#ifdef CAP_BPF
+    CAP_CASE(CAP_BPF);
+#else
+    case 39:
+      return "CAP_BPF";
+#endif
+#ifdef CAP_CHECKPOINT_RESTORE
+    CAP_CASE(CAP_CHECKPOINT_RESTORE);
+#else
+    case 40:
+      return "CAP_CHECKPOINT_RESTORE";
+#endif
+#undef CAP_CASE
+    default:
+      return "CAP(" + std::to_string(cap) + ")";
+  }
+}
+
 bool HasCapabilityInSet(int cap, __u32 __user_cap_data_struct::*set) {
   if (!IsValidCap(cap)) {
     ADD_FAILURE() << "Invalid capability: " << cap;
@@ -60,6 +129,31 @@ bool HasCapabilityInSet(int cap, __u32 __user_cap_data_struct::*set) {
     return false;
   }
   return (caps[CAP_TO_INDEX(cap)].*set & CAP_TO_MASK(cap)) != 0;
+}
+
+::testing::AssertionResult HasCapabilitiesInSet(std::initializer_list<int> caps,
+                                                __u32 __user_cap_data_struct::*set,
+                                                std::string_view set_name) {
+  __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] = {};
+  if (CapGet(data) < 0) {
+    int err = errno;
+    return ::testing::AssertionFailure()
+           << "capget failed: " << strerror(err) << " (" << err << ")";
+  }
+  std::vector<std::string> missing;
+  for (int cap : caps) {
+    if (!IsValidCap(cap)) {
+      missing.push_back(CapabilityName(cap) + " (invalid)");
+    } else if ((data[CAP_TO_INDEX(cap)].*set & CAP_TO_MASK(cap)) == 0) {
+      missing.push_back(CapabilityName(cap));
+    }
+  }
+  if (missing.empty()) {
+    return ::testing::AssertionSuccess();
+  }
+  return ::testing::AssertionFailure()
+         << "Missing " << set_name << (missing.size() == 1 ? " capability: " : " capabilities: ")
+         << fxl::JoinStrings(missing, ", ");
 }
 
 fit::result<int> ResultFromSyscall(int res) {
@@ -143,6 +237,14 @@ bool HasCapabilityAmbient(int cap) {
 }
 
 bool HasCapabilityBounding(int cap) { return SAFE_SYSCALL(prctl(PR_CAPBSET_READ, cap)) == 1; }
+
+::testing::AssertionResult HasCapabilities(std::initializer_list<int> caps) {
+  return HasCapabilitiesInSet(caps, &__user_cap_data_struct::effective, "effective");
+}
+
+::testing::AssertionResult HasPermittedCapabilities(std::initializer_list<int> caps) {
+  return HasCapabilitiesInSet(caps, &__user_cap_data_struct::permitted, "permitted");
+}
 
 fit::result<int> TryUnsetCapabilityPermitted(int cap) {
   return TryModifyCapabilityInSet(cap, &__user_cap_data_struct::permitted, /*enable=*/false);

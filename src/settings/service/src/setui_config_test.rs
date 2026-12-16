@@ -9,8 +9,8 @@ use settings::{
     AgentConfiguration, DisplayConfiguration, EnabledInterfacesConfiguration, InputConfiguration,
     LightHardwareConfiguration, ServiceFlags,
 };
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -82,6 +82,7 @@ fn main() -> Result<(), Error> {
     for config in test_config.light_hardware_config.into_iter() {
         let light_config: LightHardwareConfiguration =
             read_config::<LightHardwareConfiguration>(&config)?;
+        light_config.validate()?;
 
         // Verify that no two light group names hash to the same value. This guarantee is important
         // for the light service to function properly. This also implicitly prevents two light

@@ -5,9 +5,6 @@
 import("//build/cpp/library_headers.gni")
 import("//build/dist/resource.gni")
 
-# Provides the additional_restricted_cpu variable.
-import("//src/bringup/lib/restricted-machine/loadable.gni")
-
 library_headers("headers") {
   testonly = true
 
@@ -51,16 +48,11 @@ source_set("restricted-machine") {
     "//zircon/system/ulib/pretty",
   ]
 
-  # The loadable code is built in the linux environment for one main reason:
-  # The Fuchsia build environment does not support ARM32.  When wrapping larger
-  # amounts of non-assembly, there may be workarounds necessary to be
-  # compatible with the linux build environment.
+  # The loadable code is built in the Linux toolchain environment as standalone
+  # ELFs without Fuchsia libc or runtime dependencies. When wrapping larger
+  # amounts of non-assembly, workarounds may be necessary to be compatible with
+  # the Linux build environment.
   data_deps = [ "loadable:caller(//build/toolchain:linux_$current_cpu)" ]
-  if (additional_restricted_cpu != "") {
-    data_deps += [
-      "loadable:caller(//build/toolchain:linux_$additional_restricted_cpu)",
-    ]
-  }
 }
 
 config("log_to_test") {
@@ -99,16 +91,11 @@ source_set("zxtest") {
   # Rely on implicit inclusion of //sdk/lib/fdio because
   # core tests is weird.
 
-  # The loadable code is built in the linux environment for one main reason:
-  # The Fuchsia build environment does not support ARM32.  When wrapping larger
-  # amounts of non-assembly, there may be workarounds necessary to be
-  # compatible with the linux build environment.
+  # The loadable code is built in the Linux toolchain environment as standalone
+  # ELFs without Fuchsia libc or runtime dependencies. When wrapping larger
+  # amounts of non-assembly, workarounds may be necessary to be compatible with
+  # the Linux build environment.
   data_deps = [ "loadable:caller(//build/toolchain:linux_$current_cpu)" ]
-  if (additional_restricted_cpu != "") {
-    data_deps += [
-      "loadable:caller(//build/toolchain:linux_$additional_restricted_cpu)",
-    ]
-  }
 }
 
 group("tests") {

@@ -72,6 +72,10 @@ std::ostream& fidl::ostream::Formatter<::test_handles::Handles>::Format(std::ost
   os << " = " << fidl::ostream::Formatted<::zx::vmo>(value.vmo_handle()) << ", ";
   os << "rights_handle";
   os << " = " << fidl::ostream::Formatted<::zx::vmo>(value.rights_handle()) << ", ";
+  os << "rights_basic_handle";
+  os << " = " << fidl::ostream::Formatted<::zx::socket>(value.rights_basic_handle()) << ", ";
+  os << "optional_rights_handle";
+  os << " = " << fidl::ostream::Formatted<::zx::vmo>(value.optional_rights_handle()) << ", ";
   os << "aliased_plain_handle_field";
   os << " = " << fidl::ostream::Formatted<::zx::handle>(value.aliased_plain_handle_field()) << ", ";
   os << "aliased_subtype_handle_field";
@@ -82,6 +86,15 @@ std::ostream& fidl::ostream::Formatter<::test_handles::Handles>::Format(std::ost
   os << " = " << fidl::ostream::Formatted<::fidl::ClientEnd<::test_handles::SomeProtocol>>(value.some_protocol()) << ", ";
   os << "request_some_protocol";
   os << " = " << fidl::ostream::Formatted<::fidl::ServerEnd<::test_handles::SomeProtocol>>(value.request_some_protocol()) << ", ";
+  os << "}";
+  return os;
+}
+
+std::ostream& fidl::ostream::Formatter<::test_handles::CounterHandle>::Format(std::ostream& os, const ::test_handles::CounterHandle& value) {
+  os << "test_handles::CounterHandle";
+  os << "{ ";
+  os << "counter_handle";
+  os << " = " << fidl::ostream::Formatted<::zx::counter>(value.counter_handle()) << ", ";
   os << "}";
   return os;
 }
@@ -137,6 +150,10 @@ namespace test_handles {
 
 std::ostream& operator<<(std::ostream& os, const ::test_handles::Handles& value) {
   return fidl::ostream::Formatter<::test_handles::Handles>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_handles::CounterHandle& value) {
+  return fidl::ostream::Formatter<::test_handles::CounterHandle>::Format(os, value);
 }
 
 std::ostream& operator<<(std::ostream& os, const ::test_handles::FdfHandles& value) {

@@ -1,0 +1,103 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "pciroot-banjo-adapter-dml",
+    dml = "meta/pciroot-banjo-adapter.dml",
+    driver_name = "pciroot-banjo-adapter",
+)
+
+driver_bind_bytecode(
+    name = "pciroot-banjo-adapter-bind",
+    bind_output = "pciroot-banjo-adapter.bindbc",
+    dml = ":pciroot-banjo-adapter-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["adapter.cc"],
+    hdrs = ["adapter.h"],
+    implementation_deps = [
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "pciroot-banjo-adapter-driver",
+    output_name = "pciroot-banjo-adapter",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "pciroot-banjo-adapter-component",
+    component_name = "pciroot-banjo-adapter",
+    dml = ":pciroot-banjo-adapter-dml",
+    visibility = ["//src/devices/pci:__subpackages__"],
+    deps = [
+        ":pciroot-banjo-adapter-bind",
+        ":pciroot-banjo-adapter-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "pciroot-banjo-adapter-test-bin",
+    srcs = [
+        "adapter-test.cc",
+        "fake_pciroot.h",
+    ],
+    gn_output_name = "pciroot-banjo-adapter-test",
+    deps = [
+        ":common",
+        "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/pci/drivers/pci/test:fakes",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-msi",
+        "//src/devices/testing/fake-resource",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/public",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "pciroot-banjo-adapter-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":pciroot-banjo-adapter-test-bin"],
+)

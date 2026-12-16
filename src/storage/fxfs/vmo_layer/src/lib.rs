@@ -141,13 +141,17 @@ impl Drop for MappedVmo {
 /// [`ReadObjectHandle::read_aligned`] panics via `unreachable!`.
 #[derive(Debug)]
 pub struct VmoLayerObject {
+    // Field order matters: `mapped` must be dropped (unmapping the VMO) before `_lease` is dropped
+    // and signals `EVENTPAIR_PEER_CLOSED` to the host.
     mapped: MappedVmo,
+    _lease: zx::EventPair,
     object_id: u64,
     block_size: BlockSize,
 }
 
 impl VmoLayerObject {
-    /// Creates a new `VmoLayerObject` by mapping `vmo` up to its content size.
+    /// Creates a new `VmoLayerObject` by mapping `vmo` up to its content size and holding `lease`
+    /// alive until after the VMO is unmapped on drop.
     ///
     /// # Safety
     ///
@@ -159,11 +163,16 @@ impl VmoLayerObject {
     ///
     /// Returns an error if querying `vmo`'s content size fails or if [`MappedVmo::new`] fails
     /// (for example, if `vmo` is resizable or its content size exceeds its VMO size).
-    pub unsafe fn new(vmo: zx::Vmo, object_id: u64, block_size: BlockSize) -> Result<Self, Error> {
+    pub unsafe fn new(
+        vmo: zx::Vmo,
+        lease: zx::EventPair,
+        object_id: u64,
+        block_size: BlockSize,
+    ) -> Result<Self, Error> {
         let len = vmo.get_content_size().context("Failed to get VMO content size")? as usize;
         // SAFETY: Upheld by caller.
         let mapped = unsafe { MappedVmo::new(vmo, len) }.context("Failed to map layer VMO")?;
-        Ok(Self { mapped, object_id, block_size })
+        Ok(Self { mapped, _lease: lease, object_id, block_size })
     }
 }
 
@@ -220,6 +229,7 @@ impl LayerObject for VmoLayerObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zx::Peered as _;
 
     #[fuchsia::test]
     fn test_mapped_vmo_io_error_signal() {
@@ -256,33 +266,44 @@ mod tests {
         vmo.set_content_size(&(data.len() as u64)).unwrap();
         let expected_koid = vmo.koid().unwrap();
         let vmo_dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let (host_lease, client_lease) = zx::EventPair::create();
 
         // SAFETY: `vmo_dup` is only used to signal `USER_0`; the VMO contents are never mutated
         // after mapping.
-        let layer = unsafe { VmoLayerObject::new(vmo, 42, BlockSize::SIZE_4KIB) }.unwrap();
+        let layer =
+            unsafe { VmoLayerObject::new(vmo, client_lease, 42, BlockSize::SIZE_4KIB) }.unwrap();
         assert_eq!(layer.object_id(), 42);
         assert_eq!(layer.block_size(), BlockSize::SIZE_4KIB);
         assert_eq!(layer.get_size(), data.len() as u64);
         assert_eq!(layer.as_slice(), Some(data.as_slice()));
         assert_eq!(layer.get_vmo().unwrap().koid().unwrap(), expected_koid);
         assert!(!layer.has_io_error());
+        assert!(!host_lease.is_closed().unwrap());
 
         layer.prefetch(0..data.len() as u64);
         layer.purge_cached_data();
 
         vmo_dup.signal(zx::Signals::empty(), zx::Signals::USER_0).unwrap();
         assert!(layer.has_io_error());
+
+        drop(layer);
+        assert!(host_lease.is_closed().unwrap());
     }
 
     #[fuchsia::test]
     fn test_vmo_layer_object_empty() {
         let vmo = zx::Vmo::create(0).unwrap();
+        let (host_lease, client_lease) = zx::EventPair::create();
         // SAFETY: No other handle exists and the VMO is empty and never mutated.
-        let layer = unsafe { VmoLayerObject::new(vmo, 7, BlockSize::SIZE_4KIB) }.unwrap();
+        let layer =
+            unsafe { VmoLayerObject::new(vmo, client_lease, 7, BlockSize::SIZE_4KIB) }.unwrap();
         assert_eq!(layer.get_size(), 0);
         assert_eq!(layer.as_slice(), Some(&[][..]));
         assert!(!layer.has_io_error());
         layer.purge_cached_data();
+        assert!(!host_lease.is_closed().unwrap());
+        drop(layer);
+        assert!(host_lease.is_closed().unwrap());
     }
 
     #[fuchsia::test]

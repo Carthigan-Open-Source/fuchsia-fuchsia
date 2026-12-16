@@ -33,8 +33,3 @@ group("speedtest") {
 group("bin") {
   public_deps = [ ":ffx_speedtest_tool_versioned" ]
 }
-
-group("tests") {
-  testonly = true
-  deps = [ "common:tests" ]
-}

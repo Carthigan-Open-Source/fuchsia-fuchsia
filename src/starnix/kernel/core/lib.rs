@@ -15,7 +15,6 @@ pub mod power;
 pub mod ptrace;
 pub mod security;
 pub mod signals;
-pub mod syscalls;
 pub mod task;
 pub mod testing;
 pub mod time;

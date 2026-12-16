@@ -375,6 +375,9 @@ func genArgs(
 	if contextSpec.RustToolchainDir != "" {
 		vars["rustc_prefix"] = filepath.Join(contextSpec.RustToolchainDir)
 	}
+	if contextSpec.RustBindgenDir != "" {
+		vars["rust_bindgen_prefix"] = filepath.Join(contextSpec.RustBindgenDir)
+	}
 
 	// Only set these GN variables if they are != the default value
 	// (which is false).

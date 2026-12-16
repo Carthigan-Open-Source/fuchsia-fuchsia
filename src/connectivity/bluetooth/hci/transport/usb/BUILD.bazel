@@ -5,12 +5,9 @@
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
-load(
-    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
-    "deprecated_do_not_use_legacy_dfv1_cc_driver",
-    "deprecated_do_not_use_legacy_dfv1_driver_component",
-)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
@@ -30,12 +27,6 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia.usb"],
 )
 
-# Transitively #includes headers from //src/lib/ddktl:ddktl without a direct
-# dependency.
-# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
-# Allow dependents to #include transitive public_deps headers without
-# declaring direct dependencies on them.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
 fx_cc_library(
     name = "common",
     srcs = ["bt_transport_usb.cc"],
@@ -53,26 +44,23 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
         "//sdk/lib/async:async-cpp",
-        "//sdk/lib/async-loop:async-loop-cpp",
-        "//sdk/lib/async-loop:async-loop-default",
-        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/fit",
         "//sdk/lib/stdcompat",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
-        "//src/devices/lib/driver",
         "//src/devices/lib/driver:driver_runtime",
-        "//src/devices/usb/lib/usb",
-        "//src/lib/ddk",
-        "//src/lib/ddktl",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
         "//src/lib/listnode",
-        "//zircon/system/public",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync",
     ],
     alwayslink = True,
 )
 
-deprecated_do_not_use_legacy_dfv1_cc_driver(
+cc_driver(
     name = "bt-transport-usb-driver",
     build_flags = [
         "//build/config:all_source",
@@ -82,7 +70,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     deps = [":common"],
 )
 
-deprecated_do_not_use_legacy_dfv1_driver_component(
+driver_component(
     name = "bt-transport-usb",
     dml = ":bt_transport_usb-dml",
     visibility = ["//src/connectivity/bluetooth:__pkg__"],
@@ -113,15 +101,14 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
         "//sdk/lib/async",
         "//sdk/lib/async:async-cpp",
-        "//sdk/lib/fdio",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/fit",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
-        "//src/devices/testing/mock-ddk",
-        "//src/devices/usb/lib/usb",
         "//src/devices/usb/testing/descriptor-builder",
         "//src/lib/fxl/test:gtest_main",
-        "//src/lib/testing/loop_fixture",
         "//zircon/system/ulib/sync",
         "@com_google_googletest//:gtest",
     ],

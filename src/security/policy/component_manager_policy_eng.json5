@@ -700,6 +700,7 @@
                 "/core/fastboot-tcp",
                 "/core/fastboot-usb",
                 "/core/fdomain-uart-driver",
+                "/core/gce-netboot-fetcher",
                 "/core/remote-control",
                 "/core/sshd-host",
                 "/core/stressor",

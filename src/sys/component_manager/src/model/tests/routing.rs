@@ -19,8 +19,11 @@ use {
         },
         component::{IncomingCapabilities, StartReason, WeakExtendedInstance},
         testing::{
-            echo_service::EchoProtocol, mocks::ControllerActionResponse, out_dir::OutDir,
-            routing_test_helpers::*, test_helpers::*,
+            echo_service::EchoProtocol,
+            mocks::{ControllerActionResponse, ManagedNamespace},
+            out_dir::OutDir,
+            routing_test_helpers::*,
+            test_helpers::*,
         },
     },
     ::routing::{
@@ -3977,6 +3980,124 @@ fn capability_requested_protocol_on_delivery_readable() {
 
         // Receive the reply.
         echo_call.await.unwrap();
+    });
+    executor.run_until_stalled(&mut test_body).unwrap();
+}
+
+/// Connects to the capability requested event stream in the namespace of `provider` from
+/// `build_realm_for_capability_requested_tests`.
+async fn connect_to_capability_requested_events(
+    namespace_provider: &ManagedNamespace,
+) -> fcomponent::EventStreamProxy {
+    capability_util::connect_to_svc_in_namespace::<fcomponent::EventStreamMarker>(
+        namespace_provider,
+        &"/events/capability_requested".parse().unwrap(),
+    )
+    .await
+}
+
+/// Connects to `foo_svc` from the namespace of `consumer` from
+/// `build_realm_for_capability_requested_tests`. `provider` receives the request as a capability
+/// requested event.
+async fn connect_to_foo_svc(namespace_consumer: &ManagedNamespace) -> echo::EchoProxy {
+    capability_util::connect_to_svc_in_namespace::<echo::EchoMarker>(
+        namespace_consumer,
+        &"/svc/hippo".parse().unwrap(),
+    )
+    .await
+}
+
+fn assert_foo_svc_requested(events: Vec<fcomponent::Event>) {
+    assert_matches!(
+        &events[..],
+        [fcomponent::Event {
+            payload: Some(fcomponent::EventPayload::CapabilityRequested(
+                fcomponent::CapabilityRequestedPayload {
+                    name: Some(name),
+                    capability: Some(_),
+                    ..
+                }
+            )),
+            ..
+        }] if name == "foo_svc"
+    );
+}
+
+/// A component that receives capability requests over a capability requested event stream should
+/// keep receiving them after it restarts, including the requests that arrive while it's stopped.
+///
+/// This is a regression test for https://fxbug.dev/521639314, where the event stream connection
+/// that the component made before it stopped kept taking the requests and dropping them, and the
+/// connection that it made after it restarted didn't receive any.
+#[fuchsia::test]
+fn capability_requested_events_after_restart() {
+    // Building the `RoutingTest` may stall so we run it outside of `run_until_stalled`.
+    let mut executor = fasync::TestExecutor::new();
+    let test = executor
+        .run_singlethreaded(build_realm_for_capability_requested_tests(DeliveryType::Immediate));
+
+    let mut test_body = Box::pin(async move {
+        let provider_url = RoutingTest::resolved_url("provider");
+        let namespace_consumer = test.bind_and_get_namespace("consumer".parse().unwrap()).await;
+        let namespace_provider = test.bind_and_get_namespace("provider".parse().unwrap()).await;
+        let provider = test.model.root().find(&"provider".parse().unwrap()).await.unwrap();
+
+        let event_stream = connect_to_capability_requested_events(&namespace_provider).await;
+        let _echo_proxy = connect_to_foo_svc(&namespace_consumer).await;
+        assert_foo_svc_requested(event_stream.get_next().await.unwrap());
+
+        // The provider stops while it's waiting for the next event, like it would if it crashed.
+        let get_next = event_stream.get_next();
+        _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        drop(get_next);
+        drop(event_stream);
+        provider.stop().await.unwrap();
+
+        // The next request for `foo_svc` starts the provider again.
+        test.mock_runner.reset_wait_for_url(&provider_url);
+        let _echo_proxy = connect_to_foo_svc(&namespace_consumer).await;
+        test.mock_runner.wait_for_url(&provider_url).await;
+
+        // The provider receives the request once it connects to its event stream again.
+        let namespace_provider = test.mock_runner.get_namespace(&provider_url).unwrap();
+        let event_stream = connect_to_capability_requested_events(&namespace_provider).await;
+        assert_foo_svc_requested(event_stream.get_next().await.unwrap());
+    });
+    executor.run_until_stalled(&mut test_body).unwrap();
+}
+
+/// If a component connects to its capability requested event stream more than once, only one of
+/// the connections receives capability requests at a time. When it's closed, another connection
+/// starts receiving them.
+#[fuchsia::test]
+fn capability_requested_events_move_to_next_connection() {
+    // Building the `RoutingTest` may stall so we run it outside of `run_until_stalled`.
+    let mut executor = fasync::TestExecutor::new();
+    let test = executor
+        .run_singlethreaded(build_realm_for_capability_requested_tests(DeliveryType::Immediate));
+
+    let mut test_body = Box::pin(async move {
+        let namespace_consumer = test.bind_and_get_namespace("consumer".parse().unwrap()).await;
+        let namespace_provider = test.bind_and_get_namespace("provider".parse().unwrap()).await;
+
+        let event_stream_1 = connect_to_capability_requested_events(&namespace_provider).await;
+        let event_stream_2 = connect_to_capability_requested_events(&namespace_provider).await;
+        let mut get_next_1 = pin!(event_stream_1.get_next());
+        TestExecutor::poll_until_stalled(&mut get_next_1).await.expect_pending("no events yet");
+        let mut get_next_2 = pin!(event_stream_2.get_next());
+        TestExecutor::poll_until_stalled(&mut get_next_2).await.expect_pending("no events yet");
+
+        // The first connection to wait for events receives the request.
+        let _echo_proxy = connect_to_foo_svc(&namespace_consumer).await;
+        assert_foo_svc_requested(get_next_1.await.unwrap());
+        TestExecutor::poll_until_stalled(&mut get_next_2)
+            .await
+            .expect_pending("only one connection should receive events");
+
+        // Once the first connection is closed, the second one receives requests.
+        drop(event_stream_1);
+        let _echo_proxy = connect_to_foo_svc(&namespace_consumer).await;
+        assert_foo_svc_requested(get_next_2.await.unwrap());
     });
     executor.run_until_stalled(&mut test_body).unwrap();
 }

@@ -841,10 +841,12 @@ impl UsbZeroFunctionDevice {
         let disable_res = self.cleanup_endpoints().await;
         // Record the speed only once the endpoints are running so that a failed
         // configuration leaves the device fully unconfigured.
+        self.is_configured = false;
         self.speed = None;
         if !configured {
             return disable_res;
         }
+        disable_res?;
 
         self.activate_endpoints(speed).await?;
 
@@ -1149,7 +1151,7 @@ impl UsbZeroFunctionDevice {
             .ok()
             .and_then(|raw| EndpointAddress::try_from(raw).ok())
             .ok_or(Status::NOT_SUPPORTED)?;
-        if !self.has_endpoint(ep_addr) {
+        if !ep_addr.is_control() && (!self.is_configured || !self.has_endpoint(ep_addr)) {
             return Err(Status::NOT_SUPPORTED);
         }
         Ok(ep_addr)

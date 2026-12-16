@@ -112,6 +112,33 @@ style, typing, and mocking checks to the global Python best-practices skill.
   src/testing/end_to_end/honeydew` to sync `BUILD.gn` (or wire them into
   `ghoneydew` in `ghoneydew/BUILD.gn`), and wire tests into `unit_tests` /
   `functional_tests` in `BUILD.gn`.
+- **Transport runtime availability:** `Transport.__init_subclass__`
+  (`honeydew/transports/transport.py`) automatically wraps every public
+  sync/async instance method and property (including `PersistentProperty` and
+  `cached_property`) on `Transport` subclasses with
+  `@transport.ensure_available` so unavailable transports fail fast with
+  `errors.NotEnabledError` (see
+  `src/testing/end_to_end/honeydew/markdowns/contributing.md` for full rules):
+  - There is no need to explicitly decorate normal public transport methods with
+    `@transport.ensure_available` or add manual `is_available` checks inside
+    them; use `@transport.allow_when_unavailable` only for explicit lifecycle or
+    metadata opt-outs (such as `close()` or `on_device_boot()`), and override
+    `is_available` (`True`) / `set_available()` (`errors.NotSupportedError`) on
+    always-available transports like `Serial`.
+  - In `FuchsiaController`, access the context via `self.ctx` (never `self._ctx`
+    outside `create_context()` and the `ctx` property) so stale contexts are
+    refreshed automatically after availability or address changes.
+  - Never branch on `is_available` to turn a single-transport Honeydew method
+    (such as `wait_for_offline()`, `wait_for_online()`, or `reboot()`) into a
+    silent no-op; let `errors.NotEnabledError` propagate. Only skip unavailable
+    transports in multi-transport aggregators (`_check_connections()`), optional
+    secondary legs (`AndroidDevice` ADB waits), or reconnect/boot callbacks, and
+    do not gate availability checks on `"<name>" in self.__dict__` (which can
+    obscure lazy transport initialization).
+  - Honeydew library methods should not toggle `set_available()` unless they
+    actually enable/disable the transport on the target; callers using
+    `set_available()` must pair it with target-side commands (such as `usb-cli`)
+    and restore availability in `try ... finally` / `teardown_test()`.
 - **Sync by default in Honeydew:** Prefer synchronous (`def`) methods unless
   there is a genuine need for `async` (the method actually awaits an async FIDL
   call, async affordance, or async device lifecycle operation). Flag newly added

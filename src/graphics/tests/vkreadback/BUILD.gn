@@ -17,12 +17,10 @@ source_set("helper") {
     "vkreadback.h",
   ]
 
-  deps = [
-    "//src/graphics/tests/common",
-    "//zircon/system/ulib/zx",
-  ]
+  deps = [ "//zircon/system/ulib/zx" ]
 
   public_deps = [
+    "//src/graphics/tests/common",
     "//src/lib/vulkan",
     "//third_party/googletest:gtest_no_testonly",
     "//zircon/system/ulib/zx",
@@ -36,6 +34,7 @@ cc_test_executable("vkreadback_test") {
   deps = [
     ":helper",
     "../common:gtest_main",
+    "//src/graphics/tests/common",
   ]
 
   if (is_fuchsia) {

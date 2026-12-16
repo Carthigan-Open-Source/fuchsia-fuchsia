@@ -80,7 +80,7 @@ rust_library(
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
         "//third_party/rust_crates/vendor/cfg-if-1.0.5:cfg_if",
         "//third_party/rust_crates/vendor/log-0.4.35:log",
-        "//third_party/rust_crates/vendor/magma-gpu-0.1.90:magma_gpu",
+        "//third_party/rust_crates/vendor/magma-gpu-0.1.91:magma_gpu",
         "//third_party/rust_crates/vendor/serde-1.0.229:serde",
         "//third_party/rust_crates/vendor/serde_json-1.0.154:serde_json",
         "//third_party/rust_crates/vendor/thiserror-1.0.69:thiserror",

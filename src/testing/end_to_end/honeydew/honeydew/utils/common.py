@@ -39,9 +39,8 @@ def validate_timeout_arg(
     """Validates and normalizes a Honeydew timeout argument (in seconds).
 
     Args:
-        timeout: Timeout in seconds. Must not be NaN. `None` or positive
-            infinity represents an unbounded wait. Non-positive values fail
-            immediately with `HoneydewTimeoutError`.
+        timeout: Timeout in seconds. Must be positive and not NaN. `None` or
+            positive infinity represents an unbounded wait.
         max_timeout: Optional finite positive upper bound in seconds. Must be
             finite and positive if provided. If `None` (default), no upper
             bound is applied. Finite `timeout` values exceeding `max_timeout`
@@ -52,7 +51,8 @@ def validate_timeout_arg(
         positive finite timeout in seconds (capped at `max_timeout` if set).
 
     Raises:
-        HoneydewTimeoutError: If `timeout` is `<= 0`.
+        ValueError: If `timeout` is NaN or `<= 0`, or if `max_timeout` is
+            provided and not a finite positive number.
     """
     if max_timeout is not None and (
         not math.isfinite(max_timeout) or max_timeout <= 0
@@ -65,9 +65,7 @@ def validate_timeout_arg(
     if math.isnan(timeout):
         raise ValueError(f"timeout must not be NaN, got {timeout}")
     if timeout <= 0:
-        raise errors.HoneydewTimeoutError(
-            f"Timeout already expired (timeout={timeout}s)"
-        )
+        raise ValueError(f"timeout must be positive, got {timeout}")
     if math.isinf(timeout):
         return None
     if max_timeout is not None and timeout > max_timeout:

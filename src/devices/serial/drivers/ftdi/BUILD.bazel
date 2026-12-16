@@ -5,11 +5,6 @@
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
-load(
-    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
-    "deprecated_do_not_use_legacy_dfv1_cc_driver",
-    "deprecated_do_not_use_legacy_dfv1_driver_component",
-)
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
@@ -45,33 +40,37 @@ fx_cc_library(
     build_flags = [
         "//build/config:all_source",
         "//build/config/fuchsia:enable_zircon_asserts",
-        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
-        # rather than builders.
-        "//build/cpp:fidl-wire-deprecated-mutable-tables",
     ],
     implementation_deps = [
-        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
-        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
-        "//sdk/lib/stdcompat",
-        "//src/devices/lib/driver",
-        "//src/devices/lib/driver:driver_runtime",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/logging/cpp",
     ],
     visibility = ["//src/devices/serial/drivers/ftdi/test:__pkg__"],
     deps = [
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
         "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        # Required in Bazel because usb-fidl-dfv2-compat-logging headers
+        # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/fit",
         "//sdk/lib/stdcompat",
-        "//src/devices/usb/lib/usb",
-        "//src/lib/ddk",
-        "//src/lib/ddktl",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zx",
@@ -79,7 +78,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
-deprecated_do_not_use_legacy_dfv1_cc_driver(
+cc_driver(
     name = "ftdi-driver",
     output_name = "ftdi",
     deps = [
@@ -87,7 +86,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     ],
 )
 
-deprecated_do_not_use_legacy_dfv1_driver_component(
+driver_component(
     name = "ftdi",
     dml = ":ftdi-dml",
     visibility = ["//src/devices/serial:__subpackages__"],

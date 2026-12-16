@@ -14,6 +14,7 @@ rustc_binary(
         "src/consistency_checker.rs",
         "src/generator.rs",
         "src/main.rs",
+        "src/manifest.rs",
         "src/parser.rs",
     ],
     edition = "2024",
@@ -21,13 +22,15 @@ rustc_binary(
     # Referenced by the trf_test GN template across the repository.
     visibility = ["//:__subpackages__"],
     deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+        "//src/lib/fidl/rust/fidl",
+        "//src/sys/lib/cm_rust",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:handlebars",
         "//third_party/rust_crates/vendor:quote",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
-        "//third_party/rust_crates/vendor:serde_json5",
         "//third_party/rust_crates/vendor:syn",
     ],
 )

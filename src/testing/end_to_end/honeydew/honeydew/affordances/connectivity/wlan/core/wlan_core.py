@@ -512,53 +512,17 @@ class WlanCore(Affordance, AsyncLazyReady):
     @ensure_ready
     async def ensure_single_phy(self) -> Phy:
         """Asserts there is only one PHY device and returns its Phy object."""
-        proxy, server = self._fc_transport.channel_create()
-        device_watcher_client = f_wlan_device_service.DeviceWatcherClient(
-            proxy.take()
-        )
-        self._device_monitor_proxy.watch_devices(watcher=server.take())
-
-        phy_id = None
-        async with DeviceWatcherEventHandler(device_watcher_client) as ctx:
-            while True:
-                try:
-                    # E2E tests should run sufficiently long after
-                    # boot that any additional PHY will already be in
-                    # the queue, even if they bind some non-trivial
-                    # time after the first PHY. In other words, a small
-                    # non-zero timeout is sufficient.
-                    next_txn = await asyncio.wait_for(
-                        ctx.txn_queue.get(), timeout=0.1
-                    )
-                    if isinstance(
-                        next_txn,
-                        f_wlan_device_service.DeviceWatcherOnPhyAddedRequest,
-                    ):
-                        if phy_id is not None:
-                            raise HoneydewWlanError(
-                                f"Detected second PHY {next_txn.phy_id}! First PHY was {phy_id}."
-                            )
-                        phy_id = next_txn.phy_id
-                    elif isinstance(
-                        next_txn,
-                        (
-                            f_wlan_device_service.DeviceWatcherOnIfaceAddedRequest,
-                            f_wlan_device_service.DeviceWatcherOnIfaceRemovedRequest,
-                            f_wlan_device_service.DeviceWatcherOnPhyRemovedRequest,
-                        ),
-                    ):
-                        logger.info(
-                            "Ignoring DeviceWatcher event: %s",
-                            next_txn,
-                        )
-                except TimeoutError:
-                    logger.debug("Assuming all DeviceWatcher events observed.")
-                    break
-
-        if phy_id is None:
-            raise HoneydewWlanError("DeviceWatcher failed to report a phy.")
+        phy_list = (await self._device_monitor_proxy.list_phys()).phy_list
+        if len(phy_list) == 0:
+            raise HoneydewWlanError(
+                "DeviceMonitor.ListPhys() reported no PHYs."
+            )
+        if len(phy_list) > 1:
+            raise HoneydewWlanError(
+                f"Expected a single PHY, but found {len(phy_list)}: {list(phy_list)}"
+            )
         return Phy(
-            phy_id=phy_id,
+            phy_id=phy_list[0],
             device_monitor=self._device_monitor_proxy,
             fuchsia_controller=self._fc_transport,
         )
@@ -645,70 +609,6 @@ class ConnectTransactionEventHandler(f_wlan_sme.ConnectTransactionEventHandler):
     async def __aenter__(self) -> ConnectTransactionContext:
         self.server_task = asyncio.create_task(self.serve())
         return ConnectTransactionContext(txn_queue=self.txn_queue)
-
-    async def __aexit__(self, *args: object) -> None:
-        if self.server_task is not None:
-            self.server_task.cancel()
-            try:
-                await self.server_task
-            except asyncio.CancelledError:
-                pass
-
-
-@dataclass
-class DeviceWatcherContext:
-    txn_queue: asyncio.Queue[
-        f_wlan_device_service.DeviceWatcherOnPhyAddedRequest
-        | f_wlan_device_service.DeviceWatcherOnPhyRemovedRequest
-        | f_wlan_device_service.DeviceWatcherOnIfaceAddedRequest
-        | f_wlan_device_service.DeviceWatcherOnIfaceRemovedRequest
-    ]
-
-
-class DeviceWatcherEventHandler(
-    f_wlan_device_service.DeviceWatcherEventHandler
-):
-    def __init__(
-        self,
-        client: FidlClient,
-    ) -> None:
-        self.client = client
-        self.server_task: asyncio.Task[None] | None = None
-
-    def on_phy_added(
-        self, request: f_wlan_device_service.DeviceWatcherOnPhyAddedRequest
-    ) -> None:
-        logger.debug("DeviceWatcher.OnPhyAdded() called with %s", request)
-        self.txn_queue.put_nowait(request)
-
-    def on_phy_removed(
-        self, request: f_wlan_device_service.DeviceWatcherOnPhyRemovedRequest
-    ) -> None:
-        logger.debug("DeviceWatcher.OnPhyRemoved() called with %s", request)
-        self.txn_queue.put_nowait(request)
-
-    def on_iface_added(
-        self, request: f_wlan_device_service.DeviceWatcherOnIfaceAddedRequest
-    ) -> None:
-        logger.debug("DeviceWatcher.OnIfaceAdded() called with %s", request)
-        self.txn_queue.put_nowait(request)
-
-    def on_iface_removed(
-        self, request: f_wlan_device_service.DeviceWatcherOnIfaceRemovedRequest
-    ) -> None:
-        logger.debug("DeviceWatcher.OnIfaceRemoved() called with %s", request)
-        self.txn_queue.put_nowait(request)
-
-    async def __aenter__(self) -> DeviceWatcherContext:
-        super().__init__(client=self.client)
-        self.txn_queue: asyncio.Queue[
-            f_wlan_device_service.DeviceWatcherOnPhyAddedRequest
-            | f_wlan_device_service.DeviceWatcherOnPhyRemovedRequest
-            | f_wlan_device_service.DeviceWatcherOnIfaceAddedRequest
-            | f_wlan_device_service.DeviceWatcherOnIfaceRemovedRequest
-        ] = asyncio.Queue()
-        self.server_task = asyncio.create_task(self.serve())
-        return DeviceWatcherContext(txn_queue=self.txn_queue)
 
     async def __aexit__(self, *args: object) -> None:
         if self.server_task is not None:

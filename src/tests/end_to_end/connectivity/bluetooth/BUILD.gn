@@ -53,6 +53,10 @@ if (is_host) {
       "//src/tests/end_to_end/connectivity/bluetooth/profiles/le:*",
       "//src/tests/end_to_end/connectivity/bluetooth/smoke:*",
     ]
+    deps = [
+      "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_python",
+      "//src/testing/end_to_end/honeydew",
+    ]
     enable_mypy = true
   }
 }

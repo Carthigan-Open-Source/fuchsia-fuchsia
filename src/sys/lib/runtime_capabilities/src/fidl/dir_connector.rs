@@ -108,3 +108,119 @@ impl GetEntryInfo for DirConnectorDirectoryEntry {
         EntryInfo::new(fio::INO_UNKNOWN, fio::DirentType::Directory)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CapabilityBound, Dictionary, WeakInstanceToken};
+    use fuchsia_async as fasync;
+    use fuchsia_sync::Mutex;
+    use vfs::directory::entry::serve_directory;
+
+    /// A directory that records the open requests that reach it. This stands in for a directory
+    /// that a `DirConnector` forwards requests to over a connection with more rights than the
+    /// `DirConnector` allows, such as component manager's connection to a component's outgoing
+    /// directory.
+    #[derive(Default)]
+    struct RecordingDir {
+        opens: Mutex<Vec<(String, fio::Flags)>>,
+    }
+
+    impl DirectoryEntry for RecordingDir {
+        fn open_entry(self: Arc<Self>, request: OpenRequest<'_>) -> Result<(), zx::Status> {
+            request.open_remote(self)
+        }
+    }
+
+    impl GetEntryInfo for RecordingDir {
+        fn entry_info(&self) -> EntryInfo {
+            EntryInfo::new(fio::INO_UNKNOWN, fio::DirentType::Directory)
+        }
+    }
+
+    impl RemoteLike for RecordingDir {
+        fn open(
+            self: Arc<Self>,
+            _scope: ExecutionScope,
+            path: vfs::path::Path,
+            flags: fio::Flags,
+            _object_request: ObjectRequestRef<'_>,
+        ) -> Result<(), zx::Status> {
+            self.opens.lock().push((path.as_ref().to_string(), flags));
+            Ok(())
+        }
+    }
+
+    /// Opens `path` in `dir` with `flags`, and waits for the server to close the new connection.
+    async fn open_and_wait_for_close(dir: &fio::DirectoryProxy, path: &str, flags: fio::Flags) {
+        let (client_end, server_end) = fidl::handle::Channel::create();
+        dir.open(path, flags, &fio::Options::default(), server_end).unwrap();
+        fasync::Channel::from_channel(client_end).on_closed().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn create_and_truncate_require_rights() {
+        let read_only_dir = Arc::new(RecordingDir::default());
+        let read_write_dir = Arc::new(RecordingDir::default());
+        let dict = Dictionary::new();
+        let read_only =
+            DirConnector::from_directory_entry(read_only_dir.clone(), fio::PERM_READABLE);
+        assert!(dict.insert("read_only".parse().unwrap(), read_only.into()).is_none());
+        let read_write = DirConnector::from_directory_entry(
+            read_write_dir.clone(),
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+        );
+        assert!(dict.insert("read_write".parse().unwrap(), read_write.into()).is_none());
+
+        // Serve the dictionary with the flags that component manager uses for namespace entries
+        // that are backed by dictionaries. The resulting connection may create objects, so it's up
+        // to the `DirConnector`s to reject requests that they don't have the rights for.
+        let scope = ExecutionScope::new();
+        let dir = serve_directory(
+            dict.try_into_directory_entry(scope.clone(), WeakInstanceToken::new_invalid()).unwrap(),
+            &scope,
+            fio::Flags::PROTOCOL_DIRECTORY
+                | fio::PERM_READABLE
+                | fio::Flags::PERM_INHERIT_WRITE
+                | fio::Flags::PERM_INHERIT_EXECUTE,
+        )
+        .unwrap()
+        .into_proxy();
+
+        let create_flags = [
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE,
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FLAG_MAYBE_CREATE,
+            fio::PERM_READABLE
+                | fio::Flags::PROTOCOL_FILE
+                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+        ];
+        let open_flags = fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE;
+
+        // Requests to create an object or to truncate a file aren't forwarded by the read-only
+        // `DirConnector`, but requests to open an existing object are.
+        for flags in
+            create_flags.into_iter().chain([open_flags | fio::Flags::FILE_TRUNCATE, open_flags])
+        {
+            open_and_wait_for_close(&dir, "read_only/foo", flags).await;
+        }
+        assert_eq!(*read_only_dir.opens.lock(), vec![("foo".to_string(), open_flags)]);
+
+        // The read-write `DirConnector` forwards requests to create an object or to truncate a
+        // file.
+        let read_write_flags: Vec<_> = create_flags
+            .into_iter()
+            .chain([open_flags | fio::Flags::PERM_WRITE_BYTES | fio::Flags::FILE_TRUNCATE])
+            .collect();
+        for flags in &read_write_flags {
+            open_and_wait_for_close(&dir, "read_write/foo", *flags).await;
+        }
+        assert_eq!(
+            *read_write_dir.opens.lock(),
+            read_write_flags
+                .into_iter()
+                .map(|flags| ("foo".to_string(), flags))
+                .collect::<Vec<_>>()
+        );
+    }
+}

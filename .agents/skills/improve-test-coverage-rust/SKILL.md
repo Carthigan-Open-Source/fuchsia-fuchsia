@@ -28,12 +28,14 @@ fx set <product>.<board> --variant coverage-rust --with <test_package_label> --i
 ```
 
 *Example for minimal product:*
+
 ```bash
 fx set minimal.x64 --variant coverage-rust --with //zircon/system/ulib/fbl/rust:fbl-rust-test-pkg --include-clippy=false
 ```
 
 ### 2. Perform the Build
 Run the incremental build to compile the codebase and package the tests:
+
 ```bash
 fx build
 ```
@@ -41,6 +43,7 @@ fx build
 ### 3. Generate the LCOV Profile
 Run `fx coverage` to spin up a headless emulator, launch the test package,
 collect runtime coverage counters, and output an `lcov.info` file:
+
 ```bash
 fx coverage --lcov-output-path $FUCHSIA_DIR/lcov.info <test_package_name>
 ```
@@ -49,11 +52,13 @@ fx coverage --lcov-output-path $FUCHSIA_DIR/lcov.info <test_package_name>
 Use the parsing script [scripts/parse-coverage.py](scripts/parse-coverage.py) to
 extract coverage metrics for your target crate and list uncovered lines
 concisely:
+
 ```bash
 python3 .agents/skills/improve-test-coverage-rust/scripts/parse-coverage.py <lcov_file> <target_prefix_path>
 ```
 
 *Example:*
+
 ```bash
 python3 .agents/skills/improve-test-coverage-rust/scripts/parse-coverage.py lcov.info zircon/system/ulib/fbl/rust/
 ```
@@ -73,6 +78,7 @@ show as uncovered.
 
 **Solution**: Add targeted tests marked with `#[cfg(debug_assertions)]` and
 `#[should_panic]` that pass invalid inputs to explicitly trigger the panic.
+
 ```rust
 #[test]
 #[cfg(debug_assertions)]
@@ -92,6 +98,7 @@ parameter generators) do not generate runtime coverage counters.
 
 **Solution**: Add a unit test that invokes the `const fn` at runtime with
 non-const variables and asserts the correct output.
+
 ```rust
 #[test]
 fn test_magic_runtime() {
@@ -104,6 +111,7 @@ fn test_magic_runtime() {
 Proc macro attributes or derive macros generate code. Even if 100% of the
 generated code is hit, LLVM line profile mapping may mark the attribute line
 itself as uncovered.
+
 - Once all actual source code is 100% covered, identify and document these
   attribute-line exclusions as **untestable due to LLVM profile mapping
   limitations**. A line coverage of **98%+** where the only missing lines are
@@ -113,6 +121,7 @@ itself as uncovered.
 The `unreachable!()`, `panic!()`, `todo!()`, and `unimplemented!()` macros
 generate panic branches that LLVM line coverage profiling reports as uncovered
 unless triggered.
+
 - If one of these macros guards a defensive check against invalid external input
   (e.g., corrupted IPC or FIDL payloads), write a unit test with
   `#[should_panic]` to cover the branch.
@@ -127,16 +136,17 @@ small, independent unit tests targeting exactly one piece of functionality or
 one specific uncovered method.
 
 **Example of Poor Practice (Composite Test):**
+
 ```rust
 #[test]
-fn test_array_extra_methods() {
+fn test_vector_extra_methods() {
     // Test new_in
-    let a = Array::new_in(alloc);
-    assert!(a.is_empty());
+    let v = Vector::<u8, _>::new_in(alloc);
+    assert!(v.is_empty());
 
     // Test default
-    let a_def = Array::default();
-    assert!(a_def.is_empty());
+    let v_def = Vector::<u8>::default();
+    assert!(v_def.is_empty());
 
     // Test allocate_zeroed fail path
     state.fail_threshold.set(0);
@@ -145,17 +155,18 @@ fn test_array_extra_methods() {
 ```
 
 **Example of Good Practice (Granular Separation):**
+
 ```rust
 #[test]
-fn test_array_new_in() {
-    let a = Array::new_in(alloc);
-    assert!(a.is_empty());
+fn test_vector_new_in() {
+    let v = Vector::<u8, _>::new_in(alloc);
+    assert!(v.is_empty());
 }
 
 #[test]
-fn test_array_default() {
-    let a_def = Array::default();
-    assert!(a_def.is_empty());
+fn test_vector_default() {
+    let v_def = Vector::<u8>::default();
+    assert!(v_def.is_empty());
 }
 
 #[test]
@@ -164,7 +175,9 @@ fn test_allocator_allocate_zeroed_failure() {
     assert!(alloc.allocate_zeroed(layout).is_err());
 }
 ```
+
 Benefits:
+
 - If a test fails, it is immediately obvious which exact functionality has
   broken.
 - Simpler setup and cleaner, more readable code.

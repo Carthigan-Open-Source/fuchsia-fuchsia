@@ -608,6 +608,11 @@ extern "C" __EXPORT void __libc_extensions_init(uint32_t handle_count, zx_handle
 
     switch (PA_HND_TYPE(handle_info[n])) {
       case PA_FD: {
+        // fdio::create takes ownership of |h| and closes it even on error, so
+        // clear the entry before checking the result to avoid leaving a stale
+        // closed handle in the startup handle table.
+        handle[n] = ZX_HANDLE_INVALID;
+        handle_info[n] = 0;
         zx::result io = fdio::create(zx::handle(h));
         if (io.is_error()) {
           continue;
@@ -621,9 +626,6 @@ extern "C" __EXPORT void __libc_extensions_init(uint32_t handle_count, zx_handle
         if (arg & FDIO_FLAG_USE_FOR_STDIO) {
           use_for_stdio = std::move(io.value());
         }
-
-        handle[n] = 0;
-        handle_info[n] = 0;
 
         break;
       }

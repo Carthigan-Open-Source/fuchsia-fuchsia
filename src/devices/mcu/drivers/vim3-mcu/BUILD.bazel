@@ -80,10 +80,6 @@ fx_cc_test_binary(
     name = "vim3-mcu-test-bin",
     srcs = ["vim3-mcu-test.cc"],
     build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
-    # vim3-mcu-test.cc includes <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
-    # relative to the workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "vim3-mcu-test",
     deps = [
         ":common_sources",

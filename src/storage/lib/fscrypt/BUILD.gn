@@ -35,10 +35,16 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 rustc_library("fscrypt") {
   sources = [
     "src/direntry.rs",
+    "src/hctr2.rs",
     "src/hkdf.rs",
     "src/lib.rs",
     "src/proxy_filename.rs",
   ]
+  if (is_debug) {
+    configs += []
+  } else {
+    configs += [ "//build/config:optimize_speed" ]
+  }
   edition = "2024"
   visibility = [
     ":*",
@@ -56,15 +62,20 @@ rustc_library("fscrypt") {
     "//third_party/rust_crates:base64",
     "//third_party/rust_crates:cbc",
     "//third_party/rust_crates:hmac",
+    "//third_party/rust_crates:polyval",
     "//third_party/rust_crates:sha2",
     "//third_party/rust_crates:siphasher",
     "//third_party/rust_crates:zerocopy",
   ]
+  if (!is_debug) {
+    configs -= [ "//build/config:default_optimize" ]
+  }
 }
 
 rustc_test("fscrypt_test") {
   sources = [
     "src/direntry.rs",
+    "src/hctr2.rs",
     "src/hkdf.rs",
     "src/lib.rs",
     "src/proxy_filename.rs",
@@ -77,6 +88,7 @@ rustc_test("fscrypt_test") {
            "//third_party/rust_crates:base64",
            "//third_party/rust_crates:cbc",
            "//third_party/rust_crates:hmac",
+           "//third_party/rust_crates:polyval",
            "//third_party/rust_crates:sha2",
            "//third_party/rust_crates:siphasher",
            "//third_party/rust_crates:zerocopy",

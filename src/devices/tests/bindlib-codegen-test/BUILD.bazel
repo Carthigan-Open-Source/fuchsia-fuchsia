@@ -1,0 +1,196 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "bindlibparent.codegen.testlib",
+    src = "testbindlib_parent.bind",
+)
+
+bind_library(
+    name = "bindlib.codegen.testlib",
+    src = "testbindlib.bind",
+    deps = [
+        ":bindlibparent.codegen.testlib",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+dml_outputs(
+    name = "parent-driver-dml",
+    dml = "meta/parent-driver.dml",
+    driver_name = "parent-driver",
+)
+
+driver_bind_bytecode(
+    name = "parent-driver-bind",
+    bind_output = "parent-driver.bindbc",
+    dml = ":parent-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "parent-driver-driver",
+    srcs = ["parent-driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "bindlib-codegen-parent",
+    deps = [
+        ":bindlib.codegen.testlib_cpp",
+        ":bindlibparent.codegen.testlib_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "parent-driver",
+    dml = ":parent-driver-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":parent-driver-bind",
+        ":parent-driver-driver",
+    ],
+)
+
+dml_outputs(
+    name = "child-driver-dml",
+    component_name = "bindlib-codegen-child",
+    dml = "meta/child-driver.dml",
+    driver_name = "child-driver",
+)
+
+driver_bind_bytecode(
+    name = "child-driver-bind",
+    dml = ":child-driver-dml",
+    deps = [
+        ":bindlib.codegen.testlib",
+        ":bindlibparent.codegen.testlib",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "child-driver-driver",
+    srcs = ["child-driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "bindlib-codegen-child",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "child-driver",
+    dml = ":child-driver-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":child-driver-bind",
+        ":child-driver-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["bindlib-codegen-test.cc"],
+    gn_output_name = "bindlib-codegen-test",
+    deps = [
+        ":bindlib.codegen.testlib_cpp",
+        ":bindlibparent.codegen.testlib_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.device.test:fuchsia.device.test_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_hlcpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/sys/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
+        "//src/lib/ddk",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_unittest_component(
+    name = "bindlib-codegen-test-component",
+    binary = ":test",
+    component_name = "bindlib-codegen-test-pkg",
+)
+
+fx_package(
+    name = "bindlib-codegen-test-pkg_package",
+    package_name = "bindlib-codegen-test-pkg",
+    testonly = True,
+    components = [
+        ":child-driver",
+        ":parent-driver",
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":bindlib-codegen-test-component"],
+)
+
+fx_test(
+    name = "bindlib-codegen-test-pkg",
+    package = ":bindlib-codegen-test-pkg_package",
+)
+
+rustc_test(
+    name = "bindlib-codegen-rust-test",
+    srcs = ["rust_test.rs"],
+    crate_root = "rust_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":bindlib.codegen.testlib_rust",
+        "//src/devices/bind/fuchsia.pci:fuchsia.pci_rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_package(
+    name = "bindlib-codegen-rust-test-pkg",
+    unit_tests = [":bindlib-codegen-rust-test"],
+)

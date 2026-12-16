@@ -235,6 +235,8 @@ fx_package(
     visibility = [
         "//bundles/assembly:__subpackages__",
         "//src/lib/http-sse:__pkg__",
+        "//src/lib/testing/fuchsia-hyper-test-support:__pkg__",
+        "//src/sys/pkg/tests/omaha-client:__pkg__",
     ],
 )
 

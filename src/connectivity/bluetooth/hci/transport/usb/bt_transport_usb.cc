@@ -6,13 +6,14 @@
 
 #include <assert.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
-#include <lib/async-loop/default.h>
+#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
-#include <lib/ddk/binding_driver.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/device.h>
-#include <lib/ddk/driver.h>
+#include <lib/driver/compat/cpp/banjo_client.h>
+#include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/cpp/dispatcher.h>
+#include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb-request.h>
@@ -85,46 +87,29 @@ void ScoConnectionServer::Stop(StopCompleter::Sync& completer) {
 void ScoConnectionServer::handle_unknown_method(
     ::fidl::UnknownMethodMetadata<fhbt::ScoConnection> metadata,
     ::fidl::UnknownMethodCompleter::Sync& completer) {
-  zxlogf(ERROR, "Unknown method in ScoConnection protocol, closing with ZX_ERR_NOT_SUPPORTED");
+  fdf::error("Unknown method in ScoConnection protocol, closing with ZX_ERR_NOT_SUPPORTED");
   completer.Close(ZX_ERR_NOT_SUPPORTED);
 }
 
-Device::Device(zx_device_t* parent, async_dispatcher_t* dispatcher)
-    : DeviceType(parent),
-      dispatcher_(dispatcher ? dispatcher : fdf::Dispatcher::GetCurrent()->async_dispatcher()),
-      dispatcher_checker_(dispatcher_),
+Device::Device()
+    : fdf::DriverBase2("bt-transport-usb"),
+      dispatcher_checker_(dispatcher()),
       sco_reassembler_(
           /*length_param_index=*/2, /*header_size=*/3,
           [this](cpp20::span<const uint8_t> pkt) { OnScoReassemblerPacket(pkt); }) {}
 
-zx_status_t Device::Create(void* /*ctx*/, zx_device_t* parent) {
-  return Create(parent, /*dispatcher=*/nullptr);
-}
+zx::result<> Device::Start(fdf::DriverContext context) {
+  fdf::debug("{}", __FUNCTION__);
 
-zx_status_t Device::Create(zx_device_t* parent, async_dispatcher_t* dispatcher) {
-  std::unique_ptr<Device> dev = std::make_unique<Device>(parent, dispatcher);
-
-  zx_status_t bind_status = dev->Bind();
-  if (bind_status != ZX_OK) {
-    zxlogf(ERROR, "bt-transport-usb: failed to bind: %s", zx_status_get_string(bind_status));
-    return bind_status;
+  std::shared_ptr<fdf::Namespace> incoming(context.take_incoming());
+  zx::result<ddk::UsbProtocolClient> usb_client =
+      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
+  if (usb_client.is_error()) {
+    fdf::error("bt-transport-usb: get protocol failed: {}", usb_client);
+    return usb_client.take_error();
   }
-
-  // Driver Manager is now in charge of the device.
-  // Memory will be explicitly freed in DdkUnbind().
-  [[maybe_unused]] Device* unused = dev.release();
-  return ZX_OK;
-}
-
-zx_status_t Device::Bind() {
-  zxlogf(DEBUG, "%s", __FUNCTION__);
-
   usb_protocol_t usb;
-  zx_status_t status = device_get_protocol(parent(), ZX_PROTOCOL_USB, &usb);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "bt-transport-usb: get protocol failed: %s", zx_status_get_string(status));
-    return status;
-  }
+  usb_client->GetProto(&usb);
   memcpy(&usb_, &usb, sizeof(usb));
 
   // This driver takes on the responsibility of servicing the two contained interfaces of the
@@ -132,10 +117,11 @@ zx_status_t Device::Bind() {
   uint8_t configuration = usb_get_configuration(&usb);
 
   size_t config_desc_length = 0;
-  status = usb_get_configuration_descriptor_length(&usb, configuration, &config_desc_length);
+  zx_status_t status =
+      usb_get_configuration_descriptor_length(&usb, configuration, &config_desc_length);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "get config descriptor length failed: %s", zx_status_get_string(status));
-    return status;
+    fdf::error("get config descriptor length failed: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
   std::vector<uint8_t> desc_bytes(config_desc_length, 0);
 
@@ -143,17 +129,17 @@ zx_status_t Device::Bind() {
   status = usb_get_configuration_descriptor(&usb, configuration, desc_bytes.data(),
                                             desc_bytes.size(), &out_desc_actual);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "get config descriptor length failed: %s", zx_status_get_string(status));
-    return status;
+    fdf::error("get config descriptor length failed: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
   if (out_desc_actual != config_desc_length) {
-    zxlogf(ERROR, "get config descriptor length failed: out_desc_actual != config_desc_length");
-    return status;
+    fdf::error("get config descriptor length failed: out_desc_actual != config_desc_length");
+    return zx::error(ZX_ERR_IO);
   }
 
   if (desc_bytes.size() < sizeof(usb_configuration_descriptor_t)) {
-    zxlogf(ERROR, "Malformed USB descriptor detected!");
-    return ZX_ERR_NOT_SUPPORTED;
+    fdf::error("Malformed USB descriptor detected!");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
   usb_configuration_descriptor_t* config =
       reinterpret_cast<usb_configuration_descriptor_t*>(desc_bytes.data());
@@ -162,25 +148,24 @@ zx_status_t Device::Bind() {
   usb_desc_iter_t config_desc_iter;
   status = usb_desc_iter_init_unowned(config, le16toh(config->w_total_length), &config_desc_iter);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "failed to get usb configuration descriptor iter: %s",
-           zx_status_get_string(status));
-    return status;
+    fdf::error("failed to get usb configuration descriptor iter: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
 
   // Interface 0 should contain the interrupt, bulk in, and bulk out endpoints.
-  // See Core Spec v5.3, Vol 4, Part B, Sec 2.1.1.
+  // See Core Spec v5.3, Vol 4, Part B, Section 2.1.1.
   usb_interface_descriptor_t* intf =
       usb_desc_iter_next_interface(&config_desc_iter, /*skip_alt=*/true);
 
   if (!intf) {
-    zxlogf(DEBUG, "%s: failed to get usb interface 0", __FUNCTION__);
-    return ZX_ERR_NOT_SUPPORTED;
+    fdf::debug("{}: failed to get usb interface 0", __FUNCTION__);
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   if (intf->b_num_endpoints != kNumInterface0Endpoints) {
-    zxlogf(DEBUG, "%s: interface has %hhu endpoints, expected %hhu", __FUNCTION__,
-           intf->b_num_endpoints, kNumInterface0Endpoints);
-    return ZX_ERR_NOT_SUPPORTED;
+    fdf::debug("{}: interface has {} endpoints, expected {}", __FUNCTION__, intf->b_num_endpoints,
+               kNumInterface0Endpoints);
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   usb_endpoint_descriptor_t* endp = usb_desc_iter_next_endpoint(&config_desc_iter);
@@ -201,33 +186,8 @@ zx_status_t Device::Bind() {
   }
 
   if (!bulk_in_endp_desc_ || !bulk_out_endp_desc_ || !intr_endp_desc_) {
-    zxlogf(ERROR, "bt-transport-usb: bind could not find bulk in/out and interrupt endpoints");
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  usb_enable_endpoint(&usb, &bulk_in_endp_desc_.value(), /*ss_com_desc=*/nullptr, /*enable=*/true);
-  usb_enable_endpoint(&usb, &bulk_out_endp_desc_.value(), /*ss_com_desc=*/nullptr, /*enable=*/true);
-  usb_enable_endpoint(&usb, &intr_endp_desc_.value(), /*ss_com_desc=*/nullptr, /*enable=*/true);
-  uint16_t intr_max_packet = usb_ep_max_packet(intr_endp_desc_);
-
-  status = usb_set_interface(&usb, intf->b_interface_number, /*alt_setting=*/0);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "usb set interface %hhu failed: %s", intf->b_interface_number,
-           zx_status_get_string(status));
-    return status;
-  }
-
-  // If SCO is supported, interface 1 should contain the isoc in and isoc out endpoints. See Core
-  // Spec v5.3, Vol 4, Part B, Sec 2.1.1.
-  ReadIsocInterfaces(&config_desc_iter);
-  if (!isoc_endp_descriptors_.empty()) {
-    status = usb_set_interface(&usb, /*interface_number=*/1, kIsocAltSettingInactive);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "usb set interface 1 failed: %s", zx_status_get_string(status));
-      return status;
-    }
-  } else {
-    zxlogf(INFO, "SCO is not supported");
+    fdf::error("bt-transport-usb: bind could not find bulk in/out and interrupt endpoints");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   list_initialize(&free_event_reqs_);
@@ -236,27 +196,65 @@ zx_status_t Device::Bind() {
   list_initialize(&free_sco_read_reqs_);
   list_initialize(&free_sco_write_reqs_);
 
+  usb_enable_endpoint(&usb, &bulk_in_endp_desc_.value(), /*ss_com_desc=*/nullptr, /*enable=*/true);
+  usb_enable_endpoint(&usb, &bulk_out_endp_desc_.value(), /*ss_com_desc=*/nullptr, /*enable=*/true);
+  usb_enable_endpoint(&usb, &intr_endp_desc_.value(), /*ss_com_desc=*/nullptr, /*enable=*/true);
+  auto cleanup = fit::defer([this]() {
+    ReleaseFreeRequests();
+    std::lock_guard lock(mutex_);
+    usb_enable_endpoint(&usb_, &bulk_in_endp_desc_.value(), /*ss_com_desc=*/nullptr,
+                        /*enable=*/false);
+    usb_enable_endpoint(&usb_, &bulk_out_endp_desc_.value(), /*ss_com_desc=*/nullptr,
+                        /*enable=*/false);
+    usb_enable_endpoint(&usb_, &intr_endp_desc_.value(), /*ss_com_desc=*/nullptr,
+                        /*enable=*/false);
+  });
+  uint16_t intr_max_packet = usb_ep_max_packet(intr_endp_desc_);
+
+  status = usb_set_interface(&usb, intf->b_interface_number, /*alt_setting=*/0);
+  if (status != ZX_OK) {
+    fdf::error("usb set interface {} failed: {}", intf->b_interface_number,
+               zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  // If SCO is supported, interface 1 should contain the isoc in and isoc out endpoints. See Core
+  // Spec v5.3, Vol 4, Part B, Section 2.1.1.
+  ReadIsocInterfaces(&config_desc_iter);
+  if (!isoc_endp_descriptors_.empty()) {
+    status = usb_set_interface(&usb, /*interface_number=*/1, kIsocAltSettingInactive);
+    if (status != ZX_OK) {
+      fdf::error("usb set interface 1 failed: {}", zx_status_get_string(status));
+      return zx::error(status);
+    }
+  } else {
+    fdf::info("SCO is not supported");
+  }
+
   parent_req_size_ = usb_get_request_size(&usb);
   size_t req_size = parent_req_size_ + sizeof(usb_req_internal_t) + sizeof(void*);
   status = AllocBtUsbPackets(EVENT_REQ_COUNT, intr_max_packet, intr_endp_desc_->b_endpoint_address,
                              req_size, &free_event_reqs_);
   if (status != ZX_OK) {
-    OnBindFailure(status, "event USB request allocation failure");
-    return status;
+    fdf::error("bind failed due to event USB request allocation failure: {}",
+               zx_status_get_string(status));
+    return zx::error(status);
   }
   status =
       AllocBtUsbPackets(ACL_READ_REQ_COUNT, ACL_MAX_FRAME_SIZE,
                         bulk_in_endp_desc_->b_endpoint_address, req_size, &free_acl_read_reqs_);
   if (status != ZX_OK) {
-    OnBindFailure(status, "ACL read USB request allocation failure");
-    return status;
+    fdf::error("bind failed due to ACL read USB request allocation failure: {}",
+               zx_status_get_string(status));
+    return zx::error(status);
   }
   status =
       AllocBtUsbPackets(ACL_WRITE_REQ_COUNT, ACL_MAX_FRAME_SIZE,
                         bulk_out_endp_desc_->b_endpoint_address, req_size, &free_acl_write_reqs_);
   if (status != ZX_OK) {
-    OnBindFailure(status, "ACL write USB request allocation failure");
-    return status;
+    fdf::error("bind failed due to ACL write USB request allocation failure: {}",
+               zx_status_get_string(status));
+    return zx::error(status);
   }
 
   if (!isoc_endp_descriptors_.empty()) {
@@ -266,18 +264,84 @@ zx_status_t Device::Bind() {
     status = AllocBtUsbPackets(kScoWriteReqCount, kScoMaxFrameSize, isoc_out_endp_address, req_size,
                                &free_sco_write_reqs_);
     if (status != ZX_OK) {
-      OnBindFailure(status, "SCO write USB request allocation failure");
-      return status;
+      fdf::error("bind failed due to SCO write USB request allocation failure: {}",
+                 zx_status_get_string(status));
+      return zx::error(status);
     }
 
     const uint8_t isoc_in_endp_address = isoc_endp_descriptors_[0].in.b_endpoint_address;
     status = AllocBtUsbPackets(SCO_READ_REQ_COUNT, kScoMaxFrameSize, isoc_in_endp_address, req_size,
                                &free_sco_read_reqs_);
     if (status != ZX_OK) {
-      OnBindFailure(status, "SCO read USB request allocation failure");
-      return status;
+      fdf::error("bind failed due to SCO read USB request allocation failure: {}",
+                 zx_status_get_string(status));
+      return zx::error(status);
     }
   }
+
+  // Copy the PID and VID from the underlying BT so that it can be filtered on
+  // for HCI drivers
+  usb_device_descriptor_t dev_desc;
+  usb_get_device_descriptor(&usb, &dev_desc);
+  fdf::debug("bt-transport-usb: vendor id = {}, product id = {}", dev_desc.id_vendor,
+             dev_desc.id_product);
+
+  // Serve HciTransport protocol in the outgoing directory and add the directory to the child
+  // device.
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
+  auto snoop_handler = [this](fidl::ServerEnd<fhbt::Snoop> server_end) mutable {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
+    if (snoop_server_.has_value()) {
+      fdf::error("Snoop already active");
+      return;
+    }
+    snoop_server_.emplace(dispatcher(), std::move(server_end), this, [this](fidl::UnbindInfo) {
+      std::lock_guard dispatcher_lock(dispatcher_checker_);
+      snoop_server_->Close(ZX_OK);
+      snoop_server_.reset();
+    });
+  };
+
+  fuchsia_hardware_bluetooth::HciService::InstanceHandler handler({
+      .hci_transport =
+          hci_transport_binding_.CreateHandler(this, dispatcher(), fidl::kIgnoreBindingClosure),
+      .snoop = std::move(snoop_handler),
+  });
+  auto result = outgoing()->AddService<fuchsia_hardware_bluetooth::HciService>(std::move(handler));
+  if (result.is_error()) {
+    fdf::error("Failed to add service to the outgoing directory: {}", result);
+    return result.take_error();
+  }
+
+  // Forward ZX_PROTOCOL_USB via compat server for vendor drivers (e.g. bt-hci-intel) to load
+  // firmware / initialize.
+  compat::DeviceServer::BanjoConfig banjo_config{.default_proto_id = ZX_PROTOCOL_USB};
+  banjo_config.callbacks[ZX_PROTOCOL_USB] = [usb]() {
+    return compat::DeviceServer::GenericProtocol{.ops = usb.ops, .ctx = usb.ctx};
+  };
+  compat_server_.Initialize("bt-transport-usb", std::nullopt, std::move(banjo_config));
+  if (zx_status_t compat_status = compat_server_.Serve(dispatcher(), outgoing().get());
+      compat_status != ZX_OK) {
+    fdf::error("Failed to serve compat device server: {}", zx_status_get_string(compat_status));
+    return zx::error(compat_status);
+  }
+
+  std::vector<fuchsia_driver_framework::Offer> offers = compat_server_.CreateOffers2();
+  offers.push_back(fdf::MakeOffer2<fuchsia_hardware_bluetooth::HciService>());
+
+  std::array props = {
+      fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(dev_desc.id_vendor)),
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(dev_desc.id_product)),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.bluetooth.HciService"),
+  };
+
+  zx::result child = AddChild("bt-transport-usb", props, offers);
+  if (child.is_error()) {
+    fdf::error("Failed to add bt-transport-usb child node: {}", child);
+    return child.take_error();
+  }
+
+  cleanup.cancel();
 
   {
     std::lock_guard lock(mutex_);
@@ -287,212 +351,93 @@ zx_status_t Device::Bind() {
   // We don't need to queue SCO packets here because they will be queued when the alt setting is
   // changed.
 
-  // Copy the PID and VID from the underlying BT so that it can be filtered on
-  // for HCI drivers
-  usb_device_descriptor_t dev_desc;
-  usb_get_device_descriptor(&usb, &dev_desc);
-  zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia_usb::VID, static_cast<uint32_t>(dev_desc.id_vendor)),
-      ddk::MakeStrProperty(bind_fuchsia_usb::PID, static_cast<uint32_t>(dev_desc.id_product)),
-  };
-  zxlogf(DEBUG, "bt-transport-usb: vendor id = %hu, product id = %hu", dev_desc.id_vendor,
-         dev_desc.id_product);
-
-  // Serve HciTransport protocol in the outgoing directory and add the directory to the child
-  // device.
-  std::lock_guard dispatcher_lock(dispatcher_checker_);
-  outgoing_ = component::OutgoingDirectory(dispatcher_);
-
-  auto snoop_handler = [this](fidl::ServerEnd<fhbt::Snoop> server_end) mutable {
-    std::lock_guard dispatcher_lock(dispatcher_checker_);
-    if (snoop_server_.has_value()) {
-      zxlogf(ERROR, "Snoop already active");
-      return;
-    }
-    snoop_server_.emplace(dispatcher_, std::move(server_end), this, [this](fidl::UnbindInfo) {
-      std::lock_guard dispatcher_lock(dispatcher_checker_);
-      snoop_server_->Close(ZX_OK);
-      snoop_server_.reset();
-    });
-  };
-
-  fuchsia_hardware_bluetooth::HciService::InstanceHandler handler({
-      .hci_transport =
-          hci_transport_binding_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure),
-      .snoop = std::move(snoop_handler),
-  });
-  auto result = outgoing_->AddService<fuchsia_hardware_bluetooth::HciService>(std::move(handler));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to add service to the outgoing directory");
-    return result.status_value();
-  }
-
-  auto endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
-  if (endpoints.is_error()) {
-    return endpoints.status_value();
-  }
-
-  result = outgoing_->Serve(std::move(endpoints->server));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to serve the outgoing directory");
-    return result.status_value();
-  }
-
-  std::array offers = {
-      fuchsia_hardware_bluetooth::HciService::Name,
-  };
-
-  status = DdkAdd(ddk::DeviceAddArgs("bt-transport-usb")
-                      .set_str_props(props)
-                      .set_fidl_service_offers(offers)
-                      .set_outgoing_dir(endpoints->client.TakeChannel()));
-  if (status != ZX_OK) {
-    OnBindFailure(status, "DdkAdd");
-    return status;
-  }
-
-  return ZX_OK;
+  return zx::ok();
 }
 
-void Device::ConnectHciTransport(
-    fidl::ServerEnd<fuchsia_hardware_bluetooth::HciTransport> server_end) {
-  std::lock_guard dispatcher_lock(dispatcher_checker_);
-  hci_transport_binding_.AddBinding(dispatcher_, std::move(server_end), this,
-                                    fidl::kIgnoreBindingClosure);
-}
+void Device::Stop(fdf::StopCompleter completer) {
+  fdf::debug("{}", __FUNCTION__);
 
-void Device::ConnectSnoop(fidl::ServerEnd<fuchsia_hardware_bluetooth::Snoop> server_end) {
-  std::lock_guard dispatcher_lock(dispatcher_checker_);
-  snoop_server_.emplace(dispatcher_, std::move(server_end), this, [this](fidl::UnbindInfo) {
-    std::lock_guard dispatcher_lock(dispatcher_checker_);
-    snoop_server_.reset();
-  });
-}
-
-zx_status_t Device::DdkGetProtocol(uint32_t proto_id, void* out) {
-  if (proto_id == ZX_PROTOCOL_USB) {
-    // Pass this on for drivers to load firmware / initialize
-    return device_get_protocol(parent(), proto_id, out);
-  }
-
-  return ZX_OK;
-}
-
-void Device::DdkUnbind(ddk::UnbindTxn txn) {
-  zxlogf(DEBUG, "%s", __FUNCTION__);
-
-  // Do cleanup on the work thread to avoid blocking the driver manager thread.
-  async::PostTask(dispatcher_, [this, unbind_txn = std::move(txn)]() mutable {
-    if (loop_) {
-      zxlogf(DEBUG, "quitting read thread");
-      loop_->Quit();
-    }
-
-    const uint8_t isoc_alt_setting = [&]() {
-      std::lock_guard lock(mutex_);
-
-      {
-        std::lock_guard lock(pending_request_lock_);
-        unbound_ = true;
-      }
-
-      return isoc_alt_setting_;
-    }();
-
-    zxlogf(DEBUG, "DdkUnbind: canceling all requests");
-    // usb_cancel_all synchronously cancels all requests.
-    zx_status_t status = usb_cancel_all(&usb_, bulk_out_endp_desc_->b_endpoint_address);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "canceling bulk out requests failed with status: %s",
-             zx_status_get_string(status));
-    }
-
-    status = usb_enable_endpoint(&usb_, &bulk_out_endp_desc_.value(),
-                                 /*ss_com_desc=*/nullptr, /*enable=*/false);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "disabling bulk out endpoint failed with status: %s",
-             zx_status_get_string(status));
-    }
-
-    status = usb_cancel_all(&usb_, bulk_in_endp_desc_->b_endpoint_address);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "canceling bulk in requests failed with status: %s",
-             zx_status_get_string(status));
-    }
-
-    status = usb_enable_endpoint(&usb_, &bulk_in_endp_desc_.value(),
-                                 /*ss_com_desc=*/nullptr, /*enable=*/false);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "disabling bulk in endpoint failed with status: %s",
-             zx_status_get_string(status));
-    }
-
-    status = usb_cancel_all(&usb_, intr_endp_desc_->b_endpoint_address);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "canceling interrupt requests failed with status: %s",
-             zx_status_get_string(status));
-    }
-
-    status = usb_enable_endpoint(&usb_, &intr_endp_desc_.value(),
-                                 /*ss_com_desc=*/nullptr, /*enable=*/false);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "disabling interrupt endpoint failed with status: %s",
-             zx_status_get_string(status));
-    }
-
-    // Disable ISOC endpoints & cancel requests.
-    if (isoc_alt_setting != kIsocAltSettingInactive) {
-      status =
-          usb_cancel_all(&usb_, isoc_endp_descriptors_[isoc_alt_setting].in.b_endpoint_address);
-      if (status != ZX_OK) {
-        zxlogf(ERROR, "canceling isoc in requests failed with status: %s",
-               zx_status_get_string(status));
-      }
-
-      status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[isoc_alt_setting].in,
-                                   /*ss_com_desc=*/nullptr, /*enable=*/false);
-      if (status != ZX_OK) {
-        zxlogf(ERROR, "disabling isoc in endpoint failed with status: %s",
-               zx_status_get_string(status));
-      }
-
-      status =
-          usb_cancel_all(&usb_, isoc_endp_descriptors_[isoc_alt_setting].out.b_endpoint_address);
-      if (status != ZX_OK) {
-        zxlogf(ERROR, "canceling isoc out requests failed with status: %s",
-               zx_status_get_string(status));
-      }
-
-      status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[isoc_alt_setting].out,
-                                   /*ss_com_desc=*/nullptr, /*enable=*/false);
-      if (status != ZX_OK) {
-        zxlogf(ERROR, "disabling isoc out endpoint failed with status: %s",
-               zx_status_get_string(status));
-      }
-    }
-    zxlogf(DEBUG, "all pending requests canceled & endpoints disabled");
-
+  uint8_t isoc_alt_setting;
+  {
+    std::lock_guard lock(mutex_);
     {
-      std::lock_guard dispatcher_lock(dispatcher_checker_);
-      *dispatcher_alive_ = false;
-      outgoing_.reset();
-      sco_connection_server_.reset();
-      snoop_server_.reset();
-      hci_transport_binding_.RemoveAll();
-      acl_completer_queue_ = {};
-      sco_callback_queue_ = {};
+      std::lock_guard pending_lock(pending_request_lock_);
+      unbound_ = true;
+    }
+    isoc_alt_setting = isoc_alt_setting_;
+  }
+
+  fdf::debug("Stop: canceling all requests");
+  // usb_cancel_all synchronously cancels all requests.
+  zx_status_t status = usb_cancel_all(&usb_, bulk_out_endp_desc_->b_endpoint_address);
+  if (status != ZX_OK) {
+    fdf::error("canceling bulk out requests failed with status: {}", zx_status_get_string(status));
+  }
+
+  status = usb_enable_endpoint(&usb_, &bulk_out_endp_desc_.value(),
+                               /*ss_com_desc=*/nullptr, /*enable=*/false);
+  if (status != ZX_OK) {
+    fdf::error("disabling bulk out endpoint failed with status: {}", zx_status_get_string(status));
+  }
+
+  status = usb_cancel_all(&usb_, bulk_in_endp_desc_->b_endpoint_address);
+  if (status != ZX_OK) {
+    fdf::error("canceling bulk in requests failed with status: {}", zx_status_get_string(status));
+  }
+
+  status = usb_enable_endpoint(&usb_, &bulk_in_endp_desc_.value(),
+                               /*ss_com_desc=*/nullptr, /*enable=*/false);
+  if (status != ZX_OK) {
+    fdf::error("disabling bulk in endpoint failed with status: {}", zx_status_get_string(status));
+  }
+
+  status = usb_cancel_all(&usb_, intr_endp_desc_->b_endpoint_address);
+  if (status != ZX_OK) {
+    fdf::error("canceling interrupt requests failed with status: {}", zx_status_get_string(status));
+  }
+
+  status = usb_enable_endpoint(&usb_, &intr_endp_desc_.value(),
+                               /*ss_com_desc=*/nullptr, /*enable=*/false);
+  if (status != ZX_OK) {
+    fdf::error("disabling interrupt endpoint failed with status: {}", zx_status_get_string(status));
+  }
+
+  // Disable ISOC endpoints & cancel requests.
+  if (isoc_alt_setting != kIsocAltSettingInactive) {
+    status = usb_cancel_all(&usb_, isoc_endp_descriptors_[isoc_alt_setting].in.b_endpoint_address);
+    if (status != ZX_OK) {
+      fdf::error("canceling isoc in requests failed with status: {}", zx_status_get_string(status));
     }
 
-    unbind_txn.Reply();
-  });
-}
+    status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[isoc_alt_setting].in,
+                                 /*ss_com_desc=*/nullptr, /*enable=*/false);
+    if (status != ZX_OK) {
+      fdf::error("disabling isoc in endpoint failed with status: {}", zx_status_get_string(status));
+    }
 
-void Device::DdkRelease() {
-  zxlogf(DEBUG, "%s", __FUNCTION__);
+    status = usb_cancel_all(&usb_, isoc_endp_descriptors_[isoc_alt_setting].out.b_endpoint_address);
+    if (status != ZX_OK) {
+      fdf::error("canceling isoc out requests failed with status: {}",
+                 zx_status_get_string(status));
+    }
 
-  if (loop_) {
-    loop_->JoinThreads();
-    zxlogf(DEBUG, "read thread joined");
+    status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[isoc_alt_setting].out,
+                                 /*ss_com_desc=*/nullptr, /*enable=*/false);
+    if (status != ZX_OK) {
+      fdf::error("disabling isoc out endpoint failed with status: {}",
+                 zx_status_get_string(status));
+    }
+  }
+  fdf::debug("all pending requests canceled & endpoints disabled");
+
+  {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
+    *dispatcher_alive_ = false;
+    sco_connection_server_.reset();
+    snoop_server_.reset();
+    hci_transport_binding_.RemoveAll();
+    acl_completer_queue_ = {};
+    sco_callback_queue_ = {};
   }
 
   {
@@ -501,38 +446,29 @@ void Device::DdkRelease() {
                                       [this] { return pending_request_count_.load() == 0; });
   }
 
-  {
-    std::lock_guard lock(mutex_);
-    const auto reqs_lists = {&free_event_reqs_, &free_acl_read_reqs_, &free_acl_write_reqs_,
-                             &free_sco_read_reqs_, &free_sco_write_reqs_};
-    for (list_node_t* list : reqs_lists) {
-      usb_request_t* req;
-      while ((req = usb_req_list_remove_head(list, parent_req_size_)) != nullptr) {
-        InstrumentedRequestRelease(req);
-      }
-    }
-  }
+  ReleaseFreeRequests();
 
   // Wait for all the requests in the pipeline to asynchronously fail.
   // Either the completion routine or the submitter should free the requests.
   // It shouldn't be possible to have any "stray" requests that aren't in-flight at this point,
   // so this is guaranteed to complete.
-  zxlogf(DEBUG, "%s: waiting for all requests to be freed before releasing", __FUNCTION__);
+  fdf::debug("{}: waiting for all requests to be freed before releasing", __FUNCTION__);
   sync_completion_wait(&requests_freed_completion_, ZX_TIME_INFINITE);
-  zxlogf(DEBUG, "%s: all requests freed", __FUNCTION__);
+  fdf::debug("{}: all requests freed", __FUNCTION__);
 
-  // Driver manager is given a raw pointer to this dynamically allocated object in Bind(), so when
-  // DdkRelease() is called we need to free the allocated memory.
-  delete this;
+  completer(zx::ok());
 }
 
-void Device::DdkSuspend(ddk::SuspendTxn txn) {
-  zxlogf(DEBUG, "%s", __FUNCTION__);
-
-  std::lock_guard lock(pending_request_lock_);
-  unbound_ = true;
-
-  txn.Reply(ZX_OK, 0);
+void Device::ReleaseFreeRequests() {
+  std::lock_guard lock(mutex_);
+  const auto reqs_lists = {&free_event_reqs_, &free_acl_read_reqs_, &free_acl_write_reqs_,
+                           &free_sco_read_reqs_, &free_sco_write_reqs_};
+  for (list_node_t* list : reqs_lists) {
+    usb_request_t* req;
+    while ((req = usb_req_list_remove_head(list, parent_req_size_)) != nullptr) {
+      InstrumentedRequestRelease(req);
+    }
+  }
 }
 
 void Device::ReadIsocInterfaces(usb_desc_iter_t* config_desc_iter) {
@@ -540,8 +476,8 @@ void Device::ReadIsocInterfaces(usb_desc_iter_t* config_desc_iter) {
       usb_desc_iter_next_interface(config_desc_iter, /*skip_alt=*/false);
   while (intf) {
     if (intf->b_num_endpoints != kNumInterface1Endpoints) {
-      zxlogf(ERROR, "USB interface %hhu alt setting %hhu does not have %hhu SCO endpoints",
-             intf->i_interface, intf->b_alternate_setting, kNumInterface1Endpoints);
+      fdf::error("USB interface {} alt setting {} does not have {} SCO endpoints",
+                 intf->i_interface, intf->b_alternate_setting, kNumInterface1Endpoints);
       break;
     }
 
@@ -560,8 +496,8 @@ void Device::ReadIsocInterfaces(usb_desc_iter_t* config_desc_iter) {
       endp = usb_desc_iter_next_endpoint(config_desc_iter);
     }
     if (!in || !out) {
-      zxlogf(ERROR, "USB interface %hhu alt setting %hhu does not have in/out SCO endpoints",
-             intf->i_interface, intf->b_alternate_setting);
+      fdf::error("USB interface {} alt setting {} does not have in/out SCO endpoints",
+                 intf->i_interface, intf->b_alternate_setting);
       break;
     }
     isoc_endp_descriptors_.push_back(IsocEndpointDescriptors{.in = *in, .out = *out});
@@ -582,7 +518,7 @@ zx_status_t Device::InstrumentedRequestAlloc(usb_request_t** out, uint64_t data_
 void Device::InstrumentedRequestRelease(usb_request_t* req) {
   usb_request_release(req);
   size_t req_count = atomic_fetch_sub(&allocated_requests_count_, 1);
-  zxlogf(TRACE, "remaining allocated requests: %zu", req_count - 1);
+  fdf::trace("remaining allocated requests: {}", req_count - 1);
   // atomic_fetch_sub returns the value prior to being updated, so a value of 1 means that this is
   // the last request.
   if (req_count == 1) {
@@ -597,7 +533,7 @@ void Device::InstrumentedRequestRelease(usb_request_t* req) {
 // * pending_requests_completed shall be asserted when the number of requests pending equals zero.
 // * Requests are properly freed during shutdown.
 void Device::UsbRequestCallback(usb_request_t* req) {
-  zxlogf(TRACE, "%s", __FUNCTION__);
+  fdf::trace("{}", __FUNCTION__);
 
   const uint8_t endp_addr = req->header.ep_address;
 
@@ -611,7 +547,7 @@ void Device::UsbRequestCallback(usb_request_t* req) {
     }
 
     size_t pending_request_count = std::atomic_fetch_sub(&pending_request_count_, 1);
-    zxlogf(TRACE, "%s: pending requests: %zu", function, pending_request_count - 1);
+    fdf::trace("{}: pending requests: {}", function, pending_request_count - 1);
     if (pending_request_count == 1) {
       pending_request_count_0_cnd_.notify_all();
     }
@@ -702,7 +638,7 @@ void Device::QueueInterruptRequestsLocked() {
 
 template <typename Callable>
 void Device::PostToDispatcher(Callable&& task) {
-  async::PostTask(dispatcher_,
+  async::PostTask(dispatcher(),
                   [alive = dispatcher_alive_, task = std::forward<Callable>(task)] mutable {
                     if (!*alive) {
                       return;
@@ -716,9 +652,8 @@ void Device::SnoopChannelWrite(enum SnoopPacketType type, bool is_received, cons
   if (snoop_server_.has_value()) {
     if ((snoop_seq_ - acked_snoop_seq_) > kSeqNumMaxDiff) {
       if (!snoop_warning_emitted_) {
-        zxlogf(
-            WARNING,
-            "Too many snoop packets not acked, current seq: %lu, acked seq: %lu, skipping snoop packets",
+        fdf::warn(
+            "Too many snoop packets not acked, current seq: {}, acked seq: {}, skipping snoop packets",
             snoop_seq_, acked_snoop_seq_);
         snoop_warning_emitted_ = true;
       }
@@ -769,8 +704,8 @@ void Device::SnoopChannelWrite(enum SnoopPacketType type, bool is_received, cons
     fidl::OneWayStatus result =
         fidl::WireSendEvent(*snoop_server_)->OnObservePacket(builder.Build());
     if (!result.ok()) {
-      zxlogf(ERROR, "Failed to send snoop packet: %s, unbinding snoop server",
-             result.error().status_string());
+      fdf::error("Failed to send snoop packet: {}, unbinding snoop server",
+                 result.error().status_string());
       snoop_server_->Close(ZX_ERR_INTERNAL);
       snoop_server_.reset();
     }
@@ -778,7 +713,7 @@ void Device::SnoopChannelWrite(enum SnoopPacketType type, bool is_received, cons
 }
 
 void Device::HciEventComplete(usb_request_t* req) {
-  zxlogf(TRACE, "bt-transport-usb: Event received");
+  fdf::trace("bt-transport-usb: Event received");
   std::lock_guard lock(mutex_);
 
   if (req->response.status != ZX_OK) {
@@ -789,7 +724,7 @@ void Device::HciEventComplete(usb_request_t* req) {
   void* buffer;
   zx_status_t status = usb_request_mmap(req, &buffer);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "bt-transport-usb: usb_req_mmap failed: %s", zx_status_get_string(status));
+    fdf::error("bt-transport-usb: usb_req_mmap failed: {}", zx_status_get_string(status));
     return;
   }
   size_t length = req->response.actual;
@@ -808,7 +743,7 @@ void Device::HciEventComplete(usb_request_t* req) {
   if (!complete_packet.has_value()) {
     // complicated case - need to accumulate into hci->event_buffer
     if (event_buffer_offset_ + length > sizeof(event_buffer_)) {
-      zxlogf(ERROR, "bt-transport-usb: event_buffer would overflow!");
+      fdf::error("bt-transport-usb: event_buffer would overflow!");
       // TODO(https://fxbug.dev/587931814): Re-queue or release req instead of leaking it on
       // overflow.
       return;
@@ -823,9 +758,9 @@ void Device::HciEventComplete(usb_request_t* req) {
 
     // check to see if we have a full packet
     if (event_buffer_packet_length_ > 0 && event_buffer_packet_length_ <= event_buffer_offset_) {
-      zxlogf(TRACE,
-             "bt-transport-usb: Accumulated full HCI event packet, sending on command & snoop "
-             "channels.");
+      fdf::trace(
+          "bt-transport-usb: Accumulated full HCI event packet, sending on command & snoop "
+          "channels.");
       complete_packet.emplace(event_buffer_, event_buffer_ + event_buffer_packet_length_);
 
       uint32_t remaining =
@@ -834,9 +769,9 @@ void Device::HciEventComplete(usb_request_t* req) {
       event_buffer_offset_ = 0;
       event_buffer_packet_length_ = 0;
     } else {
-      zxlogf(TRACE,
-             "bt-transport-usb: Received incomplete chunk of HCI event packet. Appended to "
-             "buffer.");
+      fdf::trace(
+          "bt-transport-usb: Received incomplete chunk of HCI event packet. Appended to "
+          "buffer.");
     }
   }
 
@@ -855,9 +790,9 @@ void Device::HciEventComplete(usb_request_t* req) {
 
     // Handle the interrupt as long as either HciTransport protocol or Snoop protocol is open.
     if (!snoop_server_.has_value() && hci_transport_binding_.size() == 0) {
-      zxlogf(DEBUG,
-             "bt-transport-usb: received hci event while HciTransport connection and Snoop client "
-             "are closed");
+      fdf::debug(
+          "bt-transport-usb: received hci event while HciTransport connection and Snoop client "
+          "are closed");
       return;
     }
 
@@ -871,7 +806,7 @@ void Device::HciEventComplete(usb_request_t* req) {
             fidl::OneWayStatus result = fidl::WireSendEvent(binding)->OnReceive(received_packet);
 
             if (!result.ok()) {
-              zxlogf(ERROR, "Failed to send event packet to host: %s", result.status_string());
+              fdf::error("Failed to send event packet to host: {}", result.status_string());
             }
           });
     }
@@ -881,11 +816,11 @@ void Device::HciEventComplete(usb_request_t* req) {
 }
 
 void Device::HciAclReadComplete(usb_request_t* req) {
-  zxlogf(TRACE, "bt-transport-usb: ACL frame received");
+  fdf::trace("bt-transport-usb: ACL frame received");
   std::lock_guard lock(mutex_);
 
   if (req->response.status == ZX_ERR_IO_INVALID) {
-    zxlogf(TRACE, "bt-transport-usb: request stalled, ignoring.");
+    fdf::trace("bt-transport-usb: request stalled, ignoring.");
     zx_status_t status = usb_req_list_add_head(&free_acl_read_reqs_, req, parent_req_size_);
     ZX_DEBUG_ASSERT(status == ZX_OK);
     QueueAclReadRequestsLocked();
@@ -901,7 +836,7 @@ void Device::HciAclReadComplete(usb_request_t* req) {
   void* buffer;
   zx_status_t status = usb_request_mmap(req, &buffer);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "bt-transport-usb: usb_req_mmap failed: %s", zx_status_get_string(status));
+    fdf::error("bt-transport-usb: usb_req_mmap failed: {}", zx_status_get_string(status));
     return;
   }
 
@@ -925,12 +860,12 @@ void Device::HciAclReadComplete(usb_request_t* req) {
                 fidl::SendEvent(binding)->OnReceive(received_packet);
 
             if (result.is_error()) {
-              zxlogf(ERROR, "Failed to send ACL packet to host: %s",
-                     result.error_value().status_string());
+              fdf::error("Failed to send ACL packet to host: {}",
+                         result.error_value().status_string());
             }
           });
     } else {
-      zxlogf(ERROR, "bt-transport-usb: ACL data received while HciTransport connection is closed");
+      fdf::error("bt-transport-usb: ACL data received while HciTransport connection is closed");
     }
 
     // If the snoop client is available then try to write the packet even if HciTransport connection
@@ -972,7 +907,7 @@ void Device::HciAclWriteComplete(usb_request_t* req) {
 }
 
 void Device::HciScoReadComplete(usb_request_t* req) {
-  zxlogf(TRACE, "SCO frame received");
+  fdf::trace("SCO frame received");
   std::lock_guard lock(mutex_);
 
   // When the alt setting is changed, requests are cenceled and should not be requeued.
@@ -983,7 +918,7 @@ void Device::HciScoReadComplete(usb_request_t* req) {
   }
 
   if (req->response.status == ZX_ERR_IO_INVALID) {
-    zxlogf(TRACE, "SCO request stalled, ignoring.");
+    fdf::trace("SCO request stalled, ignoring.");
     zx_status_t status = usb_req_list_add_head(&free_sco_read_reqs_, req, parent_req_size_);
     ZX_DEBUG_ASSERT(status == ZX_OK);
     QueueScoReadRequestsLocked();
@@ -1018,11 +953,10 @@ void Device::OnScoReassemblerPacket(cpp20::span<const uint8_t> packet) {
       fit::result<fidl::OneWayError> result = sco_connection_server_->OnReceive(packet);
 
       if (result.is_error()) {
-        zxlogf(ERROR, "Failed to send SCO packet to host: %s",
-               result.error_value().status_string());
+        fdf::error("Failed to send SCO packet to host: {}", result.error_value().status_string());
       }
     } else {
-      zxlogf(ERROR, "SCO data received while no connection is available.");
+      fdf::error("SCO data received while no connection is available.");
     }
 
     // If the snoop client available then try to write the packet even if sco connection was closed.
@@ -1083,13 +1017,13 @@ void Device::OnScoData(
 
   // We don't have enough reqs. Simply punt the channel read until later.
   if (!node) {
-    zxlogf(ERROR, "Too many SCO packets in driver, closing SCO connection.");
+    fdf::error("Too many SCO packets in driver, closing SCO connection.");
     completer.Close(ZX_ERR_BAD_STATE);
     return;
   }
 
   if (length > kScoMaxFrameSize) {
-    zxlogf(ERROR, "Acl packet too large (%zu), dropping", length);
+    fdf::error("Acl packet too large ({}), dropping", length);
     return;
   }
 
@@ -1124,14 +1058,12 @@ void Device::OnScoStop() {
   zx_status_t status =
       usb_cancel_all(&usb_, isoc_endp_descriptors_[isoc_alt_setting].in.b_endpoint_address);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "canceling isoc in requests failed with status: %s",
-           zx_status_get_string(status));
+    fdf::error("canceling isoc in requests failed with status: {}", zx_status_get_string(status));
   }
 
   status = usb_cancel_all(&usb_, isoc_endp_descriptors_[isoc_alt_setting].out.b_endpoint_address);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "canceling isoc out requests failed with status: %s",
-           zx_status_get_string(status));
+    fdf::error("canceling isoc out requests failed with status: {}", zx_status_get_string(status));
   }
 
   // New write requests are blocked at this point because ScoConnection is closed.
@@ -1148,15 +1080,13 @@ void Device::OnScoStop() {
   status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[isoc_alt_setting].in,
                                /*ss_com_desc=*/nullptr, /*enable=*/false);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "disabling isoc in endpoint failed with status: %s",
-           zx_status_get_string(status));
+    fdf::error("disabling isoc in endpoint failed with status: {}", zx_status_get_string(status));
   }
 
   status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[isoc_alt_setting].out,
                                /*ss_com_desc=*/nullptr, /*enable=*/false);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "disabling isoc out endpoint failed with status: %s",
-           zx_status_get_string(status));
+    fdf::error("disabling isoc out endpoint failed with status: {}", zx_status_get_string(status));
   }
 }
 
@@ -1165,7 +1095,7 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
 
   switch (request.Which()) {
     case fhbt::SentPacket::Tag::kIso:
-      zxlogf(ERROR, "Unexpected ISO data packet.");
+      fdf::error("Unexpected ISO data packet.");
       break;
 
     case fhbt::SentPacket::Tag::kAcl: {
@@ -1183,14 +1113,14 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
 
       // We don't have enough reqs. Simply punt the channel read until later.
       if (!node) {
-        zxlogf(ERROR, "No usb request available in the buffer, closing HciTransport connection.");
+        fdf::error("No usb request available in the buffer, closing HciTransport connection.");
         completer.Reply();
         hci_transport_binding_.RemoveBindings(this);
         break;
       }
 
       if (length > ACL_MAX_FRAME_SIZE) {
-        zxlogf(ERROR, "Acl packet too large (%zu), dropping", length);
+        fdf::error("Acl packet too large ({}), dropping", length);
         break;
       }
 
@@ -1219,8 +1149,7 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
                         request.command().value().data(), request.command().value().size());
 
       if (request.command().value().size() > fhbt::kCommandMax) {
-        zxlogf(WARNING, "Command packet too large (%zu), dropping",
-               request.command().value().size());
+        fdf::warn("Command packet too large ({}), dropping", request.command().value().size());
         break;
       }
 
@@ -1228,14 +1157,14 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
           usb_control_out(&usb_, kClassDeviceOut, 0, 0, 0, ZX_TIME_INFINITE,
                           request.command().value().data(), request.command().value().size());
       if (control_status != ZX_OK) {
-        zxlogf(ERROR, "usb_control_out failed: %s", zx_status_get_string(control_status));
+        fdf::error("usb_control_out failed: {}", zx_status_get_string(control_status));
         break;
       }
       break;
     }
 
     default:
-      zxlogf(ERROR, "Unknown packet type: %zu", request.Which());
+      fdf::error("Unknown packet type: {}", static_cast<size_t>(request.Which()));
   }
 }
 
@@ -1248,11 +1177,10 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
 
   if (request.connection().has_value()) {
     if (sco_connection_server_.has_value()) {
-      zxlogf(WARNING,
-             "A ScoConnection server end received, but connection has already established.");
+      fdf::warn("A ScoConnection server end received, but connection has already established.");
     } else {
       sco_connection_server_.emplace(
-          dispatcher_, std::move(request.connection().value()),
+          dispatcher(), std::move(request.connection().value()),
           [this](std::vector<uint8_t>& packet,
                  fidl::Server<fuchsia_hardware_bluetooth::ScoConnection>::SendCompleter::Sync&
                      completer) { OnScoData(packet, completer); },
@@ -1266,10 +1194,10 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
 
   if (!request.coding_format().has_value() || !request.sample_rate().has_value() ||
       !request.encoding().has_value()) {
-    zxlogf(ERROR, "Required field missing: %s %s %s",
-           request.coding_format().has_value() ? "" : "coding_format",
-           request.sample_rate().has_value() ? "" : "sample_rate",
-           request.encoding().has_value() ? "" : "encoding");
+    fdf::error("Required field missing: {} {} {}",
+               request.coding_format().has_value() ? "" : "coding_format",
+               request.sample_rate().has_value() ? "" : "sample_rate",
+               request.encoding().has_value() ? "" : "encoding");
     return;
   }
 
@@ -1283,7 +1211,7 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
 
   // Only the settings for 1 voice channel are supported.
   // MSBC uses alt setting 1 because few controllers support alt setting 6.
-  // See Core Spec v5.3, Vol 4, Part B, Sec 2.1.1 for settings table.
+  // See Core Spec v5.3, Vol 4, Part B, Section 2.1.1 for settings table.
   if (coding_format == fhbt::ScoCodingFormat::kMsbc ||
       (sample_rate == fhbt::ScoSampleRate::kKhz8 && encoding == fhbt::ScoEncoding::kBits8)) {
     new_alt_setting = 1;
@@ -1292,20 +1220,20 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
   } else if (sample_rate == fhbt::ScoSampleRate::kKhz16 && encoding == fhbt::ScoEncoding::kBits16) {
     new_alt_setting = 4;
   } else {
-    zxlogf(WARNING, "SCO configuration not supported");
+    fdf::warn("SCO configuration not supported");
     return;
   }
 
   std::lock_guard lock(mutex_);
 
   if (new_alt_setting >= isoc_endp_descriptors_.size()) {
-    zxlogf(ERROR, "isoc alt setting %hhu not supported, cannot configure SCO", new_alt_setting);
+    fdf::error("isoc alt setting {} not supported, cannot configure SCO", new_alt_setting);
     return;
   }
 
   zx_status_t status = usb_set_interface(&usb_, kIsocInterfaceNum, new_alt_setting);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "usb_set_interface failed with status: %s", zx_status_get_string(status));
+    fdf::error("usb_set_interface failed with status: {}", zx_status_get_string(status));
     return;
   }
 
@@ -1313,13 +1241,13 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
   status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[new_alt_setting].in,
                                /*ss_com_desc=*/nullptr, /*enable=*/true);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "usb_enable_endpoint failed with status: %s", zx_status_get_string(status));
+    fdf::error("usb_enable_endpoint failed with status: {}", zx_status_get_string(status));
     return;
   }
   status = usb_enable_endpoint(&usb_, &isoc_endp_descriptors_[new_alt_setting].out,
                                /*ss_com_desc=*/nullptr, /*enable=*/true);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "usb_enable_endpoint failed with status: %s", zx_status_get_string(status));
+    fdf::error("usb_enable_endpoint failed with status: {}", zx_status_get_string(status));
     return;
   }
 
@@ -1333,7 +1261,7 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
 void Device::handle_unknown_method(
     ::fidl::UnknownMethodMetadata<fuchsia_hardware_bluetooth::HciTransport> metadata,
     ::fidl::UnknownMethodCompleter::Sync& completer) {
-  zxlogf(ERROR, "Unknown method in HciTransport protocol, closing with ZX_ERR_NOT_SUPPORTED");
+  fdf::error("Unknown method in HciTransport protocol, closing with ZX_ERR_NOT_SUPPORTED");
   completer.Close(ZX_ERR_NOT_SUPPORTED);
 }
 
@@ -1344,10 +1272,9 @@ void Device::AcknowledgePackets(AcknowledgePacketsRequest& request,
 }
 
 void Device::handle_unknown_method(
-
     ::fidl::UnknownMethodMetadata<fuchsia_hardware_bluetooth::Snoop> metadata,
     ::fidl::UnknownMethodCompleter::Sync& completer) {
-  zxlogf(ERROR, "Unknown method in fidl::Server<fuchsia_hardware_bluetooth::Snoop>");
+  fdf::error("Unknown method in fidl::Server<fuchsia_hardware_bluetooth::Snoop>");
 }
 
 zx_status_t Device::AllocBtUsbPackets(int limit, uint64_t data_size, uint8_t ep_address,
@@ -1367,39 +1294,23 @@ zx_status_t Device::AllocBtUsbPackets(int limit, uint64_t data_size, uint8_t ep_
   return ZX_OK;
 }
 
-void Device::OnBindFailure(zx_status_t status, const char* msg) {
-  zxlogf(ERROR, "bind failed due to %s: %s", msg, zx_status_get_string(status));
-  DdkRelease();
-}
-
 void Device::HandleUsbResponseError(usb_request_t* req, const char* req_description) {
   zx_status_t status = req->response.status;
   InstrumentedRequestRelease(req);
-  zxlogf(ERROR, "%s request completed with error status (%s). Removing device", req_description,
-         zx_status_get_string(status));
-  // We are on a USB completion thread, so post the DDK device removal call to the driver
-  // dispatcher thread.
+  fdf::error("{} request completed with error status ({}). Removing device", req_description,
+             zx_status_get_string(status));
+  // We are on a USB completion thread, so post device removal to the driver dispatcher thread.
   PostToDispatcher([this] {
     std::lock_guard dispatcher_lock(dispatcher_checker_);
     if (!remove_requested_) {
-      DdkAsyncRemove();
+      if (node().is_valid()) {
+        (void)take_node();
+      }
       remove_requested_ = true;
     }
   });
 }
 
-namespace {
-
-// A lambda is used to create an empty instance of zx_driver_ops_t.
-zx_driver_ops_t usb_bt_hci_driver_ops = []() {
-  zx_driver_ops_t ops = {};
-  ops.version = DRIVER_OPS_VERSION;
-  ops.bind = Device::Create;
-  return ops;
-}();
-
-}  // namespace
-
 }  // namespace bt_transport_usb
 
-ZIRCON_DRIVER(bt_transport_usb, bt_transport_usb::usb_bt_hci_driver_ops, "zircon", "0.1");
+FUCHSIA_DRIVER_EXPORT2(bt_transport_usb::Device);

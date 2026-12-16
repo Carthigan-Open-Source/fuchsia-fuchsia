@@ -1736,9 +1736,9 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// Returns true if this transaction has no mutations.
+    /// Returns true if this transaction has no mutations or data checksums.
     pub fn is_empty(&self) -> bool {
-        self.mutations.is_empty()
+        self.mutations.is_empty() && self.checksums.is_empty()
     }
 
     /// Searches for an existing object mutation within the transaction that has the given key and
@@ -4395,6 +4395,21 @@ mod tests {
 
         assert!(!transaction.includes_write());
         assert!(transaction.checksums().is_empty());
+        assert!(transaction.is_empty());
+
+        transaction.add_checksum(store.store_object_id(), 0..4096, vec![0], false);
+        assert!(transaction.mutations().is_empty());
+        assert!(!transaction.is_empty());
+
+        transaction = transaction
+            .commit()
+            .await
+            .expect("commit failed")
+            .continue_transaction()
+            .await
+            .expect("continue_transaction failed");
+
+        assert!(transaction.is_empty());
 
         transaction.commit().await.expect("commit failed");
         fs.close().await.expect("close failed");

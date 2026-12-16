@@ -13,7 +13,9 @@ import pathlib
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -21,6 +23,7 @@ import builder
 import fx_builtins
 import metadata
 import metrics
+import test_utils
 
 
 class BuiltinsTest(unittest.TestCase):
@@ -3383,6 +3386,176 @@ class BuiltinsTest(unittest.TestCase):
                 self.assertEqual(snapshot[sig], signal.SIG_DFL)
         for sig in expected_sigs:
             self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
+
+    def test_host_tool_forwards_sigterm_to_child_process(self) -> None:
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        host_os = platform_vars["HOST_OS"]
+        host_cpu = platform_vars["HOST_CPU"]
+
+        build_dir = self.fuchsia_dir / "out" / "default"
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        (build_dir / "args.gn").parent.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.gn").write_text("", encoding="utf-8")
+        (build_dir / "fx.config").write_text("", encoding="utf-8")
+        (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        ).write_text("{}", encoding="utf-8")
+
+        lock_file = self.fuchsia_dir / ".slow_tool.lock"
+        cleaned_file = self.fuchsia_dir / ".slow_tool.cleaned"
+        slow_tool = build_dir / "host-tools" / "slow_tool"
+        slow_tool.parent.mkdir(parents=True, exist_ok=True)
+        slow_tool.write_text(
+            "#!/bin/bash\n"
+            f'trap \'rm -f "{lock_file}"; touch "{cleaned_file}"; exit 0\' SIGTERM\n'
+            f'touch "{lock_file}"\n'
+            "c=0\n"
+            "while (( c < 100 )); do\n"
+            "  sleep 0.1\n"
+            "  (( c++ ))\n"
+            "done\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        slow_tool.chmod(0o755)
+        (build_dir / "tool_paths.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": host_cpu,
+                        "label": f"//tools/slow_tool(//build/toolchain:host_{host_cpu})",
+                        "name": "slow_tool",
+                        "os": host_os,
+                        "path": "host-tools/slow_tool",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        child_env = test_utils.fx_cli_subprocess_env()
+
+        runner_code = (
+            "import pathlib, sys, fx_builtins; "
+            "rc = fx_builtins.run_host_tool("
+            'pathlib.Path(sys.argv[1]), ("slow_tool",), exec_process=False); '
+            "sys.exit(rc)"
+        )
+        proc = subprocess.Popen(
+            (sys.executable, "-B", "-c", runner_code, str(self.fuchsia_dir)),
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not lock_file.is_file():
+                if proc.poll() is not None:
+                    out_text, err_text = proc.communicate()
+                    self.fail(
+                        f"runner exited early ({proc.returncode}): "
+                        f"stdout={out_text!r} stderr={err_text!r}"
+                    )
+                time.sleep(0.05)
+            self.assertTrue(lock_file.is_file(), "slow_tool did not start")
+            proc.send_signal(signal.SIGTERM)
+            _, err_text = proc.communicate(timeout=10.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.assertEqual(proc.returncode, 0, msg=err_text)
+        self.assertFalse(lock_file.exists())
+        self.assertTrue(cleaned_file.is_file())
+
+    def test_vendor_empty_oss_tree_and_collision(self) -> None:
+        # 1. OSS checkout with no vendor/ directory prints clean usage/empty
+        #    listing without failing on missing vendor/.
+        out_empty = io.StringIO()
+        err_empty = io.StringIO()
+        rc_empty = fx_builtins.run_vendor(
+            self.fuchsia_dir,
+            (),
+            stdout=out_empty,
+            stderr=err_empty,
+        )
+        self.assertEqual(rc_empty, 1, msg=err_empty.getvalue())
+        self.assertIn(
+            "usage: fx vendor <vendor-dir> [command]", out_empty.getvalue()
+        )
+        self.assertEqual(err_empty.getvalue().strip(), "commands:")
+
+        # 2. Multi-vendor registered collision fails with rc=2 on top-level
+        #    dispatch/help, while explicit `fx vendor <vendor> <cmd>` succeeds.
+        for vendor_name in ("acme", "google"):
+            vdir = (
+                self.fuchsia_dir
+                / "vendor"
+                / vendor_name
+                / "scripts"
+                / "devshell"
+            )
+            vdir.mkdir(parents=True, exist_ok=True)
+            script = vdir / "shared_cmd.sh"
+            script.write_text(
+                f'#!/bin/bash\necho "VENDOR={vendor_name}|ARGS=$*"\n',
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            (vdir / "fx_host_tools.json").write_text(
+                json.dumps(
+                    {
+                        "shared-cmd": {
+                            "category": "Other",
+                            "summary": f"{vendor_name} shared command",
+                            "script": f"//vendor/{vendor_name}/scripts/devshell/shared_cmd.sh",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        out_coll = io.StringIO()
+        err_coll = io.StringIO()
+        rc_coll = fx_builtins.dispatch_subcommand(
+            self.fuchsia_dir,
+            "shared-cmd",
+            (),
+            stdout=out_coll,
+            stderr=err_coll,
+        )
+        self.assertEqual(rc_coll, 2)
+        self.assertIn("acme", err_coll.getvalue())
+        self.assertIn("google", err_coll.getvalue())
+
+        out_help_coll = io.StringIO()
+        err_help_coll = io.StringIO()
+        rc_help_coll = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ("shared-cmd",),
+            stdout=out_help_coll,
+            stderr=err_help_coll,
+        )
+        self.assertEqual(rc_help_coll, 2)
+        self.assertIn("acme", err_help_coll.getvalue())
+        self.assertIn("google", err_help_coll.getvalue())
+
+        out_vendor = io.StringIO()
+        err_vendor = io.StringIO()
+        rc_vendor = fx_builtins.dispatch_subcommand(
+            self.fuchsia_dir,
+            "shared-cmd",
+            ("arg1",),
+            vendor="acme",
+            stdout=out_vendor,
+            stderr=err_vendor,
+        )
+        self.assertEqual(rc_vendor, 0, msg=err_vendor.getvalue())
+        self.assertEqual(out_vendor.getvalue().strip(), "VENDOR=acme|ARGS=arg1")
 
 
 if __name__ == "__main__":

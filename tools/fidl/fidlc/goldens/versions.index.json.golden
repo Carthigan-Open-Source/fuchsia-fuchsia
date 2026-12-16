@@ -19,8 +19,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "ADDED_AT_HEAD",
-        "start_offset": 1354,
-        "end_offset": 1367
+        "start_offset": 2479,
+        "end_offset": 2492
       },
       "value": {
         "type": "literal"
@@ -32,8 +32,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "ADDED_AT_NEXT",
-        "start_offset": 1297,
-        "end_offset": 1310
+        "start_offset": 2422,
+        "end_offset": 2435
       },
       "value": {
         "type": "literal"
@@ -45,8 +45,21 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "Const",
-        "start_offset": 141,
-        "end_offset": 146
+        "start_offset": 175,
+        "end_offset": 180
+      },
+      "value": {
+        "type": "literal"
+      }
+    },
+    {
+      "identifier": "test.versions/ReplacedConst",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+        "data": "ReplacedConst",
+        "start_offset": 392,
+        "end_offset": 405
       },
       "value": {
         "type": "literal"
@@ -61,8 +74,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "Enum",
-        "start_offset": 341,
-        "end_offset": 345
+        "start_offset": 825,
+        "end_offset": 829
       },
       "members": [
         {
@@ -71,8 +84,47 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "data": "A",
-            "start_offset": 433,
-            "end_offset": 434
+            "start_offset": 917,
+            "end_offset": 918
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "RENAMED_B",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "data": "RENAMED_B",
+            "start_offset": 1072,
+            "end_offset": 1081
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.versions/ReplacementEnum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+        "data": "ReplacementEnum",
+        "start_offset": 445,
+        "end_offset": 460
+      },
+      "members": [
+        {
+          "name": "A",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "data": "A",
+            "start_offset": 483,
+            "end_offset": 484
           },
           "value": {
             "type": "literal"
@@ -89,8 +141,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "Union",
-        "start_offset": 746,
-        "end_offset": 751
+        "start_offset": 1577,
+        "end_offset": 1582
       },
       "members": [
         {
@@ -100,8 +152,22 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "data": "x",
-            "start_offset": 861,
-            "end_offset": 862
+            "start_offset": 1692,
+            "end_offset": 1693
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "renamed_y",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "data": "renamed_y",
+            "start_offset": 1807,
+            "end_offset": 1816
           },
           "type": {
             "kind": "primitive"
@@ -118,8 +184,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "Table",
-        "start_offset": 614,
-        "end_offset": 619
+        "start_offset": 1261,
+        "end_offset": 1266
       },
       "members": [
         {
@@ -129,8 +195,22 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "data": "x",
-            "start_offset": 693,
-            "end_offset": 694
+            "start_offset": 1340,
+            "end_offset": 1341
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "replaced_field",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "data": "replaced_field",
+            "start_offset": 1511,
+            "end_offset": 1525
           },
           "type": {
             "kind": "primitive"
@@ -147,8 +227,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "Struct",
-        "start_offset": 483,
-        "end_offset": 489
+        "start_offset": 1130,
+        "end_offset": 1136
       },
       "members": [
         {
@@ -157,8 +237,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "data": "x",
-            "start_offset": 561,
-            "end_offset": 562
+            "start_offset": 1208,
+            "end_offset": 1209
           },
           "type": {
             "kind": "primitive"
@@ -174,8 +254,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "OtherProtocol",
-        "start_offset": 891,
-        "end_offset": 904
+        "start_offset": 1845,
+        "end_offset": 1858
       },
       "methods": [],
       "composed_protocols": []
@@ -186,8 +266,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
         "data": "Protocol",
-        "start_offset": 1010,
-        "end_offset": 1018
+        "start_offset": 1964,
+        "end_offset": 1972
       },
       "methods": [
         {
@@ -196,8 +276,18 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "data": "Foo",
-            "start_offset": 1136,
-            "end_offset": 1139
+            "start_offset": 2090,
+            "end_offset": 2093
+          }
+        },
+        {
+          "identifier": "RenamedBar",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "data": "RenamedBar",
+            "start_offset": 2254,
+            "end_offset": 2264
           }
         }
       ],
@@ -208,8 +298,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "data": "OtherProtocol",
-            "start_offset": 1071,
-            "end_offset": 1084
+            "start_offset": 2025,
+            "end_offset": 2038
           }
         }
       ]

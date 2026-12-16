@@ -23,6 +23,7 @@ rustc_library(
     # TODO(https://fxbug.dev/326626515): Avoid widely taking on users until we
     # get some experience stopping some components.
     visibility = [
+        "//src/bringup/bin/kernel-args-forwarder:__pkg__",
         "//src/connectivity/policy/http-client:__pkg__",
         "//src/devices/bin/driver-index:__pkg__",
         "//src/hwinfo:__pkg__",

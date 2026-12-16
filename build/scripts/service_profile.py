@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import enum
 import json
 import os
 import sys
@@ -144,10 +145,18 @@ T = TypeVar("T", bound=ServiceProfile)
 _JSONPrimitive = str | int | float | bool | None
 JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
 JSONObject = dict[str, JSONValue]
-JSONArray = list[JSONValue]
 
 DEFAULT_PROFILE_NAME = "default"
 PROFILE_NAME_KEY = "profile_name"
+
+
+@enum.unique
+class ProfileAuthType(enum.StrEnum):
+    """Supported authentication provider identifiers for service profiles."""
+
+    GOOGLE = "google"
+    NONE = "none"
+
 
 _SUPPORTED_GRPC_SCHEMES = frozenset({"grpcs", "grpc"})
 
@@ -176,6 +185,23 @@ class GrpcEndpoint:
             if self.tls_server_name is not None
             else self.host
         )
+
+
+def extract_gcp_project_id(instance: str) -> str:
+    """Extracts the GCP project ID from a `projects/<id>/...` instance string.
+
+    Returns an empty string for non-GCP or empty instance names.
+    """
+    parts = instance.split("/")
+    if len(parts) >= 2 and parts[0] == "projects" and parts[1]:
+        return parts[1]
+    return ""
+
+
+def optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
+    """Returns a non-empty environment value or None if absent/empty."""
+    value = environ.get(key)
+    return value if value else None
 
 
 def validate_tls_ca_cert(
@@ -423,14 +449,11 @@ class ServiceProfileManager(Generic[T]):
         profiles_dir = fuchsia_dir / self.spec.profiles_relpath
         config_path = fuchsia_dir / self.spec.config_relpath
 
-        env_override_check = environ.get(self.spec.env_profile_var)
-        if env_override_check:
-            _validate_profile_name(env_override_check)
-
         # LINT.IfChange(service_profile_resolution)
         # 1. Environment variable override has highest precedence
         env_override = environ.get(self.spec.env_profile_var)
         if env_override:
+            _validate_profile_name(env_override)
             profile_file = profiles_dir / f"{env_override}.json"
             if not profile_file.is_file():
                 raise FileNotFoundError(
@@ -529,7 +552,7 @@ class ServiceProfileManager(Generic[T]):
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"Failed to parse profile JSON at {template_path}: {e}"
-            )
+            ) from e
 
         # Record the profile name directly into the single config file
         data[PROFILE_NAME_KEY] = name
@@ -588,7 +611,7 @@ class ServiceProfileManager(Generic[T]):
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"Failed to read/parse {self.spec.service_name} profile at {target_path}: {e}"
-            )
+            ) from e
 
         return self.profile_cls.from_dict(data)
 
@@ -667,7 +690,7 @@ class ServiceProfileManager(Generic[T]):
         self, args: argparse.Namespace, environ: Mapping[str, str]
     ) -> int:
         prof = self.load(args.fuchsia_dir, environ)
-        print(getattr(prof, "auth_type", "none"))
+        print(getattr(prof, "auth_type", ProfileAuthType.NONE))
         return 0
 
     def _cmd_quota_project(

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{Context, Error, anyhow, format_err};
+use anyhow::{Context, Error, anyhow, ensure, format_err};
 use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_power_battery as fbattery;
 use fuchsia_async as fasync;
@@ -10,11 +10,12 @@ use futures::channel::mpsc;
 use futures::{FutureExt as _, StreamExt as _};
 use starnix_core::device::kobject::Device;
 use starnix_core::device::service_watcher::ServiceWatcher;
-use starnix_core::fs::sysfs::{CpuFreqDomain, build_device_directory, get_cpu_freq_domains};
+use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::task::{CurrentTask, Kernel, ThreadLockupDetector};
 use starnix_core::vfs::FsNodeOps;
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
+use starnix_cpu_class::{CpuFreqDomain, get_cpu_freq_domains};
 use starnix_logging::{log_error, log_warn};
 use starnix_uapi::errors::{Errno, errno};
 use starnix_uapi::file_mode::mode;
@@ -175,39 +176,68 @@ fn register_cpu_domains(
     Ok(())
 }
 
-/// Initializes the cooling devices specified in the device list.
-///
-/// Device strings are of the form `type[=param]`. Not all device types support a parameter.
-///
-/// Supported devices:
-/// * `fcc=N`: Fast charge current, where N is the maximum charge level.
-pub fn cooling_device_init(kernel: &Kernel, devices: Vec<String>) -> Result<(), Error> {
-    let mut registrar = CoolingDeviceRegistrar::new();
-    for device_spec in devices.into_iter() {
+/// Upper bound on `fcc=N` max charge level (`FccCoolingOps` only gates `Charger.Enable` on
+/// `state < max_charge_level`; reference board configs configure `fcc=8`).
+const MAX_FCC_CHARGE_LEVEL: u32 = 1024;
+
+/// Parsed configuration for a thermal cooling device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoolingDeviceSpec {
+    /// Fast charge current cooling device (`fcc=N`) with `max_charge_level = N`.
+    Fcc { max_charge_level: u32 },
+    /// Per-cluster CPU frequency cooling devices (`cpu`).
+    Cpu,
+}
+
+impl CoolingDeviceSpec {
+    /// Parses and validates a single cooling device specification string (`type[=param]`).
+    pub(crate) fn parse(device_spec: &str) -> Result<Self, Error> {
         let (device_type, device_param) =
-            device_spec.split_once('=').map_or((device_spec.as_str(), None), |(t, p)| (t, Some(p)));
+            device_spec.split_once('=').map_or((device_spec, None), |(t, p)| (t, Some(p)));
         match device_type {
             "fcc" => {
+                let param = device_param
+                    .ok_or_else(|| format_err!("Missing parameter for 'fcc' cooling device"))?;
+                let max_charge_level: u32 = param.parse().context("Invalid max_charge_level")?;
+                ensure!(
+                    (1..=MAX_FCC_CHARGE_LEVEL).contains(&max_charge_level),
+                    "max_charge_level {max_charge_level} must be in 1..={MAX_FCC_CHARGE_LEVEL}"
+                );
+                Ok(Self::Fcc { max_charge_level })
+            }
+            "cpu" => {
+                ensure!(
+                    device_param.is_none(),
+                    "Unexpected parameter for 'cpu' cooling device: {device_spec:?}"
+                );
+                Ok(Self::Cpu)
+            }
+            t => Err(format_err!("Unknown cooling device: {t:?}")),
+        }
+    }
+}
+
+/// Initializes the cooling devices specified in `devices`.
+pub(crate) fn cooling_device_init(
+    kernel: &Kernel,
+    devices: &[CoolingDeviceSpec],
+) -> Result<(), Error> {
+    let mut registrar = CoolingDeviceRegistrar::new();
+    for &spec in devices {
+        match spec {
+            CoolingDeviceSpec::Fcc { max_charge_level } => {
                 // TODO(b/460321934): Return errors rather than logging them.
-                if let Err(e) = register_fcc_device(
-                    kernel,
-                    &mut registrar,
-                    device_param
-                        .ok_or_else(|| format_err!("Missing parameter for 'fcc' cooling device"))?,
-                ) {
+                if let Err(e) = register_fcc_device(kernel, &mut registrar, max_charge_level) {
                     log_error!("Failed to register 'fcc' cooling device: {e:?}");
                 }
             }
-            "cpu" => {
+            CoolingDeviceSpec::Cpu => {
                 // TODO(b/460321934): Return errors rather than logging them.
                 if let Err(e) = register_cpu_domains(kernel, &mut registrar) {
                     log_error!("Failed to register 'cpu' cooling device: {e:?}");
                 }
             }
-            t => {
-                return Err(format_err!("Unknown cooling device: {t:?}"));
-            }
-        };
+        }
     }
 
     Ok(())
@@ -538,9 +568,8 @@ impl CoolingOps for FccCoolingOps {
 fn register_fcc_device(
     kernel: &Kernel,
     registrar: &mut CoolingDeviceRegistrar,
-    param: &str,
+    max_charge_level: u32,
 ) -> Result<(), Error> {
-    let max_charge_level: u32 = param.parse().context("Invalid max_charge_level")?;
     let (ops, worker) = FccCoolingOps::new(max_charge_level, /* charge_level = */ 0);
 
     // Register the cooling device synchronously so sysfs scanners (such as Android's thermal
@@ -602,7 +631,8 @@ mod tests {
     async fn fcc_cooling_device_registered_before_charger_service_attaches() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            cooling_device_init(kernel, vec!["fcc=8".to_string()]).expect("cooling_device_init");
+            cooling_device_init(kernel, &[CoolingDeviceSpec::Fcc { max_charge_level: 8 }])
+                .expect("cooling_device_init");
 
             let root = &kernel.device_registry.objects.root;
             assert!(root.lookup("class/thermal/cooling_device0".into()).is_some());
@@ -946,7 +976,8 @@ mod tests {
                 fbattery::ChargerServiceMarker,
                 dir.clone(),
             );
-            cooling_device_init(kernel, vec!["fcc=8".to_string()]).expect("cooling_device_init");
+            cooling_device_init(kernel, &[CoolingDeviceSpec::Fcc { max_charge_level: 8 }])
+                .expect("cooling_device_init");
 
             // Trailing observer provides deterministic dispatch/teardown barriers.
             let (observer_tx, mut observer_rx) = mpsc::unbounded();

@@ -912,3 +912,54 @@ func RandomizeTestOrder(shards []*Shard, seed uint32) {
 		shard.Tests = append(fixedTests, randomTests...)
 	}
 }
+
+// ShardStats contains summary statistics about the generated shards. This
+// describes the JSON format used for the "-stats-output-file" option.
+type ShardStats struct {
+	// longest_shard_duration_secs is the estimated duration in
+	// seconds of the longest shard under the chosen partitioning.
+	LongestShardDurationSecs float64 `json:"longest_shard_duration_secs"`
+	// longest_shard_duration_unrandomized_secs is what
+	// longest_shard_duration_secs would be if shard partitioning
+	// randomization were disabled. It is only populated when
+	// shard partitioning randomization is enabled.
+	LongestShardDurationUnrandomizedSecs *float64 `json:"longest_shard_duration_unrandomized_secs,omitempty"`
+	// random_shard_partitioning_jitter_percent is the jitter
+	// percentage used for shard partitioning randomization. It is
+	// only populated when shard partitioning randomization is
+	// enabled.
+	RandomShardPartitioningJitterPercent *int `json:"random_shard_partitioning_jitter_percent,omitempty"`
+}
+
+// CloneShards returns a shallow copy of shards with cloned Tests slices so
+// callers can pass copies to functions that modify shard slices in place.
+func CloneShards(shards []*Shard) []*Shard {
+	cloned := make([]*Shard, len(shards))
+	for i, s := range shards {
+		shardCopy := *s
+		shardCopy.Tests = slices.Clone(s.Tests)
+		cloned[i] = &shardCopy
+	}
+	return cloned
+}
+
+// LongestShardDuration returns the longest estimated duration among the given
+// shards, summing each test's estimated duration across its expected runs.
+func LongestShardDuration(shards []*Shard, testDurations TestDurationsMap) time.Duration {
+	var maxDuration time.Duration
+	for _, shard := range shards {
+		if shard.Skippable {
+			continue
+		}
+		var shardDuration time.Duration
+		for _, test := range shard.Tests {
+			testDuration := testDurations.Get(test).MedianDuration * time.Duration(test.minRequiredRuns())
+			if test.StopRepeatingAfterSecs > 0 {
+				testDuration = min(testDuration, time.Duration(test.StopRepeatingAfterSecs)*time.Second)
+			}
+			shardDuration += testDuration
+		}
+		maxDuration = max(maxDuration, shardDuration)
+	}
+	return maxDuration
+}

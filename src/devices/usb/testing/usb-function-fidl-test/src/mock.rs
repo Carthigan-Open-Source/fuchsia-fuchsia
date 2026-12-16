@@ -2,7 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl::endpoints::{RequestStream, ServerEnd};
+use crate::descriptors::{
+    USB_ENDPOINT_XFER_BULK, USB_ENDPOINT_XFER_CONTROL, USB_ENDPOINT_XFER_INT,
+    USB_ENDPOINT_XFER_ISOC,
+};
+use fidl::endpoints::{ControlHandle, RequestStream, ServerEnd};
 use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_endpoint as fusb_endpoint;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
@@ -16,23 +20,70 @@ use std::sync::Arc;
 use zx::{Status, Vmo};
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AllocatedEndpointSpec {
+    pub addr: u8,
+    pub direction: fusb_descriptor::EndpointDirection,
+    pub transfer_type: u8,
+    pub max_packet_size: u16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum MockEvent {
-    AllocResources { interface_nums: Vec<u8>, endpoints: Vec<u8> },
-    Configure { descriptors: Vec<u8> },
+    AllocResources {
+        interface_nums: Vec<u8>,
+        endpoints: Vec<u8>,
+        endpoint_specs: Vec<AllocatedEndpointSpec>,
+        string_indices: Vec<u8>,
+        strings: Vec<String>,
+    },
+    Configure {
+        descriptors: Vec<u8>,
+    },
     Deconfigure,
-    ConfigureEndpoint { ep_addr: u8 },
-    DisableEndpoint { ep_addr: u8 },
-    EndpointSetStall { ep_addr: u8 },
-    EndpointClearStall { ep_addr: u8 },
-    DisconnectEndpoint { ep_addr: u8 },
-    SetConfiguredSend { configured: bool },
-    SetConfiguredReply { configured: bool },
-    SetInterfaceSend { interface: u8, alt_setting: u8 },
-    SetInterfaceReply { interface: u8, alt_setting: u8 },
-    RegisterVmos { ep_addr: u8, count: usize },
-    UnregisterVmos { ep_addr: u8, count: usize },
-    QueueRequests { ep_addr: u8, count: usize },
-    CancelAll { ep_addr: u8 },
+    ConfigureEndpoint {
+        ep_addr: u8,
+    },
+    DisableEndpoint {
+        ep_addr: u8,
+    },
+    EndpointSetStall {
+        ep_addr: u8,
+    },
+    EndpointClearStall {
+        ep_addr: u8,
+    },
+    DisconnectEndpoint {
+        ep_addr: u8,
+    },
+    SetConfiguredSend {
+        configured: bool,
+    },
+    SetConfiguredReply {
+        configured: bool,
+    },
+    SetInterfaceSend {
+        interface: u8,
+        alt_setting: u8,
+    },
+    SetInterfaceReply {
+        interface: u8,
+        alt_setting: u8,
+    },
+    RegisterVmos {
+        ep_addr: u8,
+        count: usize,
+    },
+    UnregisterVmos {
+        ep_addr: u8,
+        count: usize,
+    },
+    QueueRequests {
+        ep_addr: u8,
+        count: usize,
+    },
+    CancelAll {
+        ep_addr: u8,
+    },
 }
 
 #[derive(Debug)]
@@ -47,6 +98,10 @@ pub struct MockEndpointState {
 }
 
 const MAX_REGISTERED_VMO_SIZE: u64 = 4 * 1024 * 1024;
+const INITIAL_COMPOSITE_INTERFACE_NUM: u8 = 2;
+const INITIAL_COMPOSITE_IN_EP_NUM: u8 = 3;
+const INITIAL_COMPOSITE_OUT_EP_NUM: u8 = 2;
+const INITIAL_COMPOSITE_STRING_INDEX: u8 = 4;
 
 fn register_vmo_entry(
     ep_addr: u8,
@@ -270,7 +325,7 @@ impl MockEndpoint {
                     }
                     fusb_endpoint::EndpointRequest::CancelAll { responder } => {
                         let mut maybe_responder = Some(responder);
-                        let fail_status = if let Some(ref gs) = global_state {
+                        let (fail_status, hold_completions) = if let Some(ref gs) = global_state {
                             let mut gs_lock = gs.lock();
                             gs_lock.events.push(MockEvent::CancelAll { ep_addr });
                             if gs_lock.hold_cancel_all {
@@ -280,24 +335,38 @@ impl MockEndpoint {
                                 gs_lock
                                     .held_cancel_responders
                                     .push((ep_addr, maybe_responder.take().unwrap()));
-                                None
+                                (None, false)
                             } else {
-                                gs_lock.fail_cancel_all_status
+                                if gs_lock.hold_cancel_all_completions {
+                                    if let Some(ref sender) = gs_lock.held_cancel_notifier {
+                                        let _ = sender.unbounded_send(ep_addr);
+                                    }
+                                }
+                                (
+                                    gs_lock.fail_cancel_all_status,
+                                    gs_lock.hold_cancel_all_completions,
+                                )
                             }
                         } else {
-                            None
+                            (None, false)
                         };
                         let Some(responder) = maybe_responder else {
                             continue;
                         };
 
-                        let requests = {
-                            let mut state_lock = state.lock();
-                            let mut requests = std::mem::take(&mut state_lock.halted_requests);
-                            requests.extend(std::mem::take(&mut state_lock.requests));
-                            requests
-                        };
-                        send_status_completions(&completion_tx_clone, requests, Status::CANCELED);
+                        if !hold_completions {
+                            let requests = {
+                                let mut state_lock = state.lock();
+                                let mut requests = std::mem::take(&mut state_lock.halted_requests);
+                                requests.extend(std::mem::take(&mut state_lock.requests));
+                                requests
+                            };
+                            send_status_completions(
+                                &completion_tx_clone,
+                                requests,
+                                Status::CANCELED,
+                            );
+                        }
                         if let Some(status) = fail_status {
                             let _ = responder.send(Err(status.into_raw()));
                         } else {
@@ -363,6 +432,36 @@ impl MockEndpoint {
             let _ = self.completion_tx.unbounded_send(completions);
         }
         buf_sizes
+    }
+
+    pub fn read_request_bytes(&self, index: usize) -> Option<Vec<u8>> {
+        let state_lock = self.state.lock();
+        let req = state_lock.requests.get(index)?;
+        let regions = req.data.as_ref()?;
+        let mut out = Vec::new();
+        for region in regions {
+            let vmo_id = region.vmo_id?;
+            let offset = region.offset.unwrap_or(0);
+            let size = usize::try_from(region.size?).ok()?;
+            let vmo = state_lock.vmos.get(&vmo_id)?;
+            let start = out.len();
+            out.resize(start + size, 0);
+            vmo.read(&mut out[start..], offset).ok()?;
+        }
+        Some(out)
+    }
+
+    fn close(&self) {
+        {
+            let mut state_lock = self.state.lock();
+            state_lock.halted_requests.clear();
+            state_lock.requests.clear();
+            state_lock.stalled = false;
+            state_lock.queue_requests_notifiers.clear();
+        }
+        if let Some(ch) = &self.control_handle {
+            ch.shutdown();
+        }
     }
 
     pub fn cancel_all(&self) {
@@ -462,13 +561,29 @@ pub struct MockUsbFunctionState {
     close_function_txs: Vec<oneshot::Sender<oneshot::Sender<()>>>,
     pub fail_cancel_all_status: Option<Status>,
     pub hold_cancel_all: bool,
+    pub hold_cancel_all_completions: bool,
     pub held_cancel_responders: Vec<(u8, fusb_endpoint::EndpointCancelAllResponder)>,
     pub held_cancel_notifier: Option<mpsc::UnboundedSender<u8>>,
+    pub hold_disable_endpoint: bool,
+    pub held_disable_responders: Vec<(u8, fusb_function::UsbFunctionDisableEndpointResponder)>,
+    pub held_disable_notifier: Option<mpsc::UnboundedSender<u8>>,
 
     next_interface_num: u8,
     next_in_ep_num: u8,
     next_out_ep_num: u8,
     next_string_index: u8,
+}
+
+impl MockUsbFunctionState {
+    fn check_configured_endpoint(&self, endpoint_address: u8) -> Result<(), Status> {
+        if self.interface_client.is_none() {
+            return Err(Status::BAD_STATE);
+        }
+        if !self.allocated_endpoints.contains(&endpoint_address) {
+            return Err(Status::NOT_FOUND);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -498,12 +613,16 @@ impl MockUsbFunction {
                 close_function_txs: Vec::new(),
                 fail_cancel_all_status: None,
                 hold_cancel_all: false,
+                hold_cancel_all_completions: false,
                 held_cancel_responders: Vec::new(),
                 held_cancel_notifier: None,
-                next_interface_num: 0,
-                next_in_ep_num: 1,
-                next_out_ep_num: 1,
-                next_string_index: 1,
+                hold_disable_endpoint: false,
+                held_disable_responders: Vec::new(),
+                held_disable_notifier: None,
+                next_interface_num: INITIAL_COMPOSITE_INTERFACE_NUM,
+                next_in_ep_num: INITIAL_COMPOSITE_IN_EP_NUM,
+                next_out_ep_num: INITIAL_COMPOSITE_OUT_EP_NUM,
+                next_string_index: INITIAL_COMPOSITE_STRING_INDEX,
             })),
             scope: fasync::Scope::new_with_name("mock_usb_function"),
         }
@@ -530,6 +649,28 @@ impl MockUsbFunction {
         for (_, responder) in responders {
             let _ = responder.send(Ok(()));
         }
+    }
+
+    pub fn release_held_cancel_all_completions(&self) {
+        let mut state_lock = self.state.lock();
+        state_lock.hold_cancel_all_completions = false;
+        state_lock.held_cancel_notifier = None;
+        for ep in state_lock.endpoints.values() {
+            ep.cancel_all();
+        }
+    }
+
+    pub async fn wait_for_cancel_all_event(&self, start_idx: usize) {
+        let (tx, mut rx) = mpsc::unbounded();
+        let already_seen = {
+            let mut state = self.state.lock();
+            state.held_cancel_notifier = Some(tx);
+            state.events[start_idx..].iter().any(|e| matches!(e, MockEvent::CancelAll { .. }))
+        };
+        if !already_seen {
+            let _ = rx.next().await;
+        }
+        self.state.lock().held_cancel_notifier = None;
     }
 
     pub fn release_one_held_cancel_all(&self) -> Option<u8> {
@@ -595,6 +736,63 @@ impl MockUsbFunction {
         }
         self.state.lock().held_cancel_notifier = None;
     }
+
+    pub fn close_endpoint(&self, ep_addr: u8) -> bool {
+        let ep = self.state.lock().endpoints.remove(&ep_addr);
+        if let Some(ep) = ep {
+            ep.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release_held_disable_endpoints(&self) {
+        let mut state_lock = self.state.lock();
+        state_lock.hold_disable_endpoint = false;
+        state_lock.held_disable_notifier = None;
+        let fail_status = state_lock.fail_disable_endpoint_status;
+        let responders = std::mem::take(&mut state_lock.held_disable_responders);
+        for (_, responder) in responders {
+            if let Some(status) = fail_status {
+                let _ = responder.send(Err(status.into_raw()));
+            } else {
+                let _ = responder.send(Ok(()));
+            }
+        }
+    }
+
+    /// Waits until a `DisableEndpoint` responder is held *after* at least one `ConfigureEndpoint`
+    /// event has occurred since `start_idx`, replying `Ok(())` to any earlier pre-configure reset
+    /// `DisableEndpoint` calls while keeping `hold_disable_endpoint` enabled.
+    pub async fn wait_for_held_disable_after_configure(&self, start_idx: usize) {
+        let (tx, mut rx) = mpsc::unbounded();
+        loop {
+            let done = {
+                let mut state = self.state.lock();
+                state.held_disable_notifier = Some(tx.clone());
+                let saw_configure = state.events[start_idx..]
+                    .iter()
+                    .any(|e| matches!(e, MockEvent::ConfigureEndpoint { .. }));
+                if saw_configure && !state.held_disable_responders.is_empty() {
+                    true
+                } else if !saw_configure && !state.held_disable_responders.is_empty() {
+                    let responders = std::mem::take(&mut state.held_disable_responders);
+                    for (_, responder) in responders {
+                        let _ = responder.send(Ok(()));
+                    }
+                    false
+                } else {
+                    false
+                }
+            };
+            if done {
+                break;
+            }
+            let _ = rx.next().await;
+        }
+        self.state.lock().held_disable_notifier = None;
+    }
     pub async fn wait_for_endpoints_configured(&self, expected_endpoints: &[u8]) {
         loop {
             let rx = {
@@ -658,10 +856,26 @@ impl MockUsbFunction {
         .await;
     }
 
-    pub async fn wait_for_endpoint_full_queue(&self, ep_addr: u8) {
-        self.wait_for_endpoint_queue_state(ep_addr, "full endpoint request pool", |state| {
+    async fn wait_for_endpoint_pool_divisor(&self, ep_addr: u8, divisor: usize, wait_desc: &str) {
+        self.wait_for_endpoint_queue_state(ep_addr, wait_desc, |state| {
             !state.requests.is_empty()
-                && (state.vmos.is_empty() || state.requests.len() == state.vmos.len())
+                && (state.vmos.is_empty()
+                    || state.requests.len() == (state.vmos.len() / divisor).max(1))
+        })
+        .await;
+    }
+
+    pub async fn wait_for_endpoint_full_queue(&self, ep_addr: u8) {
+        self.wait_for_endpoint_pool_divisor(ep_addr, 1, "full endpoint request pool").await;
+    }
+
+    pub async fn wait_for_endpoint_half_queue(&self, ep_addr: u8) {
+        self.wait_for_endpoint_pool_divisor(ep_addr, 2, "half endpoint request pool").await;
+    }
+
+    pub async fn wait_for_endpoint_min_queued_requests(&self, ep_addr: u8, min_requests: usize) {
+        self.wait_for_endpoint_queue_state(ep_addr, "minimum queued requests", |state| {
+            state.requests.len() >= min_requests
         })
         .await;
     }
@@ -746,14 +960,36 @@ impl MockUsbFunction {
                         }
 
                         let mut string_indices = Vec::new();
-                        for _ in strings {
+                        for _ in &strings {
                             string_indices.push(state_lock.next_string_index);
                             state_lock.next_string_index += 1;
                         }
 
                         let mut endpoint_addrs = Vec::new();
+                        let mut endpoint_specs = Vec::new();
                         for ep_res in endpoints {
                             let dir = ep_res.direction;
+                            let transfer_type = match ep_res.ep_info {
+                                fusb_endpoint::EndpointInfo::Control(_) => {
+                                    USB_ENDPOINT_XFER_CONTROL
+                                }
+                                fusb_endpoint::EndpointInfo::Isochronous(_) => {
+                                    USB_ENDPOINT_XFER_ISOC
+                                }
+                                fusb_endpoint::EndpointInfo::Bulk(_) => USB_ENDPOINT_XFER_BULK,
+                                fusb_endpoint::EndpointInfo::Interrupt(_) => USB_ENDPOINT_XFER_INT,
+                                other => panic!(
+                                    "Unsupported EndpointInfo variant in AllocResources: {:?}",
+                                    other
+                                ),
+                            };
+                            let max_packet_size = u16::try_from(ep_res.max_packet_size)
+                                .unwrap_or_else(|_| {
+                                    panic!(
+                                        "AllocResources max_packet_size {} exceeds u16::MAX",
+                                        ep_res.max_packet_size
+                                    )
+                                });
                             let addr = match dir {
                                 fusb_descriptor::EndpointDirection::In => {
                                     let a = state_lock.next_in_ep_num | 0x80;
@@ -767,6 +1003,12 @@ impl MockUsbFunction {
                                 }
                             };
                             endpoint_addrs.push(addr);
+                            endpoint_specs.push(AllocatedEndpointSpec {
+                                addr,
+                                direction: dir,
+                                transfer_type,
+                                max_packet_size,
+                            });
                             state_lock.allocated_endpoints.insert(addr);
 
                             if let Some(endpoint) = ep_res.endpoint {
@@ -779,6 +1021,9 @@ impl MockUsbFunction {
                         state_lock.events.push(MockEvent::AllocResources {
                             interface_nums: interface_nums.clone(),
                             endpoints: endpoint_addrs.clone(),
+                            endpoint_specs,
+                            string_indices: string_indices.clone(),
+                            strings,
                         });
                         let _ =
                             responder.send(Ok((&interface_nums, &endpoint_addrs, &string_indices)));
@@ -845,6 +1090,11 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
+                        if let Err(status) = state_lock.check_configured_endpoint(endpoint_address)
+                        {
+                            let _ = responder.send(Err(status.into_raw()));
+                            continue;
+                        }
                         if let Some((nth, status)) = state_lock.fail_configure_endpoint_nth {
                             if nth <= 1 {
                                 state_lock.fail_configure_endpoint_nth = None;
@@ -873,6 +1123,10 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
+                        if !state_lock.allocated_endpoints.contains(&endpoint_address) {
+                            let _ = responder.send(Err(Status::NOT_FOUND.into_raw()));
+                            continue;
+                        }
                         state_lock.configured_endpoints.remove(&endpoint_address);
                         if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
                             ep.reset_stall();
@@ -883,6 +1137,13 @@ impl MockUsbFunction {
                         state_lock
                             .events
                             .push(MockEvent::DisableEndpoint { ep_addr: endpoint_address });
+                        if state_lock.hold_disable_endpoint {
+                            if let Some(ref sender) = state_lock.held_disable_notifier {
+                                let _ = sender.unbounded_send(endpoint_address);
+                            }
+                            state_lock.held_disable_responders.push((endpoint_address, responder));
+                            continue;
+                        }
                         if let Some(status) = state_lock.fail_disable_endpoint_status {
                             let _ = responder.send(Err(status.into_raw()));
                         } else {
@@ -894,6 +1155,11 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
+                        if let Err(status) = state_lock.check_configured_endpoint(endpoint_address)
+                        {
+                            let _ = responder.send(Err(status.into_raw()));
+                            continue;
+                        }
                         if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
                             ep.set_stall();
                         }
@@ -907,6 +1173,11 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
+                        if let Err(status) = state_lock.check_configured_endpoint(endpoint_address)
+                        {
+                            let _ = responder.send(Err(status.into_raw()));
+                            continue;
+                        }
                         if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
                             ep.clear_stall();
                         }
@@ -1182,7 +1453,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_mock_stall_holds_pre_halt_and_aborts_on_clear_stall() {
-        const USB_ENDPOINT_BULK: u8 = 0x02;
         const BULK_MAX_PACKET_SIZE: u16 = 512;
 
         let mock = MockUsbFunction::new();
@@ -1208,9 +1478,17 @@ mod tests {
             .expect("alloc_resources ok");
         let ep_addr = ep_addrs[0];
 
+        let (iface_client, _iface_server) =
+            fidl::endpoints::create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+        proxy
+            .configure(&[9, 4, 2, 0, 0, 0xff, 0, 0, 0], iface_client)
+            .await
+            .expect("configure FIDL")
+            .expect("configure ok");
+
         let ep_config = fusb_function::EndpointConfiguration {
             descriptor: Some(fusb_function::EndpointDescriptor {
-                bm_attributes: USB_ENDPOINT_BULK,
+                bm_attributes: USB_ENDPOINT_XFER_BULK,
                 w_max_packet_size: BULK_MAX_PACKET_SIZE,
                 b_interval: 0,
             }),
@@ -1377,6 +1655,13 @@ mod tests {
 
         // DisconnectEndpoint while stalled clears held/parked queues and stalled state and closes
         // the endpoint channel with ZX_ERR_CANCELED.
+        let (iface_client2, _iface_server2) =
+            fidl::endpoints::create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+        proxy
+            .configure(&[9, 4, 2, 0, 0, 0xff, 0, 0, 0], iface_client2)
+            .await
+            .expect("reconfigure for disconnect FIDL")
+            .expect("reconfigure for disconnect ok");
         proxy
             .configure_endpoint(ep_addr, &ep_config)
             .await
@@ -1402,5 +1687,232 @@ mod tests {
             })) => {}
             other => panic!("expected ClientChannelClosed(CANCELED), got {:?}", other),
         }
+    }
+
+    #[fuchsia::test]
+    async fn non_zero_alloc_offsets_and_endpoint_ownership_guards() {
+        let mock = MockUsbFunction::new();
+        let (proxy, server_end) = create_proxy::<fusb_function::UsbFunctionMarker>();
+        mock.start(server_end);
+
+        let (ifaces, ep_addrs, string_indices) = proxy
+            .alloc_resources(
+                2,
+                vec![
+                    fusb_function::EndpointResource {
+                        direction: fusb_descriptor::EndpointDirection::In,
+                        endpoint: None,
+                        ep_info: fusb_endpoint::EndpointInfo::Interrupt(
+                            fusb_endpoint::InterruptEndpointInfo::default(),
+                        ),
+                        max_packet_size: 16,
+                    },
+                    fusb_function::EndpointResource {
+                        direction: fusb_descriptor::EndpointDirection::Out,
+                        endpoint: None,
+                        ep_info: fusb_endpoint::EndpointInfo::Bulk(
+                            fusb_endpoint::BulkEndpointInfo::default(),
+                        ),
+                        max_packet_size: 512,
+                    },
+                    fusb_function::EndpointResource {
+                        direction: fusb_descriptor::EndpointDirection::In,
+                        endpoint: None,
+                        ep_info: fusb_endpoint::EndpointInfo::Isochronous(
+                            fusb_endpoint::IsochronousEndpointInfo::default(),
+                        ),
+                        max_packet_size: 1024,
+                    },
+                    fusb_function::EndpointResource {
+                        direction: fusb_descriptor::EndpointDirection::Out,
+                        endpoint: None,
+                        ep_info: fusb_endpoint::EndpointInfo::Control(
+                            fusb_endpoint::ControlEndpointInfo::default(),
+                        ),
+                        max_packet_size: 64,
+                    },
+                ],
+                &["First".to_string(), "Second".to_string()],
+            )
+            .await
+            .expect("alloc_resources FIDL")
+            .expect("alloc_resources ok");
+
+        assert_eq!(ifaces, vec![2, 3]);
+        assert_eq!(ep_addrs, vec![0x83, 0x02, 0x84, 0x03]);
+        assert_eq!(string_indices, vec![4, 5]);
+
+        {
+            let state = mock.state.lock();
+            assert_eq!(
+                state.events.last(),
+                Some(&MockEvent::AllocResources {
+                    interface_nums: vec![2, 3],
+                    endpoints: vec![0x83, 0x02, 0x84, 0x03],
+                    endpoint_specs: vec![
+                        AllocatedEndpointSpec {
+                            addr: 0x83,
+                            direction: fusb_descriptor::EndpointDirection::In,
+                            transfer_type: USB_ENDPOINT_XFER_INT,
+                            max_packet_size: 16,
+                        },
+                        AllocatedEndpointSpec {
+                            addr: 0x02,
+                            direction: fusb_descriptor::EndpointDirection::Out,
+                            transfer_type: USB_ENDPOINT_XFER_BULK,
+                            max_packet_size: 512,
+                        },
+                        AllocatedEndpointSpec {
+                            addr: 0x84,
+                            direction: fusb_descriptor::EndpointDirection::In,
+                            transfer_type: USB_ENDPOINT_XFER_ISOC,
+                            max_packet_size: 1024,
+                        },
+                        AllocatedEndpointSpec {
+                            addr: 0x03,
+                            direction: fusb_descriptor::EndpointDirection::Out,
+                            transfer_type: USB_ENDPOINT_XFER_CONTROL,
+                            max_packet_size: 64,
+                        },
+                    ],
+                    string_indices: vec![4, 5],
+                    strings: vec!["First".to_string(), "Second".to_string()],
+                })
+            );
+        }
+
+        let allocated_ep = ep_addrs[1];
+        let unallocated_ep = 0x8f;
+        let ep_cfg = fusb_function::EndpointConfiguration {
+            descriptor: Some(fusb_function::EndpointDescriptor {
+                bm_attributes: USB_ENDPOINT_XFER_BULK,
+                w_max_packet_size: 512,
+                b_interval: 0,
+            }),
+            ..Default::default()
+        };
+
+        // Pre-Configure guards: ConfigureEndpoint, EndpointSetStall, EndpointClearStall must
+        // return BAD_STATE; DisableEndpoint succeeds for allocated endpoints and returns NOT_FOUND
+        // for unallocated endpoints.
+        assert_eq!(
+            proxy
+                .configure_endpoint(allocated_ep, &ep_cfg)
+                .await
+                .expect("pre-config configure_endpoint FIDL"),
+            Err(Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(
+            proxy
+                .endpoint_set_stall(allocated_ep)
+                .await
+                .expect("pre-config endpoint_set_stall FIDL"),
+            Err(Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(
+            proxy
+                .endpoint_clear_stall(allocated_ep)
+                .await
+                .expect("pre-config endpoint_clear_stall FIDL"),
+            Err(Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(
+            proxy
+                .disable_endpoint(unallocated_ep)
+                .await
+                .expect("pre-config disable unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+        proxy
+            .disable_endpoint(allocated_ep)
+            .await
+            .expect("pre-config disable allocated FIDL")
+            .expect("pre-config disable allocated ok");
+
+        // Configure the function so ownership guards on allocated vs. unallocated endpoints run.
+        let (iface_client, _iface_server) =
+            fidl::endpoints::create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+        proxy
+            .configure(&[9, 4, 2, 0, 0, 0xff, 0, 0, 0], iface_client)
+            .await
+            .expect("configure FIDL")
+            .expect("configure ok");
+
+        assert_eq!(
+            proxy
+                .configure_endpoint(unallocated_ep, &ep_cfg)
+                .await
+                .expect("configure unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+        assert_eq!(
+            proxy.disable_endpoint(unallocated_ep).await.expect("disable unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+        assert_eq!(
+            proxy.endpoint_set_stall(unallocated_ep).await.expect("set_stall unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+        assert_eq!(
+            proxy.endpoint_clear_stall(unallocated_ep).await.expect("clear_stall unallocated FIDL"),
+            Err(Status::NOT_FOUND.into_raw())
+        );
+
+        proxy
+            .configure_endpoint(allocated_ep, &ep_cfg)
+            .await
+            .expect("configure allocated FIDL")
+            .expect("configure allocated ok");
+        proxy
+            .endpoint_set_stall(allocated_ep)
+            .await
+            .expect("set_stall allocated FIDL")
+            .expect("set_stall allocated ok");
+        proxy
+            .endpoint_clear_stall(allocated_ep)
+            .await
+            .expect("clear_stall allocated FIDL")
+            .expect("clear_stall allocated ok");
+        proxy
+            .disable_endpoint(allocated_ep)
+            .await
+            .expect("disable allocated FIDL")
+            .expect("disable allocated ok");
+
+        {
+            let state = mock.state.lock();
+            assert!(
+                state.events.contains(&MockEvent::EndpointSetStall { ep_addr: allocated_ep }),
+                "Expected EndpointSetStall event for allocated endpoint"
+            );
+            assert!(
+                state.events.contains(&MockEvent::EndpointClearStall { ep_addr: allocated_ep }),
+                "Expected EndpointClearStall event for allocated endpoint"
+            );
+        }
+
+        // After Deconfigure, ConfigureEndpoint/SetStall/ClearStall return BAD_STATE again, while
+        // DisableEndpoint still succeeds for allocated endpoints during teardown.
+        proxy.deconfigure().await.expect("deconfigure FIDL").expect("deconfigure ok");
+        assert_eq!(
+            proxy
+                .configure_endpoint(allocated_ep, &ep_cfg)
+                .await
+                .expect("post-deconfig configure FIDL"),
+            Err(Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(
+            proxy.endpoint_set_stall(allocated_ep).await.expect("post-deconfig set_stall FIDL"),
+            Err(Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(
+            proxy.endpoint_clear_stall(allocated_ep).await.expect("post-deconfig clear_stall FIDL"),
+            Err(Status::BAD_STATE.into_raw())
+        );
+        proxy
+            .disable_endpoint(allocated_ep)
+            .await
+            .expect("post-deconfig disable allocated FIDL")
+            .expect("post-deconfig disable allocated ok");
     }
 }

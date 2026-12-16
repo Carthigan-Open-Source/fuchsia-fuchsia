@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 
 #include <zircon/assert.h>
-#include <zircon/features.h>
-#include <zircon/syscalls.h>
 #include <zircon/types.h>
 
 #include <bringup/lib/restricted-machine/internal/arch-helpers.h>
@@ -91,71 +89,10 @@ void RegisterState::PrintExceptionReport(const zx_exception_report_t& report) {
   RM_LOG(ERROR) << "FAR: 0x" << std::hex << report.context.arch.u.arm_64.far;
 }
 
-// This derived class handles the differences between aarch64 and aarch32 in the
-// same tests.
-class Arch32RegisterState : public RegisterState {
- public:
-  void InitializeRegisters() override {
-    RegisterState::InitializeRegisters();
-    state_.cpsr = 0x10;
-  }
-
-  uint64_t instruction_size() const override {
-    if (state_.cpsr & 0x20) {  // thumb
-      return 2;
-    }
-    return 4;
-  }
-  uint64_t register_bytes() const override { return 4; }
-
-  bool ArchSupported() const override {
-    uint32_t features;
-    zx_status_t status = zx_system_get_features(ZX_FEATURE_KIND_CPU, &features);
-    if (status != ZX_OK) {
-      RM_LOG(ERROR) << "zx_system_get_features(ZX_FEATURE_KIND_CPU) failed: " << status;
-      return false;
-    }
-    return (features & ZX_ARM64_FEATURE_ISA_ARM32) != 0;
-  }
-
-  void InitializeFromThreadState(const zx_thread_state_general_regs_t& regs) override {
-    static_assert(sizeof(regs.r) <= sizeof(state_.x));
-    ZX_ASSERT((regs.cpsr & 0x10) == 0x10);
-    memcpy(state_.x, regs.r, sizeof(regs.r));
-    state_.x[14] = regs.lr;
-    state_.x[15] = regs.pc;
-    state_.pc = regs.pc;
-    state_.tpidr_el0 = regs.tpidr;
-    state_.sp = regs.sp;
-    state_.cpsr = static_cast<uint32_t>(regs.cpsr);
-  }
-
-  void set_pc(uintptr_t pc) override {
-    state_.pc = pc;
-    state_.x[15] = pc;
-  }
-
-  void set_sp(uintptr_t sp) override {
-    state_.sp = sp;
-    state_.x[13] = sp;
-  }
-  uint64_t syscall_number() const override { return state_.x[7]; }
-  void set_syscall_return(uint64_t value) override {
-    uint64_t hb = value >> 32;
-    if (hb) {
-      state_.x[1] = hb;
-    }
-    state_.x[0] = value;
-  }
-};
-
 // Map the types to machines.
 std::unique_ptr<RegisterState> RegisterStateFactory::Create(const MachineType& machine) {
-  if (machine == MachineType::kNative) {
-    return std::make_unique<RegisterState>();
-  }
-  ZX_ASSERT(machine == MachineType::kArm);
-  return std::make_unique<Arch32RegisterState>();
+  ZX_ASSERT(machine == MachineType::kNative);
+  return std::make_unique<RegisterState>();
 }
 
 }  // namespace restricted_machine

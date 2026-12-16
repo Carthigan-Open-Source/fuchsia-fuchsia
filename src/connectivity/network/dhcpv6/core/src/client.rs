@@ -1906,6 +1906,7 @@ impl<I: Instant> ServerDiscovery<I> {
                 solicit_max_rt,
                 rng,
                 now,
+                std::iter::empty(),
             );
         }
 
@@ -2228,6 +2229,7 @@ impl<I: Instant> ServerDiscovery<I> {
                 solicit_max_rt,
                 rng,
                 now,
+                std::iter::empty(),
             );
         }
 
@@ -2620,23 +2622,6 @@ fn compute_new_entries_with_current_ias_and_reply<V: IaValue, I: Instant>(
     now: I,
 ) -> ComputeNewEntriesWithCurrentIasAndReplyResult<V, I> {
     let mut go_to_requesting = false;
-    let mut all_ias_invalidates_at = None;
-
-    let mut update_all_ias_invalidates_at = |LifetimesInfo::<I> {
-                                                 lifetimes:
-                                                     Lifetimes { valid_lifetime, preferred_lifetime: _ },
-                                                 updated_at,
-                                             }| {
-        all_ias_invalidates_at = core::cmp::max(
-            all_ias_invalidates_at,
-            Some(match valid_lifetime {
-                v6::NonZeroTimeValue::Finite(lifetime) => AllIasInvalidatesAt::At(
-                    updated_at.add(Duration::from_secs(lifetime.get().into())),
-                ),
-                v6::NonZeroTimeValue::Infinity => AllIasInvalidatesAt::Never,
-            }),
-        );
-    };
 
     // As per RFC 8415 section 18.2.10.1:
     //
@@ -2768,7 +2753,6 @@ fn compute_new_entries_with_current_ias_and_reply<V: IaValue, I: Instant>(
                             );
 
                             let lifetimes_info = LifetimesInfo { lifetimes, updated_at: now };
-                            update_all_ias_invalidates_at(lifetimes_info);
 
                             Some((
                                 value,
@@ -2851,9 +2835,7 @@ fn compute_new_entries_with_current_ias_and_reply<V: IaValue, I: Instant>(
                                 // The Reply is missing this value so we just copy
                                 // it into the new set of values.
                                 None => {
-                                    let lifetimes = lifetimes.clone();
-                                    update_all_ias_invalidates_at(lifetimes);
-                                    let _: &mut LifetimesInfo<_> = e.insert(lifetimes);
+                                    let _: &mut LifetimesInfo<_> = e.insert(lifetimes.clone());
                                 }
                             }
 
@@ -2902,6 +2884,26 @@ fn compute_new_entries_with_current_ias_and_reply<V: IaValue, I: Instant>(
             }
         }
     }
+
+    let all_ias_invalidates_at = new_entries
+        .values()
+        .filter_map(|entry| match entry {
+            IaEntry::Assigned(values) => Some(values.values()),
+            IaEntry::ToRequest(_) => None,
+        })
+        .flatten()
+        .map(
+            |LifetimesInfo {
+                 lifetimes: Lifetimes { valid_lifetime, preferred_lifetime: _ },
+                 updated_at,
+             }| match valid_lifetime {
+                v6::NonZeroTimeValue::Finite(lifetime) => AllIasInvalidatesAt::At(
+                    updated_at.add(Duration::from_secs(lifetime.get().into())),
+                ),
+                v6::NonZeroTimeValue::Infinity => AllIasInvalidatesAt::Never,
+            },
+        )
+        .max();
 
     ComputeNewEntriesWithCurrentIasAndReplyResult {
         new_entries,
@@ -3257,6 +3259,7 @@ impl<I: Instant> Requesting<I> {
         solicit_max_rt: Duration,
         rng: &mut R,
         now: I,
+        initial_actions: impl Iterator<Item = Action<I>>,
     ) -> Transition<I> {
         Self {
             client_id,
@@ -3274,7 +3277,7 @@ impl<I: Instant> Requesting<I> {
             options_to_request,
             rng,
             now,
-            std::iter::empty(),
+            initial_actions,
         )
     }
 
@@ -3855,6 +3858,7 @@ impl<I: Instant> Requesting<I> {
                 solicit_max_rt,
                 rng,
                 now,
+                std::iter::empty(),
             )
         } else {
             restart_server_discovery(
@@ -4547,7 +4551,7 @@ impl<I: Instant, const IS_REBINDING: bool> RenewingOrRebinding<I, IS_REBINDING> 
                         ClientState::Renewing(inner.into())
                     }
                 },
-                actions: Vec::new(),
+                actions,
                 transaction_id: None,
             },
             StateAfterReplyWithLeases::Assigned => {
@@ -4577,6 +4581,7 @@ impl<I: Instant, const IS_REBINDING: bool> RenewingOrRebinding<I, IS_REBINDING> 
                 solicit_max_rt,
                 rng,
                 now,
+                std::iter::once(Action::CancelTimer(ClientTimerType::Rebind)).chain(actions),
             ),
         }
     }
@@ -7566,6 +7571,7 @@ mod tests {
             MAX_SOLICIT_TIMEOUT,
             &mut rng,
             time,
+            std::iter::empty(),
         );
 
         let expected_non_temporary_addresses = (0..)
@@ -7769,6 +7775,7 @@ mod tests {
             MAX_SOLICIT_TIMEOUT,
             &mut rng,
             time,
+            std::iter::empty(),
         );
 
         // If the reply contains an address with status code NotOnLink, the
@@ -7900,6 +7907,7 @@ mod tests {
             MAX_SOLICIT_TIMEOUT,
             &mut rng,
             time,
+            std::iter::empty(),
         );
 
         // The client should discard the IAs with invalid lifetimes.
@@ -8044,6 +8052,7 @@ mod tests {
                 MAX_SOLICIT_TIMEOUT,
                 &mut rng,
                 time,
+                std::iter::empty(),
             );
 
             let iana_options1 = [v6::DhcpOption::IaAddr(v6::IaAddrSerializer::new(
@@ -8678,6 +8687,7 @@ mod tests {
             MAX_SOLICIT_TIMEOUT,
             &mut rng,
             time,
+            std::iter::empty(),
         );
         {
             let Requesting {
@@ -9718,7 +9728,7 @@ mod tests {
             assert_eq!(client_id.as_slice(), &CLIENT_ID);
             fn expected_values<V: IaValue>(
                 values: &[V],
-                present_iaids: Vec<v6::IAID>,
+                present_iaids: &[v6::IAID],
                 time: Instant,
             ) -> HashMap<v6::IAID, IaEntry<V, Instant>> {
                 (0..)
@@ -9748,18 +9758,135 @@ mod tests {
             }
             assert_eq!(
                 *got_non_temporary_addresses,
-                expected_values(non_temporary_addresses, present_ia_na_iaids, time)
+                expected_values(non_temporary_addresses, &present_ia_na_iaids, time)
             );
             assert_eq!(
                 *got_delegated_prefixes,
-                expected_values(delegated_prefixes, present_ia_pd_iaids, time)
+                expected_values(delegated_prefixes, &present_ia_pd_iaids, time)
             );
             assert_eq!(*server_id, SERVER_ID[0]);
             assert_eq!(dns_servers, &[] as &[Ipv6Addr]);
             assert_eq!(*solicit_max_rt, MAX_SOLICIT_TIMEOUT);
         }
-        // The client relies on retransmission to send another Renew, so no actions are needed.
-        assert_matches!(&actions[..], []);
+        fn expected_updates<V: IaValue>(
+            values: &[V],
+            present_iaids: &[v6::IAID],
+        ) -> HashMap<v6::IAID, HashMap<V, IaValueUpdateKind>> {
+            present_iaids
+                .iter()
+                .map(|&iaid| {
+                    (
+                        iaid,
+                        HashMap::from([(
+                            values[usize::try_from(iaid.get()).unwrap()],
+                            IaValueUpdateKind::UpdatedLifetimes(Lifetimes::new_renewed()),
+                        )]),
+                    )
+                })
+                .collect()
+        }
+        let expected_ia_na_updates =
+            expected_updates(non_temporary_addresses, &present_ia_na_iaids);
+        let expected_ia_pd_updates = expected_updates(delegated_prefixes, &present_ia_pd_iaids);
+        let expected_valid_lifetime =
+            if present_ia_na_iaids.is_empty() && present_ia_pd_iaids.is_empty() {
+                VALID_LIFETIME
+            } else {
+                std::cmp::max(VALID_LIFETIME, RENEWED_VALID_LIFETIME)
+            };
+        let expected_actions = (!expected_ia_na_updates.is_empty())
+            .then_some(Action::IaNaUpdates(expected_ia_na_updates))
+            .into_iter()
+            .chain(
+                (!expected_ia_pd_updates.is_empty())
+                    .then_some(Action::IaPdUpdates(expected_ia_pd_updates)),
+            )
+            .chain(std::iter::once(Action::ScheduleTimer(
+                ClientTimerType::RestartServerDiscovery,
+                time.add(Duration::from_secs(expected_valid_lifetime.get().into())),
+            )))
+            .collect::<Vec<_>>();
+        assert_eq!(actions, expected_actions);
+    }
+
+    // Regression test for https://fxbug.dev/587975893.
+    // Partial Renew/Rebind replies preserve omitted IA expiration and emit
+    // updates for present IAs that are removed or shortened.
+    #[test_case(RENEW_TEST, 0; "renew zero valid lifetime")]
+    #[test_case(REBIND_TEST, 0; "rebind zero valid lifetime")]
+    #[test_case(RENEW_TEST, 10; "renew shorter valid lifetime")]
+    #[test_case(REBIND_TEST, 10; "rebind shorter valid lifetime")]
+    fn receive_reply_with_missing_ia_preserves_omitted_lifetime_and_emits_updates(
+        RenewRebindTest {
+            send_and_assert,
+            message_type: _,
+            expect_server_id: _,
+            with_state: _,
+            allow_response_from_any_server: _,
+        }: RenewRebindTest,
+        reply_valid_lifetime: u32,
+    ) {
+        let time = Instant::now();
+        let addr = CONFIGURED_NON_TEMPORARY_ADDRESSES[0];
+        let prefix = CONFIGURED_DELEGATED_PREFIXES[0];
+        let mut client = send_and_assert(
+            &(CLIENT_ID.into()),
+            SERVER_ID[0],
+            vec![TestIaNa::new_default(addr)],
+            vec![TestIaPd::new_default(prefix)],
+            None,
+            T1,
+            T2,
+            v6::NonZeroTimeValue::Finite(VALID_LIFETIME),
+            StepRng::new(u64::MAX / 2, 0),
+            time,
+        );
+        let ClientStateMachine { transaction_id, options_to_request: _, state: _, rng: _ } =
+            &client;
+        // Omit IA_NA from the reply and include only IA_PD with either a zero
+        // valid lifetime or a valid lifetime shorter than the omitted IA_NA.
+        let iaprefix_opts = [v6::DhcpOption::IaPrefix(v6::IaPrefixSerializer::new(
+            reply_valid_lifetime,
+            reply_valid_lifetime,
+            prefix,
+            &[],
+        ))];
+        let options = [
+            v6::DhcpOption::ClientId(&CLIENT_ID),
+            v6::DhcpOption::ServerId(&SERVER_ID[0]),
+            v6::DhcpOption::IaPd(v6::IaPdSerializer::new(
+                v6::IAID::new(0),
+                RENEWED_T1.get(),
+                RENEWED_T2.get(),
+                &iaprefix_opts,
+            )),
+        ];
+        let builder = v6::MessageBuilder::new(v6::MessageType::Reply, *transaction_id, &options);
+        let mut buf = vec![0; builder.bytes_len()];
+        builder.serialize(&mut buf);
+        let mut buf = &buf[..];
+        let msg = v6::Message::parse(&mut buf, ()).expect("failed to parse test buffer");
+        let reply_time = time.add(Duration::from_secs(10));
+        let actions = client.handle_message_receive(msg, reply_time);
+        let expected_update = match v6::NonZeroOrMaxU32::new(reply_valid_lifetime) {
+            None => IaValueUpdateKind::Removed,
+            Some(lifetime) => {
+                IaValueUpdateKind::UpdatedLifetimes(Lifetimes::new_finite(lifetime, lifetime))
+            }
+        };
+        assert_eq!(
+            actions,
+            [
+                Action::IaPdUpdates(HashMap::from([(
+                    v6::IAID::new(0),
+                    HashMap::from([(prefix, expected_update)]),
+                )])),
+                Action::ScheduleTimer(
+                    ClientTimerType::RestartServerDiscovery,
+                    time.add(Duration::from_secs(VALID_LIFETIME.get().into())),
+                ),
+            ]
+        );
     }
 
     #[test_case(RENEW_TEST)]
@@ -10527,12 +10654,35 @@ mod tests {
         let buf = assert_matches!(
             &actions[..],
             [
-                // TODO(https://fxbug.dev/42178817): should include action to
-                // remove the address of IA with NoBinding status.
                 Action::CancelTimer(ClientTimerType::Retransmission),
+                Action::CancelTimer(ClientTimerType::Rebind),
+                Action::IaNaUpdates(iana_updates),
+                Action::IaPdUpdates(iapd_updates),
+                Action::ScheduleTimer(ClientTimerType::RestartServerDiscovery, restart_time),
                 Action::SendMessage(buf),
                 Action::ScheduleTimer(ClientTimerType::Retransmission, instant)
             ] => {
+                fn expected_updates<V: IaValueTestExt>(
+                    no_binding: bool,
+                ) -> HashMap<v6::IAID, HashMap<V, IaValueUpdateKind>> {
+                    (0..NUM_IAS)
+                        .map(|i| {
+                            let idx = usize::try_from(i).unwrap();
+                            let update = if idx == NO_BINDING_IA_IDX && no_binding {
+                                IaValueUpdateKind::Removed
+                            } else {
+                                IaValueUpdateKind::UpdatedLifetimes(Lifetimes::new_renewed())
+                            };
+                            (v6::IAID::new(i), HashMap::from([(V::CONFIGURED[idx], update)]))
+                        })
+                        .collect()
+                }
+                assert_eq!(*iana_updates, expected_updates::<Ipv6Addr>(ia_na_no_binding));
+                assert_eq!(*iapd_updates, expected_updates::<Subnet<Ipv6Addr>>(ia_pd_no_binding));
+                assert_eq!(
+                    *restart_time,
+                    time.add(Duration::from_secs(RENEWED_VALID_LIFETIME.get().into()))
+                );
                 assert_eq!(*instant, time.add(INITIAL_REQUEST_TIMEOUT));
                 buf
             }

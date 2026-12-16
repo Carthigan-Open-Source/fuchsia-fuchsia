@@ -134,6 +134,20 @@ pub enum FfxFastbootError {
     #[error("--skip-partition '{name}' does not match any partition. Partitions: {available:?}")]
     UnknownSkipPartition { name: String, available: Vec<String> },
 
+    #[error(
+        "--no-wipe is not supported with standalone flash manifests. Pass a product bundle instead."
+    )]
+    NoWipeRequiresProductBundle,
+
+    #[error("--no-wipe is not supported: the product has no Fxfs image")]
+    NoWipeMissingFxfs,
+
+    #[error(
+        "--no-wipe is not supported: the device did not enter userspace fastboot after \
+         reboot-fastboot; the recovery image must include userspace fastboot"
+    )]
+    NoWipeNotInUserspaceFastboot,
+
     #[error("Could not find matching partition {missing} for slot {slot}")]
     MatchingPartitionsNotFound { slot: String, missing: String },
 

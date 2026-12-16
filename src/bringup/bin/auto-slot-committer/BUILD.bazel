@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -30,7 +31,7 @@ exports_files(
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
-    binary_name = "auto_slot_committer",
+    crate_name = "auto_slot_committer",
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust",
@@ -74,4 +75,11 @@ fx_component(
     check_includes = False,
     compiled_manifest = ":manifest",
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "auto-slot-committer",
+    components = [":auto-slot-committer-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

@@ -2,7 +2,8 @@
 
 `botanist` sets up the Swarming bot environment, provisions and boots Fuchsia
 targets (devices, emulators, GCE), manages background host services (package
-server, serial/syslog streaming, SSH ControlMaster, `ffx monitor`), and runs
+server, serial/syslog streaming, SSH ControlMaster, `ffx monitor`,
+`ffx target registry watch`), and runs
 `testrunner` (`//tools/testing/testrunner`) in-process.
 
 Update this guide in the same change if you modify an invariant or workflow
@@ -25,6 +26,11 @@ documented here.
   `botanist.GetLoggerCtx(ctx)` (not `context.Background()`) to preserve
   logging. Cancel `ctx` *before* `targets.StopTargets(...)` so `t.Wait(ctx)`
   and `CaptureSerialLog` treat shutdown as intentional (`ctx.Err() != nil`).
+  In `RunCommand` stage methods (`setupEnvironment`, `bootTargets`,
+  `connectTargets`, `setupTestbedConfig`), register cross-stage resource
+  teardowns via `s.session.Cleanup(...)` rather than `defer` (which would run
+  when the stage returns, before `executeTests`). Add new lifecycle steps as
+  `botanist.Stage` entries executed via `botanist.RunStages` with a canonical `Phase`.
 * **Target recovery**: Never re-run `targets.StartTargets` or tear down the
   serial server mid-run (closing the serial socket causes `CaptureSerialLog`
   to hit `io.EOF` and abort the `errgroup`, and `StartSerialServer` is a no-op

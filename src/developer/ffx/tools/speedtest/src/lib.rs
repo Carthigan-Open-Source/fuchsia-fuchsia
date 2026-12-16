@@ -80,6 +80,17 @@ impl FfxMain for SpeedtestTool {
                     };
 
                     let report = client.socket(params).await.map_err(|e| fho::bug!(e))?;
+                    if report.direction == client::Direction::Rx
+                        && report.client.first_chunk.is_none()
+                    {
+                        writeln!(
+                            writer.stderr(),
+                            "Warning: RX transfer completed in a single read; reported throughput \
+                             includes initial round-trip latency. Use a larger --transfer-mb for \
+                             steady-state measurement."
+                        )
+                        .map_err(|e| fho::bug!(e))?;
+                    }
                     client::SpeedtestReport::Socket(report)
                 }
             };

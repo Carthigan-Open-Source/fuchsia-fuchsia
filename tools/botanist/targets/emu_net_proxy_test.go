@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -469,32 +470,53 @@ func TestEmuNetProxyTLSAndHTTP(t *testing.T) {
 		t.Errorf("expected empty response for failed TLS upstream, got %q", string(failTLSResp))
 	}
 
-	// 6. Every request is recorded in the audit log, in order.
+	// 6. Every request is recorded in the audit log. Allowed TLS connections
+	// record their summary after proxyStreams returns, which can race with the
+	// next dial once CloseWrite delivers EOF to the client, so compare events
+	// independent of order.
 	if err := proxy.Close(); err != nil {
 		t.Fatalf("proxy.Close failed: %v", err)
 	}
 	events := readProxyEvents(t, logPath)
-	assertProxyEvents(t, events, []proxyEvent{
+	wantEvents := []proxyEvent{
 		{Kind: proxyEventTLS, Host: "oauth2.googleapis.com", Port: 443, Decision: proxyDecisionAllowed},
 		{Kind: proxyEventTLS, Host: "evil.example.com", Port: 443, Decision: proxyDecisionBlocked},
 		{Kind: proxyEventHTTP, Host: "connectivitycheck.gstatic.com", Port: 80, Decision: proxyDecisionAllowed},
 		{Kind: proxyEventHTTP, Host: "evil.example.com", Port: 80, Decision: proxyDecisionBlocked},
 		{Kind: proxyEventTLS, Host: "unreachable.google.com", Port: 443, Decision: proxyDecisionDialFailed},
-	})
-	if len(events) > 0 {
-		allowedTLS := events[0]
-		if allowedTLS.BytesSent == 0 || allowedTLS.BytesReceived == 0 {
-			t.Errorf("expected byte counts for allowed TLS connection, got sent=%d received=%d", allowedTLS.BytesSent, allowedTLS.BytesReceived)
-		}
-		if allowedTLS.Upstream == "" {
-			t.Errorf("expected upstream address for allowed TLS connection")
-		}
-		if allowedTLS.Time.IsZero() {
-			t.Errorf("expected timestamp for allowed TLS connection")
-		}
 	}
-	if len(events) == 5 && events[1].Error == "" {
-		t.Errorf("expected an error message for blocked TLS connection")
+	sortProxyEvents := func(evs []proxyEvent) []proxyEvent {
+		sorted := append([]proxyEvent(nil), evs...)
+		sort.Slice(sorted, func(i, j int) bool {
+			if sorted[i].Kind != sorted[j].Kind {
+				return sorted[i].Kind < sorted[j].Kind
+			}
+			if sorted[i].Host != sorted[j].Host {
+				return sorted[i].Host < sorted[j].Host
+			}
+			if sorted[i].Port != sorted[j].Port {
+				return sorted[i].Port < sorted[j].Port
+			}
+			return sorted[i].Decision < sorted[j].Decision
+		})
+		return sorted
+	}
+	assertProxyEvents(t, sortProxyEvents(events), sortProxyEvents(wantEvents))
+	for _, ev := range events {
+		if ev.Kind == proxyEventTLS && ev.Host == "oauth2.googleapis.com" {
+			if ev.BytesSent == 0 || ev.BytesReceived == 0 {
+				t.Errorf("expected byte counts for allowed TLS connection, got sent=%d received=%d", ev.BytesSent, ev.BytesReceived)
+			}
+			if ev.Upstream == "" {
+				t.Errorf("expected upstream address for allowed TLS connection")
+			}
+			if ev.Time.IsZero() {
+				t.Errorf("expected timestamp for allowed TLS connection")
+			}
+		}
+		if ev.Kind == proxyEventTLS && ev.Host == "evil.example.com" && ev.Error == "" {
+			t.Errorf("expected an error message for blocked TLS connection")
+		}
 	}
 }
 

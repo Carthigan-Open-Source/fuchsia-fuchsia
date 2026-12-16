@@ -113,6 +113,10 @@ impl DefineSubsystemConfiguration<DevelopmentSupportConfig> for DevelopmentConfi
             builder.platform_bundle("devscreen")?;
         }
 
+        if config.include_gce_netboot_fetcher {
+            builder.platform_bundle("gce_netboot_fetcher")?;
+        }
+
         let is_embeddable = matches!(context.feature_set_level, FeatureSetLevel::Embeddable);
         match (context.build_type, &config.include_bin_clock, is_embeddable) {
             (BuildType::User, true, _) => {

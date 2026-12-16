@@ -1,0 +1,104 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for `//build/bazel/rules/go:*`."""
+
+load("//build/bazel/rules/go:golden_go_proto.bzl", "golden_go_proto")
+load(":golden_go_proto_test.bzl", "golden_go_proto_actions_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+golden_go_proto(
+    name = "simple",
+    testonly = True,
+    srcs = ["simple.proto"],
+)
+
+golden_go_proto(
+    name = "full_desc",
+    testonly = True,
+    srcs = ["sub/full.proto"],
+    generate_descriptor_set = True,
+    import_protobuf_full = True,
+)
+
+golden_go_proto(
+    name = "multi",
+    testonly = True,
+    srcs = [
+        "multi_a.proto",
+        "multi_b.proto",
+    ],
+)
+
+golden_go_proto_actions_test(
+    name = "simple_actions_test",
+    expect_protobuf_root = False,
+    expected_descriptor_basename = "",
+    expected_generated = ["simple.pb.go"],
+    expected_plugin_basename = "protoc-gen-go",
+    expected_proto_paths = ["build/bazel/rules/go/tests"],
+    expected_stamps = ["simple.pb.go.verified"],
+    expected_verify_go_count = 1,
+    target_under_test = ":simple",
+)
+
+golden_go_proto_actions_test(
+    name = "full_desc_actions_test",
+    expect_protobuf_root = True,
+    expected_descriptor_basename = "full_desc.desc.pb",
+    expected_generated = [
+        "full.pb.go",
+        "full_desc.desc.pb",
+    ],
+    expected_plugin_basename = "protoc-gen-go",
+    expected_proto_paths = [
+        "build/bazel/rules/go/tests/sub",
+    ],
+    expected_stamps = [
+        "full.pb.go.verified",
+        "full_desc.desc.pb.verified",
+    ],
+    expected_verify_go_count = 1,
+    target_under_test = ":full_desc",
+)
+
+golden_go_proto_actions_test(
+    name = "multi_actions_test",
+    expect_protobuf_root = False,
+    expected_descriptor_basename = "",
+    expected_generated = [
+        "multi_a.pb.go",
+        "multi_b.pb.go",
+    ],
+    expected_plugin_basename = "protoc-gen-go",
+    expected_proto_paths = ["build/bazel/rules/go/tests"],
+    expected_stamps = [
+        "multi_a.pb.go.verified",
+        "multi_b.pb.go.verified",
+    ],
+    expected_verify_go_count = 2,
+    target_under_test = ":multi",
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":full_desc_actions_test",
+        ":multi_actions_test",
+        ":simple_actions_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":full_desc",
+        ":multi",
+        ":simple",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

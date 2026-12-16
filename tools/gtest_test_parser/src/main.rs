@@ -3,14 +3,15 @@
 // found in the LICENSE file.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, fs};
 
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use gtest_test_parser::{
-    DEFAULT_SIGNAL_GRACE_PERIOD, SupervisedChild, TerminationSignals, TestResult, parse_str,
+    ChildExit, DEFAULT_SIGNAL_GRACE_PERIOD, SupervisedChild, TerminationSignals, TestResult,
+    WaitOutcome, parse, parse_str_detailed,
 };
 
 const TEST_OUTPUT_SUMMARY_PATH_ENV_KEY: &str = "TEST_OUTPUT_SUMMARY_PATH";
@@ -32,46 +33,58 @@ struct Args {
     command: Vec<String>,
 }
 
-fn main() -> Result<()> {
-    let args: Args = argh::from_env();
-
-    if args.file.is_some() && !args.command.is_empty() {
-        anyhow::bail!("Cannot specify both --file and a command to run");
+fn write_summary(summary_path: &Path, result: &TestResult) -> Result<()> {
+    if let Some(parent_dir) = summary_path.parent() {
+        if !parent_dir.as_os_str().is_empty() {
+            fs::create_dir_all(parent_dir)
+                .with_context(|| format!("error creating directory {}", parent_dir.display()))?;
+        }
     }
+    let file = fs::File::create(summary_path)
+        .with_context(|| format!("error creating summary file {}", summary_path.display()))?;
+    let mut writer = io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, result)
+        .context("error writing test summary JSON to file")?;
+    writer.flush().context("error flushing test summary file")?;
+    Ok(())
+}
 
-    let output_summary_path = args
-        .output_summary
-        .or_else(|| env::var_os(TEST_OUTPUT_SUMMARY_PATH_ENV_KEY).map(PathBuf::from));
+struct CommandOutput {
+    child_exit: ChildExit,
+    captured_text: String,
+    outcome: Result<WaitOutcome>,
+}
 
-    let mut exit_code = 0;
-    let input_text: String = if let Some(file_path) = args.file {
-        let bytes = fs::read(&file_path)
-            .with_context(|| format!("error reading input file {}", file_path.display()))?;
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else if args.command.is_empty() {
-        let mut buffer = Vec::new();
-        io::stdin().read_to_end(&mut buffer).context("error reading stdin")?;
-        String::from_utf8_lossy(&buffer).into_owned()
-    } else {
-        let binary = &args.command[0];
-        let command_arguments = &args.command[1..];
-
+fn run_command(binary: &str, command_arguments: &[String]) -> CommandOutput {
+    let start = (|| -> Result<_> {
         let signals = TerminationSignals::register()
             .context("error registering termination signal handlers")?;
-
-        let mut child = Command::new(binary)
+        let child = Command::new(binary)
             .args(command_arguments)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .with_context(|| format!("error running test binary {binary}"))?;
+        Ok((signals, child))
+    })();
+    let (signals, mut child) = match start {
+        Ok(started) => started,
+        Err(err) => {
+            return CommandOutput {
+                child_exit: ChildExit::StartFailed,
+                captured_text: String::new(),
+                outcome: Err(err),
+            };
+        }
+    };
 
+    let mut captured_lines = Vec::new();
+    let run = (|| -> Result<_> {
         let child_stdout = child.stdout.take().expect("child stdout was piped");
         let supervised_child = SupervisedChild::new(child, signals, DEFAULT_SIGNAL_GRACE_PERIOD)
             .context("error starting signal forwarder for test binary process")?;
 
         let mut reader = BufReader::new(child_stdout);
-        let mut captured_lines = Vec::new();
         let stdout = io::stdout();
         let mut out = stdout.lock();
         let mut line_buf = Vec::new();
@@ -84,47 +97,95 @@ fn main() -> Result<()> {
             line_buf.clear();
         }
 
-        let outcome = supervised_child.wait().context("error waiting for test binary process")?;
-        if !outcome.status.success() {
-            exit_code = outcome.status.code().unwrap_or(1);
-        } else if outcome.signaled {
-            exit_code = 1;
+        supervised_child.wait().context("error waiting for test binary process")
+    })();
+    let captured_text = captured_lines.join("\n");
+    let outcome = match run {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            return CommandOutput {
+                child_exit: ChildExit::Abnormal,
+                captured_text,
+                outcome: Err(err),
+            };
         }
-
-        captured_lines.join("\n")
     };
 
-    let cases = parse_str(&input_text);
-    let result = TestResult { cases };
+    let child_exit = match outcome.status.code() {
+        _ if outcome.signaled => ChildExit::Abnormal,
+        Some(0) => ChildExit::Success,
+        Some(1) => ChildExit::TestFailure,
+        _ => ChildExit::Abnormal,
+    };
+    CommandOutput { child_exit, captured_text, outcome: Ok(outcome) }
+}
 
-    if let Some(summary_path) = output_summary_path {
-        if let Some(parent_dir) = summary_path.parent() {
-            if !parent_dir.as_os_str().is_empty() {
-                fs::create_dir_all(parent_dir).with_context(|| {
-                    format!("error creating directory {}", parent_dir.display())
-                })?;
-            }
-        }
-        let file = fs::File::create(&summary_path)
-            .with_context(|| format!("error creating summary file {}", summary_path.display()))?;
-        let mut writer = io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &result)
-            .context("error writing test summary JSON to file")?;
-        writer.flush().context("error flushing test summary file")?;
-    } else if args.command.is_empty() {
-        // In --file or stdin mode, logs were not mirrored to stdout, so outputting
-        // JSON summary to stdout is clean and expected. If a command was executed
-        // without an output summary path, we intentionally skip emitting JSON to
-        // avoid mixing test execution logs with JSON.
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        serde_json::to_writer_pretty(&mut handle, &result)
-            .context("error writing test summary JSON to stdout")?;
-        writeln!(handle)?;
+fn main() -> Result<()> {
+    let args: Args = argh::from_env();
+
+    if args.file.is_some() && !args.command.is_empty() {
+        anyhow::bail!("Cannot specify both --file and a command to run");
     }
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
+    let output_summary_path = args
+        .output_summary
+        .or_else(|| env::var_os(TEST_OUTPUT_SUMMARY_PATH_ENV_KEY).map(PathBuf::from));
+
+    if args.command.is_empty() {
+        let bytes = if let Some(file_path) = args.file {
+            fs::read(&file_path)
+                .with_context(|| format!("error reading input file {}", file_path.display()))?
+        } else {
+            let mut buffer = Vec::new();
+            io::stdin().read_to_end(&mut buffer).context("error reading stdin")?;
+            buffer
+        };
+        let result = TestResult {
+            cases: parse(&bytes),
+            setup_succeeded: None,
+            teardown_succeeded: None,
+            exit_code: None,
+        };
+        if let Some(summary_path) = output_summary_path {
+            write_summary(&summary_path, &result)?;
+        } else {
+            // In --file or stdin mode, logs were not mirrored to stdout, so outputting
+            // JSON summary to stdout is clean and expected.
+            let stdout = io::stdout();
+            let mut handle = stdout.lock();
+            serde_json::to_writer_pretty(&mut handle, &result)
+                .context("error writing test summary JSON to stdout")?;
+            writeln!(handle)?;
+        }
+        return Ok(());
+    }
+
+    let output = run_command(&args.command[0], &args.command[1..]);
+    let parsed = parse_str_detailed(&output.captured_text);
+    let (setup_succeeded, teardown_succeeded) = output.child_exit.lifecycle(&parsed).to_flags();
+    let result = TestResult {
+        cases: parsed.cases,
+        setup_succeeded,
+        teardown_succeeded,
+        exit_code: output.outcome.as_ref().ok().and_then(|outcome| outcome.status.code()),
+    };
+
+    let write_result =
+        output_summary_path.as_deref().map(|summary_path| write_summary(summary_path, &result));
+    let outcome = output.outcome?;
+    if let Some(write_result) = write_result {
+        write_result?;
+    }
+
+    let process_exit_code = if !outcome.status.success() {
+        outcome.status.code().unwrap_or(1)
+    } else if outcome.signaled {
+        1
+    } else {
+        0
+    };
+    if process_exit_code != 0 {
+        std::process::exit(process_exit_code);
     }
 
     Ok(())

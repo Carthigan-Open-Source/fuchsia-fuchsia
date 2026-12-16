@@ -113,6 +113,7 @@ bitflags! {
         const JOB_TERMINATED   = ZX_JOB_TERMINATED;
         const JOB_NO_JOBS      = ZX_JOB_NO_JOBS;
         const JOB_NO_PROCESSES = ZX_JOB_NO_PROCESSES;
+        const JOB_SUSPENDED    = ZX_JOB_SUSPENDED;
 
         // Process
         const PROCESS_TERMINATED = ZX_PROCESS_TERMINATED;

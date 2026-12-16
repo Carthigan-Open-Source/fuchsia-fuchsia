@@ -10,6 +10,8 @@ pub enum FullmacRequest {
     Query,
     QuerySecuritySupport,
     StartScan(fidl_fullmac::WlanFullmacImplStartScanRequest),
+    StartScheduledScan(fidl_fullmac::WlanFullmacImplStartScheduledScanRequest),
+    StopScheduledScan(fidl_fullmac::WlanFullmacImplStopScheduledScanRequest),
     Connect(fidl_fullmac::WlanFullmacImplConnectRequest),
     Reconnect(fidl_fullmac::WlanFullmacImplReconnectRequest),
     AuthResp(fidl_fullmac::WlanFullmacImplAuthRespRequest),
@@ -70,6 +72,12 @@ impl RecordedRequestStream {
             }
             WlanFullmacImpl_Request::StartScan { payload, .. } => {
                 self.history.push(FullmacRequest::StartScan(payload.clone()))
+            }
+            WlanFullmacImpl_Request::StartScheduledScan { payload, .. } => {
+                self.history.push(FullmacRequest::StartScheduledScan(payload.clone()))
+            }
+            WlanFullmacImpl_Request::StopScheduledScan { payload, .. } => {
+                self.history.push(FullmacRequest::StopScheduledScan(payload.clone()))
             }
             WlanFullmacImpl_Request::Connect { payload, .. } => {
                 self.history.push(FullmacRequest::Connect(payload.clone()))

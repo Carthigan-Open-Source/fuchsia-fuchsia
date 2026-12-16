@@ -53,8 +53,12 @@ EncodedMessage OutgoingToEncodedMessage::ConversionImpl(
     zx_status_t status = FidlEnsureActualHandleRights(&handles[i], handle_metadata[i].obj_type,
                                                       handle_metadata[i].rights, &error);
     if (status != ZX_OK) {
+      // |FidlEnsureActualHandleRights| updates |handles[j]| in place (replacing
+      // it on rights reduction, and closing and clearing |handles[i]| to
+      // ZX_HANDLE_INVALID on info/type/rights failure). |buf_handles| only
+      // aliases |handles[0..i-1]|, so close |handles| alone to avoid
+      // double-closing.
       FidlHandleCloseMany(handles, num_handles);
-      FidlHandleCloseMany(buf_handles.get(), num_handles);
       out_status = fidl::Status::EncodeError(status);
       return fidl::EncodedMessage::Create({});
     }

@@ -79,6 +79,16 @@ struct HLCPPToNaturalTraits<::test::handles::Handles> {
   static inline ::test_handles::Handles Convert(::test::handles::Handles&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_handles::CounterHandle> {
+  using HLCPPType = ::test::handles::CounterHandle;
+  static inline ::test::handles::CounterHandle Convert(::test_handles::CounterHandle&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::handles::CounterHandle> {
+  using NaturalType = ::test_handles::CounterHandle;
+  static inline ::test_handles::CounterHandle Convert(::test::handles::CounterHandle&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_handles::FdfHandles> {
   using HLCPPType = ::test::handles::FdfHandles;
   static inline ::test::handles::FdfHandles Convert(::test_handles::FdfHandles&&);
@@ -121,6 +131,8 @@ struct HLCPPToNaturalTraits<::test::handles::FdfHandles> {
   hlcpp.vmar_handle = ::fidl::NaturalToHLCPP(std::move(value.vmar_handle()));
   hlcpp.vmo_handle = ::fidl::NaturalToHLCPP(std::move(value.vmo_handle()));
   hlcpp.rights_handle = ::fidl::NaturalToHLCPP(std::move(value.rights_handle()));
+  hlcpp.rights_basic_handle = ::fidl::NaturalToHLCPP(std::move(value.rights_basic_handle()));
+  hlcpp.optional_rights_handle = ::fidl::NaturalToHLCPP(std::move(value.optional_rights_handle()));
   hlcpp.aliased_plain_handle_field = ::fidl::NaturalToHLCPP(std::move(value.aliased_plain_handle_field()));
   hlcpp.aliased_subtype_handle_field = ::fidl::NaturalToHLCPP(std::move(value.aliased_subtype_handle_field()));
   hlcpp.aliased_rights_handle_field = ::fidl::NaturalToHLCPP(std::move(value.aliased_rights_handle_field()));
@@ -161,11 +173,24 @@ struct HLCPPToNaturalTraits<::test::handles::FdfHandles> {
       .vmar_handle = ::fidl::HLCPPToNatural(std::move(value.vmar_handle)),
       .vmo_handle = ::fidl::HLCPPToNatural(std::move(value.vmo_handle)),
       .rights_handle = ::fidl::HLCPPToNatural(std::move(value.rights_handle)),
+      .rights_basic_handle = ::fidl::HLCPPToNatural(std::move(value.rights_basic_handle)),
+      .optional_rights_handle = ::fidl::HLCPPToNatural(std::move(value.optional_rights_handle)),
       .aliased_plain_handle_field = ::fidl::HLCPPToNatural(std::move(value.aliased_plain_handle_field)),
       .aliased_subtype_handle_field = ::fidl::HLCPPToNatural(std::move(value.aliased_subtype_handle_field)),
       .aliased_rights_handle_field = ::fidl::HLCPPToNatural(std::move(value.aliased_rights_handle_field)),
       .some_protocol = ::fidl::HLCPPToNatural(std::move(value.some_protocol)),
       .request_some_protocol = ::fidl::HLCPPToNatural(std::move(value.request_some_protocol)),
+  }};
+}
+::test::handles::CounterHandle NaturalToHLCPPTraits<::test_handles::CounterHandle>::Convert(::test_handles::CounterHandle&& value) {
+  ::test::handles::CounterHandle hlcpp;
+  hlcpp.counter_handle = ::fidl::NaturalToHLCPP(std::move(value.counter_handle()));
+  return hlcpp;
+}
+
+::test_handles::CounterHandle HLCPPToNaturalTraits<::test::handles::CounterHandle>::Convert(::test::handles::CounterHandle&& value) {
+  return ::test_handles::CounterHandle{{
+      .counter_handle = ::fidl::HLCPPToNatural(std::move(value.counter_handle)),
   }};
 }
 ::test::handles::FdfHandles NaturalToHLCPPTraits<::test_handles::FdfHandles>::Convert(::test_handles::FdfHandles&& value) {

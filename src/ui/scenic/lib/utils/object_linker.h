@@ -5,12 +5,11 @@
 #ifndef SRC_UI_SCENIC_LIB_UTILS_OBJECT_LINKER_H_
 #define SRC_UI_SCENIC_LIB_UTILS_OBJECT_LINKER_H_
 
-#include <lib/async/cpp/wait.h>
 #include <lib/async/dispatcher.h>
+#include <lib/async/wait.h>
 #include <lib/fit/function.h>
 #include <lib/zx/handle.h>
 #include <lib/zx/object_traits.h>
-#include <zircon/status.h>
 #include <zircon/types.h>
 
 #include <cstdint>
@@ -69,10 +68,35 @@ class ObjectLinkerBase {
     friend class ObjectLinkerBase;
   };
 
+  // Thin wrapper around `async_wait_t` that calls `async_begin_wait()` and `async_cancel_wait()`
+  // directly. Unlike `async::WaitBase`, it has no mutable state written on dispatch outside
+  // `ObjectLinkerBase::mutex_`, so cross-thread cancellation synchronizes solely inside
+  // `async_cancel_wait()` and returns `ZX_ERR_NOT_FOUND` cleanly without data races or debug
+  // assertions if the wait is already dispatching.
+  class PeerDeathWaiter : private async_wait_t {
+   public:
+    PeerDeathWaiter(zx_handle_t object, zx_signals_t trigger,
+                    fxl::WeakPtr<ObjectLinkerBase> weak_linker, zx_koid_t endpoint_id,
+                    bool is_import);
+    PeerDeathWaiter(const PeerDeathWaiter&) = delete;
+    PeerDeathWaiter& operator=(const PeerDeathWaiter&) = delete;
+
+    zx_status_t Begin(async_dispatcher_t* dispatcher);
+    zx_status_t Cancel(async_dispatcher_t* dispatcher);
+
+   private:
+    static void HandleSignal(async_dispatcher_t* dispatcher, async_wait_t* wait, zx_status_t status,
+                             const zx_packet_signal_t* signal);
+
+    const fxl::WeakPtr<ObjectLinkerBase> weak_linker_;
+    const zx_koid_t endpoint_id_;
+    const bool is_import_;
+  };
+
   // Information for one end of a Link registered with the linker.
   struct Endpoint {
     Endpoint(zx_koid_t peer_endpoint_id, zx::handle token, async_dispatcher_t* dispatcher,
-             std::unique_ptr<async::Wait> peer_death_waiter)
+             std::unique_ptr<PeerDeathWaiter> peer_death_waiter)
         : peer_endpoint_id(peer_endpoint_id),
           link(nullptr),
           token(std::move(token)),
@@ -83,26 +107,29 @@ class ObjectLinkerBase {
 
     Endpoint(Endpoint&&) = default;
 
-    ~Endpoint() {
-      if (!peer_death_waiter) {
-        return;
-      }
+    // Must be called while holding `ObjectLinkerBase::mutex_` or during `ObjectLinkerBase`
+    // teardown.
+    ~Endpoint() { CancelPeerDeathWaiterLocked(); }
 
-      // Cancel the |peer_death_waiter| explicitly, rather than implicitly in the
-      // |async::Wait| dtor, to enable logging of failures.
-      zx_status_t res = peer_death_waiter->Cancel();
-      if (res != ZX_OK) {
-        FX_LOGS(INFO) << "Failed to cancel |peer_death_waiter_|: " << zx_status_get_string(res);
-      }
-    }
+    // Cancels and destroys `peer_death_waiter`. The caller must hold `ObjectLinkerBase::mutex_`.
+    // On a thread other than `dispatcher`, aborts via `FX_CHECK` before freeing
+    // `peer_death_waiter` if cancellation fails, since the wait handler may already be running on
+    // `dispatcher`. The handler resets `peer_death_waiter` whenever it leaves the endpoint in
+    // place, so a failed cancellation from another thread always means a pending handler.
+    void CancelPeerDeathWaiterLocked();
 
-    bool IsUnresolved() const { return peer_death_waiter != nullptr; }
+    bool IsUnresolved() const { return is_unresolved; }
 
     zx_koid_t peer_endpoint_id;
     Link* link;
     zx::handle token;  // The token may be released by the link owner.
+    // Tracked separately from `peer_death_waiter != nullptr` because an unresolved endpoint can
+    // have a null waiter (for example, when `Begin()` fails, after uninitialized peer death, or
+    // after dispatcher shutdown).
+    bool is_unresolved = true;
     async_dispatcher_t* dispatcher;
-    std::unique_ptr<async::Wait> peer_death_waiter;  // Only non-null if the link is unresolved.
+    // Non-null while a peer-death wait is registered for an unresolved link.
+    std::unique_ptr<PeerDeathWaiter> peer_death_waiter;
   };
 
   ObjectLinkerBase() : weak_ptr_factory_(this) {}
@@ -129,13 +156,13 @@ class ObjectLinkerBase {
   // The operation will only succeed if both endpoints have been initialized first.
   void AttemptLinking(zx_koid_t endpoint_id, zx_koid_t peer_endpoint_id, bool is_import);
 
-  // Sets up an async::Wait on |Endpoint| that will fire a callback if the Endpoint peer's token is
-  // destroyed before a link has been established.
-  // All wait tasks run on the Endpoint's dispatcher, i.e. the default dispatcher at the Endpoint's
-  // construction time.
-  std::unique_ptr<async::Wait> WaitForPeerDeath(async_dispatcher_t* dispatcher,
-                                                zx_handle_t endpoint_handle, zx_koid_t endpoint_id,
-                                                bool is_import);
+  // Starts a peer-death wait on `dispatcher` (the default dispatcher at `Endpoint` construction
+  // time) that runs if the endpoint peer's token is closed before a link is established.
+  // Returns `nullptr` (after logging a warning) if starting the wait fails, for example when
+  // `endpoint_handle` lacks `ZX_RIGHT_WAIT` or `dispatcher` is shutting down.
+  std::unique_ptr<PeerDeathWaiter> WaitForPeerDeath(async_dispatcher_t* dispatcher,
+                                                    zx_handle_t endpoint_handle,
+                                                    zx_koid_t endpoint_id, bool is_import);
 
   // Releases the zx::handle for the Endpoint associated with |endpoint_id|, allowing the caller
   // to establish a new link with it.
@@ -211,9 +238,14 @@ class ObjectLinkerBase {
 // through cloned handles, will result in an error.
 // TODO(https://fxbug.dev/42098134): Allow multiple Imports.
 //
-// Thread-safety: this class is thread-safe. Links may be created and used on multiple threads.
-// Links must be destroyed before their dispatcher is destroyed (i.e. the default dispatcher when
-// the Link is created).
+// Thread-safety: Links may be created and used on multiple threads; all state is guarded by one
+// mutex. An unresolved `Link`'s peer-death wait runs on the `Link`'s dispatcher (the default
+// dispatcher when the `Link` was created), which must be single-threaded. Initializing, assigning,
+// releasing, or destroying the `Link` or its peer on another thread cancels that wait from there,
+// and aborts if the wait's handler is about to run, because freeing the wait then would be a
+// use-after-free. Cross-thread operations on an unresolved `Link` or its peer must not race with
+// closing an unregistered or duplicated peer token, or shutting down the `Link`'s dispatcher.
+// `Link`s must be destroyed before their dispatcher is destroyed.
 template <typename Export, typename Import>
 class ObjectLinker : public ObjectLinkerBase,
                      public std::enable_shared_from_this<ObjectLinker<Export, Import>> {
@@ -306,16 +338,19 @@ class ObjectLinker : public ObjectLinkerBase,
   }
   ~ObjectLinker() = default;
 
-  // Creates an outgoing cross-session ExportLink between two objects,
+  // Creates an outgoing cross-session `ExportLink` between two objects,
   // which can be used to initiate and close the connection between them.
   //
-  // The ObjectLinker uses the provided |token| to locate the paired ImportLink.
-  // |token| must reference a pairable kernel object type such as |zx::channel| or |zx::eventpair|.
-  // |token| may not reference a kernel object that is in use by this ObjectLinker.
+  // The `ObjectLinker` uses the provided `token` to locate the paired `ImportLink`.
+  // `token` must reference a pairable kernel object type such as `zx::channel` or `zx::eventpair`.
+  // `token` may not reference a kernel object that is in use by this `ObjectLinker`.
   //
-  // If a link cannot be created, |error_reporter| will be used to flag an error.
+  // If a link cannot be created, `error_reporter` will be used to flag an error.
   //
-  // The objects are linked as soon as the |Initialize()| method is called on
+  // Pre-link peer-death detection requires `ZX_RIGHT_WAIT` on `token` and is skipped if the wait
+  // cannot be started (for example, if the dispatcher is shutting down).
+  //
+  // The objects are linked as soon as the `Initialize()` method is called on
   // the links for both objects.
   template <typename T, typename = std::enable_if_t<zx::object_traits<T>::has_peer_handle>>
   ExportLink CreateExport(Export export_obj, T token, ErrorReporter* error_reporter) {
@@ -325,16 +360,19 @@ class ObjectLinker : public ObjectLinkerBase,
     return ExportLink(std::move(export_obj), endpoint_id, this->shared_from_this());
   }
 
-  // Creates an incoming cross-session ImportLink between two objects,
+  // Creates an incoming cross-session `ImportLink` between two objects,
   // which can be used to initiate and close the connection between them.
   //
-  // The ObjectLinker uses the provided |token| to locate the paired ExportLink.
-  // |token| must reference a pairable kernel object type such as |zx::channel| or |zx::eventpair|.
-  // |token| may not reference a kernel object that is in use by this ObjectLinker.
+  // The `ObjectLinker` uses the provided `token` to locate the paired `ExportLink`.
+  // `token` must reference a pairable kernel object type such as `zx::channel` or `zx::eventpair`.
+  // `token` may not reference a kernel object that is in use by this `ObjectLinker`.
   //
-  // If a link cannot be created, |error_reporter| will be used to flag an error.
+  // If a link cannot be created, `error_reporter` will be used to flag an error.
   //
-  // The objects are linked as soon as the |Initialize()| method is called on
+  // Pre-link peer-death detection requires `ZX_RIGHT_WAIT` on `token` and is skipped if the wait
+  // cannot be started (for example, if the dispatcher is shutting down).
+  //
+  // The objects are linked as soon as the `Initialize()` method is called on
   // the links for both objects.
   template <typename T, typename = std::enable_if_t<zx::object_traits<T>::has_peer_handle>>
   ImportLink CreateImport(Import import_obj, T token, ErrorReporter* error_reporter) {

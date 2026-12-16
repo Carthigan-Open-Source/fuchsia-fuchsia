@@ -40,4 +40,20 @@ closed protocol SomeProtocol {
         ERROR_ONE = 1;
         ERROR_TWO = 2;
     };
+    strict DeeplyNested(table {
+        1: outer @generated_name("OuterChoice") flexible union {
+            1: inner @generated_name("InnerChoice") flexible union {
+                1: leaf @generated_name("LeafTable") table {
+                    1: val uint32;
+                };
+            };
+        };
+    });
+};
+
+type StructWithOptionalInlineUnion = struct {
+    opt_union strict union {
+        1: a uint32;
+        2: b string;
+    }:optional;
 };

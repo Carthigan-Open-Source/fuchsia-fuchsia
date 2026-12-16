@@ -104,6 +104,10 @@ pub struct SuiteResult<'a> {
     /// The runner name from the test root's manifest, e.g. `gtest_runner`. May be absent or
     /// unrecognized; consumers should then fall back to the default format.
     pub runner: Option<Cow<'a, str>>,
+    /// Whether suite setup succeeded, if known.
+    pub setup_succeeded: Option<bool>,
+    /// Whether suite teardown succeeded, if known.
+    pub teardown_succeeded: Option<bool>,
 }
 
 /// A serializable test case result.
@@ -375,6 +379,8 @@ mod test {
                             }),
                         }],
                         runner: None,
+                        setup_succeeded: None,
+                        teardown_succeeded: None,
                     }],
                 }
             });
@@ -448,6 +454,8 @@ mod test {
                             }),
                         }],
                         runner: None,
+                        setup_succeeded: None,
+                        teardown_succeeded: None,
                     }],
                 }
             });
@@ -484,6 +492,8 @@ mod test {
                         }),
                     }],
                     runner: None,
+                    setup_succeeded: None,
+                    teardown_succeeded: None,
                 }],
             });
         }
@@ -518,6 +528,8 @@ mod test {
                     }),
                 }],
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             }],
         });
     }
@@ -546,6 +558,8 @@ mod test {
                 ]),
                 cases: vec![],
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             }],
         });
     }
@@ -571,7 +585,43 @@ mod test {
                 tags: Cow::Owned(vec![]),
                 cases: vec![],
                 runner: Some(Cow::Borrowed("gtest_runner")),
+                setup_succeeded: None,
+                teardown_succeeded: None,
             }],
         });
+    }
+
+    #[test]
+    fn lifecycle_outcomes_specified() {
+        for (setup_succeeded, teardown_succeeded) in [
+            (Some(true), Some(true)),
+            (Some(true), Some(false)),
+            (Some(true), None),
+            (Some(false), None),
+        ] {
+            round_trip_test_all_versions(|dir_builder| TestRunResult {
+                common: Cow::Owned(CommonResult {
+                    name: RUN_NAME.to_string(),
+                    artifact_dir: dir_builder.new_artifact_dir().expect("new dir"),
+                    outcome: Outcome::Passed.into(),
+                    start_time: Some(1),
+                    duration_milliseconds: Some(2),
+                }),
+                suites: vec![SuiteResult {
+                    common: Cow::Owned(CommonResult {
+                        name: "suite".to_string(),
+                        artifact_dir: dir_builder.new_artifact_dir().expect("new dir"),
+                        outcome: Outcome::Passed.into(),
+                        start_time: Some(3),
+                        duration_milliseconds: Some(4),
+                    }),
+                    tags: Cow::Owned(vec![]),
+                    cases: vec![],
+                    runner: None,
+                    setup_succeeded,
+                    teardown_succeeded,
+                }],
+            });
+        }
     }
 }

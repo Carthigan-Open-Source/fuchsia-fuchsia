@@ -11,6 +11,24 @@
 *Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=24)*
 
 
+### DeeplyNested {#SomeProtocol.DeeplyNested}
+
+
+
+
+#### Request {#SomeProtocol.DeeplyNested_Request}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#SomeProtocolDeeplyNestedRequest'>SomeProtocolDeeplyNestedRequest</a></code>
+            </td>
+        </tr>
+</table>
+
+
 ### SomeMethod {#SomeProtocol.SomeMethod}
 
 
@@ -90,6 +108,21 @@
             <td><code>bits_member</code></td>
             <td>
                 <code><a class='link' href='#BitsMember'>BitsMember</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### StructWithOptionalInlineUnion  {#StructWithOptionalInlineUnion data-text="StructWithOptionalInlineUnion"}
+*Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=54)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="StructWithOptionalInlineUnion.opt_union">
+            <td><code>opt_union</code></td>
+            <td>
+                <code><a class='link' href='#OptUnion'>OptUnion</a>?</code>
             </td>
             <td></td>
             <td>No default</td>
@@ -193,6 +226,40 @@ Type: <code>uint32</code>
         </tr>
 </table>
 
+### LeafTable  {#LeafTable data-text="LeafTable"}
+
+
+*Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=46)*
+
+<table>
+    <tr><th>Ordinal</th><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr id="LeafTable.val">
+<td><h3 id="LeafTable.val" class="add-link hide-from-toc">1</h3></td>
+            <td><code>val</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### SomeProtocolDeeplyNestedRequest  {#SomeProtocolDeeplyNestedRequest data-text="SomeProtocolDeeplyNestedRequest"}
+
+
+*Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=43)*
+
+<table>
+    <tr><th>Ordinal</th><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr id="SomeProtocolDeeplyNestedRequest.outer">
+<td><h3 id="SomeProtocolDeeplyNestedRequest.outer" class="add-link hide-from-toc">1</h3></td>
+            <td><code>outer</code></td>
+            <td>
+                <code><a class='link' href='#OuterChoice'>OuterChoice</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
 ### TableMember  {#TableMember data-text="TableMember"}
 
 
@@ -238,6 +305,56 @@ Type: <code>uint32</code>
             <td><code>function_application</code></td>
             <td>
                 <code><a class='link' href='#FunctionApplication'>FunctionApplication</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### InnerChoice [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#InnerChoice data-text="InnerChoice"}
+*Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=45)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="InnerChoice.leaf">
+<td><h3 id="InnerChoice.leaf" class="add-link hide-from-toc">1</h3></td>
+            <td><code>leaf</code></td>
+            <td>
+                <code><a class='link' href='#LeafTable'>LeafTable</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### OptUnion [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#OptUnion data-text="OptUnion"}
+*Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=55)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="OptUnion.a">
+<td><h3 id="OptUnion.a" class="add-link hide-from-toc">1</h3></td>
+            <td><code>a</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="OptUnion.b">
+<td><h3 id="OptUnion.b" class="add-link hide-from-toc">2</h3></td>
+            <td><code>b</code></td>
+            <td>
+                <code>string</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### OuterChoice [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#OuterChoice data-text="OuterChoice"}
+*Defined in [test.anonymous/anonymous.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/anonymous.test.fidl;l=44)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="OuterChoice.inner">
+<td><h3 id="OuterChoice.inner" class="add-link hide-from-toc">1</h3></td>
+            <td><code>inner</code></td>
+            <td>
+                <code><a class='link' href='#InnerChoice'>InnerChoice</a></code>
             </td>
             <td></td>
         </tr>

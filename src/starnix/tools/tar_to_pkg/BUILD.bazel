@@ -49,6 +49,7 @@ rustc_binary_host_tool(
     edition = "2024",
     lint_config = "//src/starnix/config:starnix_clippy_lints",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/starnix:__subpackages__"],
     deps = [
         ":tar_img_extract",
         "//third_party/rust_crates/vendor:anyhow",

@@ -4,10 +4,14 @@
 
 import("//build/components.gni")
 import("//build/testing/cc_test_executable.gni")
+import("//sdk/lib/c/experimental.gni")
 
 fuchsia_package_with_single_component("soundplayer") {
   manifest = "meta/soundplayer.cml"
   deps = [ ":bin" ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 executable("bin") {
@@ -23,6 +27,9 @@ executable("bin") {
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }
 
 source_set("source") {
@@ -90,6 +97,9 @@ cc_test_executable("soundplayer-tests-bin") {
     "//third_party/ogg",
     "//zircon/system/ulib/zx",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }
 
 resource("ogg_file") {
@@ -119,4 +129,7 @@ fuchsia_test_package("soundplayer-tests") {
   test_specs = {
     parallel = 4
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }

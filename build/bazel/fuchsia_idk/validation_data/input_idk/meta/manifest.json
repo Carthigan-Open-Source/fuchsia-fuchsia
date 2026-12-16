@@ -16,10 +16,6 @@
       "type": "fidl_library"
     },
     {
-      "meta": "dart/sl4f/meta.json",
-      "type": "dart_library"
-    },
-    {
       "meta": "data/config/symbol_index/meta.json",
       "type": "data"
     },

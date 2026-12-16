@@ -23,8 +23,14 @@ mod state;
 mod typec;
 
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
+pub use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 pub use port::{DebounceDirection, PortType, RecoveryConfig, TryRole, TypecPort, TypecState};
 pub use typec::{DisableReason, PortController, Typec, TypecExt};
+
+/// Test-only helpers for synchronizing with a [`TypecPort`] actor.
+pub mod testing {
+    pub use crate::typec::TypecTestExt;
+}
 
 #[cfg(test)]
 mod tests;

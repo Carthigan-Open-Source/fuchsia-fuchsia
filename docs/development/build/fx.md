@@ -73,7 +73,11 @@ with this:
 * `fx ota` [update a target](#update-a-target-device)
 * `fx test` [execute tests](#execute-tests)
 * `fx shell` [connect to a target shell](#connect-to-a-target-shell)
+* [Global `fx` options and host-tool execution](#global-fx-options)
 * [and many other small tasks](#performing-other-common-tasks)
+
+To create, package, or register new `fx` commands, see
+[Authoring and registering `fx` subcommands][fx-subcommands].
 
 ## Target, host, and end-to-end contexts {#target-host-e2e-contexts}
 
@@ -549,6 +553,112 @@ the `tools` bundle is available in the build configuration, many tools common
 to unix shell environments have been ported and are available, such as `ps`,
 `ls`, `cat`, `curl`, `vim` and so on.
 
+## Global fx options and host-tool execution {#global-fx-options}
+
+* [How registered host tools are built and staged](#host-tool-staging)
+* [Running build host tools and workspace utilities](#host-tool-and-utilities)
+
+Global `fx` options must appear **before** the subcommand name
+(`fx [GLOBAL_OPTIONS] <command> [ARGS...]`):
+
+*   `--dir=BUILD_DIR`: Override the build directory for a single invocation
+    (must be a subdirectory of `$FUCHSIA_DIR/out`).
+*   `-t` / `--target DEVICE[:SSH_PORT]`: Target a specific Fuchsia device name,
+    IPv4 address, bracketed IPv6 address, or connection specifier for a single
+    invocation.
+*   `-i`: Iterative mode; re-runs the command whenever files change under the
+    checkout (excluding `out/`). Requires `inotifywait` (`inotify-tools`).
+*   `-x` / `-xx`: Enable command tracing (`-x`) or extra `fx` dispatcher
+    logging (`-xx`, which implies `-x`).
+*   `--no-build`: Skip building registered Bazel host tools (or GN host tools
+    via `fx host-tool`) and fail if the binary is missing (also controllable via
+    `FX_NO_BUILD_HOST_TOOL=1` or `FX_NO_BUILD=1`).
+*   `--build`: Force rebuilding registered Bazel host tools even when the
+    staged binary appears up to date (also controllable via
+    `FX_FORCE_BUILD_HOST_TOOL=1` or `FX_FORCE_BUILD=1`).
+*   `--enable=FEATURE` / `--disable=FEATURE`: Enable or disable an optional
+    `fx` feature for one invocation (`FUCHSIA_DISABLED_<FEATURE>`).
+*   `--invoker=INVOKER`: Override the command invoker recorded in metrics and
+    logs.
+
+Additional environment controls:
+
+*   `FX_OUTPUT_REGISTRY_ACTIONS=1`: Prints diagnostic lines explaining how
+    `fx` resolved a command in `fx_host_tools.json` and why a host tool was
+    rebuilt or reused from cache.
+
+### How registered host tools are built and staged {#host-tool-staging}
+
+Subcommands registered in
+[`//tools/devshell/fx_host_tools.json`][fx-host-tools-json] (and
+`//vendor/<vendor>/scripts/devshell/fx_host_tools.json`) execute in one of two
+modes:
+
+*   **Script mode (`"script"`)**: Executes a self-contained script directly
+    from the checkout with no build step, including before `fx set`.
+*   **Target mode (`"target"`)**: Builds a Bazel `fx_host_tool` or
+    `fx_script_host_tool` target on demand and stages its relocatable launcher
+    and runtime directory checkout-wide under `out/_fx_host_tools/<command>`
+    and `out/_fx_host_tools/<command>.runtime_dir/` (or
+    `out/_fx_host_tools/vendor/<vendor>/...`), with stamps in `.stamps/` and
+    recent Bazel build logs (up to 10) in `.bazel_logs/`.
+
+On warm runs, `fx` checks `.stamps/<command>.stamp` (lockfiles, package
+`BUILD.bazel` files, and host Bazel args when applicable),
+`sources.manifest` content hashes, and staged symlink integrity. When nothing
+has changed, `fx` executes the staged binary directly without invoking Bazel.
+
+If a concurrent or ancestor `fx build` holds the sibling build lock
+`${FUCHSIA_BUILD_DIR}.build_lock` (for example, `out/default.build_lock`) when
+a target-mode tool would otherwise rebuild:
+
+*   If an intact staged binary already exists and `--build` was not explicitly
+    passed, `fx` logs a warning and reuses the existing binary instead of
+    blocking or deadlocking.
+*   If an ancestor `fx build` holds `${FUCHSIA_BUILD_DIR}.build_lock` and no
+    intact staged binary exists (or `--build` is passed), `fx` aborts
+    immediately with an error instead of waiting.
+*   If a concurrent non-ancestor `fx build` holds the lock and no usable staged
+    binary exists (or `--build` is passed), `fx` waits for the active build to
+    finish before building the tool.
+
+Note: Direct `"script"` entries and workspace built-ins (such as `fx help`,
+`fx get-src-dir`, `fx list-boards`, `fx list-products`, and `fx registry`) work
+before `fx set`. Target-mode registered tools currently require a configured
+build directory (from `fx set` or `--dir`) whenever a build or rebuild is
+needed.
+
+### Running build host tools and workspace utilities {#host-tool-and-utilities}
+
+*   **`fx host-tool [--no-build] [--build] [--print] TOOLNAME [TOOL_ARGS...]`**:
+    Looks up `TOOLNAME` in `fx_host_tools.json` (registered tools and scripts)
+    first, then falls back to `$FUCHSIA_BUILD_DIR/tool_paths.json` (GN host
+    tools). When you run interactively (or from an agent), `fx` builds missing
+    tools automatically unless you pass `--no-build`. Use `--print` to print the
+    resolved binary or script path without executing it.
+*   **`fx use [DIR]`**: Lists available build directories under `out/` when
+    called without arguments, or switches the active build directory in
+    `.fx-build-dir`. Supports an interactive terminal user interface (TUI)
+    picker when `ffx config set ffx.ui.mode tui` is enabled.
+*   **`fx metrics [status | enable | disable]`**: Inspects or toggles `fx`
+    analytics collection (`fx metrics --log=<file> enable` logs collected
+    events locally for debugging).
+*   **`fx vendor <vendor> <command>`**: Dispatches `<command>` explicitly for
+    `<vendor>`, checking
+    `//vendor/<vendor>/scripts/devshell/fx_host_tools.json` before falling back
+    to legacy scripts and `.fx` files under
+    `//vendor/<vendor>/scripts/devshell` (useful when multiple vendors define
+    the same command name). Both `<vendor>` and `<command>` are required:
+    invoking `fx vendor` or `fx vendor <vendor>` without `<command>` does not
+    scope the listing to `<vendor>`; instead, it prints usage help, lists
+    subcommands across all `//vendor/*` directories, and exits with status `1`.
+*   **`fx registry [list | add | remove | check]`**: Lists, validates, and
+    manages command registrations in `fx_host_tools.json`. See
+    [Authoring and registering `fx` subcommands][fx-subcommands].
+*   **`fx helpdoc [OPTIONS] OUTPUT_PATH`**: Generates Markdown reference pages
+    and `_toc.yaml` files for `fx` subcommands (used by
+    [`docsgen`][docsgen]).
+
 ## Performing other common tasks {#performing-other-common-tasks}
 
 ### Getting logs {#getting-logs}
@@ -613,8 +723,8 @@ $ fx shell
 
 Additionally, for users who wish to execute a command against a single
 Fuchsia device from the current default build directory, as a one-off
-command, the `fx` global flag `-d` allows overriding the target node name for
-a single command invocation.
+command, the `fx` global flag `-t` (or `--target`) allows overriding the target
+node name for a single command invocation.
 
 ### Reboot a device {#reboot-a-device}
 
@@ -632,12 +742,16 @@ browser tab.
 
 ### Debugging and developing `fx` commands {#debugging-and-developing-fx-commands}
 
-* `fx -x` the `-x` flag turns on tracing for the `fx` scripts, printing out all
-  expressions evaluated during the `fx` invocation.
+* `fx -x` (and `fx -xx`) turns on tracing for `fx` scripts and dispatcher
+  logging, printing expressions as they are evaluated.
+* `FX_OUTPUT_REGISTRY_ACTIONS=1 fx <command>` logs registry lookups and why a
+  registered host tool was rebuilt or reused from `out/_fx_host_tools/`.
 * `fx exec` executes an arbitrary program that follows inside of the current
   `fx` environment. As an example `fx exec env` prints all environment
   variables in that environment (`fx exec env | grep FUCHSIA` is likely of
   interest).
+* To write, package, register, or migrate an `fx` subcommand, see
+  [Authoring and registering `fx` subcommands][fx-subcommands].
 
 ### Getting help with `fx` {#getting-help-with-fx}
 
@@ -704,10 +818,13 @@ To suppress the inclusion of `local/args.gn`, run `fx set ... --skip-local-args`
 
 [build-overview]: /docs/development/build/overview.md
 [build-with-labels]: /docs/development/build/build_with_labels.md
+[docsgen]: /docs/contribute/docs/docsgen.md
 [executing-tests]: /docs/development/testing/run_fuchsia_tests.md
 [ffx-target-flash]: /reference/tools/sdk/ffx.md#flash
 [fxb94507]: https://bugs.fuchsia.dev/p/fuchsia/issues/detail?id=94507
 [fuchsia-gi-repo]: https://fuchsia.googlesource.com/integration/
+[fx-host-tools-json]: /tools/devshell/fx_host_tools.json
+[fx-subcommands]: /docs/development/build/fx_subcommands.md
 [fx-sync-to-ref]: /reference/tools/fx/cmd/sync-to.md
 [fx-serve-ref]: /reference/tools/fx/cmd/serve.md
 [fx-create-pb-zip]: https://fuchsia.dev/reference/tools/fx/cmd/create-pb-zip

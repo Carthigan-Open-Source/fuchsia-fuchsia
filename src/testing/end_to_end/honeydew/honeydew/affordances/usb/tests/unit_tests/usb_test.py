@@ -40,9 +40,11 @@ class UsbTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.mock_ffx = mock.create_autospec(ffx_transport.FFX, instance=True)
+        self.mock_ffx.is_available = True
         self.mock_fc = mock.create_autospec(
             fc_transport.FuchsiaController, instance=True
         )
+        self.mock_fc.is_available = True
         self.mock_reboot_affordance = mock.create_autospec(
             affordances_capable.RebootCapableDevice, instance=True
         )
@@ -399,6 +401,72 @@ class UsbTests(unittest.TestCase):
         with self.assertRaises(usb_errors.UsbError):
             self.usb_obj.after_connect()
         after_connect_cb.assert_not_called()
+
+    def test_before_disconnect_skips_ffx_when_unavailable(self) -> None:
+        """Verifies before_disconnect() skips FFX when FFX is unavailable."""
+        self.mock_ffx.is_available = False
+        cb = mock.MagicMock(__qualname__="cb")
+        self.usb_obj.register_for_before_disconnect(cb)
+
+        self.usb_obj.before_disconnect()
+
+        self.mock_ffx.notify_intentional_disconnect.assert_not_called()
+        cb.assert_called_once_with()
+
+    def test_after_connect_skips_ffx_and_fc_when_unavailable(self) -> None:
+        """Verifies after_connect() skips FFX/FC reconnect when both are unavailable."""
+        self.mock_ffx.is_available = False
+        self.mock_fc.is_available = False
+        cb = mock.MagicMock(__qualname__="cb")
+        self.usb_obj.register_for_after_connect(cb)
+
+        self.usb_obj.after_connect(timeout=12.0)
+
+        self.mock_ffx.wait_for_rcs_connection.assert_not_called()
+        self.mock_device_address_change.resolve_device_address.assert_not_called()
+        self.mock_fc.create_context.assert_not_called()
+        self.mock_health_check.health_check.assert_called_once_with()
+        cb.assert_called_once_with()
+
+    def test_after_connect_skips_fc_context_when_fc_unavailable(self) -> None:
+        """Verifies static-address after_connect() skips FC context creation when FC is unavailable."""
+        self.mock_reboot_affordance.is_static_address = True
+        self.mock_fc.is_available = False
+
+        self.usb_obj.after_connect(timeout=12.0)
+
+        self.mock_ffx.wait_for_rcs_connection.assert_called_once_with(
+            include_target_name=False,
+            timeout=12.0,
+        )
+        self.mock_fc.create_context.assert_not_called()
+        self.mock_health_check.health_check.assert_called_once_with()
+
+    def test_after_connect_non_static_when_fc_unavailable(self) -> None:
+        """Verifies non-static after_connect() resolves address via FFX without creating FC context directly."""
+        self.mock_reboot_affordance.is_static_address = False
+        self.mock_fc.is_available = False
+
+        self.usb_obj.after_connect(timeout=12.0)
+
+        self.mock_ffx.wait_for_rcs_connection.assert_called_once_with(
+            include_target_name=True,
+            timeout=12.0,
+        )
+        self.mock_device_address_change.resolve_device_address.assert_called_once_with()
+        self.mock_fc.create_context.assert_not_called()
+
+    def test_after_connect_skips_ffx_when_fc_available(self) -> None:
+        """Verifies after_connect() creates FC context and runs health_check when FFX is unavailable and FC is available."""
+        self.mock_ffx.is_available = False
+        self.mock_fc.is_available = True
+
+        self.usb_obj.after_connect(timeout=12.0)
+
+        self.mock_ffx.wait_for_rcs_connection.assert_not_called()
+        self.mock_device_address_change.resolve_device_address.assert_not_called()
+        self.mock_fc.create_context.assert_called_once_with()
+        self.mock_health_check.health_check.assert_called_once_with()
 
     def test_get_diagnostic_info_success(self) -> None:
         """Verifies get_diagnostic_info() runs `usb-cli health` over serial and returns output."""

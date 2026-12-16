@@ -16,6 +16,7 @@
 #include <lib/zx/time.h>
 
 #include <atomic>
+#include <optional>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -176,6 +177,10 @@ class BLEManagerTest : public WeaveTestFixture<> {
     return fake_gatt_server_.GetIndications();
   }
 
+  std::optional<fuchsia::bluetooth::le::AdvertisingParameters> LastAdvertisingParameters() const {
+    return fake_ble_peripheral_.LastAdvertisingParameters();
+  }
+
   bool WaitForIndicationCount(size_t expected_count) {
     const zx::time deadline = zx::deadline_after(zx::sec(5));
     while (fake_gatt_server_.GetIndications().size() < expected_count &&
@@ -263,6 +268,9 @@ TEST_F(BLEManagerTest, EnableAndDisableAdvertising) {
   // Enable Weave service advertising
   SetWoBLEAdvertising(true);
   EXPECT_EQ(IsBLEMgrAdvertising(), true);
+  auto params = LastAdvertisingParameters();
+  ASSERT_TRUE(params.has_value());
+  EXPECT_TRUE(params->has_connection_options());
   // Re-enable Weave service advertising
   SetWoBLEAdvertising(true);
   EXPECT_EQ(IsBLEMgrAdvertising(), true);

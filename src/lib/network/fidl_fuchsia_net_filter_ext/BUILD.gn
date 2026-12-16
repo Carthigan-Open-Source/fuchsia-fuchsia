@@ -74,6 +74,7 @@ rustc_library("fidl_fuchsia_net_filter_ext") {
     "//src/connectivity/policy/netcfg:*",
     "//src/connectivity/policy/tests/integration/management:*",
     "//src/starnix/kernel/core:*",
+    "//src/starnix/lib/iptables_utils:*",
     "//src/starnix/tests/iptables:*",
   ]
   deps = []

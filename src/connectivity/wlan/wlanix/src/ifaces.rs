@@ -16,7 +16,8 @@ use fidl_fuchsia_wlan_wlanix as fidl_wlanix;
 use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
-use futures::lock::Mutex as MutexAsync;
+use futures::future::{AbortHandle, Abortable};
+use futures::lock::{Mutex as MutexAsync, OwnedMutexGuard};
 use futures::{FutureExt, TryFutureExt, TryStreamExt, select};
 use ieee80211::{Bssid, MacAddr, Ssid};
 use log::{debug, error, info, warn};
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use strum_macros::{Display, EnumIter, EnumString};
 use wlan_common::bss::{self, BssDescription};
 use wlan_common::scan::{Compatibility, CompatibilityExt as _, Compatible};
@@ -37,9 +39,18 @@ use wlan_telemetry::{TelemetryEvent, TelemetrySender};
 const SCAN_TIMEOUT: fasync::MonotonicDuration = fasync::MonotonicDuration::from_seconds(60);
 const CONNECT_TIMEOUT: fasync::MonotonicDuration = fasync::MonotonicDuration::from_seconds(30);
 const DISCONNECT_TIMEOUT: fasync::MonotonicDuration = fasync::MonotonicDuration::from_seconds(10);
+/// How long to wait before retrying a connect scan that was cancelled or refused.
+const CANCELLED_SCAN_RETRY_DELAY: fasync::MonotonicDuration =
+    fasync::MonotonicDuration::from_seconds(1);
+/// How long to wait before scanning again for a network that a completed connect scan didn't
+/// find.
+const NOT_FOUND_RESCAN_DELAY: fasync::MonotonicDuration =
+    fasync::MonotonicDuration::from_seconds(5);
+/// How long a connect attempt looks for the network before it gives up.
+const CONNECT_ATTEMPT_TIMEOUT: fasync::MonotonicDuration =
+    fasync::MonotonicDuration::from_seconds(30);
 
-/// If the scan results are older than this duration when handling a connect request, refresh
-/// the scan results.
+/// Scan results older than this are dropped from the cache.
 const SCAN_CACHE_AGE_LIMIT: zx::BootDuration = zx::BootDuration::from_seconds(30);
 /// This is the acceptable difference in RSSI to treat two BSS's as similar. It is used for OWE
 /// transition networks to compare the open advertising BSS with the OWE BSS it points to. If the
@@ -310,7 +321,13 @@ pub(crate) struct ConnectSuccess {
     /// If the connected network is OWE transition, include the SSID to report for the connection.
     pub ssid_if_owe_transition: Option<Ssid>,
     pub wake_lease: Option<WakeLease>,
+    /// Keeps control of SME while connected, so a newer request waits until the transaction
+    /// stream has delivered the disconnect. Drop it once the stream has ended.
+    pub connection_guard: ConnectionGuard,
 }
+
+/// Control of SME for a connect attempt, and then for the connection it makes, until it's dropped.
+pub(crate) type ConnectionGuard = OwnedMutexGuard<()>;
 
 #[derive(Debug)]
 pub(crate) struct ConnectFail {
@@ -326,12 +343,24 @@ pub(crate) struct ConnectFail {
 pub(crate) enum ConnectResult {
     Success(ConnectSuccess),
     Fail(ConnectFail),
+    /// A newer connect, a disconnect, or disabling the network cancelled the attempt.
+    Cancelled,
 }
 
 impl std::fmt::Debug for ConnectSuccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         write!(f, "ConnectSuccess {{ ssid: {:?}, bssid: {:?} }}", self.bss.ssid, self.bss.bssid)
     }
+}
+
+/// What one search for the requested network found.
+#[derive(Debug)]
+enum FindResult<T> {
+    Found(T),
+    /// The scan was cancelled, so it says nothing about the network.
+    ScanCancelled,
+    /// A completed scan didn't find the network.
+    NotFound,
 }
 
 #[derive(Debug)]
@@ -372,21 +401,60 @@ pub(crate) struct ConnectedNetwork {
     pub snr: Option<i8>,
 }
 
+/// Identifies the network that started a connect attempt. Every `NetworkId::default()` is unique.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NetworkId(u64);
+
+impl Default for NetworkId {
+    fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// What the iface last did with SME. A transitional state is set before its action starts, and
+/// a final state only after its action succeeds, so a failed action leaves SME to be disconnected.
+///
+/// `connect_to_network` and `disconnect` only run on wlanix's single main task, so one of them
+/// runs only while the other is paused at an `.await`. Aborting a request therefore stops it
+/// before any more of its code runs, which lets a newer request replace the state without
+/// checking on the request it replaced. On a multithreaded executor, an aborted request could
+/// still be running until its next `.await`, so the newer request would need to wait for a signal
+/// that the aborted one has stopped.
+#[derive(Debug)]
+enum SmeState {
+    Idle,
+    /// A connect attempt started, and hasn't connected. SME may still be connecting.
+    Connecting(NetworkId, AbortHandle),
+    Connected(NetworkId),
+    /// A disconnect started, and hasn't finished.
+    Disconnecting(AbortHandle),
+}
+
 #[async_trait]
 pub(crate) trait ClientIface: Sync + Send {
     async fn query(&self) -> Result<fidl_device_service::QueryIfaceResponse, Error>;
     async fn trigger_scan(&self, ssids: Vec<Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error>;
     async fn abort_scan(&self) -> Result<(), Error>;
     fn get_last_scan_results(&self) -> Vec<fidl_sme::ScanResult>;
+    /// Cancels any earlier connect attempt and connects to the network, scanning again until the
+    /// network is found or `CONNECT_ATTEMPT_TIMEOUT` passes. Calls `on_not_found` after each
+    /// completed scan that misses it.
+    #[allow(clippy::too_many_arguments)]
     async fn connect_to_network(
         &self,
+        network_id: NetworkId,
         ssid: &[u8],
         credential: Credential,
         requested_bssid: Option<Bssid>,
         key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
         on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
+        on_not_found: &(dyn Fn() + Send + Sync),
     ) -> Result<ConnectResult, Error>;
+    /// Cancels any connect attempt and disconnects.
     async fn disconnect(&self) -> Result<(), Error>;
+    /// Like `disconnect`, but only if the iface is connecting or connected to `network_id`.
+    async fn disconnect_network(&self, network_id: NetworkId) -> Result<(), Error>;
     fn get_connected_network(&self) -> Option<ConnectedNetwork>;
 
     fn on_disconnect(&self, bssid: Bssid, info: &fidl_sme::DisconnectSource);
@@ -491,10 +559,6 @@ impl ScanCache {
             None => None,
         }
     }
-
-    pub fn last_scan_time(&self) -> Option<fasync::BootInstant> {
-        self.last_scan_time
-    }
 }
 
 #[derive(Debug)]
@@ -507,6 +571,10 @@ pub(crate) struct SmeClientIface {
     last_scan_results: Arc<Mutex<ScanCache>>,
     scan_abort_signal: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     connected_network: Arc<Mutex<Option<ConnectedNetwork>>>,
+    last_state: Mutex<SmeState>,
+    /// Held by a connect attempt, and then by its connection until the connection's transaction
+    /// stream ends, so a newer connect waits for the old one to be reported first.
+    connection_baton: Arc<MutexAsync<()>>,
     // TODO(b/298030838): Remove unmanaged iface support when wlanix is the sole config path.
     wlanix_provisioned: bool,
     bss_scorer: BssScorer,
@@ -566,6 +634,8 @@ impl SmeClientIface {
             last_scan_results: Arc::new(Mutex::new(ScanCache::new())),
             scan_abort_signal: Arc::new(Mutex::new(None)),
             connected_network: Arc::new(Mutex::new(None)),
+            last_state: Mutex::new(SmeState::Idle),
+            connection_baton: Default::default(),
             wlanix_provisioned: true,
             bss_scorer: BssScorer::new(),
             power_state: Arc::new(MutexAsync::new(PowerState {
@@ -645,7 +715,10 @@ impl SmeClientIface {
         Ok(())
     }
 
-    async fn find_owe_transition_bss(&self, bss: &BssDescription) -> Result<BssDescription, Error> {
+    async fn find_owe_transition_bss(
+        &self,
+        bss: &BssDescription,
+    ) -> Result<FindResult<BssDescription>, Error> {
         // Look for the BSSID and SSID of the BSS's OWE transition IE.
         let owe_ie = bss.owe_transition().context("Failed to parse OWE transition IE")?;
 
@@ -684,30 +757,216 @@ impl SmeClientIface {
             vec![]
         };
 
-        match self.trigger_scan(vec![owe_ie.ssid.clone()], scan_channels).await? {
-            ScanEnd::Complete => info!("OWE transition active scan completed"),
+        let scan_cancelled = match self
+            .trigger_scan(vec![owe_ie.ssid.clone()], scan_channels)
+            .await?
+        {
+            ScanEnd::Complete => {
+                info!("OWE transition active scan completed");
+                false
+            }
             ScanEnd::Cancelled => {
                 warn!(
                     "OWE transition active scan was cancelled; falling back to cached scan results"
                 );
+                true
             }
-        }
+        };
 
-        let now = fasync::BootInstant::now();
-        let last_scan_results = self.last_scan_results.lock().get_valid_results(now);
-        if last_scan_results.is_empty() {
-            bail!("No scan results after active scan");
-        }
-
-        find_matching_network_in_scan(
-            &owe_ie.ssid,
-            &None,
-            &Some(fidl_wlanix::KeyMgmtMask::OWE),
-            last_scan_results,
-            &self.bss_scorer,
+        Ok(
+            match find_matching_network_in_scan(
+                &owe_ie.ssid,
+                &None,
+                &Some(fidl_wlanix::KeyMgmtMask::OWE),
+                self.get_last_scan_results(),
+                &self.bss_scorer,
+            ) {
+                Some((bss, _)) => FindResult::Found(bss),
+                None if scan_cancelled => FindResult::ScanCancelled,
+                None => FindResult::NotFound,
+            },
         )
-        .map(|(bss, _)| bss)
-        .ok_or_else(|| format_err!("OWE BSS not found after active scan"))
+    }
+
+    /// Looks for the network once. If found, returns the BSS to connect to, its compatibility, and
+    /// the SSID to report if it's the OWE BSS of a transition network.
+    async fn find_bss(
+        &self,
+        ssid: &[u8],
+        bssid: &Option<Bssid>,
+        key_mgmt: &Option<fidl_wlanix::KeyMgmtMask>,
+    ) -> Result<FindResult<(BssDescription, Compatible, Option<Ssid>)>, Error> {
+        // Use recent scan results if they have the network. Otherwise scan for it.
+        let mut chosen_scan = find_matching_network_in_scan(
+            ssid,
+            bssid,
+            key_mgmt,
+            self.get_last_scan_results(),
+            &self.bss_scorer,
+        );
+        if chosen_scan.is_none() {
+            info!("Network not in recent scan results. Starting a connect scan");
+            match self.trigger_scan(vec![], vec![]).await? {
+                ScanEnd::Complete => {}
+                ScanEnd::Cancelled => return Ok(FindResult::ScanCancelled),
+            }
+            let last_scan_results = self.get_last_scan_results();
+            info!(
+                "Checking for network in connect scan: {} access points",
+                last_scan_results.len()
+            );
+            chosen_scan = find_matching_network_in_scan(
+                ssid,
+                bssid,
+                key_mgmt,
+                last_scan_results,
+                &self.bss_scorer,
+            );
+        }
+
+        match chosen_scan {
+            Some((bss_description, compatible)) => {
+                // If the public BSS of an OWE transition network was chosen and OWE is supported,
+                // we need to find the OWE BSS to actually connect to.
+                if bss_description.protection() == bss::Protection::OpenOweTransition
+                    && compatible.mutual_security_protocols().contains(&SecurityDescriptor::Owe)
+                {
+                    Ok(match self.find_owe_transition_bss(&bss_description).await? {
+                        FindResult::Found(bss) => {
+                            FindResult::Found((bss, compatible, Some(bss_description.ssid)))
+                        }
+                        FindResult::ScanCancelled => FindResult::ScanCancelled,
+                        FindResult::NotFound => FindResult::NotFound,
+                    })
+                } else {
+                    Ok(FindResult::Found((bss_description, compatible, None)))
+                }
+            }
+            None => Ok(FindResult::NotFound),
+        }
+    }
+
+    /// Asks SME to connect to a BSS that `find_bss` chose, and waits for the result.
+    async fn connect_to_bss(
+        &self,
+        (bss_description, compatible, ssid_if_owe_transition): (
+            BssDescription,
+            Compatible,
+            Option<Ssid>,
+        ),
+        credential: Credential,
+        key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
+        on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
+        guard: ConnectionGuard,
+    ) -> Result<ConnectResult, Error> {
+        let authenticator = match get_authenticator(
+            bss_description.bssid,
+            compatible,
+            &credential,
+            key_mgmt,
+        ) {
+            Some(authenticator) => authenticator,
+            None => bail!(
+                "Failed to create authenticator for requested network. Unsupported security type, channel, or data rate."
+            ),
+        };
+
+        info!("Selected BSS for connection");
+        let (connect_txn, remote) = create_proxy();
+        let bssid = bss_description.bssid;
+        let connect_req = fidl_sme::ConnectRequest {
+            ssid: bss_description.ssid.clone().into(),
+            bss_description: bss_description.clone().into(),
+            multiple_bss_candidates: false,
+            authentication: authenticator.into(),
+            deprecated_scan_type: fidl_common::ScanType::Passive,
+        };
+        self.sme_proxy.connect(&connect_req, Some(remote))?;
+        let reported_ssid =
+            ssid_if_owe_transition.clone().unwrap_or_else(|| bss_description.ssid.clone());
+        on_connect_started(bssid, reported_ssid);
+
+        info!("Waiting for connect result from SME");
+        let mut stream = connect_txn.take_event_stream();
+        let (sme_result, timed_out) = wait_for_connect_result(&mut stream)
+            .map(|res| (res, false))
+            .on_timeout(CONNECT_TIMEOUT, || {
+                warn!("Timed out waiting for connect result");
+                self.telemetry_sender.send(TelemetryEvent::SmeTimeout {
+                    source: wlan_telemetry::TimeoutSource::Connect,
+                });
+                (
+                    Ok((
+                        fidl_sme::ConnectResult {
+                            code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
+                            is_credential_rejected: false,
+                            is_reconnect: false,
+                        },
+                        // No baton is received from SME on a connect timeout; the sole caller
+                        // (`SupplicantStaNetworkRequest::Select`) already holds its own wake lease.
+                        None,
+                    )),
+                    true,
+                )
+            })
+            .await;
+        let (sme_result, wake_lease) = sme_result?;
+
+        info!("Received connect result from SME: {:?}", sme_result);
+        if sme_result.code == fidl_ieee80211::StatusCode::Success {
+            *self.connected_network.lock() = Some(ConnectedNetwork {
+                bssid: bss_description.bssid,
+                rssi: bss_description.rssi_dbm,
+                snr: Some(bss_description.snr_db),
+            });
+            Ok(ConnectResult::Success(ConnectSuccess {
+                bss: Box::new(bss_description),
+                transaction_stream: stream,
+                ssid_if_owe_transition,
+                wake_lease,
+                connection_guard: guard,
+            }))
+        } else {
+            let is_owe_transition = ssid_if_owe_transition.is_some();
+            self.bss_scorer.report_connect_failure(bssid, &sme_result);
+            Ok(ConnectResult::Fail(ConnectFail {
+                bss: Box::new(bss_description),
+                status_code: sme_result.code,
+                is_credential_rejected: sme_result.is_credential_rejected,
+                timed_out,
+                is_owe_transition,
+                wake_lease,
+            }))
+        }
+    }
+
+    /// Sets `next` as what the iface is doing with SME, and aborts the request it replaces.
+    /// Returns whether SME might be connected or connecting.
+    fn replace_last_state(&self, next: SmeState) -> bool {
+        match std::mem::replace(&mut *self.last_state.lock(), next) {
+            SmeState::Idle => false,
+            SmeState::Connecting(_, handle) | SmeState::Disconnecting(handle) => {
+                handle.abort();
+                true
+            }
+            SmeState::Connected(_) => true,
+        }
+    }
+
+    async fn sme_disconnect(&self) -> Result<(), Error> {
+        // Note: we are forwarding disconnect request to SME, but we are not clearing
+        //       any connected network state here because we expect this struct's `on_disconnect`
+        //       to be called later.
+        self.sme_proxy
+            .disconnect(fidl_sme::UserDisconnectReason::Unknown)
+            .map_err(|e| format_err!("Failed to request disconnect: {:?}", e))
+            .on_timeout(DISCONNECT_TIMEOUT, || {
+                self.telemetry_sender.send(TelemetryEvent::SmeTimeout {
+                    source: wlan_telemetry::TimeoutSource::Disconnect,
+                });
+                Err(format_err!("Timed out waiting for disconnect"))
+            })
+            .await
     }
 }
 
@@ -793,154 +1052,86 @@ impl ClientIface for SmeClientIface {
 
     async fn connect_to_network(
         &self,
+        network_id: NetworkId,
         ssid: &[u8],
         credential: Credential,
         bssid: Option<Bssid>,
         key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
         on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
+        on_not_found: &(dyn Fn() + Send + Sync),
     ) -> Result<ConnectResult, Error> {
-        // Sometimes a connect request is sent before the first scan.
-        let refresh_scan = match self.last_scan_results.lock().last_scan_time() {
-            Some(t) => fasync::BootInstant::now() - t > SCAN_CACHE_AGE_LIMIT,
-            None => true,
-        };
-        if refresh_scan {
-            info!("Scan results too old or no results available. Starting a connect scan");
-            match self.trigger_scan(vec![], vec![]).await {
-                Ok(ScanEnd::Complete) => info!("Connect scan completed"),
-                Ok(ScanEnd::Cancelled) => bail!("Connect scan was cancelled"),
-                Err(e) => bail!("Connect scan failed: {}", e),
+        let (handle, registration) = AbortHandle::new_pair();
+        let disconnect = self.replace_last_state(SmeState::Connecting(network_id, handle));
+        let connect_fut = async {
+            if disconnect {
+                self.sme_disconnect().await?;
             }
-        }
-
-        let last_scan_results =
-            self.last_scan_results.lock().get_valid_results(fasync::BootInstant::now());
-        if last_scan_results.is_empty() {
-            bail!("No scan results available for connect attempt");
-        }
-        info!("Checking for network in last scan: {} access points", last_scan_results.len());
-        let chosen_scan = find_matching_network_in_scan(
-            ssid,
-            &bssid,
-            &key_mgmt,
-            last_scan_results,
-            &self.bss_scorer,
-        );
-
-        let (bss_description, compatible, ssid_if_owe_transition) = match chosen_scan {
-            Some((bss_description, compatible)) => {
-                // If the public BSS of an OWE transition network was chosen and OWE is supported,
-                // we need to find the OWE BSS to actually connect to.
-                if bss_description.protection() == bss::Protection::OpenOweTransition
-                    && compatible.mutual_security_protocols().contains(&SecurityDescriptor::Owe)
-                {
-                    if let Ok(bss) = self.find_owe_transition_bss(&bss_description).await {
-                        (bss, compatible, Some(bss_description.ssid))
-                    } else {
-                        bail!("OWE BSS of selected OWE transition network not found.");
-                    }
-                } else {
-                    (bss_description, compatible, None)
+            let guard = Arc::clone(&self.connection_baton)
+                .lock_owned()
+                .map(Some)
+                .on_timeout(DISCONNECT_TIMEOUT, || None)
+                .await
+                .ok_or_else(|| {
+                    format_err!("Timed out waiting for the previous connection to end")
+                })?;
+            let search_fut = async {
+                loop {
+                    let delay = match self.find_bss(ssid, &bssid, &key_mgmt).await? {
+                        FindResult::Found(chosen) => return Ok(chosen),
+                        FindResult::ScanCancelled => {
+                            info!("Connect scan was cancelled, retrying");
+                            CANCELLED_SCAN_RETRY_DELAY
+                        }
+                        FindResult::NotFound => {
+                            info!("Requested network not found, retrying");
+                            on_not_found();
+                            NOT_FOUND_RESCAN_DELAY
+                        }
+                    };
+                    fasync::Timer::new(delay).await;
                 }
+            };
+            let chosen = search_fut
+                .on_timeout(CONNECT_ATTEMPT_TIMEOUT, || {
+                    Err(format_err!("Gave up on the network after {:?}", CONNECT_ATTEMPT_TIMEOUT))
+                })
+                .await?;
+            let result = self
+                .connect_to_bss(chosen, credential, key_mgmt, on_connect_started, guard)
+                .await?;
+            match &result {
+                ConnectResult::Success(_) => {
+                    *self.last_state.lock() = SmeState::Connected(network_id);
+                }
+                ConnectResult::Fail(fail) if !fail.timed_out => {
+                    *self.last_state.lock() = SmeState::Idle;
+                }
+                // SME may still be connecting, so leave it to be disconnected.
+                _ => {}
             }
-            None => bail!("Requested network not found"),
+            Ok(result)
         };
-
-        let authenticator = match get_authenticator(
-            bss_description.bssid,
-            compatible,
-            &credential,
-            key_mgmt,
-        ) {
-            Some(authenticator) => authenticator,
-            None => bail!(
-                "Failed to create authenticator for requested network. Unsupported security type, channel, or data rate."
-            ),
-        };
-
-        info!("Selected BSS for connection");
-        let (connect_txn, remote) = create_proxy();
-        let bssid = bss_description.bssid;
-        let connect_req = fidl_sme::ConnectRequest {
-            ssid: bss_description.ssid.clone().into(),
-            bss_description: bss_description.clone().into(),
-            multiple_bss_candidates: false,
-            authentication: authenticator.into(),
-            deprecated_scan_type: fidl_common::ScanType::Passive,
-        };
-        self.sme_proxy.connect(&connect_req, Some(remote))?;
-        let reported_ssid =
-            ssid_if_owe_transition.clone().unwrap_or_else(|| bss_description.ssid.clone());
-        on_connect_started(bssid, reported_ssid);
-
-        info!("Waiting for connect result from SME");
-        let mut stream = connect_txn.take_event_stream();
-        let (sme_result, timed_out) = wait_for_connect_result(&mut stream)
-            .map(|res| (res, false))
-            .on_timeout(CONNECT_TIMEOUT, || {
-                warn!("Timed out waiting for connect result");
-                self.telemetry_sender.send(TelemetryEvent::SmeTimeout {
-                    source: wlan_telemetry::TimeoutSource::Connect,
-                });
-                (
-                    Ok((
-                        fidl_sme::ConnectResult {
-                            code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
-                            is_credential_rejected: false,
-                            is_reconnect: false,
-                        },
-                        // No baton is received from SME on a connect timeout; the sole caller
-                        // (`SupplicantStaNetworkRequest::Select`) already holds its own wake lease.
-                        None,
-                    )),
-                    true,
-                )
-            })
-            .await;
-        let (sme_result, wake_lease) = sme_result?;
-
-        info!("Received connect result from SME: {:?}", sme_result);
-        if sme_result.code == fidl_ieee80211::StatusCode::Success {
-            *self.connected_network.lock() = Some(ConnectedNetwork {
-                bssid: bss_description.bssid,
-                rssi: bss_description.rssi_dbm,
-                snr: Some(bss_description.snr_db),
-            });
-            Ok(ConnectResult::Success(ConnectSuccess {
-                bss: Box::new(bss_description),
-                transaction_stream: stream,
-                ssid_if_owe_transition,
-                wake_lease,
-            }))
-        } else {
-            let is_owe_transition = ssid_if_owe_transition.is_some();
-            self.bss_scorer.report_connect_failure(bssid, &sme_result);
-            Ok(ConnectResult::Fail(ConnectFail {
-                bss: Box::new(bss_description),
-                status_code: sme_result.code,
-                is_credential_rejected: sme_result.is_credential_rejected,
-                timed_out,
-                is_owe_transition,
-                wake_lease,
-            }))
-        }
+        Abortable::new(connect_fut, registration).await.unwrap_or(Ok(ConnectResult::Cancelled))
     }
 
     async fn disconnect(&self) -> Result<(), Error> {
-        // Note: we are forwarding disconnect request to SME, but we are not clearing
-        //       any connected network state here because we expect this struct's `on_disconnect`
-        //       to be called later.
-        self.sme_proxy
-            .disconnect(fidl_sme::UserDisconnectReason::Unknown)
-            .map_err(|e| format_err!("Failed to request disconnect: {:?}", e))
-            .on_timeout(DISCONNECT_TIMEOUT, || {
-                self.telemetry_sender.send(TelemetryEvent::SmeTimeout {
-                    source: wlan_telemetry::TimeoutSource::Disconnect,
-                });
-                Err(format_err!("Timed out waiting for disconnect"))
-            })
-            .await?;
-        Ok(())
+        let (handle, registration) = AbortHandle::new_pair();
+        self.replace_last_state(SmeState::Disconnecting(handle));
+        let disconnect_fut = async {
+            self.sme_disconnect().await?;
+            *self.last_state.lock() = SmeState::Idle;
+            Ok(())
+        };
+        // If a newer request aborted this one, that request takes care of SME.
+        Abortable::new(disconnect_fut, registration).await.unwrap_or(Ok(()))
+    }
+
+    async fn disconnect_network(&self, network_id: NetworkId) -> Result<(), Error> {
+        match &*self.last_state.lock() {
+            SmeState::Connecting(id, _) | SmeState::Connected(id) if *id == network_id => {}
+            _ => return Ok(()),
+        }
+        self.disconnect().await
     }
 
     fn get_connected_network(&self) -> Option<ConnectedNetwork> {
@@ -1377,12 +1568,14 @@ pub mod test_utils {
         #[expect(dead_code)]
         UpdateLastScanResults(Vec<fidl_sme::ScanResult>),
         ConnectToNetwork {
+            network_id: NetworkId,
             ssid: Vec<u8>,
             credential: Credential,
             bssid: Option<Bssid>,
             key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
         },
         Disconnect,
+        DisconnectNetwork(NetworkId),
         GetConnectedNetwork,
         OnDisconnect {
             bssid: Bssid,
@@ -1430,6 +1623,14 @@ pub mod test_utils {
         pub connect_success: Mutex<bool>,
         pub connect_fail: Mutex<Option<ConnectFail>>,
         pub connect_wake_lease: Mutex<Option<WakeLease>>,
+        /// If set, the next connect_to_network is cancelled, after it starts if `true`.
+        pub connect_cancelled: Mutex<Option<bool>>,
+        /// An error that the next connect_to_network returns after it starts.
+        pub connect_error: Mutex<Option<Error>>,
+        /// How many times the next connect_to_network calls `on_not_found` before connecting.
+        pub not_found_count: Mutex<usize>,
+        /// The lock behind the last `ConnectionGuard` handed out.
+        pub connection_lock: Mutex<Option<Arc<MutexAsync<()>>>>,
         pub connected_network: Mutex<Option<ConnectedNetwork>>,
         pub scan_results: Mutex<Vec<fidl_sme::ScanResult>>,
         pub signal_report: Mutex<Option<fidl_stats::SignalReport>>,
@@ -1450,6 +1651,10 @@ pub mod test_utils {
                 connect_success: Mutex::new(true),
                 connect_fail: Mutex::new(None),
                 connect_wake_lease: Mutex::new(None),
+                connect_cancelled: Mutex::new(None),
+                connect_error: Mutex::new(None),
+                not_found_count: Mutex::new(0),
+                connection_lock: Mutex::new(None),
                 connected_network: Mutex::new(None),
                 scan_results: Mutex::new(vec![fake_scan_result()]),
                 signal_report: Mutex::new(None),
@@ -1504,18 +1709,24 @@ pub mod test_utils {
         }
         async fn connect_to_network(
             &self,
+            network_id: NetworkId,
             ssid: &[u8],
             credential: Credential,
             bssid: Option<Bssid>,
             key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
             on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
+            on_not_found: &(dyn Fn() + Send + Sync),
         ) -> Result<ConnectResult, Error> {
             self.calls.lock().push(ClientIfaceCall::ConnectToNetwork {
+                network_id,
                 ssid: ssid.to_vec(),
                 credential: credential.clone(),
                 bssid,
                 key_mgmt,
             });
+            for _ in 0..std::mem::take(&mut *self.not_found_count.lock()) {
+                on_not_found();
+            }
             let (started_bssid, started_ssid) = self
                 .connect_fail
                 .lock()
@@ -1527,7 +1738,17 @@ pub mod test_utils {
                         Ssid::try_from(ssid).unwrap(),
                     )
                 });
+            let cancelled = self.connect_cancelled.lock().take();
+            if cancelled == Some(false) {
+                return Ok(ConnectResult::Cancelled);
+            }
             on_connect_started(started_bssid, started_ssid);
+            if cancelled == Some(true) {
+                return Ok(ConnectResult::Cancelled);
+            }
+            if let Some(e) = self.connect_error.lock().take() {
+                return Err(e);
+            }
             let mut rx_opt = {
                 let mut yield_receiver = self.connect_yielding_rx.lock();
                 yield_receiver.take()
@@ -1547,6 +1768,10 @@ pub mod test_utils {
                     fidl::endpoints::create_proxy::<fidl_sme::ConnectTransactionMarker>();
                 let (_, handle) = server.into_stream_and_control_handle();
                 *self.transaction_handle.lock() = Some(handle);
+                let connection_lock = Arc::new(MutexAsync::new(()));
+                let connection_guard =
+                    connection_lock.try_lock_owned().expect("New lock is already held");
+                *self.connection_lock.lock() = Some(connection_lock);
                 Ok(ConnectResult::Success(ConnectSuccess {
                     bss: Box::new(random_bss_description!(
                         ssid: Ssid::try_from(ssid).unwrap(),
@@ -1555,6 +1780,7 @@ pub mod test_utils {
                     transaction_stream: proxy.take_event_stream(),
                     ssid_if_owe_transition: None,
                     wake_lease,
+                    connection_guard,
                 }))
             } else {
                 Ok(ConnectResult::Fail(ConnectFail {
@@ -1573,6 +1799,11 @@ pub mod test_utils {
 
         async fn disconnect(&self) -> Result<(), Error> {
             self.calls.lock().push(ClientIfaceCall::Disconnect);
+            Ok(())
+        }
+
+        async fn disconnect_network(&self, network_id: NetworkId) -> Result<(), Error> {
+            self.calls.lock().push(ClientIfaceCall::DisconnectNetwork(network_id));
             Ok(())
         }
 
@@ -1992,6 +2223,7 @@ mod tests {
     use futures::channel::mpsc;
     use futures::task::Poll;
     use ieee80211::{MacAddrBytes, Ssid};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use test_case::test_case;
     use wlan_common::channel::{Bandwidth, Channel};
     use wlan_common::test_utils::ExpectWithin;
@@ -2109,6 +2341,8 @@ mod tests {
             last_scan_results: Arc::new(Mutex::new(ScanCache::new())),
             scan_abort_signal: Arc::new(Mutex::new(None)),
             connected_network: Arc::new(Mutex::new(None)),
+            last_state: Mutex::new(SmeState::Idle),
+            connection_baton: Default::default(),
             wlanix_provisioned: true,
             bss_scorer: BssScorer::new(),
             power_state: Arc::new(MutexAsync::new(PowerState {
@@ -2391,6 +2625,8 @@ mod tests {
             last_scan_results: Arc::new(Mutex::new(ScanCache::new())),
             scan_abort_signal: Arc::new(Mutex::new(None)),
             connected_network: Arc::new(Mutex::new(None)),
+            last_state: Mutex::new(SmeState::Idle),
+            connection_baton: Default::default(),
             wlanix_provisioned: false, // set to false for this test
             bss_scorer: BssScorer::new(),
             power_state: Arc::new(MutexAsync::new(PowerState {
@@ -2813,11 +3049,13 @@ mod tests {
 
         let bssid = if bssid_specified { Some(Bssid::from([1, 2, 3, 4, 5, 6])) } else { None };
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             credential,
             bssid,
             None,
             Box::new(|_, _| {}),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (req, connect_txn) = assert_matches!(
@@ -2941,6 +3179,7 @@ mod tests {
         let connect_started = Arc::new(Mutex::new(None));
         let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             transition_ssid.as_bytes(),
             Credential::None,
             None,
@@ -2948,6 +3187,7 @@ mod tests {
             Box::new(move |bssid, ssid| {
                 *connect_started_cb.lock() = Some((bssid, ssid));
             }),
+            &|| {},
         );
 
         // Verify that an active scan is triggered for the OWE SSID on the channel of the cached BSS.
@@ -3117,11 +3357,13 @@ mod tests {
         // Initiate a connect request to the OWE transition network, which should use the
         // transition SSID and result in a connection to the OWE BSS.
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             transition_ssid.as_bytes(),
             Credential::None,
             None,
             Some(fidl_wlanix::KeyMgmtMask::OWE),
             Box::new(|_, _| {}),
+            &|| {},
         );
 
         // Verify that an active scan is triggered for the OWE SSID.
@@ -3261,7 +3503,7 @@ mod tests {
 
         let found_bss = assert_matches!(
             test_values.exec.run_until_stalled(&mut find_fut),
-            Poll::Ready(Ok(bss)) => bss
+            Poll::Ready(Ok(FindResult::Found(bss))) => bss
         );
         assert_eq!(found_bss, BssDescription::try_from(owe_bss).unwrap());
     }
@@ -3278,6 +3520,7 @@ mod tests {
         let connect_started = Arc::new(Mutex::new(None));
         let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             Credential::None,
             Some(Bssid::from(bssid)),
@@ -3285,6 +3528,7 @@ mod tests {
             Box::new(move |bssid, ssid| {
                 *connect_started_cb.lock() = Some((bssid, ssid));
             }),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         assert_eq!(*connect_started.lock(), None);
@@ -3358,6 +3602,7 @@ mod tests {
         let connect_started = Arc::new(Mutex::new(None));
         let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             Credential::None,
             Some(Bssid::from(bssid)),
@@ -3365,6 +3610,7 @@ mod tests {
             Box::new(move |bssid, ssid| {
                 *connect_started_cb.lock() = Some((bssid, ssid));
             }),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         assert_eq!(*connect_started.lock(), None);
@@ -3409,76 +3655,361 @@ mod tests {
     }
 
     #[test_case(
-        false,
         FakeProtectionCfg::Open,
         vec![fidl_security::Protocol::Open],
-        Credential::None,
-        None;
-        "network_not_found"
-    )]
-    #[test_case(
-        true,
-        FakeProtectionCfg::Open,
-        vec![fidl_security::Protocol::Open],
-        Credential::Password(b"password".to_vec()),
-        None;
+        Credential::Password(b"password".to_vec());
         "open_with_password"
     )]
     #[test_case(
-        true,
         FakeProtectionCfg::Wpa2,
         vec![fidl_security::Protocol::Wpa2Personal],
-        Credential::None,
-        None;
+        Credential::None;
         "wpa2_without_password"
-    )]
-    #[test_case(
-        true,
-        FakeProtectionCfg::Wpa2,
-        vec![fidl_security::Protocol::Open],
-        Credential::None,
-        Some([24, 51, 32, 52, 41, 32].into());
-        "bssid_not_found"
     )]
     #[fuchsia::test(add_test_attr = false)]
     fn test_connect_rejected(
-        has_network: bool,
         fake_protection_cfg: FakeProtectionCfg,
         mutual_security_protocols: Vec<fidl_security::Protocol>,
         credential: Credential,
-        bssid: Option<Bssid>,
     ) {
         let mut test_values = setup_test_manager_with_iface();
 
-        if has_network {
-            let bss_description = fake_fidl_bss_description!(protection => fake_protection_cfg,
-                ssid: Ssid::try_from("foo").unwrap(),
-                bssid: [1, 2, 3, 4, 5, 6],
-            );
-            test_values.iface.update_last_scan_results(vec![fidl_sme::ScanResult {
-                bss_description: bss_description.clone(),
-                compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
-                    mutual_security_protocols,
-                }),
-                timestamp_nanos: 1,
-            }]);
-        } else {
-            test_values.iface.update_last_scan_results(vec![]);
-        }
+        let bss_description = fake_fidl_bss_description!(protection => fake_protection_cfg,
+            ssid: Ssid::try_from("foo").unwrap(),
+            bssid: [1, 2, 3, 4, 5, 6],
+        );
+        test_values.iface.update_last_scan_results(vec![fidl_sme::ScanResult {
+            bss_description: bss_description.clone(),
+            compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                mutual_security_protocols,
+            }),
+            timestamp_nanos: 1,
+        }]);
 
         let connect_started = Arc::new(Mutex::new(false));
         let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             credential,
-            bssid,
+            None,
             None,
             Box::new(move |_, _| {
                 *connect_started_cb.lock() = true;
             }),
+            &|| {},
         );
-        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(Err(_e)));
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(Err(_)));
         assert!(!*connect_started.lock());
+    }
+
+    #[test]
+    fn test_connect_scans_when_recent_results_lack_bssid() {
+        let mut test_values = setup_test_manager_with_iface();
+        let iface = Arc::clone(&test_values.iface);
+        iface.update_last_scan_results(vec![open_scan_result("foo")]);
+        let not_found = AtomicUsize::new(0);
+        let on_not_found = || {
+            not_found.fetch_add(1, Ordering::Relaxed);
+        };
+
+        let mut connect_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            Some([24, 51, 32, 52, 41, 32].into()),
+            None,
+            Box::new(|_, _| {}),
+            &on_not_found,
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        respond_to_scan(&mut test_values, vec![open_scan_result("foo")]);
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(not_found.load(Ordering::Relaxed), 1);
+    }
+
+    fn expect_scan(test_values: &mut TestValuesWithIface) -> fidl_sme::ClientSmeScanResponder {
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { responder, .. }))) => responder
+        )
+    }
+
+    fn respond_to_scan(test_values: &mut TestValuesWithIface, results: Vec<fidl_sme::ScanResult>) {
+        expect_scan(test_values)
+            .send(Ok(wlan_common::scan::write_vmo(results).expect("Failed to write scan VMO")))
+            .expect("Failed to send scan result");
+    }
+
+    fn respond_to_disconnect(test_values: &mut TestValuesWithIface) {
+        let responder = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Disconnect { responder, .. }))) => responder
+        );
+        responder.send().expect("Failed to send disconnect response");
+    }
+
+    fn open_scan_result(ssid: &str) -> fidl_sme::ScanResult {
+        fidl_sme::ScanResult {
+            bss_description: fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from(ssid).unwrap(),
+                bssid: [1, 2, 3, 4, 5, 6],
+            ),
+            compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                mutual_security_protocols: vec![fidl_security::Protocol::Open],
+            }),
+            timestamp_nanos: 1,
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_new_connect_cancels_previous_attempt() {
+        let mut test_values = setup_test_manager_with_iface();
+        let iface = Arc::clone(&test_values.iface);
+        iface.update_last_scan_results(vec![open_scan_result("foo")]);
+        let mut first_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut first_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { .. })))
+        );
+
+        // The new attempt tells SME to stop the old connect, then waits for the old attempt to end.
+        let mut second_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut second_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut first_fut),
+            Poll::Ready(Ok(ConnectResult::Cancelled))
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut second_fut), Poll::Pending);
+        respond_to_disconnect(&mut test_values);
+        assert_matches!(test_values.exec.run_until_stalled(&mut second_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { .. })))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_disconnect_network_cancels_only_its_own_attempt() {
+        let mut test_values = setup_test_manager_with_iface();
+        let iface = Arc::clone(&test_values.iface);
+        let network_id = NetworkId::default();
+        let mut connect_fut = iface.connect_to_network(
+            network_id,
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        let _scan_responder = expect_scan(&mut test_values);
+
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut iface.disconnect_network(NetworkId::default())),
+            Poll::Ready(Ok(()))
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Pending
+        );
+
+        let mut disconnect_fut = iface.disconnect_network(network_id);
+        assert_matches!(test_values.exec.run_until_stalled(&mut disconnect_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut connect_fut),
+            Poll::Ready(Ok(ConnectResult::Cancelled))
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut disconnect_fut), Poll::Pending);
+        respond_to_disconnect(&mut test_values);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut disconnect_fut),
+            Poll::Ready(Ok(()))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_connect_waits_for_previous_connection_to_end() {
+        let mut test_values = setup_test_manager_with_iface();
+        let iface = Arc::clone(&test_values.iface);
+        iface.update_last_scan_results(vec![open_scan_result("foo")]);
+        let mut first_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut first_fut), Poll::Pending);
+        let connect_txn = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { txn: Some(txn), .. }))) => txn
+        );
+        connect_txn
+            .into_stream_and_control_handle()
+            .1
+            .send_on_connect_result(
+                &fidl_sme::ConnectResult {
+                    code: fidl_ieee80211::StatusCode::Success,
+                    is_credential_rejected: false,
+                    is_reconnect: false,
+                },
+                None,
+            )
+            .expect("Failed to send connect result");
+        let first_connection = assert_matches!(
+            test_values.exec.run_until_stalled(&mut first_fut),
+            Poll::Ready(Ok(ConnectResult::Success(connection))) => connection
+        );
+
+        // A new connect disconnects the old connection, then waits for its owner to finish
+        // handling the disconnect.
+        let mut second_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut second_fut), Poll::Pending);
+        respond_to_disconnect(&mut test_values);
+        assert_matches!(test_values.exec.run_until_stalled(&mut second_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Pending
+        );
+
+        // A newer connect aborts the waiting one right away, and waits in its place.
+        let mut third_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut third_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut second_fut),
+            Poll::Ready(Ok(ConnectResult::Cancelled))
+        );
+        respond_to_disconnect(&mut test_values);
+        assert_matches!(test_values.exec.run_until_stalled(&mut third_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Pending
+        );
+
+        drop(first_connection);
+        assert_matches!(test_values.exec.run_until_stalled(&mut third_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { .. })))
+        );
+    }
+
+    #[test_case(fidl_sme::ScanErrorCode::ShouldWait)]
+    #[test_case(fidl_sme::ScanErrorCode::CanceledByDriverOrFirmware)]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_connect_retries_until_network_found(scan_error: fidl_sme::ScanErrorCode) {
+        let mut test_values = setup_test_manager_with_iface_and_fake_time();
+        let iface = Arc::clone(&test_values.iface);
+        let not_found = AtomicUsize::new(0);
+        let on_not_found = || {
+            not_found.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut connect_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &on_not_found,
+        );
+
+        // A cancelled scan is retried after a delay, without a miss.
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        let responder = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { responder, .. }))) => responder
+        );
+        responder.send(Err(scan_error)).expect("Failed to send scan result");
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Pending
+        );
+        assert_eq!(not_found.load(Ordering::Relaxed), 0);
+
+        // A completed scan that misses the network counts as a miss.
+        test_values.exec.set_fake_time(fasync::MonotonicInstant::after(CANCELLED_SCAN_RETRY_DELAY));
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        respond_to_scan(&mut test_values, vec![]);
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(not_found.load(Ordering::Relaxed), 1);
+
+        // After a miss, the next scan waits longer than a cancelled scan's retry.
+        test_values.exec.set_fake_time(fasync::MonotonicInstant::after(CANCELLED_SCAN_RETRY_DELAY));
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Pending
+        );
+        test_values.exec.set_fake_time(fasync::MonotonicInstant::after(NOT_FOUND_RESCAN_DELAY));
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        respond_to_scan(&mut test_values, vec![open_scan_result("foo")]);
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { .. })))
+        );
+        assert_eq!(not_found.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_connect_gives_up_after_attempt_timeout() {
+        let mut test_values = setup_test_manager_with_iface_and_fake_time();
+        let iface = Arc::clone(&test_values.iface);
+        let mut connect_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        // The scan never finishes.
+        let _scan_responder = expect_scan(&mut test_values);
+
+        test_values.exec.set_fake_time(fasync::MonotonicInstant::after(CONNECT_ATTEMPT_TIMEOUT));
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(Err(_)));
     }
 
     #[test]
@@ -3498,11 +4029,13 @@ mod tests {
         }]);
 
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             Credential::None,
             None,
             None,
             Box::new(|_, _| {}),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (req, connect_txn) = assert_matches!(
@@ -3551,11 +4084,13 @@ mod tests {
         }]);
 
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             Credential::None,
             None,
             None,
             Box::new(|_, _| {}),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (_req, _connect_txn) = assert_matches!(
@@ -3682,8 +4217,15 @@ mod tests {
                 timestamp_nanos: 1,
             }]);
 
-            let mut connect_fut =
-                iface.connect_to_network(b"foo", Credential::None, None, None, Box::new(|_, _| {}));
+            let mut connect_fut = iface.connect_to_network(
+                NetworkId::default(),
+                b"foo",
+                Credential::None,
+                None,
+                None,
+                Box::new(|_, _| {}),
+                &|| {},
+            );
             assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
             let (_req, connect_txn) = assert_matches!(
                 test_values.exec.run_until_stalled(&mut sme_stream.next()),
@@ -3709,8 +4251,15 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
 
-        let mut connect_fut =
-            iface.connect_to_network(b"foo", Credential::None, None, None, Box::new(|_, _| {}));
+        let mut connect_fut = iface.connect_to_network(
+            NetworkId::default(),
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+            &|| {},
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (req, _connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut sme_stream.next()),
@@ -4945,11 +5494,13 @@ mod tests {
         let credential = Credential::Password(b"password".to_vec());
 
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             credential,
             None,
             key_mgmt,
             Box::new(|_, _| {}),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
 
@@ -4993,11 +5544,13 @@ mod tests {
         };
 
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             credential,
             None,
             key_mgmt,
             Box::new(|_, _| {}),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
 
@@ -5232,11 +5785,13 @@ mod tests {
         }]);
 
         let mut connect_fut = test_values.iface.connect_to_network(
+            NetworkId::default(),
             b"foo",
             Credential::None,
             None,
             None,
             Box::new(|_, _| {}),
+            &|| {},
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let connect_txn = assert_matches!(

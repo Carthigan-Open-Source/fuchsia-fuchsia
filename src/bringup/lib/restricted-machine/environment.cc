@@ -11,10 +11,6 @@
 #include <bringup/lib/restricted-machine/internal/common.h>
 #include <bringup/lib/restricted-machine/internal/loadable-blob.h>
 
-#ifdef __ARM_ACLE
-#include <arm_acle.h>
-#endif
-
 namespace restricted_machine {
 
 namespace internal {
@@ -38,18 +34,6 @@ bool Environment::Initialize(MachineType machine, size_t shared_mem_size, uint64
   }
   address_limit_ = address_limit;
   shared_mem_size_ = shared_mem_size;
-
-  // Compute the appropriate address limit.
-  uint64_t register_size = RegisterStateFactory::Create(machine_)->register_bytes();
-  if (register_size < sizeof(uint64_t)) {
-    uint64_t hardware_limit = (1ULL << (register_size * CHAR_BIT - 1));
-    hardware_limit += hardware_limit - 1;
-    if (address_limit_ == 0) {
-      address_limit_ = hardware_limit;
-    } else if (hardware_limit < address_limit_) {
-      address_limit_ = hardware_limit;
-    }
-  }
 
   // Allocate and map space for memory shared between normal and restricted
   // mode, while ensuring it is under any address limit.

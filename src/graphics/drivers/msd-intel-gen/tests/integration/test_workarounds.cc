@@ -5,7 +5,6 @@
 #include <lib/magma/magma.h>
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma/util/utils.h>
-#include <lib/magma_client/test_util/inflight_list.h>
 #include <lib/magma_client/test_util/magma_map_cpu.h>
 #include <lib/magma_client/test_util/test_device_helper.h>
 #include <magma_intel_gen_defs.h>
@@ -70,21 +69,33 @@ class TestConnection : public magma::TestDeviceBase {
 
     EXPECT_TRUE(ClearBuffer(result_buffer, size, 0xabcd1234));
 
+    magma_semaphore_t signal_semaphore;
+    magma_semaphore_id_t signal_semaphore_id;
+    ASSERT_EQ(MAGMA_STATUS_OK, magma_connection_create_semaphore(connection_, &signal_semaphore,
+                                                                 &signal_semaphore_id));
+
     magma_command_descriptor descriptor;
     magma_exec_command_buffer command_buffer;
     std::vector<magma_exec_resource> exec_resources;
     EXPECT_TRUE(InitCommand(&descriptor, &command_buffer, &exec_resources, batch_buffer_id,
                             kPageSize, result_buffer_id, kPageSize));
+    descriptor.signal_semaphore_count = 1;
+    descriptor.semaphore_ids = &signal_semaphore_id;
 
     EXPECT_EQ(MAGMA_STATUS_OK,
               magma_connection_execute_command(connection_, context_id, &descriptor));
 
     {
-      magma::InflightList list;
       static constexpr int64_t kOneSecondInNs = 1000000000;
-      magma::Status status = list.WaitForCompletion(connection_, kOneSecondInNs);
-      EXPECT_EQ(MAGMA_STATUS_OK, status.get());
+      magma_poll_item_t item = {
+          .semaphore = signal_semaphore,
+          .type = MAGMA_POLL_TYPE_SEMAPHORE,
+          .condition = MAGMA_POLL_CONDITION_SIGNALED,
+      };
+      EXPECT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, kOneSecondInNs));
     }
+
+    magma_connection_release_semaphore(connection_, signal_semaphore);
 
     uint32_t result;
     EXPECT_TRUE(ReadBufferAt(result_buffer, size, 0, &result));

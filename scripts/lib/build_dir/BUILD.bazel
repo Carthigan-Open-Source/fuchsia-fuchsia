@@ -18,6 +18,7 @@ py_library(
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//scripts/debug/zxdb_cli/daemon:__pkg__",
         "//scripts/lib/fx_cmd:__pkg__",
         "//scripts/lib/package_server:__pkg__",
         "//tools/devshell/python/status:__pkg__",

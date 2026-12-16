@@ -194,6 +194,20 @@ impl PolicyIndex {
         }
     }
 
+    /// Returns whether transitioning an object of `object_class` from `old_context` to
+    /// `new_context` by `task_context` satisfies all `validatetrans` and `mlsvalidatetrans`
+    /// constraints, or `None` if `object_class` is not defined by the policy.
+    pub fn validate_transition(
+        &self,
+        old_context: &SecurityContext,
+        new_context: &SecurityContext,
+        task_context: &SecurityContext,
+        object_class: impl Into<ObjectClass>,
+    ) -> Option<bool> {
+        let target_class = self.class(object_class.into())?;
+        Some(self.policy.validate_transition(old_context, new_context, task_context, target_class))
+    }
+
     /// Computes the extended permissions access decision for `source_context` and `target_context`
     /// on `object_class` for the given `xperms_kind` and `xperms_prefix`.
     pub fn compute_xperms_access_decision(
@@ -233,14 +247,14 @@ impl PolicyIndex {
     }
 
     /// If there is a `genfscon` statement for the given filesystem type, returns the associated
-    /// [`SecurityContext`], taking the `node_path` and optional `class` into account.
+    /// [`SecurityContext`], taking the `node_path` and `class` into account.
     pub fn genfscon_label_for_fs_and_path(
         &self,
         fs_type: NullessByteStr<'_>,
         node_path: NullessByteStr<'_>,
-        class: Option<KernelClass>,
+        class: FileClass,
     ) -> Option<&SecurityContext> {
-        let node_path = if class == Some(FileClass::LnkFile.into())
+        let node_path = if class == FileClass::LnkFile
             && !self.policy.has_policycap(PolicyCap::GenfsSeclabelSymlinks)
         {
             // Symlinks receive the filesystem root label by default, rather than a label dependent on
@@ -251,7 +265,7 @@ impl PolicyIndex {
             node_path
         };
 
-        let class_id = class.and_then(|class| self.class(class.into())).map(|class| class.id());
+        let class_id = self.class(class.into()).map(|class| class.id());
         self.policy.genfscon_label_for_fs_and_path(fs_type, node_path, class_id)
     }
 

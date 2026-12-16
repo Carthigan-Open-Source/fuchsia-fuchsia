@@ -30,7 +30,9 @@ rustc_library(
         "//sdk/fidl/fuchsia.hardware.light:fuchsia.hardware.light_rust",
         "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
         "//sdk/fidl/fuchsia.ui.types:fuchsia.ui.types_rust",
+        "//sdk/rust/zx",
         "//src/lib/async-utils",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/settings/common:settings_common",
         "//src/settings/media_buttons:settings_media_buttons",
@@ -54,10 +56,9 @@ rustc_test(
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/rust/zx",
-        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/settings/test_common:settings_test_common",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )
 

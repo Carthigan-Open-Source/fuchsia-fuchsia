@@ -6,14 +6,11 @@ use crate::rcu_intrusive_list::{Link, RcuListAdapter, rcu_list_adapter};
 use crate::rcu_list::*;
 use fuchsia_rcu::{RcuDroppable, RcuReadScope, rcu_run_callbacks};
 
-#[derive(Debug)]
+#[derive(Debug, RcuDroppable)]
 struct TestNode {
     value: i64,
     link: Link,
 }
-
-// SAFETY: TestNode does not perform any blocking or contextual work on drop.
-unsafe impl RcuDroppable for TestNode {}
 
 impl TestNode {
     fn new(value: i64) -> Self {

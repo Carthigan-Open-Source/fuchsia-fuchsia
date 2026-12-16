@@ -34,6 +34,8 @@ pub trait SomeProtocolProxyInterface: Send + Sync {
         union_member: &UnionMember,
         table_member: &TableMember,
     ) -> Self::SomeMethodResponseFut;
+    fn r#deeply_nested(&self, payload: &SomeProtocolDeeplyNestedRequest)
+    -> Result<(), fidl::Error>;
 }
 #[derive(Debug)]
 #[cfg(target_os = "fuchsia")]
@@ -98,6 +100,19 @@ impl SomeProtocolSynchronousProxy {
         Ok(_response.map(|x| x.bits_member))
     }
     // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+    // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+    pub fn r#deeply_nested(
+        &self,
+        mut payload: &SomeProtocolDeeplyNestedRequest,
+    ) -> Result<(), fidl::Error> {
+        self.client.send::<SomeProtocolDeeplyNestedRequest>(
+            payload,
+            0xfd5aa9c1ed59d41,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 }
 
 #[cfg(target_os = "fuchsia")]
@@ -170,6 +185,13 @@ impl SomeProtocolProxy {
     > {
         SomeProtocolProxyInterface::r#some_method(self, union_member, table_member)
     }
+
+    pub fn r#deeply_nested(
+        &self,
+        mut payload: &SomeProtocolDeeplyNestedRequest,
+    ) -> Result<(), fidl::Error> {
+        SomeProtocolProxyInterface::r#deeply_nested(self, payload)
+    }
 }
 
 impl SomeProtocolProxyInterface for SomeProtocolProxy {
@@ -205,6 +227,19 @@ impl SomeProtocolProxyInterface for SomeProtocolProxy {
             )
     }
     // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+    // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+    fn r#deeply_nested(
+        &self,
+        mut payload: &SomeProtocolDeeplyNestedRequest,
+    ) -> Result<(), fidl::Error> {
+        self.client.send::<SomeProtocolDeeplyNestedRequest>(
+            payload,
+            0xfd5aa9c1ed59d41,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 }
 
 pub struct SomeProtocolEventStream {
@@ -351,6 +386,17 @@ impl futures::Stream for SomeProtocolRequestStream {
                             },
                         })
                     }
+                    0xfd5aa9c1ed59d41 => {
+                        header.validate_request_tx_id(fidl::MethodType::OneWay)?;
+                        let mut req = fidl::new_empty!(
+                            SomeProtocolDeeplyNestedRequest,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<SomeProtocolDeeplyNestedRequest>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            SomeProtocolControlHandle { inner: this.inner.clone() };
+                        Ok(SomeProtocolRequest::DeeplyNested { payload: req, control_handle })
+                    }
                     _ => Err(fidl::Error::UnknownOrdinal {
                         ordinal: header.ordinal,
                         protocol_name:
@@ -369,6 +415,10 @@ pub enum SomeProtocolRequest {
         table_member: TableMember,
         responder: SomeProtocolSomeMethodResponder,
     },
+    DeeplyNested {
+        payload: SomeProtocolDeeplyNestedRequest,
+        control_handle: SomeProtocolControlHandle,
+    },
 }
 
 impl SomeProtocolRequest {
@@ -383,10 +433,22 @@ impl SomeProtocolRequest {
         }
     }
 
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_deeply_nested(
+        self,
+    ) -> Option<(SomeProtocolDeeplyNestedRequest, SomeProtocolControlHandle)> {
+        if let SomeProtocolRequest::DeeplyNested { payload, control_handle } = self {
+            Some((payload, control_handle))
+        } else {
+            None
+        }
+    }
+
     /// Name of the method defined in FIDL
     pub fn method_name(&self) -> &'static str {
         match *self {
             SomeProtocolRequest::SomeMethod { .. } => "some_method",
+            SomeProtocolRequest::DeeplyNested { .. } => "deeply_nested",
         }
     }
 }

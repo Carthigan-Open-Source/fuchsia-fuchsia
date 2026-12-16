@@ -24,7 +24,10 @@ async fn test_inspect_sink_rp_level() {
     tcpc.record_typec_inspect(inspector.root());
     assert_data_tree!(inspector, root: contains {
         typec_state: "Attached.SNK",
+        attach_count: 1u64,
+        source_attach_count: 0u64,
         sink_rp_level: "1.5A",
+        orientation: "normal",
     });
 
     tcpc.set_cc(snk_dbg);
@@ -38,7 +41,10 @@ async fn test_inspect_sink_rp_level() {
     tcpc.record_typec_inspect(inspector.root());
     assert_data_tree!(inspector, root: contains {
         typec_state: "DebugAccessory.SNK",
+        attach_count: 2u64,
+        source_attach_count: 0u64,
         sink_rp_level: "3.0A",
+        orientation: "normal",
     });
 
     tcpc.set_cc(src_cc1);
@@ -57,8 +63,10 @@ async fn test_inspect_sink_rp_level() {
         typec_state: "Attached.SRC",
         active_debounce_direction: "none",
         attach_count: 3u64,
+        source_attach_count: 1u64,
         disconnect_count: 2u64,
         debounce_cancelled_count: 0u64,
+        orientation: "normal",
         port_type: "drp",
         vbus_source_enabled: true,
         vbus_discharge_armed: false,
@@ -200,7 +208,6 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(default_port.config.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
     assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
     assert_eq!(default_port.config.detection_retry, DEFAULT_DETECTION_RETRY);
-    assert_eq!(default_port.config.self_disable_recovery, RecoveryConfig::DISABLED);
     assert!(!default_port.state.lock().machine.sink_debug_accessory_mode);
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
@@ -215,7 +222,6 @@ async fn test_port_config_and_minimal_trait_impl() {
         .with_detection_retry(RecoveryConfig::DISABLED)
         .with_error_recovery(zx::BootDuration::ZERO)
         .with_rp_value_change(zx::BootDuration::ZERO)
-        .with_self_disable_recovery(RecoveryConfig::DEFAULT)
         .with_sink_debug_accessory_mode(true);
     assert_eq!(custom_port.config.cc_debounce, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.pd_debounce, zx::BootDuration::ZERO);
@@ -225,13 +231,11 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(custom_port.config.detection_retry, RecoveryConfig::DISABLED);
     assert_eq!(custom_port.config.error_recovery, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
-    assert_eq!(custom_port.config.self_disable_recovery, RecoveryConfig::DEFAULT);
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
     assert!(format!("{default_port:?}").contains("role_control_synced"));
     assert!(format!("{default_port:?}").contains("detection_pending: false"));
     assert!(format!("{default_port:?}").contains("detection_retry"));
-    assert!(format!("{default_port:?}").contains("self_disable_recovery"));
     {
         // Format from another thread: a same-thread `try_lock` while holding the lock is reported
         // as a lock cycle when `fuchsia_sync` lock-cycle detection is enabled (debug builds).
@@ -254,6 +258,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         typec_state: "Unattached.SNK",
         active_debounce_direction: "none",
         attach_count: 0u64,
+        source_attach_count: 0u64,
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
         port_type: "drp",
@@ -552,4 +557,60 @@ async fn test_sync_initial_state_auto_refreshes_role_control() {
     tcpc.hw().faults.role_read = Fault::Once;
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.role_control(), Some(SINK_CC1_RD));
+}
+
+/// Verifies that Inspect records committed `orientation` (`"normal"` / `"reverse"`) and omits
+/// it when unattached, in `AttachWait.SNK`, or attached in unoriented `DebugAccessory.SNK`.
+#[fuchsia::test(logging = false)]
+fn test_inspect_orientation() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(150);
+
+    let dts_def_equal = CcStatus::new(CcPinState::SnkDefault, CcPinState::SnkDefault);
+    let snk_cc2_def = CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
+    let has_orientation = |h: &mut FakeTimeHarness| {
+        let inspector = inspect_snapshot(h.tcpc.as_ref());
+        h.run(async {
+            let hierarchy = fuchsia_inspect::reader::read(&inspector).await.expect("read Inspect");
+            hierarchy.get_property("orientation").is_some()
+        })
+    };
+
+    let mut h = FakeTimeHarness::new(OPEN, |p| {
+        p.with_cc_debounce(CC_DEB).with_sink_debug_accessory_mode(true)
+    });
+
+    // 1. Unoriented `DebugAccessory.SNK` omits `orientation`.
+    h.tcpc.set_vbus_present(true);
+    h.cc_alert(dts_def_equal, None).unwrap();
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::DebugAccessorySnk);
+    assert_eq!(h.tcpc.orientation(), None);
+    assert!(!has_orientation(&mut h));
+
+    // 2. Detaching and uncommitted `AttachWait.SNK` omit `orientation`, and committing a reverse
+    // attach records `"reverse"`.
+    h.tcpc.set_cc(OPEN);
+    h.tcpc.set_vbus_present(false);
+    h.vbus_alert(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!has_orientation(&mut h));
+
+    h.cc_alert(snk_cc2_def, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    assert_eq!(h.tcpc.orientation(), Some(Orientation::Reverse));
+    assert!(!has_orientation(&mut h));
+
+    h.tcpc.set_vbus_present(true);
+    h.vbus_alert(None).unwrap();
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(h.tcpc.orientation(), Some(Orientation::Reverse));
+    let inspector = inspect_snapshot(h.tcpc.as_ref());
+    h.run(async {
+        assert_data_tree!(inspector, root: contains {
+            typec_state: "Attached.SNK",
+            orientation: "reverse",
+        });
+    });
+    h.cancel_scope();
 }

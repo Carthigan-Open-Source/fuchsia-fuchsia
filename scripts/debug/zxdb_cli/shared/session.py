@@ -305,7 +305,7 @@ def get_valid_xdg_runtime_dir() -> pathlib.Path | None:
     return None
 
 
-def get_runtime_base_dir() -> pathlib.Path:
+def get_runtime_base_dir(ensure_exists: bool = False) -> pathlib.Path:
     """Resolves the base runtime directory for zxdb-cli sockets and state.
 
     Checks ZXDB_CLI_RUNTIME_DIR first for hermetic testing, followed by
@@ -314,6 +314,10 @@ def get_runtime_base_dir() -> pathlib.Path:
     when the XDG path would push socket paths past the 107-byte Linux AF_UNIX
     sun_path limit.
 
+    Args:
+        ensure_exists: When True, creates the base runtime directory with mode
+            0700 and verifies ownership and permissions on non-override roots.
+
     Returns:
         Unresolved base runtime directory path. Callers keep this path
         unresolved so short symlink overrides stay under sun_path limits.
@@ -321,6 +325,9 @@ def get_runtime_base_dir() -> pathlib.Path:
     Raises:
         ValueError: ZXDB_CLI_RUNTIME_DIR is set to a relative path, contains '..'
             segments, or yields socket paths exceeding 107 bytes.
+        PermissionError: ensure_exists is True and the resolved XDG or /tmp base
+            directory is a symlink, not owned by the current UID, or accessible
+            to group/other users.
     """
     if (runtime_dir := _first_nonempty_env("ZXDB_CLI_RUNTIME_DIR")) is not None:
         candidate = pathlib.Path(runtime_dir)
@@ -338,10 +345,14 @@ def get_runtime_base_dir() -> pathlib.Path:
                 f"ZXDB_CLI_RUNTIME_DIR '{candidate}' yields socket paths up to "
                 f"{max_bytes} bytes (limit {_MAX_SOCKET_PATH_LENGTH})."
             )
-        return candidate
-    if (xdg_root := get_valid_xdg_runtime_dir()) is not None:
-        return xdg_root / "zxdb-cli"
-    return _tmp_runtime_base_dir()
+        base_dir = candidate
+    elif (xdg_root := get_valid_xdg_runtime_dir()) is not None:
+        base_dir = xdg_root / "zxdb-cli"
+    else:
+        base_dir = _tmp_runtime_base_dir()
+    if ensure_exists:
+        _ensure_secure_runtime_dir(base_dir, ensure_exists=True)
+    return base_dir
 
 
 def get_build_dir_hash() -> str:

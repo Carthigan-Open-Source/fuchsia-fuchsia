@@ -9,6 +9,7 @@ load(
     "deprecated_do_not_use_legacy_dfv1_driver_component",
 )
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -56,4 +57,12 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
         ":realtek-8211f-driver",
         ":rtl8211f_bind",
     ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "realtek-8211f",
+    components = [":realtek-8211f"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

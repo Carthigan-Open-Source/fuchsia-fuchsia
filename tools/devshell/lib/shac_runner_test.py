@@ -897,15 +897,24 @@ class ShacRunnerTest(unittest.TestCase):
             mock_run.call_args_list[2].kwargs["stdin"], subprocess.DEVNULL
         )
 
+    @mock.patch.object(
+        shac_runner, "_stdin_is_tty", autospec=True, return_value=True
+    )
     @mock.patch.object(shac_runner, "scm", autospec=True, spec_set=True)
-    def test_run_shac_fmt_emit_does_not_block_on_open_stdin(
-        self, mock_scm: mock.MagicMock
+    def test_run_shac_fmt_emit_reads_file_on_tty_without_blocking(
+        self,
+        mock_scm: mock.MagicMock,
+        _mock_stdin_is_tty: mock.MagicMock,
     ) -> None:
         self._populate_static_check_tools()
+        target = self.fuchsia_dir / "docs" / "foo.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("on disk content\n")
         self.shac_binary.write_text(
             "#!/bin/sh\n"
             f"exec {shlex.quote(sys.executable)} -c "
-            "\"import signal, sys; signal.alarm(5); assert sys.stdin.read() == ''\"\n"
+            '"import signal, sys; signal.alarm(5); '
+            "assert sys.stdin.read() == 'on disk content\\n'\"\n"
         )
         self.shac_binary.chmod(0o755)
         mock_scm.get_repo_groups.return_value = (
@@ -932,6 +941,159 @@ class ShacRunnerTest(unittest.TestCase):
             os.close(saved_stdin_fd)
             os.close(read_fd)
             os.close(write_fd)
+
+    @mock.patch.object(
+        shac_runner, "_stdin_is_tty", autospec=True, return_value=False
+    )
+    @mock.patch.object(shac_runner, "scm", autospec=True, spec_set=True)
+    def test_run_shac_fmt_emit_forwards_piped_stdin(
+        self,
+        mock_scm: mock.MagicMock,
+        _mock_stdin_is_tty: mock.MagicMock,
+    ) -> None:
+        self._populate_static_check_tools()
+        target = self.fuchsia_dir / "docs" / "foo.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("on disk content\n")
+        self.shac_binary.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -c "
+            '"import signal, sys; signal.alarm(5); '
+            "assert sys.stdin.read() == 'piped buffer\\n'\"\n"
+        )
+        self.shac_binary.chmod(0o755)
+        mock_scm.get_repo_groups.return_value = (
+            scm.RepoGroup(
+                repo_root=self.fuchsia_dir,
+                has_shac=True,
+                files=("docs/foo.md",),
+            ),
+        )
+
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b"piped buffer\n")
+        os.close(write_fd)
+        saved_stdin_fd = os.dup(0)
+        try:
+            os.dup2(read_fd, 0)
+            shac_runner.run_shac(
+                "fmt",
+                self.fuchsia_dir,
+                self.build_dir,
+                self.fuchsia_dir,
+                extra_args=("--emit",),
+            )
+        finally:
+            os.dup2(saved_stdin_fd, 0)
+            os.close(saved_stdin_fd)
+            os.close(read_fd)
+
+    @mock.patch.object(shac_runner, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(shac_runner, "scm", autospec=True, spec_set=True)
+    def test_run_shac_fmt_emit_uses_devnull_without_single_file(
+        self, mock_scm: mock.MagicMock, mock_subprocess: mock.MagicMock
+    ) -> None:
+        self._populate_static_check_tools()
+        mock_subprocess.DEVNULL = subprocess.DEVNULL
+        for subcommand, groups, extra_args in (
+            (
+                "fmt",
+                (scm.RepoGroup(self.fuchsia_dir, has_shac=True, files=()),),
+                ("--emit",),
+            ),
+            (
+                "fmt",
+                (
+                    scm.RepoGroup(
+                        self.fuchsia_dir,
+                        has_shac=True,
+                        files=("a.rs", "b.rs"),
+                    ),
+                ),
+                ("--emit",),
+            ),
+            (
+                "fmt",
+                (
+                    scm.RepoGroup(
+                        self.fuchsia_dir, has_shac=True, files=("a.rs",)
+                    ),
+                ),
+                ("--emit=false",),
+            ),
+            (
+                "check",
+                (
+                    scm.RepoGroup(
+                        self.fuchsia_dir, has_shac=True, files=("a.rs",)
+                    ),
+                ),
+                ("--emit",),
+            ),
+        ):
+            with self.subTest(
+                subcommand=subcommand, groups=groups, extra_args=extra_args
+            ):
+                mock_scm.get_repo_groups.return_value = groups
+                mock_subprocess.run.reset_mock()
+                shac_runner.run_shac(
+                    subcommand,
+                    self.fuchsia_dir,
+                    self.build_dir,
+                    self.fuchsia_dir,
+                    extra_args=extra_args,
+                )
+                self.assertEqual(mock_subprocess.run.call_count, len(groups))
+                for call in mock_subprocess.run.call_args_list:
+                    self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+
+    @mock.patch.object(shac_runner, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(shac_runner, "scm", autospec=True, spec_set=True)
+    def test_run_shac_fmt_emit_rejects_multiple_repos(
+        self, mock_scm: mock.MagicMock, mock_subprocess: mock.MagicMock
+    ) -> None:
+        # Leave static_checks unpopulated to also verify rejection happens
+        # before triggering `fx build`.
+        vendor_root = self.fuchsia_dir / "vendor" / "acme"
+        for groups, extra_args in (
+            (
+                (
+                    scm.RepoGroup(
+                        self.fuchsia_dir, has_shac=True, files=("a.rs",)
+                    ),
+                    scm.RepoGroup(vendor_root, has_shac=True, files=("b.rs",)),
+                ),
+                ("--emit",),
+            ),
+            (
+                (
+                    scm.RepoGroup(
+                        self.fuchsia_dir, has_shac=True, files=("a.rs",)
+                    ),
+                    scm.RepoGroup(vendor_root, has_shac=True, files=("b.rs",)),
+                ),
+                ("--emit=true",),
+            ),
+            (
+                (
+                    scm.RepoGroup(self.fuchsia_dir, has_shac=True, files=()),
+                    scm.RepoGroup(vendor_root, has_shac=True, files=()),
+                ),
+                ("--emit",),
+            ),
+        ):
+            with self.subTest(groups=groups, extra_args=extra_args):
+                mock_scm.get_repo_groups.return_value = groups
+                mock_subprocess.run.reset_mock()
+                with self.assertRaisesRegex(ValueError, "--emit"):
+                    shac_runner.run_shac(
+                        "fmt",
+                        self.fuchsia_dir,
+                        self.build_dir,
+                        self.fuchsia_dir,
+                        extra_args=extra_args,
+                    )
+                mock_subprocess.run.assert_not_called()
 
     def test_run_shac_sarif_multiple_failures_deduplicates_and_filters_targets(
         self,
@@ -1198,10 +1360,16 @@ class ShacRunnerTest(unittest.TestCase):
         )
         self.assertEqual(mock_subprocess.run.call_count, 3)
 
+    @mock.patch.object(
+        shac_runner, "_stdin_is_tty", autospec=True, return_value=False
+    )
     @mock.patch.object(shac_runner, "subprocess", autospec=True, spec_set=True)
     @mock.patch.object(shac_runner, "scm", autospec=True, spec_set=True)
     def test_run_shac_skips_rebuild_when_no_compiled_check_eligible(
-        self, mock_scm: mock.MagicMock, mock_subprocess: mock.MagicMock
+        self,
+        mock_scm: mock.MagicMock,
+        mock_subprocess: mock.MagicMock,
+        _mock_stdin_is_tty: mock.MagicMock,
     ) -> None:
         self._populate_static_check_tools()
         mock_subprocess.CalledProcessError = subprocess.CalledProcessError
@@ -2152,6 +2320,22 @@ class ShacRunnerTest(unittest.TestCase):
                     exit_code = shac_runner.cli_exit_status(action)
                 self.assertEqual(exit_code, 1)
                 self.assertEqual(mock_stderr.getvalue(), expected_message)
+
+    def test_cli_exit_status_handles_value_error(self) -> None:
+        action = mock.MagicMock(
+            side_effect=ValueError(
+                "--emit requires exactly one file in a single repository."
+            )
+        )
+        with mock.patch.object(
+            sys, "stderr", new_callable=io.StringIO
+        ) as mock_stderr:
+            exit_code = shac_runner.cli_exit_status(action)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            mock_stderr.getvalue(),
+            "ERROR: --emit requires exactly one file in a single repository.\n",
+        )
 
     def test_cli_exit_status_reraises_sigint_for_cooperative_exit(self) -> None:
         for side_effect in (

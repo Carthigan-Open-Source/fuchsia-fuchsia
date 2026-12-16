@@ -12,7 +12,21 @@
   "using_declarations": [],
   "dependencies": [],
   "dependency_identifiers": [],
-  "consts": [],
+  "consts": [
+    {
+      "identifier": "test.arrays/ARRAY_LEN",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
+        "data": "ARRAY_LEN",
+        "start_offset": 28,
+        "end_offset": 37
+      },
+      "value": {
+        "type": "literal"
+      }
+    }
+  ],
   "enums": [],
   "unions": [
     {
@@ -22,8 +36,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
         "data": "UnionLargeArray",
-        "start_offset": 346,
-        "end_offset": 361
+        "start_offset": 449,
+        "end_offset": 464
       },
       "members": [
         {
@@ -33,8 +47,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
             "data": "a",
-            "start_offset": 386,
-            "end_offset": 387
+            "start_offset": 489,
+            "end_offset": 490
           },
           "type": {
             "kind": "array"
@@ -49,8 +63,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
         "data": "UnionSmallArray",
-        "start_offset": 277,
-        "end_offset": 292
+        "start_offset": 380,
+        "end_offset": 395
       },
       "members": [
         {
@@ -60,8 +74,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
             "data": "a",
-            "start_offset": 317,
-            "end_offset": 318
+            "start_offset": 420,
+            "end_offset": 421
           },
           "type": {
             "kind": "array"
@@ -78,8 +92,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
         "data": "TableLargeArray",
-        "start_offset": 213,
-        "end_offset": 228
+        "start_offset": 316,
+        "end_offset": 331
       },
       "members": [
         {
@@ -89,8 +103,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
             "data": "a",
-            "start_offset": 246,
-            "end_offset": 247
+            "start_offset": 349,
+            "end_offset": 350
           },
           "type": {
             "kind": "array"
@@ -105,8 +119,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
         "data": "TableSmallArray",
-        "start_offset": 151,
-        "end_offset": 166
+        "start_offset": 254,
+        "end_offset": 269
       },
       "members": [
         {
@@ -116,8 +130,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
             "data": "a",
-            "start_offset": 184,
-            "end_offset": 185
+            "start_offset": 287,
+            "end_offset": 288
           },
           "type": {
             "kind": "array"
@@ -129,13 +143,13 @@
   "structs": [
     {
       "is_anonymous": false,
-      "identifier": "test.arrays/StructLargeArray",
+      "identifier": "test.arrays/StructConstSizedArray",
       "location": {
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
-        "data": "StructLargeArray",
-        "start_offset": 88,
-        "end_offset": 104
+        "data": "StructConstSizedArray",
+        "start_offset": 117,
+        "end_offset": 138
       },
       "members": [
         {
@@ -144,8 +158,34 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
             "data": "a",
-            "start_offset": 120,
-            "end_offset": 121
+            "start_offset": 154,
+            "end_offset": 155
+          },
+          "type": {
+            "kind": "array"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.arrays/StructLargeArray",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
+        "data": "StructLargeArray",
+        "start_offset": 191,
+        "end_offset": 207
+      },
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
+            "data": "a",
+            "start_offset": 223,
+            "end_offset": 224
           },
           "type": {
             "kind": "array"
@@ -160,8 +200,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
         "data": "StructSmallArray",
-        "start_offset": 27,
-        "end_offset": 43
+        "start_offset": 56,
+        "end_offset": 72
       },
       "members": [
         {
@@ -170,8 +210,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/arrays.test.fidl",
             "data": "a",
-            "start_offset": 59,
-            "end_offset": 60
+            "start_offset": 88,
+            "end_offset": 89
           },
           "type": {
             "kind": "array"

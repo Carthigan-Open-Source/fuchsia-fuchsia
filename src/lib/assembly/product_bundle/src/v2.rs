@@ -170,6 +170,12 @@ pub struct Repository {
     /// The path to the OTA manifest file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ota_manifest_path: Option<Utf8PathBuf>,
+
+    /// The total size, in bytes, of all unique delivery blobs in the repository
+    /// (covering all blobs stored under `blobs_path`, including slot A, update
+    /// package, and recovery blobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_blobs_size: Option<u64>,
 }
 
 fn default_delivery_blob_type() -> delivery_blob::DeliveryBlobType {
@@ -798,6 +804,7 @@ mod tests {
                 timestamp_private_key_path: None,
                 ota_manifest_signature_path: None,
                 ota_manifest_path: None,
+                delivery_blobs_size: None,
             }],
             update_package_hash: None,
             virtual_devices_path: None,
@@ -841,11 +848,56 @@ mod tests {
                 timestamp_private_key_path: None,
                 ota_manifest_signature_path: None,
                 ota_manifest_path: None,
+                delivery_blobs_size: None,
             }],
             update_package_hash: None,
             virtual_devices_path: None,
             release_info: None,
         };
         assert_eq!("repository/targets.json", pb.repositories[0].targets_path());
+    }
+
+    #[fuchsia::test]
+    fn test_repository_delivery_blobs_size_serde() {
+        // Older product bundles omit delivery_blobs_size; deserializing yields None
+        // and re-serializing omits the field.
+        let legacy_json = serde_json::json!({
+            "name": "fuchsia.com",
+            "metadata_path": "repository",
+            "blobs_path": "blobs",
+            "delivery_blob_type": 1,
+            "root_private_key_path": null,
+            "targets_private_key_path": null,
+            "snapshot_private_key_path": null,
+            "timestamp_private_key_path": null,
+        });
+        let legacy_repo: Repository = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_repo.delivery_blobs_size, None);
+        let reserialized = serde_json::to_value(&legacy_repo).unwrap();
+        assert!(reserialized.get("delivery_blobs_size").is_none());
+
+        // Explicit zero and >u32::MAX sizes are preserved across serialization round-trips.
+        for size in [0_u64, 5_000_000_000_u64] {
+            let mut repo = legacy_repo.clone();
+            repo.delivery_blobs_size = Some(size);
+            let value = serde_json::to_value(&repo).unwrap();
+            assert_eq!(value.get("delivery_blobs_size"), Some(&serde_json::json!(size)));
+            let roundtrip: Repository = serde_json::from_value(value).unwrap();
+            assert_eq!(roundtrip.delivery_blobs_size, Some(size));
+        }
+
+        // Unknown fields remain rejected.
+        let unknown_json = serde_json::json!({
+            "name": "fuchsia.com",
+            "metadata_path": "repository",
+            "blobs_path": "blobs",
+            "delivery_blob_type": 1,
+            "root_private_key_path": null,
+            "targets_private_key_path": null,
+            "snapshot_private_key_path": null,
+            "timestamp_private_key_path": null,
+            "unexpected_field": 123,
+        });
+        assert!(serde_json::from_value::<Repository>(unknown_json).is_err());
     }
 }

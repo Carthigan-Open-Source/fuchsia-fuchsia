@@ -21,13 +21,7 @@ rustc_library(
     ],
     visibility = [
         "//src/devices/block/drivers:__subpackages__",
-        "//src/storage/erofs:__pkg__",
-        "//src/storage/fxfs/platform:__pkg__",
-        "//src/storage/fxfs/test:__pkg__",
-        "//src/storage/gpt/component:__pkg__",
-        "//src/storage/lib/blob_pager_and_verifier:__pkg__",
-        "//src/storage/lib/block_server:__pkg__",
-        "//src/storage/lib/mapping:__pkg__",
+        "//src/storage:__subpackages__",
     ],
     with_unit_tests = True,
     deps = [

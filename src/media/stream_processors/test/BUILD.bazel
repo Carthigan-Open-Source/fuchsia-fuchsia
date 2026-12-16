@@ -8,6 +8,11 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["audio_decoder_test/test_data/s16le44100mono.sbc"],
+    visibility = ["//src/connectivity/bluetooth/lib/fuchsia-audio-codec:__pkg__"],
+)
+
 rustc_library(
     name = "stream_processor_test_lib",
     testonly = True,

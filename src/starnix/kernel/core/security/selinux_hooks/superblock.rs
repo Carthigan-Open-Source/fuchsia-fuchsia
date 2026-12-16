@@ -17,8 +17,9 @@ use fs_args::MountParams;
 use linux_uapi::AUDIT_SELINUX_ERR;
 use selinux::permission_check::PermissionCheck;
 use selinux::{
-    CommonFilePermission, DirPermission, FileClass, FileSystemMountOptions, FileSystemPermission,
-    ForClass, FsNodeClass, InitialSid, KernelPermissionSet, SecurityId, SecurityServer,
+    CommonFilePermission, DirPermission, FileClass, FilePermission, FileSystemMountOptions,
+    FileSystemPermission, ForClass, FsNodeClass, InitialSid, KernelPermissionSet, SecurityId,
+    SecurityServer,
 };
 use starnix_logging::{log_debug, track_stub};
 use starnix_uapi::error;
@@ -214,11 +215,16 @@ pub(super) fn label_from_mount_options_and_name(
     }
 }
 
-/// Consumes the SELinux mount options from the supplied `MountParams` and returns the security
-/// mount options for the given `MountParams`.
+/// Consumes SELinux mount options from `mount_params` and returns the parsed security mount
+/// options.
+///
+/// Returns `EINVAL` if `context=` is combined with `defcontext=` or `rootcontext=`.
 pub(in crate::security) fn sb_eat_lsm_opts(
     mount_params: &mut MountParams,
 ) -> Result<FileSystemMountOptions, Errno> {
+    if mount_params.is_empty() {
+        return Ok(FileSystemMountOptions::default());
+    }
     let context = mount_params.remove(FsStr::new(b"context"));
     let def_context = mount_params.remove(FsStr::new(b"defcontext"));
     let fs_context = mount_params.remove(FsStr::new(b"fscontext"));
@@ -235,6 +241,18 @@ pub(in crate::security) fn sb_eat_lsm_opts(
         fs_context: fs_context.map(Into::into),
         root_context: root_context.map(Into::into),
     })
+}
+
+/// Validates that `mount_options` match the SELinux mount options already associated with `fs`,
+/// returning `EINVAL` if they differ.
+pub(in crate::security) fn file_system_check_mount_options(
+    fs: &FileSystem,
+    mount_options: &FileSystemMountOptions,
+) -> Result<(), Errno> {
+    if fs.security_state.state.mount_options != *mount_options {
+        return error!(EINVAL);
+    }
+    Ok(())
 }
 
 /// Checks if `current_task` has the permission to mount `fs`.
@@ -315,28 +333,24 @@ pub(in crate::security) fn check_container_namespace_access(
     }
 
     let source_sid = current_task_state(current_task).current_sid;
-    let permissions: KernelPermissionSet = match purpose {
+    let (class, permissions): (FileClass, KernelPermissionSet) = match purpose {
         NamespaceNodePurpose::DirectoryMount { read_only } => {
             let mut permissions = DirPermission::Open | DirPermission::Read | DirPermission::Search;
             if !read_only {
                 permissions |= DirPermission::Write;
             }
-            permissions.into()
+            (FileClass::Dir, permissions.into())
         }
-        NamespaceNodePurpose::VolumeKeys => {
-            (CommonFilePermission::Open | CommonFilePermission::Read | CommonFilePermission::Write)
-                .for_class(FileClass::BlkFile)
-        }
+        NamespaceNodePurpose::VolumeKeys => (
+            FileClass::File,
+            (FilePermission::Open | FilePermission::Read | FilePermission::Write).into(),
+        ),
     };
     // Append a trailing `/` so `genfscon fuchsia_ns` rules written with a trailing `/` match exact
     // directories and their subdirectories without matching sibling paths sharing a string prefix.
     let lookup_path = format!("{path}/");
     let target_sid = security_server
-        .genfscon_label_for_fs_and_path(
-            "fuchsia_ns".into(),
-            lookup_path.as_bytes().into(),
-            /* class = */ None,
-        )
+        .genfscon_label_for_fs_and_path("fuchsia_ns".into(), lookup_path.as_bytes().into(), class)
         .unwrap_or_else(|_| InitialSid::Unlabeled.into());
     let audit_context = [current_task.into(), Auditable::Name(path.into())];
     check_permissions(

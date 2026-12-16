@@ -25,11 +25,17 @@ static ALWAYS_ALLOWED_FLAGS: LazyLock<fio::Flags> = LazyLock::new(|| {
         | fio::Flags::PROTOCOL_FILE
         | fio::Flags::PROTOCOL_SYMLINK
         | fio::Flags::FLAG_SEND_REPRESENTATION
-        | fio::Flags::FLAG_MAYBE_CREATE
+        | fio::Flags::FILE_APPEND
+});
+
+/// These are the flags which create an object when opening something through a DirConnector. They
+/// may only be set if the DirConnector's maximum flags contain `PERM_MODIFY_DIRECTORY`. See the
+/// comment on [`DirConnectable::maximum_flags`] for more information.
+#[cfg(target_os = "fuchsia")]
+static CREATE_FLAGS: LazyLock<fio::Flags> = LazyLock::new(|| {
+    fio::Flags::FLAG_MAYBE_CREATE
         | fio::Flags::FLAG_MUST_CREATE
         | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
-        | fio::Flags::FILE_APPEND
-        | fio::Flags::FILE_TRUNCATE
 });
 
 /// Types that implement [`DirConnectable`] let the holder send directory channels
@@ -46,15 +52,18 @@ pub trait DirConnectable: Send + Sync + Debug {
     /// - `fidl_fuchsia_io::Flags::PROTOCOL_FILE`
     /// - `fidl_fuchsia_io::Flags::PROTOCOL_SYMLINK`
     /// - `fidl_fuchsia_io::Flags::FLAG_SEND_REPRESENTATION`
-    /// - `fidl_fuchsia_io::Flags::FLAG_MAYBE_CREATE`
-    /// - `fidl_fuchsia_io::Flags::FLAG_MUST_CREATE`
-    /// - `fidl_fuchsia_io::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY`
     /// - `fidl_fuchsia_io::Flags::FILE_APPEND`
-    /// - `fidl_fuchsia_io::Flags::FILE_TRUNCATE`
     ///
     /// `fidl_fuchsia_io::Flags::PROTOCOL_SERVICE` is permitted only if the returned value contains
     /// `fidl_fuchsia_io::Flags::PERM_CONNECT`, or if `fidl_fuchsia_io::Flags::PROTOCOL_NODE` is
     /// also set in the flags passed to `send`.
+    ///
+    /// `fidl_fuchsia_io::Flags::FLAG_MAYBE_CREATE`, `fidl_fuchsia_io::Flags::FLAG_MUST_CREATE`, and
+    /// `fidl_fuchsia_io::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY` are permitted only if the
+    /// returned value contains `fidl_fuchsia_io::Flags::PERM_MODIFY_DIRECTORY`.
+    ///
+    /// `fidl_fuchsia_io::Flags::FILE_TRUNCATE` is permitted only if the returned value contains
+    /// `fidl_fuchsia_io::Flags::PERM_WRITE_BYTES`.
     ///
     /// If the returned value does not contain the set of flags
     /// `fidl_fuchsia_io::INHERITED_WRITE_PERMISSIONS`, then
@@ -159,8 +168,8 @@ impl DirConnector {
         mut flags: Option<fio::Flags>,
     ) -> Result<(), ()> {
         if let Some(flags) = flags.as_mut() {
-            let mut maximum_flags_and_always_allowed =
-                self.inner.maximum_flags() | *ALWAYS_ALLOWED_FLAGS;
+            let maximum_flags = self.inner.maximum_flags();
+            let mut maximum_flags_and_always_allowed = maximum_flags | *ALWAYS_ALLOWED_FLAGS;
             // Strip optional POSIX inherit flags that the backing directory lacks, unless
             // `PROTOCOL_SERVICE` is the only protocol requested. `PROTOCOL_SERVICE` forbids
             // combining other flags, so stripping `PERM_INHERIT_*` on a service-only open would
@@ -189,12 +198,24 @@ impl DirConnector {
             // (which opens the underlying node rather than connecting to the service).
             if flags.contains(fio::Flags::PROTOCOL_SERVICE) {
                 if flags.contains(fio::Flags::PROTOCOL_NODE)
-                    || self.inner.maximum_flags().contains(fio::Flags::PERM_CONNECT)
+                    || maximum_flags.contains(fio::Flags::PERM_CONNECT)
                 {
                     maximum_flags_and_always_allowed.insert(fio::Flags::PROTOCOL_SERVICE);
                 } else {
                     return Err(());
                 }
+            }
+            // Creating an object requires `PERM_MODIFY_DIRECTORY`, and truncating a file requires
+            // `PERM_WRITE_BYTES`. Servers check for `PERM_MODIFY_DIRECTORY` on the connection that
+            // an open request is sent over rather than in the request's flags, and `self.inner`
+            // may send requests over a connection with more rights than `maximum_flags` (such as
+            // a connection to a component's outgoing directory), so these flags must be checked
+            // here.
+            if maximum_flags.contains(fio::Flags::PERM_MODIFY_DIRECTORY) {
+                maximum_flags_and_always_allowed.insert(*CREATE_FLAGS);
+            }
+            if maximum_flags.contains(fio::Flags::PERM_WRITE_BYTES) {
+                maximum_flags_and_always_allowed.insert(fio::Flags::FILE_TRUNCATE);
             }
             if !maximum_flags_and_always_allowed.contains(*flags) {
                 // The caller has requested greater permissions than is allowed.
@@ -331,12 +352,12 @@ mod tests {
             (None, None),
             (Some(fio::PERM_READABLE), Some(fio::PERM_READABLE)),
             (
-                Some(fio::PERM_READABLE | fio::Flags::FLAG_MUST_CREATE),
-                Some(fio::PERM_READABLE | fio::Flags::FLAG_MUST_CREATE),
+                Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE),
+                Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE),
             ),
             (
-                Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE),
-                Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE),
+                Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_APPEND),
+                Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_APPEND),
             ),
             (Some(fio::Flags::PROTOCOL_SERVICE), Some(fio::Flags::PROTOCOL_SERVICE)),
             (
@@ -401,6 +422,42 @@ mod tests {
                 Some(fio::PERM_READABLE | fio::Flags::PERM_INHERIT_WRITE),
             ),
             (Some(fio::PERM_READABLE | fio::Flags::PERM_INHERIT_EXECUTE), Some(fio::PERM_READABLE)),
+            (
+                Some(
+                    fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+                ),
+                Some(
+                    fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+                ),
+            ),
+            (
+                Some(
+                    fio::PERM_READABLE
+                        | fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_MUST_CREATE,
+                ),
+                Some(
+                    fio::PERM_READABLE
+                        | fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_MUST_CREATE,
+                ),
+            ),
+            (
+                Some(
+                    fio::PERM_WRITABLE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                ),
+                Some(
+                    fio::PERM_WRITABLE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                ),
+            ),
+            (
+                Some(fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_TRUNCATE),
+                Some(fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_TRUNCATE),
+            ),
         ] {
             let (_client, server) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
             assert_eq!(
@@ -432,6 +489,34 @@ mod tests {
             assert_eq!(expected_output_flags, receiver.next().await.unwrap());
         }
 
+        // `PERM_MODIFY_DIRECTORY` is sufficient to create an object, and `PERM_WRITE_BYTES` is
+        // sufficient to truncate a file.
+        for (maximum_flags, input_flags) in [
+            (
+                fio::PERM_READABLE | fio::Flags::PERM_MODIFY_DIRECTORY,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            (
+                fio::PERM_READABLE | fio::Flags::PERM_WRITE_BYTES,
+                fio::PERM_READABLE
+                    | fio::Flags::PERM_WRITE_BYTES
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FILE_TRUNCATE,
+            ),
+        ] {
+            let dc = DirConnector::new_sendable(DirConnectableStruct {
+                maximum_flags,
+                sender: sender.clone(),
+            });
+            let (_client, server) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
+            assert_eq!(
+                Ok(()),
+                dc.send(server, RelativePath::dot(), Some(input_flags)),
+                "failed to send input {input_flags:?}"
+            );
+            assert_eq!(Some(input_flags), receiver.next().await.unwrap());
+        }
+
         for (maximum_flags, input_flags) in [
             (fio::PERM_READABLE, fio::PERM_READABLE | fio::PERM_EXECUTABLE),
             (fio::PERM_READABLE | fio::PERM_WRITABLE, fio::PERM_EXECUTABLE),
@@ -454,6 +539,60 @@ mod tests {
             (
                 fio::PERM_READABLE,
                 fio::Flags::PROTOCOL_SERVICE | fio::Flags::from_bits_retain(1 << 63),
+            ),
+            // Creating an object requires `PERM_MODIFY_DIRECTORY`.
+            (
+                fio::PERM_READABLE,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            (
+                fio::PERM_READABLE,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE,
+            ),
+            (
+                fio::PERM_READABLE,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            (
+                fio::PERM_READABLE,
+                fio::PERM_READABLE
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+            ),
+            (
+                fio::PERM_READABLE,
+                fio::PERM_READABLE
+                    | fio::Flags::PERM_INHERIT_WRITE
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            (
+                fio::PERM_READABLE | fio::Flags::PERM_INHERIT_WRITE,
+                fio::PERM_READABLE
+                    | fio::Flags::PERM_INHERIT_WRITE
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            (
+                fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            (
+                fio::PERM_READABLE | fio::Flags::PERM_WRITE_BYTES,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+            ),
+            // Truncating a file requires `PERM_WRITE_BYTES`.
+            (
+                fio::PERM_READABLE,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_TRUNCATE,
+            ),
+            (
+                fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_TRUNCATE,
+            ),
+            (
+                fio::PERM_READABLE | fio::Flags::PERM_MODIFY_DIRECTORY,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_TRUNCATE,
             ),
         ] {
             let dc = DirConnector::new_sendable(DirConnectableStruct {

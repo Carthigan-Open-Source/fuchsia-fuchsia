@@ -19,6 +19,7 @@ from honeydew.transports.ffx.types import (
     MonitorTargetInfo,
 )
 from honeydew.typing import custom_types
+from honeydew.utils import common
 
 _FFX_MONITOR_CMDS: dict[str, list[str]] = {
     "MONITOR_STATUS": ["monitor", "status"],
@@ -56,6 +57,8 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
 
     Raises:
         ValueError: If target_addr is provided and device_address_change is not provided.
+        FfxTimeoutError: If `DEFAULT_INIT_TIMEOUT_SECS` expires before the
+            initial connection check completes.
         FfxMonitorNotRunningError: If no running monitor is detected.
         FfxConnectionError: In case of failed to check FFX connection.
         FfxCommandError: In case of failure.
@@ -80,18 +83,38 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
         """Checks the FFX connection from host to Fuchsia device.
 
         Args:
-            timeout: Maximum time in seconds to wait for the connection. If
-                None (default), waits indefinitely.
+            timeout: Maximum time in seconds budgeted across verifying the
+                running monitor and waiting for RCS connection. Must be
+                positive and not NaN. If None (default) or positive infinity,
+                waits indefinitely.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
+            FfxTimeoutError: If `timeout` expires while checking for a running
+                monitor.
             FfxMonitorNotRunningError: If no running monitor is detected.
             FfxConnectionError: If FFX connection check fails.
         """
-        if not self._check_running_monitor():
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = (
+            None
+            if resolved_timeout is None
+            else time.monotonic() + resolved_timeout
+        )
+        monitor_running = self._check_running_monitor(timeout=resolved_timeout)
+        remaining_timeout = (
+            None if deadline is None else deadline - time.monotonic()
+        )
+        if remaining_timeout is not None and remaining_timeout <= 0:
+            raise ffx_errors.FfxTimeoutError(
+                f"Timed out after {resolved_timeout}s checking for a running "
+                f"FFX monitor for {self._target_name}"
+            )
+        if not monitor_running:
             raise ffx_errors.FfxMonitorNotRunningError(
                 "No running monitor detected."
             )
-        super().check_connection(timeout=timeout)
+        super().check_connection(timeout=remaining_timeout)
 
     def get_target_info_from_target_list(
         self, timeout: float | None = None

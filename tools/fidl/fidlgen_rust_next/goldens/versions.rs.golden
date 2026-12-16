@@ -95,10 +95,16 @@ pub mod natural {
     #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Table {
         pub x: ::core::option::Option<u32>,
+
+        pub replaced_field: ::core::option::Option<u64>,
     }
 
     impl Table {
         fn __max_ordinal(&self) -> usize {
+            if self.replaced_field.is_some() {
+                return 3;
+            }
+
             if self.x.is_some() {
                 return 1;
             }
@@ -132,6 +138,19 @@ pub mod natural {
 
             for i in 1..=max_ord {
                 match i {
+                    3 => {
+                        if let Some(value) = self.replaced_field.take() {
+                            ::fidl_next::wire::Envelope::encode_value::<
+                                ::fidl_next::wire::Uint64,
+                                ___E,
+                            >(
+                                value, preallocated.encoder, &mut out, ()
+                            )?;
+                        } else {
+                            ::fidl_next::wire::Envelope::encode_zero(&mut out)
+                        }
+                    }
+
                     1 => {
                         if let Some(value) = self.x.take() {
                             ::fidl_next::wire::Envelope::encode_value::<
@@ -165,10 +184,18 @@ pub mod natural {
 
             let x = wire_.table.get(1);
 
+            let replaced_field = wire_.table.get(3);
+
             Self {
                 x: x.map(|envelope| {
                     ::fidl_next::FromWire::from_wire(unsafe {
                         envelope.read_unchecked::<::fidl_next::wire::Uint32>()
+                    })
+                }),
+
+                replaced_field: replaced_field.map(|envelope| {
+                    ::fidl_next::FromWire::from_wire(unsafe {
+                        envelope.read_unchecked::<::fidl_next::wire::Uint64>()
                     })
                 }),
             }
@@ -178,6 +205,8 @@ pub mod natural {
     #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Union {
         X(u32),
+
+        RenamedY(u32),
 
         UnknownOrdinal_(u64),
     }
@@ -212,6 +241,11 @@ pub mod natural {
                     ___E,
                     ::fidl_next::wire::Uint32,
                 >(value, 1, encoder, raw, ())?,
+
+                Self::RenamedY(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::Uint32,
+                >(value, 2, encoder, raw, ())?,
 
                 Self::UnknownOrdinal_(ordinal) => {
                     return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(ordinal as usize));
@@ -253,6 +287,10 @@ pub mod natural {
             let wire = ::core::mem::ManuallyDrop::new(wire);
             match wire.raw.ordinal() {
                 1 => Self::X(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<::fidl_next::wire::Uint32>()
+                })),
+
+                2 => Self::RenamedY(::fidl_next::FromWire::from_wire(unsafe {
                     wire.raw.get().read_unchecked::<::fidl_next::wire::Uint32>()
                 })),
 
@@ -407,6 +445,12 @@ pub mod wire {
                         (),
                     ),
 
+                    3 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
             })
@@ -421,6 +465,14 @@ pub mod wire {
         pub fn take_x(&mut self) -> ::core::option::Option<::fidl_next::wire::Uint32> {
             unsafe { Some(self.table.get_mut(1)?.take_unchecked()) }
         }
+
+        pub fn replaced_field(&self) -> ::core::option::Option<&::fidl_next::wire::Uint64> {
+            unsafe { Some(self.table.get(3)?.deref_unchecked()) }
+        }
+
+        pub fn take_replaced_field(&mut self) -> ::core::option::Option<::fidl_next::wire::Uint64> {
+            unsafe { Some(self.table.get_mut(3)?.take_unchecked()) }
+        }
     }
 
     impl<'de> ::core::fmt::Debug for Table<'de> {
@@ -428,7 +480,10 @@ pub mod wire {
             &self,
             f: &mut ::core::fmt::Formatter<'_>,
         ) -> ::core::result::Result<(), ::core::fmt::Error> {
-            f.debug_struct("Table").field("x", &self.x()).finish()
+            f.debug_struct("Table")
+                .field("x", &self.x())
+                .field("replaced_field", &self.replaced_field())
+                .finish()
         }
     }
 
@@ -468,11 +523,15 @@ pub mod wire {
         pub enum Ref<'de> {
             X(&'de ::fidl_next::wire::Uint32),
 
+            RenamedY(&'de ::fidl_next::wire::Uint32),
+
             UnknownOrdinal_(u64),
         }
 
         pub enum Value {
             X(::fidl_next::wire::Uint32),
+
+            RenamedY(::fidl_next::wire::Uint32),
 
             UnknownOrdinal_(u64),
         }
@@ -485,6 +544,10 @@ pub mod wire {
                     self.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>()
                 }),
 
+                2 => crate::wire::union::Ref::RenamedY(unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>()
+                }),
+
                 unknown => crate::wire::union::Ref::UnknownOrdinal_(unknown),
             }
         }
@@ -494,6 +557,10 @@ pub mod wire {
 
             match this.raw.ordinal() {
                 1 => crate::wire::union::Value::X(unsafe {
+                    this.raw.get().read_unchecked::<::fidl_next::wire::Uint32>()
+                }),
+
+                2 => crate::wire::union::Value::RenamedY(unsafe {
                     this.raw.get().read_unchecked::<::fidl_next::wire::Uint32>()
                 }),
 
@@ -521,6 +588,12 @@ pub mod wire {
                     (),
                 )?,
 
+                2 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Uint32>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
                 _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
             }
 
@@ -532,6 +605,9 @@ pub mod wire {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             match self.raw.ordinal() {
                 1 => unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>().fmt(f)
+                },
+                2 => unsafe {
                     self.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>().fmt(f)
                 },
                 _ => unsafe { ::core::hint::unreachable_unchecked() },
@@ -611,6 +687,12 @@ pub mod wire_optional {
             ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
             match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
                 1 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Uint32>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                2 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Uint32>(
                     raw,
                     decoder,
                     (),

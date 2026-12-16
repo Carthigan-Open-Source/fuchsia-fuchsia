@@ -9,10 +9,8 @@ use fidl_fuchsia_hardware_bluetooth::{
     VirtualControllerServiceMarker,
 };
 use fidl_fuchsia_io::DirectoryProxy;
-use fuchsia_async::{DurationExt as _, TimeoutExt as _};
-use fuchsia_bluetooth::constants::INTEGRATION_TIMEOUT as WATCH_TIMEOUT;
 use fuchsia_component::client::Service;
-use futures::{TryFutureExt as _, TryStreamExt as _};
+use futures::TryStreamExt as _;
 use log::error;
 
 pub mod types;
@@ -111,25 +109,15 @@ impl TestDevice {
         let controller = Service::open_from_dir(svc_directory, VirtualControllerServiceMarker)
             .context("failed to open VirtualControllerService")?
             .watch_for_any()
-            .on_timeout(WATCH_TIMEOUT.after_now(), || {
-                Err(format_err!("timed out waiting for VirtualControllerService instance"))
-            })
             .await
             .context("failed to find VirtualControllerService instance")?
             .connect_to_device()
             .context("failed to connect to VirtualController protocol")?;
 
-        let name = controller
-            .create_emulator()
-            .map_err(Error::from)
-            .on_timeout(WATCH_TIMEOUT.after_now(), || {
-                Err(format_err!("timed out waiting for emulator to create test device"))
-            })
-            .await?
-            .map_err(zx::Status::err_from_raw)?
-            .ok_or_else(|| {
-                format_err!("name absent from VirtualController::CreateEmulator FIDL response")
-            })?;
+        let name =
+            controller.create_emulator().await?.map_err(zx::Status::err_from_raw)?.ok_or_else(
+                || format_err!("name absent from VirtualController::CreateEmulator FIDL response"),
+            )?;
 
         // Wait until the matching EmulatorService instance is published.
         let mut watcher = Service::open_from_dir(svc_directory, EmulatorServiceMarker)
@@ -137,16 +125,14 @@ impl TestDevice {
             .watch()
             .await
             .context("failed to watch EmulatorService")?;
-        let instance = async {
-            while let Some(instance) = watcher.try_next().await? {
-                if instance.instance_name() == name {
-                    return Ok(instance);
-                }
+        let instance = loop {
+            let Some(instance) = watcher.try_next().await? else {
+                return Err(format_err!("EmulatorService watcher closed before {name} appeared"));
+            };
+            if instance.instance_name() == name {
+                break instance;
             }
-            Err(format_err!("EmulatorService watcher closed before {name} appeared"))
-        }
-        .on_timeout(WATCH_TIMEOUT, || Err(format_err!("timed out waiting for device to appear")))
-        .await?;
+        };
 
         // The first Emulator connection is the owner connection: closing it triggers
         // EmulatorDevice::Shutdown() and closes all other Emulator bindings. Keep `owner`
@@ -226,16 +212,14 @@ mod tests {
             .watch()
             .await
             .expect("watch EmulatorService");
-        let emul_dev = async {
-            while let Some(instance) = watcher.try_next().await.expect("watch next") {
-                if instance.instance_name() == fake_dev.instance_name() {
-                    return instance.connect_to_device().expect("failed to connect to device");
-                }
+        let emul_dev = loop {
+            let Some(instance) = watcher.try_next().await.expect("watch next") else {
+                panic!("EmulatorService watcher closed before instance appeared");
+            };
+            if instance.instance_name() == fake_dev.instance_name() {
+                break instance.connect_to_device().expect("failed to connect to device");
             }
-            panic!("EmulatorService watcher closed before instance appeared");
-        }
-        .on_timeout(WATCH_TIMEOUT, || panic!("timed out waiting for device to appear"))
-        .await;
+        };
 
         // Send a publish message to the device. This call should succeed and result in a new
         // bt-hci service instance.
@@ -256,11 +240,6 @@ mod tests {
         fake_dev.destroy_and_wait().await.expect("Expected test device to be removed");
 
         // Observer Emulator connection should be closed when `fake_dev` is destroyed.
-        let _ = emul_dev
-            .as_channel()
-            .on_closed()
-            .on_timeout(WATCH_TIMEOUT, || panic!("timed out waiting for device to close"))
-            .await
-            .expect("on closed");
+        let _ = emul_dev.as_channel().on_closed().await.expect("on closed");
     }
 }

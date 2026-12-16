@@ -1,0 +1,89 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//tools/protobuf:rust_proto_library.bzl", "rust_proto_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "profiler",
+    srcs = [
+        "src/fxt_blob.rs",
+        "src/fxt_parse.rs",
+        "src/lib.rs",
+        "src/parse.rs",
+        "src/perfetto.rs",
+        "src/pprof.rs",
+        "src/symbolize.rs",
+        "src/unwinder.rs",
+    ],
+    crate_name = "ffx_profiler",
+    edition = "2024",
+    link_deps = [":sys"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/ffx/lib/profiler/tests:__pkg__",
+        "//src/developer/ffx/tools/profiler:__pkg__",
+    ],
+    deps = [
+        ":perfetto_trace_rust_proto",
+        ":profile_rust_proto",
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/symbol-index:lib",
+        "//src/developer/ffx/lib/symbolize",
+        "//src/lib/diagnostics/log/rust_cpp_bridge",
+        "//src/performance/lib/fxt/rust",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:prost",
+        "//third_party/rust_crates/vendor:rayon",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+host_rustc_test(
+    name = "profiler_test",
+    crate = ":profiler",
+    deps = [
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)
+
+rust_proto_library(
+    name = "profile_rust_proto",
+    srcs = ["//third_party/perfetto:src/protos/third_party/pprof/profile.proto"],
+    packages = ["perfetto.third_party.perftools.profiles"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+rust_proto_library(
+    name = "perfetto_trace_rust_proto",
+    srcs = ["//third_party/perfetto:src/protos/perfetto/trace/perfetto_trace.proto"],
+    include_dirs = ["//third_party/perfetto/src"],
+    packages = ["perfetto.protos"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/tools/profiler:__pkg__"],
+)
+
+fx_cc_library(
+    name = "sys",
+    srcs = [
+        "sys/unwinder_wrapper.cc",
+        "sys/unwinder_wrapper.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//src/lib/unwinder",
+        "//zircon/system/public",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    alwayslink = True,
+)

@@ -193,6 +193,7 @@ impl crate::inode::Inode {
 
 impl InlineDentry {
     pub fn try_from_bytes(rest: &[u8]) -> Result<Self, Error> {
+        ensure!(rest.len() >= 4, "Invalid inline dentry (insufficient remaining space)");
         ensure!(rest.len() % 4 == 0, "Bad alignment in inode inline_dentry");
         // inline data skips 4 additional bytes.
         let rest = &rest[4..];

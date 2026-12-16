@@ -145,6 +145,9 @@ DEFINE_OPTION("kernel.lockup-detector.heartbeat-age-threshold-ms", uint64_t,
 DEFINE_OPTION("kernel.lockup-detector.heartbeat-period-ms", uint64_t,
               lockup_detector_heartbeat_period_ms, {1000})
 
+DEFINE_OPTION("kernel.lockup-detector.scheduler-dump-timeout-ms", uint64_t,
+              lockup_detector_scheduler_dump_timeout_ms, {10})
+
 DEFINE_OPTION("kernel.memory-limit-dbg", bool, memory_limit_dbg, {true})
 
 DEFINE_OPTION("kernel.memory-limit-mb", uint64_t, memory_limit_mb, {0})
@@ -235,6 +238,10 @@ DEFINE_OPTION("kernel.portobserver.reserve-pages", uint64_t, port_observer_reser
 DEFINE_OPTION("kernel.portpacket.reserve-pages", uint64_t, port_packet_reserve_pages, {1})
 
 DEFINE_OPTION("kernel.power.boot-boost", bool, power_boot_boost, {true})
+
+DEFINE_OPTION("kernel.power.cpu-idle", bool, power_cpu_idle, {false})
+
+DEFINE_OPTION("kernel.power.opp-down-hysteresis-us", uint64_t, power_opp_down_hysteresis_us, {500})
 
 DEFINE_OPTION("kernel.power.rppm", bool, power_rppm, {false})
 

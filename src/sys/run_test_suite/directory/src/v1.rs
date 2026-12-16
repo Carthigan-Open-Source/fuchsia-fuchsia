@@ -42,6 +42,10 @@ struct SerializableSuite<'a> {
     tags: Cow<'a, Vec<TestTag>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup_succeeded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    teardown_succeeded: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -96,6 +100,8 @@ fn make_serializable_suite<'a, 'b>(suite: &'a SuiteResult<'b>) -> SerializableSu
             .collect(),
         tags: Cow::Borrowed(&suite.tags),
         runner: suite.runner.as_deref().map(Cow::Borrowed),
+        setup_succeeded: suite.setup_succeeded,
+        teardown_succeeded: suite.teardown_succeeded,
     }
 }
 
@@ -148,6 +154,8 @@ fn from_serializable_suite(
             .collect(),
         tags: serializable.tags,
         runner: serializable.runner,
+        setup_succeeded: serializable.setup_succeeded,
+        teardown_succeeded: serializable.teardown_succeeded,
     }
 }
 

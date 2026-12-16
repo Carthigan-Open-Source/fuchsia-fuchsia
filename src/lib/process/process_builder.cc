@@ -202,9 +202,10 @@ zx_status_t ProcessBuilder::CloneNamespace() {
   }
   auto cleanup = fit::defer([flat]() { fdio_ns_free_flat_ns(flat); });
   std::vector<fuchsia_process::NameInfo> names;
+  names.reserve(flat->count);
   for (size_t i = 0; i < flat->count; ++i) {
-    names.emplace_back(flat->path[i],
-                       fidl::ClientEnd<fuchsia_io::Directory>(zx::channel(flat->handle[i])));
+    names.emplace_back(flat->path[i], fidl::ClientEnd<fuchsia_io::Directory>(zx::channel(
+                                          std::exchange(flat->handle[i], ZX_HANDLE_INVALID))));
   }
   if (auto res = launcher_->AddNames(std::move(names)); res.is_error()) {
     return res.error_value().status();

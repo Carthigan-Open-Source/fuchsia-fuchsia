@@ -339,6 +339,9 @@ class UsbAdbDevice : public fdf::DriverBase2,
 
   bool bulk_in_cancelled_ = false;
   bool bulk_out_cancelled_ = false;
+  bool bulk_in_endpoint_dead_ = false;
+  bool bulk_out_endpoint_dead_ = false;
+  bool pending_endpoint_disable_ = false;
   zx_status_t disable_endpoints_status_ = ZX_OK;
   uint32_t pending_disable_endpoints_ = 0;
   PostStopAction post_stop_action_ = PostStopAction::kNone;
@@ -378,10 +381,10 @@ class UsbAdbDevice : public fdf::DriverBase2,
   bool CancelAllCompleted() const { return bulk_in_cancelled_ && bulk_out_cancelled_; }
   bool DisableEndpointsCompleted() const { return pending_disable_endpoints_ == 0; }
   bool AllRequestsReturned() {
-    bool bulk_in_ready =
-        BulkInHandedOff() || bulk_in_ep_.RequestsFull() || !bulk_in_ep_.client().is_valid();
-    bool bulk_out_ready =
-        BulkOutHandedOff() || bulk_out_ep_.RequestsFull() || !bulk_out_ep_.client().is_valid();
+    bool bulk_in_ready = BulkInHandedOff() || bulk_in_endpoint_dead_ ||
+                         bulk_in_ep_.RequestsFull() || !bulk_in_ep_.client().is_valid();
+    bool bulk_out_ready = BulkOutHandedOff() || bulk_out_endpoint_dead_ ||
+                          bulk_out_ep_.RequestsFull() || !bulk_out_ep_.client().is_valid();
     return bulk_in_ready && bulk_out_ready;
   }
 

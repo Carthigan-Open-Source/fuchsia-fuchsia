@@ -22,18 +22,18 @@ pub type ProcessingRate = ffl::FastFixed<i64, 31>;
 pub type Utilization = ffl::FastFixed<i64, 31>;
 
 pub use energy_model::{
-    ActivePowerLevel, ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerState,
-    IdlePowerStateConfig, IdleStateFlags, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain,
-    PowerDomainConfig, PowerDomainSet, PowerLevelTransition, ProcessorPowerLevelTransition,
-    TransitionMatrix,
+    ActivePowerLevel, ActivePowerLevelConfig, DownscaleHysteresis, EnergyModel, IdlePowerModel,
+    IdlePowerState, IdlePowerStateConfig, IdleStateFlags, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+    PowerDomain, PowerDomainConfig, PowerDomainSet, PowerLevelTransition,
+    ProcessorPowerLevelTransition, TransitionMatrix,
 };
 #[cfg(not(feature = "userspace"))]
 pub use energy_model::{boot_boost_enabled, register_domains, set_rate_limits};
 pub use idle_governor::{
     IdleAttemptOutcome, IdleSelection, IdleWakeupPredictor, IdleWakeupResolution,
     MAX_IDLE_SELECTION_CANDIDATES, SelectedIdleStates, TimerStopSupport, compute_idle_energy_nj,
-    coordination_scope_mask, has_selectable_idle_state, resolve_idle_wakeup, select_idle_state,
-    shallow_idle_duration_ns,
+    coordination_scope_mask, has_selectable_idle_state_where, resolve_idle_wakeup,
+    select_idle_state_where, shallow_idle_duration_ns,
 };
 #[cfg(not(feature = "userspace"))]
 pub use pdev_power_level_controller::PDevPowerLevelController;

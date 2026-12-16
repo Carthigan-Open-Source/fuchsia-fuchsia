@@ -192,6 +192,10 @@ class DisplayEngine final : public display::DisplayEngineInterface {
   std::vector<std::unique_ptr<ImageInfo>> ResetSubmittedImagesAndDrainPendingRelease()
       __TA_EXCLUDES(image_mutex_);
 
+  // Notifies `aml-canvas` at most once that the display hardware is no longer
+  // scanning out the bootloader splash canvas (slot 0x40).
+  void ReleaseBootloaderCanvasOnce();
+
   // TODO(https://fxbug.dev/42082357): Currently, DisplayEngine has a multi-step
   // initialization procedure when the device manager binds the driver to the
   // device node. This makes the initialization stateful and hard to maintain
@@ -265,6 +269,7 @@ class DisplayEngine final : public display::DisplayEngineInterface {
 
   // Relaxed is safe because full_init_done_ only ever moves from false to true.
   std::atomic<bool> full_init_done_ = false;
+  std::atomic<bool> bootloader_canvas_released_ = false;
 
   // Emits engine events over the EngineListener interface.
   display::DisplayEngineEventsInterface& engine_events_ __TA_GUARDED(display_mutex_);

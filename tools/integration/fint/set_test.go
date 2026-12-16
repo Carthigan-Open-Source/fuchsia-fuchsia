@@ -598,6 +598,16 @@ func TestGenArgs(t *testing.T) {
 			},
 		},
 		{
+			name: "rust-bindgen",
+			contextSpec: &fintpb.Context{
+				RustBindgenDir: "/tmp/rust_bindgen",
+			},
+			staticSpec: &fintpb.Static{},
+			expectedArgs: []string{
+				`rust_bindgen_prefix="/tmp/rust_bindgen"`,
+			},
+		},
+		{
 			name: "test durations file",
 			staticSpec: &fintpb.Static{
 				TestDurationsFile:        "test_durations/foo.json",

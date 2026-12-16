@@ -16,6 +16,10 @@ use readers::{Reader, ReaderError, ReaderExt};
 
 pub mod format;
 pub mod mapper;
+pub use erofs_zmap::{
+    COMPACT_ENTRY_LOBITS, CompactEntry, CompactPack, CompactPackEntry, CompactPackLayout,
+    ErofsZmapSpec, LClusterEntry, LClusterHead, LClusterType, ResolveError, ZmapError, ZmapLayout,
+};
 pub use mapper::VolumeMapper;
 
 bitflags! {
@@ -47,10 +51,6 @@ bitflags! {
         const COMPACTED_2B = 0x0001;
     }
 }
-
-/// The bit width of the low value field in compact cluster index entries (clusterofs / delta0).
-/// This is fixed at 12 bits for supported block sizes (512B to 4KB).
-pub const COMPACT_ENTRY_LOBITS: u32 = 12;
 
 /// Errors that can occur while interacting with an EROFS image.
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -112,6 +112,8 @@ pub enum ParsingError {
     Overflow,
     #[error("Decompression failed: {}", _0)]
     DecompressionFailed(#[from] lz4::Error),
+    #[error("Zmap error: {}", _0)]
+    Zmap(#[source] ZmapError),
     #[error("Missing shared xattr area but inode has shared xattrs")]
     MissingSharedXattrArea,
     #[error("Xattr entry extends past the end of the inline xattr region")]
@@ -282,42 +284,64 @@ impl NodeInner {
             return Err(ParsingError::UnexpectedInodeDataLayout(self.format.data_layout));
         }
         let total_clusters = self.total_lclusters(block_size);
-        if cluster_index >= total_clusters {
-            return Err(ParsingError::LClusterOutOfBounds {
-                cluster_index,
-                total_lclusters: total_clusters,
-            });
-        }
-
         let table_offset = self.index_table_offset()?;
         let header =
             self.compression_header.as_ref().ok_or(ParsingError::MissingCompressionHeader)?;
         let is_compact_2b = header.advise.contains(CompressionAdvise::COMPACTED_2B);
+        Ok(erofs_zmap::compact_entry_pos(
+            table_offset,
+            is_compact_2b,
+            total_clusters,
+            cluster_index,
+        )?)
+    }
 
-        // Number of 4B entries needed to align to a 32-byte boundary (for 2B packs)
-        let initial_4b_count = ((32 - (table_offset % 32)) / 4) & 7;
-        let middle_2b_count = if is_compact_2b && initial_4b_count < total_clusters {
-            (total_clusters - initial_4b_count) & !15
-        } else {
-            0
+    /// Builds an [`ErofsZmapSpec`] describing this compressed node's zmap table within an EROFS
+    /// image starting at `image_offset`.
+    pub fn zmap_spec(
+        &self,
+        image_offset: u64,
+        block_size: u64,
+        zero_padding: bool,
+    ) -> Result<ErofsZmapSpec, ParsingError> {
+        let block_size_u32 = u32::try_from(block_size).map_err(|_| ParsingError::Overflow)?;
+        if !erofs_zmap::is_valid_block_size(block_size_u32) {
+            return Err(ZmapError::InvalidBlockSize(block_size_u32).into());
+        }
+        if self.size == 0 {
+            return Err(ZmapError::InvalidSpec("file_size must be non-zero").into());
+        }
+        let layout = match self.format.data_layout {
+            InodeDataLayout::CompressedFull => ZmapLayout::Full,
+            InodeDataLayout::CompressedCompact => {
+                let header = self
+                    .compression_header
+                    .as_ref()
+                    .ok_or(ParsingError::MissingCompressionHeader)?;
+                if header.advise.contains(CompressionAdvise::COMPACTED_2B) {
+                    ZmapLayout::Compact2B
+                } else {
+                    ZmapLayout::Compact4B
+                }
+            }
+            other => return Err(ParsingError::UnexpectedInodeDataLayout(other)),
         };
-
-        let (pack_pos, layout, entry_index) = if cluster_index < initial_4b_count {
-            let pack_idx = cluster_index / 2;
-            (table_offset + pack_idx * 8, CompactPackLayout::Pack4B, (cluster_index % 2) as usize)
-        } else if cluster_index < initial_4b_count + middle_2b_count {
-            let rel_lcn = cluster_index - initial_4b_count;
-            let base_2b_offset = table_offset + initial_4b_count * 4;
-            let pack_idx = rel_lcn / 16;
-            (base_2b_offset + pack_idx * 32, CompactPackLayout::Pack2B, (rel_lcn % 16) as usize)
-        } else {
-            let rel_lcn = cluster_index - initial_4b_count - middle_2b_count;
-            let base_trailing_offset = table_offset + initial_4b_count * 4 + middle_2b_count * 2;
-            let pack_idx = rel_lcn / 2;
-            (base_trailing_offset + pack_idx * 8, CompactPackLayout::Pack4B, (rel_lcn % 2) as usize)
-        };
-
-        Ok(CompactEntry { pack_offset_bytes: pack_pos, layout, entry_index })
+        let table_offset = self.index_table_offset()?;
+        let table_end = self.index_end_offset(block_size)?;
+        let zmap_offset = image_offset.checked_add(table_offset).ok_or(ParsingError::Overflow)?;
+        let zmap_length =
+            u32::try_from(table_end.checked_sub(table_offset).ok_or(ParsingError::Overflow)?)
+                .map_err(|_| ParsingError::Overflow)?;
+        zmap_offset.checked_add(u64::from(zmap_length)).ok_or(ParsingError::Overflow)?;
+        Ok(ErofsZmapSpec {
+            image_offset,
+            zmap_offset,
+            zmap_length,
+            file_size: self.size,
+            block_size: block_size_u32,
+            layout,
+            zero_padding,
+        })
     }
 
     /// Offset immediately following the logical cluster index table. For files with inline data,
@@ -889,77 +913,12 @@ impl ErofsFilesystem {
         node: &NodeInner,
         cluster_index: u64,
     ) -> Result<LClusterEntry, ErofsError> {
-        match node.format.data_layout {
-            InodeDataLayout::CompressedFull => {
-                let index_table_offset = node.index_table_offset()?;
-                let entry_offset = index_table_offset + cluster_index * 8;
-                LClusterEntry::read_full_entry(self.reader.as_ref(), entry_offset)
-            }
-            InodeDataLayout::CompressedCompact => {
-                self.read_compact_lcluster_entry(node, cluster_index)
-            }
-            _ => Err(ParsingError::UnexpectedInodeDataLayout(node.format.data_layout).into()),
-        }
-    }
-
-    fn read_compact_lcluster_entry(
-        &self,
-        node: &NodeInner,
-        cluster_index: u64,
-    ) -> Result<LClusterEntry, ErofsError> {
-        let pos = node.compact_entry_pos(self.block_size(), cluster_index)?;
-        let pack = CompactPack::read(self.reader.as_ref(), &pos)?;
-        let entry = pack.entry(pos.entry_index)?;
-
-        if entry.cluster_type() == LClusterType::NonHead {
-            let delta0 = if pos.entry_index + 1 != pos.entry_count() {
-                entry.delta0()
-            } else {
-                if pos.entry_index == 0 {
-                    return Err(ParsingError::CorruptedCompactClusterPack(
-                        "missing preceding entry for delta0 inference",
-                    )
-                    .into());
-                }
-                let prev_entry = pack.entry(pos.entry_index - 1)?;
-                if prev_entry.cluster_type() != LClusterType::NonHead {
-                    1
-                } else {
-                    prev_entry.delta0() + 1
-                }
-            };
-
-            Ok(LClusterEntry::NonHead { delta0 })
-        } else {
-            let base_pblk = pack.base_pblk()?;
-
-            let mut entry_i = pos.entry_index;
-            let mut nblk = 1u32;
-
-            while entry_i > 0 {
-                entry_i -= 1;
-                let prev_entry = pack.entry(entry_i)?;
-                if prev_entry.cluster_type() == LClusterType::NonHead {
-                    let step = prev_entry.delta0() as usize;
-                    if entry_i >= step {
-                        entry_i -= step;
-                        nblk += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    nblk += 1;
-                }
-            }
-
-            let extent_start_offset = entry.extent_start_offset();
-            let block_addr = if base_pblk == u32::MAX { 0 } else { base_pblk + nblk };
-            Ok(LClusterEntry::Head(LClusterHead {
-                cluster_type: entry.cluster_type(),
-                block_addr,
-                extent_start_offset,
-            }))
-        }
+        let spec = node.zmap_spec(
+            0,
+            self.block_size(),
+            self.feature_incompat.contains(FeatureIncompat::ZERO_PADDING),
+        )?;
+        Ok(spec.read_lcluster_entry(ZmapReaderAdapter(self.reader.as_ref()), cluster_index)?)
     }
 
     /// Resolves the HEAD logical cluster for the extent that contains the given logical cluster
@@ -1567,238 +1526,46 @@ impl InodeFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LClusterType {
-    Plain,
-    Head1,
-    NonHead,
-    Head2,
-}
+struct ZmapReaderAdapter<'a>(&'a dyn Reader);
 
-impl LClusterType {
-    pub fn is_head(&self) -> bool {
-        matches!(self, Self::Head1 | Self::Head2 | Self::Plain)
+impl erofs_zmap::ZmapReader for ZmapReaderAdapter<'_> {
+    type Error = ReaderError;
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(offset, buf)
     }
 }
 
-impl TryFrom<u16> for LClusterType {
-    type Error = ParsingError;
-
-    fn try_from(advise: u16) -> Result<Self, Self::Error> {
-        match advise & 3 {
-            0 => Ok(Self::Plain),
-            1 => Ok(Self::Head1),
-            2 => Ok(Self::NonHead),
-            3 => Ok(Self::Head2),
-            other => Err(ParsingError::InvalidLClusterType(other)),
+impl From<ZmapError> for ParsingError {
+    fn from(err: ZmapError) -> Self {
+        match err {
+            ZmapError::InvalidLClusterType(t) => Self::InvalidLClusterType(t),
+            ZmapError::ExpectedHeadLCluster(lcn) => Self::ExpectedHeadLCluster(lcn),
+            ZmapError::LClusterOutOfBounds { cluster_index, total_lclusters } => {
+                Self::LClusterOutOfBounds { cluster_index, total_lclusters }
+            }
+            ZmapError::InvalidLClusterDelta { cluster_index, delta0 } => {
+                Self::InvalidLClusterDelta { cluster_index, delta0 }
+            }
+            ZmapError::CorruptedCompactClusterPack(msg) => Self::CorruptedCompactClusterPack(msg),
+            ZmapError::CompactPackOutOfBounds { byte_offset, pack_size } => {
+                Self::CompactPackOutOfBounds { byte_offset, pack_size }
+            }
+            ZmapError::InvalidClusterOffset { offset, cluster_start } => {
+                Self::InvalidClusterOffset { offset, cluster_start }
+            }
+            ZmapError::Overflow => Self::Overflow,
+            other => Self::Zmap(other),
         }
     }
 }
 
-/// A head lcluster is one where the data for a particular extent starts. The logical data
-/// potentially starts at an unaligned address within this lcluster, described by
-/// [`extent_start_offset`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LClusterHead {
-    /// The type of this cluster. Will be Head1, Head2, or Plain for this struct.
-    pub cluster_type: LClusterType,
-    /// The physical block address where the data lives for the extent described by this set of
-    /// entries.
-    pub block_addr: u32,
-    /// The offset into this lcluster where the data it is describing actually starts. Anything
-    /// before this offset is actually from the previous extent, so when looking at these entries,
-    /// if the requested read offset is before this start offset, the read logic needs to walk back
-    /// one extent to find the relevant data.
-    pub extent_start_offset: u16,
-}
-
-impl LClusterHead {
-    pub fn is_plain(&self) -> bool {
-        self.cluster_type == LClusterType::Plain
-    }
-
-    pub fn logical_start(&self, cluster_index: u64, lcluster_size: u64) -> Option<u64> {
-        cluster_index.checked_mul(lcluster_size)?.checked_add(self.extent_start_offset as u64)
-    }
-}
-
-/// An entry describing a single logical cluster, which most often corresponds with a single
-/// logical, uncompressed block. These entries build a map for where to find the data in the
-/// compressed physical blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LClusterEntry {
-    /// A head cluster. See LClusterHead.
-    Head(LClusterHead),
-    /// A nonhead cluster. These are blocks of data contained within the extent described by the
-    /// most recent head lcluster.
-    NonHead {
-        /// The distance back to the most recent head lcluster.
-        delta0: u16,
-    },
-}
-
-impl LClusterEntry {
-    /// Parse a single lcluster entry. This is for the CompressedFull data layout, for the
-    /// CompressedCompact data layout, see [`read_compact_lcluster_entry`].
-    pub fn read_full_entry(reader: &dyn Reader, offset: u64) -> Result<Self, ErofsError> {
-        let raw: format::LClusterIndex = reader.read_object(offset)?;
-        let advise = raw.advisory_flags.get();
-        let cluster_type = LClusterType::try_from(advise)?;
-        let extent_start_offset = raw.extent_start_offset.get();
-
-        if cluster_type.is_head() {
-            let block_addr = u32::from_le_bytes(raw.data_union);
-            Ok(Self::Head(LClusterHead { cluster_type, block_addr, extent_start_offset }))
-        } else {
-            let delta0 = u16::from_le_bytes([raw.data_union[0], raw.data_union[1]]);
-            Ok(Self::NonHead { delta0 })
+impl From<ResolveError<ReaderError>> for ErofsError {
+    fn from(err: ResolveError<ReaderError>) -> Self {
+        match err {
+            ResolveError::Zmap(e) => Self::Parse(e.into()),
+            ResolveError::Read(e) => Self::ReadError(e),
         }
-    }
-}
-
-/// The layout and geometry of a compact logical cluster index pack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactPackLayout {
-    /// 8-byte pack: 2 entries (16 bits each) followed by 4-byte base_pblk. Used for 4B entries.
-    Pack4B,
-    /// 32-byte pack: 16 entries (14 bits each) followed by 4-byte base_pblk. Used for 2B entries.
-    Pack2B,
-}
-
-impl CompactPackLayout {
-    pub const fn pack_size(&self) -> u64 {
-        match self {
-            Self::Pack4B => 8,
-            Self::Pack2B => 32,
-        }
-    }
-
-    pub const fn entry_count(&self) -> usize {
-        match self {
-            Self::Pack4B => 2,
-            Self::Pack2B => 16,
-        }
-    }
-
-    pub const fn encode_bits(&self) -> usize {
-        match self {
-            Self::Pack4B => 16,
-            Self::Pack2B => 14,
-        }
-    }
-}
-
-/// Position and layout information for a compact logical cluster index entry on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompactEntry {
-    /// On-disk start offset of the pack containing this entry.
-    pub pack_offset_bytes: u64,
-    /// Layout of the pack (Pack4B or Pack2B).
-    pub layout: CompactPackLayout,
-    /// Index of this entry within the pack.
-    pub entry_index: usize,
-}
-
-impl CompactEntry {
-    pub fn pack_size(&self) -> u64 {
-        self.layout.pack_size()
-    }
-
-    pub fn entry_count(&self) -> usize {
-        self.layout.entry_count()
-    }
-
-    pub fn encode_bits(&self) -> usize {
-        self.layout.encode_bits()
-    }
-}
-
-/// An on-disk compact logical cluster index pack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompactPack {
-    layout: CompactPackLayout,
-    data: [u8; 32],
-}
-
-impl CompactPack {
-    pub fn read(reader: &dyn Reader, pos: &CompactEntry) -> Result<Self, ErofsError> {
-        let mut data = [0u8; 32];
-        let pack_size = pos.pack_size() as usize;
-        reader.read(pos.pack_offset_bytes, &mut data[..pack_size])?;
-        Ok(Self { layout: pos.layout, data })
-    }
-
-    pub fn from_bytes(layout: CompactPackLayout, buf: &[u8]) -> Result<Self, ParsingError> {
-        let min_size = layout.pack_size() as usize;
-        if buf.len() < min_size {
-            return Err(ParsingError::CompactPackOutOfBounds {
-                byte_offset: 0,
-                pack_size: buf.len(),
-            });
-        }
-        let mut data = [0u8; 32];
-        data[..min_size].copy_from_slice(&buf[..min_size]);
-        Ok(Self { layout, data })
-    }
-
-    pub fn base_pblk(&self) -> Result<u32, ParsingError> {
-        let size = self.layout.pack_size() as usize;
-        let bytes: [u8; 4] = self
-            .data
-            .get(size - 4..size)
-            .ok_or(ParsingError::CompactPackOutOfBounds { byte_offset: size - 4, pack_size: size })?
-            .try_into()
-            .map_err(|_| ParsingError::CompactPackOutOfBounds {
-                byte_offset: size - 4,
-                pack_size: size,
-            })?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    pub fn entry(&self, entry_index: usize) -> Result<CompactPackEntry, ParsingError> {
-        let pack_size = self.layout.pack_size() as usize;
-        let bit_offset = self.layout.encode_bits() * entry_index;
-        let byte_offset = bit_offset / 8;
-        let bit_shift = bit_offset & 7;
-        let bytes: [u8; 4] = self
-            .data
-            .get(byte_offset..byte_offset + 4)
-            .ok_or(ParsingError::CompactPackOutOfBounds { byte_offset, pack_size })?
-            .try_into()
-            .map_err(|_| ParsingError::CompactPackOutOfBounds { byte_offset, pack_size })?;
-        let v = u32::from_le_bytes(bytes) >> bit_shift;
-        let mask = (1u32 << COMPACT_ENTRY_LOBITS) - 1;
-        let data = (v & mask) as u16;
-        let type_raw = ((v >> COMPACT_ENTRY_LOBITS) & 3) as u16;
-        let cluster_type = LClusterType::try_from(type_raw)?;
-        Ok(CompactPackEntry { data, cluster_type })
-    }
-}
-
-/// An individual entry decoded from a compact logical cluster index pack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompactPackEntry {
-    /// The entry bytes store either the extent start offset, for HEAD type clusters, or the
-    /// distance back to the previous head for nonhead clusters.
-    data: u16,
-    /// The type of this cluster.
-    cluster_type: LClusterType,
-}
-
-impl CompactPackEntry {
-    pub fn cluster_type(&self) -> LClusterType {
-        self.cluster_type
-    }
-
-    /// For HEAD or PLAIN entries, interpret the data as the start offset of the extent within in
-    /// the logical cluster.
-    pub fn extent_start_offset(&self) -> u16 {
-        self.data
-    }
-
-    /// For NONHEAD entries, returns the raw delta0 distance value.
-    pub fn delta0(&self) -> u16 {
-        self.data
     }
 }
 
@@ -1939,6 +1706,14 @@ mod tests {
 
         // index_end_offset for 10 clusters (last cluster 9 is in pack 4168..4176)
         assert_eq!(node.index_end_offset(block_size).unwrap(), 4176);
+
+        // `zmap_spec` must reject `image_offset` values where `zmap_offset + zmap_length` wraps
+        // past `u64::MAX`, while accepting the exact `zmap_offset + zmap_length == u64::MAX`
+        // boundary.
+        assert_eq!(node.zmap_spec(u64::MAX - 4175, block_size, true), Err(ParsingError::Overflow));
+        let boundary_spec = node.zmap_spec(u64::MAX - 4176, block_size, true).unwrap();
+        assert_eq!(boundary_spec.zmap_offset, u64::MAX - 40);
+        assert_eq!(boundary_spec.zmap_length, 40);
 
         // Empty file with CompressedCompact layout
         let mut empty_compact_node = node.clone();

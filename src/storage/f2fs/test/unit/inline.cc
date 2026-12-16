@@ -333,6 +333,127 @@ TEST(InlineDataTest, DataExistFlag) {
   ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
 }
 
+// It makes a file that keeps |data| as inline data in the root directory, and unmounts f2fs. It
+// gives the block address of the inode and the size of the inline area. It gives the offset of the
+// inline area in the inode block too, when |out_inline_data_offset| is not null.
+void CreateInlineFileAndUnmount(F2fsTestEnv &env, std::string_view name, std::string_view data,
+                                block_t *out_inode_addr, size_t *out_max_inline_data,
+                                size_t *out_inline_data_offset = nullptr) {
+  TestFile file = env.root().CreateFile(name);
+  ASSERT_TRUE(file);
+  file->SetFlag(InodeInfoFlag::kInlineData);
+  file.AppendInline(data.data(), data.size());
+  ASSERT_EQ(file->GetSize(), data.size());
+  const ino_t ino = file->Ino();
+  *out_max_inline_data = file->MaxInlineData();
+  if (out_inline_data_offset) {
+    *out_inline_data_offset = file->InlineDataOffset();
+  }
+  file.Close();
+
+  env.fs().SyncFs();
+  NodeInfo node_info;
+  ASSERT_EQ(env.fs().GetNodeManager().GetNodeInfo(ino, node_info), ZX_OK);
+  *out_inode_addr = node_info.blk_addr;
+  env.Unmount();
+}
+
+TEST(InlineDataTest, SizeOverInlineArea) {
+  constexpr std::string_view kName = "inline";
+  constexpr std::string_view kData = "hello";
+  // An inode can keep inline data as long as its size is not bigger than the inline area.
+  for (const bool valid : {true, false}) {
+    F2fsTestEnv env({.fsck_on_exit = false});
+    block_t inode_addr = 0;
+    size_t max_inline_data = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        CreateInlineFileAndUnmount(env, kName, kData, &inode_addr, &max_inline_data));
+
+    BlockBuffer<Node> node;
+    ASSERT_EQ(env.device().Readblk(inode_addr, node.get()), ZX_OK);
+    ASSERT_TRUE(node->i.i_inline & kInlineData);
+    ASSERT_EQ(node->i.i_size, kData.size());
+    node->i.i_size = max_inline_data + (valid ? 0 : 1);
+    ASSERT_EQ(env.device().Writeblk(inode_addr, node.get()), ZX_OK);
+
+    ASSERT_EQ(env.Fsck() == ZX_OK, valid);
+    env.Mount();
+    fbl::RefPtr<fs::Vnode> vnode;
+    ASSERT_EQ(env.root()->Lookup(kName, &vnode), valid ? ZX_OK : ZX_ERR_IO_DATA_INTEGRITY);
+  }
+}
+
+TEST(InlineDataTest, SizeOverInlineAreaWithBlocks) {
+  constexpr std::string_view kName = "inline";
+  constexpr std::string_view kData = "hello";
+  F2fsTestEnv env({.fsck_on_exit = false});
+  block_t inode_addr = 0;
+  size_t max_inline_data = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      CreateInlineFileAndUnmount(env, kName, kData, &inode_addr, &max_inline_data));
+
+  // f2fs does not check the size of an inode that has a block besides the inode block.
+  BlockBuffer<Node> node;
+  ASSERT_EQ(env.device().Readblk(inode_addr, node.get()), ZX_OK);
+  ASSERT_EQ(node->i.i_blocks, 1U);
+  node->i.i_blocks = 2;
+  node->i.i_size = kBlockSize;
+  ASSERT_EQ(env.device().Writeblk(inode_addr, node.get()), ZX_OK);
+
+  env.Mount();
+  TestFile file = env.root().OpenFile(kName);
+  ASSERT_TRUE(file);
+  ASSERT_TRUE(file->TestFlag(InodeInfoFlag::kInlineData));
+  ASSERT_EQ(file->GetSize(), kBlockSize);
+
+  // It reads the inline data from the inline area only.
+  uint8_t expected[kBlockSize] = {};
+  std::memcpy(expected, kData.data(), kData.size());
+  uint8_t buffer[kBlockSize];
+  file.ReadAt(buffer, sizeof(buffer), 0);
+  ASSERT_FALSE(file->TestFlag(InodeInfoFlag::kInlineData));
+  ASSERT_EQ(std::memcmp(buffer, expected, sizeof(buffer)), 0);
+}
+
+TEST(InlineDataTest, TruncateWithSizeOverInlineArea) {
+  constexpr std::string_view kName = "inline";
+  constexpr std::string_view kData = "hello";
+  // The inode block has the bytes of the first size from the inline area, and it does not have
+  // those of the second size.
+  for (const bool in_block : {true, false}) {
+    F2fsTestEnv env({.fsck_on_exit = false});
+    block_t inode_addr = 0;
+    size_t max_inline_data = 0;
+    size_t inline_data_offset = 0;
+    ASSERT_NO_FATAL_FAILURE(CreateInlineFileAndUnmount(env, kName, kData, &inode_addr,
+                                                       &max_inline_data, &inline_data_offset));
+
+    // f2fs does not check the size of an inode that has a block besides the inode block.
+    BlockBuffer<Node> node;
+    ASSERT_EQ(env.device().Readblk(inode_addr, node.get()), ZX_OK);
+    node->i.i_blocks = 2;
+    node->i.i_size = in_block ? kBlockSize - inline_data_offset : kBlockSize;
+    ASSERT_EQ(env.device().Writeblk(inode_addr, node.get()), ZX_OK);
+
+    env.Mount();
+    TestFile file = env.root().OpenFile(kName);
+    ASSERT_TRUE(file);
+    ASSERT_TRUE(file->TestFlag(InodeInfoFlag::kInlineData));
+    ASSERT_GT(file->GetSize(), max_inline_data);
+
+    // It zeroes the inline data, and no bytes after the inline area.
+    ASSERT_EQ(file->Truncate(0), ZX_OK);
+    LockedPage ipage;
+    ASSERT_EQ(env.fs().GetNodeManager().GetNodePage(file->Ino(), &ipage), ZX_OK);
+    const uint8_t zero[kData.size()] = {};
+    ASSERT_EQ(std::memcmp(ipage->GetAddress<uint8_t>() + inline_data_offset, zero, sizeof(zero)),
+              0);
+    const NodeFooter &footer = ipage->GetAddress<Node>()->footer;
+    ASSERT_EQ(footer.ino, file->Ino());
+    ASSERT_EQ(footer.nid, file->Ino());
+  }
+}
+
 TEST(InlineXattrTest, InlineXattr) {
   // Enable inline xattr option
   F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kInlineXattr, 1));

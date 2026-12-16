@@ -9,7 +9,6 @@
 #include <lib/magma/util/dlog.h>
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma/util/utils.h>
-#include <lib/magma_client/test_util/inflight_list.h>
 #include <lib/magma_client/test_util/magma_map_cpu.h>
 #include <lib/magma_client/test_util/test_device_helper.h>
 #include <lib/zx/channel.h>
@@ -80,19 +79,30 @@ class TestConnection : public magma::TestDeviceBase {
     // Increment gpu address for next iteration
     gpu_addr_ += (1 + extra_page_count_) * kPageSize;
 
+    magma_semaphore_t signal_semaphore;
+    magma_semaphore_id_t signal_semaphore_id;
+    ASSERT_EQ(MAGMA_STATUS_OK, magma_connection_create_semaphore(connection_, &signal_semaphore,
+                                                                 &signal_semaphore_id));
+
     magma_command_descriptor descriptor;
     magma_exec_command_buffer command_buffer;
     magma_exec_resource exec_resource;
     EXPECT_TRUE(InitCommand(&descriptor, &command_buffer, &exec_resource, batch_buffer_id,
                             buffer_size, flags));
+    descriptor.signal_semaphore_count = 1;
+    descriptor.semaphore_ids = &signal_semaphore_id;
     EXPECT_EQ(MAGMA_STATUS_OK,
               magma_connection_execute_command(connection_, context_id_, &descriptor));
 
-    magma::InflightList list;
+    magma_poll_item_t item = {
+        .semaphore = signal_semaphore,
+        .type = MAGMA_POLL_TYPE_SEMAPHORE,
+        .condition = MAGMA_POLL_CONDITION_SIGNALED,
+    };
 
     switch (how) {
       case NORMAL:
-        EXPECT_TRUE(list.WaitForCompletion(connection_, kOneSecondInNs));
+        EXPECT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, kOneSecondInNs));
         EXPECT_EQ(MAGMA_STATUS_OK, magma_connection_flush(connection_));
         EXPECT_EQ(kValue, reinterpret_cast<uint32_t*>(vaddr)[buffer_size / 4 - 1]);
         break;
@@ -107,7 +117,7 @@ class TestConnection : public magma::TestDeviceBase {
           }
         }
         EXPECT_EQ(MAGMA_STATUS_CONTEXT_KILLED, magma_connection_flush(connection_));
-        EXPECT_TRUE(list.WaitForCompletion(connection_, kOneSecondInNs));
+        EXPECT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, kOneSecondInNs));
         EXPECT_EQ(0xdeadbeef, reinterpret_cast<uint32_t*>(vaddr)[buffer_size / 4 - 1]);
         break;
       }
@@ -121,11 +131,13 @@ class TestConnection : public magma::TestDeviceBase {
           }
         }
         EXPECT_EQ(MAGMA_STATUS_CONTEXT_KILLED, magma_connection_flush(connection_));
-        EXPECT_TRUE(list.WaitForCompletion(connection_, kOneSecondInNs));
+        EXPECT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, kOneSecondInNs));
         EXPECT_EQ(kValue, reinterpret_cast<uint32_t*>(vaddr)[buffer_size / 4 - 1]);
         break;
       }
     }
+
+    magma_connection_release_semaphore(connection_, signal_semaphore);
 
     EXPECT_TRUE(magma::UnmapCpuHelper(vaddr, buffer_size));
 

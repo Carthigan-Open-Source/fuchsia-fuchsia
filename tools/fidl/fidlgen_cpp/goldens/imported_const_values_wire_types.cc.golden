@@ -36,4 +36,40 @@ static_assert(std::is_standard_layout_v<::test_importedconstvalues::wire::MyStru
 static_assert(offsetof(::test_importedconstvalues::wire::MyStruct, __reserved) == 0);
 static_assert(sizeof(::test_importedconstvalues::wire::MyStruct) == ::fidl::TypeTraits<::test_importedconstvalues::wire::MyStruct>::kPrimarySize);
 
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_importedconstvalues::wire::MyConstBounds, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_importedconstvalues::wire::MyConstBounds* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (kIsMemcpyCompatible) {
+    memcpy(position.As<void>(), value, sizeof(::test_importedconstvalues::wire::MyConstBounds));
+  } else {
+    internal::WireZeroPadding<uint64_t>(encoder, position + 0);
+    internal::WireCodingTraits<::fidl::Array<uint8_t, 3>, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(encoder, &value->arr, position + 0, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false, 3>, IsRecursive>::Encode(encoder, &value->vec, position + 8, recursion_depth);
+    internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<false, 3>, IsRecursive>::Encode(encoder, &value->str, position + 24, recursion_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_importedconstvalues::wire::MyConstBounds, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (!Base::are_members_memcpy_compatible) {
+    internal::WireCodingTraits<::fidl::Array<uint8_t, 3>, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + 0, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false, 3>, IsRecursive>::Decode(
+        decoder, position + 8, recursion_depth);
+    internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<false, 3>, IsRecursive>::Decode(
+        decoder, position + 24, recursion_depth);
+  }
+  internal::WireCheckPadding<uint64_t>(decoder, position + 0, 0xffffffffff000000);
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_importedconstvalues::wire::MyConstBounds, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_importedconstvalues::wire::MyConstBounds, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_importedconstvalues::wire::MyConstBounds>);
+static_assert(offsetof(::test_importedconstvalues::wire::MyConstBounds, arr) == 0);
+static_assert(offsetof(::test_importedconstvalues::wire::MyConstBounds, vec) == 8);
+static_assert(offsetof(::test_importedconstvalues::wire::MyConstBounds, str) == 24);
+static_assert(sizeof(::test_importedconstvalues::wire::MyConstBounds) == ::fidl::TypeTraits<::test_importedconstvalues::wire::MyConstBounds>::kPrimarySize);
+
 #pragma clang diagnostic pop

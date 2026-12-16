@@ -6,10 +6,12 @@
 
 #include <lib/elfldltl/machine.h>
 #include <lib/elfldltl/vmo.h>
+#include <lib/fdio/limits.h>
 #include <lib/ld/abi.h>
 #include <lib/zx/job.h>
 #include <zircon/processargs.h>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace ld::testing {
@@ -109,21 +111,24 @@ zx::channel LdLoadZirconProcessTestsBase::Start(bool custom_bootstrap) {
     procargs_.PackBootstrap();
   }
   if (custom_bootstrap) {
-    EXPECT_THAT(procargs_deferred_, ::testing::IsEmpty());
+    EXPECT_THAT(TakeRedirectFds(), ::testing::IsEmpty());
   } else {
+    auto redirect_fds = TakeRedirectFds();
     // The log fd must be consumed here so as not to keep the TestPipeReader
     // alive from the other end after the process dies or otherwise drops it.
     EXPECT_TRUE(process_log_fd_);
+    if (fbl::unique_fd log_fd = std::exchange(process_log_fd_, {})) {
+      redirect_fds.try_emplace(STDERR_FILENO, std::move(log_fd));
+    }
     procargs_  //
         .AddProcess(process().borrow())
         .AddThread(thread().borrow())
         .AddAllocationVmar(root_vmar().borrow())
         .AddStackVmo(std::move(stack_vmo))
-        .AddFd(STDERR_FILENO, std::move(process_log_fd_))
         .SetArgs(argv())
         .SetEnv(envp());
-    for (auto& f : std::exchange(procargs_deferred_, {})) {
-      std::move(f)(procargs_);
+    for (auto& [target_fd, fd] : redirect_fds) {
+      procargs_.AddFd(target_fd, std::move(fd));
     }
     procargs_.PackBootstrap();
   }
@@ -188,6 +193,9 @@ std::pair<int64_t, zx::channel> LdLoadZirconProcessTestsBase::RunWithCustomBoots
 }
 
 LdLoadZirconProcessTestsBase::~LdLoadZirconProcessTestsBase() {
+  if (!::testing::Test::HasFailure() && !::testing::Test::IsSkipped()) {
+    EXPECT_THAT(redirect_fds_, ::testing::IsEmpty());
+  }
   if (process_) {
     EXPECT_EQ(process_.kill(), ZX_OK);
   }
@@ -215,12 +223,10 @@ void LdLoadZirconProcessTestsBase::CheckVmar() {
 }
 
 void LdLoadZirconProcessTestsBase::RedirectFd(int target_number, fbl::unique_fd transfer_fd) {
-  // This is for the second message, not the first.  So defer doing the work
-  // until that message is being packed.
-  procargs_deferred_.emplace_back(
-      [target_number, fd = std::move(transfer_fd)](TestProcessArgs& procargs) mutable {
-        procargs.AddFd(target_number, std::move(fd));
-      });
+  ASSERT_GE(target_number, 0);
+  ASSERT_LT(target_number, FDIO_MAX_FD);
+  ASSERT_TRUE(transfer_fd);
+  redirect_fds_[target_number] = std::move(transfer_fd);
 }
 
 }  // namespace ld::testing

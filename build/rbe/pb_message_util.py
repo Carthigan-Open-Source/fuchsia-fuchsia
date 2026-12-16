@@ -11,12 +11,16 @@ This works on any proto Message subtype.
 from collections.abc import Sequence
 from typing import Any
 
-from google.protobuf import (
+# Not from @com_google_protobuf//:protobuf_python, which has no well-known
+# types such as timestamp_pb2 and would need typing fixes here.
+from google.protobuf import (  # pyrefly: ignore[missing-import]
     descriptor,
     json_format,
     message,
     timestamp_pb2,
 )
+
+# pyrefly: ignore[missing-import]
 from google.protobuf.internal import containers
 
 

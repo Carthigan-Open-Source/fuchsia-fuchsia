@@ -19,33 +19,21 @@
 
 namespace f2fs {
 
-uint8_t *Dir::InlineDentryBitmap(Page *page) {
-  Inode &inode = page->GetAddress<Node>()->i;
-  return reinterpret_cast<uint8_t *>(
-      &inode.i_addr[GetExtraSize() / sizeof(uint32_t) + kInlineStartOffset]);
-}
+namespace {
 
-uint64_t Dir::InlineDentryBitmapSize() const {
-  return CheckedDivRoundUp<uint64_t>(MaxInlineDentry(), kBitsPerByte);
-}
+// The parts of the inline area of an inode page for inline dentries.
+struct InlineDentries {
+  InlineDentries(const InodeLayout &layout, Page &inode_page)
+      : bitmap(layout.InlineDentryBitmap(inode_page.GetAddress<Node>()->i)),
+        entries(layout.InlineDentries(inode_page.GetAddress<Node>()->i)),
+        names(layout.InlineDentryNames(inode_page.GetAddress<Node>()->i)) {}
 
-DirEntry *Dir::InlineDentryArray(Page *page, VnodeF2fs &vnode) {
-  uint8_t *base = InlineDentryBitmap(page);
-  size_t reserved = safemath::checked_cast<uint32_t>(
-      (vnode.MaxInlineData() -
-       safemath::CheckMul(vnode.MaxInlineDentry(), (kSizeOfDirEntry + kDentrySlotLen)))
-          .ValueOrDie());
+  std::span<uint8_t> bitmap;
+  std::span<DirEntry> entries;
+  std::span<uint8_t[kDentrySlotLen]> names;
+};
 
-  return reinterpret_cast<DirEntry *>(base + reserved);
-}
-
-char (*Dir::InlineDentryFilenameArray(Page *page, VnodeF2fs &vnode)) [kDentrySlotLen] {
-  uint8_t *base = InlineDentryBitmap(page);
-  size_t reserved = safemath::checked_cast<uint32_t>(
-      (vnode.MaxInlineData() - safemath::CheckMul(vnode.MaxInlineDentry(), kDentrySlotLen))
-          .ValueOrDie());
-  return reinterpret_cast<char (*)[kDentrySlotLen]>(base + reserved);
-}
+}  // namespace
 
 zx::result<DentryInfo> Dir::FindInInlineDir(std::string_view name, fbl::RefPtr<Page> *res_page) {
   LockedPage ipage;
@@ -60,18 +48,17 @@ zx::result<DentryInfo> Dir::FindInInlineDir(std::string_view name, fbl::RefPtr<P
   ZX_DEBUG_ASSERT(bits.is_ok());
   DentryInfo ret = {kNullIno, kCachedInlineDirEntryPageIndex, 0};
   res_page->reset();
+  const InlineDentries inline_dentries(GetInodeLayout(), *ipage);
   for (size_t bit_pos = 0; (bit_pos = bits->FindNextBit(bit_pos)) < MaxInlineDentry();) {
-    const DirEntry &de = InlineDentryArray(ipage.get(), *this)[bit_pos];
-    std::optional<DentryView> dentry = ReadDentry(
-        de,
-        std::as_bytes(std::span(InlineDentryFilenameArray(ipage.get(), *this), MaxInlineDentry())),
-        bit_pos);
+    const DirEntry &de = inline_dentries.entries[bit_pos];
+    std::optional<DentryView> dentry =
+        ReadDentry(de, std::as_bytes(inline_dentries.names), bit_pos);
     if (!dentry) {
       FX_LOGS(WARNING) << "ino[" << Ino() << "] dentry[" << bit_pos
-                       << "] has an invalid name length [" << LeToCpu(de.name_len) << "]";
+                       << "] has an invalid name length [" << de.name_len << "]";
       break;
     }
-    nid_t ino = LeToCpu(de.ino);
+    nid_t ino = de.ino;
     if (!*res_page) {
       if (EarlyMatchName(name, namehash, de) && dentry->name == name) {
         ret = {ino, kCachedInlineDirEntryPageIndex, bit_pos};
@@ -104,18 +91,19 @@ zx_status_t Dir::MakeEmptyInlineDir(ino_t parent_ino) {
   if (zx_status_t err = fs()->GetNodeManager().GetNodePage(Ino(), &ipage); err != ZX_OK)
     return err;
 
-  DirEntry *de = &InlineDentryArray(&(*ipage), *this)[0];
-  de->name_len = CpuToLe(static_cast<uint16_t>(1));
+  const InlineDentries inline_dentries(GetInodeLayout(), *ipage);
+  DirEntry *de = inline_dentries.entries.data();
+  de->name_len = static_cast<uint16_t>(1);
   de->hash_code = 0;
-  de->ino = CpuToLe(Ino());
-  std::memcpy(InlineDentryFilenameArray(&(*ipage), *this)[0], ".", 1);
+  de->ino = Ino();
+  std::memcpy(inline_dentries.names[0], ".", 1);
   SetDirEntryType(*de, *this);
 
-  de = &InlineDentryArray(&(*ipage), *this)[1];
+  de = &inline_dentries.entries[1];
   de->hash_code = 0;
-  de->name_len = CpuToLe(static_cast<uint16_t>(2));
-  de->ino = CpuToLe(parent_ino);
-  std::memcpy(InlineDentryFilenameArray(&(*ipage), *this)[1], "..", 2);
+  de->name_len = static_cast<uint16_t>(2);
+  de->ino = parent_ino;
+  std::memcpy(inline_dentries.names[1], "..", 2);
   SetDirEntryType(*de, *this);
 
   auto bits = GetBitmap(ipage.CopyRefPtr());
@@ -181,12 +169,13 @@ zx_status_t Dir::ConvertInlineDir() {
   DentryBlock *dentry_blk = data_page->GetAddress<DentryBlock>();
 
   // copy data from inline dentry block to new dentry block
-  std::memcpy(dentry_blk->dentry_bitmap, InlineDentryBitmap(&ipage), InlineDentryBitmapSize());
-  std::memcpy(dentry_blk->dentry, InlineDentryArray(&ipage, *this),
-              sizeof(DirEntry) * MaxInlineDentry());
-  std::memcpy(
-      dentry_blk->filename, InlineDentryFilenameArray(&ipage, *this),
-      safemath::CheckMul(safemath::checked_cast<size_t>(MaxInlineDentry()), kNameLen).ValueOrDie());
+  const InlineDentries inline_dentries(GetInodeLayout(), ipage);
+  std::memcpy(dentry_blk->dentry_bitmap, inline_dentries.bitmap.data(),
+              inline_dentries.bitmap.size_bytes());
+  std::memcpy(dentry_blk->dentry, inline_dentries.entries.data(),
+              inline_dentries.entries.size_bytes());
+  std::memcpy(dentry_blk->filename, inline_dentries.names.data(),
+              inline_dentries.names.size_bytes());
 
   data_page.SetDirty();
   // clear inline dir and flag after data writeback
@@ -230,12 +219,12 @@ zx::result<bool> Dir::AddInlineEntry(std::string_view name, VnodeF2fs *vnode) {
         return zx::error(err);
       }
 
-      DirEntry &de = InlineDentryArray(ipage.get(), *this)[bit_pos];
+      const InlineDentries inline_dentries(GetInodeLayout(), *ipage);
+      DirEntry &de = inline_dentries.entries[bit_pos];
       de.hash_code = name_hash;
-      de.name_len = static_cast<uint16_t>(CpuToLe(name.length()));
-      std::memcpy(InlineDentryFilenameArray(ipage.get(), *this)[bit_pos], name.data(),
-                  name.length());
-      de.ino = CpuToLe(vnode->Ino());
+      de.name_len = static_cast<uint16_t>(name.length());
+      std::memcpy(inline_dentries.names[bit_pos], name.data(), name.length());
+      de.ino = vnode->Ino();
       SetDirEntryType(de, *vnode);
       for (int i = 0; i < slots; ++i) {
         bits->Set(bit_pos + i);
@@ -264,15 +253,13 @@ void Dir::DeleteInlineEntry(std::string_view name, const DentryInfo &info, fbl::
   lock_page.WaitOnWriteback();
 
   ZX_DEBUG_ASSERT(info.page_index == kCachedInlineDirEntryPageIndex);
-  DirEntry &dentry = InlineDentryArray(lock_page.get(), *this)[info.bit_pos];
+  const InlineDentries inline_dentries(GetInodeLayout(), *lock_page);
+  DirEntry &dentry = inline_dentries.entries[info.bit_pos];
   std::optional<DentryView> removed =
-      ReadDentry(dentry,
-                 std::as_bytes(std::span(InlineDentryFilenameArray(lock_page.get(), *this),
-                                         MaxInlineDentry())),
-                 info.bit_pos);
+      ReadDentry(dentry, std::as_bytes(inline_dentries.names), info.bit_pos);
   if (!removed) {
     FX_LOGS(WARNING) << "ino[" << Ino() << "] dentry[" << info.bit_pos
-                     << "] has an invalid name length [" << LeToCpu(dentry.name_len) << "]";
+                     << "] has an invalid name length [" << dentry.name_len << "]";
   }
   auto bits = GetBitmap(lock_page.CopyRefPtr());
   ZX_DEBUG_ASSERT(bits.is_ok());
@@ -341,20 +328,19 @@ zx_status_t Dir::ReadInlineDir(fs::VdirCookie *cookie, void *dirents, size_t len
   size_t bit_pos = *pos_cookie % MaxInlineDentry();
   auto bits = GetBitmap(ipage.CopyRefPtr());
   ZX_DEBUG_ASSERT(bits.is_ok());
+  const InlineDentries inline_dentries(GetInodeLayout(), *ipage);
 
   while (bit_pos < MaxInlineDentry()) {
     if (bit_pos = bits->FindNextBit(bit_pos); bit_pos >= MaxInlineDentry()) {
       break;
     }
 
-    DirEntry *de = &InlineDentryArray(ipage.get(), *this)[bit_pos];
-    std::optional<DentryView> dentry = ReadDentry(
-        *de,
-        std::as_bytes(std::span(InlineDentryFilenameArray(ipage.get(), *this), MaxInlineDentry())),
-        bit_pos);
+    DirEntry *de = &inline_dentries.entries[bit_pos];
+    std::optional<DentryView> dentry =
+        ReadDentry(*de, std::as_bytes(inline_dentries.names), bit_pos);
     if (!dentry) {
       FX_LOGS(WARNING) << "ino[" << Ino() << "] dentry[" << bit_pos
-                       << "] has an invalid name length [" << LeToCpu(de->name_len) << "]";
+                       << "] has an invalid name length [" << de->name_len << "]";
       *pos_cookie = bit_pos;
       *out_actual = df.BytesFilled();
       return ZX_ERR_IO_DATA_INTEGRITY;
@@ -364,7 +350,7 @@ zx_status_t Dir::ReadInlineDir(fs::VdirCookie *cookie, void *dirents, size_t len
       d_type = fuchsia_io::DirentType{types[de->file_type]};
 
     if (de->ino && dentry->name != "..") {
-      if (!df.Next(dentry->name, d_type, LeToCpu(de->ino))) {
+      if (!df.Next(dentry->name, d_type, de->ino)) {
         *pos_cookie = bit_pos;
 
         *out_actual = df.BytesFilled();
@@ -412,7 +398,9 @@ zx_status_t File::ConvertInlineData() {
 
   if (TestFlag(InodeInfoFlag::kDataExist)) {
     page.WaitOnWriteback();
-    page->Write(ipage.GetAddress<uint8_t>() + InlineDataOffset(), 0, GetSize());
+    // An inode that has blocks can have a size bigger than the inline area.
+    page->Write(ipage.GetAddress<uint8_t>() + InlineDataOffset(), 0,
+                std::min(GetSize(), MaxInlineData()));
     page.SetDirty();
 
     (*dnode_page).WaitOnWriteback();
@@ -434,10 +422,11 @@ zx_status_t File::TruncateInline(size_t len) {
 
   inline_page.WaitOnWriteback();
 
-  size_t size = GetSize();
-  size_t size_diff = (len > size) ? (len - size) : (size - len);
-  size_t offset = InlineDataOffset() + ((len > size) ? size : len);
-  inline_page.Zero(offset, offset + size_diff);
+  // An inode that has blocks can have a size bigger than the inline area.
+  const size_t size = GetSize();
+  const size_t start = std::min({len, size, MaxInlineData()});
+  const size_t end = std::min(std::max(len, size), MaxInlineData());
+  inline_page.Zero(InlineDataOffset() + start, InlineDataOffset() + end);
 
   if (len == 0) {
     ClearFlag(InodeInfoFlag::kDataExist);

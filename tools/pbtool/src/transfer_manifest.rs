@@ -261,6 +261,7 @@ mod tests {
                 timestamp_private_key_path: Some(pb_path.join("keys/timestamp.json")),
                 ota_manifest_signature_path: None,
                 ota_manifest_path: None,
+                delivery_blobs_size: None,
             }],
             update_package_hash: None,
             virtual_devices_path: Some(vd_manifest_path),

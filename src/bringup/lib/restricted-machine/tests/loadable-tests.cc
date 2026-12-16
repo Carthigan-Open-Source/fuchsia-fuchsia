@@ -29,9 +29,6 @@ class LoadableTests : public zxtest::TestWithParam<restricted_machine::MachineTy
       case restricted_machine::MachineType::kX86_64:
         // The thread vmar upper limit is normally 0x7fffffffffff.
         return 0x7ffffff00000ULL;
-      case restricted_machine::MachineType::kArm:
-        // This is high for 32-bit.
-        return 0x00000000ffff0000ULL;
       case restricted_machine::MachineType::kAarch64:
         // The thread vmar upper limit is normally 0xffffff000000.
         return 0xfffff0000000ULL;
@@ -310,10 +307,6 @@ TEST_P(LoadableTests, SymbolicRelocationWithSyscallContinuation) {
     case restricted_machine::MachineType::kX86_64:
       static constexpr uint64_t kLinuxX64WriteNr = 1;
       EXPECT_EQ(kLinuxX64WriteNr, machine.registers()->syscall_number());
-      break;
-    case restricted_machine::MachineType::kArm:
-      static constexpr uint64_t kLinuxArmWriteNr = 4;
-      EXPECT_EQ(kLinuxArmWriteNr, machine.registers()->syscall_number());
       break;
     case restricted_machine::MachineType::kAarch64:
     case restricted_machine::MachineType::kRiscv64:

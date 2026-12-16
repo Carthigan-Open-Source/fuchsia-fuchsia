@@ -66,4 +66,5 @@ fx_component(
 fx_package(
     name = "ktrace_provider",
     components = [":component"],
+    visibility = ["//src/performance/ktrace_provider/tests:__pkg__"],
 )

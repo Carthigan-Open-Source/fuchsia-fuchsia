@@ -53,6 +53,7 @@ rustc_library("packet") {
     "//src/bringup/bin/netsvc/test/integration:*",
     "//src/connectivity/*",
     "//src/developer/ffx/lib/mdns_discovery:*",
+    "//src/developer/ffx/tools/tether:*",
     "//src/lib/mdns/rust:*",
     "//src/lib/network/*",
   ]

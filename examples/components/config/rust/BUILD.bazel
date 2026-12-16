@@ -23,9 +23,6 @@ rustc_binary(
     # [START_EXCLUDE]
     srcs = ["src/main.rs"],
     binary_name = "config_example_rust",
-    # Both binary_name and crate_name map to GN output_name in bazel2gn;
-    # skip crate_name so BUILD.gn does not get duplicate output_name.
-    # @bazel2gn:skip
     crate_name = "config_example_rust",
     # [END_EXCLUDE]
     edition = "2024",

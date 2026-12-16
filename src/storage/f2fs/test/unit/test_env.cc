@@ -46,6 +46,10 @@ F2fsTestEnv::F2fsTestEnv(std::unique_ptr<BcacheMapper> device, TestEnvOptions op
 }
 
 F2fsTestEnv::~F2fsTestEnv() {
+  // It removes the hook that a test may leave, so that the device works for the below.
+  if (is_mounted() || bc_) {
+    SetDeviceHook(nullptr);
+  }
   if (is_mounted()) {
     Unmount();
   }
@@ -199,6 +203,20 @@ TestDir TestDir::OpenDir(std::string_view name) const {
   return TestDir(fbl::RefPtr<Dir>::Downcast(OpenChild(*get(), name, true)));
 }
 
+void F2fsTestEnv::SetDeviceHook(BcacheMapper &device, DeviceHook hook) {
+  auto fake_device = [](Bcache *bcache) {
+    return static_cast<block_client::FakeBlockDevice *>(bcache->GetDevice());
+  };
+  device.ForEachBcache([&](Bcache *bcache) { fake_device(bcache)->Pause(); });
+  device.ForEachBcache([&](Bcache *bcache) { fake_device(bcache)->set_hook(hook); });
+  device.ForEachBcache([&](Bcache *bcache) { fake_device(bcache)->Resume(); });
+}
+
+void F2fsTestEnv::SetDeviceHook(DeviceHook hook) {
+  ZX_ASSERT(is_mounted() || bc_);
+  SetDeviceHook(is_mounted() ? fs_->GetBc() : *bc_, std::move(hook));
+}
+
 TestFile F2fsTestEnv::CreateFileWithoutParent() TA_NO_THREAD_SAFETY_ANALYSIS {
   zx::result nid = fs().GetNodeManager().AllocNid();
   EXPECT_TRUE(nid.is_ok()) << nid.status_string();
@@ -348,10 +366,10 @@ void TestDir::CheckChildrenInBlock(uint64_t bidx, std::unordered_set<std::string
   size_t bit_pos = 0;
   while ((bit_pos = dentry_bitmap.FindNextBit(bit_pos)) < kNrDentryInBlock) {
     DirEntry *de = &dentry_blk->dentry[bit_pos];
-    uint32_t slots = (LeToCpu(de->name_len) + kNameLen - 1) / kNameLen;
+    uint32_t slots = (de->name_len + kNameLen - 1) / kNameLen;
 
     std::string_view dir_entry_name(reinterpret_cast<char *>(dentry_blk->filename[bit_pos]),
-                                    LeToCpu(de->name_len));
+                                    de->name_len);
     auto iter = children.begin();
     for (; iter != children.end(); ++iter) {
       if (dir_entry_name == *iter) {

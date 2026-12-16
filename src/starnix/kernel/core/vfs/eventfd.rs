@@ -147,6 +147,10 @@ impl FileOps for EventFdFileObject {
         })
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

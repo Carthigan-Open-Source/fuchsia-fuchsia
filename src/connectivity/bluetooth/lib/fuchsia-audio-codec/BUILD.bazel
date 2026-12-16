@@ -2,12 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/571945302): Migrate the unit tests, which remain in
-# BUILD.gn.
 rustc_library(
     name = "fuchsia-audio-codec",
     srcs = [
@@ -37,4 +48,73 @@ rustc_library(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+rustc_test(
+    name = "fuchsia-audio-codec_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":fuchsia-audio-codec",
+    # Sets the GN `output_name` to match `program.binary` in
+    # `meta/fuchsia-audio-codec-lib-test.cml`.
+    crate_name = "fuchsia_audio_codec_lib_test",
+    proc_macro_deps = ["//src/lib/testing/fixture"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/media/stream_processors/test:stream_processor_test_lib",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+        "//third_party/rust_crates/vendor:byteorder",
+        "//third_party/rust_crates/vendor:futures-test",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:sha2",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fuchsia-audio-codec_test_packaged_bin",
+    testonly = True,
+    binary = ":fuchsia-audio-codec_test",
+    binary_name = "fuchsia_audio_codec_lib_test",
+)
+
+resource(
+    name = "test-data",
+    srcs = ["//src/media/stream_processors/test:audio_decoder_test/test_data/s16le44100mono.sbc"],
+    outputs = ["data/{{source_file_part}}"],
+)
+
+fx_component_manifest(
+    name = "fuchsia-audio-codec-test-component_manifest",
+    testonly = True,
+    component_name = "fuchsia-audio-codec-test-component",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/media/codec/factory:meta/include_codecfactory.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/fuchsia-audio-codec-lib-test.cml",
+    restricted_features = ["allow_non_hermetic_packages"],
+)
+
+fx_test_component(
+    name = "fuchsia-audio-codec-test-component",
+    compiled_manifest = ":fuchsia-audio-codec-test-component_manifest",
+    test_type = "system",
+    deps = [":fuchsia-audio-codec_test_packaged_bin"],
+)
+
+fx_package(
+    name = "fuchsia-audio-codec-tests-package",
+    package_name = "fuchsia-audio-codec-tests",
+    resources = [":test-data"],
+    test_components = [":fuchsia-audio-codec-test-component"],
+)
+
+fx_test(
+    name = "fuchsia-audio-codec-tests",
+    package = ":fuchsia-audio-codec-tests-package",
 )

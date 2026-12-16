@@ -5,6 +5,11 @@
 """Defines a WORKSPACE rule for loading a version of the Fuchsia IDK."""
 
 load(
+    "//fuchsia/workspace:check_bazel_version.bzl",
+    "MIN_BAZEL_VERSION",
+    "assert_bazel_version",
+)
+load(
     "//fuchsia/workspace:register_fuchsia_sdk_toolchain.bzl",
     "fuchsia_toolchain_decl",
 )
@@ -169,6 +174,7 @@ def _get_starlark_runtime_for(ctx, copy_content_strategy):
     )
 
 def _fuchsia_sdk_repository_impl(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     if _LOCAL_FUCHSIA_SDK_DIRECTORY in ctx.os.environ:
         copy_content_strategy = "copy"
         _instantiate_local_env(ctx)
@@ -279,6 +285,7 @@ Loads a particular version of the Fuchsia IDK.
 )
 
 def _fuchsia_sdk_repository_ext(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     local_paths = None
     local_idk_version_file = None
     buildifier = None

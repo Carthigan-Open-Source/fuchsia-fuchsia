@@ -115,14 +115,14 @@ file generates a warning:
 Markdown file fragments can be included in another markdown file using either
 block include syntax:
 
-```text
-<<relative-path-to/_file.md>>
-```
+<pre>
+&lt;&lt;relative-path-to/_file.md&gt;&gt;
+</pre>
 
 Or using the Jekyll/Jinja-style include syntax:
 
 ```jinja
-{% include "relative-path-to/_file.md" %}
+{% verbatim %}{% include "relative-path-to/_file.md" %}{% endverbatim %}
 ```
 
 The path must be relative to the current `.md` source file, or relative to the
@@ -133,7 +133,7 @@ avoid it). Absolute paths cannot be used.
 **Limitations**:
 The tool uses a simple regular expression to extract paths from Jinja includes.
 It only matches static string literals ending in `.md`
-(e.g. `{% include "path/to/_file.md" %}`).
+(e.g. `{% verbatim %}{% include "path/to/_file.md" %}{% endverbatim %}`).
 
 It does not support variables, dynamic path concatenation, or standard Jinja
 syntax modifiers like `ignore missing`. If these features are used,

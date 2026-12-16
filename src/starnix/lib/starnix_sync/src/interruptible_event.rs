@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::stack_cleaner::{StackCleanGuard, StackCleaner};
 use crate::{InterruptibleEventRequeueOwnerLock, LockDepMutex};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -59,10 +60,9 @@ pub struct InterruptibleEvent {
     ///
     /// Keeping an `Arc<zx::Thread>` reference here (rather than only passing the handle once to
     /// `zx_futex_requeue`) is required for three reasons:
-    ///  1. When `block_until` wakes at the intermediate `clean_deadline` to call `clean_stack()`,
-    ///     Zircon's `FutexWait` (`ResetOwnerIfNoWaiters`) clears `requeue_target`'s kernel owner
-    ///     before returning `ZX_ERR_TIMED_OUT`; re-waiting on `requeue_target` must pass the owner
-    ///     handle again to preserve PI for the rest of the wait.
+    ///  1. When `block_until` wakes for a stack-clean sweep to call `clean_stack()`, `zx_futex_wake`
+    ///     clears `requeue_target`'s kernel owner; re-waiting on `requeue_target` must pass the
+    ///     owner handle again to preserve PI for the rest of the wait.
     ///  2. If `assign_new_owner` is called after `begin_wait_requeueable` but before the waiting
     ///     thread enters `zx_futex_wait` in the kernel (or if a spurious wakeup occurs),
     ///     `zx_futex_requeue` moves 0 kernel waiters, and a subsequent
@@ -149,17 +149,17 @@ impl<'a> EventWaitGuard<'a> {
         new_owner: Option<&zx::Thread>,
         deadline: zx::MonotonicInstant,
     ) -> Result<(), WakeReason> {
-        self.event.block_until_with_clean_delay(new_owner, deadline, crate::STACK_CLEAN_DELAY)
+        self.event.block_until_with_cleaner(new_owner, deadline, StackCleaner::global())
     }
 
     #[cfg(test)]
-    fn block_until_with_clean_delay(
+    pub(crate) fn block_until_with_cleaner(
         self,
         new_owner: Option<&zx::Thread>,
         deadline: zx::MonotonicInstant,
-        clean_delay: zx::MonotonicDuration,
+        cleaner: &StackCleaner,
     ) -> Result<(), WakeReason> {
-        self.event.block_until_with_clean_delay(new_owner, deadline, clean_delay)
+        self.event.block_until_with_cleaner(new_owner, deadline, cleaner)
     }
 }
 
@@ -351,17 +351,39 @@ impl InterruptibleEvent {
         self.futex.store(READY, Ordering::Release);
     }
 
-    fn block_until_with_clean_delay(
+    fn block_until_with_cleaner(
         &self,
         new_owner: Option<&zx::Thread>,
         deadline: zx::MonotonicInstant,
-        clean_delay: zx::MonotonicDuration,
+        cleaner: &StackCleaner,
+    ) -> Result<(), WakeReason> {
+        let loaded = self.load_state();
+        match loaded.state {
+            NOTIFIED => return Ok(()),
+            INTERRUPTED => return Err(WakeReason::Interrupted),
+            WAITING | WAITING_REQUEUEABLE => {}
+            READY if loaded.is_requeued => {}
+            other => panic!("Unexpected event state: {other}"),
+        }
+        if deadline <= zx::MonotonicInstant::ZERO {
+            return self.block_until_loop(new_owner, deadline, loaded, None);
+        }
+        cleaner.with_interruptible_event(self, |clean_guard| {
+            self.block_until_loop(new_owner, deadline, loaded, Some(clean_guard))
+        })
+    }
+
+    fn block_until_loop<'a>(
+        &'a self,
+        new_owner: Option<&zx::Thread>,
+        deadline: zx::MonotonicInstant,
+        mut loaded: LoadedState<'a>,
+        clean_guard: Option<&StackCleanGuard<'_>>,
     ) -> Result<(), WakeReason> {
         // We need to loop around the call to zx_futex_wait because we can receive spurious
-        // wakeups. Clean the stack once if the wait remains blocked for `clean_delay`.
-        let mut clean_deadline = crate::initial_clean_deadline(deadline, clean_delay);
+        // wakeups or stack-clean wakes from the low-frequency sweeper.
         loop {
-            let LoadedState { futex: target_futex, state, is_requeued } = self.load_state();
+            let LoadedState { futex: target_futex, state, is_requeued } = loaded;
             let expected_state = match state {
                 WAITING | WAITING_REQUEUEABLE => state,
                 // If `assign_new_owner()` set `futex = REQUEUED` before `requeue_target` was
@@ -373,23 +395,52 @@ impl InterruptibleEvent {
                 other => panic!("Unexpected event state: {other}"),
             };
 
+            if let Some(guard) = clean_guard
+                && guard.take_clean_requested(Ordering::Relaxed)
+            {
+                starnix_stack::clean_stack();
+                loaded = self.load_state();
+                continue;
+            }
+
             let requeued_owner = if is_requeued { self.requeue_owner.lock().clone() } else { None };
             let effective_owner = if is_requeued { requeued_owner.as_deref() } else { new_owner };
 
-            match target_futex.wait(expected_state, effective_owner, clean_deadline) {
+            match target_futex.wait(expected_state, effective_owner, deadline) {
                 // The deadline expired while we were sleeping.
-                Err(zx::Status::TIMED_OUT) => {
-                    if clean_deadline < deadline {
-                        starnix_stack::clean_stack();
-                        clean_deadline = deadline;
-                    } else {
-                        return Err(WakeReason::DeadlineExpired);
-                    }
-                }
-                // The value changed before we went to sleep, or we woke up; the next iteration
-                // re-loads the active futex and state via `load_state()`.
+                Err(zx::Status::TIMED_OUT) => return Err(WakeReason::DeadlineExpired),
+                // The value changed before we went to sleep, or we woke up (possibly due to a
+                // stack-clean sweep or a spurious wakeup); the next iteration re-loads the active
+                // futex and state via `load_state()`.
                 Err(zx::Status::BAD_STATE) | Ok(()) => {}
                 Err(e) => panic!("Unexpected error from zx_futex_wait: {e}"),
+            }
+            loaded = self.load_state();
+        }
+    }
+
+    /// Wakes a thread blocked in [`EventWaitGuard::block_until`] so it can call
+    /// `starnix_stack::clean_stack()` without altering the event's wait state.
+    pub(crate) fn wake_for_stack_clean(&self) {
+        loop {
+            let LoadedState { futex, state, is_requeued } = self.load_state();
+            match state {
+                WAITING | WAITING_REQUEUEABLE => {
+                    futex.wake_all();
+                    // If `assign_new_owner()` concurrently transitioned `self.futex` to `REQUEUED`
+                    // and moved the waiter onto `self.requeue_target` before `wake_all()`, loop
+                    // once more to wake `self.requeue_target`.
+                    if !is_requeued && self.futex.load(Ordering::Acquire) == REQUEUED {
+                        continue;
+                    }
+                    return;
+                }
+                // If `assign_new_owner()` is mid-transition (`REQUEUED` with `requeue_target ==
+                // READY`), return without yielding so we do not hold `SWEEPER_BUSY` (which could
+                // stall an exiting waiter before `reset()` boosts the assigner). `CLEAN_REQUESTED`
+                // stays set and `CLEANED` stays unset, so the next epoch retries.
+                READY | NOTIFIED | INTERRUPTED => return,
+                other => panic!("Unexpected event state: {other}"),
             }
         }
     }
@@ -454,6 +505,7 @@ impl InterruptibleEvent {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::stack_cleaner::TestStackCleaner;
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -667,44 +719,81 @@ mod test {
         blocked_thread.join().unwrap();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_wait_clean_stack_then_notify() {
+        let cleaner = Arc::new(TestStackCleaner::new_manual());
         let event = InterruptibleEvent::new();
         let guard = event.begin_wait();
+        let waiter_thread = TestStackCleaner::current_thread_handle();
 
         let other_event = Arc::clone(&event);
+        let sweeper_cleaner = Arc::clone(&cleaner);
         let thread = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            other_event.notify();
+            scopeguard::defer! {
+                other_event.notify();
+            }
+            sweeper_cleaner.wait_for_blocked_threads(1);
+            TestStackCleaner::wait_for_thread_blocked(&waiter_thread, zx::ThreadBlockType::Futex);
+            assert!(sweeper_cleaner.advance_epoch_and_sweep());
+            assert_eq!(sweeper_cleaner.wake_count(), 0);
+            assert!(sweeper_cleaner.advance_epoch_and_sweep());
+            assert_eq!(sweeper_cleaner.wake_count(), 1);
+            sweeper_cleaner.wait_for_clean_count(1);
+            assert!(!sweeper_cleaner.advance_epoch_and_sweep());
+            assert_eq!(sweeper_cleaner.wake_count(), 1);
         });
 
         guard
-            .block_until_with_clean_delay(
-                None,
-                zx::MonotonicInstant::INFINITE,
-                zx::MonotonicDuration::from_millis(10),
-            )
+            .block_until_with_cleaner(None, zx::MonotonicInstant::INFINITE, cleaner.cleaner())
             .expect("failed to be notified after clean_stack");
         thread.join().expect("failed to join thread");
+        assert_eq!(cleaner.clean_count(), 1);
     }
 
-    #[test]
-    fn test_wait_clean_stack_then_timeout() {
+    #[fuchsia::test]
+    fn test_wait_clean_stack_then_interrupt() {
+        let cleaner = Arc::new(TestStackCleaner::new_manual());
         let event = InterruptibleEvent::new();
         let guard = event.begin_wait();
-        let deadline = zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(30));
+        let waiter_thread = TestStackCleaner::current_thread_handle();
 
-        let result = guard.block_until_with_clean_delay(
-            None,
-            deadline,
-            zx::MonotonicDuration::from_millis(10),
-        );
-        assert_eq!(result, Err(WakeReason::DeadlineExpired));
-        assert!(zx::MonotonicInstant::get() >= deadline);
+        let other_event = Arc::clone(&event);
+        let sweeper_cleaner = Arc::clone(&cleaner);
+        let thread = std::thread::spawn(move || {
+            scopeguard::defer! {
+                other_event.interrupt();
+            }
+            sweeper_cleaner.wait_for_blocked_threads(1);
+            TestStackCleaner::wait_for_thread_blocked(&waiter_thread, zx::ThreadBlockType::Futex);
+            sweeper_cleaner.advance_epoch_and_sweep();
+            sweeper_cleaner.advance_epoch_and_sweep();
+            sweeper_cleaner.wait_for_clean_count(1);
+        });
+
+        let result =
+            guard.block_until_with_cleaner(None, zx::MonotonicInstant::INFINITE, cleaner.cleaner());
+        assert_eq!(result, Err(WakeReason::Interrupted));
+        thread.join().expect("failed to join thread");
+        assert_eq!(cleaner.clean_count(), 1);
     }
 
-    #[test]
-    fn futex_requeue_owner_is_preserved_across_clean_stack() {
+    #[fuchsia::test]
+    fn test_wait_clean_stack_then_timeout() {
+        TestStackCleaner::assert_clean_stack_then_timeout(
+            zx::ThreadBlockType::Futex,
+            |deadline, cleaner| {
+                let event = InterruptibleEvent::new();
+                let guard = event.begin_wait();
+                assert_eq!(
+                    guard.block_until_with_cleaner(None, deadline, cleaner),
+                    Err(WakeReason::DeadlineExpired)
+                );
+            },
+        );
+    }
+
+    fn assert_requeue_owner_preserved_across_clean_stack(assign_while_blocked: bool) {
+        let cleaner = Arc::new(TestStackCleaner::new_manual());
         let event = InterruptibleEvent::new();
 
         let (root_thread_handle, root_thread_koid) = fuchsia_runtime::with_thread_self(|thread| {
@@ -715,47 +804,199 @@ mod test {
         });
 
         let event_for_blocked_thread = Arc::clone(&event);
+        let cleaner_for_blocked_thread = Arc::clone(&cleaner);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
         let blocked_thread = std::thread::spawn(move || {
-            let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
-                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
-            });
+            let thread_handle = TestStackCleaner::current_thread_handle();
             let guard = event_for_blocked_thread.begin_wait_requeueable();
             ready_tx.send(thread_handle).unwrap();
-            go_rx.recv().unwrap();
+            if !assign_while_blocked {
+                go_rx.recv().unwrap();
+            }
             guard
-                .block_until_with_clean_delay(
+                .block_until_with_cleaner(
                     None,
                     zx::MonotonicInstant::INFINITE,
-                    zx::MonotonicDuration::from_millis(25),
+                    cleaner_for_blocked_thread.cleaner(),
                 )
                 .unwrap();
         });
+        scopeguard::defer! {
+            event.notify();
+        }
 
-        // Assign PI ownership after `begin_wait_requeueable()` before `blocked_thread` enters
-        // `block_until_with_clean_delay`, so the 25ms `clean_deadline` cannot expire before
-        // `assign_new_owner` runs even on a loaded bot.
         let blocked_thread_handle = ready_rx.recv().unwrap();
-        event.assign_new_owner(&root_thread_handle).unwrap();
-        go_tx.send(()).unwrap();
+        if assign_while_blocked {
+            cleaner.wait_for_blocked_threads(1);
+            TestStackCleaner::wait_for_thread_blocked(
+                &blocked_thread_handle,
+                zx::ThreadBlockType::Futex,
+            );
+            event.assign_new_owner(&root_thread_handle).unwrap();
+        } else {
+            event.assign_new_owner(&root_thread_handle).unwrap();
+            go_tx.send(()).unwrap();
+        }
 
         while event.get_owner() != Some(root_thread_koid) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        cleaner.wait_for_blocked_threads(1);
+        TestStackCleaner::wait_for_thread_blocked(
+            &blocked_thread_handle,
+            zx::ThreadBlockType::Futex,
+        );
 
-        // Sleep past the 25ms clean_deadline so the blocked thread wakes, calls `clean_stack()`,
-        // and re-waits on `requeue_target`.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        while blocked_thread_handle.info().unwrap().state
-            != zx::ThreadState::Blocked(zx::ThreadBlockType::Futex)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // Sweep across an epoch so the blocked thread wakes, calls `clean_stack()`, and re-waits
+        // on `requeue_target` with the preserved PI owner.
+        cleaner.advance_epoch_and_sweep();
+        assert_eq!(cleaner.wake_count(), 0);
+        cleaner.advance_epoch_and_sweep();
+        assert_eq!(cleaner.wake_count(), 1);
+        cleaner.wait_for_clean_count(1);
+
+        TestStackCleaner::wait_for_thread_blocked(
+            &blocked_thread_handle,
+            zx::ThreadBlockType::Futex,
+        );
+        assert_eq!(event.get_owner(), Some(root_thread_koid));
+
+        // Additional sweeps must not wake the already-clean waiter or disturb PI ownership.
+        assert!(!cleaner.advance_epoch_and_sweep());
+        assert_eq!(cleaner.wake_count(), 1);
         assert_eq!(event.get_owner(), Some(root_thread_koid));
 
         event.notify();
         blocked_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn futex_requeue_owner_is_preserved_across_clean_stack() {
+        assert_requeue_owner_preserved_across_clean_stack(false);
+    }
+
+    #[fuchsia::test]
+    fn futex_requeue_owner_assigned_while_blocked_is_preserved_across_clean_stack() {
+        assert_requeue_owner_preserved_across_clean_stack(true);
+    }
+
+    #[fuchsia::test]
+    fn futex_known_owner_is_preserved_across_clean_stack() {
+        let cleaner = Arc::new(TestStackCleaner::new_manual());
+        let event = InterruptibleEvent::new();
+
+        let (root_thread_handle, root_thread_koid) = fuchsia_runtime::with_thread_self(|thread| {
+            (
+                Arc::new(thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                thread.koid().unwrap(),
+            )
+        });
+
+        let event_for_blocked_thread = Arc::clone(&event);
+        let cleaner_for_blocked_thread = Arc::clone(&cleaner);
+        let owner_for_blocked_thread = Arc::clone(&root_thread_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let blocked_thread = std::thread::spawn(move || {
+            let thread_handle = TestStackCleaner::current_thread_handle();
+            tx.send(thread_handle).unwrap();
+            let guard = event_for_blocked_thread.begin_wait();
+            guard
+                .block_until_with_cleaner(
+                    Some(&owner_for_blocked_thread),
+                    zx::MonotonicInstant::INFINITE,
+                    cleaner_for_blocked_thread.cleaner(),
+                )
+                .unwrap();
+        });
+        scopeguard::defer! {
+            event.notify();
+        }
+
+        let blocked_thread_handle = rx.recv().unwrap();
+        while event.get_owner() != Some(root_thread_koid) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        cleaner.advance_epoch_and_sweep();
+        cleaner.advance_epoch_and_sweep();
+        cleaner.wait_for_clean_count(1);
+
+        TestStackCleaner::wait_for_thread_blocked(
+            &blocked_thread_handle,
+            zx::ThreadBlockType::Futex,
+        );
+        assert_eq!(event.get_owner(), Some(root_thread_koid));
+
+        event.notify();
+        blocked_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn test_concurrent_requeue_and_sweep_stress() {
+        let cleaner = Arc::new(TestStackCleaner::new_manual());
+        let root_thread_handle = fuchsia_runtime::with_thread_self(|thread| {
+            Arc::new(thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+        });
+        let done = Arc::new(AtomicBool::new(false));
+        let sweeper = {
+            let cleaner = Arc::clone(&cleaner);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    cleaner.advance_epoch_and_sweep();
+                }
+            })
+        };
+        scopeguard::defer! {
+            done.store(true, Ordering::Relaxed);
+        }
+
+        for _ in 0..100 {
+            let event = InterruptibleEvent::new();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let event_waiter = Arc::clone(&event);
+            let cleaner_waiter = Arc::clone(&cleaner);
+            let event_assign = Arc::clone(&event);
+            let event_waker = Arc::clone(&event);
+            let barrier_assign = Arc::clone(&barrier);
+            let barrier_waker = Arc::clone(&barrier);
+            let owner = Arc::clone(&root_thread_handle);
+
+            let waiter = std::thread::spawn(move || {
+                let guard = event_waiter.begin_wait_requeueable();
+                guard
+                    .block_until_with_cleaner(
+                        None,
+                        zx::MonotonicInstant::INFINITE,
+                        cleaner_waiter.cleaner(),
+                    )
+                    .unwrap();
+            });
+
+            while event.futex.load(Ordering::Relaxed) != WAITING_REQUEUEABLE {
+                std::thread::yield_now();
+            }
+
+            let assigner = std::thread::spawn(move || {
+                barrier_assign.wait();
+                let _ = event_assign.assign_new_owner(&owner);
+            });
+            let waker = std::thread::spawn(move || {
+                barrier_waker.wait();
+                event_waker.notify();
+            });
+
+            assigner.join().unwrap();
+            waker.join().unwrap();
+            waiter.join().unwrap();
+            assert!(!event.is_waiting());
+            assert_eq!(event.get_owner(), None);
+        }
+
+        done.store(true, Ordering::Relaxed);
+        sweeper.join().unwrap();
     }
 
     #[test]
@@ -799,6 +1040,80 @@ mod test {
         let guard = event.begin_wait();
         event.notify();
         guard.block_until(None, zx::MonotonicInstant::INFINITE).unwrap();
+        assert!(!event.is_waiting());
+    }
+
+    #[fuchsia::test]
+    fn test_clean_stack_retries_after_mid_requeue_skip() {
+        let cleaner = Arc::new(TestStackCleaner::new_manual());
+        let event = InterruptibleEvent::new();
+        let (thread_tx, thread_rx) = std::sync::mpsc::channel();
+
+        let waiter = {
+            let cleaner = Arc::clone(&cleaner);
+            let event = Arc::clone(&event);
+            std::thread::spawn(move || {
+                thread_tx.send(TestStackCleaner::current_thread_handle()).unwrap();
+                let guard = event.begin_wait_requeueable();
+                guard
+                    .block_until_with_cleaner(
+                        None,
+                        zx::MonotonicInstant::INFINITE,
+                        cleaner.cleaner(),
+                    )
+                    .unwrap();
+            })
+        };
+        scopeguard::defer! {
+            if event.futex.load(Ordering::Acquire) == REQUEUED {
+                let _ = event.requeue_target.compare_exchange(
+                    READY,
+                    WAITING,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+            event.notify();
+        }
+
+        let waiter_thread = thread_rx.recv().unwrap();
+        cleaner.wait_for_blocked_threads(1);
+        TestStackCleaner::wait_for_thread_blocked(&waiter_thread, zx::ThreadBlockType::Futex);
+
+        // Simulate the mid-transition window in `assign_new_owner`: `futex` is `REQUEUED` and the
+        // waiter has been requeued onto `requeue_target`, while `requeue_target` is still `READY`.
+        event.futex.store(REQUEUED, Ordering::Release);
+        event.futex.requeue(0, REQUEUED, &event.requeue_target, u32::MAX, None).unwrap();
+        assert_eq!(event.requeue_target.load(Ordering::Relaxed), READY);
+        assert!(event.is_waiting());
+
+        // First tick advances past the waiter's entry epoch without waking it.
+        assert!(cleaner.advance_epoch_and_sweep());
+        assert_eq!(cleaner.wake_count(), 0);
+
+        // Second tick attempts to wake during the mid-requeue window: `wake_for_stack_clean` skips
+        // without waking `requeue_target`, leaving `CLEAN_REQUESTED` set and `CLEANED` unset.
+        assert!(cleaner.advance_epoch_and_sweep());
+        assert_eq!(cleaner.wake_count(), 1);
+        assert_eq!(cleaner.slot_clean_flags(), (true, false));
+        assert_eq!(cleaner.clean_count(), 0);
+        assert_eq!(
+            waiter_thread.info().unwrap().state,
+            zx::ThreadState::Blocked(zx::ThreadBlockType::Futex)
+        );
+
+        // Finish the requeue transition; the next epoch retries and wakes the waiter to clean its
+        // stack.
+        event.requeue_target.store(WAITING, Ordering::Release);
+        assert!(cleaner.advance_epoch_and_sweep());
+        assert_eq!(cleaner.wake_count(), 2);
+        cleaner.wait_for_clean_count(1);
+        assert_eq!(cleaner.slot_clean_flags(), (false, true));
+        assert!(!cleaner.advance_epoch_and_sweep());
+        assert_eq!(cleaner.wake_count(), 2);
+
+        event.notify();
+        waiter.join().unwrap();
         assert!(!event.is_waiting());
     }
 

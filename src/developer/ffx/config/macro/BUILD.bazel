@@ -5,10 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 rustc_library(
     name = "config-macros",
@@ -20,4 +17,5 @@ rustc_library(
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     version = "0.1.0",
+    visibility = ["//src/developer/ffx/config:__pkg__"],
 )

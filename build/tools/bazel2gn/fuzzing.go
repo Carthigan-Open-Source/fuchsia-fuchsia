@@ -103,7 +103,10 @@ func unskippedListExpr(expr syntax.Expr, rule, attr string) (*syntax.ListExpr, e
 //
 // Like `fx_unittest_package()` and `fx_package()` with `test_components`, the
 // GN package name gets a `-gn` suffix so both copies can be published to the
-// same package repository during dual-build migration.
+// same package repository during dual-build migration. `package_target_name`
+// is set from the unsuffixed package name (`<package_name>_package`) so the
+// underlying `fuchsia_package()` target label continues to match
+// `//build/fuzzing/fuzzer_packages.gni`.
 func fuzzerPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
 	var cppComponents, rustComponents *syntax.ListExpr
@@ -196,7 +199,10 @@ func fuzzerPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		packageName = name
 	}
 
-	body := []string{fmt.Sprintf("package_name = %s", strconv.Quote(packageName+gnTestPackageNameSuffix))}
+	body := []string{
+		fmt.Sprintf("package_name = %s", strconv.Quote(packageName+gnTestPackageNameSuffix)),
+		fmt.Sprintf("package_target_name = %s", strconv.Quote(packageName+"_package")),
+	}
 
 	for _, fuzzerList := range []struct {
 		gnName string

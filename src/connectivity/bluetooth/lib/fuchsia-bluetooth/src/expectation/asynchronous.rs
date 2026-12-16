@@ -32,7 +32,7 @@ use fuchsia_async::{DurationExt, TimeoutExt};
 use fuchsia_sync::{MappedRwLockWriteGuard, RwLock, RwLockWriteGuard};
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use slab::Slab;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -68,6 +68,12 @@ impl<T: ExpectableState> ExpectationFuture<T> {
     }
 }
 
+impl<T: ExpectableState> Drop for ExpectationFuture<T> {
+    fn drop(&mut self) {
+        self.clear_waker();
+    }
+}
+
 impl<T: ExpectableState> std::marker::Unpin for ExpectationFuture<T> {}
 
 impl<T: ExpectableState> Future for ExpectationFuture<T> {
@@ -77,9 +83,18 @@ impl<T: ExpectableState> Future for ExpectationFuture<T> {
         self.clear_waker();
         let state = self.state.read();
         if self.expectation.satisfied(&state) {
+            return Poll::Ready(state);
+        }
+
+        self.store_task(cx);
+
+        // Re-check after registering the waker so a concurrent state update and notification
+        // between the initial read and `store_task` cannot lose the wakeup.
+        let state = self.state.read();
+        if self.expectation.satisfied(&state) {
+            self.clear_waker();
             Poll::Ready(state)
         } else {
-            self.store_task(cx);
             Poll::Pending
         }
     }
@@ -102,7 +117,7 @@ pub trait ExpectableState: Clone {
     fn store_task(&mut self, cx: &mut task::Context<'_>) -> usize;
 
     /// Remove a task from being tracked. Called by `ExpectationFuture` when
-    /// polled.
+    /// polled or dropped.
     fn remove_task(&mut self, key: usize);
 
     /// Notify all pending tasks that state has changed
@@ -158,7 +173,10 @@ pub struct ExpectableInner<S, A> {
     pub state: S,
 
     // Pending Tasks
-    tasks: Slab<task::Waker>,
+    tasks: HashMap<usize, task::Waker>,
+
+    // Monotonically increasing key for pending tasks so stale keys are never reused.
+    next_task_key: usize,
 
     // Auxillary shared data
     pub aux: A,
@@ -169,7 +187,7 @@ pub struct ExpectableInner<S, A> {
 pub type Expectable<S, A> = Arc<RwLock<ExpectableInner<S, A>>>;
 
 pub fn expectable<S, A>(state: S, aux: A) -> Expectable<S, A> {
-    Arc::new(RwLock::new(ExpectableInner { state, tasks: Slab::new(), aux }))
+    Arc::new(RwLock::new(ExpectableInner { state, tasks: HashMap::new(), next_task_key: 0, aux }))
 }
 
 impl<S: Clone + 'static, A> ExpectableState for Expectable<S, A> {
@@ -177,23 +195,25 @@ impl<S: Clone + 'static, A> ExpectableState for Expectable<S, A> {
 
     /// Register a task as needing waking when state changes
     fn store_task(&mut self, cx: &mut task::Context<'_>) -> usize {
-        self.write().tasks.insert(cx.waker().clone())
+        let mut harness = self.write();
+        let key = harness.next_task_key;
+        harness.next_task_key = key.checked_add(1).expect("task key overflow");
+        let _ = harness.tasks.insert(key, cx.waker().clone());
+        key
     }
 
     /// Remove a task from being tracked
     fn remove_task(&mut self, key: usize) {
-        let mut harness = self.write();
-        if harness.tasks.contains(key) {
-            drop(harness.tasks.remove(key));
-        }
+        let waker = self.write().tasks.remove(&key);
+        drop(waker);
     }
 
     /// Notify all pending tasks that state has changed
     fn notify_state_changed(&self) {
-        for task in &RwLock::read(self).tasks {
-            task.1.wake_by_ref();
+        let wakers: Vec<_> = self.write().tasks.drain().map(|(_, waker)| waker).collect();
+        for waker in wakers {
+            waker.wake();
         }
-        self.write().tasks.clear()
     }
 
     fn read(&self) -> Self::State {
@@ -219,5 +239,220 @@ impl<S, A> ExpectableExt<S, A> for Expectable<S, A> {
 
     fn write_state(&self) -> MappedRwLockWriteGuard<'_, S> {
         RwLockWriteGuard::map(self.write(), |harness| &mut harness.state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fuchsia_sync::Mutex;
+    use futures_test::task::new_count_waker;
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Clone)]
+    struct UpdateBeforeStoreTask {
+        inner: Expectable<u32, ()>,
+        next_state: Arc<Mutex<Option<u32>>>,
+    }
+
+    impl ExpectableState for UpdateBeforeStoreTask {
+        type State = u32;
+
+        fn store_task(&mut self, cx: &mut task::Context<'_>) -> usize {
+            if let Some(value) = self.next_state.lock().take() {
+                *self.inner.write_state() = value;
+                self.inner.notify_state_changed();
+            }
+            self.inner.store_task(cx)
+        }
+
+        fn remove_task(&mut self, key: usize) {
+            self.inner.remove_task(key);
+        }
+
+        fn notify_state_changed(&self) {
+            self.inner.notify_state_changed();
+        }
+
+        fn read(&self) -> Self::State {
+            self.inner.read()
+        }
+    }
+
+    #[fuchsia::test]
+    fn poll_rechecks_state_after_storing_waker() {
+        let inner = expectable(0u32, ());
+        let state = UpdateBeforeStoreTask {
+            inner: inner.clone(),
+            next_state: Arc::new(Mutex::new(Some(1))),
+        };
+        let mut future = ExpectationFuture::new(state, Predicate::equal(1));
+
+        let (waker, counter) = new_count_waker();
+        let mut context = Context::from_waker(&waker);
+
+        assert_eq!(Pin::new(&mut future).poll(&mut context), Poll::Ready(1));
+
+        // Completing on the re-check clears the stored waker instead of leaking it until drop.
+        inner.notify_state_changed();
+        assert_eq!(counter.get(), 0);
+    }
+
+    #[fuchsia::test]
+    fn concurrent_waiters_survive_reversed_poll_order() {
+        let state = expectable(0u32, ());
+        let mut first_future = ExpectationFuture::new(state.clone(), Predicate::equal(1));
+        let mut second_future = ExpectationFuture::new(state.clone(), Predicate::equal(2));
+
+        let (first_waker, first_counter) = new_count_waker();
+        let mut first_context = Context::from_waker(&first_waker);
+
+        let (second_waker, second_counter) = new_count_waker();
+        let mut second_context = Context::from_waker(&second_waker);
+
+        assert_eq!(Pin::new(&mut first_future).poll(&mut first_context), Poll::Pending);
+        assert_eq!(Pin::new(&mut second_future).poll(&mut second_context), Poll::Pending);
+
+        *state.write_state() = 1;
+        state.notify_state_changed();
+        assert_eq!(first_counter.get(), 1);
+        assert_eq!(second_counter.get(), 1);
+
+        // Poll `second_future` before `first_future` so `first_future` clears its stale key after
+        // `second_future` has re-registered.
+        assert_eq!(Pin::new(&mut second_future).poll(&mut second_context), Poll::Pending);
+        assert_eq!(Pin::new(&mut first_future).poll(&mut first_context), Poll::Ready(1));
+
+        *state.write_state() = 2;
+        state.notify_state_changed();
+        assert_eq!(first_counter.get(), 1);
+        assert_eq!(second_counter.get(), 2);
+        assert_eq!(Pin::new(&mut second_future).poll(&mut second_context), Poll::Ready(2));
+    }
+
+    #[fuchsia::test]
+    fn dropping_unsatisfied_future_removes_waker() {
+        let state = expectable(0u32, ());
+        let mut dropped_future = ExpectationFuture::new(state.clone(), Predicate::equal(1));
+        let mut active_future = ExpectationFuture::new(state.clone(), Predicate::equal(1));
+
+        let (dropped_waker, dropped_counter) = new_count_waker();
+        let mut dropped_context = Context::from_waker(&dropped_waker);
+
+        let (active_waker, active_counter) = new_count_waker();
+        let mut active_context = Context::from_waker(&active_waker);
+
+        assert_eq!(Pin::new(&mut dropped_future).poll(&mut dropped_context), Poll::Pending);
+        assert_eq!(Pin::new(&mut active_future).poll(&mut active_context), Poll::Pending);
+
+        drop(dropped_future);
+
+        *state.write_state() = 1;
+        state.notify_state_changed();
+        assert_eq!(dropped_counter.get(), 0);
+        assert_eq!(active_counter.get(), 1);
+        assert_eq!(Pin::new(&mut active_future).poll(&mut active_context), Poll::Ready(1));
+    }
+
+    #[fuchsia::test]
+    fn dropping_woken_future_after_other_waiter_reregisters_preserves_other_waker() {
+        let state = expectable(0u32, ());
+        let mut first_future = ExpectationFuture::new(state.clone(), Predicate::equal(1));
+        let mut second_future = ExpectationFuture::new(state.clone(), Predicate::equal(2));
+
+        let (first_waker, first_counter) = new_count_waker();
+        let mut first_context = Context::from_waker(&first_waker);
+
+        let (second_waker, second_counter) = new_count_waker();
+        let mut second_context = Context::from_waker(&second_waker);
+
+        assert_eq!(Pin::new(&mut first_future).poll(&mut first_context), Poll::Pending);
+        assert_eq!(Pin::new(&mut second_future).poll(&mut second_context), Poll::Pending);
+
+        *state.write_state() = 1;
+        state.notify_state_changed();
+        assert_eq!(first_counter.get(), 1);
+        assert_eq!(second_counter.get(), 1);
+
+        // `second_future` re-registers before `first_future` is dropped with its stale key.
+        assert_eq!(Pin::new(&mut second_future).poll(&mut second_context), Poll::Pending);
+        drop(first_future);
+
+        *state.write_state() = 2;
+        state.notify_state_changed();
+        assert_eq!(first_counter.get(), 1);
+        assert_eq!(second_counter.get(), 2);
+        assert_eq!(Pin::new(&mut second_future).poll(&mut second_context), Poll::Ready(2));
+    }
+
+    struct StateReadingWaker {
+        state: Expectable<u32, ()>,
+        observed_on_wake: Mutex<Vec<u32>>,
+    }
+
+    impl Wake for StateReadingWaker {
+        fn wake(self: Arc<Self>) {
+            assert!(
+                self.state.try_write().is_some(),
+                "notify_state_changed must release lock before waking"
+            );
+            self.observed_on_wake.lock().push(self.state.read());
+        }
+    }
+
+    #[fuchsia::test]
+    fn notify_state_changed_wakes_outside_lock() {
+        let state = expectable(0u32, ());
+        let mut future = ExpectationFuture::new(state.clone(), Predicate::equal(1));
+
+        let custom_waker = Arc::new(StateReadingWaker {
+            state: state.clone(),
+            observed_on_wake: Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(custom_waker.clone());
+        let mut context = Context::from_waker(&waker);
+
+        assert_eq!(Pin::new(&mut future).poll(&mut context), Poll::Pending);
+
+        *state.write_state() = 1;
+        state.notify_state_changed();
+        assert_eq!(*custom_waker.observed_on_wake.lock(), vec![1]);
+        assert_eq!(Pin::new(&mut future).poll(&mut context), Poll::Ready(1));
+    }
+
+    struct StateCheckingDropWaker {
+        state: Expectable<u32, ()>,
+        dropped_unlocked: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Wake for StateCheckingDropWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for StateCheckingDropWaker {
+        fn drop(&mut self) {
+            *self.dropped_unlocked.lock() = Some(self.state.try_write().is_some());
+        }
+    }
+
+    #[fuchsia::test]
+    fn remove_task_drops_waker_outside_lock() {
+        let state = expectable(0u32, ());
+        let mut future = ExpectationFuture::new(state.clone(), Predicate::equal(1));
+        let dropped_unlocked = Arc::new(Mutex::new(None));
+
+        let waker = Waker::from(Arc::new(StateCheckingDropWaker {
+            state: state.clone(),
+            dropped_unlocked: dropped_unlocked.clone(),
+        }));
+        let mut context = Context::from_waker(&waker);
+        assert_eq!(Pin::new(&mut future).poll(&mut context), Poll::Pending);
+
+        // Drop the local waker so `state`'s task map owns the last reference.
+        drop(waker);
+        assert_eq!(*dropped_unlocked.lock(), None);
+
+        drop(future);
+        assert_eq!(*dropped_unlocked.lock(), Some(true));
     }
 }

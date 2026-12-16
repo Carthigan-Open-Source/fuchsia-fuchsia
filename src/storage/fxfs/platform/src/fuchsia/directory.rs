@@ -7240,6 +7240,19 @@ mod tests {
         let (iterator_client, iterator_server) =
             create_proxy::<fio::ExtendedAttributeIteratorMarker>();
         dir.list_extended_attributes(iterator_server).expect("FIDL call failed");
+        drain_xattr_iterator(iterator_client).await
+    }
+
+    async fn list_symlink_xattrs(symlink: &fio::SymlinkProxy) -> Vec<Vec<u8>> {
+        let (iterator_client, iterator_server) =
+            create_proxy::<fio::ExtendedAttributeIteratorMarker>();
+        symlink.list_extended_attributes(iterator_server).expect("FIDL call failed");
+        drain_xattr_iterator(iterator_client).await
+    }
+
+    async fn drain_xattr_iterator(
+        iterator_client: fio::ExtendedAttributeIteratorProxy,
+    ) -> Vec<Vec<u8>> {
         let mut names = Vec::new();
         loop {
             let (chunk, last) = iterator_client
@@ -7919,6 +7932,314 @@ mod tests {
         fixture.fs().graveyard().flush().await;
         assert!(!object_exists_in_tree(&fixture, dir_id).await);
         assert_eq!(store.graveyard_count(), 0);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_unlink_open_symlink_defers_purge_and_preserves_xattrs() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let (symlink, server_end) = create_proxy::<fio::SymlinkMarker>();
+        root.create_symlink("sym", b"target", Some(server_end))
+            .await
+            .expect("FIDL call failed")
+            .expect("create_symlink failed");
+
+        let (_mutable, immutable) = symlink
+            .get_attributes(fio::NodeAttributesQuery::ID | fio::NodeAttributesQuery::LINK_COUNT)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let symlink_id = immutable.id.unwrap();
+        assert_eq!(immutable.link_count, Some(1));
+
+        // Open a PROTOCOL_NODE handle before unlinking to verify it also defers tombstoning.
+        let (node_ref, node_ref_server) = create_proxy::<fio::NodeMarker>();
+        root.open(
+            "sym",
+            fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+            &fio::Options::default(),
+            node_ref_server.into_channel(),
+        )
+        .expect("open PROTOCOL_NODE failed");
+        let _ = node_ref
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("node_ref get_attributes failed");
+
+        // Populate both inline and out-of-line extended attributes before unlink.
+        let inline_name = b"user.inline";
+        let inline_val = b"inline_payload".to_vec();
+        let large_name = b"user.large";
+        let large_val = vec![0x42; MAX_INLINE_XATTR_SIZE + 256];
+        symlink
+            .set_extended_attribute(
+                inline_name,
+                fio::ExtendedAttributeValue::Bytes(inline_val.clone()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("set inline xattr failed");
+        symlink
+            .set_extended_attribute(
+                large_name,
+                fio::ExtendedAttributeValue::Bytes(large_val.clone()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("set large xattr failed");
+
+        let (_, before_immut) = symlink
+            .get_attributes(fio::NodeAttributesQuery::CHANGE_TIME)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let ctime_before_unlink = before_immut.change_time.unwrap();
+
+        // Unlink while `symlink` and `node_ref` are open.
+        root.unlink("sym", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink failed");
+
+        // The name is gone from `root`, but `symlink_id` stays live in the graveyard while open.
+        let (missing_proxy, missing_server) = create_proxy::<fio::SymlinkMarker>();
+        root.open(
+            "sym",
+            fio::Flags::PROTOCOL_SYMLINK
+                | fio::PERM_READABLE
+                | fio::Flags::FLAG_SEND_REPRESENTATION,
+            &Default::default(),
+            missing_server.into_channel(),
+        )
+        .expect("open failed");
+        assert_matches!(
+            missing_proxy.take_event_stream().next().await.expect("missing event"),
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+                ..
+            })
+        );
+
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, symlink_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, symlink_id).await, Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_count(), 1);
+
+        // Target, attributes, and extended attributes remain usable while open.
+        assert_matches!(
+            symlink.describe().await.expect("FIDL call failed"),
+            fio::SymlinkInfo { target: Some(target), .. } if target == b"target"
+        );
+        let (_, immut) = symlink
+            .get_attributes(
+                fio::NodeAttributesQuery::ID
+                    | fio::NodeAttributesQuery::LINK_COUNT
+                    | fio::NodeAttributesQuery::CHANGE_TIME,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(immut.id, Some(symlink_id));
+        assert_eq!(immut.link_count, Some(0));
+        assert!(immut.change_time.unwrap() >= ctime_before_unlink);
+
+        assert_eq!(
+            symlink
+                .get_extended_attribute(inline_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get inline xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(inline_val.clone()),
+        );
+        assert_eq!(
+            symlink
+                .get_extended_attribute(large_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get large xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(large_val),
+        );
+        let mut names = list_symlink_xattrs(&symlink).await;
+        names.sort();
+        assert_eq!(names, vec![inline_name.to_vec(), large_name.to_vec()]);
+
+        // Setting, updating, and removing inline and out-of-line xattrs work while open.
+        let added_inline_name = b"user.added_inline";
+        let added_inline_val = b"new_inline".to_vec();
+        symlink
+            .set_extended_attribute(
+                added_inline_name,
+                fio::ExtendedAttributeValue::Bytes(added_inline_val.clone()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("set added inline xattr failed");
+        let added_large_name = b"user.added_large";
+        let added_large_val = vec![0x77; MAX_INLINE_XATTR_SIZE + 512];
+        symlink
+            .set_extended_attribute(
+                added_large_name,
+                fio::ExtendedAttributeValue::Bytes(added_large_val.clone()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("set added large xattr failed");
+        assert_eq!(
+            symlink
+                .get_extended_attribute(added_large_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get added large xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(added_large_val.clone()),
+        );
+        symlink
+            .remove_extended_attribute(large_name)
+            .await
+            .expect("FIDL call failed")
+            .expect("remove large xattr failed");
+        assert_eq!(
+            symlink
+                .get_extended_attribute(large_name)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("removed xattr still present"),
+            zx::Status::NOT_FOUND.into_raw(),
+        );
+
+        // Linking an unlinked symlink back into a directory must fail with NOT_FOUND.
+        let root_token =
+            root.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        assert_eq!(
+            symlink
+                .link_into(root_token, "relinked", &fio::LinkIntoOptions::default())
+                .await
+                .expect("FIDL call failed")
+                .expect_err("link_into on unlinked symlink succeeded"),
+            zx::Status::NOT_FOUND.into_raw(),
+        );
+
+        // Cloning an open unlinked symlink keeps it alive until all handles close.
+        let (cloned_symlink, cloned_server) = create_proxy::<fio::SymlinkMarker>();
+        symlink.clone(cloned_server.into_channel().into()).expect("clone failed");
+
+        symlink
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("symlink close failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, symlink_id).await);
+        assert_eq!(
+            cloned_symlink
+                .get_extended_attribute(added_inline_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get xattr on cloned symlink failed"),
+            fio::ExtendedAttributeValue::Bytes(added_inline_val),
+        );
+        assert_eq!(
+            cloned_symlink
+                .get_extended_attribute(added_large_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get large xattr on cloned symlink failed"),
+            fio::ExtendedAttributeValue::Bytes(added_large_val),
+        );
+
+        cloned_symlink
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("cloned_symlink close failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, symlink_id).await);
+
+        // Closing the final PROTOCOL_NODE handle queues tombstoning and cleans up all xattrs.
+        node_ref
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("node_ref close failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, symlink_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, symlink_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!fixture.volume().volume().cache().contains_key(symlink_id));
+
+        // `TestFixture::close` reopens the volume and runs fsck with fail_on_warning.
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_open_symlink_invalid_flags_does_not_leak_open_count() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let (symlink, server_end) = create_proxy::<fio::SymlinkMarker>();
+        root.create_symlink("sym", b"target", Some(server_end))
+            .await
+            .expect("FIDL call failed")
+            .expect("create_symlink failed");
+        let (_, immutable) = symlink
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let symlink_id = immutable.id.unwrap();
+
+        // Opening a symlink without PERM_GET_ATTRIBUTES passes directory lookup (taking an open
+        // count) and then fails in `vfs::symlink::Connection::create`. Ensure that failure still
+        // closes the node instead of leaking `open_count`.
+        let (bad_proxy, bad_server) = create_proxy::<fio::SymlinkMarker>();
+        root.open(
+            "sym",
+            fio::Flags::PROTOCOL_SYMLINK | fio::Flags::FLAG_SEND_REPRESENTATION,
+            &Default::default(),
+            bad_server.into_channel(),
+        )
+        .expect("open failed");
+        assert_matches!(
+            bad_proxy.take_event_stream().next().await.expect("missing event"),
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INVALID_ARGS)),
+                ..
+            })
+        );
+
+        root.unlink("sym", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink failed");
+
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, symlink_id).await);
+        assert_eq!(store.graveyard_count(), 1);
+
+        // Closing the single valid handle must drop `open_count` to 0 and trigger tombstoning.
+        symlink
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("symlink close failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, symlink_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, symlink_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!fixture.volume().volume().cache().contains_key(symlink_id));
 
         fixture.close().await;
     }

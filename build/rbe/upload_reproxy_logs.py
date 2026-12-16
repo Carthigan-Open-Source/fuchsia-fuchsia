@@ -19,8 +19,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import rbe_metrics_pb2
-from api.stats import stats_pb2
+# Generated locally by build/rbe/proto/refresh.sh, so not visible in Bazel.
+import rbe_metrics_pb2  # pyrefly: ignore[missing-import]
+from api.stats import stats_pb2  # pyrefly: ignore[missing-import]
 from build.rbe import pb_message_util, reproxy_logs
 
 _SCRIPT_BASENAME = os.path.basename(__file__)

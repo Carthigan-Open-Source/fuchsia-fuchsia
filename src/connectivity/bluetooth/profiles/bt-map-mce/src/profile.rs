@@ -2,21 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bredr::PSM_RFCOMM;
 use bt_map::{Error as MapError, *};
 use bt_obex::profile::{
-    goep_l2cap_psm_attribute, parse_obex_search_result, GOEP_L2CAP_PSM_ATTRIBUTE,
+    GOEP_L2CAP_PSM_ATTRIBUTE, goep_l2cap_psm_attribute, parse_obex_search_result,
 };
-use bt_obex::server::TransportType;
+use fidl_fuchsia_bluetooth as fidl_bt;
+use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::*;
 use fuchsia_bluetooth::types::Uuid;
 use log::trace;
 use profile_client::ProfileClient;
 use std::collections::HashSet;
-use {fidl_fuchsia_bluetooth as fidl_bt, fidl_fuchsia_bluetooth_bredr as bredr};
 
 /// Arbitrary PSM value based on the dynamic range described in
-/// Bluetooth Core spec v5.3 Vol 3 Part A Section 4.2.
+/// Core Spec v5.3, Vol 3, Part A, Section 4.2.
 /// This PSM value will be used for MNS connection.
 /// All PSM values shall have the least significant bit of the most
 /// significant octet equal to 0 and the least significant bit of all
@@ -35,7 +34,7 @@ const ATTR_SUPPORTED_MESSAGE_TYPES: u16 = 0x0316;
 const ATTR_MAP_SUPPORTED_FEATURES: u16 = 0x0317;
 
 /// Human readable attribute for the service name.
-/// According to Core v5.3 vol. 3 part B section 5.1.8,
+/// According to Core Spec v5.3, Vol 3, Part B, Section 5.1.8,
 /// human readable attributes IDs are in the range 0x0100 to 0x01FF
 /// and from Assigned Numbers section 5.2, the ID offset for ServiceName is 0x0000.
 pub const ATTR_SERVICE_NAME: u16 = 0x100;
@@ -210,19 +209,6 @@ impl MasConfig {
     }
 }
 
-/// Returns the transport type from the list of protocol descriptors.
-pub(crate) fn transport_type_from_protocol(
-    descriptors: &Vec<ProtocolDescriptor>,
-) -> Result<TransportType, MapError> {
-    match psm_from_protocol(&descriptors) {
-        Some(psm) if u16::from(psm) == PSM_RFCOMM => Ok(TransportType::Rfcomm),
-        Some(_) => Ok(TransportType::L2cap),
-        None => Err(MapError::other(format!(
-            "can't determine TransportType from protocols {descriptors:?}"
-        ))),
-    }
-}
-
 /// Features supported by the MNS server side implementation of the MCE
 /// role.
 pub(crate) fn mns_supported_features() -> MapSupportedFeatures {
@@ -236,10 +222,12 @@ pub(crate) fn mns_supported_features() -> MapSupportedFeatures {
 /// See MAP v.1.4.2, Section 7.1.2 for details.
 fn build_mns_service_definition() -> ServiceDefinition {
     ServiceDefinition {
-        service_class_uuids: vec![Uuid::new16(
-            bredr::ServiceClassProfileIdentifier::MessageNotificationServer.into_primitive(),
-        )
-        .into()],
+        service_class_uuids: vec![
+            Uuid::new16(
+                bredr::ServiceClassProfileIdentifier::MessageNotificationServer.into_primitive(),
+            )
+            .into(),
+        ],
         protocol_descriptor_list: vec![
             ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::L2Cap, params: vec![] },
             ProtocolDescriptor {
@@ -290,8 +278,7 @@ pub fn connect_and_advertise(profile_svc: bredr::ProfileProxy) -> Result<Profile
         ATTR_MAP_SUPPORTED_FEATURES,
     ];
 
-    let service_defs =
-        vec![(&build_mns_service_definition()).try_into().map_err(MapError::other)?];
+    let service_defs = vec![(&build_mns_service_definition()).try_into().map_err(MapError::other)?];
     let channel_parameters = fidl_bt::ChannelParameters {
         channel_mode: Some(fidl_bt::ChannelMode::EnhancedRetransmission),
         ..Default::default()
@@ -402,9 +389,9 @@ mod tests {
         assert!(config.features.contains(MapSupportedFeatures::NOTIFICATION_REGISTRATION));
         assert!(config.features.contains(MapSupportedFeatures::NOTIFICATION));
         assert!(config.features.contains(MapSupportedFeatures::BROWSING));
-        assert!(config
-            .features
-            .contains(MapSupportedFeatures::MAPSUPPORTEDFEATURES_IN_CONNECT_REQUEST));
+        assert!(
+            config.features.contains(MapSupportedFeatures::MAPSUPPORTEDFEATURES_IN_CONNECT_REQUEST)
+        );
 
         assert_eq!(config.instance_id, 1);
         assert_eq!(config.name, "hi".to_string());

@@ -184,10 +184,15 @@ async fn run_test_chunk<'a, F: 'a + Future<Output = ()> + Unpin>(
             // `run_suite_and_collect_logs` return an error only when reporters fail *after*
             // event collection is complete. In that case, setup has succeeded, but there was
             // an issue during teardown.
-            let suite_outcome = result.unwrap_or_else(|err| ExtendedOutcome {
-                outcome: Outcome::error(err),
-                setup_succeeded: Some(true),
-                teardown_succeeded: Some(false),
+            let suite_outcome = result.unwrap_or_else(|err| {
+                let setup_succeeded = Some(true);
+                let teardown_succeeded = Some(false);
+                suite.set_lifecycle_outcomes(setup_succeeded, teardown_succeeded);
+                ExtendedOutcome {
+                    outcome: Outcome::error(err),
+                    setup_succeeded,
+                    teardown_succeeded,
+                }
             });
             // We should always persist results, even if something failed.
             suite.finished()?;
@@ -480,6 +485,9 @@ mod test {
         assert!(reports[0].report.directories.is_empty());
         assert!(reports[1].report.artifacts.is_empty());
         assert!(reports[1].report.directories.is_empty());
+        let suite = reports.iter().find(|e| e.id == EntityId::Suite).expect("find suite report");
+        assert_eq!(suite.report.setup_succeeded, Some(true));
+        assert_eq!(suite.report.teardown_succeeded, Some(true));
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -623,7 +631,7 @@ mod test {
             ExtendedOutcome {
                 outcome: Outcome::Error { .. },
                 setup_succeeded: Some(true),
-                teardown_succeeded: Some(true)
+                teardown_succeeded: Some(false)
             }
         );
 
@@ -634,6 +642,8 @@ mod test {
             .find(|e| e.report.name == "fuchsia-pkg://fuchsia.com/invalid#meta/invalid.cm")
             .expect("find run report");
         assert_eq!(invalid_suite.report.outcome, Some(output::ReportedOutcome::Error));
+        assert_eq!(invalid_suite.report.setup_succeeded, Some(true));
+        assert_eq!(invalid_suite.report.teardown_succeeded, Some(false));
         assert!(invalid_suite.report.is_finished);
 
         // The results for the run should also be saved.
@@ -684,6 +694,11 @@ mod test {
                 teardown_succeeded: None
             }
         );
+
+        let reports = reporter.get_reports();
+        let suite = reports.iter().find(|e| e.id == EntityId::Suite).expect("find suite report");
+        assert_eq!(suite.report.setup_succeeded, Some(false));
+        assert_eq!(suite.report.teardown_succeeded, None);
     }
 
     #[cfg(target_os = "fuchsia")]

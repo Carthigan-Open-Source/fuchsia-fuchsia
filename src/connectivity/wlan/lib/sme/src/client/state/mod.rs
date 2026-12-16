@@ -744,32 +744,74 @@ impl Associated {
             fidl_sme::DisconnectSource::Ap(disconnect_reason)
         };
 
-        if self.reassociation_loop_count >= MAX_REASSOCIATIONS_WITHOUT_LINK_UP {
-            // We have exceeded our retry count. Disconnect.
+        if self.reassociation_loop_count >= MAX_REASSOCIATIONS_WITHOUT_LINK_UP
+            || self.roam_in_progress.is_some()
+        {
+            // We have exceeded our retry count, or disassociated during an in-progress roam.
+            // Disconnect.
             let disconnecting_lease = driver_wake_lease
                 .map(wlan_power_manager::WakeLease::from_token)
                 .or(sme_wake_lease)
                 .or_else(|| context.power_manager.take_wake_lease(DISCONNECTING_WAKE_LEASE));
-            let wake_lease = disconnecting_lease
-                .as_ref()
-                .and_then(wlan_power_manager::WakeLease::duplicate_token);
             let fidl_disconnect_info =
                 fidl_sme::DisconnectInfo { is_sme_reconnecting: false, disconnect_source };
-            self.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect {
-                info: fidl_disconnect_info,
-                wake_lease,
-            });
-            let msg = format!(
-                "received DisassociateInd msg; reason code {:?}. Too many retries, disconnecting.",
-                ind.reason_code
-            );
+            let action = match connected_duration {
+                Some(_duration) => {
+                    let wake_lease = disconnecting_lease
+                        .as_ref()
+                        .and_then(wlan_power_manager::WakeLease::duplicate_token);
+                    self.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect {
+                        info: fidl_disconnect_info,
+                        wake_lease,
+                    });
+                    PostDisconnectAction::None
+                }
+                // No connected duration means the link never came up and we were still
+                // authenticating (establishing RSNA).
+                None => match self.roam_in_progress {
+                    Some(_) => PostDisconnectAction::ReportRoamFinished {
+                        sink: self.connect_txn_sink,
+                        result: RoamFailure {
+                            failure_type: RoamFailureType::EstablishRsnaFailure,
+                            selected_bss: Some(*self.latest_ap_state.clone()),
+                            disconnect_info: fidl_disconnect_info,
+                            selected_bssid: self.latest_ap_state.bssid,
+                            auth_method: self.auth_method,
+                            status_code: fidl_ieee80211::StatusCode::EstablishRsnaFailure,
+                            establish_rsna_failure_reason: Some(
+                                EstablishRsnaFailureReason::InternalError,
+                            ),
+                        }
+                        .into(),
+                    },
+                    None => PostDisconnectAction::ReportConnectFinished {
+                        sink: self.connect_txn_sink,
+                        result: EstablishRsnaFailure {
+                            auth_method: self.auth_method,
+                            reason: EstablishRsnaFailureReason::ExceededMaxReassociations,
+                        }
+                        .into(),
+                    },
+                },
+            };
+            let msg = if self.roam_in_progress.is_some() {
+                format!(
+                    "received DisassociateInd msg; reason code {:?}. Roam failed, disconnecting.",
+                    ind.reason_code
+                )
+            } else {
+                format!(
+                    "received DisassociateInd msg; reason code {:?}. Too many retries, disconnecting.",
+                    ind.reason_code
+                )
+            };
             let _ =
                 state_change_ctx.replace(StateChangeContext::Disconnect { msg, disconnect_source });
             send_deauthenticate_request(&self.latest_ap_state.bssid, &context.mlme_sink);
             let timeout = context.timer.schedule(event::DeauthenticateTimeout);
             Err(Disconnecting {
                 cfg: self.cfg,
-                action: PostDisconnectAction::None,
+                action,
                 _timeout: Some(timeout),
                 wake_lease: disconnecting_lease,
             })
@@ -5707,13 +5749,9 @@ mod tests {
             zx::WaitResult::TimedOut(_)
         );
 
-        // We should notify of a disconnect and stop any retries.
+        // We should stop retrying and report a connect failure once deauthentication completes.
         assert_matches!(&state, ClientState::Disconnecting(_));
-        let info = assert_matches!(
-            connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(_) }) => info
-        );
-        assert!(!info.is_sme_reconnecting);
+        assert_matches!(connect_txn_stream.try_recv(), Err(_));
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
@@ -5730,10 +5768,112 @@ mod tests {
 
         let state = exchange_deauth(state, &mut h);
         assert_idle(state);
+        // The driver wake lease stays held until OnConnectResult is consumed.
+        assert_matches!(
+            driver_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result,
+                is_reconnect: false,
+                wake_lease: Some(_),
+            }) => {
+                assert_eq!(
+                    result,
+                    EstablishRsnaFailure {
+                        auth_method: Some(auth::MethodName::Psk),
+                        reason: EstablishRsnaFailureReason::ExceededMaxReassociations,
+                    }
+                    .into()
+                );
+            }
+        );
         assert_matches!(
             driver_peer
                 .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
             zx::WaitResult::Ok(_)
+        );
+    }
+
+    #[test]
+    fn abort_roam_on_disassociate_during_rsna() {
+        let mut h = TestHelper::new();
+        let (supplicant, _suppl_mock) = mock_psk_supplicant();
+        let (command, mut connect_txn_stream) = connect_command_wpa2(supplicant);
+        let mut selected_bss = (*command.bss).clone();
+        let selected_bssid = [1, 2, 3, 4, 5, 6];
+        selected_bss.bssid = selected_bssid.into();
+        let association_ies = selected_bss.ies().to_vec();
+
+        let state = link_up_state(command);
+        let fidl_selected_bss = fidl_ieee80211::BssDescription::from(selected_bss.clone());
+        let state = state.roam(&mut h.context, fidl_selected_bss);
+        assert_roaming(&state);
+        assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Roam(_)));
+
+        let conf = fidl_mlme::RoamConfirm {
+            selected_bssid,
+            status_code: fidl_ieee80211::StatusCode::Success,
+            original_association_maintained: false,
+            target_bss_authenticated: true,
+            association_id: 42,
+            association_ies,
+        };
+        let state = state.on_mlme_event(MlmeEvent::RoamConf { conf }, &mut h.context);
+        assert_matches!(&state, ClientState::Associated(associated) => {
+            assert_matches!(&associated.link_state, LinkState::EstablishingRsna(_));
+            assert!(associated.roam_in_progress.is_some());
+            assert_eq!(associated.reassociation_loop_count, 0);
+        });
+
+        let disassociate_ind = MlmeEvent::DisassociateInd {
+            ind: fidl_mlme::DisassociateIndication {
+                peer_sta_address: selected_bssid,
+                reason_code: fidl_ieee80211::ReasonCode::InvalidAuthentication,
+                locally_initiated: false,
+            },
+            wake_lease: None,
+        };
+        let state = state.on_mlme_event(disassociate_ind, &mut h.context);
+
+        // Disassociation during an in-progress roam should disconnect immediately and report
+        // OnRoamResult once deauthentication completes, rather than entering the retry loop.
+        assert_matches!(&state, ClientState::Disconnecting(_));
+        assert_matches!(connect_txn_stream.try_recv(), Err(_));
+
+        let state = exchange_deauth(state, &mut h);
+        assert_idle(state);
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnRoamResult {
+                result: RoamResult::Failed(failure),
+                wake_lease: Some(_),
+            }) => {
+                assert_eq!(failure.failure_type, RoamFailureType::EstablishRsnaFailure);
+                assert_eq!(failure.status_code, fidl_ieee80211::StatusCode::EstablishRsnaFailure);
+                assert_eq!(failure.selected_bssid, selected_bssid.into());
+                assert_eq!(failure.auth_method, Some(auth::MethodName::Psk));
+                assert_eq!(
+                    failure.establish_rsna_failure_reason,
+                    Some(EstablishRsnaFailureReason::InternalError)
+                );
+                assert_eq!(
+                    failure.disconnect_info,
+                    fidl_sme::DisconnectInfo {
+                        is_sme_reconnecting: false,
+                        disconnect_source: fidl_sme::DisconnectSource::Ap(
+                            fidl_sme::DisconnectCause {
+                                mlme_event_name:
+                                    fidl_sme::DisconnectMlmeEventName::DisassociateIndication,
+                                reason_code: fidl_ieee80211::ReasonCode::InvalidAuthentication,
+                            }
+                        ),
+                    }
+                );
+            }
         );
     }
 

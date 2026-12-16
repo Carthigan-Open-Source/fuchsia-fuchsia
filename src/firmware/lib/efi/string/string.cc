@@ -5,6 +5,7 @@
 #include <lib/utf_conversion/utf_conversion.h>
 
 #include <algorithm>
+#include <bit>
 
 #include <efi/string/string.h>
 
@@ -29,8 +30,14 @@ zx_status_t ConvertHelper(const char* source, size_t source_length, char16_t* de
 
 zx_status_t ConvertHelper(const char16_t* source, size_t source_length, char* dest,
                           size_t* dest_length) {
+  // char16_t data is always in host endianness, so don't let utf16_to_utf8() try to detect the
+  // byte order from a leading BOM. Otherwise a string starting with U+FFFE would be interpreted
+  // as byte-swapped.
+  constexpr uint32_t kHostEndianFlag = std::endian::native == std::endian::big
+                                           ? UTF_CONVERT_FLAG_FORCE_BIG_ENDIAN
+                                           : UTF_CONVERT_FLAG_FORCE_LITTLE_ENDIAN;
   return utf16_to_utf8(reinterpret_cast<const uint16_t*>(source), source_length,
-                       reinterpret_cast<uint8_t*>(dest), dest_length);
+                       reinterpret_cast<uint8_t*>(dest), dest_length, kHostEndianFlag);
 }
 
 enum class Term { kOmit, kAdd };
@@ -73,15 +80,33 @@ void ConvertOrErase(fbl::Vector<From>& source, fbl::Vector<To>& dest) {
   }
 }
 
+// Returns true if |contents| is valid UCS-2, i.e. contains no UTF-16 surrogates.
+//
+// UTF-16 output from utf8_to_utf16() never contains unpaired surrogates, so any surrogate here
+// came from a code point above U+FFFF, which UCS-2 cannot represent.
+bool IsUcs2(const fbl::Vector<char16_t>& contents) {
+  return std::ranges::none_of(contents, [](char16_t c) { return (c >= 0xD800) && (c <= 0xDFFF); });
+}
+
 }  // namespace
 
-String::String(std::string_view contents) {
+std::optional<String> String::FromUtf8(std::string_view contents) {
   // Copy locally first so we can append the null terminator.
-  utf8_.resize(contents.size() + 1);
-  std::copy(contents.begin(), contents.end(), utf8_.begin());
-  utf8_[contents.size()] = '\0';
+  fbl::Vector<char> utf8;
+  utf8.resize(contents.size() + 1);
+  std::ranges::copy(contents, utf8.begin());
+  utf8[contents.size()] = '\0';
 
-  ConvertOrErase(utf8_, ucs2_);
+  return FromUtf8(std::move(utf8));
+}
+
+std::optional<String> String::FromUtf8(fbl::Vector<char>&& contents) {
+  // Reject strings which can't be represented in UCS-2 so we never pass them to UEFI.
+  fbl::Vector<char16_t> ucs2;
+  if (!Convert(contents.data(), contents.size(), ucs2) || !IsUcs2(ucs2)) {
+    return std::nullopt;
+  }
+  return String(std::move(contents), std::move(ucs2));
 }
 
 String::String(std::u16string_view contents) {
@@ -89,11 +114,8 @@ String::String(std::u16string_view contents) {
   std::copy(contents.begin(), contents.end(), ucs2_.begin());
   ucs2_[contents.size()] = u'\0';
 
+  // Conversion from UTF-16 can't fail, but if it somehow did this leaves the empty string.
   ConvertOrErase(ucs2_, utf8_);
-}
-
-String::String(fbl::Vector<char>&& contents) : utf8_(std::move(contents)) {
-  ConvertOrErase(utf8_, ucs2_);
 }
 
 String::String(fbl::Vector<char16_t>&& contents) : ucs2_(std::move(contents)) {
@@ -114,17 +136,23 @@ fbl::Vector<char> String::ToUtf8(std::u16string_view contents) {
   return result;
 }
 
-fbl::Vector<char16_t> String::ToUtf16(std::string_view contents) {
+std::optional<fbl::Vector<char16_t>> String::ToUcs2(std::string_view contents) {
   fbl::Vector<char16_t> result;
-  Convert(contents.data(), contents.size(), result, Term::kAdd);
+  if (!Convert(contents.data(), contents.size(), result, Term::kAdd) || !IsUcs2(result)) {
+    return std::nullopt;
+  }
   return result;
 }
 
 std::tuple<fbl::Vector<char>, fbl::Vector<char16_t>> String::TakeData() {
-  auto ret = std::make_tuple(std::move(utf8_), std::move(ucs2_));
-  return ret;
+  // An empty String may not have any storage. Always give the caller null-terminated storage,
+  // e.g. so it can be passed directly to UEFI.
+  if (utf8_.is_empty() || ucs2_.is_empty()) {
+    return std::make_tuple(fbl::Vector<char>{'\0'}, fbl::Vector<char16_t>{u'\0'});
+  }
+  return std::make_tuple(std::move(utf8_), std::move(ucs2_));
 }
 
-const char* String::c_str() const { return utf8_.data(); }
+const char* String::c_str() const { return utf8_.is_empty() ? "" : utf8_.data(); }
 
 }  // namespace efi

@@ -53,6 +53,7 @@ from build.scripts import (
     properties,
     pstree,
     python_subprocess,
+    service_profile,
     signal_utils,
     top_build_wrap,
 )
@@ -60,10 +61,7 @@ from build.scripts.python_forkserver import setting as forkserver_setting
 
 # LINT.ThenChange(//tools/devshell/tests/subcommands/fx_build_test:main_build_python_imports)
 
-_JSONPrimitive = str | int | float | bool | None
-JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
-JSONObject = dict[str, JSONValue]
-JSONArray = list[JSONValue]
+type JSONObject = service_profile.JSONObject
 
 
 class PreflightStatus(enum.Enum):
@@ -114,24 +112,11 @@ def ts_msg(
         print(f"[{time.time():.9f}] [{_SCRIPT.name}]: {text}", file=file)
 
 
-def _extract_project_id_from_instance(instance_val: str) -> str | None:
-    """Extracts the GCP project ID from an RBE/ResultStore instance string.
-
-    Format expected: 'projects/<project-id>/instances/...'
-    """
-    if instance_val.startswith("projects/"):
-        _, _, projects_tail = instance_val.partition("projects/")
-        project_id, _, _ = projects_tail.partition("/")
-        if project_id:
-            return project_id
-    return None
-
-
 GLOBAL_RESULTSTORE_CONFIG = pathlib.Path(".fx/config/resultstore")
 LOCAL_RESULTSTORE_CONFIG = pathlib.Path(".resultstore")
 # LINT.IfChange(ninja_build_trace_filename)
 NINJA_BUILD_TRACE_GZ = "ninja_build_trace.json.gz"
-# LINT.ThenChange(/tools/integration/fint/fint_build.py:ninja_build_trace_filename)
+# LINT.ThenChange(/tools/integration/fint/build_lib.py:ninja_build_trace_filename)
 # LINT.IfChange(host_tool_building_env)
 _HOST_TOOL_BUILDING_ENV = "_FX_HOST_TOOL_BUILDING"
 # LINT.ThenChange(//tools/devshell/fx_cli/builder.py:host_tool_building_env)
@@ -814,9 +799,7 @@ class FuchsiaBuildContext(object):
         Infers from the active RBE instance name.
         """
         if self.rbe_instance:
-            project_id = _extract_project_id_from_instance(self.rbe_instance)
-            if project_id:
-                return project_id
+            return service_profile.extract_gcp_project_id(self.rbe_instance)
         return ""
 
     @functools.cached_property
@@ -826,11 +809,9 @@ class FuchsiaBuildContext(object):
         Infers from the active ResultStore instance name.
         """
         if self.resultstore_instance:
-            project_id = _extract_project_id_from_instance(
+            return service_profile.extract_gcp_project_id(
                 self.resultstore_instance
             )
-            if project_id:
-                return project_id
         return ""
 
     @functools.cached_property
@@ -1354,11 +1335,11 @@ class FuchsiaBuildContext(object):
     def needs_auth(self) -> bool:
         if (
             self.config.resultstore != "none"
-            and self.resultstore_profile.auth_type != "none"
+            and not self.resultstore_profile.auth_disabled
         ):
             return True
 
-        if self.rbe_enabled and self.rbe_profile.auth_type != "none":
+        if self.rbe_enabled and not self.rbe_profile.auth_disabled:
             return self._rbe_settings.needs_auth
 
         return False
@@ -1401,7 +1382,7 @@ class FuchsiaBuildContext(object):
         """Determines the authentication mechanism for RBE."""
         if self.config.auth_mode == "none":
             return auth_env.AuthType.NONE
-        if not self.rbe_enabled or self.rbe_profile.auth_type == "none":
+        if not self.rbe_enabled or self.rbe_profile.auth_disabled:
             return auth_env.AuthType.NONE
         if not self._rbe_settings.needs_auth:
             return auth_env.AuthType.NONE
@@ -1414,7 +1395,7 @@ class FuchsiaBuildContext(object):
             return auth_env.AuthType.NONE
         if (
             self.config.resultstore == "none"
-            or self.resultstore_profile.auth_type == "none"
+            or self.resultstore_profile.auth_disabled
         ):
             return auth_env.AuthType.NONE
         return self._detected_auth_type

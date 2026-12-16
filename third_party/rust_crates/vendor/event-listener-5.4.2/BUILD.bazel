@@ -80,6 +80,6 @@ rust_library(
     version = "5.4.2",
     deps = [
         "//third_party/rust_crates/vendor/parking-2.2.1:parking",
-        "//third_party/rust_crates/vendor/pin-project-lite-0.2.17:pin_project_lite",
+        "//third_party/rust_crates/vendor/pin-project-lite-0.2.19:pin_project_lite",
     ],
 )

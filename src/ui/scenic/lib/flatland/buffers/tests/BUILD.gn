@@ -42,8 +42,6 @@ cc_test_executable("unittests") {
     "//src/ui/scenic/lib/flatland:*",
   ]
   deps = [
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/fit-promise",
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",

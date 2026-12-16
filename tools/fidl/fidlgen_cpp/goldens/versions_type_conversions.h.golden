@@ -30,6 +30,14 @@ struct WireTypeForNaturalType<::test_versions::Bits> {
 };
 
 template <>
+struct NaturalTypeForWireType<::test_versions::wire::ReplacementEnum> {
+  using type = ::test_versions::ReplacementEnum;
+};
+template <>
+struct WireTypeForNaturalType<::test_versions::ReplacementEnum> {
+  using type = ::test_versions::wire::ReplacementEnum;
+};
+template <>
 struct NaturalTypeForWireType<::test_versions::wire::Enum> {
   using type = ::test_versions::Enum;
 };

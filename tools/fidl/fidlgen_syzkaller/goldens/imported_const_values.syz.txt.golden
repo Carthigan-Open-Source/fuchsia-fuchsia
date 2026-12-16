@@ -6,6 +6,18 @@
 # fidl_experiment = output_index_json
 
 include <test/importedconstvalues/c/fidl.h>
+test_importedconstvalues_MyConstBoundsInLine {
+    arrInLine array[int8, 3]
+    vecInLine fidl_vector
+    strInLine fidl_string
+} [packed]
+test_importedconstvalues_MyConstBoundsOutOfLine {
+    vecOutOfLine array[int8]
+    strOutOfLine fidl_aligned[stringnoz]
+} [packed]
+test_importedconstvalues_MyConstBoundsHandles {
+    void void
+} [packed]
 test_importedconstvalues_MyStructInLine {
     padding int8
 } [packed]

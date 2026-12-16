@@ -56,7 +56,7 @@ VnodeF2fs::VnodeF2fs(F2fs* fs, ino_t ino, umode_t mode, LockedPage node_page)
   superblock_info_.IncNextGeneration();
   if (superblock_info_.TestOpt(MountOption::kInlineXattr)) {
     SetFlag(InodeInfoFlag::kInlineXattr);
-    inline_xattr_size_ = kInlineXattrAddrs;
+    SetInlineXattrSize(kInlineXattrAddrs);
   }
 
   if (superblock_info_.TestOpt(MountOption::kInlineDentry) && IsDir()) {
@@ -393,20 +393,21 @@ void VnodeF2fs::UpdateInodePageUnsafe(LockedPage& inode_page, bool update_size) 
   if (update_size) {
     ClearFlag(InodeInfoFlag::kSyncInode);
   }
-  inode.i_size = CpuToLe(content_size);
-  inode.i_mode = CpuToLe(GetMode());
+  inode.i_size = content_size;
+  inode.i_mode = GetMode();
   inode.i_advise = advise_;
-  inode.i_uid = CpuToLe(uid_);
-  inode.i_gid = CpuToLe(gid_);
-  inode.i_links = CpuToLe(GetLinkCountUnsafe());
+  inode.i_uid = uid_;
+  inode.i_gid = gid_;
+  inode.i_links = GetLinkCountUnsafe();
   // For on-disk i_blocks, we keep counting inode block for backward compatibility.
-  inode.i_blocks = CpuToLe(safemath::CheckAdd<uint64_t>(GetBlockCountUnsafe(), 1).ValueOrDie());
+  inode.i_blocks =
+      static_cast<uint64_t>(safemath::CheckAdd<uint64_t>(GetBlockCountUnsafe(), 1).ValueOrDie());
 
   if (ExtentCacheAvailable()) {
     auto extent_info = extent_tree_->GetLargestExtent();
-    inode.i_ext.blk_addr = CpuToLe(extent_info.blk_addr);
-    inode.i_ext.fofs = CpuToLe(static_cast<uint32_t>(extent_info.fofs));
-    inode.i_ext.len = CpuToLe(extent_info.len);
+    inode.i_ext.blk_addr = extent_info.blk_addr;
+    inode.i_ext.fofs = static_cast<uint32_t>(extent_info.fofs);
+    inode.i_ext.len = extent_info.len;
   } else {
     std::memset(&inode.i_ext, 0, sizeof(inode.i_ext));
   }
@@ -417,24 +418,24 @@ void VnodeF2fs::UpdateInodePageUnsafe(LockedPage& inode_page, bool update_size) 
   const timespec& ctime = time_->Get<Timestamps::BirthTime>();
   const timespec& mtime = time_->Get<Timestamps::ModificationTime>();
 
-  inode.i_atime = CpuToLe(static_cast<uint64_t>(atime.tv_sec));
-  inode.i_ctime = CpuToLe(static_cast<uint64_t>(ctime.tv_sec));
-  inode.i_mtime = CpuToLe(static_cast<uint64_t>(mtime.tv_sec));
-  inode.i_atime_nsec = CpuToLe(static_cast<uint32_t>(atime.tv_nsec));
-  inode.i_ctime_nsec = CpuToLe(static_cast<uint32_t>(ctime.tv_nsec));
-  inode.i_mtime_nsec = CpuToLe(static_cast<uint32_t>(mtime.tv_nsec));
-  inode.i_current_depth = CpuToLe(static_cast<uint32_t>(current_depth_));
-  inode.i_xattr_nid = CpuToLe(xattr_nid_);
-  inode.i_flags = CpuToLe(inode_flags_);
-  inode.i_pino = CpuToLe(GetParentNid());
-  inode.i_generation = CpuToLe(generation_);
+  inode.i_atime = static_cast<uint64_t>(atime.tv_sec);
+  inode.i_ctime = static_cast<uint64_t>(ctime.tv_sec);
+  inode.i_mtime = static_cast<uint64_t>(mtime.tv_sec);
+  inode.i_atime_nsec = static_cast<uint32_t>(atime.tv_nsec);
+  inode.i_ctime_nsec = static_cast<uint32_t>(ctime.tv_nsec);
+  inode.i_mtime_nsec = static_cast<uint32_t>(mtime.tv_nsec);
+  inode.i_current_depth = static_cast<uint32_t>(current_depth_);
+  inode.i_xattr_nid = xattr_nid_;
+  inode.i_flags = inode_flags_;
+  inode.i_pino = GetParentNid();
+  inode.i_generation = generation_;
   inode.i_dir_level = dir_level_;
 
   std::string_view name(name_);
   // double check |name|
   ZX_DEBUG_ASSERT(IsValidNameLength(name));
   auto size = safemath::checked_cast<uint32_t>(name.size());
-  inode.i_namelen = CpuToLe(size);
+  inode.i_namelen = size;
   name.copy(reinterpret_cast<char*>(&inode.i_name[0]), size);
 
   if (TestFlag(InodeInfoFlag::kInlineData)) {
@@ -447,11 +448,12 @@ void VnodeF2fs::UpdateInodePageUnsafe(LockedPage& inode_page, bool update_size) 
   } else {
     inode.i_inline &= ~kInlineDentry;
   }
-  if (extra_isize_) {
+  if (const size_t extra_isize = inode_layout_.ExtraISize(); extra_isize) {
     inode.i_inline |= kExtraAttr;
-    inode.i_extra_isize = extra_isize_;
+    inode.i_extra_isize = safemath::checked_cast<uint16_t>(extra_isize);
     if (TestFlag(InodeInfoFlag::kInlineXattr)) {
-      inode.i_inline_xattr_size = CpuToLe(inline_xattr_size_);
+      inode.i_inline_xattr_size =
+          safemath::checked_cast<uint16_t>(inode_layout_.InlineXattrAddrs());
     }
   }
   if (TestFlag(InodeInfoFlag::kDataExist)) {
@@ -621,58 +623,59 @@ zx_status_t VnodeF2fs::CreateFileCacheUnsafe(uint64_t nbytes) {
 void VnodeF2fs::InitializeFromPage(LockedPage& node_page) {
   Inode& inode = node_page->GetAddress<Node>()->i;
   std::string_view name(reinterpret_cast<char*>(inode.i_name),
-                        std::min(kMaxNameLen, inode.i_namelen));
+                        std::min(kMaxNameLen, inode.i_namelen.get()));
 
   name_ = name;
-  uid_ = LeToCpu(inode.i_uid);
-  gid_ = LeToCpu(inode.i_gid);
-  nlink_ = LeToCpu(inode.i_links);
+  uid_ = inode.i_uid;
+  gid_ = inode.i_gid;
+  nlink_ = inode.i_links;
   // Don't count the in-memory inode.i_blocks for compatibility with the generic
   // filesystem including linux f2fs.
   num_blocks_ =
-      safemath::CheckSub(safemath::checked_cast<block_t>(LeToCpu(inode.i_blocks)), 1).ValueOrDie();
-  const timespec atime = {static_cast<time_t>(LeToCpu(inode.i_atime)),
-                          static_cast<time_t>(LeToCpu(inode.i_atime_nsec))};
+      safemath::CheckSub(safemath::checked_cast<block_t>(inode.i_blocks.get()), 1).ValueOrDie();
+  const timespec atime = {
+      .tv_sec = static_cast<time_t>(inode.i_atime),
+      .tv_nsec = static_cast<time_t>(inode.i_atime_nsec),
+  };
   // TODO(b/297201368): As there is no space for creation time, it temporarily considers ctime as
   // creation time.
-  const timespec btime = {static_cast<time_t>(LeToCpu(inode.i_ctime)),
-                          static_cast<time_t>(LeToCpu(inode.i_ctime_nsec))};
-  const timespec mtime = {static_cast<time_t>(LeToCpu(inode.i_mtime)),
-                          static_cast<time_t>(LeToCpu(inode.i_mtime_nsec))};
+  const timespec btime = {
+      .tv_sec = static_cast<time_t>(inode.i_ctime),
+      .tv_nsec = static_cast<time_t>(inode.i_ctime_nsec),
+  };
+  const timespec mtime = {
+      .tv_sec = static_cast<time_t>(inode.i_mtime),
+      .tv_nsec = static_cast<time_t>(inode.i_mtime_nsec),
+  };
   time_ = std::make_unique<Timestamps>(UpdateMode::kRelative, atime, btime, mtime, mtime);
-  generation_ = LeToCpu(inode.i_generation);
-  SetParentNid(LeToCpu(inode.i_pino));
-  current_depth_ = LeToCpu(inode.i_current_depth);
-  xattr_nid_ = LeToCpu(inode.i_xattr_nid);
-  inode_flags_ = LeToCpu(inode.i_flags);
+  generation_ = inode.i_generation;
+  SetParentNid(inode.i_pino);
+  current_depth_ = inode.i_current_depth;
+  xattr_nid_ = inode.i_xattr_nid;
+  inode_flags_ = inode.i_flags;
   dir_level_ = inode.i_dir_level;
   data_version_ = superblock_info_.GetCheckpointVer() - 1;
   advise_ = inode.i_advise;
 
   if (inode.i_inline & kInlineDentry) {
     SetFlag(InodeInfoFlag::kInlineDentry);
-    inline_xattr_size_ = kInlineXattrAddrs;
   }
   if (inode.i_inline & kInlineData) {
     SetFlag(InodeInfoFlag::kInlineData);
   }
   if (inode.i_inline & kInlineXattr) {
     SetFlag(InodeInfoFlag::kInlineXattr);
-    inline_xattr_size_ = kInlineXattrAddrs;
   }
-  if (inode.i_inline & kExtraAttr) {
-    extra_isize_ = LeToCpu(inode.i_extra_isize);
-    if (inode.i_inline & kInlineXattr) {
-      inline_xattr_size_ = LeToCpu(inode.i_inline_xattr_size);
-    }
-  }
+  inode_layout_ = InodeLayout::FromInode(inode);
   if (inode.i_inline & kDataExist) {
     SetFlag(InodeInfoFlag::kDataExist);
   }
   if (extent_tree_ && inode.i_ext.blk_addr) {
-    auto extent_info = ExtentInfo{.fofs = LeToCpu(inode.i_ext.fofs),
-                                  .blk_addr = LeToCpu(inode.i_ext.blk_addr),
-                                  .len = LeToCpu(inode.i_ext.len)};
+    auto extent_info = ExtentInfo{
+        .fofs = inode.i_ext.fofs,
+        .blk_addr = inode.i_ext.blk_addr,
+        .len = inode.i_ext.len,
+    };
     if (auto result = extent_tree_->InsertExtent(extent_info); result.is_error()) {
       SetFlag(InodeInfoFlag::kNoExtent);
     }
@@ -680,7 +683,7 @@ void VnodeF2fs::InitializeFromPage(LockedPage& node_page) {
 
   // Only orphan inodes may create file caches during recovery
   if (!fs()->IsOnRecovery() || !GetLinkCountUnsafe()) {
-    CreateFileCacheUnsafe(LeToCpu(inode.i_size));
+    CreateFileCacheUnsafe(inode.i_size);
   }
 }
 
@@ -965,7 +968,7 @@ zx::result<size_t> VnodeF2fs::TruncateNodes(nid_t start_nid, size_t nofs, size_t
   IndirectNode& indirect_node = page->GetAddress<Node>()->in;
   if (depth < 3) {
     for (size_t i = ofs; i < kNidsPerBlock; ++i, ++freed) {
-      child_nid = LeToCpu(indirect_node.nid[i]);
+      child_nid = indirect_node.nid[i];
       if (child_nid == 0) {
         continue;
       }
@@ -980,7 +983,7 @@ zx::result<size_t> VnodeF2fs::TruncateNodes(nid_t start_nid, size_t nofs, size_t
   } else {
     child_nofs = nofs + ofs * kInvalidatedNids + 1;
     for (size_t i = ofs; i < kNidsPerBlock; ++i) {
-      child_nid = LeToCpu(indirect_node.nid[i]);
+      child_nid = indirect_node.nid[i];
       zx::result num_freed_nodes = TruncateNodes(child_nid, child_nofs, 0, depth - 1);
       if (num_freed_nodes.is_error()) {
         return num_freed_nodes.take_error();
@@ -1008,7 +1011,7 @@ zx_status_t VnodeF2fs::TruncatePartialNodes(const Inode& inode, const size_t (&o
   nid_t nid[3];
   size_t idx = depth - 2;
 
-  if (nid[0] = LeToCpu(inode.i_nid[offset[0] - kNodeDir1Block]); !nid[0]) {
+  if (nid[0] = inode.i_nid[offset[0] - kNodeDir1Block]; !nid[0]) {
     return ZX_OK;
   }
 
@@ -1106,7 +1109,7 @@ zx_status_t VnodeF2fs::TruncateInodeBlocks(pgoff_t from) {
   bool run = true;
   while (run) {
     zx::result<size_t> freed;
-    nid_t nid = LeToCpu(inode.i_nid[offsets_in_node[0] - kNodeDir1Block]);
+    nid_t nid = inode.i_nid[offsets_in_node[0] - kNodeDir1Block];
     switch (offsets_in_node[0]) {
       case kNodeDir1Block:
       case kNodeDir2Block:
@@ -1183,7 +1186,7 @@ zx_status_t VnodeF2fs::InitInodeMetadataUnsafe() {
   std::string_view name = std::string_view(name_);
   ZX_DEBUG_ASSERT(IsValidNameLength(name));
   uint32_t size = safemath::checked_cast<uint32_t>(name.size());
-  inode.i_namelen = CpuToLe(size);
+  inode.i_namelen = size;
   name.copy(reinterpret_cast<char*>(&inode.i_name[kCurrentBitPos]), size);
   ipage.SetDirty();
 
@@ -1471,20 +1474,26 @@ zx_status_t VnodeF2fs::RecoverInode(NodePage& node_page) {
   {
     std::lock_guard lock(mutex_);
     Inode& inode = node_page.GetAddress<Node>()->i;
-    SetMode(LeToCpu(inode.i_mode));
-    SetTime<Timestamps::AccessTime>({static_cast<time_t>(LeToCpu(inode.i_atime)),
-                                     static_cast<time_t>(LeToCpu(inode.i_atime_nsec))});
-    SetTime<Timestamps::BirthTime>({static_cast<time_t>(LeToCpu(inode.i_ctime)),
-                                    static_cast<time_t>(LeToCpu(inode.i_ctime_nsec))});
-    SetTime<Timestamps::ModificationTime>({static_cast<time_t>(LeToCpu(inode.i_mtime)),
-                                           static_cast<time_t>(LeToCpu(inode.i_mtime_nsec))});
+    SetMode(inode.i_mode);
+    SetTime<Timestamps::AccessTime>({
+        .tv_sec = static_cast<time_t>(inode.i_atime),
+        .tv_nsec = static_cast<time_t>(inode.i_atime_nsec),
+    });
+    SetTime<Timestamps::BirthTime>({
+        .tv_sec = static_cast<time_t>(inode.i_ctime),
+        .tv_nsec = static_cast<time_t>(inode.i_ctime_nsec),
+    });
+    SetTime<Timestamps::ModificationTime>({
+        .tv_sec = static_cast<time_t>(inode.i_mtime),
+        .tv_nsec = static_cast<time_t>(inode.i_mtime_nsec),
+    });
   }
 
   if (!node_page.IsDentDnode()) {
     return ZX_OK;
   }
 
-  zx::result parent = fs()->GetVnode(LeToCpu(node_page.GetAddress<Node>()->i.i_pino));
+  zx::result parent = fs()->GetVnode(node_page.GetAddress<Node>()->i.i_pino);
   if (parent.is_error()) {
     return parent.status_value();
   }

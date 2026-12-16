@@ -18,7 +18,7 @@ set -e
 PATH=${PATH}:/usr/local/bin/
 
 # Prerequisites.
-apt-get install f2fs-tools zstd fsverity
+apt-get install attr f2fs-tools zstd fsverity
 modprobe f2fs
 rm -f /tmp/f2fs.img /tmp/f2fs_snapshot.img ../testdata/f2fs.img.zst
 
@@ -39,9 +39,23 @@ trap cleanup EXIT
 dd if=/dev/zero bs=4096 count=65536 of=/tmp/f2fs.img
 mkfs.f2fs -f -O encrypt,verity -l testimage /tmp/f2fs.img
 
+# Sets a NUL-terminated security.selinux xattr (matching Android/SELinux on-disk encoding).
+set_selinux_xattr() {
+  local path="${1}"
+  local label="${2}"
+  local hex
+  hex=$(printf '%s\0' "${label}" | od -An -tx1 -v | tr -d ' \n')
+  setfattr -h -n security.selinux -v "0x${hex}" "${path}"
+}
+
 # Mount and populate.
 mkdir -p ${MOUNT_PATH}
 mount -o loop -t f2fs /tmp/f2fs.img ${MOUNT_PATH}
+
+# Root directory xattrs: inline security.selinux + security.sehash + >256B user xattr.
+set_selinux_xattr "${MOUNT_PATH}" "u:object_r:system_data_root_file:s0"
+setfattr -n security.sehash -v "0x$(printf '11%.0s' {1..20})" "${MOUNT_PATH}"
+setfattr -n user.root_large -v "$(printf 'r%.0s' {1..320})" "${MOUNT_PATH}"
 
 REGULAR_PATH=${MOUNT_PATH}/a/b/c
 mkdir -p ${REGULAR_PATH}
@@ -55,6 +69,19 @@ ln -s "${LONG_SYMLINK_TARGET}" ${REGULAR_PATH}/long_symlink
 ln ${REGULAR_PATH}/regular ${REGULAR_PATH}/hardlink
 touch ${REGULAR_PATH}/chowned
 chown 999:999 ${REGULAR_PATH}/chowned
+
+# Unencrypted directory, file, and symlink SELinux / sehash / >256B xattrs.
+# Note: ${REGULAR_PATH}/chowned is intentionally left without xattrs for negative verify() tests.
+set_selinux_xattr "${REGULAR_PATH}" "u:object_r:system_data_file:s0"
+setfattr -n security.sehash -v "0x$(printf '22%.0s' {1..20})" "${REGULAR_PATH}"
+setfattr -n user.dir_large -v "$(printf 'd%.0s' {1..384})" "${REGULAR_PATH}"
+set_selinux_xattr "${REGULAR_PATH}/regular" "u:object_r:system_data_file:s0:c1,c2"
+setfattr -n user.large -v "$(printf 'l%.0s' {1..320})" "${REGULAR_PATH}/regular"
+# >256B security.selinux values (must spill out-of-line in Fxfs).
+set_selinux_xattr "${REGULAR_PATH}/inlined" "u:object_r:long_label_$(printf 'a%.0s' {1..274}):s0"
+set_selinux_xattr "${REGULAR_PATH}/symlink" "u:object_r:system_data_symlink:s0"
+set_selinux_xattr "${REGULAR_PATH}/long_symlink" \
+  "u:object_r:long_symlink_label_$(printf 's%.0s' {1..266}):s0"
 
 # Large directory (2,000 entries)
 mkdir ${MOUNT_PATH}/large_dir
@@ -139,6 +166,10 @@ INODES["$(stat -c "%i" ${MOUNT_PATH}/fscrypt/a/b)"]="b"
 # Nb: encrypted files should never be inlined.
 # The following data is more than 16 bytes to ensure that we validate the xts tweak during decoding.
 echo -n "test45678abcdef_12345678" > ${MOUNT_PATH}/fscrypt/a/b/inlined
+# Fscrypt directory and file xattrs (including >256B user xattr triggering lazy VOLUME_DATA_KEY_ID).
+set_selinux_xattr "${MOUNT_PATH}/fscrypt/a" "u:object_r:app_data_dir:s0"
+set_selinux_xattr "${MOUNT_PATH}/fscrypt/a/b/inlined" "u:object_r:app_data_file:s0"
+setfattr -n user.fscrypt_large -v "$(printf 'f%.0s' {1..352})" "${MOUNT_PATH}/fscrypt/a/b/inlined"
 dd if=/dev/zero bs=4096 count=1 of=${MOUNT_PATH}/fscrypt/a/b/regular
 echo "asdf" >> ${MOUNT_PATH}/fscrypt/a/b/regular
 #Enable verity on a "regular" encrypted file.

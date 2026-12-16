@@ -16,10 +16,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from api.log import log_pb2
+# Generated locally by build/rbe/proto/refresh.sh, so not visible in Bazel.
+from api.log import log_pb2  # pyrefly: ignore[missing-import]
 from build.rbe import reproxy_logs
-from go.api.command import command_pb2
-from google.protobuf import timestamp_pb2
+from go.api.command import command_pb2  # pyrefly: ignore[missing-import]
+
+# Not from @com_google_protobuf//:protobuf_python, which has no well-known
+# types such as timestamp_pb2 and would need typing fixes here.
+from google.protobuf import timestamp_pb2  # pyrefly: ignore[missing-import]
 
 
 def _write_file_contents(path: Path, contents: str) -> None:

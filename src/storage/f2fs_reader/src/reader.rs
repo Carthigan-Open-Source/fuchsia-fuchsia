@@ -8,8 +8,8 @@ use crate::dir::{DentryBlock, DirEntry};
 use crate::inode::{self, Inode};
 use crate::nat::{Nat, NatJournal, RawNatEntry, SummaryBlock};
 use crate::superblock::{
-    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SEGMENT_SIZE, SUPERBLOCK_OFFSET, SuperBlock,
-    f2fs_crc32,
+    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SEGMENT_SIZE, SUPERBLOCK_BACKUP_OFFSET,
+    SUPERBLOCK_OFFSET, SuperBlock, f2fs_crc32,
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -44,6 +44,11 @@ pub(super) trait Reader {
 
     /// Returns the filesystem UUID. This is needed for some decryption policies.
     fn fs_uuid(&self) -> &[u8; 16];
+
+    /// Returns the superblock feature flags (`SuperBlock::feature`).
+    fn superblock_features(&self) -> u32 {
+        0
+    }
 
     /// Attempt to obtain a decryptor for a given crypto context.
     /// Will return None if the main key is not known.
@@ -95,12 +100,9 @@ impl F2fsReader {
         let (superblock, checkpoints) =
             match Self::try_from_superblock(device.as_ref(), SUPERBLOCK_OFFSET).await {
                 Ok(x) => x,
-                Err(e) => Self::try_from_superblock(
-                    device.as_ref(),
-                    BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET,
-                )
-                .await
-                .map_err(|_| e)?,
+                Err(e) => Self::try_from_superblock(device.as_ref(), SUPERBLOCK_BACKUP_OFFSET)
+                    .await
+                    .map_err(|_| e)?,
             };
 
         let mut last_error = anyhow!("No checkpoints found");
@@ -262,21 +264,11 @@ impl F2fsReader {
                 .read::<SummaryBlock>()
                 .ok_or_else(|| anyhow!("Block size too small"))?;
             ensure!(summary.footer.entry_type == 0u8, "sum_type != 0 in summary footer");
-            #[cfg(not(fuzz))]
-            {
-                let data = block.to_vec();
-                let actual_checksum = f2fs_crc32(F2FS_MAGIC, &data[..BLOCK_SIZE - 4]);
-                let expected_checksum = summary.footer.check_sum;
-                if actual_checksum != expected_checksum {
-                    // TODO(b/487023899): Confirm semantics.
-                    log::warn!(
-                        "Summary block checksum mismatch (actual: 0x{:x}, expected: 0x{:x}). \
-                     This is normal for checkpoints with CP_CRC_RECOVERY_FLAG.",
-                        actual_checksum,
-                        expected_checksum
-                    );
-                }
-            }
+            // `summary.footer.check_sum` is unused in Linux F2FS (zeroed in `reset_curseg` and
+            // never populated on write or validated in `read_normal_summaries`).
+            // `CP_CRC_RECOVERY_FLAG` only stores the checkpoint CRC32 in the upper 32 bits of
+            // `node_footer.cp_ver` for roll-forward recovery of fsync'd dnodes, and is unrelated to
+            // summary blocks.
             let n_nats = summary.n_nats;
             ensure!(
                 (n_nats as usize) <= summary.nat_journal.entries.len(),
@@ -525,6 +517,10 @@ impl Reader for F2fsReader {
         &self.superblock.uuid
     }
 
+    fn superblock_features(&self) -> u32 {
+        self.superblock.feature
+    }
+
     async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
         if let Some(entry) = self.nat().nat_journal.get(&nid) {
             return Ok(*entry);
@@ -545,10 +541,12 @@ impl Reader for F2fsReader {
 mod test {
     use super::*;
     use crate::dir::FileType;
+    use crate::nat::NatJournalEntry;
     use crate::{open_f2fs_test_image, xattr};
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use zerocopy::{FromZeros, IntoBytes};
 
     #[fuchsia::test]
     async fn test_open_fs() {
@@ -577,10 +575,9 @@ mod test {
         device.write(0, zero_block.as_ref()).await.expect("corrupt primary superblock");
 
         assert!(SuperBlock::read_from_device(device.as_ref(), SUPERBLOCK_OFFSET).await.is_err());
-        let backup_sb =
-            SuperBlock::read_from_device(device.as_ref(), BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET)
-                .await
-                .expect("read backup superblock");
+        let backup_sb = SuperBlock::read_from_device(device.as_ref(), SUPERBLOCK_BACKUP_OFFSET)
+            .await
+            .expect("read backup superblock");
 
         let f2fs = F2fsReader::open_device(device.clone()).await.expect("open via backup sb");
         assert_eq!(f2fs.superblock, backup_sb);
@@ -638,12 +635,14 @@ mod test {
         let inode = Inode::try_load(&f2fs, inlined_file_ino).await.expect("load inode");
         let block_size = inode.header.block_size;
         let size = inode.header.size;
-        assert_eq!(block_size, 1);
+        // 1 inode block + 1 xattr node block (for >200B security.selinux).
+        assert_eq!(block_size, 2);
         assert_eq!(size, 12);
         assert_eq!(inode.inline_data.unwrap().as_ref(), "inline_data\n".as_bytes());
 
         const REG_FILE_SIZE: u64 = 8 * BLOCK_SIZE as u64 + 8;
-        const REG_FILE_BLOCKS: u64 = 9 + 1;
+        // 9 data blocks + 1 inode block + 1 xattr node block (for >200B user.large).
+        const REG_FILE_BLOCKS: u64 = 9 + 1 + 1;
         let regular_file_ino =
             resolve_inode_path(&f2fs, "/a/b/c/regular").await.expect("resolve regular");
         let inode = Inode::try_load(&f2fs, regular_file_ino).await.expect("load inode");
@@ -823,24 +822,24 @@ mod test {
         //   $ ls /mnt/fscrypt -lR
 
         // /fscrypt/<a>/<b>/<symlink>
-        let str_a = "AHX-BgAAAAAiAepTbau770kVtZZSkTqJ";
-        let str_b = "oWyiJQAAAACw5k3rI32dxW_l-wz1nu_W";
-        let str_symlink = "YsyRRAAAAADXrhVBHLAGL1shtqsjROTj";
-        let bytes_symlink_content = b"AAAAAAAAAAAFjogCzA3_Y0YRK3TV3Nla";
-        let str_long_symlink = "8HdlFQAAAAD1TvcdNZAM79jF9O_6QEXo";
-        let bytes_long_symlink_content = b"AAAAAAAAAAC7KmUQzA5Bv_mxEMcqA9bR-dqwWaKSmHIYCHK_p4N4l4ZRy8KJ3a1t8RVGK44Ll3flih6u6kH9sIhoO4If8dBWGlX6WovAQ_b2arcBu4xfKZio7l9_FkYHgXE3Yn5kNrRQGdBNEBKtAp-KuqaFx223MiO-o9fA_EvClaviE4biaYo3Zg__az5xykMdormHw8wfyt9IWPDG1YcAGVMqq4EUk4g32TQ85Si6Fzm2Eh4R8AZWPpf5";
+        let str_a = "1DZZqgAAAADZERBOG5FjADeeW1by2GGc";
+        let str_b = "soKrYAAAAACNxIURAopu1_EibvFnI2AD";
+        let str_symlink = "bthgxgAAAABbTLAdp8BVp4ewUz7x39hJ";
+        let bytes_symlink_content = b"AAAAAAAAAAB7pPeh_urOtrJghrt2aqfN";
+        let str_long_symlink = "c5rW7wAAAABjwCNcpFULs6WZpyOlDfl0";
+        let bytes_long_symlink_content = b"AAAAAAAAAAAphBtRJnru785-4e7kPNzx1IABbsJVqJic_P6yuVpblxo0-34GXRF7dZYFtsXuMkQ_fERFJryG_psJsuwtY4XMNeLJtFQ-_eKHB_Qkw5uq4cuY2Tq9GUwEcj5zbRsr8JY1h0SaZ0TgR-6EO5GhzaAcK5BWKqaHUKoM3vTtgvFPU3zM_-RphKZNvu_c8V-dschsGFtKiy-QfBvnrXVIg0K9cKuy25z46f414XEHcNPYoJR-jD0h";
 
         let mut expected: HashSet<_> = [
             // files in fscrypt/ dir.
-            "3l37HwAAAAAg4XZfXcwPQpmp0DRZ-vsw",
-            "4TUzbgAAAAByjbOSD8TBbwLtA9YU_RuA",
-            "AHX-BgAAAAAiAepTbau770kVtZZSkTqJ",
-            "DZ4abQAAAACOyg96t6gSdIYOkxPWBacQ",
-            "lMsQ5QAAAABRqnJrkFFh82pYUr8IlUHmniZMvx4haWlrV8cyvbNMe-fbx8Rt0vDo1NqO7YJpebS-2W-Grg9oljTGjtkGU75780pbAapx9S7Olj26KexHwNEtDh9Dq2nmzqCoqwpTwo66xh0nbXEiT1BEyjSSz5IAxCUp1W-uC2D4hoBd3--XfDyvmGHyry6GYVah1qU17t3glSmG5jzakBm5WqhnEcKi0iRs6ZI8zZdNEV4Y7ejGgHpF2ZA4",
-            "NPkRRAAAAAAp3FfHErBolCpxdJ7vnwHB",
-            "rrzrnQAAAADsDv3oNUW9Q68rF0j7fXIW",
-            "XEhTwQAAAACsuC0dDmDYf6USvVdq9Ncc",
-            "Zws_zQAAAADDMEc89QBfN_hsCbJSQNNA",
+            "1DZZqgAAAADZERBOG5FjADeeW1by2GGc",
+            "5ow9NQAAAAAc5DMOz5DzDpqLdhnqO8CL",
+            "9fAYYgAAAAAF-rLxr_Le0vyuq4EEnhQb",
+            "jn9E8wAAAABapz5rb7RRuThDChPlyX9Eix-vXTElMvhIX0S8kokPfCv-pmTF28iHhiH-koRvEvBwn8TO3LaOPQc4TdSFz_46XGwBmIQ5jlF9sQHdNIuLlrqnYrlCzOuwP43H_o0V7miLqqA8wiCNSS2-G5vVPnx4TMkk6dFyZVGkRj9_JOKH0GhO6sgD1JNa2rrCmxPyp0Fn4E7ALY50jyD7NoqMhLTOMGKi3o4HzG4qsNScpGskmm3LkXbD",
+            "Jy7OvAAAAACZ_hz45tHw-n3TW9F9dnB5",
+            "M3l2ewAAAAC1xHTMOkx-1WBZn6Hp-gMS",
+            "pL7pvwAAAABb97Fc6u7EHo26hnepE0vD",
+            "T1BX2gAAAABBp92s-xpO2WNbaGHQXU0X",
+            "_udlmgAAAAAhZExIFulN4GN1LpRVslEv",
         ]
         .into_iter()
         .collect();
@@ -965,5 +964,104 @@ mod test {
                 entry.ino
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_non_compact_summary_block() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let orig = F2fsReader::open_device(device.clone()).await.expect("open ok");
+        let cp_start_block = orig.checkpoint_start_addr();
+        let orig_ver = orig.checkpoint().header.checkpoint_ver;
+        let cp_total_blocks = orig.checkpoint().header.cp_pack_total_block_count;
+        let summary_addr = orig.summary_block_addr();
+        let mut expected_journal = orig.nat().nat_journal.clone();
+        let checkpoint_a_addr = orig.superblock().cp_blkaddr;
+        let checkpoint_b_addr = checkpoint_a_addr + BLOCKS_PER_SEGMENT as u32;
+        let other_cp_addr =
+            if cp_start_block == checkpoint_a_addr { checkpoint_b_addr } else { checkpoint_a_addr };
+        drop(orig);
+
+        assert!(summary_addr < cp_start_block + cp_total_blocks - 1);
+
+        // Invalidate the inactive checkpoint so open_device cannot silently fall back to it.
+        let mut block = device.allocate_buffer(BLOCK_SIZE).await;
+        block.fill(0);
+        device
+            .write(other_cp_addr as u64 * BLOCK_SIZE as u64, block.as_ref())
+            .await
+            .expect("zero inactive checkpoint");
+
+        // Rewrite the active checkpoint header and its backup copy with CKPT_FLAG_COMPACT_SUMMARY
+        // cleared and CP_CRC_RECOVERY_FLAG set, updating the checkpoint CRC.
+        let update_cp_header = |buf: &mut [u8]| {
+            let mut header =
+                CheckpointHeader::read_from_bytes(&buf[..std::mem::size_of::<CheckpointHeader>()])
+                    .expect("parse checkpoint header");
+            header.ckpt_flags =
+                (header.ckpt_flags & !CKPT_FLAG_COMPACT_SUMMARY) | CP_CRC_RECOVERY_FLAG;
+            buf[..std::mem::size_of::<CheckpointHeader>()].copy_from_slice(header.as_bytes());
+            let checksum_offset = header.checksum_offset as usize;
+            let crc = f2fs_crc32(F2FS_MAGIC, &buf[..checksum_offset]);
+            buf[checksum_offset..checksum_offset + std::mem::size_of::<u32>()]
+                .copy_from_slice(crc.as_bytes());
+        };
+
+        for cp_blk in [cp_start_block, cp_start_block + cp_total_blocks - 1] {
+            let offset = cp_blk as u64 * BLOCK_SIZE as u64;
+            device.read(offset, block.as_mut()).await.expect("read checkpoint block");
+            let mut data = block.to_vec();
+            update_cp_header(&mut data);
+            block.copy_from_slice(&data);
+            device.write(offset, block.as_ref()).await.expect("write checkpoint block");
+        }
+
+        // Write a non-compact SummaryBlock at `summary_addr` with `footer.check_sum == 0`
+        // (matching Linux F2FS `reset_curseg` / `write_current_sum_page` behavior).
+        let mut summary = SummaryBlock::new_zeroed();
+        const SENTINEL_NID: u32 = 0x00ff_ffff;
+        assert!(expected_journal.len() < summary.nat_journal.entries.len());
+        assert!(
+            expected_journal
+                .insert(
+                    SENTINEL_NID,
+                    RawNatEntry { version: 7, ino: SENTINEL_NID, block_addr: 0x1234 },
+                )
+                .is_none()
+        );
+        summary.n_nats = expected_journal.len() as u16;
+        for (i, (&ino, &entry)) in expected_journal.iter().enumerate() {
+            summary.nat_journal.entries[i] = NatJournalEntry { ino, entry };
+        }
+        summary.footer.entry_type = 0; // SUM_TYPE_DATA
+        summary.footer.check_sum = 0;
+
+        block.copy_from_slice(summary.as_bytes());
+        device
+            .write(summary_addr as u64 * BLOCK_SIZE as u64, block.as_ref())
+            .await
+            .expect("write non-compact summary block");
+
+        // Opening the image must succeed on the non-compact summary path with
+        // CP_CRC_RECOVERY_FLAG set and summary.footer.check_sum == 0.
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open non-compact ok");
+        let reopened_ver = f2fs.checkpoint().header.checkpoint_ver;
+        let reopened_flags = f2fs.checkpoint().header.ckpt_flags;
+        assert_eq!(f2fs.checkpoint_start_addr(), cp_start_block);
+        assert_eq!(reopened_ver, orig_ver);
+        assert_eq!(reopened_flags & CKPT_FLAG_COMPACT_SUMMARY, 0);
+        assert_ne!(reopened_flags & CP_CRC_RECOVERY_FLAG, 0);
+        assert_eq!(f2fs.nat().nat_journal, expected_journal);
+        let root_entries = f2fs.readdir(f2fs.root_ino()).await.expect("readdir ok");
+        assert!(!root_entries.is_empty());
+
+        // An invalid summary footer entry_type (SUM_TYPE_NODE instead of SUM_TYPE_DATA) must fail.
+        summary.footer.entry_type = 1;
+        block.copy_from_slice(summary.as_bytes());
+        device
+            .write(summary_addr as u64 * BLOCK_SIZE as u64, block.as_ref())
+            .await
+            .expect("write invalid summary block");
+        drop(block);
+        assert!(F2fsReader::open_device(device).await.is_err());
     }
 }

@@ -1488,12 +1488,13 @@ mod tests {
 
     #[test]
     fn test_rcu_droppable() {
-        assert_rcu_droppable::<LevelA>();
-        assert_rcu_droppable::<TerminalD>();
+        fn assert_for_level<L: crate::LockLevel>() {
+            assert_rcu_droppable::<LockDepMutex<i32, L>>();
+            assert_rcu_droppable::<LockDepRwLock<i32, L>>();
+        }
         assert_rcu_droppable::<DynamicLockDepMutex<i32>>();
         assert_rcu_droppable::<DynamicLockDepRwLock<i32>>();
-        assert_rcu_droppable::<LockDepMutex<i32, LevelA>>();
-        assert_rcu_droppable::<LockDepRwLock<i32, LevelA>>();
+        assert_for_level::<LevelA>();
     }
 }
 

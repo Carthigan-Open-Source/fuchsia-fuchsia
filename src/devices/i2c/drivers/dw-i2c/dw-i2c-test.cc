@@ -100,6 +100,7 @@ class FakeDwI2cController {
   static constexpr size_t kClrTxAbrt = 0x54;             // ClearTxAbrtReg
   static constexpr size_t kClrStopDet = 0x60;            // ClearStopDetReg
   static constexpr size_t kEnable = 0x6c;                // EnableReg
+  static constexpr size_t kStatus = 0x70;                // StatusReg
   static constexpr size_t kTxFifoLevel = 0x74;           // TxFifoLevelReg
   static constexpr size_t kRxFifoLevel = 0x78;           // RxFifoLevelReg
   static constexpr size_t kTxAbrtSource = 0x80;          // TxAbrtSourceReg
@@ -217,9 +218,21 @@ class FakeDwI2cController {
       }
       RegLocked(kEnableStatus) = val & 0x1u;
       if ((val & 0x1u) == 0) {
+        activity_set_on_disable_ = StatusReg::Get().FromValue(RegLocked(kStatus)).activity() != 0;
         FlushFifosLocked();
+        remaining_activity_reads_ = 0;
+        RegLocked(kStatus) =
+            StatusReg::Get().FromValue(RegLocked(kStatus)).set_activity(0).reg_value();
       }
       UpdateTxFifoStateLocked();
+    });
+
+    OnRead(kStatus, [this]() {
+      const uint32_t val = RegLocked(kStatus);
+      if (remaining_activity_reads_ > 0 && --remaining_activity_reads_ == 0) {
+        RegLocked(kStatus) = StatusReg::Get().FromValue(val).set_activity(0).reg_value();
+      }
+      return val;
     });
 
     // Report FIFO depths of 8 for tx and rx.
@@ -316,6 +329,26 @@ class FakeDwI2cController {
     retrigger_on_stop_det_clear_ = true;
   }
 
+  // Leaves StatusReg::activity() asserted when STOP_DET fires, clearing it after
+  // `status_reads_before_clear` reads of StatusReg (or on disable), simulating clock-sync / tBUF
+  // lag after the final STOP.
+  void KeepActivitySetOnStop(uint32_t status_reads_before_clear) {
+    std::lock_guard lock(lock_);
+    activity_reads_on_stop_ = status_reads_before_clear;
+  }
+
+  bool activity_set_on_disable() const {
+    std::lock_guard lock(lock_);
+    return activity_set_on_disable_;
+  }
+
+  // On the next STOP_DET, leaves `remaining_level` commands in TxFifoLevelReg so the driver must
+  // wait for a subsequent STOP_DET once the FIFO finishes draining.
+  void HoldTxFifoOnNextStop(uint32_t remaining_level) {
+    std::lock_guard lock(lock_);
+    hold_tx_fifo_on_next_stop_ = remaining_level;
+  }
+
   void QueueCannedRxBytes(std::initializer_list<uint8_t> bytes) {
     std::lock_guard lock(lock_);
     canned_rx_bytes_.insert(canned_rx_bytes_.end(), bytes);
@@ -405,16 +438,27 @@ class FakeDwI2cController {
     if (abort_source_) {
       RegLocked(kTxAbrtSource) = *std::exchange(abort_source_, std::nullopt);
       raw.set_tx_abrt(1);
+      tx_fifo_level_ = 0;
+      pending_wire_rx_.clear();
+      stop_pending_ = false;
+    } else if (hold_tx_fifo_on_next_stop_ > 0 && stop_pending_) {
+      raw.set_stop_det(1);
+      tx_fifo_level_ = std::exchange(hold_tx_fifo_on_next_stop_, 0);
     } else {
       rx_fifo_.insert(rx_fifo_.end(), pending_wire_rx_.begin(), pending_wire_rx_.end());
       if (stop_pending_) {
         raw.set_stop_det(1);
+        if (activity_reads_on_stop_ > 0) {
+          remaining_activity_reads_ = activity_reads_on_stop_;
+          RegLocked(kStatus) =
+              StatusReg::Get().FromValue(RegLocked(kStatus)).set_activity(1).reg_value();
+        }
       }
+      tx_fifo_level_ = 0;
+      pending_wire_rx_.clear();
+      stop_pending_ = false;
     }
     RegLocked(kRawIntrStat) = raw.reg_value();
-    tx_fifo_level_ = 0;
-    pending_wire_rx_.clear();
-    stop_pending_ = false;
     UpdateTxFifoStateLocked();
     UpdateRxFifoStateLocked();
   }
@@ -465,6 +509,10 @@ class FakeDwI2cController {
   bool stick_enabled_ = false;
   std::optional<uint32_t> abort_source_;
   bool retrigger_on_stop_det_clear_ = false;
+  uint32_t activity_reads_on_stop_ = 0;
+  uint32_t remaining_activity_reads_ = 0;
+  bool activity_set_on_disable_ = false;
+  uint32_t hold_tx_fifo_on_next_stop_ = 0;
   uint32_t irq_trigger_count_ = 0;
   uint32_t spurious_retrigger_count_ = 0;
   fake_mmio::FakeMmioRegRegion mmio_;
@@ -1398,6 +1446,104 @@ TEST_F(DwI2cTransactTest, DrainsRetriggeredInterruptOnAck) {
   // Verify a subsequent transaction still wakes cleanly via irq_port_.
   ASSERT_OK(Transact({WriteOp({0x33, 0x44}, /*stop=*/true)}));
   EXPECT_EQ(controller_.irq_trigger_count(), 3u);
+  ExpectIdle();
+}
+
+TEST_F(DwI2cTransactTest, MultiOpWithIntermediateStopDoesNotRestart) {
+  controller_.QueueCannedRxBytes({0xaa, 0xbb});
+  zx::result reads = Transact({WriteOp({0x01, 0x02}, /*stop=*/true), ReadOp(2, /*stop=*/true),
+                               WriteOp({0x03, 0x04}, /*stop=*/true)});
+  ASSERT_OK(reads);
+  ASSERT_EQ(reads->size(), 1u);
+  EXPECT_EQ(reads->at(0), (std::vector<uint8_t>{0xaa, 0xbb}));
+  // Each STOP-delimited segment completes on its own STOP_DET before the next op is queued.
+  EXPECT_EQ(controller_.irq_trigger_count(), 3u);
+  ExpectIdle();
+
+  const std::vector<FakeDwI2cController::RecordedCommand> cmds = controller_.TakeTxCommands();
+  ASSERT_EQ(cmds.size(), 6u);
+  EXPECT_FALSE(cmds[0].is_read);
+  EXPECT_EQ(cmds[0].data, 0x01);
+  EXPECT_FALSE(cmds[0].start);
+  EXPECT_FALSE(cmds[0].stop);
+  EXPECT_FALSE(cmds[1].is_read);
+  EXPECT_EQ(cmds[1].data, 0x02);
+  EXPECT_FALSE(cmds[1].start);
+  EXPECT_TRUE(cmds[1].stop);
+  // The read op following a write STOP must not set RESTART (`start == false`).
+  EXPECT_TRUE(cmds[2].is_read);
+  EXPECT_FALSE(cmds[2].start);
+  EXPECT_FALSE(cmds[2].stop);
+  EXPECT_TRUE(cmds[3].is_read);
+  EXPECT_FALSE(cmds[3].start);
+  EXPECT_TRUE(cmds[3].stop);
+  // The write op following a read STOP must not set RESTART (`start == false`).
+  EXPECT_FALSE(cmds[4].is_read);
+  EXPECT_EQ(cmds[4].data, 0x03);
+  EXPECT_FALSE(cmds[4].start);
+  EXPECT_FALSE(cmds[4].stop);
+  EXPECT_FALSE(cmds[5].is_read);
+  EXPECT_EQ(cmds[5].data, 0x04);
+  EXPECT_FALSE(cmds[5].start);
+  EXPECT_TRUE(cmds[5].stop);
+}
+
+TEST_F(DwI2cTransactTest, DrainsTrailingRxOnStopDet) {
+  // Two ReadOps in one segment totaling > tx_fifo_depth_ (8): the second ReadOp raises RX_TL to
+  // 5 (6 - 1), so after the first 8 bytes drain on RX_FULL, the final 2 bytes stay below RX_TL
+  // and must be drained via the STOP_DET path.
+  controller_.QueueCannedRxBytes({0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25});
+  zx::result reads = Transact({ReadOp(4, /*stop=*/false), ReadOp(6, /*stop=*/true)});
+  ASSERT_OK(reads);
+  ASSERT_EQ(reads->size(), 2u);
+  EXPECT_EQ(reads->at(0), (std::vector<uint8_t>{0x10, 0x11, 0x12, 0x13}));
+  EXPECT_EQ(reads->at(1), (std::vector<uint8_t>{0x20, 0x21, 0x22, 0x23, 0x24, 0x25}));
+  EXPECT_EQ(controller_.irq_trigger_count(), 2u);
+  ExpectIdle();
+}
+
+TEST_F(DwI2cTransactTest, WaitsForBusIdleBeforeDisable) {
+  controller_.KeepActivitySetOnStop(/*status_reads_before_clear=*/2);
+
+  ASSERT_OK(Transact({WriteOp({0x01, 0x02}, /*stop=*/true)}));
+  EXPECT_EQ(controller_.irq_trigger_count(), 1u);
+  // WaitBusBusy() must poll StatusReg::activity() until it clears before Disable() runs.
+  EXPECT_FALSE(controller_.activity_set_on_disable());
+  ExpectIdle();
+}
+
+TEST_F(DwI2cTransactTest, CompletesWhenBusStaysBusyBeforeDisable) {
+  // Activity remains set past WaitBusBusy()'s poll budget; an already-completed transfer still
+  // succeeds and proceeds to Disable().
+  controller_.KeepActivitySetOnStop(/*status_reads_before_clear=*/1000);
+
+  ASSERT_OK(Transact({WriteOp({0x01, 0x02}, /*stop=*/true)}));
+  EXPECT_EQ(controller_.irq_trigger_count(), 1u);
+  EXPECT_TRUE(controller_.activity_set_on_disable());
+  ExpectIdle();
+}
+
+TEST_F(DwI2cTransactTest, StopDetWithNonEmptyTxFifoKeepsWaiting) {
+  controller_.HoldTxFifoOnNextStop(1);
+
+  ASSERT_OK(Transact({WriteOp({0x01, 0x02}, /*stop=*/true)}));
+  // First STOP_DET arrived with tx_fifo_level == 1 (e.g. early STOP before the TX FIFO drained);
+  // the driver must keep waiting until the TX FIFO empties.
+  EXPECT_EQ(controller_.irq_trigger_count(), 2u);
+  ExpectIdle();
+}
+
+TEST_F(DwI2cTransactTest, RejectsInvalidOps) {
+  // Final op must have stop set (both single-op and when an earlier op has stop set).
+  EXPECT_STATUS(Transact({WriteOp({0x01}, /*stop=*/false)}), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(Transact({WriteOp({0x01}, /*stop=*/true), ReadOp(1, /*stop=*/false)}),
+                ZX_ERR_INVALID_ARGS);
+  // Zero-length reads and writes are invalid.
+  EXPECT_STATUS(Transact({ReadOp(0, /*stop=*/true)}), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(Transact({WriteOp({}, /*stop=*/true)}), ZX_ERR_INVALID_ARGS);
+
+  EXPECT_TRUE(controller_.TakeTxCommands().empty());
+  EXPECT_EQ(controller_.irq_trigger_count(), 0u);
   ExpectIdle();
 }
 

@@ -6,6 +6,7 @@ package tefmocheck
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"os/exec"
@@ -37,6 +38,8 @@ const (
 	exonerationDryRunTagKey      = "luci_exoneration_v2_dry_run"
 	exonerationFailureRateTagKey = "luci_exoneration_v2_failure_rate"
 	exonerationFlakeRateTagKey   = "luci_exoneration_v2_flake_rate"
+	exonerationCIEvidenceTagKey  = "luci_exoneration_v2_ci_evidence"
+	exonerationIDSourceTagKey    = "luci_exoneration_v2_id_source"
 
 	// minFreshFailureVerdicts is the minimum number of newer source verdicts
 	// required before overriding an older ID's stability decision, preventing
@@ -69,6 +72,9 @@ func LoadExonerationConfig(path string) (*ExonerationConfig, error) {
 	var cfg ExonerationConfig
 	if err := jsonutil.ReadFromFile(path, &cfg); err != nil {
 		return nil, fmt.Errorf("reading exoneration config: %w", err)
+	}
+	if cfg.Project == "" {
+		return nil, fmt.Errorf("project is required")
 	}
 	if cfg.LUCIAnalysisHost == "" {
 		return nil, fmt.Errorf("luci_analysis_host is required")
@@ -359,14 +365,14 @@ func recentVerdictsAfter(tv *analysispb.TestVariantStabilityAnalysis, minPositio
 }
 
 func pickFailureRate(newer, older *analysispb.TestVariantStabilityAnalysis, olderPos int64) *analysispb.TestVariantStabilityAnalysis_FailureRate {
-	if newer.GetFailureRate().GetIsMet() || recentVerdictsAfter(newer, olderPos) >= minFreshFailureVerdicts {
+	if older.GetFailureRate() == nil || newer.GetFailureRate().GetIsMet() || recentVerdictsAfter(newer, olderPos) >= minFreshFailureVerdicts {
 		return newer.GetFailureRate()
 	}
 	return older.GetFailureRate()
 }
 
 func pickFlakeRate(newer, older *analysispb.TestVariantStabilityAnalysis, olderPos int64, criteria *analysispb.TestStabilityCriteria) *analysispb.TestVariantStabilityAnalysis_FlakeRate {
-	if newer.GetFlakeRate().GetIsMet() {
+	if older.GetFlakeRate() == nil || newer.GetFlakeRate().GetIsMet() {
 		return newer.GetFlakeRate()
 	}
 	minWindow := criteria.GetFlakeRate().GetMinWindow()
@@ -380,10 +386,44 @@ func pickFlakeRate(newer, older *analysispb.TestVariantStabilityAnalysis, olderP
 	return older.GetFlakeRate()
 }
 
-// selectStabilityAnalysis picks the fresher of structuredID and legacyID once
+type stabilityVerdict struct {
+	analysis   *analysispb.TestVariantStabilityAnalysis
+	idSource   string
+	ciEvidence bool
+}
+
+func hasCIFailureEvidence(fr *analysispb.TestVariantStabilityAnalysis_FailureRate) bool {
+	for _, rv := range fr.GetRecentVerdicts() {
+		if rv.GetUnexpectedRuns() > 0 && len(rv.GetChangelists()) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCIFlakeEvidence(fl *analysispb.TestVariantStabilityAnalysis_FlakeRate) bool {
+	for _, ex := range fl.GetFlakeExamples() {
+		if len(ex.GetChangelists()) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func verdictSource(met, fromNewer bool, newerSrc, olderSrc string) string {
+	if !met {
+		return ""
+	}
+	if fromNewer {
+		return newerSrc
+	}
+	return olderSrc
+}
+
+// resolveStabilityVerdict picks the fresher of structuredID and legacyID once
 // it has sufficient newer history, evaluated independently for FailureRate and
-// FlakeRate.
-func selectStabilityAnalysis(res *stabilityResult, structuredID, legacyID string) *analysispb.TestVariantStabilityAnalysis {
+// FlakeRate, and records which ID source and CI evidence backed the verdict.
+func resolveStabilityVerdict(res *stabilityResult, structuredID, legacyID string) *stabilityVerdict {
 	if res == nil || len(res.analyses) == 0 {
 		return nil
 	}
@@ -398,15 +438,45 @@ func selectStabilityAnalysis(res *stabilityResult, structuredID, legacyID string
 		return nil
 	}
 	newer, older, olderPos := orderByFreshness(structuredTV, legacyTV)
+	newerSrc, olderSrc := "structured", "legacy"
+	if newer == legacyTV {
+		newerSrc, olderSrc = "legacy", "structured"
+	}
+
 	fr := pickFailureRate(newer, older, olderPos)
 	fl := pickFlakeRate(newer, older, olderPos, res.criteria)
 	if !fr.GetIsMet() && !fl.GetIsMet() {
 		return nil
 	}
-	return &analysispb.TestVariantStabilityAnalysis{
-		FailureRate: fr,
-		FlakeRate:   fl,
+
+	frSrc := verdictSource(fr.GetIsMet(), fr == newer.GetFailureRate(), newerSrc, olderSrc)
+	flSrc := verdictSource(fl.GetIsMet(), fl == newer.GetFlakeRate(), newerSrc, olderSrc)
+	idSource := cmp.Or(frSrc, flSrc)
+	if frSrc != "" && flSrc != "" && frSrc != flSrc {
+		idSource = "mixed"
 	}
+
+	return &stabilityVerdict{
+		analysis: &analysispb.TestVariantStabilityAnalysis{
+			FailureRate: fr,
+			FlakeRate:   fl,
+		},
+		idSource: idSource,
+		// Check both RecentVerdicts and FlakeExamples so ci_evidence is true
+		// whenever either picked window shows CI failure or CI flake activity,
+		// even if the other criterion was what crossed IsMet.
+		ciEvidence: hasCIFailureEvidence(fr) || hasCIFlakeEvidence(fl),
+	}
+}
+
+// selectStabilityAnalysis picks the fresher of structuredID and legacyID once
+// it has sufficient newer history, evaluated independently for FailureRate and
+// FlakeRate.
+func selectStabilityAnalysis(res *stabilityResult, structuredID, legacyID string) *analysispb.TestVariantStabilityAnalysis {
+	if verdict := resolveStabilityVerdict(res, structuredID, legacyID); verdict != nil {
+		return verdict.analysis
+	}
+	return nil
 }
 
 func exonerationExplanation(tv *analysispb.TestVariantStabilityAnalysis) string {
@@ -424,65 +494,146 @@ func exonerationExplanation(tv *analysispb.TestVariantStabilityAnalysis) string 
 	}
 }
 
-func applyVerdict(dryRun bool, status *runtests.TestStatus, explanation *string, tags *[]build.TestTag, tv *analysispb.TestVariantStabilityAnalysis) {
+func applyVerdict(dryRun bool, status *runtests.TestStatus, explanation *string, tags *[]build.TestTag, verdict *stabilityVerdict) {
 	if dryRun {
 		*tags = insertTestTag(*tags, exonerationDryRunTagKey, "true")
 	} else {
 		*status = runtests.TestExonerated
-		*explanation = exonerationExplanation(tv)
+		*explanation = exonerationExplanation(verdict.analysis)
 	}
-	if tv.GetFailureRate().GetIsMet() {
+	if verdict.analysis.GetFailureRate().GetIsMet() {
 		*tags = insertTestTag(*tags, exonerationFailureRateTagKey, "true")
 	}
-	if tv.GetFlakeRate().GetIsMet() {
+	if verdict.analysis.GetFlakeRate().GetIsMet() {
 		*tags = insertTestTag(*tags, exonerationFlakeRateTagKey, "true")
+	}
+	ciEvidence := "false"
+	if verdict.ciEvidence {
+		ciEvidence = "true"
+	}
+	*tags = insertTestTag(*tags, exonerationCIEvidenceTagKey, ciEvidence)
+	if verdict.idSource != "" {
+		*tags = insertTestTag(*tags, exonerationIDSourceTagKey, verdict.idSource)
+	}
+}
+
+type caseVerdict struct {
+	index   int
+	verdict *stabilityVerdict
+}
+
+type targetEntryEval struct {
+	testIndex       int
+	detailVerdict   *stabilityVerdict
+	caseVerdicts    []caseVerdict
+	missedCaseIdxs  []int
+	fullyExonerated bool
+}
+
+func evaluateTestEntry(testIndex int, t *runtests.TestDetails, stability *stabilityResult) targetEntryEval {
+	if len(t.Cases) == 0 {
+		verdict := resolveStabilityVerdict(stability, structuredDetailTestID(t), t.Name)
+		return targetEntryEval{
+			testIndex:       testIndex,
+			detailVerdict:   verdict,
+			fullyExonerated: verdict != nil,
+		}
+	}
+
+	scheme := resultdb.DetermineScheme(t)
+	target := resultdb.DetermineSubInvocationTarget(t)
+	var caseVerdicts []caseVerdict
+	var missedCaseIdxs []int
+	remainingFailedCases := 0
+	for j := range t.Cases {
+		tc := &t.Cases[j]
+		if tc.Status == runtests.TestPrecluded {
+			// Keep the suite unexonerated so that precluded cases are retried.
+			remainingFailedCases++
+			continue
+		}
+		if !runtests.IsFailure(tc.Status) || tc.Status == runtests.TestExonerated {
+			continue
+		}
+		if caseIsInScope(tc) {
+			if verdict := resolveStabilityVerdict(stability, structuredCaseTestID(target, scheme, t, tc), resultdb.LegacyTestCaseIDForCase(t, tc)); verdict != nil {
+				caseVerdicts = append(caseVerdicts, caseVerdict{index: j, verdict: verdict})
+				continue
+			}
+			missedCaseIdxs = append(missedCaseIdxs, j)
+		}
+		remainingFailedCases++
+	}
+	return targetEntryEval{
+		testIndex:       testIndex,
+		caseVerdicts:    caseVerdicts,
+		missedCaseIdxs:  missedCaseIdxs,
+		fullyExonerated: len(caseVerdicts) > 0 && remainingFailedCases == 0,
+	}
+}
+
+func markBlockedDryRun(t *runtests.TestDetails, eval targetEntryEval) {
+	t.Tags = insertTestTag(t.Tags, exonerationDryRunTagKey, "false")
+	for _, cv := range eval.caseVerdicts {
+		t.Cases[cv.index].Tags = insertTestTag(t.Cases[cv.index].Tags, exonerationDryRunTagKey, "false")
+	}
+	for _, j := range eval.missedCaseIdxs {
+		t.Cases[j].Tags = insertTestTag(t.Cases[j].Tags, exonerationDryRunTagKey, "false")
 	}
 }
 
 func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTargets map[string]bool, stability *stabilityResult) {
+	var evals []targetEntryEval
+	entryCount := make(map[string]int)
+	hasUnexoneratedEntry := make(map[string]bool)
+
 	for i := range tests {
 		t := &tests[i]
 		if !failedTargets[t.Name] || !isExonerableStatus(t.Status) {
 			continue
 		}
+		eval := evaluateTestEntry(i, t, stability)
+		evals = append(evals, eval)
+		if !eval.fullyExonerated {
+			hasUnexoneratedEntry[t.Name] = true
+		}
+		entryCount[t.Name]++
+	}
+
+	for _, eval := range evals {
+		t := &tests[eval.testIndex]
+		// If the same target ran multiple failing times in one shard (e.g.
+		// in-task re-execution or separate cases vs setup_class), require every
+		// failing entry to qualify before marking any entry EXONERATED; otherwise
+		// recipe_modules/testing/api.py's terminal-result check on the last entry
+		// would mask earlier unexonerated failures.
+		if entryCount[t.Name] > 1 && hasUnexoneratedEntry[t.Name] {
+			if dryRun {
+				markBlockedDryRun(t, eval)
+			}
+			continue
+		}
 
 		if len(t.Cases) == 0 {
-			if tv := selectStabilityAnalysis(stability, structuredDetailTestID(t), t.Name); tv != nil {
-				applyVerdict(dryRun, &t.Status, &t.ExonerationExplanation, &t.Tags, tv)
+			if eval.detailVerdict != nil {
+				applyVerdict(dryRun, &t.Status, &t.ExonerationExplanation, &t.Tags, eval.detailVerdict)
 			} else if dryRun {
 				t.Tags = insertTestTag(t.Tags, exonerationDryRunTagKey, "false")
 			}
 			continue
 		}
 
-		scheme := resultdb.DetermineScheme(t)
-		target := resultdb.DetermineSubInvocationTarget(t)
-		matchedCases := 0
-		remainingFailedCases := 0
-		for j := range t.Cases {
-			tc := &t.Cases[j]
-			if tc.Status == runtests.TestPrecluded {
-				// Keep the suite unexonerated so that precluded cases are retried.
-				remainingFailedCases++
-				continue
+		for _, cv := range eval.caseVerdicts {
+			tc := &t.Cases[cv.index]
+			applyVerdict(dryRun, &tc.Status, &tc.ExonerationExplanation, &tc.Tags, cv.verdict)
+		}
+		if dryRun {
+			for _, j := range eval.missedCaseIdxs {
+				t.Cases[j].Tags = insertTestTag(t.Cases[j].Tags, exonerationDryRunTagKey, "false")
 			}
-			if !runtests.IsFailure(tc.Status) || tc.Status == runtests.TestExonerated {
-				continue
-			}
-			if caseIsInScope(tc) {
-				if tv := selectStabilityAnalysis(stability, structuredCaseTestID(target, scheme, t, tc), resultdb.LegacyTestCaseIDForCase(t, tc)); tv != nil {
-					matchedCases++
-					applyVerdict(dryRun, &tc.Status, &tc.ExonerationExplanation, &tc.Tags, tv)
-					continue
-				}
-				if dryRun {
-					tc.Tags = insertTestTag(tc.Tags, exonerationDryRunTagKey, "false")
-				}
-			}
-			remainingFailedCases++
 		}
 
-		if matchedCases > 0 && remainingFailedCases == 0 {
+		if eval.fullyExonerated {
 			if dryRun {
 				t.Tags = insertTestTag(t.Tags, exonerationDryRunTagKey, "true")
 			} else {

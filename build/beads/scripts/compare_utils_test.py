@@ -1648,6 +1648,25 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
             ),
             "BAR=2 FOO=1 rustc main.rs",
         )
+        self.assertEqual(
+            compare_utils.extract_rustc_cmd_with_env(
+                compare_utils.shell_utils.ShellCommand(
+                    'mkdir -p exe.unstripped && rm -rf "exe.unstripped/foo.rustc_temps"'
+                    " && python3 -S ../../build/rbe/rustc_remote_wrapper.py --"
+                    " RUST_BACKTRACE=1 ../../prebuilt/third_party/rust/bin/rustc"
+                    ' -Ztemps-dir="exe.unstripped/foo.rustc_temps" --crate-name=foo'
+                    " ../../src/foo/main.rs -o exe.unstripped/foo"
+                    " || { _rc=$?; python3 -S ../../build/toolchain/finalize_rust_depfile.py"
+                    ' --cleanup-temps-on-failure="exe.unstripped/foo.rustc_temps"'
+                    " -- -Copt-level=2 ; exit $_rc; }"
+                    " && python3 -S ../../build/toolchain/finalize_rust_depfile.py"
+                    ' --depfile="foo.d" --cleanup-temps-dir="exe.unstripped/foo.rustc_temps"'
+                )
+            ),
+            "RUST_BACKTRACE=1 ../../prebuilt/third_party/rust/bin/rustc"
+            " -Ztemps-dir=exe.unstripped/foo.rustc_temps --crate-name=foo"
+            " ../../src/foo/main.rs -o exe.unstripped/foo",
+        )
 
     def test_compare_clang_cpp_compile_success(self) -> None:
         query = CompareCommandsQuery(

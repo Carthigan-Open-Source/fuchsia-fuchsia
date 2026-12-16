@@ -2,9 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::reader::blob_children_reader::{
-    BlobChildrenReader, BlobFilter, BlobSnapshot, SnapshotBlobMap,
-};
+use crate::reader::blob_children_reader::{BlobFilter, PendingBlob, fetch_pending_blobs};
 use crate::reader::error::ReaderError;
 use crate::reader::{
     DiagnosticsHierarchy, MissingValueReason, PartialNodeHierarchy, Property, ReadableTree,
@@ -16,7 +14,8 @@ use fuchsia_sync::Mutex;
 use futures::prelude::*;
 use futures::stream::FuturesUnordered;
 use inspect_format::LinkNodeDisposition;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,165 +26,309 @@ use std::time::Duration;
 /// implementation of `DurationExt::after_now` used for timeouts.
 const MAX_READ_TIME: std::time::Duration = std::time::Duration::from_secs(60 * 10);
 
-/// Maximum node depth expanded when converting a [`SnapshotTree`] into a [`DiagnosticsHierarchy`].
+/// Maximum node depth expanded when converting a tree into a [`DiagnosticsHierarchy`].
 pub(super) const MAX_EXPAND_DEPTH: usize = 128;
 
-/// Contains the snapshot of the hierarchy and snapshots of all the lazy nodes and external blobs
-/// in the hierarchy.
-#[derive(Debug)]
+/// Contains the snapshot of the hierarchy and snapshots of all the lazy nodes in the hierarchy.
+///
+/// Drops all [`ReadableTree`] handles before returning and does not scan snapshots or fetch
+/// external [`LinkNodeDisposition::Blob`] payloads. To read a tree into a
+/// [`DiagnosticsHierarchy`] with external blobs expanded, use [`read`], [`read_with_timeout`], or
+/// [`read_with_timeout_and_blob_filter`].
 pub struct SnapshotTree {
+    // Held alive until dropped (for example, by reader snapshot benchmarks).
+    #[cfg_attr(not(test), allow(dead_code))]
     snapshot: Snapshot,
     children: SnapshotTreeMap,
-    blobs: SnapshotBlobMap,
-}
-
-impl SnapshotTree {
-    /// Loads a snapshot tree from the given inspect tree.
-    #[cfg(target_os = "fuchsia")]
-    pub async fn try_from_proxy(
-        tree: &fidl_fuchsia_inspect::TreeProxy,
-    ) -> Result<SnapshotTree, ReaderError> {
-        load_snapshot_tree(tree, MAX_READ_TIME, &Default::default(), BlobFilter::AllowAll).await
-    }
-
-    pub async fn try_from_with_timeout<T: ReadableTree + Send + Sync + Clone>(
-        tree: &T,
-        lazy_child_timeout: Duration,
-        timeout_counter: &UintProperty,
-    ) -> Result<SnapshotTree, ReaderError> {
-        load_snapshot_tree(tree, lazy_child_timeout, timeout_counter, BlobFilter::AllowAll).await
-    }
-
-    /// Loads a snapshot tree from the given inspect tree while applying a pre-fetch `blob_filter`
-    /// to external `LinkNodeDisposition::Blob` links.
-    ///
-    /// Non-blob properties and lazy `Child`/`Inline` trees are not filtered by `blob_filter`.
-    pub async fn try_from_with_timeout_and_blob_filter<T: ReadableTree + Send + Sync + Clone>(
-        tree: &T,
-        lazy_child_timeout: Duration,
-        timeout_counter: &UintProperty,
-        blob_filter: BlobFilter<'_, '_>,
-    ) -> Result<SnapshotTree, ReaderError> {
-        load_snapshot_tree(tree, lazy_child_timeout, timeout_counter, blob_filter).await
-    }
-}
-
-impl<T> TryFrom<Trees<T>> for SnapshotTree {
-    type Error = ReaderError;
-
-    /// Synchronously unwraps a fully populated [`Trees`] graph into an owned [`SnapshotTree`]
-    /// without performing any snapshot scanning or async I/O.
-    ///
-    /// # Assumptions
-    ///
-    /// Callers (specifically [`load_snapshot_tree`]) must ensure the following steps have
-    /// completed across the entire hierarchy before invoking `try_from`:
-    /// 1. **Lazy child discovery (`enqueue_children`)**: All `Child` and `Inline` subtrees have
-    ///    been opened and recorded in `trees.children` (or `trees.child_errors` on failure).
-    /// 2. **VMO snapshotting (`resolve_snapshot`)**: `trees.resolved_snapshot` is `Some(...)` on
-    ///    every node in `trees` (panics if still `None`).
-    /// 3. **Blob discovery and loading ([`BlobChildrenReader::read_blobs`])**: All
-    ///    `LinkNodeDisposition::Blob` links on the root and every resolved child `Trees<T>` have
-    ///    already been scanned, filtered, and populated into each node's `trees.blobs` map.
-    /// 4. **Unique `Arc` ownership**: Temporary `Arc<Trees<T>>` clones held during discovery and
-    ///    blob loading (such as `discovered` and `pending_reads`) have been dropped so
-    ///    `Arc::into_inner` succeeds on each child (returns `Err(ReaderError::Internal)`
-    ///    otherwise).
-    fn try_from(trees: Trees<T>) -> Result<Self, Self::Error> {
-        let snapshot =
-            trees.resolved_snapshot.into_inner().expect("lazy initialization must be performed")?;
-        let blobs = trees.blobs.into_inner();
-
-        let mut children_map: SnapshotTreeMap = BTreeMap::new();
-
-        // Iterate through successfully discovered children Arc<Trees<T>>.
-        for child_arc in trees.children.into_inner().into_iter() {
-            // Get the child's name to use as the key in the map.
-            if child_arc.name.is_some() {
-                let Some(mut child) = Arc::into_inner(child_arc) else {
-                    return Err(ReaderError::Internal);
-                };
-                let name = child.name.take().unwrap_or_default();
-                let child_result = SnapshotTree::try_from(child);
-
-                children_map.insert(name, child_result);
-            }
-            // If a child has no name, it cannot be represented in the map; skip it.
-        }
-
-        for (name, error) in trees.child_errors.into_inner().into_iter() {
-            children_map.insert(name, Err(error));
-        }
-
-        Ok(SnapshotTree { snapshot, children: children_map, blobs })
-    }
 }
 
 type SnapshotTreeMap = BTreeMap<String, Result<SnapshotTree, ReaderError>>;
 
-impl TryInto<DiagnosticsHierarchy> for SnapshotTree {
-    type Error = ReaderError;
-
-    fn try_into(mut self) -> Result<DiagnosticsHierarchy, Self::Error> {
-        let partial = PartialNodeHierarchy::try_from(self.snapshot)?;
-        Ok(expand(partial, &mut self.children, &mut self.blobs))
+impl fmt::Debug for SnapshotTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotTree").field("children", &self.children).finish_non_exhaustive()
     }
 }
 
-fn expand(
-    partial: PartialNodeHierarchy,
-    snapshot_children: &mut SnapshotTreeMap,
-    snapshot_blobs: &mut SnapshotBlobMap,
-) -> DiagnosticsHierarchy {
-    expand_inner(partial, snapshot_children, snapshot_blobs, 0)
+#[cfg(target_os = "fuchsia")]
+impl SnapshotTree {
+    /// Loads a handle-free snapshot tree from the given inspect tree.
+    ///
+    /// Lazy child proxies are closed before returning, snapshots are not scanned, and external
+    /// [`LinkNodeDisposition::Blob`] links are not fetched. To expand a tree into a
+    /// [`DiagnosticsHierarchy`], use [`read`], [`read_with_timeout`], or
+    /// [`read_with_timeout_and_blob_filter`].
+    pub async fn try_from_proxy(
+        tree: &fidl_fuchsia_inspect::TreeProxy,
+    ) -> Result<Self, ReaderError> {
+        load_snapshot_tree(tree, MAX_READ_TIME, &Default::default()).await
+    }
 }
 
-fn expand_inner(
+/// Internal handle-retaining snapshot tree used by [`read`], [`read_with_timeout`], and
+/// [`read_with_timeout_and_blob_filter`] so external [`LinkNodeDisposition::Blob`] links can be
+/// fetched asynchronously during single-pass hierarchy expansion, then all handles are dropped
+/// before returning.
+pub(super) struct ExpandableTree<T> {
+    node: T,
+    snapshot: Snapshot,
+    children: ExpandableTreeMap<T>,
+}
+
+type ExpandableTreeMap<T> = BTreeMap<String, Result<ExpandableTree<T>, ReaderError>>;
+
+impl<T: ReadableTree + Send + Sync + Clone> ExpandableTree<T> {
+    pub(super) async fn load(
+        tree: &T,
+        timeout: Duration,
+        timeout_counter: &UintProperty,
+    ) -> Result<Self, ReaderError> {
+        load_trees(tree, timeout, timeout_counter).await.and_then(Self::try_from)
+    }
+
+    pub(super) async fn expand(
+        self,
+        timeout: Duration,
+        timeout_counter: &UintProperty,
+        blob_filter: BlobFilter<'_, '_>,
+    ) -> Result<DiagnosticsHierarchy, ReaderError> {
+        let Self { node, snapshot, mut children } = self;
+        let mut partial = PartialNodeHierarchy::try_from(snapshot)?;
+        let root_name = std::mem::take(&mut partial.name);
+        let mut context = ExpandContext::new(blob_filter);
+        let mut hierarchy = DiagnosticsHierarchy::new(String::new(), vec![], vec![]);
+        let root_path = NodePath::root(&root_name);
+        let mut scope = TreeScope { node: &node, children: &mut children, seen_blobs: None };
+        expand_partial_into(&mut hierarchy, partial, &mut scope, 0, &root_path, &mut context);
+        hierarchy.name = root_name;
+        drop(scope);
+        drop((node, children));
+
+        if context.pending_blobs.is_empty() {
+            return Ok(hierarchy);
+        }
+
+        let resolved = fetch_pending_blobs(context.pending_blobs, timeout, timeout_counter).await;
+        for (target_indices, name, outcome) in resolved {
+            let mut target = &mut hierarchy;
+            for index in target_indices {
+                target = &mut target.children[index];
+            }
+            match outcome {
+                Ok(bytes) => target.properties.push(Property::Bytes(name, bytes)),
+                Err(reason) => target.add_missing(reason, name),
+            }
+        }
+        Ok(hierarchy)
+    }
+}
+
+/// Synchronously unwraps a populated [`Trees`] graph into an owned tree representation `N`
+/// without performing any snapshot scanning or async I/O.
+///
+/// # Assumptions
+///
+/// Callers (specifically [`load_trees`]) must ensure the following steps have completed across
+/// the entire hierarchy before invoking `unwrap_trees`:
+/// 1. **Lazy child discovery (`enqueue_children`)**: All `Child` and `Inline` subtrees have
+///    been opened and recorded in `trees.children` (or `trees.child_errors` on failure).
+/// 2. **VMO snapshotting (`resolve_snapshot`)**: `trees.resolved_snapshot` is `Some(...)` on
+///    every node in `trees` (panics if still `None`).
+/// 3. **Unique `Arc` ownership**: Temporary `Arc<Trees<T>>` clones held during discovery (such
+///    as `discovered`) have been dropped so `Arc::into_inner` succeeds on each child (returns
+///    `Err(ReaderError::Internal)` otherwise).
+fn unwrap_trees<T, N>(
+    trees: Trees<T>,
+    build: &impl Fn(T, Snapshot, BTreeMap<String, Result<N, ReaderError>>) -> N,
+) -> Result<N, ReaderError> {
+    let snapshot =
+        trees.resolved_snapshot.into_inner().expect("lazy initialization must be performed")?;
+
+    let mut children_map = BTreeMap::new();
+
+    // Iterate through successfully discovered children Arc<Trees<T>>.
+    for child_arc in trees.children.into_inner().into_iter() {
+        // Get the child's name to use as the key in the map.
+        if child_arc.name.is_some() {
+            let Some(mut child) = Arc::into_inner(child_arc) else {
+                return Err(ReaderError::Internal);
+            };
+            let name = child.name.take().unwrap_or_default();
+            let child_result = unwrap_trees(child, build);
+
+            children_map.insert(name, child_result);
+        }
+        // If a child has no name, it cannot be represented in the map; skip it.
+    }
+
+    for (name, error) in trees.child_errors.into_inner().into_iter() {
+        children_map.insert(name, Err(error));
+    }
+
+    Ok(build(trees.node, snapshot, children_map))
+}
+
+#[cfg(any(target_os = "fuchsia", test))]
+impl<T> TryFrom<Trees<T>> for SnapshotTree {
+    type Error = ReaderError;
+
+    fn try_from(trees: Trees<T>) -> Result<Self, Self::Error> {
+        unwrap_trees(trees, &|_node, snapshot, children| SnapshotTree { snapshot, children })
+    }
+}
+
+impl<T> TryFrom<Trees<T>> for ExpandableTree<T> {
+    type Error = ReaderError;
+
+    fn try_from(trees: Trees<T>) -> Result<Self, Self::Error> {
+        unwrap_trees(trees, &|node, snapshot, children| ExpandableTree { node, snapshot, children })
+    }
+}
+
+/// Per-tree state shared while expanding the [`PartialNodeHierarchy`] of a single
+/// [`ExpandableTree`].
+struct TreeScope<'a, T> {
+    node: &'a T,
+    children: &'a mut ExpandableTreeMap<T>,
+    /// Blob `content` identifiers already queued from this tree, allocated lazily on the first
+    /// selected `LinkNodeDisposition::Blob` link.
+    seen_blobs: Option<HashSet<String>>,
+}
+
+/// Stack-linked borrowed hierarchy path from the root to the node currently being expanded.
+///
+/// Chaining borrowed segments on the call stack avoids per-node `String` allocations during
+/// traversal; segments are collected into a temporary slice only when a
+/// [`LinkNodeDisposition::Blob`] link is evaluated against a path-aware [`BlobFilter`].
+struct NodePath<'a> {
+    parent: Option<&'a NodePath<'a>>,
+    name: &'a str,
+}
+
+impl<'a> NodePath<'a> {
+    fn root(name: &'a str) -> Self {
+        Self { parent: None, name }
+    }
+
+    fn child<'b>(&'b self, name: &'b str) -> NodePath<'b> {
+        NodePath { parent: Some(self), name }
+    }
+
+    fn collect_segments(&self) -> Vec<&'a str> {
+        let mut segments = Vec::new();
+        let mut cursor = Some(self);
+        while let Some(node) = cursor {
+            segments.push(node.name);
+            cursor = node.parent;
+        }
+        segments.reverse();
+        segments
+    }
+}
+
+/// Traversal state reused across an entire [`ExpandableTree::expand`] call.
+///
+/// A single instance is kept for the full traversal and passed through every recursive
+/// [`expand_partial_into`] call. `target_indices` is updated in place as each child is evaluated
+/// (pushed on entry, popped on return) so it always reflects the child-index path to the node
+/// currently being expanded, while matching blob links accumulate in `pending_blobs`.
+struct ExpandContext<'a, 'm, T> {
+    blob_filter: BlobFilter<'a, 'm>,
+    /// Child-index path from the root [`DiagnosticsHierarchy`] to the node being expanded.
+    target_indices: Vec<usize>,
+    /// Selected blob links queued for concurrent fetching once parsing completes.
+    pending_blobs: Vec<PendingBlob<T>>,
+}
+
+impl<'a, 'm, T> ExpandContext<'a, 'm, T> {
+    fn new(blob_filter: BlobFilter<'a, 'm>) -> Self {
+        Self { blob_filter, target_indices: Vec::new(), pending_blobs: Vec::new() }
+    }
+
+    fn matches_blob(&self, node_path: &NodePath<'_>, property_name: &str) -> bool {
+        if self.blob_filter.needs_node_path() {
+            // Only collect the borrowed path segments when evaluating a blob link against a
+            // path-aware filter, avoiding per-node allocations for trees without blob links.
+            let segments = node_path.collect_segments();
+            self.blob_filter.matches(&segments, property_name)
+        } else {
+            self.blob_filter.matches::<&str>(&[], property_name)
+        }
+    }
+}
+
+fn expand_partial_into<T: Clone>(
+    hierarchy: &mut DiagnosticsHierarchy,
     partial: PartialNodeHierarchy,
-    snapshot_children: &mut SnapshotTreeMap,
-    snapshot_blobs: &mut SnapshotBlobMap,
+    scope: &mut TreeScope<'_, T>,
     depth: usize,
-) -> DiagnosticsHierarchy {
-    let children = if depth >= MAX_EXPAND_DEPTH {
-        vec![]
+    path: &NodePath<'_>,
+    context: &mut ExpandContext<'_, '_, T>,
+) {
+    if hierarchy.properties.is_empty() {
+        hierarchy.properties = partial.properties;
     } else {
-        partial
-            .children
-            .into_iter()
-            .map(|child| expand_inner(child, snapshot_children, snapshot_blobs, depth + 1))
-            .collect()
-    };
-    let mut hierarchy = DiagnosticsHierarchy::new(partial.name, partial.properties, children);
+        hierarchy.properties.extend(partial.properties);
+    }
+    if depth < MAX_EXPAND_DEPTH {
+        hierarchy.children.reserve(partial.children.len());
+        for mut child in partial.children {
+            let child_name = std::mem::take(&mut child.name);
+            let child_index = hierarchy.children.len();
+            let mut child_hierarchy = DiagnosticsHierarchy::new(String::new(), vec![], vec![]);
+            let child_path = path.child(&child_name);
+            context.target_indices.push(child_index);
+            expand_partial_into(
+                &mut child_hierarchy,
+                child,
+                scope,
+                depth + 1,
+                &child_path,
+                context,
+            );
+            context.target_indices.pop();
+            child_hierarchy.name = child_name;
+            hierarchy.children.push(child_hierarchy);
+        }
+    }
     for link_value in partial.links {
-        // Check depth before looking up `snapshot_blobs`: `BlobChildrenReader` skips fetching
-        // blobs at `depth >= MAX_EXPAND_DEPTH`, so they are absent from `snapshot_blobs` and
-        // would otherwise report `LinkNotFound`.
+        // Check depth before inspecting links so every link at `depth >= MAX_EXPAND_DEPTH` reports
+        // `MaxDepthExceeded` without queueing blob fetches or expanding lazy subtrees.
         if depth >= MAX_EXPAND_DEPTH {
             hierarchy.add_missing(MissingValueReason::MaxDepthExceeded, link_value.name);
             continue;
         }
         match link_value.disposition {
-            LinkNodeDisposition::Blob => match snapshot_blobs.remove(&link_value.content) {
-                Some(BlobSnapshot::Skipped) => {}
-                Some(BlobSnapshot::Loaded(bytes)) => {
-                    hierarchy.properties.push(Property::Bytes(link_value.name, bytes));
+            LinkNodeDisposition::Blob => {
+                if !context.matches_blob(path, &link_value.name) {
+                    continue;
                 }
-                Some(BlobSnapshot::Missing(reason)) => {
-                    hierarchy.add_missing(reason, link_value.name);
-                }
-                None => {
+                let is_first = scope
+                    .seen_blobs
+                    .get_or_insert_with(HashSet::new)
+                    .insert(link_value.content.clone());
+                if !is_first {
                     hierarchy.add_missing(MissingValueReason::LinkNotFound, link_value.name);
+                    continue;
                 }
-            },
+                context.pending_blobs.push(PendingBlob {
+                    node: scope.node.clone(),
+                    content: link_value.content,
+                    name: link_value.name,
+                    target_indices: context.target_indices.clone(),
+                });
+            }
             LinkNodeDisposition::Child | LinkNodeDisposition::Inline => {
-                let Some(result) = snapshot_children.remove(&link_value.content) else {
+                let Some(result) = scope.children.remove(&link_value.content) else {
                     hierarchy.add_missing(MissingValueReason::LinkNotFound, link_value.name);
                     continue;
                 };
 
-                let result: Result<DiagnosticsHierarchy, ReaderError> =
-                    result.and_then(|snapshot_tree| snapshot_tree.try_into());
-                match result {
+                let parsed = result.and_then(|child_tree| {
+                    let child_partial = PartialNodeHierarchy::try_from(child_tree.snapshot)?;
+                    Ok((child_tree.node, child_partial, child_tree.children))
+                });
+                match parsed {
                     Err(ReaderError::TreeTimedOut) => {
                         hierarchy.add_missing(MissingValueReason::Timeout, link_value.name);
                     }
@@ -193,21 +336,46 @@ fn expand_inner(
                         hierarchy
                             .add_missing(MissingValueReason::LinkParseFailure, link_value.name);
                     }
-                    Ok(mut child_hierarchy) => {
+                    Ok((child_node, child_partial, mut child_children)) => {
+                        let mut child_scope = TreeScope {
+                            node: &child_node,
+                            children: &mut child_children,
+                            seen_blobs: None,
+                        };
                         if link_value.disposition == LinkNodeDisposition::Child {
+                            let child_index = hierarchy.children.len();
+                            let mut child_hierarchy =
+                                DiagnosticsHierarchy::new(String::new(), vec![], vec![]);
+                            let child_path = path.child(&link_value.name);
+                            context.target_indices.push(child_index);
+                            expand_partial_into(
+                                &mut child_hierarchy,
+                                child_partial,
+                                &mut child_scope,
+                                0,
+                                &child_path,
+                                context,
+                            );
+                            context.target_indices.pop();
                             child_hierarchy.name = link_value.name;
                             hierarchy.children.push(child_hierarchy);
                         } else {
-                            hierarchy.children.extend(child_hierarchy.children);
-                            hierarchy.properties.extend(child_hierarchy.properties);
-                            hierarchy.missing.extend(child_hierarchy.missing);
+                            // Inline: expand directly into `hierarchy` so child indices and
+                            // `path` remain aligned with the parent node.
+                            expand_partial_into(
+                                hierarchy,
+                                child_partial,
+                                &mut child_scope,
+                                0,
+                                path,
+                                context,
+                            );
                         }
                     }
                 }
             }
         }
     }
-    hierarchy
 }
 
 /// Reads the given `ReadableTree` into a DiagnosticsHierarchy.
@@ -216,9 +384,13 @@ pub async fn read<T>(tree: &T) -> Result<DiagnosticsHierarchy, ReaderError>
 where
     T: ReadableTree + Send + Sync + Clone,
 {
-    load_snapshot_tree(tree, MAX_READ_TIME, &Default::default(), BlobFilter::AllowAll)
-        .await?
-        .try_into()
+    read_with_timeout_and_blob_filter(
+        tree,
+        MAX_READ_TIME,
+        &Default::default(),
+        BlobFilter::AllowAll,
+    )
+    .await
 }
 
 /// Reads the given `ReadableTree` into a DiagnosticsHierarchy with Lazy Node timeout.
@@ -231,22 +403,53 @@ pub async fn read_with_timeout<T>(
 where
     T: ReadableTree + Send + Sync + Clone,
 {
-    load_snapshot_tree(tree, lazy_node_timeout, timeout_counter, BlobFilter::AllowAll)
+    read_with_timeout_and_blob_filter(
+        tree,
+        lazy_node_timeout,
+        timeout_counter,
+        BlobFilter::AllowAll,
+    )
+    .await
+}
+
+/// Reads the given [`ReadableTree`] into a [`DiagnosticsHierarchy`] with a timeout on lazy node
+/// and blob operations while applying a pre-fetch `blob_filter` to external
+/// [`LinkNodeDisposition::Blob`] links.
+///
+/// Non-blob properties and lazy `Child`/`Inline` trees are not filtered by `blob_filter`.
+///
+/// # Errors
+///
+/// Returns an error if loading or parsing the root tree fails (for example, if listing the root
+/// lazy tree names times out, reading or snapshotting the root VMO fails or times out, or
+/// parsing the root [`Snapshot`] fails). Failures or timeouts on lazy child subtrees or external
+/// blobs are recorded as missing values in the returned [`DiagnosticsHierarchy`] rather than
+/// returning `Err`.
+pub async fn read_with_timeout_and_blob_filter<T>(
+    tree: &T,
+    lazy_node_timeout: Duration,
+    timeout_counter: &UintProperty,
+    blob_filter: BlobFilter<'_, '_>,
+) -> Result<DiagnosticsHierarchy, ReaderError>
+where
+    T: ReadableTree + Send + Sync + Clone,
+{
+    ExpandableTree::load(tree, lazy_node_timeout, timeout_counter)
         .await?
-        .try_into()
+        .expand(lazy_node_timeout, timeout_counter, blob_filter)
+        .await
 }
 
 /// Intermediate type for representing the tree structure of a proxy/Inspector while
 /// inflating nodes in an online-manner. A `Trees` only exists for nodes whose lazy child names
 /// were read successfully; failures are recorded in the parent's `child_errors`.
-pub(super) struct Trees<T> {
-    pub(super) node: T,
-    pub(super) name: Option<String>,
-    pub(super) resolved_snapshot: Mutex<Option<Result<Snapshot, ReaderError>>>,
-    pub(super) blobs: Mutex<SnapshotBlobMap>,
+struct Trees<T> {
+    node: T,
+    name: Option<String>,
+    resolved_snapshot: Mutex<Option<Result<Snapshot, ReaderError>>>,
     // TODO: b/431224266 - Explore using bumpalo rather than Arc for these allocations
-    pub(super) children: Mutex<Vec<Arc<Trees<T>>>>,
-    pub(super) child_errors: Mutex<BTreeMap<String, ReaderError>>,
+    children: Mutex<Vec<Arc<Trees<T>>>>,
+    child_errors: Mutex<BTreeMap<String, ReaderError>>,
 }
 
 impl<T> Trees<T> {
@@ -255,19 +458,17 @@ impl<T> Trees<T> {
             node,
             name,
             resolved_snapshot: Mutex::new(None),
-            blobs: Mutex::new(BTreeMap::new()),
             children: Mutex::new(vec![]),
             child_errors: Mutex::new(BTreeMap::new()),
         }
     }
 }
 
-async fn load_snapshot_tree<T>(
+async fn load_trees<T>(
     tree: &T,
     timeout: Duration,
     timeout_counter: &UintProperty,
-    blob_filter: BlobFilter<'_, '_>,
-) -> Result<SnapshotTree, ReaderError>
+) -> Result<Trees<T>, ReaderError>
 where
     T: ReadableTree + Send + Sync + Clone,
 {
@@ -308,9 +509,19 @@ where
     .await;
     drop(discovered);
 
-    BlobChildrenReader::new(blob_filter).read_blobs(&root, timeout, timeout_counter).await;
+    Arc::into_inner(root).ok_or(ReaderError::Internal)
+}
 
-    Arc::into_inner(root).map(SnapshotTree::try_from).unwrap_or(Err(ReaderError::Internal))
+#[cfg(any(target_os = "fuchsia", test))]
+pub(super) async fn load_snapshot_tree<T>(
+    tree: &T,
+    timeout: Duration,
+    timeout_counter: &UintProperty,
+) -> Result<SnapshotTree, ReaderError>
+where
+    T: ReadableTree + Send + Sync + Clone,
+{
+    load_trees(tree, timeout, timeout_counter).await.and_then(SnapshotTree::try_from)
 }
 
 /// Reads the VMO of `node` and records the resulting snapshot (or error) on it.
@@ -409,8 +620,7 @@ mod tests {
         let counter = instrumentation.root().create_uint("counter", 0);
 
         let inspector = test_inspector();
-        let mut snapshot_tree =
-            load_snapshot_tree(&inspector, MAX_READ_TIME, &counter, BlobFilter::AllowAll).await?;
+        let mut snapshot_tree = load_snapshot_tree(&inspector, MAX_READ_TIME, &counter).await?;
 
         assert_data_tree!(instrumentation, root: { counter: 0u64 });
 
@@ -550,8 +760,7 @@ mod tests {
                     content: "missing-inline-content".to_string(),
                     disposition: LinkNodeDisposition::Inline,
                 },
-                // `Blob` link absent from `snapshot_blobs` (since `BlobChildrenReader` skips
-                // fetching blobs at `depth >= MAX_EXPAND_DEPTH`).
+                // `Blob` link at `MAX_EXPAND_DEPTH` must not be queued for fetching.
                 crate::reader::LinkValue {
                     name: "blob-link".to_string(),
                     content: "blob-content".to_string(),
@@ -559,20 +768,33 @@ mod tests {
                 },
             ],
         };
-        let mut snapshot_children = SnapshotTreeMap::new();
+        let root_inspector = Inspector::default();
+        let child_inspector = Inspector::default();
+        let mut snapshot_children = ExpandableTreeMap::new();
         snapshot_children.insert(
             "link-content".to_string(),
-            Ok(SnapshotTree {
-                snapshot: Snapshot::try_from(&Inspector::default().vmo().await.unwrap()).unwrap(),
+            Ok(ExpandableTree {
+                snapshot: Snapshot::try_from(&child_inspector.vmo().await.unwrap()).unwrap(),
+                node: child_inspector,
                 children: BTreeMap::new(),
-                blobs: BTreeMap::new(),
             }),
         );
-        let mut snapshot_blobs = SnapshotBlobMap::new();
-        // At `MAX_EXPAND_DEPTH`, every link must report `MaxDepthExceeded` without expanding
-        // or falling through to `LinkNotFound`.
-        let hierarchy =
-            expand_inner(partial, &mut snapshot_children, &mut snapshot_blobs, MAX_EXPAND_DEPTH);
+        let mut hierarchy = DiagnosticsHierarchy::new("root", vec![], vec![]);
+        let mut scope =
+            TreeScope { node: &root_inspector, children: &mut snapshot_children, seen_blobs: None };
+        let mut context = ExpandContext::new(BlobFilter::AllowAll);
+        let root_path = NodePath::root("root");
+        // At `MAX_EXPAND_DEPTH`, every link must report `MaxDepthExceeded` without expanding,
+        // queueing blob reads, or falling through to `LinkNotFound`.
+        expand_partial_into(
+            &mut hierarchy,
+            partial,
+            &mut scope,
+            MAX_EXPAND_DEPTH,
+            &root_path,
+            &mut context,
+        );
+        assert!(context.pending_blobs.is_empty());
         assert_eq!(
             hierarchy
                 .missing
@@ -649,7 +871,6 @@ mod tests {
             node: inspector_child1,
             name: Some("child1".to_string()),
             resolved_snapshot: Mutex::new(Some(Ok(snapshot_child1))),
-            blobs: Mutex::new(BTreeMap::new()),
             children: Mutex::new(vec![]),
             child_errors: Mutex::new(BTreeMap::new()),
         });
@@ -661,7 +882,6 @@ mod tests {
             node: inspector_root,
             name: Some("root".to_string()),
             resolved_snapshot: Mutex::new(Some(Ok(snapshot_root))),
-            blobs: Mutex::new(BTreeMap::new()),
             children: Mutex::new(vec![child1]),
             child_errors: Mutex::new(child_errors),
         };
@@ -709,7 +929,6 @@ mod tests {
             node: inspector_child1,
             name: None, // No name
             resolved_snapshot: Mutex::new(Some(Ok(snapshot_child1))),
-            blobs: Mutex::new(BTreeMap::new()),
             children: Mutex::new(vec![]),
             child_errors: Mutex::new(BTreeMap::new()),
         });
@@ -718,7 +937,6 @@ mod tests {
             node: inspector_root,
             name: Some("root".to_string()),
             resolved_snapshot: Mutex::new(Some(Ok(snapshot_root))),
-            blobs: Mutex::new(BTreeMap::new()),
             children: Mutex::new(vec![child1]),
             child_errors: Mutex::new(BTreeMap::new()),
         };
@@ -806,8 +1024,7 @@ mod tests {
             .with_child("healthy", FakeTree::new(FakeBehavior::Healthy));
 
         let start = std::time::Instant::now();
-        let mut snapshot_tree =
-            load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter, BlobFilter::AllowAll).await.unwrap();
+        let mut snapshot_tree = load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter).await.unwrap();
         let elapsed = start.elapsed();
 
         // Reading the hanging children serially would take at least 3 * FAKE_TIMEOUT.
@@ -838,8 +1055,7 @@ mod tests {
             .with_child("hang", FakeTree::new(FakeBehavior::Hangs));
 
         let start = std::time::Instant::now();
-        let mut snapshot_tree =
-            load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter, BlobFilter::AllowAll).await.unwrap();
+        let mut snapshot_tree = load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter).await.unwrap();
         let elapsed = start.elapsed();
 
         // The nested hanging child is read as soon as its parent resolves, so it times out
@@ -869,7 +1085,7 @@ mod tests {
         let tree = FakeTree::new(FakeBehavior::Hangs)
             .with_child("healthy", FakeTree::new(FakeBehavior::Healthy));
 
-        let result = load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter, BlobFilter::AllowAll).await;
+        let result = load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter).await;
 
         assert_matches!(result, Err(ReaderError::TreeTimedOut));
         assert_data_tree!(instrumentation, root: { counter: 1u64 });
@@ -884,12 +1100,79 @@ mod tests {
             .with_child("broken", FakeTree::new(FakeBehavior::VmoError))
             .with_child("healthy", FakeTree::new(FakeBehavior::Healthy));
 
-        let mut snapshot_tree =
-            load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter, BlobFilter::AllowAll).await.unwrap();
+        let mut snapshot_tree = load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter).await.unwrap();
 
         assert_data_tree!(instrumentation, root: { counter: 0u64 });
         assert_eq!(snapshot_tree.children.len(), 2);
         assert_matches!(snapshot_tree.children.remove("broken"), Some(Err(ReaderError::FetchVmo)));
         assert_matches!(snapshot_tree.children.remove("healthy"), Some(Ok(_)));
+    }
+
+    #[fuchsia::test]
+    async fn snapshot_tree_drops_lazy_child_handles() {
+        #[derive(Clone)]
+        struct TokenTree {
+            inspector: Inspector,
+            _token: Arc<()>,
+            children: Arc<BTreeMap<String, TokenTree>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ReadableTree for TokenTree {
+            async fn tree_names(&self) -> Result<Vec<String>, ReaderError> {
+                Ok(self.children.keys().cloned().collect())
+            }
+
+            async fn vmo(&self) -> Result<SnapshotSource, ReaderError> {
+                ReadableTree::vmo(&self.inspector).await
+            }
+
+            async fn read_tree(&self, name: &str) -> Result<Self, ReaderError> {
+                self.children
+                    .get(name)
+                    .cloned()
+                    .ok_or(ReaderError::FailedToLoadTree(name.to_string()))
+            }
+
+            async fn blob_names(&self) -> Result<Vec<String>, ReaderError> {
+                ReadableTree::blob_names(&self.inspector).await
+            }
+
+            async fn read_blob(&self, name: &str) -> Result<SnapshotSource, ReaderError> {
+                ReadableTree::read_blob(&self.inspector, name).await
+            }
+        }
+
+        let child_token = Arc::new(());
+        let child = TokenTree {
+            inspector: Inspector::default(),
+            _token: Arc::clone(&child_token),
+            children: Arc::new(BTreeMap::new()),
+        };
+        let root_token = Arc::new(());
+        let root = TokenTree {
+            inspector: Inspector::default(),
+            _token: Arc::clone(&root_token),
+            children: Arc::new(BTreeMap::from([("child".to_string(), child)])),
+        };
+        assert_eq!(Arc::strong_count(&root_token), 2);
+        assert_eq!(Arc::strong_count(&child_token), 2);
+
+        let counter = UintProperty::default();
+        let snapshot_tree = load_snapshot_tree(&root, FAKE_TIMEOUT, &counter).await.unwrap();
+        assert_eq!(snapshot_tree.children.len(), 1);
+        // `SnapshotTree` must drop all root and lazy child handles before returning.
+        assert_eq!(Arc::strong_count(&root_token), 2);
+        assert_eq!(Arc::strong_count(&child_token), 2);
+        drop(snapshot_tree);
+
+        // Internal `ExpandableTree` retains handles only until async expansion completes.
+        let expandable = ExpandableTree::load(&root, FAKE_TIMEOUT, &counter).await.unwrap();
+        assert_eq!(Arc::strong_count(&root_token), 3);
+        assert_eq!(Arc::strong_count(&child_token), 3);
+        let _hierarchy =
+            expandable.expand(FAKE_TIMEOUT, &counter, BlobFilter::AllowAll).await.unwrap();
+        assert_eq!(Arc::strong_count(&root_token), 2);
+        assert_eq!(Arc::strong_count(&child_token), 2);
     }
 }

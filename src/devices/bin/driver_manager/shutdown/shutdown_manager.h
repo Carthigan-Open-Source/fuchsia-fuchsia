@@ -13,6 +13,7 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/fdio/directory.h>
 #include <lib/zx/resource.h>
+#include <lib/zx/time.h>
 #include <lib/zx/vmo.h>
 
 #include <list>
@@ -86,6 +87,11 @@ class ShutdownManager : public fidl::WireServer<fuchsia_process_lifecycle::Lifec
   // This function will transition the state to State::kStopped.
   void OnBootShutdownComplete();
 
+ protected:
+  // How long to wait for logs to be flushed before executing the shutdown strategy. Virtual for
+  // testing.
+  virtual zx::duration LogFlushTimeout() const;
+
  private:
   // Virtual for testing.
   virtual fuchsia_system_state::SystemPowerState GetSystemPowerState();
@@ -145,6 +151,10 @@ class ShutdownManager : public fidl::WireServer<fuchsia_process_lifecycle::Lifec
   // Execute the shutdown strategy set in shutdown_system_state_.
   // This should be done after all attempts at shutting down drivers has been made.
   void ExecuteShutdownStrategy();
+
+  // Waits for the LogFlusher to flush logs, for at most LogFlushTimeout(). Consumes `log_flush_`,
+  // so logs are only flushed the first time this is called.
+  void FlushLogs();
 
   // Called when one of our connections is dropped.
   void OnUnbound(const char* connection, fidl::UnbindInfo info);

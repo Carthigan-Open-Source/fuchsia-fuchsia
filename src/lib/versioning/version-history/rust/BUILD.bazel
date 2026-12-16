@@ -4,10 +4,7 @@
 
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 rustc_library(
     name = "rust",
@@ -15,6 +12,19 @@ rustc_library(
     crate_name = "version_history",
     edition = "2024",
     rustc_flags = ["-Dunused_results"],
+    visibility = [
+        "//build/assembly/tools/assembly_config:__pkg__",
+        "//src/developer/ffx:__subpackages__",
+        "//src/developer/remote-control/runner:__pkg__",
+        "//src/lib/assembly:__subpackages__",
+        "//src/lib/fuchsia-component-test/realm_builder_server:__pkg__",
+        "//src/lib/versioning/version-history:__subpackages__",
+        "//src/sys/component_manager:__subpackages__",
+        "//src/sys/lib/cm_config:__pkg__",
+        "//src/sys/lib/fidl-fuchsia-component-abi-ext:__pkg__",
+        "//src/sys/lib/routing:__pkg__",
+        "//src/sys/pkg:__subpackages__",
+    ],
     with_host_unit_tests = True,
     deps = [
         "//third_party/rust_crates/vendor:anyhow",

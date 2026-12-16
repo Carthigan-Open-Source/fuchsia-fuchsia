@@ -39,23 +39,26 @@ rustc_binary(
         "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
         "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
+        "//sdk/rust/zx",
+        "//src/lib/detect-stall",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
     ],
 )
 
-# @bazel2gn:skip
 rustc_test(
     name = "kernel_args_forwarder_bin_test",
     crate = ":bin",
-    deps = ["//src/lib/fuchsia-async"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
 # Run with `fx test kernel-args-forwarder-unittests`.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "kernel-args-forwarder-unittests",
     unit_tests = [":kernel_args_forwarder_bin_test"],

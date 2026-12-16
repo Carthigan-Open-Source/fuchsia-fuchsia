@@ -35,6 +35,21 @@ struct WireTypeForNaturalType<::test_importedconstvalues::MyStruct> {
   using type = ::test_importedconstvalues::wire::MyStruct;
 };
 
+template <>
+struct WireNaturalConversionTraits<::test_importedconstvalues::wire::MyConstBounds, ::test_importedconstvalues::MyConstBounds> {
+  static ::test_importedconstvalues::MyConstBounds ToNatural(::test_importedconstvalues::wire::MyConstBounds src);
+  static ::test_importedconstvalues::wire::MyConstBounds ToWire(fidl::AnyArena& arena, ::test_importedconstvalues::MyConstBounds src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_importedconstvalues::wire::MyConstBounds> {
+  using type = ::test_importedconstvalues::MyConstBounds;
+};
+template <>
+struct WireTypeForNaturalType<::test_importedconstvalues::MyConstBounds> {
+  using type = ::test_importedconstvalues::wire::MyConstBounds;
+};
+
 #pragma clang diagnostic pop
 
 }  // namespace internal

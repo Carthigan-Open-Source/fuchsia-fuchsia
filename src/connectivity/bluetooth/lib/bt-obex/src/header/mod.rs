@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
-use fuchsia_bluetooth::types::Uuid;
 use log::trace;
 use packet_encoding::{Decodable, Encodable, decodable_enum};
+use uuid::Uuid;
 
 pub use self::header_set::HeaderSet;
 use self::obex_string::ObexString;
@@ -376,6 +376,60 @@ impl From<SingleResponseMode> for Header {
     }
 }
 
+/// Specifies additional Single Response Mode Parameters (SRMP) used during SRM.
+///
+/// Defined in OBEX 1.5 Section 2.2.24. Per GOEP 2.1.1 Section 4.6, only `Wait` (`0x01`) is used;
+/// `Additional Request` (`0x00`), `Additional Request + Wait` (`0x02`), and reserved values
+/// (`0x03..=0xFF`) are preserved as [`Self::Unsupported`] so packet decoding succeeds and
+/// receivers can ignore invalid or unexpected values.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SingleResponseModeParameters {
+    /// Requests that the peer wait for an additional packet before continuing SRM (`0x01`).
+    Wait,
+    /// An unsupported or reserved SRMP header value (`0x00`, `0x02`, or `0x03..=0xFF`).
+    Unsupported(u8),
+}
+
+impl SingleResponseModeParameters {
+    /// Encoded wire value for [`Self::Wait`] (OBEX 1.5 Section 2.2.24).
+    const WAIT_RAW: u8 = 0x01;
+
+    /// Returns `true` if this SRMP header is [`Self::Wait`].
+    pub fn is_wait(&self) -> bool {
+        matches!(self, Self::Wait)
+    }
+}
+
+impl From<u8> for SingleResponseModeParameters {
+    fn from(src: u8) -> Self {
+        match src {
+            Self::WAIT_RAW => Self::Wait,
+            value => Self::Unsupported(value),
+        }
+    }
+}
+
+impl From<&SingleResponseModeParameters> for u8 {
+    fn from(src: &SingleResponseModeParameters) -> u8 {
+        match src {
+            SingleResponseModeParameters::Wait => SingleResponseModeParameters::WAIT_RAW,
+            SingleResponseModeParameters::Unsupported(value) => *value,
+        }
+    }
+}
+
+impl From<SingleResponseModeParameters> for u8 {
+    fn from(src: SingleResponseModeParameters) -> u8 {
+        u8::from(&src)
+    }
+}
+
+impl From<SingleResponseModeParameters> for Header {
+    fn from(src: SingleResponseModeParameters) -> Header {
+        Header::SingleResponseModeParameters(src)
+    }
+}
+
 decodable_enum! {
     /// The Header Encoding is the upper 2 bits of the Header Identifier (HI) and describes the type
     /// of payload included in the Header.
@@ -583,6 +637,7 @@ pub enum Header {
     AuthenticationChallenge(Vec<u8>),
     AuthenticationResponse(Vec<u8>),
     CreatorId(u32),
+    /// 16-byte UUID identifying the network client. See OBEX 1.5 Section 2.2.16.
     WanUuid(Uuid),
     ObjectClass(Vec<u8>),
     SessionParameters(Vec<u8>),
@@ -593,7 +648,7 @@ pub enum Header {
     Permissions(u32),
     SingleResponseMode(SingleResponseMode),
     /// 1-byte quantity containing the parameters for the SRM session.
-    SingleResponseModeParameters(u8),
+    SingleResponseModeParameters(SingleResponseModeParameters),
     /// User defined Header type.
     User(UserDefinedHeader),
 }
@@ -664,7 +719,7 @@ impl Header {
             }),
             Type(mime_type) => mime_type.len(),
             TimeIso8601(time) => time.len(),
-            WanUuid(_) => Uuid::BLUETOOTH_UUID_LENGTH_BYTES,
+            WanUuid(uuid) => uuid.as_bytes().len(),
             User(UserDefinedHeader { value, .. }) => value.len(),
         }
     }
@@ -742,11 +797,14 @@ impl Encodable for Header {
             ApplicationParameters(params) => {
                 params.encode(&mut buf[start_index..])?;
             }
-            SessionSequenceNumber(v) | SingleResponseModeParameters(v) => {
-                // Encode all 1-byte value headers.
+            SessionSequenceNumber(v) => {
+                // Encode 1-byte value headers.
                 buf[start_index] = *v;
             }
             SingleResponseMode(v) => {
+                buf[start_index] = v.into();
+            }
+            SingleResponseModeParameters(v) => {
                 buf[start_index] = v.into();
             }
             Type(mime_type) => {
@@ -764,8 +822,10 @@ impl Encodable for Header {
                 let timestamp_bytes = (time.and_utc().timestamp() as u32).to_be_bytes();
                 buf[start_index..start_index + 4].copy_from_slice(&timestamp_bytes[..])
             }
-            WanUuid(uuid) => buf[start_index..start_index + Uuid::BLUETOOTH_UUID_LENGTH_BYTES]
-                .copy_from_slice(&uuid.as_be_bytes()[..]),
+            WanUuid(uuid) => {
+                let bytes = uuid.as_bytes();
+                buf[start_index..start_index + bytes.len()].copy_from_slice(bytes);
+            }
             User(UserDefinedHeader { value, .. }) => {
                 let n = value.len();
                 buf[start_index..start_index + n].copy_from_slice(&value[..]);
@@ -876,9 +936,7 @@ impl Decodable for Header {
                 Ok(Header::CreatorId(u32::from_be_bytes(data[..].try_into().unwrap())))
             }
             HeaderIdentifier::WanUuid => {
-                let bytes: [u8; Uuid::BLUETOOTH_UUID_LENGTH_BYTES] =
-                    data[..].try_into().map_err(|_| PacketError::BufferTooSmall)?;
-                Ok(Header::WanUuid(Uuid::from_be_bytes(bytes)))
+                Ok(Header::WanUuid(Uuid::from_slice(data).map_err(|_| PacketError::DataLength)?))
             }
             HeaderIdentifier::ObjectClass => {
                 out_buf.copy_from_slice(&data[..]);
@@ -902,7 +960,9 @@ impl Decodable for Header {
                 Ok(Header::SingleResponseMode(SingleResponseMode::try_from(buf[start_idx])?))
             }
             HeaderIdentifier::SingleResponseModeParameters => {
-                Ok(Header::SingleResponseModeParameters(buf[start_idx]))
+                Ok(Header::SingleResponseModeParameters(SingleResponseModeParameters::from(
+                    buf[start_idx],
+                )))
             }
             HeaderIdentifier::User(identifier) => {
                 out_buf.copy_from_slice(&data[..]);
@@ -918,6 +978,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use chrono::{NaiveDate, NaiveTime};
+    use uuid::uuid;
 
     #[fuchsia::test]
     fn convert_action_identifier_success() {
@@ -1512,7 +1573,7 @@ mod tests {
 
     #[fuchsia::test]
     fn encode_uuid_header_success() {
-        let uuid = Header::WanUuid(Uuid::new16(0x180d));
+        let uuid = Header::WanUuid(uuid!("0000180d-0000-1000-8000-00805f9b34fb"));
         // Total length should be 3 bytes (ID, length) + 16 bytes (UUID).
         assert_eq!(uuid.encoded_len(), 19);
         let mut buf = vec![0; uuid.encoded_len()];
@@ -1524,6 +1585,61 @@ mod tests {
             0x34, 0xfb, // UUID (stringified) = "0000180d-0000-1000-8000-00805f9b34fb"
         ];
         assert_eq!(buf, expected_buf);
+    }
+
+    #[fuchsia::test]
+    fn decode_uuid_header_success() {
+        let generic_uuid = uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        let buf = [
+            0x50, // HI = WanUuid
+            0x00, 0x13, // Total length = 19 bytes
+            0x67, 0xe5, 0x50, 0x44, 0x10, 0xb1, 0x42, 0x6f, 0x92, 0x47, 0xbb, 0x68, 0x0e, 0x5f,
+            0xe0, 0xc8,
+        ];
+        let result = Header::decode(&buf).expect("can decode generic WAN UUID header");
+        assert_eq!(result, Header::WanUuid(generic_uuid));
+        assert_eq!(result.encoded_len(), buf.len());
+
+        let bt_base_uuid = uuid!("0000180d-0000-1000-8000-00805f9b34fb");
+        let buf = [
+            0x50, // HI = WanUuid
+            0x00, 0x13, // Total length = 19 bytes
+            0x00, 0x00, 0x18, 0x0d, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b,
+            0x34, 0xfb,
+        ];
+        let result = Header::decode(&buf).expect("can decode WAN UUID header");
+        assert_eq!(result, Header::WanUuid(bt_base_uuid));
+        assert_eq!(result.encoded_len(), buf.len());
+    }
+
+    #[fuchsia::test]
+    fn decode_invalid_uuid_header_is_error() {
+        // Empty payload (total header length = 3).
+        let empty_buf = [0x50, 0x00, 0x03];
+        assert_matches!(Header::decode(&empty_buf), Err(PacketError::DataLength));
+
+        // Too-short payload (15 payload bytes; total length = 18).
+        let short_buf = [
+            0x50, 0x00, 0x12, // HI = WanUuid, Total length = 18 bytes
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e,
+        ];
+        assert_matches!(Header::decode(&short_buf), Err(PacketError::DataLength));
+
+        // Too-long payload (17 payload bytes; total length = 20).
+        let long_buf = [
+            0x50, 0x00, 0x14, // HI = WanUuid, Total length = 20 bytes
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10,
+        ];
+        assert_matches!(Header::decode(&long_buf), Err(PacketError::DataLength));
+
+        // Truncated buffer (declared total length = 19, fewer than 19 bytes in slice).
+        let truncated_buf = [
+            0x50, 0x00, 0x13, // HI = WanUuid, Total length = 19 bytes
+            0x67, 0xe5, 0x50, 0x44, 0x10, 0xb1, 0x42, 0x6f,
+        ];
+        assert_matches!(Header::decode(&truncated_buf), Err(PacketError::BufferTooSmall));
     }
 
     #[fuchsia::test]
@@ -1698,5 +1814,51 @@ mod tests {
         ]);
 
         // Multiple parameters.
+    }
+
+    #[fuchsia::test]
+    fn convert_srmp_values() {
+        assert_eq!(SingleResponseModeParameters::from(0x01), SingleResponseModeParameters::Wait);
+        assert!(SingleResponseModeParameters::Wait.is_wait());
+        assert_eq!(u8::from(SingleResponseModeParameters::Wait), 0x01);
+        assert_eq!(u8::from(&SingleResponseModeParameters::Wait), 0x01);
+
+        for raw in [0x00, 0x02, 0x03, 0xff] {
+            let srmp = SingleResponseModeParameters::from(raw);
+            assert_eq!(srmp, SingleResponseModeParameters::Unsupported(raw));
+            assert!(!srmp.is_wait());
+            assert_eq!(u8::from(srmp), raw);
+            assert_eq!(u8::from(&srmp), raw);
+        }
+
+        let header: Header = SingleResponseModeParameters::Wait.into();
+        assert_eq!(
+            header,
+            Header::SingleResponseModeParameters(SingleResponseModeParameters::Wait)
+        );
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_srmp_header() {
+        let wait = Header::SingleResponseModeParameters(SingleResponseModeParameters::Wait);
+        assert_eq!(wait.encoded_len(), 2);
+        let mut buf = vec![0; wait.encoded_len()];
+        wait.encode(&mut buf).expect("can encode SRMP Wait");
+        assert_eq!(buf, [0x98, 0x01]);
+        assert_eq!(Header::decode(&buf).expect("can decode SRMP Wait"), wait);
+
+        for raw in [0x00, 0x02, 0xff] {
+            let unsupported = Header::SingleResponseModeParameters(
+                SingleResponseModeParameters::Unsupported(raw),
+            );
+            assert_eq!(unsupported.encoded_len(), 2);
+            let mut buf = vec![0; unsupported.encoded_len()];
+            unsupported.encode(&mut buf).expect("can encode unsupported SRMP");
+            assert_eq!(buf, [0x98, raw]);
+            assert_eq!(
+                Header::decode(&buf).expect("unsupported SRMP should decode without error"),
+                unsupported
+            );
+        }
     }
 }

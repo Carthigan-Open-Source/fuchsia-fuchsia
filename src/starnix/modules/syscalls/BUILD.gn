@@ -38,7 +38,10 @@ rustc_library("syscalls") {
     "misc.rs",
     "mm.rs",
     "reboot.rs",
+    "sched.rs",
     "signals.rs",
+    "task.rs",
+    "time.rs",
   ]
   crate_name = "starnix_modules_syscalls"
   source_root = "lib.rs"
@@ -64,6 +67,7 @@ rustc_library("syscalls") {
     "//src/starnix/lib/starnix_types",
     "//src/starnix/lib/starnix_uapi",
     "//third_party/rust_crates:bstr",
+    "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:zerocopy",
   ]
 }
@@ -74,28 +78,46 @@ rustc_test("syscalls_test") {
     "misc.rs",
     "mm.rs",
     "reboot.rs",
+    "sched.rs",
     "signals.rs",
+    "task.rs",
+    "time.rs",
   ]
   source_root = "lib.rs"
   edition = "2024"
-  deps = [
-           "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
-           "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
-           "//sdk/rust/zx",
-           "//src/lib/fuchsia-component",
-           "//src/lib/fuchsia-rcu",
-           "//src/lib/fuchsia-runtime",
-           "//src/starnix/kernel/core",
-           "//src/starnix/lib/linux_uapi",
-           "//src/starnix/lib/starnix_crypto",
-           "//src/starnix/lib/starnix_logging",
-           "//src/starnix/lib/starnix_sync",
-           "//src/starnix/lib/starnix_syscalls",
-           "//src/starnix/lib/starnix_types",
-           "//src/starnix/lib/starnix_uapi",
-           "//third_party/rust_crates:bstr",
-           "//third_party/rust_crates:zerocopy",
-         ] + [ "//src/lib/fuchsia" ]
+  deps = []
+  deps += [
+    "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
+    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-rcu",
+    "//src/lib/fuchsia-runtime",
+    "//src/starnix/kernel/core",
+    "//src/starnix/lib/linux_uapi",
+    "//src/starnix/lib/starnix_crypto",
+    "//src/starnix/lib/starnix_logging",
+    "//src/starnix/lib/starnix_sync",
+    "//src/starnix/lib/starnix_syscalls",
+    "//src/starnix/lib/starnix_types",
+    "//src/starnix/lib/starnix_uapi",
+    "//third_party/rust_crates:bstr",
+    "//third_party/rust_crates:static_assertions",
+    "//third_party/rust_crates:zerocopy",
+  ]
+  deps += [
+    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/test_util",
+    "//src/starnix/lib/role_overrides",
+    "//src/starnix/lib/starnix_task_command",
+    "//third_party/rust_crates:futures",
+  ]
+  if (current_cpu == "arm64") {
+    deps += [ "//src/starnix/lib/extended_pstate:lib" ]
+  }
   output_name = "starnix_modules_syscalls_lib_test"
   exclude_toolchain_tags = [
     "asan",

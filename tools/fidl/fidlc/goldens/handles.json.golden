@@ -150,7 +150,7 @@
       "name": "test.handles/DriverProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-        "line": 56,
+        "line": 63,
         "column": 17,
         "length": 14
       },
@@ -174,7 +174,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-                "line": 55,
+                "line": 62,
                 "column": 12,
                 "length": 8
               }
@@ -182,7 +182,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 55,
+            "line": 62,
             "column": 1,
             "length": 20
           }
@@ -209,13 +209,103 @@
   "service_declarations": [],
   "struct_declarations": [
     {
+      "name": "test.handles/CounterHandle",
+      "naming_context": [
+        "CounterHandle"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
+        "line": 58,
+        "column": 6,
+        "length": 13
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "bindings_denylist",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "syzkaller",
+                "expression": "\"syzkaller\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "syzkaller",
+                  "expression": "\"syzkaller\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
+                "line": 57,
+                "column": 20,
+                "length": 11
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "line": 57,
+            "column": 1,
+            "length": 31
+          }
+        }
+      ],
+      "members": [
+        {
+          "type": {
+            "kind_v2": "handle",
+            "obj_type": 34,
+            "subtype": "counter",
+            "rights": 2147483648,
+            "nullable": false,
+            "resource_identifier": "zx/Handle",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "counter_handle",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "line": 59,
+            "column": 5,
+            "length": 14
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": true,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 4,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 1,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
       "name": "test.handles/FdfHandles",
       "naming_context": [
         "FdfHandles"
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-        "line": 59,
+        "line": 66,
         "column": 6,
         "length": 10
       },
@@ -239,7 +329,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-                "line": 58,
+                "line": 65,
                 "column": 20,
                 "length": 17
               }
@@ -247,7 +337,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 58,
+            "line": 65,
             "column": 1,
             "length": 37
           }
@@ -275,7 +365,7 @@
           "name": "fdf_channel_handle",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 60,
+            "line": 67,
             "column": 5,
             "length": 18
           },
@@ -305,7 +395,7 @@
           "name": "client_end_driver",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 62,
+            "line": 69,
             "column": 5,
             "length": 17
           },
@@ -335,7 +425,7 @@
           "name": "server_end_driver",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 63,
+            "line": 70,
             "column": 5,
             "length": 17
           },
@@ -1304,6 +1394,68 @@
         {
           "type": {
             "kind_v2": "handle",
+            "obj_type": 14,
+            "subtype": "socket",
+            "rights": 49167,
+            "nullable": false,
+            "resource_identifier": "zx/Handle",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "rights_basic_handle",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "line": 45,
+            "column": 5,
+            "length": 19
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 120,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "handle",
+            "obj_type": 3,
+            "subtype": "vmo",
+            "rights": 32,
+            "nullable": true,
+            "resource_identifier": "zx/Handle",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "optional_rights_handle",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
+            "line": 46,
+            "column": 5,
+            "length": 22
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 124,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "handle",
             "obj_type": 0,
             "subtype": "handle",
             "rights": 2147483648,
@@ -1327,13 +1479,13 @@
           "name": "aliased_plain_handle_field",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 47,
+            "line": 49,
             "column": 5,
             "length": 26
           },
           "deprecated": false,
           "field_shape_v2": {
-            "offset": 120,
+            "offset": 128,
             "padding": 0
           }
         },
@@ -1363,13 +1515,13 @@
           "name": "aliased_subtype_handle_field",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 48,
+            "line": 50,
             "column": 5,
             "length": 28
           },
           "deprecated": false,
           "field_shape_v2": {
-            "offset": 124,
+            "offset": 132,
             "padding": 0
           }
         },
@@ -1399,13 +1551,13 @@
           "name": "aliased_rights_handle_field",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 49,
+            "line": 51,
             "column": 5,
             "length": 27
           },
           "deprecated": false,
           "field_shape_v2": {
-            "offset": 128,
+            "offset": 136,
             "padding": 0
           }
         },
@@ -1429,13 +1581,13 @@
           "name": "some_protocol",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 51,
+            "line": 53,
             "column": 5,
             "length": 13
           },
           "deprecated": false,
           "field_shape_v2": {
-            "offset": 132,
+            "offset": 140,
             "padding": 0
           }
         },
@@ -1459,13 +1611,13 @@
           "name": "request_some_protocol",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/handles.test.fidl",
-            "line": 52,
+            "line": 54,
             "column": 5,
             "length": 21
           },
           "deprecated": false,
           "field_shape_v2": {
-            "offset": 136,
+            "offset": 144,
             "padding": 0
           }
         }
@@ -1473,10 +1625,10 @@
       "resource": true,
       "is_empty_success_struct": false,
       "type_shape_v2": {
-        "inline_size": 140,
+        "inline_size": 148,
         "alignment": 4,
         "depth": 0,
-        "max_handles": 35,
+        "max_handles": 37,
         "max_out_of_line": 0,
         "has_padding": false,
         "has_flexible_envelope": false
@@ -1592,6 +1744,7 @@
   ],
   "new_type_declarations": [],
   "declaration_order": [
+    "test.handles/CounterHandle",
     "test.handles/DriverProtocol",
     "test.handles/FdfHandles",
     "test.handles/aliased_plain_handle",
@@ -1603,6 +1756,7 @@
   "declarations": {
     "test.handles/DriverProtocol": "protocol",
     "test.handles/SomeProtocol": "protocol",
+    "test.handles/CounterHandle": "struct",
     "test.handles/FdfHandles": "struct",
     "test.handles/Handles": "struct",
     "test.handles/aliased_plain_handle": "alias",

@@ -26,11 +26,13 @@ rustc_library(
     ],
     deps = [
         "//src/lib/fdomain/client",
-        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/lib/fidl/rust/fidl"],
+        "//conditions:default": [],
+    }),
 )
 
 rustc_test(
@@ -41,9 +43,11 @@ rustc_test(
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",
-        "//src/testing/fidl:placeholders_rust",
         "//src/testing/fidl:placeholders_rust_fdomain",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/testing/fidl:placeholders_rust"],
+        "//conditions:default": [],
+    }),
 )
 
 wrap_host_rust_test(

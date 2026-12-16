@@ -12,5 +12,8 @@ fidl_library(
     srcs = ["factory.fidl"],
     # Referenced by the trf_test GN template across the repository.
     visibility = ["//:__subpackages__"],
-    deps = ["//sdk/fidl/fuchsia.testing.harness"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl",
+        "//sdk/fidl/fuchsia.testing.harness",
+    ],
 )

@@ -177,14 +177,42 @@ full category list, schema rules, and vendor precedence order.
 ### Migrating a legacy devshell command
 
 When migrating an existing command from `//tools/devshell/<cmd>` or
-`//tools/devshell/contrib/<cmd>`:
+`//tools/devshell/contrib/<cmd>` (see
+[`tools/devshell/migration/README.md`](../../../migration/README.md) for the
+full migration workflow and rename-history rules):
 
-1.  Implement and register the replacement via `fx registry add`.
-2.  Delete the legacy `tools/devshell/<cmd>` script or `<cmd>.fx` wrapper file.
+1.  For a 1:1 script migration (`fx_script_host_tool` or `"script"` mode), move
+    the legacy script with `git mv` instead of deleting and recreating it so Git
+    preserves rename history. Keep the cutover CL strictly to `git mv` plus
+    minimal `fx_script_host_tool` wiring; put `--dry-run`, portability rewrites,
+    new helpers (including `vars.sh` replacements), refactors, and behavior
+    fixes in a separate prep or follow-on CL.
+    - For short scripts where even minimal `fx_script_host_tool` wiring edits
+      drop similarity below Git's default 50% threshold, land a pure `git mv`
+      (`R100`) commit/CL first (without leaving a stub or symlink at the old
+      path; remove its `legacy_commands_allowlist.json` entry, rename any
+      `direct_prebuilt_allowlist.json` key, and temporarily register it via `fx
+      registry add --script`), then apply cutover edits and switch to the Bazel
+      target with `fx registry add -f` in a follow-on commit/CL.
+    - Thin wrapper replacements are exempt when there is no 1:1 moved script
+      (for example, deleting a `.fx` wrapper or thin forwarding script and
+      pointing `fx_host_tool` at an existing compiled binary or
+      `cipd_prebuilt_file`, or `fx_script_host_tool` at an existing script in
+      place).
+2.  Register the replacement via `fx registry add`, and remove the legacy path
+    from `legacy_commands_allowlist.json` in the same CL that moves or deletes
+    it.
 3.  Update `tools/devshell/OWNERS` if it had per-file rules for removed files.
 4.  If your migration eliminated legacy direct `//prebuilt` references, remove
     or decrement the corresponding entry in
     `build/prebuilt/on_demand_migration/shac/direct_prebuilt_allowlist.json`.
+5.  For 1:1 script moves, verify rename detection at Git's default threshold
+    before uploading and before marking ready for review: confirm `git diff -M
+    --summary origin/main..HEAD` (or `git show -M --summary <move-commit>` for a
+    stacked pure-move CL) reports a rename, `git log --follow --oneline
+    --name-status -n 5 -- <new-path>` traces back to the legacy script path, and
+    Gerrit's revision files JSON (e.g. `files --json`, or the Gerrit UI) shows
+    `"status": "R"` with `old_path` set.
 
 ## Writing hermetic host tests
 

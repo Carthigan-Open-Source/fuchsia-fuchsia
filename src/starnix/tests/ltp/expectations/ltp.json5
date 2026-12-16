@@ -114,7 +114,6 @@
                 "cve-2018-5803",
                 "cve-2018-9568",
                 "cve-2020-11494",
-                "cve-2021-4034",
 
                 // TODO(https://fxbug.dev/465930802)
                 "epoll_pwait06",
@@ -122,7 +121,6 @@
                 // TODO(https://fxbug.dev/546549247): A variety of nuances in epoll handling.
                 "epoll_ctl06",
                 "epoll_wait10",
-                "epoll_wait16",
 
                 // Requires SEEK_HOLE.
                 "fallocate04",
@@ -197,8 +195,6 @@
                 "mincore04",
                 "mlock201",
                 "mlockall01",
-                "mlockall02",
-                "mlockall03",
                 "mmap14",
                 "mount02",
                 "msync03",
@@ -424,6 +420,12 @@
                 // /proc/sys/vm/max_map_count enforcement; without it, munmap04 maps >500k
                 // VMAs, overflows its heap buffer, and times out starnix_ltp_tests_m.
                 "munmap04",
+
+                // TODO(https://fxbug.dev/546549247): EPOLLEXCLUSIVE is unimplemented; under
+                // expect_failure this flakes with unexpected passes when one woken waiter drains
+                // the pipe before sibling epoll waiters re-query target events in
+                // EpollFileObject::process_triggered_events().
+                "epoll_wait16",
             ],
         },
     ],

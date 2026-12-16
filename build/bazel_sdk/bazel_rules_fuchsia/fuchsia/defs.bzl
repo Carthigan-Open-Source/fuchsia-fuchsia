@@ -216,3 +216,15 @@ fuchsia_platforms = _fuchsia_platforms
 
 # Constants
 COMPATIBILITY = _COMPATIBILITY
+
+def _bazel_version_probe_transition(_settings, _attr):
+    return {}
+
+def _check_min_bazel_in_build_context():
+    if not hasattr(
+        transition(implementation = _bazel_version_probe_transition, inputs = [], outputs = []),
+        "and_then",
+    ):
+        fail("rules_fuchsia requires Bazel >= 8.9.0 (detected Bazel < 8.8.0: transition.and_then missing)")
+
+_check_min_bazel_in_build_context()

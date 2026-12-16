@@ -296,6 +296,8 @@ void SensitiveUnion::Decode(::fidl::Decoder* _decoder, SensitiveUnion* value, si
       ::fidl::Decode(_decoder, &value->field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::sensitive::SensitiveUnion::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -765,6 +767,8 @@ void NonSensitiveUnion::Decode(::fidl::Decoder* _decoder, NonSensitiveUnion* val
       ::fidl::Decode(_decoder, &value->sensitive_struct_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::sensitive::NonSensitiveUnion::Tag::Invalid):
+      break;
     default: {
       break;
     }

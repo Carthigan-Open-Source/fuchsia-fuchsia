@@ -60,20 +60,6 @@ static ssize_t syscall_write(int fd, const void *buf, size_t count) {
       : "r"(fd_long), "r"(buf_long), "r"(count_long)
       : "x0", "x1", "x2", "x8", "memory");
 
-// Check for 32-bit ARM (e.g., armv7)
-#elif defined(__arm__)
-  // Syscall number 4 (write)
-  __asm__ __volatile__(
-      "mov r7, #4\n"  // Syscall number 4 (write) -> r7 (Syscall register)
-      "mov r0, %1\n"  // fd -> r0 (Arg 1)
-      "mov r1, %2\n"  // buf -> r1 (Arg 2)
-      "mov r2, %3\n"  // count -> r2 (Arg 3)
-      "svc #0\n"      // Execute syscall
-      "mov %0, r0\n"  // result from r0 -> ret
-      : "=r"(ret)
-      : "r"(fd_long), "r"(buf_long), "r"(count_long)
-      : "r0", "r1", "r2", "r7", "memory");
-
 // Check for RISC-V 64-bit (RV64)
 #elif defined(__riscv) && (__riscv_xlen == 64)
   // Syscall number 64 (write)

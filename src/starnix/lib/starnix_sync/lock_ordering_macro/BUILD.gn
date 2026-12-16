@@ -32,6 +32,10 @@ rustc_macro("lock_ordering_macro") {
   crate_name = "lock_ordering_macro"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
+  visibility = [
+    ":*",
+    "//src/starnix/lib/starnix_sync:*",
+  ]
   deps = [
     "//third_party/rust_crates:proc-macro2",
     "//third_party/rust_crates:quote",

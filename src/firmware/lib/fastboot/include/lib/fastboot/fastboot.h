@@ -127,6 +127,12 @@ class __EXPORT Fastboot : public FastbootBase {
   zx::result<> PrepareFlashBlob(Transport *transport);
   zx::result<> FlashBlob(Transport *Transport);
   zx::result<> FlashSuper(Transport *transport);
+  // Joins any pending background sync and resets `blob_writer_`, closing its mount token so
+  // subsequent fshost operations can acquire the system container lock.
+  zx::result<> ReleaseBlobWriter();
+  // Like `ReleaseBlobWriter()`, but logs any sync failure as a warning instead of propagating it.
+  // Used by commands that overwrite or reinitialize the system container or partition table.
+  void DiscardBlobWriter();
 
   /// Holds the state persisted across chunks when flashing a new blob volume image.
   class BlobImageWriter;

@@ -751,8 +751,12 @@ def abi_zx_clock_get_boot : SyscallAbi :=
   { cName := "zx_clock_get_boot", shortSuffix := "clock_get_boot", upperName := "ZX_CLOCK_GET_BOOT", slot := 47, params := [], rustRet := "ZxInstantBoot", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_port_cancel_key : SyscallAbi :=
   { cName := "zx_port_cancel_key", shortSuffix := "port_cancel_key", upperName := "ZX_PORT_CANCEL_KEY", slot := 48, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "key", rustType := "u64", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmar_protect : SyscallAbi :=
+  { cName := "zx_vmar_protect", shortSuffix := "vmar_protect", upperName := "ZX_VMAR_PROTECT", slot := 49, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "ZxVmOption", width := .w32, loc := .reg 1 }, { name := "addr", rustType := "ZxVaddr", width := .x64, loc := .reg 2 }, { name := "len", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_cprng_draw : SyscallAbi :=
+  { cName := "zx_cprng_draw", shortSuffix := "cprng_draw", upperName := "ZX_CPRNG_DRAW", slot := 50, params := [{ name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 0 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "()", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 
-def syscallCount : Nat := 49
+def syscallCount : Nat := 51
 
 def syscallAbis : List SyscallAbi := [
   abi_zx_process_exit,
@@ -803,7 +807,9 @@ def syscallAbis : List SyscallAbi := [
   abi_zx_object_set_profile,
   abi_zx_port_cancel,
   abi_zx_clock_get_boot,
-  abi_zx_port_cancel_key
+  abi_zx_port_cancel_key,
+  abi_zx_vmar_protect,
+  abi_zx_cprng_draw
 ]
 
 def syscallNames : List String := [
@@ -855,7 +861,9 @@ def syscallNames : List String := [
   "zx_object_set_profile",
   "zx_port_cancel",
   "zx_clock_get_boot",
-  "zx_port_cancel_key"
+  "zx_port_cancel_key",
+  "zx_vmar_protect",
+  "zx_cprng_draw"
 ]
 
 end Sdk.Vx.Tcb.Zircon.Types

@@ -12,9 +12,8 @@
         {
             type: "expect_failure",
             matchers: [
-                // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
-                // mount options on cgroupfs v2.
-                "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/Context",
+                // TODO: https://fxbug.dev/398662840 - Support SELinux rootcontext= mount option on
+                // cgroupfs v2.
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/RootContext",
 
                 // TODO: https://fxbug.dev/532921178 - io_uring memory accounting is not implemented
@@ -57,12 +56,6 @@
                 // TODO: https://fxbug.dev/574857992 - Fix SELinuxFS API validation of fields.
                 "SeLinuxFsAccess.ClassIdMayHaveTrailingNonNumericData",
                 "SeLinuxFsAccess.FourthArgumentIsNotValidated",
-
-                // TODO: https://fxbug.dev/566091911 - Label new sysfs nodes via
-                // `kernfs_init_security` when their parent has a `security.selinux` xattr.
-                "SysFs/SysFsTest.SubdirectoryLabels/InheritsParentXattrLabel",
-                "SysFs/SysFsTest.SubdirectoryLabels/AppliesTypeTransitionWhenParentHasXattr",
-                "SysFs/SysFsTest.SubdirectoryLabels/UsesFscreateLabelWhenParentHasXattr",
             ],
         },
         {

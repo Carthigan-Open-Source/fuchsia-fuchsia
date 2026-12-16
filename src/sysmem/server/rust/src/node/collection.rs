@@ -1229,6 +1229,7 @@ fn clone_result_for_sending_v2<O: NodeOwner>(
     node_id: NodeId,
     info_rc: &Rc<RefCell<fsysmem2::BufferCollectionInfo>>,
 ) -> Result<fsysmem2::BufferCollectionInfo, ()> {
+    fuchsia_trace::duration!(c"gfx", c"BufferCollection::CloneResultForSendingV2");
     let (client_rights, is_usage, is_weak, debug_info) = {
         let props = owner.tree().get(node_id).expect("node exists");
         let constraints =

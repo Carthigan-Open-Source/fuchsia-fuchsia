@@ -23,20 +23,6 @@ use starnix_uapi::{TRACEFS_MAGIC, errno, error, statfs};
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-pub fn trace_fs(
-    current_task: &CurrentTask,
-    options: FileSystemOptions,
-) -> Result<FileSystemHandle, Errno> {
-    struct TraceFsHandle(FileSystemHandle);
-
-    let handle = current_task.kernel().expando.get_or_init(|| {
-        TraceFsHandle(
-            TraceFs::new_fs(current_task, options).expect("tracefs constructed with valid options"),
-        )
-    });
-    Ok(handle.0.clone())
-}
-
 // Stub tracepoint IDs exposed under `/sys/kernel/tracing/events/<group>/<event>/id` for
 // `perf_event_open(PERF_TYPE_TRACEPOINT)` and eBPF tracepoint attachment (`bpf_attach_tracepoint()`).
 //
@@ -70,8 +56,10 @@ impl FileSystemOps for TraceFs {
         "tracefs".into()
     }
 
+    // Skip write-path timestamp updates to match Linux tracefs write behavior while avoiding
+    // `FsNode::info` write locks and UTC clock reads on high-frequency `trace_marker` writes.
     fn timestamp_policy(&self) -> TimestampPolicy {
-        TimestampPolicy::FilesystemManaged
+        TimestampPolicy::SkipWriteUpdates
     }
 }
 
@@ -437,7 +425,7 @@ mod tests {
             let event_queue_collection = TraceEventQueueList::from(kernel);
             let fs = TraceFs::new_fs(current_task, FileSystemOptions::default())
                 .expect("create tracefs");
-            assert_eq!(fs.timestamp_policy(), TimestampPolicy::FilesystemManaged);
+            assert_eq!(fs.timestamp_policy(), TimestampPolicy::SkipWriteUpdates);
             let info = FsNodeInfo::new(mode!(IFREG, 0o222), FsCred::root());
             let node = fs.create_node_and_allocate_node_id(
                 TraceMarkerFile::new_node(event_queue_collection.clone()),

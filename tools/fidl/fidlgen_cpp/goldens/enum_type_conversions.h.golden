@@ -52,6 +52,54 @@ template <>
 struct WireTypeForNaturalType<::test_enum::MyEmptyFlexibleEnum> {
   using type = ::test_enum::wire::MyEmptyFlexibleEnum;
 };
+template <>
+struct NaturalTypeForWireType<::test_enum::wire::MyStrictUint8Enum> {
+  using type = ::test_enum::MyStrictUint8Enum;
+};
+template <>
+struct WireTypeForNaturalType<::test_enum::MyStrictUint8Enum> {
+  using type = ::test_enum::wire::MyStrictUint8Enum;
+};
+template <>
+struct NaturalTypeForWireType<::test_enum::wire::MyFlexibleUint16Enum> {
+  using type = ::test_enum::MyFlexibleUint16Enum;
+};
+template <>
+struct WireTypeForNaturalType<::test_enum::MyFlexibleUint16Enum> {
+  using type = ::test_enum::wire::MyFlexibleUint16Enum;
+};
+template <>
+struct NaturalTypeForWireType<::test_enum::wire::MyStrictUint64Enum> {
+  using type = ::test_enum::MyStrictUint64Enum;
+};
+template <>
+struct WireTypeForNaturalType<::test_enum::MyStrictUint64Enum> {
+  using type = ::test_enum::wire::MyStrictUint64Enum;
+};
+template <>
+struct NaturalTypeForWireType<::test_enum::wire::MyStrictInt8Enum> {
+  using type = ::test_enum::MyStrictInt8Enum;
+};
+template <>
+struct WireTypeForNaturalType<::test_enum::MyStrictInt8Enum> {
+  using type = ::test_enum::wire::MyStrictInt8Enum;
+};
+template <>
+struct NaturalTypeForWireType<::test_enum::wire::MyFlexibleInt16Enum> {
+  using type = ::test_enum::MyFlexibleInt16Enum;
+};
+template <>
+struct WireTypeForNaturalType<::test_enum::MyFlexibleInt16Enum> {
+  using type = ::test_enum::wire::MyFlexibleInt16Enum;
+};
+template <>
+struct NaturalTypeForWireType<::test_enum::wire::MyStrictInt64Enum> {
+  using type = ::test_enum::MyStrictInt64Enum;
+};
+template <>
+struct WireTypeForNaturalType<::test_enum::MyStrictInt64Enum> {
+  using type = ::test_enum::wire::MyStrictInt64Enum;
+};
 
 #pragma clang diagnostic pop
 

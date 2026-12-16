@@ -681,7 +681,7 @@ impl FsNode {
         *info = new_info;
         if mode_changed {
             self.update_has_no_privileges(info);
-            self.sync_cached_mode(info.mode);
+            debug_assert_eq!(self.file_type(), info.mode.fmt());
         }
     }
 
@@ -1148,7 +1148,7 @@ impl FsNode {
         if let Some(new_mode) = resolved.new_mode {
             info.mode = new_mode;
             self.update_has_no_privileges(&info);
-            self.sync_cached_mode(info.mode);
+            debug_assert_eq!(self.file_type(), info.mode.fmt());
         }
         self.store_in_memory_posix_acl(kind, resolved.stored_acl);
         if is_from_xattr {

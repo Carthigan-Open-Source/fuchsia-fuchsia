@@ -57,6 +57,7 @@ rustc_library("fuchsia-pkg") {
     "//src/developer/*",
     "//src/devices/*",
     "//src/lib/assembly/*",
+    "//src/security/lib/scrutiny/*",
     "//src/starnix/*",
     "//src/sys/*",
     "//tools/configc:*",

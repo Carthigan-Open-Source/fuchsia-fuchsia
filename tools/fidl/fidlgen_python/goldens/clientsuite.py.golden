@@ -15,8 +15,766 @@ from fidl._fidl_common import DomainError, FrameworkError, MethodInfo, FidlProto
 from abc import abstractmethod, ABC  # type: ignore[unused-ignore,unused-import]
 import collections.abc  # type: ignore[unused-ignore,unused-import]
 
+import fidl_zx
+
 
 _UNDEFINED: typing.Any = object()
+
+
+@dataclass
+class ByteAndHandleCount:
+    byte_count: int
+    handle_count: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ByteAndHandleCount"
+    __fidl_raw_type__ = "fidl.clientsuite/ByteAndHandleCount"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 8)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 8)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_uint32(self.byte_count, _offset + 0)
+        encoder.write_uint32(self.handle_count, _offset + 4)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        byte_count = decoder.read_uint32(_offset + 0)
+        handle_count = decoder.read_uint32(_offset + 4)
+        return cls(
+            byte_count=byte_count,
+            handle_count=handle_count,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "byte_count": None,  # type: ignore[arg-type,unused-ignore]
+                "handle_count": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ChildTargetEchoRequest:
+    v: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ChildTargetEchoRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/ChildTargetEchoRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_int32(self.v, _offset + 0)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        v = decoder.read_int32(_offset + 0)
+        return cls(
+            v=v,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "v": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ChildTargetEchoResponse:
+    v: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ChildTargetEchoResponse"
+    __fidl_raw_type__ = "fidl.clientsuite/ChildTargetEchoResponse"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_int32(self.v, _offset + 0)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        v = decoder.read_int32(_offset + 0)
+        return cls(
+            v=v,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "v": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedClientSessionCallSendNByteVectorRequest:
+    n: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedClientSessionCallSendNByteVectorRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedClientSessionCallSendNByteVectorRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_uint32(self.n, _offset + 0)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        n = decoder.read_uint32(_offset + 0)
+        return cls(
+            n=n,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "n": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetOnEventSignalableEventRequest:
+    handle: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetOnEventSignalableEventRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetOnEventSignalableEventRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.handle, _offset + 0, obj_type=5, rights=4096)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        handle = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            handle=handle,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "handle": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetOpenChildRequest:
+    server_end: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetOpenChildRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/ClosedTargetOpenChildRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(
+            self.server_end, _offset + 0, obj_type=4, rights=61454
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        server_end = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            server_end=server_end,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "server_end": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetReceiveByteAndHandleVectorsResponse:
+    bytes_: typing.Sequence[int]
+    handles: typing.Sequence[int]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetReceiveByteAndHandleVectorsResponse"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetReceiveByteAndHandleVectorsResponse"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 32)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 32)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.bytes_,
+            _offset + 0,
+            lambda val, enc, off: enc.write_uint8(val, off),
+            1,
+        )
+        encoder.write_vector(
+            self.handles,
+            _offset + 16,
+            lambda val, enc, off: enc.write_handle(
+                val, off, obj_type=5, rights=2147483648
+            ),
+            4,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        bytes_ = decoder.read_vector(
+            _offset + 0, lambda dec, off: dec.read_uint8(off), 1, nullable=False
+        )
+        handles = decoder.read_vector(
+            _offset + 16,
+            lambda dec, off: dec.read_handle(off, nullable=False),
+            4,
+            nullable=False,
+        )
+        return cls(
+            bytes_=bytes_,
+            handles=handles,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "bytes_": None,  # type: ignore[arg-type,unused-ignore]
+                "handles": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetReceiveByteVectorResponse:
+    vec: typing.Sequence[int]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetReceiveByteVectorResponse"
+    __fidl_raw_type__ = "fidl.clientsuite/ClosedTargetReceiveByteVectorResponse"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.vec,
+            _offset + 0,
+            lambda val, enc, off: enc.write_uint8(val, off),
+            1,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        vec = decoder.read_vector(
+            _offset + 0, lambda dec, off: dec.read_uint8(off), 1, nullable=False
+        )
+        return cls(
+            vec=vec,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "vec": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetReceiveHandleVectorResponse:
+    vec: typing.Sequence[int]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetReceiveHandleVectorResponse"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetReceiveHandleVectorResponse"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.vec,
+            _offset + 0,
+            lambda val, enc, off: enc.write_handle(
+                val, off, obj_type=5, rights=2147483648
+            ),
+            4,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        vec = decoder.read_vector(
+            _offset + 0,
+            lambda dec, off: dec.read_handle(off, nullable=False),
+            4,
+            nullable=False,
+        )
+        return cls(
+            vec=vec,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "vec": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetReceivePlainHandleResponse:
+    handle: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetReceivePlainHandleResponse"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetReceivePlainHandleResponse"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(
+            self.handle, _offset + 0, obj_type=0, rights=2147483648
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        handle = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            handle=handle,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "handle": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetReceiveSignalableEventResponse:
+    handle: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetReceiveSignalableEventResponse"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetReceiveSignalableEventResponse"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.handle, _offset + 0, obj_type=5, rights=4096)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        handle = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            handle=handle,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "handle": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetSendByteAndHandleVectorsRequest:
+    bytes_: typing.Sequence[int]
+    handles: typing.Sequence[int]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetSendByteAndHandleVectorsRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetSendByteAndHandleVectorsRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 32)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 32)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.bytes_,
+            _offset + 0,
+            lambda val, enc, off: enc.write_uint8(val, off),
+            1,
+        )
+        encoder.write_vector(
+            self.handles,
+            _offset + 16,
+            lambda val, enc, off: enc.write_handle(
+                val, off, obj_type=5, rights=2147483648
+            ),
+            4,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        bytes_ = decoder.read_vector(
+            _offset + 0, lambda dec, off: dec.read_uint8(off), 1, nullable=False
+        )
+        handles = decoder.read_vector(
+            _offset + 16,
+            lambda dec, off: dec.read_handle(off, nullable=False),
+            4,
+            nullable=False,
+        )
+        return cls(
+            bytes_=bytes_,
+            handles=handles,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "bytes_": None,  # type: ignore[arg-type,unused-ignore]
+                "handles": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetSendByteVectorRequest:
+    vec: typing.Sequence[int]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetSendByteVectorRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/ClosedTargetSendByteVectorRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.vec,
+            _offset + 0,
+            lambda val, enc, off: enc.write_uint8(val, off),
+            1,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        vec = decoder.read_vector(
+            _offset + 0, lambda dec, off: dec.read_uint8(off), 1, nullable=False
+        )
+        return cls(
+            vec=vec,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "vec": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetSendHandleVectorRequest:
+    vec: typing.Sequence[int]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetSendHandleVectorRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/ClosedTargetSendHandleVectorRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.vec,
+            _offset + 0,
+            lambda val, enc, off: enc.write_handle(
+                val, off, obj_type=5, rights=2147483648
+            ),
+            4,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        vec = decoder.read_vector(
+            _offset + 0,
+            lambda dec, off: dec.read_handle(off, nullable=False),
+            4,
+            nullable=False,
+        )
+        return cls(
+            vec=vec,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "vec": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class ClosedTargetSendTransferableSignalableEventRequest:
+    handle: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ClosedTargetSendTransferableSignalableEventRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ClosedTargetSendTransferableSignalableEventRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.handle, _offset + 0, obj_type=5, rights=4098)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        handle = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            handle=handle,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "handle": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
 
 
 @dataclass
@@ -196,6 +954,49 @@ class OpenTargetStrictTwoWayErrResponse:
     @classmethod
     def make_default(cls) -> typing.Self:
         return cls(**{})
+
+
+@dataclass
+class RunnerCallAjarStrictTwoWayRequest:
+    target: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallAjarStrictTwoWayRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallAjarStrictTwoWayRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            target=target,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
 
 
 @dataclass
@@ -598,6 +1399,476 @@ class RunnerCallOneWayUnionRequestRequest:
             **{
                 "target": None,  # type: ignore[arg-type,unused-ignore]
                 "request": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallPipelinedChildRequest:
+    target: int
+    v: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallPipelinedChildRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallPipelinedChildRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 8)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 8)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_int32(self.v, _offset + 4)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        v = decoder.read_int32(_offset + 4)
+        return cls(
+            target=target,
+            v=v,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "v": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallReceiveByteAndHandleVectorsRequest:
+    target: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallReceiveByteAndHandleVectorsRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/RunnerCallReceiveByteAndHandleVectorsRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            target=target,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallReceiveByteVectorRequest:
+    target: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallReceiveByteVectorRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallReceiveByteVectorRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            target=target,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallReceiveHandleVectorRequest:
+    target: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallReceiveHandleVectorRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallReceiveHandleVectorRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            target=target,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallReceivePlainHandleRequest:
+    target: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallReceivePlainHandleRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallReceivePlainHandleRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            target=target,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallReceiveSignalableEventRequest:
+    target: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallReceiveSignalableEventRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/RunnerCallReceiveSignalableEventRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 4)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 4)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        return cls(
+            target=target,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallSendNByteAndMHandleVectorsRequest:
+    target: int
+    n_bytes: int
+    n_handles: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallSendNByteAndMHandleVectorsRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/RunnerCallSendNByteAndMHandleVectorsRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 12)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 12)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_uint32(self.n_bytes, _offset + 4)
+        encoder.write_uint32(self.n_handles, _offset + 8)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        n_bytes = decoder.read_uint32(_offset + 4)
+        n_handles = decoder.read_uint32(_offset + 8)
+        return cls(
+            target=target,
+            n_bytes=n_bytes,
+            n_handles=n_handles,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "n_bytes": None,  # type: ignore[arg-type,unused-ignore]
+                "n_handles": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallSendNByteVectorRequest:
+    target: int
+    n: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallSendNByteVectorRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallSendNByteVectorRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 8)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 8)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_uint32(self.n, _offset + 4)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        n = decoder.read_uint32(_offset + 4)
+        return cls(
+            target=target,
+            n=n,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "n": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallSendNHandleVectorRequest:
+    target: int
+    n: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallSendNHandleVectorRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCallSendNHandleVectorRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 8)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 8)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_uint32(self.n, _offset + 4)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        n = decoder.read_uint32(_offset + 4)
+        return cls(
+            target=target,
+            n=n,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "n": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCallSendTransferableSignalableEventRequest:
+    target: int
+    handle: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCallSendTransferableSignalableEventRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/RunnerCallSendTransferableSignalableEventRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 8)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 8)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_handle(
+            self.handle, _offset + 4, obj_type=0, rights=2147483648
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        handle = decoder.read_handle(_offset + 4, nullable=False)
+        return cls(
+            target=target,
+            handle=handle,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "handle": None,  # type: ignore[arg-type,unused-ignore]
             }
         )
 
@@ -1181,6 +2452,122 @@ class RunnerCallTwoWayUnionRequestRequest:
 
 
 @dataclass
+class RunnerCreateClosedClientSessionRequest:
+    target: int
+    reporter: typing.Optional[int]
+    session: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCreateClosedClientSessionRequest"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/RunnerCreateClosedClientSessionRequest"
+    )
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 12)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 12)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_handle(
+            self.reporter, _offset + 4, obj_type=4, rights=61454
+        )
+        encoder.write_handle(
+            self.session, _offset + 8, obj_type=4, rights=61454
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        reporter = decoder.read_handle(_offset + 4, nullable=True)
+        session = decoder.read_handle(_offset + 8, nullable=False)
+        return cls(
+            target=target,
+            reporter=reporter,
+            session=session,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "reporter": None,  # type: ignore[arg-type,unused-ignore]
+                "session": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class RunnerCreateOpenClientSessionRequest:
+    target: int
+    reporter: typing.Optional[int]
+    session: int
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RunnerCreateOpenClientSessionRequest"
+    __fidl_raw_type__ = "fidl.clientsuite/RunnerCreateOpenClientSessionRequest"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 12)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 12)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_handle(self.target, _offset + 0, obj_type=4, rights=61454)
+        encoder.write_handle(
+            self.reporter, _offset + 4, obj_type=4, rights=61454
+        )
+        encoder.write_handle(
+            self.session, _offset + 8, obj_type=4, rights=61454
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        target = decoder.read_handle(_offset + 0, nullable=False)
+        reporter = decoder.read_handle(_offset + 4, nullable=True)
+        session = decoder.read_handle(_offset + 8, nullable=False)
+        return cls(
+            target=target,
+            reporter=reporter,
+            session=session,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "target": None,  # type: ignore[arg-type,unused-ignore]
+                "reporter": None,  # type: ignore[arg-type,unused-ignore]
+                "session": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
 class RunnerGetVersionResponse:
     version: int
 
@@ -1681,6 +3068,9 @@ class TablePayload:
 class AjarTargetEventReport:
     _fidl_error: typing.Optional[int | FidlErrorKind]
     _unknown_event: typing.Optional[UnknownEvent]
+    _strict_event: typing.Optional[Empty]
+    _flexible_event: typing.Optional[Empty]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "AjarTargetEventReport"
@@ -1694,6 +3084,12 @@ class AjarTargetEventReport:
             return False
         if self.unknown_event != other.unknown_event:
             return False
+        if self.strict_event != other.strict_event:
+            return False
+        if self.flexible_event != other.flexible_event:
+            return False
+        if self.epitaph != other.epitaph:
+            return False
         return True
 
     def __repr__(self) -> str:
@@ -1705,12 +3101,21 @@ class AjarTargetEventReport:
             variant = f"fidl_error={self.fidl_error!r}"
         if self.unknown_event:
             variant = f"unknown_event={self.unknown_event!r}"
+        if self.strict_event:
+            variant = f"strict_event={self.strict_event!r}"
+        if self.flexible_event:
+            variant = f"flexible_event={self.flexible_event!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
         self,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
         unknown_event: typing.Optional[UnknownEvent] = _UNDEFINED,
+        strict_event: typing.Optional[Empty] = _UNDEFINED,
+        flexible_event: typing.Optional[Empty] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -1730,6 +3135,21 @@ class AjarTargetEventReport:
                 self._unknown_event = unknown_event
                 variants.append("unknown_event")
                 number_of_variants += 1
+        if strict_event is not _UNDEFINED:
+            if strict_event is not None:
+                self._strict_event = strict_event
+                variants.append("strict_event")
+                number_of_variants += 1
+        if flexible_event is not _UNDEFINED:
+            if flexible_event is not None:
+                self._flexible_event = flexible_event
+                variants.append("flexible_event")
+                number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -1742,6 +3162,18 @@ class AjarTargetEventReport:
     @property
     def unknown_event(self) -> UnknownEvent | None:
         return getattr(self, "_unknown_event", None)
+
+    @property
+    def strict_event(self) -> Empty | None:
+        return getattr(self, "_strict_event", None)
+
+    @property
+    def flexible_event(self) -> Empty | None:
+        return getattr(self, "_flexible_event", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -1778,6 +3210,36 @@ class AjarTargetEventReport:
                 False,
             )
             return
+        if hasattr(self, "_strict_event"):
+            encoder.write_uint64(3, _offset)
+            encoder.write_envelope(
+                getattr(self, "_strict_event"),
+                _offset + 8,
+                Empty._encode,
+                1,
+                True,
+            )
+            return
+        if hasattr(self, "_flexible_event"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_flexible_event"),
+                _offset + 8,
+                Empty._encode,
+                1,
+                True,
+            )
+            return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(5, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -1799,6 +3261,192 @@ class AjarTargetEventReport:
                 8,
             )
             return cls(unknown_event=val)
+        if ordinal == 3:
+            val = decoder.read_envelope(
+                _offset + 8,
+                Empty._decode,
+                1,
+            )
+            return cls(strict_event=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                Empty._decode,
+                1,
+            )
+            return cls(flexible_event=val)
+        if ordinal == 5:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
+
+        # Skip unknown envelope
+        decoder.skip_envelope(_offset + 8)
+        raise ValueError(f"Unknown union ordinal {ordinal}")
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(_empty=())
+
+
+class ByteAndHandleCountResultClassification:
+    _success: typing.Optional[ByteAndHandleCount]
+    _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
+
+    __fidl_kind__ = "union"
+    __fidl_type__ = "ByteAndHandleCountResultClassification"
+    __fidl_raw_type__ = (
+        "fidl.clientsuite/ByteAndHandleCountResultClassification"
+    )
+    _is_result = False
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, type(self)):
+            return False
+        if self.success != other.success:
+            return False
+        if self.fidl_error != other.fidl_error:
+            return False
+        if self.epitaph != other.epitaph:
+            return False
+        return True
+
+    def __repr__(self) -> str:
+        """Returns the union repr in the format <'foo.bar.baz/FooUnion' object({value})>
+
+        If {value} is not set, will write None."""
+        variant = ""
+        if self.success:
+            variant = f"success={self.success!r}"
+        if self.fidl_error:
+            variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
+        return f"<'{self.__fidl_type__}' object({variant})>"
+
+    def __init__(
+        self,
+        success: typing.Optional[ByteAndHandleCount] = _UNDEFINED,
+        fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
+        _empty: typing.Optional[tuple[()]] = None,
+    ):
+        object.__init__(self)
+        if _empty is not None:
+            return
+
+        number_of_variants = 0
+        variants = []
+
+        if success is not _UNDEFINED:
+            if success is not None:
+                self._success = success
+                variants.append("success")
+                number_of_variants += 1
+        if fidl_error is not _UNDEFINED:
+            if fidl_error is not None:
+                self._fidl_error = fidl_error
+                variants.append("fidl_error")
+                number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
+        if number_of_variants != 1:
+            raise TypeError(
+                f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
+            )
+
+    @property
+    def success(self) -> ByteAndHandleCount | None:
+        return getattr(self, "_success", None)
+
+    @property
+    def fidl_error(self) -> int | FidlErrorKind | None:
+        return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        if hasattr(self, "_success"):
+            encoder.write_uint64(1, _offset)
+            encoder.write_envelope(
+                getattr(self, "_success"),
+                _offset + 8,
+                ByteAndHandleCount._encode,
+                8,
+                False,
+            )
+            return
+        if hasattr(self, "_fidl_error"):
+            encoder.write_uint64(3, _offset)
+            encoder.write_envelope(
+                getattr(self, "_fidl_error"),
+                _offset + 8,
+                FidlErrorKind._encode,
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
+        encoder.write_inline(_offset, b"\x00" * 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        ordinal = decoder.read_uint64(_offset)
+        if ordinal == 0:
+            return cls(_empty=())
+        if ordinal == 1:
+            val = decoder.read_envelope(
+                _offset + 8,
+                ByteAndHandleCount._decode,
+                8,
+            )
+            return cls(success=val)
+        if ordinal == 3:
+            val = decoder.read_envelope(
+                _offset + 8,
+                FidlErrorKind._decode,
+                4,
+            )
+            return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -1815,6 +3463,8 @@ class ClosedTargetEventReport:
     _on_event_struct_payload: typing.Optional[NonEmptyPayload]
     _on_event_table_payload: typing.Optional[TablePayload]
     _on_event_union_payload: typing.Optional[UnionPayload]
+    _on_event_signalable_event: typing.Optional[int | fidl_zx.Rights]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "ClosedTargetEventReport"
@@ -1833,6 +3483,10 @@ class ClosedTargetEventReport:
         if self.on_event_table_payload != other.on_event_table_payload:
             return False
         if self.on_event_union_payload != other.on_event_union_payload:
+            return False
+        if self.on_event_signalable_event != other.on_event_signalable_event:
+            return False
+        if self.epitaph != other.epitaph:
             return False
         return True
 
@@ -1853,6 +3507,12 @@ class ClosedTargetEventReport:
             variant = f"on_event_table_payload={self.on_event_table_payload!r}"
         if self.on_event_union_payload:
             variant = f"on_event_union_payload={self.on_event_union_payload!r}"
+        if self.on_event_signalable_event:
+            variant = (
+                f"on_event_signalable_event={self.on_event_signalable_event!r}"
+            )
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
@@ -1862,6 +3522,10 @@ class ClosedTargetEventReport:
         on_event_struct_payload: typing.Optional[NonEmptyPayload] = _UNDEFINED,
         on_event_table_payload: typing.Optional[TablePayload] = _UNDEFINED,
         on_event_union_payload: typing.Optional[UnionPayload] = _UNDEFINED,
+        on_event_signalable_event: typing.Optional[
+            int | fidl_zx.Rights
+        ] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -1896,6 +3560,16 @@ class ClosedTargetEventReport:
                 self._on_event_union_payload = on_event_union_payload
                 variants.append("on_event_union_payload")
                 number_of_variants += 1
+        if on_event_signalable_event is not _UNDEFINED:
+            if on_event_signalable_event is not None:
+                self._on_event_signalable_event = on_event_signalable_event
+                variants.append("on_event_signalable_event")
+                number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -1920,6 +3594,14 @@ class ClosedTargetEventReport:
     @property
     def on_event_union_payload(self) -> UnionPayload | None:
         return getattr(self, "_on_event_union_payload", None)
+
+    @property
+    def on_event_signalable_event(self) -> int | fidl_zx.Rights | None:
+        return getattr(self, "_on_event_signalable_event", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -1986,6 +3668,26 @@ class ClosedTargetEventReport:
                 False,
             )
             return
+        if hasattr(self, "_on_event_signalable_event"):
+            encoder.write_uint64(6, _offset)
+            encoder.write_envelope(
+                getattr(self, "_on_event_signalable_event"),
+                _offset + 8,
+                fidl_zx.Rights._encode,
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(7, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -2028,6 +3730,20 @@ class ClosedTargetEventReport:
                 16,
             )
             return cls(on_event_union_payload=val)
+        if ordinal == 6:
+            val = decoder.read_envelope(
+                _offset + 8,
+                fidl_zx.Rights._decode,
+                4,
+            )
+            return cls(on_event_signalable_event=val)
+        if ordinal == 7:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -2196,13 +3912,14 @@ class ClosedTargetTwoWayStructPayloadErrResult:
         return cls(_empty=())
 
 
-class EmptyResultClassification:
-    _success: typing.Optional[Empty]
+class CountResultClassification:
+    _success: typing.Optional[int]
     _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
-    __fidl_type__ = "EmptyResultClassification"
-    __fidl_raw_type__ = "fidl.clientsuite/EmptyResultClassification"
+    __fidl_type__ = "CountResultClassification"
+    __fidl_raw_type__ = "fidl.clientsuite/CountResultClassification"
     _is_result = False
 
     def __eq__(self, other: object) -> bool:
@@ -2211,6 +3928,8 @@ class EmptyResultClassification:
         if self.success != other.success:
             return False
         if self.fidl_error != other.fidl_error:
+            return False
+        if self.epitaph != other.epitaph:
             return False
         return True
 
@@ -2223,12 +3942,15 @@ class EmptyResultClassification:
             variant = f"success={self.success!r}"
         if self.fidl_error:
             variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
         self,
-        success: typing.Optional[Empty] = _UNDEFINED,
+        success: typing.Optional[int] = _UNDEFINED,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -2248,6 +3970,174 @@ class EmptyResultClassification:
                 self._fidl_error = fidl_error
                 variants.append("fidl_error")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
+        if number_of_variants != 1:
+            raise TypeError(
+                f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
+            )
+
+    @property
+    def success(self) -> int | None:
+        return getattr(self, "_success", None)
+
+    @property
+    def fidl_error(self) -> int | FidlErrorKind | None:
+        return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        if hasattr(self, "_success"):
+            encoder.write_uint64(1, _offset)
+            encoder.write_envelope(
+                getattr(self, "_success"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_uint32(val, off),
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_fidl_error"):
+            encoder.write_uint64(3, _offset)
+            encoder.write_envelope(
+                getattr(self, "_fidl_error"),
+                _offset + 8,
+                FidlErrorKind._encode,
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
+        encoder.write_inline(_offset, b"\x00" * 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        ordinal = decoder.read_uint64(_offset)
+        if ordinal == 0:
+            return cls(_empty=())
+        if ordinal == 1:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_uint32(off),
+                4,
+            )
+            return cls(success=val)
+        if ordinal == 3:
+            val = decoder.read_envelope(
+                _offset + 8,
+                FidlErrorKind._decode,
+                4,
+            )
+            return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
+
+        # Skip unknown envelope
+        decoder.skip_envelope(_offset + 8)
+        raise ValueError(f"Unknown union ordinal {ordinal}")
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(_empty=())
+
+
+class EmptyResultClassification:
+    _success: typing.Optional[Empty]
+    _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
+
+    __fidl_kind__ = "union"
+    __fidl_type__ = "EmptyResultClassification"
+    __fidl_raw_type__ = "fidl.clientsuite/EmptyResultClassification"
+    _is_result = False
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, type(self)):
+            return False
+        if self.success != other.success:
+            return False
+        if self.fidl_error != other.fidl_error:
+            return False
+        if self.epitaph != other.epitaph:
+            return False
+        return True
+
+    def __repr__(self) -> str:
+        """Returns the union repr in the format <'foo.bar.baz/FooUnion' object({value})>
+
+        If {value} is not set, will write None."""
+        variant = ""
+        if self.success:
+            variant = f"success={self.success!r}"
+        if self.fidl_error:
+            variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
+        return f"<'{self.__fidl_type__}' object({variant})>"
+
+    def __init__(
+        self,
+        success: typing.Optional[Empty] = _UNDEFINED,
+        fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
+        _empty: typing.Optional[tuple[()]] = None,
+    ):
+        object.__init__(self)
+        if _empty is not None:
+            return
+
+        number_of_variants = 0
+        variants = []
+
+        if success is not _UNDEFINED:
+            if success is not None:
+                self._success = success
+                variants.append("success")
+                number_of_variants += 1
+        if fidl_error is not _UNDEFINED:
+            if fidl_error is not None:
+                self._fidl_error = fidl_error
+                variants.append("fidl_error")
+                number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -2260,6 +4150,10 @@ class EmptyResultClassification:
     @property
     def fidl_error(self) -> int | FidlErrorKind | None:
         return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -2296,6 +4190,16 @@ class EmptyResultClassification:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -2317,6 +4221,13 @@ class EmptyResultClassification:
                 4,
             )
             return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -2331,6 +4242,7 @@ class EmptyResultWithErrorClassification:
     _success: typing.Optional[Empty]
     _application_error: typing.Optional[int]
     _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "EmptyResultWithErrorClassification"
@@ -2346,6 +4258,8 @@ class EmptyResultWithErrorClassification:
             return False
         if self.fidl_error != other.fidl_error:
             return False
+        if self.epitaph != other.epitaph:
+            return False
         return True
 
     def __repr__(self) -> str:
@@ -2359,6 +4273,8 @@ class EmptyResultWithErrorClassification:
             variant = f"application_error={self.application_error!r}"
         if self.fidl_error:
             variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
@@ -2366,6 +4282,7 @@ class EmptyResultWithErrorClassification:
         success: typing.Optional[Empty] = _UNDEFINED,
         application_error: typing.Optional[int] = _UNDEFINED,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -2390,6 +4307,11 @@ class EmptyResultWithErrorClassification:
                 self._fidl_error = fidl_error
                 variants.append("fidl_error")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -2406,6 +4328,10 @@ class EmptyResultWithErrorClassification:
     @property
     def fidl_error(self) -> int | FidlErrorKind | None:
         return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -2452,6 +4378,16 @@ class EmptyResultWithErrorClassification:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -2480,6 +4416,13 @@ class EmptyResultWithErrorClassification:
                 4,
             )
             return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -2493,6 +4436,7 @@ class EmptyResultWithErrorClassification:
 class NonEmptyResultClassification:
     _success: typing.Optional[NonEmptyPayload]
     _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "NonEmptyResultClassification"
@@ -2506,6 +4450,8 @@ class NonEmptyResultClassification:
             return False
         if self.fidl_error != other.fidl_error:
             return False
+        if self.epitaph != other.epitaph:
+            return False
         return True
 
     def __repr__(self) -> str:
@@ -2517,12 +4463,15 @@ class NonEmptyResultClassification:
             variant = f"success={self.success!r}"
         if self.fidl_error:
             variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
         self,
         success: typing.Optional[NonEmptyPayload] = _UNDEFINED,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -2542,6 +4491,11 @@ class NonEmptyResultClassification:
                 self._fidl_error = fidl_error
                 variants.append("fidl_error")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -2554,6 +4508,10 @@ class NonEmptyResultClassification:
     @property
     def fidl_error(self) -> int | FidlErrorKind | None:
         return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -2590,6 +4548,16 @@ class NonEmptyResultClassification:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -2611,6 +4579,13 @@ class NonEmptyResultClassification:
                 4,
             )
             return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -2625,6 +4600,7 @@ class NonEmptyResultWithErrorClassification:
     _success: typing.Optional[NonEmptyPayload]
     _application_error: typing.Optional[int]
     _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "NonEmptyResultWithErrorClassification"
@@ -2640,6 +4616,8 @@ class NonEmptyResultWithErrorClassification:
             return False
         if self.fidl_error != other.fidl_error:
             return False
+        if self.epitaph != other.epitaph:
+            return False
         return True
 
     def __repr__(self) -> str:
@@ -2653,6 +4631,8 @@ class NonEmptyResultWithErrorClassification:
             variant = f"application_error={self.application_error!r}"
         if self.fidl_error:
             variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
@@ -2660,6 +4640,7 @@ class NonEmptyResultWithErrorClassification:
         success: typing.Optional[NonEmptyPayload] = _UNDEFINED,
         application_error: typing.Optional[int] = _UNDEFINED,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -2684,6 +4665,11 @@ class NonEmptyResultWithErrorClassification:
                 self._fidl_error = fidl_error
                 variants.append("fidl_error")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -2700,6 +4686,10 @@ class NonEmptyResultWithErrorClassification:
     @property
     def fidl_error(self) -> int | FidlErrorKind | None:
         return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -2746,6 +4736,16 @@ class NonEmptyResultWithErrorClassification:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -2774,6 +4774,13 @@ class NonEmptyResultWithErrorClassification:
                 4,
             )
             return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -2789,6 +4796,7 @@ class OpenTargetEventReport:
     _unknown_event: typing.Optional[UnknownEvent]
     _strict_event: typing.Optional[Empty]
     _flexible_event: typing.Optional[Empty]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "OpenTargetEventReport"
@@ -2806,6 +4814,8 @@ class OpenTargetEventReport:
             return False
         if self.flexible_event != other.flexible_event:
             return False
+        if self.epitaph != other.epitaph:
+            return False
         return True
 
     def __repr__(self) -> str:
@@ -2821,6 +4831,8 @@ class OpenTargetEventReport:
             variant = f"strict_event={self.strict_event!r}"
         if self.flexible_event:
             variant = f"flexible_event={self.flexible_event!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
@@ -2829,6 +4841,7 @@ class OpenTargetEventReport:
         unknown_event: typing.Optional[UnknownEvent] = _UNDEFINED,
         strict_event: typing.Optional[Empty] = _UNDEFINED,
         flexible_event: typing.Optional[Empty] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -2858,6 +4871,11 @@ class OpenTargetEventReport:
                 self._flexible_event = flexible_event
                 variants.append("flexible_event")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -2878,6 +4896,10 @@ class OpenTargetEventReport:
     @property
     def flexible_event(self) -> Empty | None:
         return getattr(self, "_flexible_event", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -2934,6 +4956,16 @@ class OpenTargetEventReport:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(5, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -2969,6 +5001,13 @@ class OpenTargetEventReport:
                 1,
             )
             return cls(flexible_event=val)
+        if ordinal == 5:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -3979,13 +6018,14 @@ class OpenTargetStrictTwoWayFieldsErrResult:
         return cls(_empty=())
 
 
-class TableResultClassification:
-    _success: typing.Optional[TablePayload]
+class RightsResultClassification:
+    _success: typing.Optional[int | fidl_zx.Rights]
     _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
-    __fidl_type__ = "TableResultClassification"
-    __fidl_raw_type__ = "fidl.clientsuite/TableResultClassification"
+    __fidl_type__ = "RightsResultClassification"
+    __fidl_raw_type__ = "fidl.clientsuite/RightsResultClassification"
     _is_result = False
 
     def __eq__(self, other: object) -> bool:
@@ -3994,6 +6034,8 @@ class TableResultClassification:
         if self.success != other.success:
             return False
         if self.fidl_error != other.fidl_error:
+            return False
+        if self.epitaph != other.epitaph:
             return False
         return True
 
@@ -4006,12 +6048,15 @@ class TableResultClassification:
             variant = f"success={self.success!r}"
         if self.fidl_error:
             variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
         self,
-        success: typing.Optional[TablePayload] = _UNDEFINED,
+        success: typing.Optional[int | fidl_zx.Rights] = _UNDEFINED,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -4031,6 +6076,174 @@ class TableResultClassification:
                 self._fidl_error = fidl_error
                 variants.append("fidl_error")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
+        if number_of_variants != 1:
+            raise TypeError(
+                f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
+            )
+
+    @property
+    def success(self) -> int | fidl_zx.Rights | None:
+        return getattr(self, "_success", None)
+
+    @property
+    def fidl_error(self) -> int | FidlErrorKind | None:
+        return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        if hasattr(self, "_success"):
+            encoder.write_uint64(1, _offset)
+            encoder.write_envelope(
+                getattr(self, "_success"),
+                _offset + 8,
+                fidl_zx.Rights._encode,
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_fidl_error"):
+            encoder.write_uint64(3, _offset)
+            encoder.write_envelope(
+                getattr(self, "_fidl_error"),
+                _offset + 8,
+                FidlErrorKind._encode,
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
+        encoder.write_inline(_offset, b"\x00" * 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        ordinal = decoder.read_uint64(_offset)
+        if ordinal == 0:
+            return cls(_empty=())
+        if ordinal == 1:
+            val = decoder.read_envelope(
+                _offset + 8,
+                fidl_zx.Rights._decode,
+                4,
+            )
+            return cls(success=val)
+        if ordinal == 3:
+            val = decoder.read_envelope(
+                _offset + 8,
+                FidlErrorKind._decode,
+                4,
+            )
+            return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
+
+        # Skip unknown envelope
+        decoder.skip_envelope(_offset + 8)
+        raise ValueError(f"Unknown union ordinal {ordinal}")
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(_empty=())
+
+
+class TableResultClassification:
+    _success: typing.Optional[TablePayload]
+    _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
+
+    __fidl_kind__ = "union"
+    __fidl_type__ = "TableResultClassification"
+    __fidl_raw_type__ = "fidl.clientsuite/TableResultClassification"
+    _is_result = False
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, type(self)):
+            return False
+        if self.success != other.success:
+            return False
+        if self.fidl_error != other.fidl_error:
+            return False
+        if self.epitaph != other.epitaph:
+            return False
+        return True
+
+    def __repr__(self) -> str:
+        """Returns the union repr in the format <'foo.bar.baz/FooUnion' object({value})>
+
+        If {value} is not set, will write None."""
+        variant = ""
+        if self.success:
+            variant = f"success={self.success!r}"
+        if self.fidl_error:
+            variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
+        return f"<'{self.__fidl_type__}' object({variant})>"
+
+    def __init__(
+        self,
+        success: typing.Optional[TablePayload] = _UNDEFINED,
+        fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
+        _empty: typing.Optional[tuple[()]] = None,
+    ):
+        object.__init__(self)
+        if _empty is not None:
+            return
+
+        number_of_variants = 0
+        variants = []
+
+        if success is not _UNDEFINED:
+            if success is not None:
+                self._success = success
+                variants.append("success")
+                number_of_variants += 1
+        if fidl_error is not _UNDEFINED:
+            if fidl_error is not None:
+                self._fidl_error = fidl_error
+                variants.append("fidl_error")
+                number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -4043,6 +6256,10 @@ class TableResultClassification:
     @property
     def fidl_error(self) -> int | FidlErrorKind | None:
         return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -4079,6 +6296,16 @@ class TableResultClassification:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -4100,6 +6327,13 @@ class TableResultClassification:
                 4,
             )
             return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -4212,6 +6446,7 @@ class UnionPayload:
 class UnionResultClassification:
     _success: typing.Optional[UnionPayload]
     _fidl_error: typing.Optional[int | FidlErrorKind]
+    _epitaph: typing.Optional[int]
 
     __fidl_kind__ = "union"
     __fidl_type__ = "UnionResultClassification"
@@ -4225,6 +6460,8 @@ class UnionResultClassification:
             return False
         if self.fidl_error != other.fidl_error:
             return False
+        if self.epitaph != other.epitaph:
+            return False
         return True
 
     def __repr__(self) -> str:
@@ -4236,12 +6473,15 @@ class UnionResultClassification:
             variant = f"success={self.success!r}"
         if self.fidl_error:
             variant = f"fidl_error={self.fidl_error!r}"
+        if self.epitaph:
+            variant = f"epitaph={self.epitaph!r}"
         return f"<'{self.__fidl_type__}' object({variant})>"
 
     def __init__(
         self,
         success: typing.Optional[UnionPayload] = _UNDEFINED,
         fidl_error: typing.Optional[int | FidlErrorKind] = _UNDEFINED,
+        epitaph: typing.Optional[int] = _UNDEFINED,
         _empty: typing.Optional[tuple[()]] = None,
     ):
         object.__init__(self)
@@ -4261,6 +6501,11 @@ class UnionResultClassification:
                 self._fidl_error = fidl_error
                 variants.append("fidl_error")
                 number_of_variants += 1
+        if epitaph is not _UNDEFINED:
+            if epitaph is not None:
+                self._epitaph = epitaph
+                variants.append("epitaph")
+                number_of_variants += 1
         if number_of_variants != 1:
             raise TypeError(
                 f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
@@ -4273,6 +6518,10 @@ class UnionResultClassification:
     @property
     def fidl_error(self) -> int | FidlErrorKind | None:
         return getattr(self, "_fidl_error", None)
+
+    @property
+    def epitaph(self) -> int | None:
+        return getattr(self, "_epitaph", None)
 
     # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
     # start making breaking changes.
@@ -4309,6 +6558,16 @@ class UnionResultClassification:
                 True,
             )
             return
+        if hasattr(self, "_epitaph"):
+            encoder.write_uint64(4, _offset)
+            encoder.write_envelope(
+                getattr(self, "_epitaph"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
         encoder.write_inline(_offset, b"\x00" * 16)
 
     @classmethod
@@ -4330,6 +6589,13 @@ class UnionResultClassification:
                 4,
             )
             return cls(fidl_error=val)
+        if ordinal == 4:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(epitaph=val)
 
         # Skip unknown envelope
         decoder.skip_envelope(_offset + 8)
@@ -4416,9 +6682,30 @@ class Test(enum.IntFlag):
     RECEIVE_RESPONSE_UNEXPECTED_TXID = 64
     RECEIVE_RESPONSE_WRONG_ORDINAL_KNOWN = 65
     RECEIVE_RESPONSE_WRONG_ORDINAL_UNKNOWN = 67
+    RECEIVE_RESPONSE_IGNORES_UNRECOGNIZED_AT_REST_FLAGS = 121
+    RECEIVE_RESPONSE_IGNORES_UNRECOGNIZED_DYNAMIC_FLAGS = 122
+    RECEIVE_EVENT_IGNORES_UNRECOGNIZED_AT_REST_FLAGS = 123
+    RECEIVE_EVENT_IGNORES_UNRECOGNIZED_DYNAMIC_FLAGS = 124
+    RECEIVE_RESPONSE_WITH_ZERO_TXID = 125
+    RECEIVE_RESPONSE_TRUNCATED = 126
+    RECEIVE_RESPONSE_NON_ALIGNED = 127
+    RECEIVE_RESPONSE_NO_PAYLOAD_EXTRA_BYTES = 128
+    RECEIVE_RESPONSE_NO_PAYLOAD_EXTRA_HANDLE = 129
+    RECEIVE_EVENT_TRUNCATED = 130
+    RECEIVE_EVENT_NO_PAYLOAD_EXTRA_BYTES = 131
+    RECEIVE_EVENT_NO_PAYLOAD_EXTRA_HANDLE = 132
     V1_TWO_WAY_NO_PAYLOAD = 40
     V1_TWO_WAY_STRUCT_PAYLOAD = 41
+    V1_EVENT_NO_PAYLOAD = 133
+    V1_EVENT_STRUCT_PAYLOAD = 134
+    RECEIVE_RESPONSE_BAD_PAYLOAD_ENCODING = 135
+    RECEIVE_EVENT_BAD_PAYLOAD_ENCODING = 136
     ONE_WAY_CALL_DO_NOT_REPORT_PEER_CLOSED = 59
+    RECEIVE_QUEUED_RESPONSE_AFTER_PEER_CLOSE = 137
+    RECEIVE_QUEUED_EVENT_AFTER_PEER_CLOSE = 138
+    PEER_CLOSED_WHILE_TWO_WAY_IN_FLIGHT = 139
+    ONE_WAY_WITH_PAYLOAD_DO_NOT_REPORT_PEER_CLOSED = 140
+    FLEXIBLE_ONE_WAY_DO_NOT_REPORT_PEER_CLOSED = 141
     ONE_WAY_STRICT_SEND = 4
     ONE_WAY_FLEXIBLE_SEND = 5
     TWO_WAY_STRICT_SEND = 6
@@ -4431,15 +6718,23 @@ class Test(enum.IntFlag):
         11
     )
     TWO_WAY_STRICT_ERROR_SYNTAX_SEND_NON_EMPTY_PAYLOAD = 39
+    TWO_WAY_STRICT_ERROR_SYNTAX_NON_EMPTY_PAYLOAD_ERROR_RESPONSE = 150
     TWO_WAY_FLEXIBLE_SEND_SUCCESS_RESPONSE = 12
+    TWO_WAY_FLEXIBLE_SEND_MISMATCHED_STRICTNESS_SUCCESS_RESPONSE = 142
     TWO_WAY_FLEXIBLE_SEND_ERROR_RESPONSE = 13
     TWO_WAY_FLEXIBLE_SEND_UNKNOWN_METHOD_RESPONSE = 14
     TWO_WAY_FLEXIBLE_SEND_MISMATCHED_STRICTNESS_UNKNOWN_METHOD_RESPONSE = 15
     TWO_WAY_FLEXIBLE_SEND_OTHER_FRAMEWORK_ERR_RESPONSE = 16
+    TWO_WAY_FLEXIBLE_SEND_INVALID_RESULT_UNION_ORDINAL_ZERO = 144
+    TWO_WAY_FLEXIBLE_SEND_INVALID_RESULT_UNION_ORDINAL_FOUR = 145
+    TWO_WAY_FLEXIBLE_SEND_ZERO_FRAMEWORK_ERR = 146
     TWO_WAY_FLEXIBLE_SEND_NON_EMPTY_PAYLOAD_SUCCESS_RESPONSE = 17
     TWO_WAY_FLEXIBLE_SEND_NON_EMPTY_PAYLOAD_UNKNOWN_METHOD_RESPONSE = 18
     TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_SUCCESS_RESPONSE = 19
     TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_ERROR_RESPONSE = 20
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_MISMATCHED_STRICTNESS_ERROR_RESPONSE = (
+        143
+    )
     TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_UNKNOWN_METHOD_RESPONSE = 21
     TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_MISMATCHED_STRICTNESS_UNKNOWN_METHOD_RESPONSE = (
         22
@@ -4449,18 +6744,80 @@ class Test(enum.IntFlag):
     TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_NON_EMPTY_PAYLOAD_UNKNOWN_METHOD_RESPONSE = (
         25
     )
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_NON_EMPTY_PAYLOAD_ERROR_RESPONSE = 151
     RECEIVE_STRICT_EVENT = 26
     RECEIVE_STRICT_EVENT_MISMATCHED_STRICTNESS = 27
     RECEIVE_FLEXIBLE_EVENT = 28
     RECEIVE_FLEXIBLE_EVENT_MISMATCHED_STRICTNESS = 29
     UNKNOWN_STRICT_EVENT_OPEN_PROTOCOL = 30
     UNKNOWN_FLEXIBLE_EVENT_OPEN_PROTOCOL = 31
+    UNKNOWN_FLEXIBLE_EVENT_WITH_PAYLOAD_AND_HANDLES_OPEN_PROTOCOL = 147
     UNKNOWN_STRICT_EVENT_AJAR_PROTOCOL = 32
     UNKNOWN_FLEXIBLE_EVENT_AJAR_PROTOCOL = 33
     UNKNOWN_STRICT_EVENT_CLOSED_PROTOCOL = 34
     UNKNOWN_FLEXIBLE_EVENT_CLOSED_PROTOCOL = 35
     UNKNOWN_STRICT_SERVER_INITIATED_TWO_WAY = 36
     UNKNOWN_FLEXIBLE_SERVER_INITIATED_TWO_WAY = 37
+    UNKNOWN_STRICT_SERVER_INITIATED_TWO_WAY_CLOSED_PROTOCOL = 148
+    UNKNOWN_FLEXIBLE_SERVER_INITIATED_TWO_WAY_AJAR_PROTOCOL = 149
+    AJAR_TARGET_KNOWN_STRICT_TWO_WAY = 152
+    AJAR_TARGET_RECEIVE_STRICT_EVENT = 153
+    AJAR_TARGET_RECEIVE_FLEXIBLE_EVENT = 154
+    RECEIVE_EPITAPH_DURING_TWO_WAY_CALL_OK = 68
+    RECEIVE_EPITAPH_DURING_TWO_WAY_CALL_ERROR = 69
+    RECEIVE_EPITAPH_BEFORE_TWO_WAY_CALL = 70
+    RECEIVE_EPITAPH_ON_EVENT_STREAM_OK = 71
+    RECEIVE_EPITAPH_ON_EVENT_STREAM_ERROR = 72
+    RECEIVE_EPITAPH_OPEN_PROTOCOL = 73
+    RECEIVE_EPITAPH_AJAR_PROTOCOL = 74
+    RECEIVE_EPITAPH_CLOSES_IMMEDIATELY_IGNORING_TRAILING_MESSAGES = 75
+    RECEIVE_EPITAPH_NON_ZERO_TXID = 76
+    RECEIVE_EPITAPH_TOO_SHORT = 77
+    RECEIVE_EPITAPH_EXTRA_BYTES = 78
+    RECEIVE_EPITAPH_WITH_HANDLE = 79
+    RECEIVE_EPITAPH_NON_ZERO_PADDING = 80
+    RECEIVE_EPITAPH_BAD_MAGIC_NUMBER = 81
+    RECEIVE_EPITAPH_V1 = 82
+    ONE_WAY_CALL_AFTER_EPITAPH = 83
+    EPITAPH_BROADCAST_TO_CONCURRENT_TWO_WAY_CALLS = 84
+    SERVER_SENDS_TOO_FEW_HANDLES = 85
+    SERVER_SENDS_TOO_MANY_HANDLES = 86
+    SERVER_SENDS_WRONG_HANDLE_TYPE = 87
+    SERVER_SENDS_TOO_MANY_RIGHTS = 88
+    SERVER_SENDS_TOO_FEW_RIGHTS = 89
+    SERVER_SENDS_OBJECT_OVER_PLAIN_HANDLE = 90
+    CLIENT_SENDS_WRONG_HANDLE_TYPE = 91
+    CLIENT_SENDS_TOO_MANY_RIGHTS = 92
+    CLIENT_SENDS_TOO_FEW_RIGHTS = 93
+    EVENT_HANDLE_RIGHTS_ATTENUATED = 94
+    EVENT_WRONG_HANDLE_TYPE = 95
+    EVENT_TOO_FEW_RIGHTS = 96
+    PROTOCOL_PIPELINING = 97
+    REQUEST_MATCHES_BYTE_LIMIT = 98
+    REQUEST_EXCEEDS_BYTE_LIMIT = 99
+    REQUEST_MATCHES_HANDLE_LIMIT = 100
+    REQUEST_EXCEEDS_HANDLE_LIMIT = 101
+    RESPONSE_MATCHES_BYTE_LIMIT = 102
+    RESPONSE_MATCHES_HANDLE_LIMIT = 103
+    REQUEST_MATCHES_COMBINED_BYTE_AND_HANDLE_LIMIT = 104
+    RESPONSE_MATCHES_COMBINED_BYTE_AND_HANDLE_LIMIT = 105
+    FLEXIBLE_TABLE_RESPONSE_EXCEEDS_STATIC_MAX_SIZE = 106
+    FLEXIBLE_TABLE_EVENT_EXCEEDS_STATIC_MAX_SIZE = 107
+    SEQUENTIAL_TWO_WAY_CALLS = 108
+    CONCURRENT_TWO_WAY_CALLS_OUT_OF_ORDER_REPLIES = 109
+    DUPLICATE_RESPONSE_TXID = 110
+    EVENT_INTERLEAVED_DURING_TWO_WAY_CALL = 111
+    UNHANDLED_KNOWN_EVENT_IGNORED = 112
+    SESSION_HEALTHY_AFTER_UNKNOWN_FLEXIBLE_METHOD = 113
+    SESSION_HEALTHY_AFTER_UNKNOWN_FLEXIBLE_EVENT = 114
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_BAD_MAGIC_RESPONSE = 115
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_UNEXPECTED_TXID = 116
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_WRONG_ORDINAL = 117
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_UNKNOWN_STRICT_EVENT = 118
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_BAD_PAYLOAD_ENCODING = 119
+    CLOSE_SESSION_WHILE_TWO_WAY_IN_FLIGHT = 120
+    MULTIPLE_EVENTS_INTERLEAVED_DURING_TWO_WAY_CALL = 155
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_WRITE_FAILURE = 156
     EMPTY__ = 0
 
     @property
@@ -4493,22 +6850,112 @@ CLIENT_SUITE_VERSION: int = 1
 class AjarTargetServer(ServerBase, ABC):
     __fidl_kind__ = "server"
     library = "fidl.clientsuite"
-    method_map: typing.Dict[int, MethodInfo] = {}
+    method_map: typing.Dict[int, MethodInfo] = {
+        7152027404298261936: MethodInfo(
+            name="strict_two_way",
+            request_ident="",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+    }
+
+    StrictTwoWayResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def strict_two_way(
+        self,
+    ) -> (
+        collections.abc.Coroutine[typing.Any, typing.Any, StrictTwoWayResponse]
+        | StrictTwoWayResponse
+    ):
+        ...
+
+    def strict_event(
+        self,
+    ) -> None:
+        msg = None
+        self._send_event(5948782815676535383, "fidl.clientsuite", msg)
+
+    def flexible_event(
+        self,
+    ) -> None:
+        msg = None
+        self._send_event(9160733696188897607, "fidl.clientsuite", msg)
 
 
 class AjarTargetClient(FidlClient):
     __fidl_kind__ = "client"
     library = "fidl.clientsuite"
 
+    def strict_two_way(
+        self,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            7152027404298261936,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
 
 class AjarTargetEventHandler(EventHandlerBase, ABC):
     __fidl_kind__ = "event_handler"
     library = "fidl.clientsuite"
-    method_map: typing.Dict[int, MethodInfo] = {}
+    method_map: typing.Dict[int, MethodInfo] = {
+        5948782815676535383: MethodInfo(
+            name="strict_event",
+            request_ident="",
+            requires_response=False,
+            empty_response=False,
+            has_result=False,
+            response_identifier=None,
+        ),
+        9160733696188897607: MethodInfo(
+            name="flexible_event",
+            request_ident="",
+            requires_response=False,
+            empty_response=False,
+            has_result=False,
+            response_identifier=None,
+        ),
+    }
+
+    @abstractmethod
+    def strict_event(
+        self,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None] | None:
+        ...
+
+    @abstractmethod
+    def flexible_event(
+        self,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None] | None:
+        ...
 
 
 AjarTargetMarker = FidlProtocolMarker(
     "(nondiscoverable) fidl.clientsuite/AjarTarget"
+)
+
+
+fidl.register_method(
+    7152027404298261936,
+    None,
+    None,
+)
+fidl.register_method(
+    5948782815676535383,
+    None,
+    None,
+)
+fidl.register_method(
+    9160733696188897607,
+    None,
+    None,
 )
 
 
@@ -4548,10 +6995,16 @@ class AjarTargetEventReporterClient(FidlClient):
         *,
         fidl_error: int | FidlErrorKind | None = None,
         unknown_event: UnknownEvent | None = None,
+        strict_event: Empty | None = None,
+        flexible_event: Empty | None = None,
+        epitaph: int | None = None,
     ) -> None:
         msg = AjarTargetEventReport(
             fidl_error,
             unknown_event,
+            strict_event,
+            flexible_event,
+            epitaph,
         )
 
         self._send_one_way_fidl_request(
@@ -4576,6 +7029,302 @@ AjarTargetEventReporterMarker = FidlProtocolMarker(
 fidl.register_method(
     5150872472050569784,
     AjarTargetEventReport,
+    None,
+)
+
+
+class ChildTargetServer(ServerBase, ABC):
+    __fidl_kind__ = "server"
+    library = "fidl.clientsuite"
+    method_map: typing.Dict[int, MethodInfo] = {
+        7464368422984764809: MethodInfo(
+            name="echo",
+            request_ident="fidl.clientsuite/ChildTargetEchoRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ChildTargetEchoResponse",
+        ),
+    }
+
+    EchoResponse: typing.TypeAlias = ChildTargetEchoResponse
+
+    @abstractmethod
+    def echo(
+        self,
+        request: ChildTargetEchoRequest,
+    ) -> (
+        collections.abc.Coroutine[typing.Any, typing.Any, EchoResponse]
+        | EchoResponse
+    ):
+        ...
+
+
+class ChildTargetClient(FidlClient):
+    __fidl_kind__ = "client"
+    library = "fidl.clientsuite"
+
+    def echo(
+        self,
+        *,
+        v: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ChildTargetEchoResponse
+    ]:
+        msg = ChildTargetEchoRequest(
+            v,
+        )
+        ret = self._send_two_way_fidl_request(
+            7464368422984764809,
+            "fidl.clientsuite",
+            msg,
+            ChildTargetEchoResponse,
+        )
+        return ret
+
+
+class ChildTargetEventHandler(EventHandlerBase, ABC):
+    __fidl_kind__ = "event_handler"
+    library = "fidl.clientsuite"
+    method_map: typing.Dict[int, MethodInfo] = {}
+
+
+ChildTargetMarker = FidlProtocolMarker(
+    "(nondiscoverable) fidl.clientsuite/ChildTarget"
+)
+
+
+fidl.register_method(
+    7464368422984764809,
+    ChildTargetEchoRequest,
+    ChildTargetEchoResponse,
+)
+
+
+class ClosedClientSessionServer(ServerBase, ABC):
+    __fidl_kind__ = "server"
+    library = "fidl.clientsuite"
+    method_map: typing.Dict[int, MethodInfo] = {
+        394768801177138901: MethodInfo(
+            name="call_two_way_no_payload",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        5547255766557439737: MethodInfo(
+            name="call_two_way_struct_payload",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/NonEmptyResultClassification",
+        ),
+        3024938832472373838: MethodInfo(
+            name="call_one_way_no_request",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        2082206693242515421: MethodInfo(
+            name="call_send_n_byte_vector",
+            request_ident="fidl.clientsuite/ClosedClientSessionCallSendNByteVectorRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        2083783484209034750: MethodInfo(
+            name="close",
+            request_ident="",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+    }
+
+    CallTwoWayNoPayloadResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_two_way_no_payload(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallTwoWayNoPayloadResponse
+        ]
+        | CallTwoWayNoPayloadResponse
+    ):
+        ...
+
+    CallTwoWayStructPayloadResponse: typing.TypeAlias = (
+        NonEmptyResultClassification
+    )
+
+    @abstractmethod
+    def call_two_way_struct_payload(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallTwoWayStructPayloadResponse
+        ]
+        | CallTwoWayStructPayloadResponse
+    ):
+        ...
+
+    CallOneWayNoRequestResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_one_way_no_request(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallOneWayNoRequestResponse
+        ]
+        | CallOneWayNoRequestResponse
+    ):
+        ...
+
+    CallSendNByteVectorResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_send_n_byte_vector(
+        self,
+        request: ClosedClientSessionCallSendNByteVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallSendNByteVectorResponse
+        ]
+        | CallSendNByteVectorResponse
+    ):
+        ...
+
+    CloseResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def close(
+        self,
+    ) -> (
+        collections.abc.Coroutine[typing.Any, typing.Any, CloseResponse]
+        | CloseResponse
+    ):
+        ...
+
+
+class ClosedClientSessionClient(FidlClient):
+    __fidl_kind__ = "client"
+    library = "fidl.clientsuite"
+
+    def call_two_way_no_payload(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            394768801177138901,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_two_way_struct_payload(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, NonEmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            5547255766557439737,
+            "fidl.clientsuite",
+            msg,
+            NonEmptyResultClassification,
+        )
+        return ret
+
+    def call_one_way_no_request(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            3024938832472373838,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_send_n_byte_vector(
+        self,
+        *,
+        n: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = ClosedClientSessionCallSendNByteVectorRequest(
+            n,
+        )
+        ret = self._send_two_way_fidl_request(
+            2082206693242515421,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def close(
+        self,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            2083783484209034750,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+
+class ClosedClientSessionEventHandler(EventHandlerBase, ABC):
+    __fidl_kind__ = "event_handler"
+    library = "fidl.clientsuite"
+    method_map: typing.Dict[int, MethodInfo] = {}
+
+
+ClosedClientSessionMarker = FidlProtocolMarker(
+    "(nondiscoverable) fidl.clientsuite/ClosedClientSession"
+)
+
+
+fidl.register_method(
+    394768801177138901,
+    None,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    5547255766557439737,
+    None,
+    NonEmptyResultClassification,
+)
+fidl.register_method(
+    3024938832472373838,
+    None,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    2082206693242515421,
+    ClosedClientSessionCallSendNByteVectorRequest,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    2083783484209034750,
+    None,
     None,
 )
 
@@ -4675,6 +7424,86 @@ class ClosedTargetServer(ServerBase, ABC):
         1453322211393998309: MethodInfo(
             name="one_way_union_request",
             request_ident="fidl.clientsuite/UnionPayload",
+            requires_response=False,
+            empty_response=False,
+            has_result=False,
+            response_identifier="",
+        ),
+        3564022222829953061: MethodInfo(
+            name="receive_plain_handle",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ClosedTargetReceivePlainHandleResponse",
+        ),
+        4259284122103632364: MethodInfo(
+            name="receive_signalable_event",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ClosedTargetReceiveSignalableEventResponse",
+        ),
+        1749472811812335018: MethodInfo(
+            name="send_transferable_signalable_event",
+            request_ident="fidl.clientsuite/ClosedTargetSendTransferableSignalableEventRequest",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+        3671723939602967828: MethodInfo(
+            name="send_byte_vector",
+            request_ident="fidl.clientsuite/ClosedTargetSendByteVectorRequest",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+        1002350775131483323: MethodInfo(
+            name="send_handle_vector",
+            request_ident="fidl.clientsuite/ClosedTargetSendHandleVectorRequest",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+        7216358155934154361: MethodInfo(
+            name="receive_byte_vector",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ClosedTargetReceiveByteVectorResponse",
+        ),
+        6984916917859509772: MethodInfo(
+            name="receive_handle_vector",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ClosedTargetReceiveHandleVectorResponse",
+        ),
+        3477960785497013949: MethodInfo(
+            name="send_byte_and_handle_vectors",
+            request_ident="fidl.clientsuite/ClosedTargetSendByteAndHandleVectorsRequest",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+        8721932302783271197: MethodInfo(
+            name="receive_byte_and_handle_vectors",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ClosedTargetReceiveByteAndHandleVectorsResponse",
+        ),
+        8184998777246252159: MethodInfo(
+            name="open_child",
+            request_ident="fidl.clientsuite/ClosedTargetOpenChildRequest",
             requires_response=False,
             empty_response=False,
             has_result=False,
@@ -4883,6 +7712,159 @@ class ClosedTargetServer(ServerBase, ABC):
         )
         self._send_event(7621842152112557728, "fidl.clientsuite", msg)
 
+    ReceivePlainHandleResponse: typing.TypeAlias = (
+        ClosedTargetReceivePlainHandleResponse
+    )
+
+    @abstractmethod
+    def receive_plain_handle(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, ReceivePlainHandleResponse
+        ]
+        | ReceivePlainHandleResponse
+    ):
+        ...
+
+    ReceiveSignalableEventResponse: typing.TypeAlias = (
+        ClosedTargetReceiveSignalableEventResponse
+    )
+
+    @abstractmethod
+    def receive_signalable_event(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, ReceiveSignalableEventResponse
+        ]
+        | ReceiveSignalableEventResponse
+    ):
+        ...
+
+    SendTransferableSignalableEventResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def send_transferable_signalable_event(
+        self,
+        request: ClosedTargetSendTransferableSignalableEventRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, SendTransferableSignalableEventResponse
+        ]
+        | SendTransferableSignalableEventResponse
+    ):
+        ...
+
+    def on_event_signalable_event(
+        self,
+        *,
+        handle: int,
+    ) -> None:
+        msg = ClosedTargetOnEventSignalableEventRequest(
+            handle,
+        )
+        self._send_event(6841320530388712585, "fidl.clientsuite", msg)
+
+    SendByteVectorResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def send_byte_vector(
+        self,
+        request: ClosedTargetSendByteVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, SendByteVectorResponse
+        ]
+        | SendByteVectorResponse
+    ):
+        ...
+
+    SendHandleVectorResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def send_handle_vector(
+        self,
+        request: ClosedTargetSendHandleVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, SendHandleVectorResponse
+        ]
+        | SendHandleVectorResponse
+    ):
+        ...
+
+    ReceiveByteVectorResponse: typing.TypeAlias = (
+        ClosedTargetReceiveByteVectorResponse
+    )
+
+    @abstractmethod
+    def receive_byte_vector(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, ReceiveByteVectorResponse
+        ]
+        | ReceiveByteVectorResponse
+    ):
+        ...
+
+    ReceiveHandleVectorResponse: typing.TypeAlias = (
+        ClosedTargetReceiveHandleVectorResponse
+    )
+
+    @abstractmethod
+    def receive_handle_vector(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, ReceiveHandleVectorResponse
+        ]
+        | ReceiveHandleVectorResponse
+    ):
+        ...
+
+    SendByteAndHandleVectorsResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def send_byte_and_handle_vectors(
+        self,
+        request: ClosedTargetSendByteAndHandleVectorsRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, SendByteAndHandleVectorsResponse
+        ]
+        | SendByteAndHandleVectorsResponse
+    ):
+        ...
+
+    ReceiveByteAndHandleVectorsResponse: typing.TypeAlias = (
+        ClosedTargetReceiveByteAndHandleVectorsResponse
+    )
+
+    @abstractmethod
+    def receive_byte_and_handle_vectors(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, ReceiveByteAndHandleVectorsResponse
+        ]
+        | ReceiveByteAndHandleVectorsResponse
+    ):
+        ...
+
+    OpenChildResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def open_child(
+        self,
+        request: ClosedTargetOpenChildRequest,
+    ) -> (
+        collections.abc.Coroutine[typing.Any, typing.Any, OpenChildResponse]
+        | OpenChildResponse
+    ):
+        ...
+
 
 class ClosedTargetClient(FidlClient):
     __fidl_kind__ = "client"
@@ -5058,6 +8040,158 @@ class ClosedTargetClient(FidlClient):
             msg,
         )
 
+    def receive_plain_handle(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ClosedTargetReceivePlainHandleResponse
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            3564022222829953061,
+            "fidl.clientsuite",
+            msg,
+            ClosedTargetReceivePlainHandleResponse,
+        )
+        return ret
+
+    def receive_signalable_event(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ClosedTargetReceiveSignalableEventResponse
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            4259284122103632364,
+            "fidl.clientsuite",
+            msg,
+            ClosedTargetReceiveSignalableEventResponse,
+        )
+        return ret
+
+    def send_transferable_signalable_event(
+        self,
+        *,
+        handle: int,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = ClosedTargetSendTransferableSignalableEventRequest(
+            handle,
+        )
+        ret = self._send_two_way_fidl_request(
+            1749472811812335018,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+    def send_byte_vector(
+        self,
+        *,
+        vec: typing.Sequence[int],
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = ClosedTargetSendByteVectorRequest(
+            vec,
+        )
+        ret = self._send_two_way_fidl_request(
+            3671723939602967828,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+    def send_handle_vector(
+        self,
+        *,
+        vec: typing.Sequence[int],
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = ClosedTargetSendHandleVectorRequest(
+            vec,
+        )
+        ret = self._send_two_way_fidl_request(
+            1002350775131483323,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+    def receive_byte_vector(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ClosedTargetReceiveByteVectorResponse
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            7216358155934154361,
+            "fidl.clientsuite",
+            msg,
+            ClosedTargetReceiveByteVectorResponse,
+        )
+        return ret
+
+    def receive_handle_vector(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ClosedTargetReceiveHandleVectorResponse
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            6984916917859509772,
+            "fidl.clientsuite",
+            msg,
+            ClosedTargetReceiveHandleVectorResponse,
+        )
+        return ret
+
+    def send_byte_and_handle_vectors(
+        self,
+        *,
+        bytes_: typing.Sequence[int],
+        handles: typing.Sequence[int],
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = ClosedTargetSendByteAndHandleVectorsRequest(
+            bytes_,
+            handles,
+        )
+        ret = self._send_two_way_fidl_request(
+            3477960785497013949,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+    def receive_byte_and_handle_vectors(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ClosedTargetReceiveByteAndHandleVectorsResponse
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            8721932302783271197,
+            "fidl.clientsuite",
+            msg,
+            ClosedTargetReceiveByteAndHandleVectorsResponse,
+        )
+        return ret
+
+    def open_child(
+        self,
+        *,
+        server_end: int,
+    ) -> None:
+        msg = ClosedTargetOpenChildRequest(
+            server_end,
+        )
+
+        self._send_one_way_fidl_request(
+            0,
+            8184998777246252159,
+            "fidl.clientsuite",
+            msg,
+        )
+
 
 class ClosedTargetEventHandler(EventHandlerBase, ABC):
     __fidl_kind__ = "event_handler"
@@ -5095,6 +8229,14 @@ class ClosedTargetEventHandler(EventHandlerBase, ABC):
             has_result=False,
             response_identifier=None,
         ),
+        6841320530388712585: MethodInfo(
+            name="on_event_signalable_event",
+            request_ident="fidl.clientsuite/ClosedTargetOnEventSignalableEventRequest",
+            requires_response=False,
+            empty_response=False,
+            has_result=False,
+            response_identifier=None,
+        ),
     }
 
     @abstractmethod
@@ -5121,6 +8263,13 @@ class ClosedTargetEventHandler(EventHandlerBase, ABC):
     def on_event_union_payload(
         self,
         request: UnionPayload,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None] | None:
+        ...
+
+    @abstractmethod
+    def on_event_signalable_event(
+        self,
+        request: ClosedTargetOnEventSignalableEventRequest,
     ) -> collections.abc.Coroutine[typing.Any, typing.Any, None] | None:
         ...
 
@@ -5210,6 +8359,61 @@ fidl.register_method(
     None,
     UnionPayload,
 )
+fidl.register_method(
+    3564022222829953061,
+    None,
+    ClosedTargetReceivePlainHandleResponse,
+)
+fidl.register_method(
+    4259284122103632364,
+    None,
+    ClosedTargetReceiveSignalableEventResponse,
+)
+fidl.register_method(
+    1749472811812335018,
+    ClosedTargetSendTransferableSignalableEventRequest,
+    None,
+)
+fidl.register_method(
+    6841320530388712585,
+    None,
+    ClosedTargetOnEventSignalableEventRequest,
+)
+fidl.register_method(
+    3671723939602967828,
+    ClosedTargetSendByteVectorRequest,
+    None,
+)
+fidl.register_method(
+    1002350775131483323,
+    ClosedTargetSendHandleVectorRequest,
+    None,
+)
+fidl.register_method(
+    7216358155934154361,
+    None,
+    ClosedTargetReceiveByteVectorResponse,
+)
+fidl.register_method(
+    6984916917859509772,
+    None,
+    ClosedTargetReceiveHandleVectorResponse,
+)
+fidl.register_method(
+    3477960785497013949,
+    ClosedTargetSendByteAndHandleVectorsRequest,
+    None,
+)
+fidl.register_method(
+    8721932302783271197,
+    None,
+    ClosedTargetReceiveByteAndHandleVectorsResponse,
+)
+fidl.register_method(
+    8184998777246252159,
+    ClosedTargetOpenChildRequest,
+    None,
+)
 
 
 class ClosedTargetEventReporterServer(ServerBase, ABC):
@@ -5251,6 +8455,8 @@ class ClosedTargetEventReporterClient(FidlClient):
         on_event_struct_payload: NonEmptyPayload | None = None,
         on_event_table_payload: TablePayload | None = None,
         on_event_union_payload: UnionPayload | None = None,
+        on_event_signalable_event: int | fidl_zx.Rights | None = None,
+        epitaph: int | None = None,
     ) -> None:
         msg = ClosedTargetEventReport(
             fidl_error,
@@ -5258,6 +8464,8 @@ class ClosedTargetEventReporterClient(FidlClient):
             on_event_struct_payload,
             on_event_table_payload,
             on_event_union_payload,
+            on_event_signalable_event,
+            epitaph,
         )
 
         self._send_one_way_fidl_request(
@@ -5282,6 +8490,227 @@ ClosedTargetEventReporterMarker = FidlProtocolMarker(
 fidl.register_method(
     7172279718796493934,
     ClosedTargetEventReport,
+    None,
+)
+
+
+class OpenClientSessionServer(ServerBase, ABC):
+    __fidl_kind__ = "server"
+    library = "fidl.clientsuite"
+    method_map: typing.Dict[int, MethodInfo] = {
+        747401695463276515: MethodInfo(
+            name="call_strict_two_way",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        7938975648411398510: MethodInfo(
+            name="call_flexible_two_way",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        5760813973264461726: MethodInfo(
+            name="call_strict_one_way",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        9060685987451881137: MethodInfo(
+            name="call_flexible_one_way",
+            request_ident="",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        5782077558057493454: MethodInfo(
+            name="close",
+            request_ident="",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+    }
+
+    CallStrictTwoWayResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_strict_two_way(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallStrictTwoWayResponse
+        ]
+        | CallStrictTwoWayResponse
+    ):
+        ...
+
+    CallFlexibleTwoWayResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_flexible_two_way(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallFlexibleTwoWayResponse
+        ]
+        | CallFlexibleTwoWayResponse
+    ):
+        ...
+
+    CallStrictOneWayResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_strict_one_way(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallStrictOneWayResponse
+        ]
+        | CallStrictOneWayResponse
+    ):
+        ...
+
+    CallFlexibleOneWayResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_flexible_one_way(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallFlexibleOneWayResponse
+        ]
+        | CallFlexibleOneWayResponse
+    ):
+        ...
+
+    CloseResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def close(
+        self,
+    ) -> (
+        collections.abc.Coroutine[typing.Any, typing.Any, CloseResponse]
+        | CloseResponse
+    ):
+        ...
+
+
+class OpenClientSessionClient(FidlClient):
+    __fidl_kind__ = "client"
+    library = "fidl.clientsuite"
+
+    def call_strict_two_way(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            747401695463276515,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_flexible_two_way(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            7938975648411398510,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_strict_one_way(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            5760813973264461726,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_flexible_one_way(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            9060685987451881137,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def close(
+        self,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            5782077558057493454,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+
+class OpenClientSessionEventHandler(EventHandlerBase, ABC):
+    __fidl_kind__ = "event_handler"
+    library = "fidl.clientsuite"
+    method_map: typing.Dict[int, MethodInfo] = {}
+
+
+OpenClientSessionMarker = FidlProtocolMarker(
+    "(nondiscoverable) fidl.clientsuite/OpenClientSession"
+)
+
+
+fidl.register_method(
+    747401695463276515,
+    None,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    7938975648411398510,
+    None,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    5760813973264461726,
+    None,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    9060685987451881137,
+    None,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    5782077558057493454,
+    None,
     None,
 )
 
@@ -5808,12 +9237,14 @@ class OpenTargetEventReporterClient(FidlClient):
         unknown_event: UnknownEvent | None = None,
         strict_event: Empty | None = None,
         flexible_event: Empty | None = None,
+        epitaph: int | None = None,
     ) -> None:
         msg = OpenTargetEventReport(
             fidl_error,
             unknown_event,
             strict_event,
             flexible_event,
+            epitaph,
         )
 
         self._send_one_way_fidl_request(
@@ -5974,6 +9405,94 @@ class RunnerServer(ServerBase, ABC):
             has_result=False,
             response_identifier="fidl.clientsuite/EmptyResultClassification",
         ),
+        5345987902428083702: MethodInfo(
+            name="call_receive_plain_handle",
+            request_ident="fidl.clientsuite/RunnerCallReceivePlainHandleRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/RightsResultClassification",
+        ),
+        2609057890739801895: MethodInfo(
+            name="call_receive_signalable_event",
+            request_ident="fidl.clientsuite/RunnerCallReceiveSignalableEventRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/RightsResultClassification",
+        ),
+        1390699588575535473: MethodInfo(
+            name="call_send_transferable_signalable_event",
+            request_ident="fidl.clientsuite/RunnerCallSendTransferableSignalableEventRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        8163357834797865207: MethodInfo(
+            name="call_send_n_byte_vector",
+            request_ident="fidl.clientsuite/RunnerCallSendNByteVectorRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        1954774971600012839: MethodInfo(
+            name="call_send_n_handle_vector",
+            request_ident="fidl.clientsuite/RunnerCallSendNHandleVectorRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        2416049092932645801: MethodInfo(
+            name="call_receive_byte_vector",
+            request_ident="fidl.clientsuite/RunnerCallReceiveByteVectorRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/CountResultClassification",
+        ),
+        4191668858709430408: MethodInfo(
+            name="call_receive_handle_vector",
+            request_ident="fidl.clientsuite/RunnerCallReceiveHandleVectorRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/CountResultClassification",
+        ),
+        4076192503349831729: MethodInfo(
+            name="call_send_n_byte_and_m_handle_vectors",
+            request_ident="fidl.clientsuite/RunnerCallSendNByteAndMHandleVectorsRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
+        5722370748129234562: MethodInfo(
+            name="call_receive_byte_and_handle_vectors",
+            request_ident="fidl.clientsuite/RunnerCallReceiveByteAndHandleVectorsRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/ByteAndHandleCountResultClassification",
+        ),
+        5961028629070687559: MethodInfo(
+            name="call_pipelined_child",
+            request_ident="fidl.clientsuite/RunnerCallPipelinedChildRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/NonEmptyResultClassification",
+        ),
+        7425971331837726456: MethodInfo(
+            name="call_ajar_strict_two_way",
+            request_ident="fidl.clientsuite/RunnerCallAjarStrictTwoWayRequest",
+            requires_response=True,
+            empty_response=False,
+            has_result=False,
+            response_identifier="fidl.clientsuite/EmptyResultClassification",
+        ),
         5682710877569041515: MethodInfo(
             name="call_strict_one_way",
             request_ident="fidl.clientsuite/RunnerCallStrictOneWayRequest",
@@ -6073,6 +9592,22 @@ class RunnerServer(ServerBase, ABC):
         8765983170380094431: MethodInfo(
             name="receive_open_events",
             request_ident="fidl.clientsuite/RunnerReceiveOpenEventsRequest",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+        5355553169779662270: MethodInfo(
+            name="create_closed_client_session",
+            request_ident="fidl.clientsuite/RunnerCreateClosedClientSessionRequest",
+            requires_response=True,
+            empty_response=True,
+            has_result=False,
+            response_identifier="",
+        ),
+        2826885702707532154: MethodInfo(
+            name="create_open_client_session",
+            request_ident="fidl.clientsuite/RunnerCreateOpenClientSessionRequest",
             requires_response=True,
             empty_response=True,
             has_result=False,
@@ -6303,6 +9838,172 @@ class RunnerServer(ServerBase, ABC):
     ):
         ...
 
+    CallReceivePlainHandleResponse: typing.TypeAlias = (
+        RightsResultClassification
+    )
+
+    @abstractmethod
+    def call_receive_plain_handle(
+        self,
+        request: RunnerCallReceivePlainHandleRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallReceivePlainHandleResponse
+        ]
+        | CallReceivePlainHandleResponse
+    ):
+        ...
+
+    CallReceiveSignalableEventResponse: typing.TypeAlias = (
+        RightsResultClassification
+    )
+
+    @abstractmethod
+    def call_receive_signalable_event(
+        self,
+        request: RunnerCallReceiveSignalableEventRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallReceiveSignalableEventResponse
+        ]
+        | CallReceiveSignalableEventResponse
+    ):
+        ...
+
+    CallSendTransferableSignalableEventResponse: typing.TypeAlias = (
+        EmptyResultClassification
+    )
+
+    @abstractmethod
+    def call_send_transferable_signalable_event(
+        self,
+        request: RunnerCallSendTransferableSignalableEventRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallSendTransferableSignalableEventResponse
+        ]
+        | CallSendTransferableSignalableEventResponse
+    ):
+        ...
+
+    CallSendNByteVectorResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_send_n_byte_vector(
+        self,
+        request: RunnerCallSendNByteVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallSendNByteVectorResponse
+        ]
+        | CallSendNByteVectorResponse
+    ):
+        ...
+
+    CallSendNHandleVectorResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_send_n_handle_vector(
+        self,
+        request: RunnerCallSendNHandleVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallSendNHandleVectorResponse
+        ]
+        | CallSendNHandleVectorResponse
+    ):
+        ...
+
+    CallReceiveByteVectorResponse: typing.TypeAlias = CountResultClassification
+
+    @abstractmethod
+    def call_receive_byte_vector(
+        self,
+        request: RunnerCallReceiveByteVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallReceiveByteVectorResponse
+        ]
+        | CallReceiveByteVectorResponse
+    ):
+        ...
+
+    CallReceiveHandleVectorResponse: typing.TypeAlias = (
+        CountResultClassification
+    )
+
+    @abstractmethod
+    def call_receive_handle_vector(
+        self,
+        request: RunnerCallReceiveHandleVectorRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallReceiveHandleVectorResponse
+        ]
+        | CallReceiveHandleVectorResponse
+    ):
+        ...
+
+    CallSendNByteAndMHandleVectorsResponse: typing.TypeAlias = (
+        EmptyResultClassification
+    )
+
+    @abstractmethod
+    def call_send_n_byte_and_m_handle_vectors(
+        self,
+        request: RunnerCallSendNByteAndMHandleVectorsRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallSendNByteAndMHandleVectorsResponse
+        ]
+        | CallSendNByteAndMHandleVectorsResponse
+    ):
+        ...
+
+    CallReceiveByteAndHandleVectorsResponse: typing.TypeAlias = (
+        ByteAndHandleCountResultClassification
+    )
+
+    @abstractmethod
+    def call_receive_byte_and_handle_vectors(
+        self,
+        request: RunnerCallReceiveByteAndHandleVectorsRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallReceiveByteAndHandleVectorsResponse
+        ]
+        | CallReceiveByteAndHandleVectorsResponse
+    ):
+        ...
+
+    CallPipelinedChildResponse: typing.TypeAlias = NonEmptyResultClassification
+
+    @abstractmethod
+    def call_pipelined_child(
+        self,
+        request: RunnerCallPipelinedChildRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallPipelinedChildResponse
+        ]
+        | CallPipelinedChildResponse
+    ):
+        ...
+
+    CallAjarStrictTwoWayResponse: typing.TypeAlias = EmptyResultClassification
+
+    @abstractmethod
+    def call_ajar_strict_two_way(
+        self,
+        request: RunnerCallAjarStrictTwoWayRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallAjarStrictTwoWayResponse
+        ]
+        | CallAjarStrictTwoWayResponse
+    ):
+        ...
+
     CallStrictOneWayResponse: typing.TypeAlias = EmptyResultClassification
 
     @abstractmethod
@@ -6494,6 +10195,34 @@ class RunnerServer(ServerBase, ABC):
             typing.Any, typing.Any, ReceiveOpenEventsResponse
         ]
         | ReceiveOpenEventsResponse
+    ):
+        ...
+
+    CreateClosedClientSessionResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def create_closed_client_session(
+        self,
+        request: RunnerCreateClosedClientSessionRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CreateClosedClientSessionResponse
+        ]
+        | CreateClosedClientSessionResponse
+    ):
+        ...
+
+    CreateOpenClientSessionResponse: typing.TypeAlias = None
+
+    @abstractmethod
+    def create_open_client_session(
+        self,
+        request: RunnerCreateOpenClientSessionRequest,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CreateOpenClientSessionResponse
+        ]
+        | CreateOpenClientSessionResponse
     ):
         ...
 
@@ -6786,6 +10515,216 @@ class RunnerClient(FidlClient):
         )
         return ret
 
+    def call_receive_plain_handle(
+        self,
+        *,
+        target: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, RightsResultClassification
+    ]:
+        msg = RunnerCallReceivePlainHandleRequest(
+            target,
+        )
+        ret = self._send_two_way_fidl_request(
+            5345987902428083702,
+            "fidl.clientsuite",
+            msg,
+            RightsResultClassification,
+        )
+        return ret
+
+    def call_receive_signalable_event(
+        self,
+        *,
+        target: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, RightsResultClassification
+    ]:
+        msg = RunnerCallReceiveSignalableEventRequest(
+            target,
+        )
+        ret = self._send_two_way_fidl_request(
+            2609057890739801895,
+            "fidl.clientsuite",
+            msg,
+            RightsResultClassification,
+        )
+        return ret
+
+    def call_send_transferable_signalable_event(
+        self,
+        *,
+        target: int,
+        handle: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = RunnerCallSendTransferableSignalableEventRequest(
+            target,
+            handle,
+        )
+        ret = self._send_two_way_fidl_request(
+            1390699588575535473,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_send_n_byte_vector(
+        self,
+        *,
+        target: int,
+        n: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = RunnerCallSendNByteVectorRequest(
+            target,
+            n,
+        )
+        ret = self._send_two_way_fidl_request(
+            8163357834797865207,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_send_n_handle_vector(
+        self,
+        *,
+        target: int,
+        n: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = RunnerCallSendNHandleVectorRequest(
+            target,
+            n,
+        )
+        ret = self._send_two_way_fidl_request(
+            1954774971600012839,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_receive_byte_vector(
+        self,
+        *,
+        target: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, CountResultClassification
+    ]:
+        msg = RunnerCallReceiveByteVectorRequest(
+            target,
+        )
+        ret = self._send_two_way_fidl_request(
+            2416049092932645801,
+            "fidl.clientsuite",
+            msg,
+            CountResultClassification,
+        )
+        return ret
+
+    def call_receive_handle_vector(
+        self,
+        *,
+        target: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, CountResultClassification
+    ]:
+        msg = RunnerCallReceiveHandleVectorRequest(
+            target,
+        )
+        ret = self._send_two_way_fidl_request(
+            4191668858709430408,
+            "fidl.clientsuite",
+            msg,
+            CountResultClassification,
+        )
+        return ret
+
+    def call_send_n_byte_and_m_handle_vectors(
+        self,
+        *,
+        target: int,
+        n_bytes: int,
+        n_handles: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = RunnerCallSendNByteAndMHandleVectorsRequest(
+            target,
+            n_bytes,
+            n_handles,
+        )
+        ret = self._send_two_way_fidl_request(
+            4076192503349831729,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
+    def call_receive_byte_and_handle_vectors(
+        self,
+        *,
+        target: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, ByteAndHandleCountResultClassification
+    ]:
+        msg = RunnerCallReceiveByteAndHandleVectorsRequest(
+            target,
+        )
+        ret = self._send_two_way_fidl_request(
+            5722370748129234562,
+            "fidl.clientsuite",
+            msg,
+            ByteAndHandleCountResultClassification,
+        )
+        return ret
+
+    def call_pipelined_child(
+        self,
+        *,
+        target: int,
+        v: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, NonEmptyResultClassification
+    ]:
+        msg = RunnerCallPipelinedChildRequest(
+            target,
+            v,
+        )
+        ret = self._send_two_way_fidl_request(
+            5961028629070687559,
+            "fidl.clientsuite",
+            msg,
+            NonEmptyResultClassification,
+        )
+        return ret
+
+    def call_ajar_strict_two_way(
+        self,
+        *,
+        target: int,
+    ) -> collections.abc.Coroutine[
+        typing.Any, typing.Any, EmptyResultClassification
+    ]:
+        msg = RunnerCallAjarStrictTwoWayRequest(
+            target,
+        )
+        ret = self._send_two_way_fidl_request(
+            7425971331837726456,
+            "fidl.clientsuite",
+            msg,
+            EmptyResultClassification,
+        )
+        return ret
+
     def call_strict_one_way(
         self,
         *,
@@ -7020,6 +10959,46 @@ class RunnerClient(FidlClient):
         )
         return ret
 
+    def create_closed_client_session(
+        self,
+        *,
+        target: int,
+        reporter: typing.Optional[int],
+        session: int,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = RunnerCreateClosedClientSessionRequest(
+            target,
+            reporter,
+            session,
+        )
+        ret = self._send_two_way_fidl_request(
+            5355553169779662270,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
+    def create_open_client_session(
+        self,
+        *,
+        target: int,
+        reporter: typing.Optional[int],
+        session: int,
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, None]:
+        msg = RunnerCreateOpenClientSessionRequest(
+            target,
+            reporter,
+            session,
+        )
+        ret = self._send_two_way_fidl_request(
+            2826885702707532154,
+            "fidl.clientsuite",
+            msg,
+            None,
+        )
+        return ret
+
 
 class RunnerEventHandler(EventHandlerBase, ABC):
     __fidl_kind__ = "event_handler"
@@ -7111,6 +11090,61 @@ fidl.register_method(
     EmptyResultClassification,
 )
 fidl.register_method(
+    5345987902428083702,
+    RunnerCallReceivePlainHandleRequest,
+    RightsResultClassification,
+)
+fidl.register_method(
+    2609057890739801895,
+    RunnerCallReceiveSignalableEventRequest,
+    RightsResultClassification,
+)
+fidl.register_method(
+    1390699588575535473,
+    RunnerCallSendTransferableSignalableEventRequest,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    8163357834797865207,
+    RunnerCallSendNByteVectorRequest,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    1954774971600012839,
+    RunnerCallSendNHandleVectorRequest,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    2416049092932645801,
+    RunnerCallReceiveByteVectorRequest,
+    CountResultClassification,
+)
+fidl.register_method(
+    4191668858709430408,
+    RunnerCallReceiveHandleVectorRequest,
+    CountResultClassification,
+)
+fidl.register_method(
+    4076192503349831729,
+    RunnerCallSendNByteAndMHandleVectorsRequest,
+    EmptyResultClassification,
+)
+fidl.register_method(
+    5722370748129234562,
+    RunnerCallReceiveByteAndHandleVectorsRequest,
+    ByteAndHandleCountResultClassification,
+)
+fidl.register_method(
+    5961028629070687559,
+    RunnerCallPipelinedChildRequest,
+    NonEmptyResultClassification,
+)
+fidl.register_method(
+    7425971331837726456,
+    RunnerCallAjarStrictTwoWayRequest,
+    EmptyResultClassification,
+)
+fidl.register_method(
     5682710877569041515,
     RunnerCallStrictOneWayRequest,
     EmptyResultClassification,
@@ -7173,5 +11207,15 @@ fidl.register_method(
 fidl.register_method(
     8765983170380094431,
     RunnerReceiveOpenEventsRequest,
+    None,
+)
+fidl.register_method(
+    5355553169779662270,
+    RunnerCreateClosedClientSessionRequest,
+    None,
+)
+fidl.register_method(
+    2826885702707532154,
+    RunnerCreateOpenClientSessionRequest,
     None,
 )

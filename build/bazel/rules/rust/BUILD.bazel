@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@fuchsia_rules_common//build_flags:rust.bzl", "final_rust_build_flags")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load(":common.bzl", "DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS")
 
 package(default_applicable_licenses = ["//:license"])
@@ -55,14 +56,15 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-# Unlike GN's default `rustc_staticlib` (which links `libstd.so` dynamically),
-# Bazel's `rust_static_library` statically bundles `libstd.rlib`, which calls
-# `zx_futex_*` syscalls directly. Provide `//src/zircon/lib/zircon` (an
-# `INPUT(AS_NEEDED(...))` link stub) via a distinct alias so targets that also
-# list `//src/zircon/lib/zircon` in `link_deps` do not hit duplicate-label
-# errors.
-alias(
-    name = "zircon_for_rust_staticlib",
-    actual = "//src/zircon/lib/zircon",
+# The prebuilt shared Rust standard library, linked by C/C++ consumers of
+# `rustc_staticlib()` targets with `dynamic_libstd = True`, which leave libstd
+# out of their archive (-Zstaticlib-prefer-dynamic). This is the equivalent of
+# GN's //build/config/rust:rust-libstd-so-ldflags, and makes
+# `fx_packaged_binary()` package lib/libstd-<hash>.so from runfiles like GN's
+# //build/toolchain/runtime:shared-rust-libstd-deps.
+cc_import(
+    name = "libstd_for_rust_staticlib",
+    shared_library = "//build/bazel/toolchains/rust:libstd_dist",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
 )

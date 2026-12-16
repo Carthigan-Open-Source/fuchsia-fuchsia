@@ -613,6 +613,52 @@ class ArchitectureTests(unittest.TestCase):
                         f"'{name}' must inherit from HoneydewTimeoutError.",
                     )
 
+    def test_transport_errors_inherit_transport_base(self) -> None:
+        """Verifies each transport's exceptions inherit one per-transport TransportError base."""
+        errors_by_transport: dict[str, set[type[BaseException]]] = defaultdict(
+            set
+        )
+        for _, module_name, _ in pkgutil.walk_packages(
+            transports.__path__, "honeydew.transports."
+        ):
+            parts = module_name.split(".")
+            if len(parts) < 4 or "tests" in parts or "fidl_servers" in parts:
+                continue
+            module = importlib.import_module(module_name)
+            for _, obj in inspect.getmembers(module, inspect.isclass):
+                if obj.__module__ == module_name and issubclass(
+                    obj, BaseException
+                ):
+                    errors_by_transport[parts[2]].add(obj)
+        self.assertIn("adb", errors_by_transport)
+
+        for transport_name, error_classes in sorted(
+            errors_by_transport.items()
+        ):
+            with self.subTest(transport=transport_name):
+                # The base is the transport's only error with no other error of
+                # the same transport among its ancestors.
+                bases = [
+                    cls
+                    for cls in error_classes
+                    if not any(
+                        other is not cls and issubclass(cls, other)
+                        for other in error_classes
+                    )
+                ]
+                names = sorted(cls.__qualname__ for cls in bases)
+                self.assertEqual(
+                    len(bases),
+                    1,
+                    f"Transport '{transport_name}' must define exactly one base "
+                    f"error that all its errors inherit; found roots {names}.",
+                )
+                self.assertTrue(
+                    issubclass(bases[0], errors.TransportError),
+                    f"'{bases[0].__qualname__}' (base error of transport "
+                    f"'{transport_name}') must inherit from TransportError.",
+                )
+
     def test_no_mobly_imports(self) -> None:
         """Verifies Honeydew library modules do not import mobly directly."""
         module_sources = _load_honeydew_module_sources()

@@ -735,6 +735,16 @@ failure_mode_checks:
   category: "infra"
   emit_top_level_test: true
 
+# Emulators sometimes fail to start with this error message.
+# LINT.IfChange(tuntap_in_use)
+- kind: "string_in_log"
+  string: "The Tun/Tap interface 'qemu' exists, but it's in use by another process"
+  log_types: ["swarmingOutputType"]
+  category: "infra"
+  skip_passed_task: true
+  emit_top_level_test: true
+# LINT.ThenChange(/src/developer/ffx/plugins/emulator/common/src/tuntap.rs:tuntap_in_use)
+
 # For https://fxbug.dev/42166512.
 - kind: "string_in_log"
   string: "connect: no route to host"
@@ -748,6 +758,16 @@ failure_mode_checks:
   log_types: ["swarmingOutputType"]
   category: "infra"
   emit_top_level_test: true
+
+# For https://fxbug.dev/527997914.
+# LINT.IfChange(emulator_invocation_error)
+- kind: "string_in_log"
+  string: "invocation error: exit status"
+  log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
+  skip_passed_task: true
+  emit_top_level_test: true
+# LINT.ThenChange(//tools/botanist/targets/emulator.go:emulator_invocation_error)
 
 # For https://fxbug.dev/42079785.
 # LINT.IfChange(fastboot_timeout)
@@ -906,16 +926,6 @@ failure_mode_checks:
   category: "infra"
   skip_passed_task: true
   emit_top_level_test: true
-
-# Emulators sometimes fail to start with this error message.
-# LINT.IfChange(tuntap_in_use)
-- kind: "string_in_log"
-  string: "The Tun/Tap interface 'qemu' exists, but it's in use by another process"
-  log_types: ["swarmingOutputType"]
-  category: "infra"
-  skip_passed_task: true
-  emit_top_level_test: true
-# LINT.ThenChange(/src/developer/ffx/plugins/emulator/common/src/tuntap.rs:tuntap_in_use)
 
 # For https://fxbug.dev/42130478.
 - kind: "string_in_log"

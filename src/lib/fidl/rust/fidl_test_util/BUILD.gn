@@ -50,31 +50,39 @@ rustc_library("fidl_test_util") {
     "//src/sys/lib/elf_runner:*",
     "//src/testing/sl4f:*",
   ]
-  deps = [
+  deps = []
+  deps += [
     "//src/lib/fdomain/client",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
+  if (is_fuchsia) {
+    deps += [ "//src/lib/fidl/rust/fidl" ]
+  }
 }
 
 rustc_test("fidl_test_util_test") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
-  deps = [
-           "//src/lib/fdomain/client",
-           "//src/lib/fidl/rust/fidl",
-           "//src/lib/fuchsia-async",
-           "//third_party/rust_crates:futures",
-           "//third_party/rust_crates:log",
-         ] +
-         [
-           "//src/lib/fdomain/local",
-           "//src/lib/fuchsia",
-           "//src/testing/fidl:placeholders_rust",
-           "//src/testing/fidl:placeholders_rust_fdomain",
-         ]
+  deps = []
+  deps += [
+    "//src/lib/fdomain/client",
+    "//src/lib/fuchsia-async",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+  ]
+  if (is_fuchsia) {
+    deps += [ "//src/lib/fidl/rust/fidl" ]
+  }
+  deps += [
+    "//src/lib/fdomain/local",
+    "//src/lib/fuchsia",
+    "//src/testing/fidl:placeholders_rust_fdomain",
+  ]
+  if (is_fuchsia) {
+    deps += [ "//src/testing/fidl:placeholders_rust" ]
+  }
   output_name = "fidl_test_util_lib_test"
 }
 

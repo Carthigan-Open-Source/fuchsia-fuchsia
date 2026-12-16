@@ -1,0 +1,118 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Standalone `PT_INTERP`-free ELF-runner smoke test component and ELF header verification."""
+
+load("@fuchsia_build_info//:args.bzl", fuchsia_target_cpu = "target_cpu")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/vx:vx_rust_binary.bzl", "vx_rust_binary")
+load(":verify_elf.bzl", "fuchsia_arm64_binary_filegroup")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_rustc_test(
+    name = "visor_standalone_test",
+    srcs = ["host_unit_test.rs"],
+    crate_root = "host_unit_test.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/vx/vx_processargs",
+        "//sdk/vx/vx_runtime",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+        "//src/vx/visor/abi",
+        "//src/vx/visor/heap",
+        "//src/vx/visor/region",
+        "//src/vx/visor/standalone:visor_standalone",
+    ],
+)
+
+_FUCHSIA_ARM64_CONSTRAINTS = select({
+    "//build/bazel/platforms:is_fuchsia_arm64": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+vx_rust_binary(
+    name = "vx_standalone_smoke",
+    testonly = True,
+    srcs = ["smoke_main.rs"],
+    component_entry = True,
+    deps = [
+        "//sdk/vx/vx_runtime",
+        "//sdk/vx/vx_std",
+    ],
+)
+
+fuchsia_arm64_binary_filegroup(
+    name = "vx_standalone_smoke_arm64_elf",
+    testonly = True,
+    binary = ":vx_standalone_smoke",
+)
+
+host_py_test(
+    name = "vx_standalone_smoke_elf_test",
+    testonly = True,
+    srcs = ["verify_elf_test.py"],
+    data = [":vx_standalone_smoke_arm64_elf"],
+    main = "verify_elf_test.py",
+    main_callable = "main",
+    # `vx_rust_binary` is currently arm64-only and pulls in
+    # `current_variant_packaging_info` (whose sysroot matches `target_cpu`).
+    # Declare `@platforms//:incompatible` directly on non-arm64 builds so
+    # `fx gen` test discovery skips this test cleanly instead of failing on a
+    # transitive dep incompatibility.
+    target_compatible_with = HOST_OS_CONSTRAINTS if fuchsia_target_cpu == "arm64" else ["@platforms//:incompatible"],
+    test_args = [
+        "--binary",
+        "$(rootpath :vx_standalone_smoke_arm64_elf)",
+    ],
+    test_data = [":vx_standalone_smoke_arm64_elf"],
+)
+
+fx_packaged_binary(
+    name = "vx_standalone_smoke_packaged_bin",
+    testonly = True,
+    binary = ":vx_standalone_smoke",
+    binary_name = "vx_standalone_smoke",
+    install_root = "test/",
+    target_compatible_with = _FUCHSIA_ARM64_CONSTRAINTS,
+)
+
+fx_component_manifest(
+    name = "vx_standalone_smoke_manifest",
+    testonly = True,
+    component_name = "vx_standalone_smoke",
+    includes = ["//sdk/lib/sys/testing:elf_test_runner.shard.cml"],
+    manifest = "meta/standalone_smoke.cml",
+)
+
+fx_test_component(
+    name = "vx_standalone_smoke_component",
+    compiled_manifest = ":vx_standalone_smoke_manifest",
+    target_compatible_with = _FUCHSIA_ARM64_CONSTRAINTS,
+    deps = [":vx_standalone_smoke_packaged_bin"],
+)
+
+fx_package(
+    name = "vx_standalone_smoke_pkg",
+    testonly = True,
+    target_compatible_with = _FUCHSIA_ARM64_CONSTRAINTS,
+    test_components = [":vx_standalone_smoke_component"],
+)
+
+fx_test(
+    name = "vx_standalone_smoke_test",
+    package = ":vx_standalone_smoke_pkg",
+    target_compatible_with = _FUCHSIA_ARM64_CONSTRAINTS,
+)

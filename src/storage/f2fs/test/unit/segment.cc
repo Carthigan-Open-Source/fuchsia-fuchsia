@@ -628,10 +628,10 @@ TEST(SegmentManagerExceptionTest, BuildSitEntriesDiskFail) TA_NO_THREAD_SAFETY_A
   sit_page.reset();
 
   // Expect fail in BuildSitEntries()
-  DeviceTester::SetHook(fs.get(), hook);
+  F2fsTestEnv::SetDeviceHook(fs->GetBc(), hook);
   ASSERT_EQ(fs->GetSegmentManager().BuildSegmentManager(), ZX_ERR_PEER_CLOSED);
 
-  DeviceTester::SetHook(fs.get(), nullptr);
+  F2fsTestEnv::SetDeviceHook(fs->GetBc(), nullptr);
 
   fs->GetVCache().Reset();
   fs->Reset();
@@ -646,31 +646,6 @@ TEST_F(SegmentManagerTest, StartBlock) {
         segment_manager.GetMainAreaStartBlock() + (segno << superblock_info.GetLogBlocksPerSeg());
     ASSERT_EQ(segment_manager.StartBlock(segno), expected_addr);
   }
-}
-
-TEST(SegmentManagerExceptionTest, InvalidCheckpointSegno) TA_NO_THREAD_SAFETY_ANALYSIS {
-  F2fsTestEnv env({.mount = false});
-
-  auto superblock = LoadSuperblock(env.device());
-  ASSERT_TRUE(superblock.is_ok());
-
-  // Create a vfs object for unit tests.
-  auto vfs_or = Runner::CreateRunner(env.loop().dispatcher());
-  ASSERT_TRUE(vfs_or.is_ok());
-  std::unique_ptr<F2fs> fs = std::make_unique<F2fs>(env.loop().dispatcher(), env.TakeDevice(),
-                                                    MountOptions{}, (*vfs_or).get());
-
-  ASSERT_EQ(fs->LoadSuper(std::move(*superblock)), ZX_OK);
-
-  // Corrupt checkpoint with an invalid segment number.
-  Checkpoint &ckpt = *fs->GetSuperblockInfo().GetCheckpointBlock();
-  ckpt.cur_node_segno[0] = CpuToLe(fs->GetSegmentManager().TotalSegs() + 100);
-
-  fs->GetSegmentManager().DestroySegmentManager();
-  ASSERT_EQ(fs->GetSegmentManager().BuildSegmentManager(), ZX_ERR_INVALID_ARGS);
-
-  fs->GetVCache().Reset();
-  fs->Reset();
 }
 
 TEST(SegmentManagerStaticTest, IsValidSegmentType) {
@@ -692,11 +667,11 @@ TEST(SegmentManagerStaticTest, IsValidSegmentType) {
 
 TEST_F(SegmentManagerTest, CheckBlockCountInvalidType) {
   SitEntry sit{};
-  sit.vblocks = CpuToLe(static_cast<uint16_t>(kNrCursegType << kSitVblocksShift));
+  sit.vblocks = static_cast<uint16_t>(uint32_t{kNrCursegType} << kSitVblocksShift);
   ASSERT_DEATH(fs().GetSegmentManager().CheckBlockCount(0, sit), "");
 
   SitEntry sit_null{};
-  sit_null.vblocks = CpuToLe(static_cast<uint16_t>(kCurSegNull << kSitVblocksShift));
+  sit_null.vblocks = static_cast<uint16_t>(kCurSegNull << kSitVblocksShift);
   ASSERT_DEATH(fs().GetSegmentManager().CheckBlockCount(0, sit_null), "");
 }
 

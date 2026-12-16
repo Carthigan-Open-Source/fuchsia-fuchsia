@@ -254,6 +254,8 @@ void UnionWithHandle::Decode(::fidl::Decoder* _decoder, UnionWithHandle* value, 
       ::fidl::Decode(_decoder, &value->h_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::handlesintypes::UnionWithHandle::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.bytes.resize(unknown_info.num_bytes);
@@ -287,6 +289,7 @@ UnionWithHandle& UnionWithHandle::set_h(::zx::vmo value) {
 }
 UnionWithHandle& UnionWithHandle::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::handlesintypes::UnionWithHandle::Tag::kUnknown);
   unknown_data_.bytes = std::move(bytes);
   unknown_data_.handles = std::move(handles);
   return *this;
@@ -559,6 +562,7 @@ zx_status_t EmptyResourceUnion::Clone(EmptyResourceUnion* result) const {
 }
 EmptyResourceUnion& EmptyResourceUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::handlesintypes::EmptyResourceUnion::Tag::kUnknown);
   unknown_data_.bytes = std::move(bytes);
   unknown_data_.handles = std::move(handles);
   return *this;

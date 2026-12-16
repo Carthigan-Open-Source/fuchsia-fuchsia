@@ -114,6 +114,76 @@
       "strict": false
     },
     {
+      "name": "test.bits/FlexibleUint8Bits",
+      "naming_context": [
+        "FlexibleUint8Bits"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+        "line": 29,
+        "column": 6,
+        "length": 17
+      },
+      "deprecated": false,
+      "type": {
+        "kind_v2": "primitive",
+        "subtype": "uint8",
+        "type_shape_v2": {
+          "inline_size": 1,
+          "alignment": 1,
+          "depth": 0,
+          "max_handles": 0,
+          "max_out_of_line": 0,
+          "has_padding": false,
+          "has_flexible_envelope": false
+        }
+      },
+      "mask": "129",
+      "members": [
+        {
+          "name": "FIRST",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "line": 30,
+            "column": 5,
+            "length": 5
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "1",
+            "expression": "1",
+            "literal": {
+              "kind": "numeric",
+              "value": "1",
+              "expression": "1"
+            }
+          }
+        },
+        {
+          "name": "LAST",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "line": 31,
+            "column": 5,
+            "length": 4
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "128",
+            "expression": "0x80",
+            "literal": {
+              "kind": "numeric",
+              "value": "128",
+              "expression": "0x80"
+            }
+          }
+        }
+      ],
+      "strict": false
+    },
+    {
       "name": "test.bits/MyBits",
       "naming_context": [
         "MyBits"
@@ -272,6 +342,146 @@
         }
       ],
       "strict": true
+    },
+    {
+      "name": "test.bits/StrictUint16Bits",
+      "naming_context": [
+        "StrictUint16Bits"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+        "line": 34,
+        "column": 6,
+        "length": 16
+      },
+      "deprecated": false,
+      "type": {
+        "kind_v2": "primitive",
+        "subtype": "uint16",
+        "type_shape_v2": {
+          "inline_size": 2,
+          "alignment": 2,
+          "depth": 0,
+          "max_handles": 0,
+          "max_out_of_line": 0,
+          "has_padding": false,
+          "has_flexible_envelope": false
+        }
+      },
+      "mask": "32769",
+      "members": [
+        {
+          "name": "FIRST",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "line": 35,
+            "column": 5,
+            "length": 5
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "1",
+            "expression": "1",
+            "literal": {
+              "kind": "numeric",
+              "value": "1",
+              "expression": "1"
+            }
+          }
+        },
+        {
+          "name": "LAST",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "line": 36,
+            "column": 5,
+            "length": 4
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "32768",
+            "expression": "0x8000",
+            "literal": {
+              "kind": "numeric",
+              "value": "32768",
+              "expression": "0x8000"
+            }
+          }
+        }
+      ],
+      "strict": true
+    },
+    {
+      "name": "test.bits/StrictUint8Bits",
+      "naming_context": [
+        "StrictUint8Bits"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+        "line": 24,
+        "column": 6,
+        "length": 15
+      },
+      "deprecated": false,
+      "type": {
+        "kind_v2": "primitive",
+        "subtype": "uint8",
+        "type_shape_v2": {
+          "inline_size": 1,
+          "alignment": 1,
+          "depth": 0,
+          "max_handles": 0,
+          "max_out_of_line": 0,
+          "has_padding": false,
+          "has_flexible_envelope": false
+        }
+      },
+      "mask": "129",
+      "members": [
+        {
+          "name": "FIRST",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "line": 25,
+            "column": 5,
+            "length": 5
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "1",
+            "expression": "1",
+            "literal": {
+              "kind": "numeric",
+              "value": "1",
+              "expression": "1"
+            }
+          }
+        },
+        {
+          "name": "LAST",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "line": 26,
+            "column": 5,
+            "length": 4
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "128",
+            "expression": "0x80",
+            "literal": {
+              "kind": "numeric",
+              "value": "128",
+              "expression": "0x80"
+            }
+          }
+        }
+      ],
+      "strict": true
     }
   ],
   "const_declarations": [],
@@ -288,13 +498,19 @@
   "declaration_order": [
     "test.bits/EmptyBits",
     "test.bits/FlexibleBits",
+    "test.bits/FlexibleUint8Bits",
     "test.bits/MyBits",
-    "test.bits/StrictBits"
+    "test.bits/StrictBits",
+    "test.bits/StrictUint16Bits",
+    "test.bits/StrictUint8Bits"
   ],
   "declarations": {
     "test.bits/EmptyBits": "bits",
     "test.bits/FlexibleBits": "bits",
+    "test.bits/FlexibleUint8Bits": "bits",
     "test.bits/MyBits": "bits",
-    "test.bits/StrictBits": "bits"
+    "test.bits/StrictBits": "bits",
+    "test.bits/StrictUint16Bits": "bits",
+    "test.bits/StrictUint8Bits": "bits"
   }
 }

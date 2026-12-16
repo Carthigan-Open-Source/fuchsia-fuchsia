@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.hardware.network.driver/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.network/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.function/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
@@ -123,12 +124,16 @@ class RndisFunction : public fdf::DriverBase2,
  private:
   zx_status_t HandleCommand(const void *buffer, size_t size);
   zx::result<std::vector<uint8_t>> HandleResponse(size_t size);
+  zx::result<> DisableEndpoint(std::string_view name, uint8_t address);
+  zx::result<> DisableEndpoints();
   zx_status_t Halt();
   void Reset();
+  void ContinueSetConfigured();
 
   std::optional<std::vector<uint8_t>> QueryOid(uint32_t oid, void *input, size_t length);
   zx_status_t SetOid(uint32_t oid, const uint8_t *input, size_t length);
 
+  void CancelEndpointsAsync();
   void ContinueStop();
   void CancelAllRequests();
   void Notify();
@@ -150,8 +155,14 @@ class RndisFunction : public fdf::DriverBase2,
   fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunction> function_;
 
   fdf::WireSharedClient<fnetdev::NetworkDeviceIfc> netdevice_ifc_;
+  bool configured_ = false;
+  bool needs_endpoint_disable_ = false;
   bool rndis_ready_ = false;
   bool shutting_down_ = false;
+  size_t pending_cancels_ = 0;
+  bool notification_endpoint_dead_ = false;
+  bool bulk_in_endpoint_dead_ = false;
+  bool bulk_out_endpoint_dead_ = false;
   uint32_t link_speed_ = 0;
   std::array<uint8_t, kEthMacSize> mac_addr_;
 
@@ -173,17 +184,36 @@ class RndisFunction : public fdf::DriverBase2,
     std::string_view name;
     uint8_t address;
     usb::EndpointClient<RndisFunction> &ep;
+    bool &dead;
   };
 
   std::array<EndpointInfo, 3> GetEndpoints() {
     return {{
-        {.name = "bulk in", .address = BulkInAddress(), .ep = bulk_in_ep_},
-        {.name = "bulk out", .address = BulkOutAddress(), .ep = bulk_out_ep_},
-        {.name = "notification", .address = NotificationAddress(), .ep = notification_ep_},
+        {.name = "bulk in",
+         .address = BulkInAddress(),
+         .ep = bulk_in_ep_,
+         .dead = bulk_in_endpoint_dead_},
+        {.name = "bulk out",
+         .address = BulkOutAddress(),
+         .ep = bulk_out_ep_,
+         .dead = bulk_out_endpoint_dead_},
+        {.name = "notification",
+         .address = NotificationAddress(),
+         .ep = notification_ep_,
+         .dead = notification_endpoint_dead_},
     }};
   }
 
   std::optional<fdf::StopCompleter> stop_completer_;
+
+  struct PendingSetConfigured {
+    bool configured = false;
+    fuchsia_hardware_usb_descriptor::UsbSpeed speed =
+        fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined;
+    bool disable_endpoints = false;
+    SetConfiguredCompleter::Async completer;
+  };
+  std::optional<PendingSetConfigured> pending_set_configured_;
 
   // In-direction (TX to host).
   usb::EndpointClient<RndisFunction> notification_ep_{usb::EndpointType::INTERRUPT, this,

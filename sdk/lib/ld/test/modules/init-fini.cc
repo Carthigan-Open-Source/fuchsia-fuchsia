@@ -20,19 +20,6 @@ void test(int n, int o) {
   }
 }
 
-// TODO(https://fxbug.dev/42083949): clang doesn't support template arguments being used
-// as part of attribute arguments.
-
-#ifdef __clang__
-
-[[gnu::constructor(101)]] void ctor0() { test(1, 0); }
-[[gnu::constructor(102)]] void ctor1() { test(2, 1); }
-
-[[gnu::destructor(102)]] void dtor1() { test(3, 2); }
-[[gnu::destructor(101)]] void dtor2() { test(4, 3); }
-
-#else
-
 template <int New, int Old>
 [[gnu::constructor(100 + New)]] void ctor() {
   test(New, Old);
@@ -48,8 +35,6 @@ template void ctor<2, 1>();
 
 template void dtor<3, 2>();
 template void dtor<4, 3>();
-
-#endif
 
 }  // namespace
 

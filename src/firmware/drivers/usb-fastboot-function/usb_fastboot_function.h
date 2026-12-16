@@ -24,12 +24,15 @@
 namespace usb_fastboot_function {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
-// The higher the value of `kBulkRequestSize`, the higher the speed. But if set too high, the driver
-// will start crashing more often due to memory error. Note that we allow up to 16 requests to be
-// queued at a time, so we will consume up to 16 * 4k = 64KB of memory for each endpoint.
+// Bulk request buffer size for endpoints without scatter-gather DMA support.
 constexpr size_t kBulkRequestSize = 4ul * 1024;
+// Multi-page bulk request buffer size for endpoints that advertise scatter-gather DMA support.
+constexpr size_t kScatterGatherBulkRequestSize = 64ul * 1024;
 constexpr size_t kPacketSize = 512;
 constexpr size_t kMaxRequestCount = 16;
+
+static_assert(kBulkRequestSize % kPacketSize == 0);
+static_assert(kScatterGatherBulkRequestSize % kPacketSize == 0);
 
 class UsbFastbootFunction
     : public fdf::DriverBase2,
@@ -66,6 +69,8 @@ class UsbFastbootFunction
 
   uint8_t bulk_out_addr() const { return descriptors_.bulk_out_ep.b_endpoint_address; }
   uint8_t bulk_in_addr() const { return descriptors_.bulk_in_ep.b_endpoint_address; }
+  size_t bulk_out_request_size() const { return bulk_out_request_size_; }
+  size_t bulk_in_request_size() const { return bulk_in_request_size_; }
 
  private:
   zx_status_t ConfigureEndpoints();
@@ -90,6 +95,7 @@ class UsbFastbootFunction
   // In-direction (TX to host).
   usb::EndpointClient<UsbFastbootFunction> bulk_in_ep_{
       usb::EndpointType::BULK, this, std::mem_fn(&UsbFastbootFunction::TxBatchComplete)};
+  size_t bulk_in_request_size_ = kBulkRequestSize;
 
   fzl::OwnedVmoMapper receive_vmo_;
   size_t received_size_ = 0;
@@ -99,6 +105,7 @@ class UsbFastbootFunction
   // Out-direction (RX from host).
   usb::EndpointClient<UsbFastbootFunction> bulk_out_ep_{
       usb::EndpointType::BULK, this, std::mem_fn(&UsbFastbootFunction::RxBatchComplete)};
+  size_t bulk_out_request_size_ = kBulkRequestSize;
 
   fidl::ServerBindingGroup<fuchsia_hardware_fastboot::FastbootImpl> bindings_;
 
@@ -122,6 +129,8 @@ class UsbFastbootFunction
   bool stopping_ = false;
   bool bulk_in_cancelled_ = false;
   bool bulk_out_cancelled_ = false;
+  bool bulk_in_endpoint_dead_ = false;
+  bool bulk_out_endpoint_dead_ = false;
 
   // USB Fastboot interface descriptor.
   struct {

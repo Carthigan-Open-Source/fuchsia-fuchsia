@@ -15,10 +15,7 @@ load(
 )
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 FUCHSIA_API_LEVEL = "HEAD"
 

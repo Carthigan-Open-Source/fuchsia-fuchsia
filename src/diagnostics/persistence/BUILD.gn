@@ -12,10 +12,7 @@ fuchsia_package("diagnostics-persistence") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":diagnostics-persistence-tests-package",
-    "tests",
-  ]
+  deps = [ ":diagnostics-persistence-tests-package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

@@ -47,6 +47,25 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "crash_reporter",
+    testonly = True,
+    srcs = ["crash_reporter.cc"],
+    hdrs = ["crash_reporter.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/crash_reports:crash_reporter_internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "device_id_provider",
     testonly = True,
     srcs = ["device_id_provider.cc"],
@@ -205,5 +224,24 @@ fx_cc_library(
     hdrs = ["utc_clock_ready_watcher.h"],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = ["//src/developer/forensics/utils:utc_clock_ready_watcher"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "zxdump_collector",
+    testonly = True,
+    srcs = ["zxdump_collector.cc"],
+    hdrs = ["zxdump_collector.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/lib/async",
+        "//sdk/lib/vfs/cpp",
+        "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp_testing",
+    ],
     alwayslink = True,
 )

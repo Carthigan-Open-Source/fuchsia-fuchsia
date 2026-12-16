@@ -56,6 +56,10 @@ rustc_macro("lib") {
   sources = [ "src/lib.rs" ]
   crate_name = "core_macros"
   edition = "2024"
+  visibility = [
+    ":*",
+    "//src/developer/ffx/core:*",
+  ]
   deps = [
     ":ffx_core_impl",
     "//third_party/rust_crates:syn",

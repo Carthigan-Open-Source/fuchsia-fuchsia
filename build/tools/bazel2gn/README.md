@@ -851,7 +851,10 @@ so `bazel2gn` translates test rules too:
     smoke tests. `fuzzer_component()` maps `manifest` to a GN `.cml` path and
     omits Bazel-only `includes`. `fuzzer_package()` appends `-gn` to
     `package_name` (like `fx_unittest_package()` and `fx_package()` with
-    `test_components`), merges `components` and `resources` into `deps`, maps
+    `test_components`) and sets `package_target_name` to
+    `<package_name>_package` so the underlying `fuchsia_package()` label
+    continues to match `//build/fuzzing/fuzzer_packages.gni`, merges
+    `components` and `resources` into `deps`, maps
     `validate_elf_binaries` to `!disable_elf_binaries_checks`, and translates
     log settings, `parallel`, `build_only`, and `environments` into
     `test_specs`. All fuzzer rules are always `testonly` (`testonly = False` is
@@ -1014,6 +1017,42 @@ generating target to `deps`. Conversion fails if `src` names any other
 same-file target (for example a `genrule()`, or a `compiled_action()` with
 multiple `outs`), since `bazel2gn` can't tell which file to use as
 `value_file`; use `# @bazel2gn:skip` and write the GN copy by hand instead.
+
+#### `golden_go_proto()`
+
+`golden_go_proto()` converts directly to the GN `golden_go_proto()` template in
+`//build/go/golden_go_proto.gni`:
+
+* `srcs` is converted to `sources`.
+* `generate_descriptor_set` and `import_protobuf_full` are forwarded
+  unchanged.
+
+#### Sanitizer extra options
+
+`sanitizer_extra_options()` (from
+`//build/config/sanitizers:sanitizer_extra_options.bzl`) maps to GN
+`sanitizer_extra_options()` (from
+`//build/config/sanitizers/sanitizer_default_options.gni`), converting
+`variant_tags` to GN `tags` and passing `args`, `sanitizer`, `deps`, `testonly`,
+and `visibility` through.
+
+In Bazel, omitting `variant_tags` (or setting `variant_tags = []`) compiles and
+links the options unconditionally, while GN `sanitizer_extra_options()` requires
+non-empty `tags` to gate the target on active toolchain variants. Conversion fails
+when `variant_tags` is omitted, empty, or not a list literal, or when `features`
+is set; use `# @bazel2gn:skip` and write the GN copy by hand instead.
+
+#### `hwreg_asm_header()`
+
+`hwreg_asm_header()` (from `//zircon/system/ulib/hwreg:hwreg_asm_header.bzl`)
+maps to GN `hwreg_asm_header()` (from
+`//zircon/system/ulib/hwreg/hwreg_asm_header.gni`). It converts `srcs` to
+`sources` and `includes` to `include_dirs`, and passes `defines`, `deps`,
+`output_name`, `testonly`, and `visibility` through. `copts`, `build_flags`,
+`disable_build_flags`, `exclude_toolchain_tags`, `disable_instrumentation`, and
+`target_compatible_with` are rejected, because GN `hwreg_asm_header()` has no
+`configs` default and needs its host tool and default-toolchain action in every
+toolchain; use `# @bazel2gn:skip` and write the GN copy by hand if needed.
 
 ### Starlark vs GN
 

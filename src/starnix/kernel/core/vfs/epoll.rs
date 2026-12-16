@@ -12,7 +12,7 @@ use crate::vfs::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use starnix_logging::log_warn;
+use starnix_logging::{log_warn, track_stub};
 use starnix_sync::{EpollStateLock, EpollWaitableStateLock, LockDepMutex, allow_subclass};
 use starnix_uapi::error;
 use starnix_uapi::errors::{EINTR, ETIMEDOUT, Errno};
@@ -25,6 +25,16 @@ use std::sync::Arc;
 /// Maximum depth of epoll instances monitoring one another.
 /// From https://man7.org/linux/man-pages/man2/epoll_ctl.2.html
 const MAX_NESTED_DEPTH: u32 = 5;
+
+/// Event bits permitted alongside `EPOLLEXCLUSIVE` in `epoll_ctl(EPOLL_CTL_ADD)`.
+/// From https://man7.org/linux/man-pages/man2/epoll_ctl.2.html
+const EPOLLEXCLUSIVE_OK_BITS: FdEvents = FdEvents::POLLIN
+    .union(FdEvents::POLLOUT)
+    .union(FdEvents::POLLERR)
+    .union(FdEvents::POLLHUP)
+    .union(FdEvents::EPOLLWAKEUP)
+    .union(FdEvents::EPOLLET)
+    .union(FdEvents::EPOLLEXCLUSIVE);
 
 /// The number of events that `EpollFileObject::wait` collects and returns without allocating:
 /// the `max_events` of Android's Looper.
@@ -222,8 +232,19 @@ impl EpollFileObject {
         epoll_file_handle: &FileHandle,
         epoll_event: EpollEvent,
     ) -> Result<(), Errno> {
+        let epoll_to_add = file.downcast_file::<EpollFileObject>();
+        let events = epoll_event.events();
+        if events.contains(FdEvents::EPOLLEXCLUSIVE) {
+            // Per `epoll_ctl(2)`: `EPOLLEXCLUSIVE` cannot be used when the target is an epoll
+            // instance, and may only be combined with `EPOLLEXCLUSIVE_OK_BITS`. These checks
+            // precede loop detection (`ELOOP`) and duplicate-entry checks (`EEXIST`).
+            if epoll_to_add.is_some() || !EPOLLEXCLUSIVE_OK_BITS.contains(events) {
+                return error!(EINVAL);
+            }
+        }
+
         // Check if adding this file would cause a cycle at a max depth of 5.
-        if let Some(epoll_to_add) = file.downcast_file::<EpollFileObject>() {
+        if let Some(epoll_to_add) = epoll_to_add {
             // We need to check for `MAX_NESTED_DEPTH - 1` because adding `epoll_to_add` to self
             // would result in a total depth of one more.
             epoll_to_add.check_eloop(epoll_file_handle, MAX_NESTED_DEPTH - 1)?;
@@ -231,12 +252,12 @@ impl EpollFileObject {
 
         let mut state = self.state.lock();
         let key = file.id.as_epoll_key().into();
-        match state.wait_objects.entry(key) {
+        let result = match state.wait_objects.entry(key) {
             Entry::Occupied(_) => error!(EEXIST),
             Entry::Vacant(entry) => {
                 let mut wait_object = WaitObject {
                     target: Arc::downgrade(file),
-                    events: epoll_event.events() | FdEvents::POLLHUP | FdEvents::POLLERR,
+                    events: events | FdEvents::POLLHUP | FdEvents::POLLERR,
                     data: epoll_event.data(),
                     wait_canceler: None,
                     active_wakeup_source: None,
@@ -246,12 +267,18 @@ impl EpollFileObject {
                         wait_canceler.cancel();
                     }
                     self.waitable_state.lock().trigger_list.retain(|item| item.key != key);
-                    return Err(err);
+                    Err(err)
+                } else {
+                    entry.insert(wait_object);
+                    Ok(())
                 }
-                entry.insert(wait_object);
-                Ok(())
             }
+        };
+        drop(state);
+        if result.is_ok() && events.contains(FdEvents::EPOLLEXCLUSIVE) {
+            track_stub!(TODO("https://fxbug.dev/594722848"), "EPOLLEXCLUSIVE");
         }
+        result
     }
 
     /// Modify the events we are looking for on a Filehandle.
@@ -261,12 +288,22 @@ impl EpollFileObject {
         file: &FileHandle,
         epoll_event: EpollEvent,
     ) -> Result<(), Errno> {
+        // Per `epoll_ctl(2)`: `EPOLLEXCLUSIVE` may only be specified in `EPOLL_CTL_ADD`, not
+        // `EPOLL_CTL_MOD`, and this check precedes looking up the target (`ENOENT`).
+        if epoll_event.events().contains(FdEvents::EPOLLEXCLUSIVE) {
+            return error!(EINVAL);
+        }
         let mut state = self.state.lock();
-        let key = file.id.as_epoll_key();
-        state.recheck_list.retain(|x| *x != key.into());
-        let Some(wait_object) = state.wait_objects.get_mut(&key.into()) else {
+        let state = &mut *state;
+        let key: ReadyItemKey = file.id.as_epoll_key().into();
+        let Some(wait_object) = state.wait_objects.get_mut(&key) else {
             return error!(ENOENT);
         };
+        // Per `epoll_ctl(2)`: an interest attached with `EPOLLEXCLUSIVE` cannot be modified.
+        if wait_object.events.contains(FdEvents::EPOLLEXCLUSIVE) {
+            return error!(EINVAL);
+        }
+        state.recheck_list.retain(|x| *x != key);
         if let Some(wait_canceler) = wait_object.wait_canceler.take() {
             wait_canceler.cancel();
         }
@@ -280,7 +317,7 @@ impl EpollFileObject {
         {
             wait_object.deactivate_wakeup_source(current_task);
         }
-        self.wait_on_file(current_task, key.into(), wait_object)
+        self.wait_on_file(current_task, key, wait_object)
     }
 
     /// Cancel an asynchronous wait on an object. Events triggered before
@@ -484,20 +521,35 @@ impl EpollFileObject {
             // so ignore the None case.
             let Some(wait) = state.wait_objects.get_mut(&pending_event.key) else { continue };
 
-            let reported_events = pending_event.events & wait.events;
-            result.push(EpollEvent::new(reported_events, wait.data));
+            let mut reported_events = pending_event.events & wait.events;
 
             // Files marked with `EPOLLONESHOT` should only notify
             // once and need to be rearmed manually with epoll_ctl_mod().
             if wait.events.contains(FdEvents::EPOLLONESHOT) {
+                result.push(EpollEvent::new(reported_events, wait.data));
                 continue;
             }
 
             self.wait_on_file_edge_triggered(current_task, pending_event.key, wait)?;
 
-            if !wait.events.contains(FdEvents::EPOLLET) {
+            if wait.events.contains(FdEvents::EPOLLET) {
+                // Re-query readiness after re-arming the edge-triggered wait so any edge that
+                // occurred between `process_triggered_events` (after the prior one-shot observer
+                // fired) and `wait_on_file_edge_triggered` above is included in `reported_events`
+                // instead of being lost.
+                if let Some(target) = wait.target() {
+                    // Target might be itself an epoll object. Because there is no loop,
+                    // this allow_subclass is safe.
+                    let _token = allow_subclass();
+                    if let Ok(current_events) = target.query_events(current_task) {
+                        reported_events |= current_events & wait.events;
+                    }
+                }
+            } else {
                 state.recheck_list.push(pending_event.key);
             }
+
+            result.push(EpollEvent::new(reported_events, wait.data));
 
             // TODO: is this really only supposed to happen for level-triggered events?
             if !wait.events.contains(FdEvents::EPOLLET) {
@@ -540,6 +592,10 @@ impl FileOps for EpollFileObject {
     fileops_impl_nonseekable!();
     fileops_impl_noop_sync!();
     fileops_impl_dataless!();
+
+    fn supports_epoll(&self) -> bool {
+        true
+    }
 
     fn wait_async(
         &self,
@@ -986,6 +1042,10 @@ mod tests {
         fileops_impl_nonseekable!();
         fileops_impl_noop_sync!();
         fileops_impl_dataless!();
+
+        fn supports_epoll(&self) -> bool {
+            true
+        }
 
         fn wait_async(
             &self,
@@ -1694,6 +1754,218 @@ mod tests {
                 .push_back(ReadyItem { key: dead_key, events: FdEvents::POLLIN });
             assert_eq!(epoll_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
             assert!(epoll_file.state.lock().processing_list.is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_epollet_does_not_lose_edge_between_query_and_rearm() {
+        struct WriteOnQueryFile {
+            inner: FileHandle,
+            peer: Arc<zx::Socket>,
+            armed: Arc<Mutex<bool>>,
+        }
+
+        impl FileOps for WriteOnQueryFile {
+            fileops_impl_nonseekable!();
+            fileops_impl_noop_sync!();
+            fileops_impl_dataless!();
+
+            fn supports_epoll(&self) -> bool {
+                true
+            }
+
+            fn wait_async(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+                waiter: &Waiter,
+                events: FdEvents,
+                handler: EventHandler,
+            ) -> Option<WaitCanceler> {
+                self.inner.wait_async(current_task, waiter, events, handler)
+            }
+
+            fn query_events(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+            ) -> Result<FdEvents, Errno> {
+                let mut armed = self.armed.lock();
+                if *armed {
+                    *armed = false;
+                    assert_eq!(self.peer.write(b"b").unwrap(), 1);
+                }
+                self.inner.query_events(current_task)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let (client, server) = zx::Socket::create_stream();
+            let server = Arc::new(server);
+            let socket_file = create_fuchsia_pipe(&current_task, client, OpenFlags::RDWR)
+                .expect("create_fuchsia_pipe");
+
+            let (hook_client, hook_server) = zx::Socket::create_stream();
+            let hook_inner = create_fuchsia_pipe(&current_task, hook_client, OpenFlags::RDWR)
+                .expect("create_fuchsia_pipe");
+            let hook_armed = Arc::new(Mutex::new(false));
+            let hook_file = anon_test_file(
+                &current_task,
+                Box::new(WriteOnQueryFile {
+                    inner: hook_inner,
+                    peer: Arc::clone(&server),
+                    armed: Arc::clone(&hook_armed),
+                }),
+                OpenFlags::RDWR,
+            );
+
+            let epoll_file_handle = EpollFileObject::new_file(&current_task);
+            let epoll_file = epoll_file_handle.downcast_file::<EpollFileObject>().unwrap();
+
+            const SOCKET_DATA: u64 = 1;
+            const HOOK_DATA: u64 = 2;
+
+            epoll_file
+                .add(
+                    &current_task,
+                    &socket_file,
+                    &epoll_file_handle,
+                    EpollEvent::new(
+                        FdEvents::POLLIN | FdEvents::POLLOUT | FdEvents::EPOLLET,
+                        SOCKET_DATA,
+                    ),
+                )
+                .unwrap();
+            epoll_file
+                .add(
+                    &current_task,
+                    &hook_file,
+                    &epoll_file_handle,
+                    EpollEvent::new(FdEvents::POLLIN | FdEvents::EPOLLET, HOOK_DATA),
+                )
+                .unwrap();
+
+            // Drain initial POLLOUT readiness and arm the one-shot edge-triggered observer.
+            let initial = epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].data(), SOCKET_DATA);
+            assert_eq!(initial[0].events(), FdEvents::POLLOUT);
+
+            // Trigger socket_file's one-shot ZX_WAIT_ASYNC_EDGE observer via a 0 -> 1 readable
+            // transition, then drain the socket back to empty before calling epoll_wait.
+            // Packet #1 (socket_file) is now queued in `epoll_file.waiter`'s Zircon port.
+            assert_eq!(server.write(b"a").unwrap(), 1);
+            let mut buf = VecOutputBuffer::new(1);
+            assert_eq!(socket_file.read(&current_task, &mut buf).unwrap(), 1);
+
+            // Queue Packet #2 (hook_file) behind Packet #1 in the same Zircon port so
+            // hook_file's query_events writes a fresh byte into `server` strictly AFTER
+            // socket_file's initial query (which sees only POLLOUT) and BEFORE socket_file's
+            // edge-triggered wait is re-armed.
+            *hook_armed.lock() = true;
+            assert_eq!(hook_server.write(b"x").unwrap(), 1);
+
+            let events = epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            let socket_event =
+                events.iter().find(|e| e.data() == SOCKET_DATA).expect("socket event");
+
+            // Either this wait reports POLLIN directly (re-queried after re-arming), or a
+            // follow-up wait must still report POLLIN; losing the edge leaves unread data
+            // stranded forever.
+            let saw_pollin = socket_event.events().contains(FdEvents::POLLIN)
+                || epoll_file
+                    .wait(&current_task, 10, zx::MonotonicInstant::ZERO)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.data() == SOCKET_DATA && e.events().contains(FdEvents::POLLIN));
+            assert!(
+                saw_pollin,
+                "EPOLLET lost readable edge that arrived between query_events and re-arm \
+                 (first wait events: {:?})",
+                socket_event.events()
+            );
+
+            // Drain the byte written during the query-to-rearm window and confirm that a
+            // subsequent wait reports no events for `socket_file`, verifying `EPOLLET` remains
+            // edge-triggered rather than re-checking on every wait.
+            let mut drain_buf = VecOutputBuffer::new(1);
+            assert_eq!(socket_file.read(&current_task, &mut drain_buf).unwrap(), 1);
+            let follow_up = epoll_file.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(
+                follow_up.iter().find(|e| e.data() == SOCKET_DATA).map(|e| e.events()),
+                None,
+                "expected no further EPOLLET events for socket_file after draining"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_epoll_exclusive_validation_and_modify_preserves_recheck() {
+        spawn_kernel_and_run(async |current_task| {
+            let epoll_handle = EpollFileObject::new_file(&current_task);
+            let epoll = epoll_handle.downcast_file::<EpollFileObject>().unwrap();
+            let event = new_eventfd(&current_task, 1, EventFdType::Counter, true);
+            let key: ReadyItemKey = event.id.as_epoll_key().into();
+
+            // `EPOLLEXCLUSIVE` rejects disallowed (`POLLRDHUP`) and unmapped bits (outside
+            // `FdEvents`) without inserting an entry.
+            for bad_bit in [FdEvents::POLLRDHUP.bits(), 1u32 << 20] {
+                let events = FdEvents::from_bits_retain(
+                    FdEvents::POLLIN.bits() | FdEvents::EPOLLEXCLUSIVE.bits() | bad_bit,
+                );
+                assert_eq!(
+                    epoll.add(&current_task, &event, &epoll_handle, EpollEvent::new(events, 1)),
+                    error!(EINVAL)
+                );
+            }
+            assert!(epoll.state.lock().wait_objects.is_empty());
+
+            // Modifying an exclusive interest fails with EINVAL and preserves `recheck_list` and
+            // level-triggered readiness.
+            epoll
+                .add(
+                    &current_task,
+                    &event,
+                    &epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN | FdEvents::EPOLLEXCLUSIVE, 10),
+                )
+                .unwrap();
+            let ready = epoll.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].events(), FdEvents::POLLIN);
+            assert!(epoll.state.lock().recheck_list.contains(&key));
+            assert_eq!(
+                epoll.modify(&current_task, &event, EpollEvent::new(FdEvents::POLLOUT, 20)),
+                error!(EINVAL)
+            );
+            assert!(epoll.state.lock().recheck_list.contains(&key));
+            let ready = epoll.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].data(), 10);
+
+            // Passing EPOLLEXCLUSIVE to modify() on a regular interest fails with EINVAL and
+            // preserves `recheck_list` and level-triggered readiness.
+            epoll.delete(&current_task, &event).unwrap();
+            epoll
+                .add(&current_task, &event, &epoll_handle, EpollEvent::new(FdEvents::POLLIN, 30))
+                .unwrap();
+            let ready = epoll.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(ready.len(), 1);
+            assert!(epoll.state.lock().recheck_list.contains(&key));
+            assert_eq!(
+                epoll.modify(
+                    &current_task,
+                    &event,
+                    EpollEvent::new(FdEvents::POLLIN | FdEvents::EPOLLEXCLUSIVE, 40),
+                ),
+                error!(EINVAL)
+            );
+            assert!(epoll.state.lock().recheck_list.contains(&key));
+            let ready = epoll.wait(&current_task, 10, zx::MonotonicInstant::ZERO).unwrap();
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].data(), 30);
         })
         .await;
     }

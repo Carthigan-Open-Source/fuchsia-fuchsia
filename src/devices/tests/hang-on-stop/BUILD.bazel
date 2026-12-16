@@ -6,6 +6,7 @@ load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode"
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -47,4 +48,11 @@ driver_component(
         ":hang_on_stop_bind",
         ":hang_on_stop_driver",
     ],
+)
+
+fx_package(
+    name = "hang_on_stop_package",
+    package_name = "hang-on-stop",
+    testonly = True,
+    components = [":component"],
 )

@@ -81,14 +81,16 @@ impl ObjectStore {
         let earliest_version = self.tree.get_earliest_version();
         let needs_flush = object_manager.needs_flush(self.store_object_id);
         // If we don't need to do anything for the stated flush purpose, do nothing.
-        if (reason == FlushReason::Journal(ForceMajor::False) && !needs_flush)
-            || (reason == FlushReason::Journal(ForceMajor::True)
-                && !needs_flush
-                && (flush_as_locked || self.tree.immutable_layer_count() <= 1))
-            || (reason == FlushReason::UpgradeVersion && earliest_version == LATEST_VERSION)
-            || (reason == FlushReason::EncryptedMutations
-                && self.store_info().unwrap().encrypted_mutations_object_id == INVALID_OBJECT_ID)
-        {
+        let should_skip = match reason {
+            FlushReason::Journal(_) if needs_flush => false,
+            FlushReason::Journal(_) if flush_as_locked => true,
+            FlushReason::Journal(_) => !self.needs_layer_write(reason),
+            FlushReason::UpgradeVersion => earliest_version == LATEST_VERSION,
+            FlushReason::EncryptedMutations => {
+                self.store_info().unwrap().encrypted_mutations_object_id == INVALID_OBJECT_ID
+            }
+        };
+        if should_skip {
             // Early exit, but still return the earliest version used by a struct in the
             // tree.
             return Ok(earliest_version);
@@ -99,34 +101,37 @@ impl ObjectStore {
             info!(store_id = self.store_object_id(); "OS: begin flush");
         }
 
-        if flush_as_locked {
+        let flushed = if flush_as_locked {
             self.flush_locked().await.with_context(|| {
                 format!("Failed to flush object store {}", self.store_object_id)
             })?;
+            true
         } else {
-            self.flush_unlocked(reason).await.with_context(|| {
-                format!("Failed to flush object store {}", self.store_object_id)
-            })?;
-        }
+            self.flush_unlocked(reason)
+                .await
+                .with_context(|| format!("Failed to flush object store {}", self.store_object_id))?
+        };
 
         if trace {
             info!(store_id = self.store_object_id(); "OS: end flush");
         }
-        if let Some(callback) = &*self.flush_callback.lock() {
-            callback(self);
-        }
+        if flushed {
+            if let Some(callback) = &*self.flush_callback.lock() {
+                callback(self);
+            }
 
-        // NOTE: `num_flushes` must only be incremented while the flush lock is held, as
-        // `ObjectStore::unlock` relies on this to detect concurrent flushes.
-        let mut counters = self.counters.lock();
-        counters.num_flushes += 1;
-        counters.last_flush_time = Some(std::time::SystemTime::now());
+            // NOTE: `num_flushes` must only be incremented while the flush lock is held, as
+            // `ObjectStore::unlock` relies on this to detect concurrent flushes.
+            let mut counters = self.counters.lock();
+            counters.num_flushes += 1;
+            counters.last_flush_time = Some(std::time::SystemTime::now());
+        }
         // Return the earliest version used by a struct in the tree
         Ok(self.tree.get_earliest_version())
     }
 
-    // Flushes an unlocked store. Returns the layer file sizes.
-    async fn flush_unlocked(&self, reason: FlushReason) -> Result<Vec<u64>, Error> {
+    // Flushes an unlocked store. Returns `true` if a new persistent layer was written.
+    async fn flush_unlocked(&self, reason: FlushReason) -> Result<bool, Error> {
         struct StoreInfoSnapshot<'a> {
             store: &'a ObjectStore,
             store_info: OnceLock<StoreInfo>,
@@ -166,7 +171,15 @@ impl ObjectStore {
             Mutation::BeginFlush,
             AssocObj::Borrowed(&store_info_snapshot),
         );
-        transaction.commit().await.context("Failed to commit BeginFlush transaction")?;
+        let remote_flush = if let Some(handler) = self.remote_store_hooks() {
+            match handler.begin_flush(self, reason, transaction).await? {
+                Some(sealed_seq) => Some((handler, sealed_seq)),
+                None => return Ok(false),
+            }
+        } else {
+            transaction.commit().await.context("Failed to commit BeginFlush transaction")?;
+            None
+        };
 
         let mut new_store_info = store_info_snapshot.store_info.into_inner().unwrap();
 
@@ -399,15 +412,21 @@ impl ObjectStore {
             .await
             .context("Failed to commit EndFlush transaction")?;
 
-        // Now close the layers and purge them.
-        for layer in old_layers {
-            let object_id = layer.handle().map(|h| h.object_id());
-            layer.close_layer().await;
-            if let Some(object_id) = object_id {
-                parent_store
-                    .tombstone_object(object_id, txn_options, None)
-                    .await
-                    .context("Failed to tombstone old layer")?;
+        if let Some((handler, sealed_seq)) = remote_flush {
+            // For remote volumes, the handler is responsible for purging old layers.
+            handler.end_flush(sealed_seq).await?;
+            handler.reap_old_layers(parent_store, old_layers, txn_options).await?;
+        } else {
+            // Now close the layers and purge them.
+            for layer in old_layers {
+                let object_id = layer.handle().map(|h| h.object_id());
+                layer.close_layer().await;
+                if let Some(object_id) = object_id {
+                    parent_store
+                        .tombstone_object(object_id, txn_options, None)
+                        .await
+                        .context("Failed to tombstone old layer")?;
+                }
             }
         }
 
@@ -418,7 +437,34 @@ impl ObjectStore {
                 .context("Failed to tombstone old encrypted mutations")?;
         }
 
-        Ok(layer_file_sizes)
+        Ok(true)
+    }
+
+    /// Returns `true` if flushing this unlocked store with `reason` requires writing a new
+    /// persistent layer (or encrypted mutations), based solely on journaled mutations and existing
+    /// store layers (ignoring pending remote transactions).
+    pub fn needs_layer_write(&self, reason: FlushReason) -> bool {
+        if self
+            .filesystem()
+            .ensure_local()
+            .object_manager()
+            .journal_checkpoint(self.store_object_id)
+            .is_some()
+        {
+            return true;
+        }
+        let immutable_layers = self.tree.immutable_layer_set();
+        if immutable_layers.layers.iter().any(|l| l.handle().is_none()) {
+            return true;
+        }
+        match reason {
+            FlushReason::Journal(ForceMajor::False) => false,
+            FlushReason::Journal(ForceMajor::True) => immutable_layers.layers.len() > 1,
+            FlushReason::UpgradeVersion => self.tree.get_earliest_version() < LATEST_VERSION,
+            FlushReason::EncryptedMutations => self
+                .store_info()
+                .is_some_and(|info| info.encrypted_mutations_object_id != INVALID_OBJECT_ID),
+        }
     }
 
     // Flushes a locked store.

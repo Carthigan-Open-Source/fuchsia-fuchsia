@@ -425,6 +425,11 @@ impl FileSystem {
         self.ops.fs_lockdep_type()
     }
 
+    /// Returns whether this filesystem assigns external node IDs, delegated from `FileSystemOps`.
+    pub fn uses_external_node_ids(&self) -> bool {
+        self.ops.uses_external_node_ids()
+    }
+
     /// The root directory entry of this file system.
     ///
     /// Panics if this file system does not have a root directory.
@@ -692,8 +697,16 @@ impl FileSystem {
         self.ops.name()
     }
 
+    pub fn format_unmounted_name(&self, local_name: &FsStr) -> Option<FsString> {
+        self.ops.format_unmounted_name(local_name)
+    }
+
     pub fn is_storage_backed(&self) -> bool {
         self.ops.is_storage_backed()
+    }
+
+    pub fn is_kernfs(&self) -> bool {
+        self.ops.is_kernfs()
     }
 
     /// Returns the filesystem-specific mount options for display in /proc/mounts and
@@ -905,6 +918,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
 
     fn name(&self) -> &'static FsStr;
 
+    /// Formats the path for an unmounted entry with a non-empty `local_name`, if this filesystem
+    /// uses a custom label rather than its `/`-prefixed filesystem-relative path.
+    fn format_unmounted_name(&self, _local_name: &FsStr) -> Option<FsString> {
+        None
+    }
+
     /// Returns whether this filesystem is backed by storage (such as `ext4`) as opposed to an
     /// in-memory or pseudo filesystem (such as `tmpfs` or `procfs`). Used to filter
     /// `starnix:syscalls:fs` syscall tracing.
@@ -942,6 +961,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Only return `true` for `CacheMode::Cached` filesystems with `DefaultDirEntryOps` whose
     /// directory contents cannot change out of band.
     fn can_cache_negative_dentries(&self) -> bool {
+        false
+    }
+
+    /// Returns whether this filesystem has Linux `kernfs` labeling semantics (e.g. `sysfs`),
+    /// invoking [`crate::security::kernfs_init_security`] when inserting child nodes.
+    fn is_kernfs(&self) -> bool {
         false
     }
 

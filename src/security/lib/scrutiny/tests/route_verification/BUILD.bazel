@@ -21,6 +21,10 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -73,6 +77,14 @@ fx_component(
     compiled_manifest = ":component_with_collection_manifest",
 )
 
+fx_package(
+    name = "subpackage",
+    package_name = "subpackage_for_scrutiny_testing",
+    components = [
+        ":component_with_broken_use",
+    ],
+)
+
 fuchsia_package(
     name = "package",
     package_name = "package_for_scrutiny_testing",
@@ -82,6 +94,9 @@ fuchsia_package(
         ":test_session",
     ],
     fuchsia_api_level = "HEAD",
+    subpackages = [
+        ":subpackage",
+    ],
 )
 
 fuchsia_board_configuration(

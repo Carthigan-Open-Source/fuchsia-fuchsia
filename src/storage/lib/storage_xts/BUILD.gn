@@ -40,10 +40,7 @@ rustc_library("storage_xts") {
   if (is_debug) {
     configs += []
   } else {
-    configs += [
-      "//build/config:optimize_speed",
-      "//build/config/lto:lto-if-compatible",
-    ]
+    configs += [ "//build/config:optimize_speed" ]
   }
   edition = "2024"
   visibility = [
@@ -75,10 +72,7 @@ rustc_test("storage_xts_test") {
   if (is_debug) {
     configs += []
   } else {
-    configs += [
-      "//build/config:optimize_speed",
-      "//build/config/lto:lto-if-compatible",
-    ]
+    configs += [ "//build/config:optimize_speed" ]
   }
   if (!is_debug) {
     configs -= [ "//build/config:default_optimize" ]

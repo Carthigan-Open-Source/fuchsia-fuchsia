@@ -10,7 +10,8 @@ import typing
 from importlib.resources import files
 
 try:
-    from agents import data
+    # `data` is only generated in GN (`data_package_name`), not in Bazel.
+    from agents import data  # pyrefly: ignore[missing-module-attribute]
 except ImportError:
     data = None
 

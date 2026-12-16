@@ -202,14 +202,8 @@ TEST_F(TrustedFlatlandFactoryTest, ToInternalConfig) {
     SCOPED_TRACE("skips_present_credits only");
     fuchsia_ui_composition::TrustedFlatlandConfig config;
     config.skips_present_credits() = true;
-    // During soft transition, absent `skips_on_next_frame_begin` defaults to
-    // `skips_present_credits`.
     expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
-                  FlatlandConfig{
-                      .skips_present_credits = true,
-                      .skips_on_next_frame_begin = true,
-                      .use_trusted_flatland_api = true,
-                  });
+                  FlatlandConfig{.skips_present_credits = true, .use_trusted_flatland_api = true});
   }
   {
     SCOPED_TRACE("skips_on_frame_presented only");
@@ -235,8 +229,7 @@ TEST_F(TrustedFlatlandFactoryTest, ToInternalConfig) {
                   FlatlandConfig{.use_flatland2 = true, .use_trusted_flatland_api = true});
   }
 
-  // Explicit `skips_on_next_frame_begin = false` overrides the soft-transition default when
-  // `skips_present_credits = true`.
+  // Explicit `skips_on_next_frame_begin = false` with `skips_present_credits = true`.
   {
     SCOPED_TRACE("skips_present_credits true with explicit skips_on_next_frame_begin false");
     fuchsia_ui_composition::TrustedFlatlandConfig config;

@@ -840,7 +840,8 @@ impl Decodable for StreamInformation {
         if from.len() < 2 {
             return Err(Error::InvalidMessage);
         }
-        let id = StreamEndpointId::from_msg(&from[0]);
+        // Reserved SEIDs (0x00 and 0x3F) are rejected.
+        let id = StreamEndpointId::try_from(from[0] >> 2)?;
         let in_use: bool = from[0] & 0x02 != 0;
         let media_type = MediaType::try_from(from[1] >> 4)?;
         let endpoint_type = EndpointType::try_from((from[1] >> 3) & 0x1)?;
@@ -960,5 +961,25 @@ mod test {
 
         assert_eq!(Some(&MediaCodecType::AUDIO_SBC), sbc_codec.codec_type());
         assert_eq!(None, transport.codec_type());
+    }
+
+    #[test]
+    fn stream_information_decode_seid_range() {
+        // Audio (0x0), Sink (0b1).
+        const MEDIA_AND_TYPE: u8 = 0x08;
+
+        for seid in [0x01, 0x3E] {
+            let info = StreamInformation::decode(&[seid << 2, MEDIA_AND_TYPE])
+                .expect("valid SEID should decode");
+            assert_eq!(&StreamEndpointId(seid), info.id());
+        }
+
+        // Reserved SEIDs.
+        for seid in [0x00, 0x3F] {
+            assert_matches!(
+                StreamInformation::decode(&[seid << 2, MEDIA_AND_TYPE]),
+                Err(Error::OutOfRange)
+            );
+        }
     }
 }

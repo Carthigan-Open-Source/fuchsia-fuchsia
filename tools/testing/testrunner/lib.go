@@ -820,8 +820,10 @@ func runTestOnce(
 	// timeout.
 	var timeout time.Duration
 	var err error
+	gotTestResult := false
 	select {
 	case res := <-ch:
+		gotTestResult = true
 		if res.result != nil {
 			res.result.IsMultipliedRun = !collectOutputsOnPass
 			result, err = t.ProcessResult(testCtx, test, outDir, res.result, res.err)
@@ -896,6 +898,9 @@ func runTestOnce(
 			logger.Errorf(ctx, "Failed to parse test cases: %s", err)
 		} else {
 			result.Cases = cases
+		}
+		if gotTestResult && isSubprocessTester {
+			subprocessTester.populateBareLifecycle(test, result)
 		}
 	} else {
 		// TODO(b/311443213): Some tests rely on testparser to add tags to test case results.

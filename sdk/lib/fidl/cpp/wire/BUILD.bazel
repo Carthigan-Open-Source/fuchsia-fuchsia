@@ -208,6 +208,7 @@ idk_cc_source_library(
         "//src/media/codec/examples/use_media_decoder:__pkg__",
         "//src/paravirtualization/lib/vsock:__pkg__",
         "//src/storage/blobfs:__pkg__",
+        "//src/storage/blobfs/test:__pkg__",
         "//src/storage/lib/ramdevice_client/cpp:__pkg__",
         "//src/storage/lib/vfs/cpp:__pkg__",
         "//src/sys/early_boot_instrumentation:__pkg__",

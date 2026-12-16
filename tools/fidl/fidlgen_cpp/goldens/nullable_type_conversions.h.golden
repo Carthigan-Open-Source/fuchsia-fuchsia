@@ -179,6 +179,51 @@ struct WireTypeForNaturalType<::test_nullable::StructWithNullableUnion> {
 };
 
 template <>
+struct WireNaturalConversionTraits<::test_nullable::wire::StructWithNullableBoundedString, ::test_nullable::StructWithNullableBoundedString> {
+  static ::test_nullable::StructWithNullableBoundedString ToNatural(::test_nullable::wire::StructWithNullableBoundedString src);
+  static ::test_nullable::wire::StructWithNullableBoundedString ToWire(fidl::AnyArena& arena, ::test_nullable::StructWithNullableBoundedString src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_nullable::wire::StructWithNullableBoundedString> {
+  using type = ::test_nullable::StructWithNullableBoundedString;
+};
+template <>
+struct WireTypeForNaturalType<::test_nullable::StructWithNullableBoundedString> {
+  using type = ::test_nullable::wire::StructWithNullableBoundedString;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_nullable::wire::StructWithNullableBoundedVector, ::test_nullable::StructWithNullableBoundedVector> {
+  static ::test_nullable::StructWithNullableBoundedVector ToNatural(::test_nullable::wire::StructWithNullableBoundedVector src);
+  static ::test_nullable::wire::StructWithNullableBoundedVector ToWire(fidl::AnyArena& arena, ::test_nullable::StructWithNullableBoundedVector src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_nullable::wire::StructWithNullableBoundedVector> {
+  using type = ::test_nullable::StructWithNullableBoundedVector;
+};
+template <>
+struct WireTypeForNaturalType<::test_nullable::StructWithNullableBoundedVector> {
+  using type = ::test_nullable::wire::StructWithNullableBoundedVector;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_nullable::wire::RecursiveNode, ::test_nullable::RecursiveNode> {
+  static ::test_nullable::RecursiveNode ToNatural(::test_nullable::wire::RecursiveNode src);
+  static ::test_nullable::wire::RecursiveNode ToWire(fidl::AnyArena& arena, ::test_nullable::RecursiveNode src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_nullable::wire::RecursiveNode> {
+  using type = ::test_nullable::RecursiveNode;
+};
+template <>
+struct WireTypeForNaturalType<::test_nullable::RecursiveNode> {
+  using type = ::test_nullable::wire::RecursiveNode;
+};
+
+template <>
 struct WireNaturalConversionTraits<::test_nullable::wire::SimpleUnion, ::test_nullable::SimpleUnion> {
   static ::test_nullable::SimpleUnion ToNatural(::test_nullable::wire::SimpleUnion src);
   static ::test_nullable::wire::SimpleUnion ToWire(fidl::AnyArena& arena, ::test_nullable::SimpleUnion src);
@@ -197,6 +242,27 @@ struct NaturalTypeForWireType<::test_nullable::wire::SimpleUnion> {
 template <>
 struct WireTypeForNaturalType<::test_nullable::SimpleUnion> {
   using type = ::test_nullable::wire::SimpleUnion;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_nullable::wire::RecursiveUnion, ::test_nullable::RecursiveUnion> {
+  static ::test_nullable::RecursiveUnion ToNatural(::test_nullable::wire::RecursiveUnion src);
+  static ::test_nullable::wire::RecursiveUnion ToWire(fidl::AnyArena& arena, ::test_nullable::RecursiveUnion src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>, std::unique_ptr<::test_nullable::RecursiveUnion>> {
+  static std::unique_ptr<::test_nullable::RecursiveUnion> ToNatural(::fidl::WireOptional<::test_nullable::wire::RecursiveUnion> src);
+  static ::fidl::WireOptional<::test_nullable::wire::RecursiveUnion> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_nullable::RecursiveUnion> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_nullable::wire::RecursiveUnion> {
+  using type = ::test_nullable::RecursiveUnion;
+};
+template <>
+struct WireTypeForNaturalType<::test_nullable::RecursiveUnion> {
+  using type = ::test_nullable::wire::RecursiveUnion;
 };
 
 #if __FIDL_SUPPORT_HANDLES

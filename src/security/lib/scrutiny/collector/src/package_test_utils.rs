@@ -20,6 +20,7 @@ pub struct MockPackageReader {
     pkg_urls: Option<Vec<PinnedAbsolutePackageUrl>>,
     update_pkg_def: Option<PartialPackageDefinition>,
     pkg_defs: HashMap<AbsolutePackageUrl, PackageDefinition>,
+    subpkg_defs: HashMap<Hash, PartialPackageDefinition>,
     deps: HashSet<PathBuf>,
 }
 
@@ -29,6 +30,7 @@ impl MockPackageReader {
             pkg_urls: None,
             update_pkg_def: None,
             pkg_defs: HashMap::new(),
+            subpkg_defs: HashMap::new(),
             deps: HashSet::new(),
         }
     }
@@ -58,6 +60,20 @@ impl MockPackageReader {
         }
     }
 
+    pub fn append_subpkg_def(
+        &mut self,
+        merkle: Hash,
+        pkg_def: PartialPackageDefinition,
+    ) -> AppendResult {
+        if let Some(existing) = self.subpkg_defs.get_mut(&merkle) {
+            *existing = pkg_def;
+            AppendResult::Merged
+        } else {
+            self.subpkg_defs.insert(merkle, pkg_def);
+            AppendResult::Appended
+        }
+    }
+
     pub fn append_dep(&mut self, path_buf: PathBuf) -> AppendResult {
         if self.deps.insert(path_buf) { AppendResult::Appended } else { AppendResult::Merged }
     }
@@ -78,6 +94,12 @@ impl PackageReader for MockPackageReader {
     ) -> Result<PackageDefinition> {
         self.pkg_defs.get(&pkg_url.clone().into()).map(|pkg_def| pkg_def.clone()).ok_or_else(|| {
             anyhow!("Mock package reader contains no package definition for {:?}", pkg_url)
+        })
+    }
+
+    fn read_subpackage_definition(&mut self, merkle: &Hash) -> Result<PartialPackageDefinition> {
+        self.subpkg_defs.get(merkle).cloned().ok_or_else(|| {
+            anyhow!("Mock package reader contains no subpackage definition for {}", merkle)
         })
     }
 
@@ -115,6 +137,7 @@ pub fn create_test_package_with_cms(
         contents: HashMap::new(),
         cms,
         cvfs: Default::default(),
+        subpackages: HashMap::new(),
     }
 }
 
@@ -134,6 +157,7 @@ pub fn create_test_package_with_contents(
         contents: contents,
         cms: HashMap::new(),
         cvfs: HashMap::new(),
+        subpackages: HashMap::new(),
     }
 }
 

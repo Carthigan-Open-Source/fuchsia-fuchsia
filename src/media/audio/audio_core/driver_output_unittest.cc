@@ -4,6 +4,7 @@
 
 #include "src/media/audio/audio_core/driver_output.h"
 
+#include <lib/fit/defer.h>
 #include <lib/fzl/vmo-mapper.h>
 #include <lib/stdcompat/span.h>
 #include <lib/syslog/cpp/macros.h>
@@ -13,6 +14,7 @@
 #include <gmock/gmock.h>
 
 #include "src/media/audio/audio_core/audio_device_manager.h"
+#include "src/media/audio/audio_core/idle_policy.h"
 #include "src/media/audio/audio_core/loudness_transform.h"
 #include "src/media/audio/audio_core/testing/fake_audio_driver.h"
 #include "src/media/audio/audio_core/testing/fake_audio_renderer.h"
@@ -36,7 +38,9 @@ class TestableDriverOutput : public DriverOutput {
   template <typename... Args>
   explicit TestableDriverOutput(Args&&... args) : DriverOutput(std::forward<Args>(args)...) {}
 
+  using DriverOutput::audible_countdown_pending;
   using DriverOutput::mix_domain;
+  using DriverOutput::ultrasonic_countdown_pending;
   using DriverOutput::WriteMixOutput;
 };
 
@@ -148,6 +152,34 @@ class DriverOutputTest : public testing::ThreadingModelFixture {
   }
   void ConfigureDriverForSampleFormats(fuchsia::hardware::audio::PcmSupportedFormats formats) {
     driver_->set_formats(std::move(formats));
+  }
+
+  // Builds a 16-bit 48 kHz format whose channels cover both the audible and ultrasonic ranges.
+  static fuchsia::hardware::audio::PcmSupportedFormats MakeAudibleAndUltrasonicFormats() {
+    fuchsia::hardware::audio::PcmSupportedFormats formats = {};
+    fuchsia::hardware::audio::ChannelSet channel_set = {};
+    std::vector<fuchsia::hardware::audio::ChannelAttributes> attributes(kRequestedDeviceChannels /
+                                                                        2);
+    for (auto& attr : attributes) {
+      attr.set_min_frequency(20);
+      attr.set_max_frequency(50000);
+    }
+    channel_set.set_attributes(std::move(attributes));
+    formats.mutable_channel_sets()->push_back(std::move(channel_set));
+    formats.mutable_sample_formats()->push_back(fuchsia::hardware::audio::SampleFormat::PCM_SIGNED);
+    formats.mutable_bytes_per_sample()->push_back(2);
+    formats.mutable_valid_bits_per_sample()->push_back(16);
+    formats.mutable_frame_rates()->push_back(48000);
+    return formats;
+  }
+
+  // Advertises one 16-bit 48 kHz format whose channels cover both the audible and ultrasonic
+  // ranges, then starts the output, so both idle countdowns are supported.
+  void StartOutputWithAudibleAndUltrasonicChannels() {
+    ConfigureDriverForSampleFormats(MakeAudibleAndUltrasonicFormats());
+
+    threading_model().FidlDomain().ScheduleTask(output()->Startup());
+    RunLoopUntilIdle();
   }
 
   testing::TestEffectsV1Module& test_effects() { return test_effects_; }
@@ -494,27 +526,134 @@ TEST_F(DriverOutputTest, UseBestAvailableSampleRateAndChannelization) {
 
 // Verify synchronization: EnableAudible() and EnableUltrasonic() on a shutting-down DriverOutput.
 TEST_F(DriverOutputTest, EnableAudibleAndUltrasonicAfterShutdown) {
-  fuchsia::hardware::audio::PcmSupportedFormats formats = {};
-  fuchsia::hardware::audio::ChannelSet channel_set = {};
-  std::vector<fuchsia::hardware::audio::ChannelAttributes> attributes(kRequestedDeviceChannels / 2);
-  for (auto& attr : attributes) {
-    attr.set_min_frequency(20);
-    attr.set_max_frequency(50000);
-  }
-  channel_set.set_attributes(std::move(attributes));
-  formats.mutable_channel_sets()->push_back(std::move(channel_set));
-  formats.mutable_sample_formats()->push_back(fuchsia::hardware::audio::SampleFormat::PCM_SIGNED);
-  formats.mutable_bytes_per_sample()->push_back(2);
-  formats.mutable_valid_bits_per_sample()->push_back(16);
-  formats.mutable_frame_rates()->push_back(48000);
-  ConfigureDriverForSampleFormats(std::move(formats));
-
-  threading_model().FidlDomain().ScheduleTask(output()->Startup());
-  RunLoopUntilIdle();
+  StartOutputWithAudibleAndUltrasonicChannels();
 
   threading_model().FidlDomain().ScheduleTask(output()->Shutdown());
   output()->EnableAudible();
   output()->EnableUltrasonic();
+  RunLoopUntilIdle();
+}
+
+// Verify that pending idle countdown tasks are cancelled during DriverOutput::Cleanup() so they
+// neither fire after shutdown nor race with mix-domain teardown in ~TaskBase().
+TEST_F(DriverOutputTest, ShutdownCancelsIdleCountdowns) {
+  StartOutputWithAudibleAndUltrasonicChannels();
+
+  EXPECT_EQ(ZX_OK, output()->StartCountdownToDisableAudible(zx::msec(10)));
+  EXPECT_EQ(ZX_OK, output()->StartCountdownToDisableUltrasonic(zx::msec(10)));
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(output()->audible_countdown_pending());
+  EXPECT_TRUE(output()->ultrasonic_countdown_pending());
+
+  threading_model().FidlDomain().ScheduleTask(output()->Shutdown());
+  EXPECT_EQ(ZX_ERR_BAD_STATE, output()->StartCountdownToDisableAudible(zx::msec(10)));
+  EXPECT_EQ(ZX_ERR_BAD_STATE, output()->StartCountdownToDisableUltrasonic(zx::msec(10)));
+  RunLoopUntilIdle();
+
+  EXPECT_FALSE(output()->audible_countdown_pending());
+  EXPECT_FALSE(output()->ultrasonic_countdown_pending());
+
+  // Advancing past the countdown deadline must not invoke expired handlers on the shut-down
+  // DriverOutput.
+  RunLoopFor(zx::msec(20));
+}
+
+// Verify that countdown scheduling lambdas queued on mix_domain() before Shutdown() do not re-arm
+// countdown tasks once Shutdown() has marked the device as shutting down.
+TEST_F(DriverOutputTest, QueuedIdleCountdownsDroppedOnShutdown) {
+  StartOutputWithAudibleAndUltrasonicChannels();
+
+  // Enqueue countdown scheduling onto mix_domain() without running the loop yet, then probe pending
+  // state before Shutdown()'s Cleanup() task runs to prove the queued lambdas themselves drop the
+  // countdowns once is_shutting_down() becomes true.
+  EXPECT_EQ(ZX_OK, output()->StartCountdownToDisableAudible(zx::msec(10)));
+  EXPECT_EQ(ZX_OK, output()->StartCountdownToDisableUltrasonic(zx::msec(10)));
+
+  bool probe_ran = false;
+  bool audible_pending_before_cleanup = true;
+  bool ultrasonic_pending_before_cleanup = true;
+  output()->mix_domain().PostTask([&] {
+    probe_ran = true;
+    audible_pending_before_cleanup = output()->audible_countdown_pending();
+    ultrasonic_pending_before_cleanup = output()->ultrasonic_countdown_pending();
+  });
+
+  threading_model().FidlDomain().ScheduleTask(output()->Shutdown());
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(probe_ran);
+  EXPECT_FALSE(audible_pending_before_cleanup);
+  EXPECT_FALSE(ultrasonic_pending_before_cleanup);
+  EXPECT_FALSE(output()->audible_countdown_pending());
+  EXPECT_FALSE(output()->ultrasonic_countdown_pending());
+  RunLoopFor(zx::msec(20));
+}
+
+// Verify that startup idle countdowns are armed synchronously inside OnDriverStartComplete() so an
+// EnableAudible()/EnableUltrasonic() posted when ActivateDevice() runs on the FIDL thread cancels
+// them rather than racing ahead of a deferred startup arm.
+TEST_F(DriverOutputTest, StartupArmsIdleCountdownsBeforeActivationRuns) {
+  const AudioPolicy::IdlePowerOptions saved_options = {
+      .idle_countdown_duration = IdlePolicy::idle_countdown_duration(),
+      .startup_idle_countdown_duration = IdlePolicy::startup_idle_countdown_duration(),
+      .use_all_ultrasonic_channels = IdlePolicy::use_all_ultrasonic_channels(),
+  };
+  auto restore_policy =
+      fit::defer([saved_options] { IdlePolicy{}.SetIdlePowerOptionsFromPolicy(saved_options); });
+  IdlePolicy{}.SetIdlePowerOptionsFromPolicy({
+      .idle_countdown_duration = zx::msec(10),
+      .startup_idle_countdown_duration = zx::msec(10),
+      .use_all_ultrasonic_channels = true,
+  });
+
+  struct ActivationProbeRegistry : public DeviceRegistry {
+    bool activated = false;
+    bool audible_pending_at_activation = false;
+    bool ultrasonic_pending_at_activation = false;
+
+    std::vector<fuchsia::media::AudioDeviceInfo> GetDeviceInfos() override { return {}; }
+    void AddDevice(const std::shared_ptr<AudioDevice>&) override {}
+    void ActivateDevice(const std::shared_ptr<AudioDevice>& device) override {
+      auto* test_output = static_cast<TestableDriverOutput*>(device.get());
+      activated = true;
+      audible_pending_at_activation = test_output->audible_countdown_pending();
+      ultrasonic_pending_at_activation = test_output->ultrasonic_countdown_pending();
+      EXPECT_EQ(ZX_OK, device->EnableAudible());
+      EXPECT_EQ(ZX_OK, device->EnableUltrasonic());
+    }
+    void RemoveDevice(const std::shared_ptr<AudioDevice>&) override {}
+    void OnPlugStateChanged(const std::shared_ptr<AudioDevice>&, bool, zx::time) override {}
+  };
+
+  zx::channel c1, c2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &c1, &c2));
+  auto local_driver = std::make_unique<testing::FakeAudioDriver>(
+      std::move(c1), threading_model().FidlDomain().dispatcher());
+  local_driver->Start();
+  auto local_rb = local_driver->CreateRingBuffer(RingBufferSizeBytes());
+  ASSERT_NE(local_rb.start(), nullptr);
+
+  local_driver->set_formats(MakeAudibleAndUltrasonicFormats());
+
+  ActivationProbeRegistry probe_registry;
+  fidl::InterfaceHandle<fuchsia::hardware::audio::StreamConfig> stream_config = {};
+  stream_config.set_channel(std::move(c2));
+  auto local_output = std::make_shared<TestableDriverOutput>(
+      "", context().process_config().device_config(),
+      context().process_config().mix_profile_config(), &threading_model(), &probe_registry,
+      std::move(stream_config), &context().link_matrix(), context().clock_factory(), nullptr);
+
+  threading_model().FidlDomain().ScheduleTask(local_output->Startup());
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(probe_registry.activated);
+  EXPECT_TRUE(probe_registry.audible_pending_at_activation);
+  EXPECT_TRUE(probe_registry.ultrasonic_pending_at_activation);
+  EXPECT_FALSE(local_output->audible_countdown_pending());
+  EXPECT_FALSE(local_output->ultrasonic_countdown_pending());
+
+  threading_model().FidlDomain().ScheduleTask(local_output->Shutdown());
   RunLoopUntilIdle();
 }
 

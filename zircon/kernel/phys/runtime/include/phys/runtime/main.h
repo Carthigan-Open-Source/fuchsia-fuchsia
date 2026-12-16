@@ -63,10 +63,12 @@ void ArchSetUpZbi(EarlyBootZbi zbi);
 // registered Symbolize object. If no Symbolize has yet been registered, then
 // it is assumed that we were in an early set-up context before we have had a
 // chance to construct one; in that case, "early-init" is returned.
-const char* ProgramName();
+//
+// This has C linkage so as to be callable from Rust.
+extern "C" const char* ProgramName();
 
-// Set up different subsystems for handling a panic. For example, all logs will go
-// through serial only.
+// Set up different subsystems for handling a panic (for example, routing all
+// logs through serial only) and print the standard kernel panic banner.
 extern "C" void CppPreparePanic();
 extern "C" [[noreturn]] void CppFinishPanic() PHYS_SINGLETHREAD;
 

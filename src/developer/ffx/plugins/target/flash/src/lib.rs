@@ -250,6 +250,26 @@ pub enum ProductBundleError {
     OemStageAndSkipUploadSet,
 
     #[exit_with_code(1)]
+    #[error(
+        "Both the SSH key and No Wipe flags were set. Keys staged in the bootloader do not \
+         survive the reboot to userspace fastboot; keys already on the device stay in use."
+    )]
+    SshKeyAndNoWipeSet,
+
+    #[exit_with_code(1)]
+    #[error(
+        "Both the OEM Stage and No Wipe flags were set. Staged files do not survive the reboot to \
+         userspace fastboot."
+    )]
+    OemStageAndNoWipeSet,
+
+    #[exit_with_code(1)]
+    #[error(
+        "--no-wipe is not supported with standalone flash manifests. Pass a product bundle instead."
+    )]
+    ManifestAndNoWipeSet,
+
+    #[exit_with_code(1)]
     #[error("Manifest path: {path} does not exist")]
     ManifestPathDoesNotExist { path: PathBuf },
 
@@ -322,6 +342,19 @@ async fn preprocess_flash_cmd(
 ) -> Result<FlashCommand, ProductBundleError> {
     let cmd: &mut FlashCommand = &mut i_cmd.clone();
 
+    // Reject flag conflicts before the product bundle download below.
+    if cmd.no_wipe {
+        if cmd.manifest.is_some() || cmd.manifest_path.is_some() {
+            return Err(ProductBundleError::ManifestAndNoWipeSet);
+        }
+        if !cmd.oem_stage.is_empty() {
+            return Err(ProductBundleError::OemStageAndNoWipeSet);
+        }
+        if cmd.authorized_keys.is_some() {
+            return Err(ProductBundleError::SshKeyAndNoWipeSet);
+        }
+    }
+
     if cmd.product_bundle.is_some()
         && cmd.product_bundle.clone().unwrap().starts_with("\"")
         && cmd.product_bundle.clone().unwrap().ends_with("\"")
@@ -390,53 +423,67 @@ async fn preprocess_flash_cmd(
         }
     }
 
-    match cmd.authorized_keys.as_ref() {
-        Some(ssh) => {
-            let ssh_file = match std::fs::canonicalize(ssh) {
-                Ok(path) => path,
-                Err(err) => {
-                    return Err(ProductBundleError::SshKeyNotFound {
-                        path: ssh.to_string(),
-                        error: err,
-                    });
-                }
-            };
-            if cmd.oem_stage.iter().any(|f| f.command() == SSH_OEM_COMMAND) {
-                return Err(ProductBundleError::SshKeyAndOemStageSet);
-            }
-            if cmd.skip_authorized_keys {
-                return Err(ProductBundleError::SshKeyAndSkipUploadSet);
-            }
-            cmd.authorized_keys = Some(
-                ssh_file
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|s| ProductBundleError::SshKeyPathInvalidUtf8 { path: s })?,
-            );
-        }
-        None => {
-            if !cmd.oem_stage.iter().any(|f| f.command() == SSH_OEM_COMMAND) {
-                if cmd.skip_authorized_keys {
-                    log::warn!("Skipping uploading authorized keys");
-                } else {
-                    let ssh_keys = SshKeyFiles::load(ctx).map_err(ProductBundleError::SshKey)?;
-                    ssh_keys.create_keys_if_needed(false).map_err(ProductBundleError::SshKey)?;
-                    if ssh_keys.authorized_keys.exists() {
-                        let k = ssh_keys.authorized_keys.display().to_string();
-                        log::debug!("No `--authorized-keys` flag, using {}", k);
-                        cmd.authorized_keys = Some(k);
-                    } else {
-                        // Since the key will be initialized, this should never happen.
-                        return Err(ProductBundleError::SshKeysNotCreated);
+    if cmd.no_wipe {
+        // Skip default SSH key auto-loading: keys in the preserved data volume stay valid, and
+        // keys staged in the bootloader do not survive rebooting to userspace fastboot.
+        let message =
+            "--no-wipe: SSH keys are not uploaded. The keys already on the device stay in use."
+                .to_string();
+        writer
+            .machine_or(&FlashMessage::Preflight { message: message.clone() }, message)
+            .map_err(ProductBundleError::Writer)?;
+    } else {
+        match cmd.authorized_keys.as_ref() {
+            Some(ssh) => {
+                let ssh_file = match std::fs::canonicalize(ssh) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Err(ProductBundleError::SshKeyNotFound {
+                            path: ssh.to_string(),
+                            error: err,
+                        });
                     }
+                };
+                if cmd.oem_stage.iter().any(|f| f.command() == SSH_OEM_COMMAND) {
+                    return Err(ProductBundleError::SshKeyAndOemStageSet);
                 }
-            } else if cmd.skip_authorized_keys {
-                // We have both skip authorized-keys and the OEM command including
-                // the authorized keys... this is a problem.
-                return Err(ProductBundleError::OemStageAndSkipUploadSet);
+                if cmd.skip_authorized_keys {
+                    return Err(ProductBundleError::SshKeyAndSkipUploadSet);
+                }
+                cmd.authorized_keys = Some(
+                    ssh_file
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|s| ProductBundleError::SshKeyPathInvalidUtf8 { path: s })?,
+                );
+            }
+            None => {
+                if !cmd.oem_stage.iter().any(|f| f.command() == SSH_OEM_COMMAND) {
+                    if cmd.skip_authorized_keys {
+                        log::warn!("Skipping uploading authorized keys");
+                    } else {
+                        let ssh_keys =
+                            SshKeyFiles::load(ctx).map_err(ProductBundleError::SshKey)?;
+                        ssh_keys
+                            .create_keys_if_needed(false)
+                            .map_err(ProductBundleError::SshKey)?;
+                        if ssh_keys.authorized_keys.exists() {
+                            let k = ssh_keys.authorized_keys.display().to_string();
+                            log::debug!("No `--authorized-keys` flag, using {}", k);
+                            cmd.authorized_keys = Some(k);
+                        } else {
+                            // Since the key will be initialized, this should never happen.
+                            return Err(ProductBundleError::SshKeysNotCreated);
+                        }
+                    }
+                } else if cmd.skip_authorized_keys {
+                    // We have both skip authorized-keys and the OEM command including
+                    // the authorized keys... this is a problem.
+                    return Err(ProductBundleError::OemStageAndSkipUploadSet);
+                }
             }
         }
-    };
+    }
 
     if cmd.manifest_path.is_some() {
         if !std::path::Path::exists(cmd.manifest_path.clone().unwrap().as_path()) {
@@ -1221,6 +1268,146 @@ mod test {
         )
         .await;
         assert!(matches!(res, Err(ProductBundleError::OemStageAndSkipUploadSet)));
+    }
+
+    #[fuchsia::test]
+    async fn test_authorized_keys_and_no_wipe_throws_error() {
+        let (builder, _tmp_ssh_priv, _tmp_ssh_pub) = setup_ssh_paths(ffx_config::test_env());
+        let env = builder.build().expect("Failed to initialize test env");
+        let buffers = TestBuffers::default();
+        let mut writer =
+            VerifiedMachineWriter::<FlashMessage>::new_test(Some(Format::Json), &buffers);
+
+        let res = preprocess_flash_cmd(
+            &env.context,
+            &mut writer,
+            &FlashCommand {
+                product_bundle: Some("foo".to_string()),
+                authorized_keys: Some("some_ssh_key".to_string()),
+                no_wipe: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(ProductBundleError::SshKeyAndNoWipeSet)));
+    }
+
+    #[fuchsia::test]
+    async fn test_oem_stage_and_no_wipe_throws_error() {
+        let (builder, _tmp_ssh_priv, _tmp_ssh_pub) = setup_ssh_paths(ffx_config::test_env());
+        let env = builder.build().expect("Failed to initialize test env");
+        let buffers = TestBuffers::default();
+        let mut writer =
+            VerifiedMachineWriter::<FlashMessage>::new_test(Some(Format::Json), &buffers);
+
+        let res = preprocess_flash_cmd(
+            &env.context,
+            &mut writer,
+            &FlashCommand {
+                product_bundle: Some("foo".to_string()),
+                oem_stage: vec![OemFile::new("oem-cmd".to_string(), "some_path".to_string())],
+                no_wipe: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(ProductBundleError::OemStageAndNoWipeSet)));
+    }
+
+    #[fuchsia::test]
+    async fn test_manifest_and_no_wipe_throws_error() {
+        let (builder, _tmp_ssh_priv, _tmp_ssh_pub) = setup_ssh_paths(ffx_config::test_env());
+        let env = builder.build().expect("Failed to initialize test env");
+        let tmp_file = NamedTempFile::new().expect("tmp access failed");
+
+        for cmd in [
+            FlashCommand {
+                manifest: Some(tmp_file.path().to_path_buf()),
+                no_wipe: true,
+                ..Default::default()
+            },
+            FlashCommand {
+                manifest_path: Some(tmp_file.path().to_path_buf()),
+                no_wipe: true,
+                ..Default::default()
+            },
+        ] {
+            let buffers = TestBuffers::default();
+            let mut writer =
+                VerifiedMachineWriter::<FlashMessage>::new_test(Some(Format::Json), &buffers);
+            let res = preprocess_flash_cmd(&env.context, &mut writer, &cmd).await;
+            assert!(matches!(res, Err(ProductBundleError::ManifestAndNoWipeSet)));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_no_wipe_skips_default_ssh_keys_and_emits_notice() {
+        let (builder, _tmp_ssh_priv, _tmp_ssh_pub) = setup_ssh_paths(ffx_config::test_env());
+        let env = builder.build().expect("Failed to initialize test env");
+        let expected_notice =
+            "--no-wipe: SSH keys are not uploaded. The keys already on the device stay in use.";
+
+        let buffers = TestBuffers::default();
+        let mut writer =
+            VerifiedMachineWriter::<FlashMessage>::new_test(Some(Format::Json), &buffers);
+        let cmd = preprocess_flash_cmd(
+            &env.context,
+            &mut writer,
+            &FlashCommand {
+                product_bundle: Some("foo".to_string()),
+                no_wipe: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("preprocess --no-wipe json");
+        assert_eq!(cmd.authorized_keys, None);
+        let msg: serde_json::Value =
+            serde_json::from_str(&buffers.into_stdout_str()).expect("valid json");
+        assert_eq!(
+            msg,
+            serde_json::to_value(FlashMessage::Preflight { message: expected_notice.to_string() })
+                .unwrap()
+        );
+
+        let buffers = TestBuffers::default();
+        let mut writer = VerifiedMachineWriter::<FlashMessage>::new_test(None, &buffers);
+        let cmd = preprocess_flash_cmd(
+            &env.context,
+            &mut writer,
+            &FlashCommand {
+                product_bundle: Some("foo".to_string()),
+                skip_authorized_keys: true,
+                no_wipe: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("preprocess --no-wipe text");
+        assert_eq!(cmd.authorized_keys, None);
+        assert_eq!(buffers.into_stdout_str().trim(), expected_notice);
+    }
+
+    #[fuchsia::test]
+    async fn test_no_wipe_conflicts_fail_before_gcs_download() {
+        let (builder, _tmp_ssh_priv, _tmp_ssh_pub) = setup_ssh_paths(ffx_config::test_env());
+        let env = builder.build().expect("Failed to initialize test env");
+        let buffers = TestBuffers::default();
+        let mut writer =
+            VerifiedMachineWriter::<FlashMessage>::new_test(Some(Format::Json), &buffers);
+
+        let res = preprocess_flash_cmd(
+            &env.context,
+            &mut writer,
+            &FlashCommand {
+                product_bundle: Some("gs:///filename".to_string()),
+                authorized_keys: Some("some_ssh_key".to_string()),
+                no_wipe: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(ProductBundleError::SshKeyAndNoWipeSet)));
     }
 
     // Refreshes the progress indicator and returns whether it contains required

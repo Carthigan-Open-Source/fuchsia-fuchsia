@@ -8,7 +8,6 @@ group("pci") {
     "//src/connectivity/ethernet/drivers/virtio:virtio_netdevice",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:fuchsia_driver",
     "//src/devices/block/drivers/ahci",
-    "//src/devices/block/drivers/nvme",
     "//src/devices/block/drivers/pci-sdhci",
     "//src/devices/block/drivers/ufs:ufs-pci-package",
     "//src/devices/block/drivers/virtio:virtio_block",

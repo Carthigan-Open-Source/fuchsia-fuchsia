@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -49,4 +50,11 @@ fx_component(
     name = "component",
     compiled_manifest = ":component-manifest",
     deps = [":bin_packaged_bin"],
+)
+
+# TODO(https://fxbug.dev/564213227): Migrate fuchsia_package("speedtest") once
+# //bundles/tools and //src/developer/ffx/tests/e2e/python move to Bazel.
+fx_package(
+    name = "speedtest",
+    components = [":component"],
 )

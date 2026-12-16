@@ -102,6 +102,62 @@ class MyFlexibleEnumWithCustomUnknown(enum.IntFlag):
         return cls(0)
 
 
+class MyFlexibleInt16Enum(enum.IntFlag):
+    NEG = -100
+    ZERO = 0
+    POS = 100
+
+    @property
+    def name(self) -> str:
+        name = super().name
+        return name if name is not None else f"UNKNOWN_{int(self)}"
+
+    __fidl_kind__ = "enum"
+    __fidl_type__ = "MyFlexibleInt16Enum"
+    __fidl_raw_type__ = "test.enum/MyFlexibleInt16Enum"
+    __strict__ = False
+    __fidl_inline_size__ = 2
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_int16(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_int16(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(0)
+
+
+class MyFlexibleUint16Enum(enum.IntFlag):
+    LOW = 1
+    HIGH = 4096
+    EMPTY__ = 0
+
+    @property
+    def name(self) -> str:
+        name = super().name
+        return name if name is not None else f"UNKNOWN_{int(self)}"
+
+    __fidl_kind__ = "enum"
+    __fidl_type__ = "MyFlexibleUint16Enum"
+    __fidl_raw_type__ = "test.enum/MyFlexibleUint16Enum"
+    __strict__ = False
+    __fidl_inline_size__ = 2
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_uint16(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_uint16(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(0)
+
+
 class MyStrictEnum(enum.IntEnum):
     FOO = 1
     BAR = 2
@@ -119,6 +175,97 @@ class MyStrictEnum(enum.IntEnum):
     @classmethod
     def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
         return cls(dec.read_uint32(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(0)
+
+
+class MyStrictInt64Enum(enum.IntEnum):
+    MIN_VAL = -1000000000000
+    MAX_VAL = 1000000000000
+    EMPTY__ = 0
+
+    __fidl_kind__ = "enum"
+    __fidl_type__ = "MyStrictInt64Enum"
+    __fidl_raw_type__ = "test.enum/MyStrictInt64Enum"
+    __strict__ = True
+    __fidl_inline_size__ = 8
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_int64(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_int64(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(0)
+
+
+class MyStrictInt8Enum(enum.IntEnum):
+    NEG = -1
+    POS = 1
+    EMPTY__ = 0
+
+    __fidl_kind__ = "enum"
+    __fidl_type__ = "MyStrictInt8Enum"
+    __fidl_raw_type__ = "test.enum/MyStrictInt8Enum"
+    __strict__ = True
+    __fidl_inline_size__ = 1
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_int8(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_int8(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(0)
+
+
+class MyStrictUint64Enum(enum.IntEnum):
+    SMALL = 1
+    LARGE = 9223372036854775808
+    EMPTY__ = 0
+
+    __fidl_kind__ = "enum"
+    __fidl_type__ = "MyStrictUint64Enum"
+    __fidl_raw_type__ = "test.enum/MyStrictUint64Enum"
+    __strict__ = True
+    __fidl_inline_size__ = 8
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_uint64(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_uint64(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(0)
+
+
+class MyStrictUint8Enum(enum.IntEnum):
+    ZERO = 0
+    MAX_VAL = 255
+
+    __fidl_kind__ = "enum"
+    __fidl_type__ = "MyStrictUint8Enum"
+    __fidl_raw_type__ = "test.enum/MyStrictUint8Enum"
+    __strict__ = True
+    __fidl_inline_size__ = 1
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_uint8(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_uint8(off))
 
     @classmethod
     def make_default(cls) -> typing.Self:

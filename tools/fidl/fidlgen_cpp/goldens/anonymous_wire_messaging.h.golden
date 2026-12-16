@@ -47,6 +47,14 @@ struct ::fidl::internal::WireMethodTypes<::test_anonymous::SomeProtocol::SomeMet
 };
 
 template <>
+struct ::fidl::internal::WireMethodTypes<::test_anonymous::SomeProtocol::DeeplyNested> {
+  static constexpr bool HasRequestPayload = true;
+  using Request = ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest;
+
+  using Completer = fidl::Completer<>;
+};
+
+template <>
 struct ::fidl::internal::WireServerDispatcher<::test_anonymous::SomeProtocol> final {
   WireServerDispatcher() = delete;
   static ::fidl::DispatchResult TryDispatch(::fidl::WireServer<::test_anonymous::SomeProtocol>* impl, ::fidl::IncomingHeaderAndMessage& msg,
@@ -120,6 +128,26 @@ struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRespons
   static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };
 
+template <>
+struct ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest body;
+  explicit TransactionalRequest(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest);
+
+  TransactionalRequest();
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
 namespace fidl {
 
 template <>
@@ -169,6 +197,23 @@ struct TypeTraits<::fidl::WireResponse<::test_anonymous::SomeProtocol::SomeMetho
   static constexpr bool kHasPointer = true;
   static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
       ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 6;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(16 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 64;
+  static constexpr bool kHasFlexibleEnvelope = true;
+  static constexpr bool kHasPointer = true;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kRequest;
 };
 }  // namespace fidl
 
@@ -249,6 +294,37 @@ class [[nodiscard]] ::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::So
 };
 
 template <>
+class [[nodiscard]] ::fidl::WireResult<::test_anonymous::SomeProtocol::DeeplyNested> final : public ::fidl::BaseWireResult<::test_anonymous::SomeProtocol::DeeplyNested> {
+ public:
+  WireResult(
+      ::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol> client,
+      ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>* request);
+
+  explicit WireResult(const ::fidl::Status& result);
+  WireResult(WireResult&&) = delete;
+  WireResult(const WireResult&) = delete;
+  WireResult& operator=(WireResult&&) = delete;
+  WireResult& operator=(const WireResult&) = delete;
+  ~WireResult() = default;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::DeeplyNested> final : public ::fidl::BaseWireResult<::test_anonymous::SomeProtocol::DeeplyNested> {
+ public:
+  explicit WireUnownedResult(::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>* request);
+  explicit WireUnownedResult(
+      ::fit::result<::fidl::Error>&& decoded,
+      ::fidl::internal::MessageStorageViewBase* storage_view);
+
+  explicit WireUnownedResult(const ::fidl::Status& result);
+  WireUnownedResult(WireUnownedResult&&) = default;
+  WireUnownedResult(const WireUnownedResult&) = delete;
+  WireUnownedResult& operator=(WireUnownedResult&&) = default;
+  WireUnownedResult& operator=(const WireUnownedResult&) = delete;
+  ~WireUnownedResult() = default;
+};
+
+template <>
 class ::fidl::internal::WireEventHandlerInterface<::test_anonymous::SomeProtocol> : public ::fidl::internal::BaseEventHandlerInterface {
  public:
   WireEventHandlerInterface() = default;
@@ -293,6 +369,13 @@ class ::fidl::internal::WireSyncClientImpl<::test_anonymous::SomeProtocol> final
   ::fidl::WireResult<::test_anonymous::SomeProtocol::SomeMethod>
   SomeMethod(::test_anonymous::wire::UnionMember union_member, ::test_anonymous::wire::TableMember table_member);
   // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+  // Allocates 112 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+  ::fidl::OneWayStatus
+  DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest);
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 };
 
 template <>
@@ -304,6 +387,13 @@ class ::fidl::internal::WireSyncBufferClientImpl<::test_anonymous::SomeProtocol>
   ::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::SomeMethod>
   SomeMethod(::test_anonymous::wire::UnionMember union_member, ::test_anonymous::wire::TableMember table_member);
   // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+  // Caller provides the backing storage for FIDL message via an argument to `.buffer()`.
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+  ::fidl::OneWayStatus
+  DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest);
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 };
 
 template <>
@@ -361,6 +451,13 @@ class ::fidl::WireServer<::test_anonymous::SomeProtocol> : public ::fidl::intern
       ::test_anonymous::wire::SomeProtocolSomeMethodRequest* request,
       SomeMethodCompleter::Sync& completer) = 0;
 
+  using DeeplyNestedCompleter = ::fidl::internal::WireCompleter<::test_anonymous::SomeProtocol::DeeplyNested>;
+  using DeeplyNestedRequestView = ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest*;
+
+  virtual void DeeplyNested(
+      ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest* request,
+      DeeplyNestedCompleter::Sync& completer) = 0;
+
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.
   //
@@ -380,6 +477,12 @@ template <>
 class ::fidl::internal::WireWeakOnewayClientImpl<::test_anonymous::SomeProtocol> : public ::fidl::internal::ClientImplBase {
  public:
   using ClientImplBase::ClientImplBase;
+
+  // Allocates 112 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+  ::fidl::OneWayStatus DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest);
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 };
 
 template <>
@@ -397,6 +500,12 @@ template <>
 class ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_anonymous::SomeProtocol> : public ::fidl::internal::BufferClientImplBase {
  public:
   using BufferClientImplBase::BufferClientImplBase;
+
+  // Caller provides the backing storage for FIDL message.
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+  ::fidl::OneWayStatus DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest);
+  // api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 };
 
 template <>

@@ -337,7 +337,10 @@ fx_component_manifest(
 
 exports_files(
     ["meta/client.shard.cml"],
-    visibility = ["//sdk/lib/fdio/tests:__pkg__"],
+    visibility = [
+        "//sdk/lib/fdio/tests:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
 )
 
 expect_includes(
@@ -347,9 +350,22 @@ expect_includes(
         "//examples/drivers/driver_test_realm/non_hermetic/cpp:__pkg__",
         "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
         "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:__pkg__",
+        "//sdk/lib/driver_test_realm/platform:__pkg__",
+        "//sdk/lib/driver_test_realm/simple:__pkg__",
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/ddk-fallback-test-v2:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
         "//src/devices/tests/runtime-composite-test:__pkg__",
     ],
+)
+
+# GN defines group("static") above the bazel2gn sentinel bundling `:client_includes`
+# with `:driver_test_realm` components. In Bazel, packages embed those components
+# explicitly via `driver_test_realm_deps.bzl`, so this alias forwards `:client_includes`.
+# @bazel2gn:skip
+alias(
+    name = "static",
+    testonly = True,
+    actual = ":client_includes",
+    visibility = ["//src/devices/tests/nonbindable:__pkg__"],
 )

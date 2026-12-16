@@ -4,6 +4,7 @@
 
 #include <lib/fidl/internal.h>
 
+static const struct FidlCodedHandle Handlecounter2147483648notnullableTable;
 static const struct FidlCodedHandle Handlehandle2147483648notnullableTable;
 static const struct FidlCodedHandle Handlebti2147483648notnullableTable;
 static const struct FidlCodedHandle Handlechannel2147483648notnullableTable;
@@ -34,9 +35,32 @@ static const struct FidlCodedHandle Handlevcpu2147483648notnullableTable;
 static const struct FidlCodedHandle Handlevmar2147483648notnullableTable;
 static const struct FidlCodedHandle Handlevmo2147483648notnullableTable;
 static const struct FidlCodedHandle Handlevmo5notnullableTable;
+static const struct FidlCodedHandle Handlesocket49167notnullableTable;
+static const struct FidlCodedHandle Handlevmo32nullableTable;
 static const struct FidlCodedHandle Handlevmo1notnullableTable;
 static const struct FidlCodedHandle Protocol25test_handles_SomeProtocolnotnullableTable;
 static const struct FidlCodedHandle Request0notnullableTable;
+
+static const struct FidlStructElement Fields26test_handles_CounterHandle[] = {
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_Resource,
+            },
+            .offset_v2 = 0,
+            .field_type = (const fidl_type_t*)&Handlecounter2147483648notnullableTable,
+        },
+    },
+};
+const struct FidlCodedStruct test_handles_CounterHandleTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.handles/CounterHandle",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 4,
+    .elements = Fields26test_handles_CounterHandle,
+    .element_count = 1,
+};
 
 static const struct FidlStructElement Fields20test_handles_Handles[] = {
     {
@@ -346,7 +370,7 @@ static const struct FidlStructElement Fields20test_handles_Handles[] = {
                 .is_resource = kFidlIsResource_Resource,
             },
             .offset_v2 = 120,
-            .field_type = (const fidl_type_t*)&Handlehandle2147483648notnullableTable,
+            .field_type = (const fidl_type_t*)&Handlesocket49167notnullableTable,
         },
     },
     {
@@ -356,7 +380,7 @@ static const struct FidlStructElement Fields20test_handles_Handles[] = {
                 .is_resource = kFidlIsResource_Resource,
             },
             .offset_v2 = 124,
-            .field_type = (const fidl_type_t*)&Handlevmo2147483648notnullableTable,
+            .field_type = (const fidl_type_t*)&Handlevmo32nullableTable,
         },
     },
     {
@@ -366,7 +390,7 @@ static const struct FidlStructElement Fields20test_handles_Handles[] = {
                 .is_resource = kFidlIsResource_Resource,
             },
             .offset_v2 = 128,
-            .field_type = (const fidl_type_t*)&Handlevmo1notnullableTable,
+            .field_type = (const fidl_type_t*)&Handlehandle2147483648notnullableTable,
         },
     },
     {
@@ -376,7 +400,7 @@ static const struct FidlStructElement Fields20test_handles_Handles[] = {
                 .is_resource = kFidlIsResource_Resource,
             },
             .offset_v2 = 132,
-            .field_type = (const fidl_type_t*)&Protocol25test_handles_SomeProtocolnotnullableTable,
+            .field_type = (const fidl_type_t*)&Handlevmo2147483648notnullableTable,
         },
     },
     {
@@ -386,6 +410,26 @@ static const struct FidlStructElement Fields20test_handles_Handles[] = {
                 .is_resource = kFidlIsResource_Resource,
             },
             .offset_v2 = 136,
+            .field_type = (const fidl_type_t*)&Handlevmo1notnullableTable,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_Resource,
+            },
+            .offset_v2 = 140,
+            .field_type = (const fidl_type_t*)&Protocol25test_handles_SomeProtocolnotnullableTable,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_Resource,
+            },
+            .offset_v2 = 144,
             .field_type = (const fidl_type_t*)&Request0notnullableTable,
         },
     },
@@ -394,9 +438,16 @@ const struct FidlCodedStruct test_handles_HandlesTable = {
     .tag = kFidlTypeStruct,
     .name = "test.handles/Handles",
     .is_empty = kFidlEmpty_IsNotEmpty,
-    .size_v2 = 140,
+    .size_v2 = 148,
     .elements = Fields20test_handles_Handles,
-    .element_count = 35,
+    .element_count = 37,
+};
+
+static const struct FidlCodedHandle Handlecounter2147483648notnullableTable = {
+    .tag = kFidlTypeHandle,
+    .handle_subtype = ZX_OBJ_TYPE_COUNTER,
+    .handle_rights = 0x80000000,
+    .nullable = kFidlNullability_Nonnullable,
 };
 
 static const struct FidlCodedHandle Handlehandle2147483648notnullableTable = {
@@ -607,6 +658,20 @@ static const struct FidlCodedHandle Handlevmo5notnullableTable = {
     .handle_subtype = ZX_OBJ_TYPE_VMO,
     .handle_rights = 0x5,
     .nullable = kFidlNullability_Nonnullable,
+};
+
+static const struct FidlCodedHandle Handlesocket49167notnullableTable = {
+    .tag = kFidlTypeHandle,
+    .handle_subtype = ZX_OBJ_TYPE_SOCKET,
+    .handle_rights = 0xc00f,
+    .nullable = kFidlNullability_Nonnullable,
+};
+
+static const struct FidlCodedHandle Handlevmo32nullableTable = {
+    .tag = kFidlTypeHandle,
+    .handle_subtype = ZX_OBJ_TYPE_VMO,
+    .handle_rights = 0x20,
+    .nullable = kFidlNullability_Nullable,
 };
 
 static const struct FidlCodedHandle Handlevmo1notnullableTable = {

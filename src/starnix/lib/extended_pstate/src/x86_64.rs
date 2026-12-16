@@ -129,6 +129,19 @@ pub enum Strategy {
     // LINT.ThenChange(x86_64_asm.S:strategy_discriminants)
 }
 
+// Ensure ABI compatibility with x87 clean-state checks in `trampoline_x64.S`.
+// LINT.IfChange(trampoline_x64_offsets)
+const_assert_eq!(std::mem::offset_of!(State, buffer), 0);
+const_assert_eq!(std::mem::offset_of!(XSaveArea, fxsave_area), 0);
+const_assert_eq!(std::mem::offset_of!(FXSaveArea, x86_legacy_save_area), 0);
+const_assert_eq!(std::mem::offset_of!(X86LegacySaveArea, fcw), 0);
+const_assert_eq!(std::mem::offset_of!(X86LegacySaveArea, fsw), 2);
+const_assert_eq!(std::mem::offset_of!(X86LegacySaveArea, ftw), 4);
+const_assert_eq!(std::mem::offset_of!(XSaveArea, xsave_header), 512);
+const_assert_eq!(std::mem::offset_of!(State, strategy), 832);
+const_assert_eq!(Strategy::FXSave as u32, 2);
+// LINT.ThenChange(//src/starnix/kernel/syscall_loop/src/trampoline_x64.S:trampoline_x64_offsets)
+
 pub static PREFERRED_STRATEGY: LazyLock<Strategy> = LazyLock::new(|| {
     if is_x86_feature_detected!("xsaveopt") {
         Strategy::XSaveOpt

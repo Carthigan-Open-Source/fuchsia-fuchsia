@@ -60,6 +60,27 @@ class FlexibleBits(enum.IntFlag):
         return cls(value=0)
 
 
+class FlexibleUint8Bits(enum.IntFlag):
+    FIRST = 1
+    LAST = 128
+    __fidl_kind__ = "bits"
+    __fidl_type__ = "FlexibleUint8Bits"
+    __fidl_raw_type__ = "test.bits/FlexibleUint8Bits"
+    __strict__ = False
+    __fidl_inline_size__ = 1
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_uint8(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_uint8(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(value=0)
+
+
 class MyBits(enum.IntFlag):
     MY_FIRST_BIT = 1
     MY_OTHER_BIT = 2
@@ -97,6 +118,48 @@ class StrictBits(enum.IntFlag):
     @classmethod
     def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
         return cls(dec.read_uint64(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(value=0)
+
+
+class StrictUint16Bits(enum.IntFlag):
+    FIRST = 1
+    LAST = 32768
+    __fidl_kind__ = "bits"
+    __fidl_type__ = "StrictUint16Bits"
+    __fidl_raw_type__ = "test.bits/StrictUint16Bits"
+    __strict__ = True
+    __fidl_inline_size__ = 2
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_uint16(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_uint16(off))
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(value=0)
+
+
+class StrictUint8Bits(enum.IntFlag):
+    FIRST = 1
+    LAST = 128
+    __fidl_kind__ = "bits"
+    __fidl_type__ = "StrictUint8Bits"
+    __fidl_raw_type__ = "test.bits/StrictUint8Bits"
+    __strict__ = True
+    __fidl_inline_size__ = 1
+
+    def _encode(self: int, enc: fidl.Encoder, off: int) -> None:
+        enc.write_uint8(int(self), off)
+
+    @classmethod
+    def _decode(cls, dec: fidl.Decoder, off: int) -> typing.Self:
+        return cls(dec.read_uint8(off))
 
     @classmethod
     def make_default(cls) -> typing.Self:

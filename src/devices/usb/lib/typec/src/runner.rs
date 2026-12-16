@@ -5,18 +5,17 @@
 //! Async transition runner and port state synchronization for [`crate::state::Machine`].
 
 use crate::actor::{
-    BackoffKind, BackoffSlot, CcSampleMode, Command, CommandReplies, DischargeTimeoutKind,
-    PortActor, TimerKind, TimerSlot,
+    CcSampleMode, Command, CommandReplies, DetectionRetrySlot, DischargeTimeoutKind, PortActor,
+    TimerKind, TimerSlot,
 };
 use crate::cc::{CcStatus, CcTermination, PowerRole, RoleControl};
 use crate::port::{DebounceDirection, PortType};
 use crate::power::{
     DesiredHw, HardwareState, RoleSync, RoleTarget, SourceState, Target, desired_attach_role,
 };
-use crate::source::HeldSourceSession;
+use crate::source::{ErrorRecoveryReason, HeldSourceSession};
 use crate::state::{
-    DebounceTimer, DisableOrigin, DisabledReasonLabel, Effect, Event, HoldReason, Machine, Step,
-    VbusAction,
+    DebounceTimer, DisabledReasonLabel, Effect, Event, HoldReason, Machine, Step, VbusAction,
 };
 use crate::typec::{DisableReason, Typec, TypecExt};
 use anyhow::Result;
@@ -107,40 +106,47 @@ pub(crate) const STUCK_VBUS_DISABLED_ERR: &str =
     "VBUS sourcing could not be stopped; the port is disabled";
 
 impl<T: Typec> PortActor<'_, T> {
+    /// Cuts any startup-unknown VBUS source, recording `VbusSourceStuck` if stopping fails while
+    /// `Disabled` (or self-disabling if enabled).
+    async fn ensure_boot_vbus_source_off(self) -> Result<()> {
+        if self.state().runner.hw.vbus_source != SourceState::Unknown {
+            return Ok(());
+        }
+        let res = self.ensure_vbus_source_off().await;
+        if res.is_err() && self.is_vbus_source_enabled() {
+            if self.is_disabled() {
+                let mut state = self.state();
+                debug_assert!(state.runner.pending_enable_until.is_none());
+                state.machine.telemetry.vbus_source_stuck_count += 1;
+                state.machine.disabled_reason = Some(DisabledReasonLabel::VbusSourceStuck);
+            } else {
+                self.disable_while_sourcing(false).await;
+            }
+        }
+        res
+    }
+
     pub(crate) async fn handle_cc_status(self, mode: CcSampleMode) -> Result<()> {
         let initial_sync = mode == CcSampleMode::InitialSync;
-        let boot_source_res = if self.state().runner.hw.vbus_source == SourceState::Unknown {
-            self.ensure_vbus_source_off().await
-        } else {
-            Ok(())
-        };
-        let (disabled_unsynced, pre_faults) = {
-            let state = self.state();
-            (
-                state.machine.is_disabled().then(|| !state.runner.hw.role_sync.is_role_synced()),
-                PreAlertFaults::capture(&state),
-            )
-        };
-        if let Some(unsynced) = disabled_unsynced {
+        // Sampled first: `ensure_boot_vbus_source_off` may self-disable the port.
+        let was_disabled = self.is_disabled();
+        let boot_source_res = self.ensure_boot_vbus_source_off().await;
+        if was_disabled {
             if boot_source_res.is_ok() {
                 self.retry_stuck_vbus_source("on disabled CC alert").await;
             }
-            if unsynced {
+            if !self.state().runner.hw.role_sync.is_role_synced() {
                 self.reconcile_disabled_hw(DisabledSync::RoleOnly).await?;
             }
             return boot_source_res;
         }
-        if let Err(e) = boot_source_res {
-            if self.is_vbus_source_enabled() {
-                self.disable_while_sourcing(false).await;
-            }
-            return Err(e);
-        }
+        boot_source_res?;
+        let pre_faults = PreAlertFaults::capture(&self.state());
         debug_assert!(
             !self.is_vbus_source_enabled() || self.state().machine.typec_state().is_sourcing_vbus()
         );
         if initial_sync {
-            self.state().runner.backoff.clear_kind(BackoffKind::Detection);
+            self.state().runner.detection_retry.clear();
         }
         let retried_pending = match self.state().runner.hw.role_sync {
             RoleSync::ResetUnsynced => true,
@@ -280,15 +286,10 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     pub(crate) async fn handle_vbus_change(self) -> Result<()> {
-        let boot_source_res = if self.state().runner.hw.vbus_source == SourceState::Unknown {
-            self.ensure_vbus_source_off().await
-        } else {
-            Ok(())
-        };
-        if boot_source_res.is_err() && !self.is_disabled() {
-            if self.is_vbus_source_enabled() {
-                self.disable_while_sourcing(false).await;
-            }
+        // Sampled first: `ensure_boot_vbus_source_off` may self-disable the port.
+        let was_disabled = self.is_disabled();
+        let boot_source_res = self.ensure_boot_vbus_source_off().await;
+        if !was_disabled && boot_source_res.is_err() {
             return boot_source_res;
         }
         let (pre_faults, action) = {
@@ -529,11 +530,7 @@ impl<T: Typec> PortActor<'_, T> {
                 self.handle_discharge_timeout(kind).await;
                 Vec::new()
             }
-            TimerKind::Backoff { kind: BackoffKind::SelfDisable, attempt } => {
-                self.handle_self_disable_recovery(attempt).await;
-                Vec::new()
-            }
-            TimerKind::Backoff { kind: BackoffKind::Detection, attempt } => {
+            TimerKind::DetectionRetry { attempt } => {
                 self.handle_detection_retry(attempt).await;
                 Vec::new()
             }
@@ -549,7 +546,8 @@ impl<T: Typec> PortActor<'_, T> {
             if self.state().machine.debounce_timer() == Some(DebounceTimer::BulkDischarge)
                 && !self.is_disabled()
             {
-                let _ = self.enter_error_recovery(false).await;
+                let _ =
+                    self.enter_error_recovery(false, ErrorRecoveryReason::DischargeTimeout).await;
             }
             return;
         }
@@ -825,33 +823,24 @@ impl<T: Typec> PortActor<'_, T> {
         self.finish_unattached_detection(opts).await
     }
 
-    /// Arms the next bounded [`BackoffKind`] retry timer when eligible and attempts remain, or
-    /// clears stale backoff state otherwise (while keeping [`BackoffKind::SelfDisable`] progress
-    /// paused across an active `EnableHold`).
-    pub(crate) fn maybe_arm_backoff(self) {
-        let next = {
+    /// Arms the next bounded `DetectionRetry` timer when eligible and attempts remain, or clears
+    /// stale backoff state otherwise.
+    pub(crate) fn maybe_arm_detection_retry(self) {
+        let attempt = {
             let mut state = self.state();
-            if state.runner.pending_enable_until.is_some() {
+            if !state.can_retry_detection() {
+                state.runner.detection_retry.clear();
                 return;
             }
-            let Some(kind) = state.active_backoff_kind() else {
-                state.runner.backoff.clear();
-                return;
-            };
-            state
-                .runner
-                .backoff
-                .next_attempt(kind, kind.config(&self.port().config))
-                .map(|attempt| (kind, attempt))
+            state.runner.detection_retry.next_attempt(self.port().config.detection_retry)
         };
-        if let Some((kind, attempt)) = next {
-            let actor = if kind.holds_wake_lease() { self } else { self.without_wake_lease() };
-            actor.arm_timer(TimerKind::Backoff { kind, attempt });
+        if let Some(attempt) = attempt {
+            self.without_wake_lease().arm_timer(TimerKind::DetectionRetry { attempt });
         }
     }
 
-    pub(crate) fn is_backoff_exhausted(self, kind: BackoffKind) -> bool {
-        self.state().runner.backoff.is_exhausted(kind, kind.config(&self.port().config))
+    pub(crate) fn is_detection_retry_exhausted(self) -> bool {
+        self.state().runner.detection_retry.is_exhausted(self.port().config.detection_retry)
     }
 
     /// Retries pending `Unattached` `ROLE_CONTROL` / `Look4Connection` on backoff expiry without
@@ -859,7 +848,7 @@ impl<T: Typec> PortActor<'_, T> {
     async fn handle_detection_retry(self, attempt: u8) {
         debug_assert!(self.state().can_retry_detection());
         let _ = self.retry_pending_detection(DetectOpts::BACKGROUND_RETRY).await;
-        if self.state().can_retry_detection() && self.is_backoff_exhausted(BackoffKind::Detection) {
+        if self.state().can_retry_detection() && self.is_detection_retry_exhausted() {
             log::error!(
                 "Detection retry exhausted after {attempt} attempt(s); leaving detection_pending set"
             );
@@ -977,6 +966,8 @@ impl<T: Typec> PortActor<'_, T> {
             }
             if state.machine.typec_state() == crate::port::TypecState::ErrorRecovery {
                 state.runner.error_recovery_resample = true;
+                let retained = state.runner.error_recovery_timer.retain_active(self.wake_lease);
+                debug_assert!(retained, "ErrorRecovery timer must be active when retaining");
                 return Ok(());
             }
             match state.machine.session_role() {
@@ -993,7 +984,7 @@ impl<T: Typec> PortActor<'_, T> {
             PortTypeChange::DeferUntilUnattached => Ok(()),
             PortTypeChange::RepresentUnattached => {
                 debug_assert!(!self.is_vbus_source_enabled());
-                self.state().runner.backoff.clear_kind(BackoffKind::Detection);
+                self.state().runner.detection_retry.clear();
                 let target = self.state().machine.unattached_role_control();
                 let outcome = self
                     .reconcile_hw(DesiredHw {
@@ -1013,7 +1004,7 @@ impl<T: Typec> PortActor<'_, T> {
                     self.disable_while_sourcing(was_attached).await;
                     return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
                 }
-                self.enter_error_recovery(true).await
+                self.enter_error_recovery(true, ErrorRecoveryReason::PortTypeChange).await
             }
         }
     }
@@ -1031,12 +1022,11 @@ impl<T: Typec> PortActor<'_, T> {
         }
 
         if self.state().machine.is_disabled() {
-            let mut replies =
-                self.state().cancel_enable_hold("port disabled before tErrorRecovery elapsed");
-            let try_cut = {
+            let (mut replies, try_cut) = {
                 let mut state = self.state();
-                state.machine.set_disabled_origin_client();
-                state.runner.hw.is_source_enabled()
+                let replies =
+                    state.cancel_enable_hold("port disabled before tErrorRecovery elapsed");
+                (replies, state.runner.hw.is_source_enabled())
             };
             let res = if try_cut
                 && !self.try_cut_stuck_vbus_while_disabled("after disabling the port").await
@@ -1080,7 +1070,7 @@ impl<T: Typec> PortActor<'_, T> {
                 // `tSRCDisconnect` was already running so a same-orientation replug is not
                 // absorbed), and bleed residual VBUS toward `vSafe0V`.
                 if !self.cut_source_and_detach(true, "after failed Source port disable").await {
-                    self.disable_while_sourcing_with_origin(true, DisableOrigin::Client).await;
+                    self.disable_while_sourcing(true).await;
                     return vec![(reply, Err(e))];
                 }
                 if matches!(teardown, FailedSourceDisable::EnterUnattached) {
@@ -1104,7 +1094,7 @@ impl<T: Typec> PortActor<'_, T> {
                     && !state.machine.allows_vsafe0v_disarm()
                     && !was_sourcing;
             let was_attached = state.begin_forced_detach();
-            state.enter_disabled(DisableOrigin::Client);
+            state.enter_disabled(DisabledReasonLabel::Requested);
             state.reset_connection();
             state.runner.disabled_at = Some(fasync::BootInstant::now());
             (was_attached, was_sourcing, disarm_failed_in_sink_session)
@@ -1132,7 +1122,6 @@ impl<T: Typec> PortActor<'_, T> {
                 state.machine.telemetry.vbus_source_stuck_count += 1;
                 state.machine.disabled_reason = Some(DisabledReasonLabel::VbusSourceStuck);
             }
-            self.maybe_arm_backoff();
             self.on_port_disabled(
                 DisableReason::VbusSourceStuck { detached_partner: was_attached },
                 self.wake_lease,
@@ -1148,103 +1137,107 @@ impl<T: Typec> PortActor<'_, T> {
         vec![(reply, outcome.sink_err.map_or(Ok(()), Err))]
     }
 
+    /// Stops any unknown boot or stuck VBUS source during port enable, bleeding residual voltage
+    /// if a known source was cut and recording `enable_failure_count` on error.
+    async fn stop_stuck_vbus_for_enable(self) -> Result<()> {
+        if self.state().runner.hw.vbus_source == SourceState::Unknown {
+            if let Err(err) = self.ensure_boot_vbus_source_off().await {
+                self.state().machine.telemetry.enable_failure_count += 1;
+                return Err(err);
+            }
+            return Ok(());
+        }
+        if !self.is_vbus_source_enabled() {
+            return Ok(());
+        }
+        if !self.cut_sourced_vbus("after stopping VBUS source on port enable").await {
+            let mut state = self.state();
+            state.machine.telemetry.enable_failure_count += 1;
+            state.machine.disabled_reason = Some(DisabledReasonLabel::VbusSourceStuck);
+            return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
+        }
+        self.maybe_start_vsafe0v_timer("after stopping VBUS source on port enable").await;
+        Ok(())
+    }
+
     /// Re-enables the port by restoring the [`PortType`]'s `ROLE_CONTROL`.
     ///
     /// Keeps CC open for any remaining `tErrorRecovery` (R2.5 §4.5.2.2.1) via a non-blocking
     /// [`TimerKind::EnableHold`] timer so [`Self::disable_port`], [`Self::recover_from_reset`],
     /// VBUS alerts, and discharge timeouts run without waiting behind the hold.
     pub(crate) async fn enable_port(self, reply: oneshot::Sender<Result<()>>) -> CommandReplies {
-        self.start_enable_port(Some(reply)).await.0
-    }
-
-    /// Re-enables a self-disabled port from an internal recovery turn, returning the recovery
-    /// result directly (`Ok(())` when `EnableHold` is armed so backoff stops scheduling) while
-    /// resolving any queued `set_enabled(true)` callers.
-    pub(crate) async fn enable_port_from_recovery(self) -> Result<()> {
-        let (replies, res) = self.start_enable_port(None).await;
-        for (tx, r) in replies {
-            let _ = tx.send(r);
+        if !self.state().machine.is_disabled() {
+            let res = if self.state().runner.hw.role_sync != RoleSync::Synced {
+                self.state().runner.detection_retry.clear();
+                let boot_res = self.ensure_boot_vbus_source_off().await;
+                let res = match boot_res {
+                    Ok(()) => self.retry_pending_detection(DetectOpts::LIFECYCLE).await,
+                    Err(err) => {
+                        self.state().machine.telemetry.enable_failure_count += 1;
+                        Err(err)
+                    }
+                };
+                self.maybe_start_vsafe0v_timer("after syncing port enable").await;
+                res
+            } else {
+                Ok(())
+            };
+            return vec![(reply, res)];
         }
-        res
-    }
 
-    async fn start_enable_port(
-        self,
-        reply: Option<oneshot::Sender<Result<()>>>,
-    ) -> (CommandReplies, Result<()>) {
+        // Stop any boot-unknown or stuck VBUS source before entering `EnableHold`: a Disabled port
+        // shall not drive VBUS (R2.5 §4.5.2.2.1.1, p.179), whereas `tErrorRecovery` gates only
+        // re-presenting CC terminations.
+        if let Err(err) = self.stop_stuck_vbus_for_enable().await {
+            return vec![(reply, Err(err))];
+        }
+
         enum EnableAction {
-            AlreadyEnabled(Option<oneshot::Sender<Result<()>>>),
             ArmHold,
             FinishNow(Option<zx::EventPair>),
         }
 
         let action = {
             let mut state = self.state();
-            if !state.machine.is_disabled() {
-                EnableAction::AlreadyEnabled(reply)
-            } else if let Some(until) = state.runner.pending_enable_until {
+            if let Some(until) = state.runner.pending_enable_until {
                 if until > fasync::BootInstant::now() {
                     let _ = state.runner.enable_hold_timer.retain_active(self.wake_lease);
-                    state.runner.pending_enable_waiters.extend(reply);
-                    return (Vec::new(), Ok(()));
+                    state.runner.pending_enable_waiters.push(reply);
+                    return Vec::new();
                 }
                 let rescued = state.runner.enable_hold_timer.take_wake_lease_and_clear();
                 state.runner.pending_enable_until = None;
-                state.runner.pending_enable_waiters.extend(reply);
+                state.runner.pending_enable_waiters.push(reply);
                 EnableAction::FinishNow(rescued)
             } else if let Some(hold_until) =
                 state.runner.disabled_at.map(|at| at + self.port().config.error_recovery)
                 && hold_until > fasync::BootInstant::now()
             {
                 state.runner.pending_enable_until = Some(hold_until);
-                state.runner.pending_enable_waiters.extend(reply);
+                state.runner.pending_enable_waiters.push(reply);
                 EnableAction::ArmHold
             } else {
-                state.runner.pending_enable_waiters.extend(reply);
+                state.runner.pending_enable_waiters.push(reply);
                 EnableAction::FinishNow(None)
             }
         };
 
         match action {
-            EnableAction::AlreadyEnabled(reply) => {
-                let res = if self.state().runner.hw.role_sync != RoleSync::Synced {
-                    self.state().runner.backoff.clear_kind(BackoffKind::Detection);
-                    let res = self.retry_pending_detection(DetectOpts::LIFECYCLE).await;
-                    self.maybe_start_vsafe0v_timer("after syncing port enable").await;
-                    res
-                } else {
-                    Ok(())
-                };
-                match reply {
-                    Some(tx) => (vec![(tx, res)], Ok(())),
-                    None => (Vec::new(), res),
-                }
-            }
             EnableAction::ArmHold => {
                 self.arm_timer(TimerKind::EnableHold);
-                (Vec::new(), Ok(()))
+                Vec::new()
             }
             EnableAction::FinishNow(rescued) => {
                 let turn = self.with_wake_lease(self.wake_lease.or(rescued.as_ref()));
-                let out = turn.finish_enable_port_hold_with_res().await;
-                turn.maybe_arm_backoff();
-                out
+                turn.finish_enable_port_hold().await
             }
         }
     }
 
     async fn finish_enable_port_hold(self) -> CommandReplies {
-        self.finish_enable_port_hold_with_res().await.0
-    }
-
-    async fn finish_enable_port_hold_with_res(self) -> (CommandReplies, Result<()>) {
         self.state().runner.pending_enable_until = None;
         let res = self.finish_enable_port().await;
-        let ret = match &res {
-            Ok(()) => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("{e:#}")),
-        };
-        (self.state().take_enable_waiters(res), ret)
+        self.state().take_enable_waiters(res)
     }
 
     async fn finish_enable_port(self) -> Result<()> {
@@ -1255,13 +1248,9 @@ impl<T: Typec> PortActor<'_, T> {
             );
             return Ok(());
         }
-        // An enabled, unattached port must not drive VBUS that a failed cut left on.
-        if !self.cut_sourced_vbus("after stopping VBUS source on port enable").await {
-            let mut state = self.state();
-            state.machine.telemetry.enable_failure_count += 1;
-            state.machine.disabled_reason = Some(DisabledReasonLabel::VbusSourceStuck);
-            return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
-        }
+        // `enable_port` cuts any stuck VBUS source before entering `EnableHold`; keep this
+        // fallback so a port never restores CC terminations while still sourcing VBUS.
+        self.stop_stuck_vbus_for_enable().await?;
         self.on_port_enabling(self.wake_lease).await;
         // Read `target` while `is_disabled()` stays `true` until hardware accepts the restored
         // terminations (`finish_unattached_detection` re-samples `CC_STATUS` afterwards).
@@ -1331,12 +1320,13 @@ impl<T: Typec> PortActor<'_, T> {
             state.runner.hw.invalidate_after_controller_reset();
             let discharge_lease = state.runner.discharge_timer.take_wake_lease_and_clear();
             let enable_lease = state.runner.enable_hold_timer.take_wake_lease_and_clear();
+            let rescued_lease = vsafe0v_lease.or(discharge_lease).or(err_rec_lease);
             (
                 was_attached,
                 was_sourcing,
                 source_confirmed_off_before_reset,
                 was_discharging,
-                vsafe0v_lease.or(discharge_lease).or(err_rec_lease),
+                rescued_lease,
                 enable_lease,
             )
         };
@@ -1399,6 +1389,9 @@ impl<T: Typec> PortActor<'_, T> {
                 // Table 4-17) even if rewriting `FORCE_OPEN` failed, so refresh the `tErrorRecovery`
                 // hold unconditionally while disabled.
                 state.runner.disabled_at = Some(now);
+                // `enable_port` cuts any stuck source before entering `EnableHold`, so
+                // `pending_enable_until.is_some()` implies `source_off`.
+                debug_assert!(source_off || state.runner.pending_enable_until.is_none());
                 if state.runner.pending_enable_until.is_some() {
                     state.runner.pending_enable_until =
                         Some(now + actor.port().config.error_recovery);
@@ -1419,10 +1412,7 @@ impl<T: Typec> PortActor<'_, T> {
                     .with_wake_lease(enable_lease.as_ref().or(actor.wake_lease))
                     .arm_timer(TimerKind::EnableHold);
             }
-            match outcome.role_err.or(outcome.sink_err) {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            outcome.role_err.or(outcome.sink_err).map_or(Ok(()), Err)
         } else {
             let target = actor.state().machine.unattached_role_control();
             let outcome = actor
@@ -1451,7 +1441,6 @@ impl<T: Typec> PortActor<'_, T> {
                 recovery_res
             }
         };
-        actor.maybe_arm_backoff();
         actor.maybe_start_vsafe0v_timer("after a register reset").await;
         if res.is_ok() && !source_off {
             return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
@@ -1782,7 +1771,7 @@ impl<T: Typec> PortActor<'_, T> {
                         if !cut_ok && !self.is_disabled() {
                             // Neither `Unattached` nor a new `AttachWait` may follow while VBUS is
                             // still on; `disable_while_sourcing` already resets connection timers
-                            // and schedules `BackoffKind::SelfDisable` in `backoff`.
+                            // and forces CC open.
                             self.disable_while_sourcing(detached_from.is_some()).await;
                             return attach_res;
                         }
@@ -1938,9 +1927,9 @@ pub(crate) struct RunnerState {
     pub(crate) vsafe0v_timer: TimerSlot,
     /// Sleeping discharge timeout timer on `port.scope`, cleared when discharge stops.
     pub(crate) discharge_timer: TimerSlot<DischargeTimeoutKind>,
-    /// Sleeping bounded exponential-backoff timer and attempt counter shared between
-    /// self-disable recovery and failed `Unattached` detection retries.
-    pub(crate) backoff: BackoffSlot,
+    /// Sleeping bounded exponential-backoff timer and attempt counter for failed `Unattached`
+    /// detection retries.
+    pub(crate) detection_retry: DetectionRetrySlot,
     /// Cached hardware power-path and `ROLE_CONTROL` sync state.
     pub(crate) hw: HardwareState,
     /// When [`TypecExt::set_enabled`]`(false)` forced CC open, for the `tErrorRecovery` hold.
@@ -1955,8 +1944,9 @@ pub(crate) struct RunnerState {
     pub(crate) actor_running: bool,
     /// Pending actor commands executed in FIFO order on `port.scope`.
     pub(crate) queue: VecDeque<Command>,
-    /// Test-only [`TypecExt::wait_for_debounce`] waiters woken once [`PortState::is_busy`] becomes
-    /// `false`; kept un-gated so downstream driver unit tests can link the standard crate target.
+    /// Test-only [`crate::testing::TypecTestExt::wait_for_debounce`] waiters woken once
+    /// [`PortState::is_busy`] becomes `false`; kept un-gated so downstream driver unit tests can
+    /// link the standard crate target.
     idle_waiters: Vec<oneshot::Sender<()>>,
 }
 
@@ -1969,7 +1959,7 @@ impl RunnerState {
             error_recovery_resample: false,
             vsafe0v_timer: TimerSlot::new(),
             discharge_timer: TimerSlot::new(),
-            backoff: BackoffSlot::new(),
+            detection_retry: DetectionRetrySlot::new(),
             hw: HardwareState::new(),
             disabled_at: None,
             pending_enable_until: None,
@@ -1988,7 +1978,7 @@ impl RunnerState {
         self.error_recovery_resample = false;
         self.vsafe0v_timer.clear();
         self.discharge_timer.clear();
-        self.backoff.clear();
+        self.detection_retry.clear();
     }
 }
 
@@ -2026,7 +2016,7 @@ impl PortState {
 
     /// Names the sleeping timer, for Inspect: `tErrorRecovery` hold, an attach, `AttachWait.SNK`
     /// exit, disconnect, Sink `Rp` change, or `Try.SNK` / `TryWait.SRC` debounce, a `vSafe0V`
-    /// debounce, the discharge timeout, self-disable recovery, or detection retry backoff.
+    /// debounce, the discharge timeout, or detection retry backoff.
     pub(crate) fn pending_timer(&self) -> &'static str {
         if self.runner.error_recovery_timer.is_active()
             || self.runner.enable_hold_timer.is_active()
@@ -2039,8 +2029,8 @@ impl PortState {
             "vsafe0v"
         } else if self.runner.discharge_timer.is_active() {
             "discharge_timeout"
-        } else if let Some(kind) = self.runner.backoff.active_kind() {
-            kind.as_str()
+        } else if self.runner.detection_retry.timer.is_active() {
+            "detection_retry"
         } else {
             "none"
         }
@@ -2063,29 +2053,28 @@ impl PortState {
         self.clear_unarmed_discharge_timer();
     }
 
-    /// Enters `Disabled` with `origin`, cancelling any uncommitted connection debounce timer
+    /// Enters `Disabled` with `reason`, cancelling any uncommitted connection debounce timer
     /// (preserving any active `vSafe0V` discharge debounce and its wake lease).
-    pub(crate) fn enter_disabled(&mut self, origin: DisableOrigin) {
+    pub(crate) fn enter_disabled(&mut self, reason: DisabledReasonLabel) {
         self.clear_detection_pending();
-        if self.with_machine(|m| m.enter_disabled(origin)) {
+        if self.with_machine(|m| m.enter_disabled(reason)) {
             self.runner.error_recovery_timer.clear();
             self.runner.error_recovery_resample = false;
             self.cancel_timer();
         }
     }
 
-    /// Re-enables the port and clears any pending self-disable recovery timer.
+    /// Re-enables the port and cancels any sleeping debounce timer.
     pub(crate) fn exit_disabled(&mut self) {
         if self.with_machine(Machine::exit_disabled) {
             self.cancel_timer();
-            self.runner.backoff.clear_kind(BackoffKind::SelfDisable);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_disabled(&mut self, disabled: bool) {
         if disabled {
-            self.enter_disabled(DisableOrigin::Client);
+            self.enter_disabled(DisabledReasonLabel::Requested);
         } else {
             self.exit_disabled();
         }
@@ -2109,10 +2098,9 @@ impl PortState {
         self.cancel_vsafe0v_timer();
         self.runner.hw = HardwareState::new();
         self.runner.discharge_timer.clear();
-        self.runner.backoff.clear();
+        self.runner.detection_retry.clear();
         if self.machine.is_disabled() {
-            self.machine.exit_disabled();
-            self.machine.enter_disabled(DisableOrigin::Client);
+            self.machine.disabled_reason = Some(DisabledReasonLabel::Requested);
         } else {
             self.runner.disabled_at = None;
         }
@@ -2132,6 +2120,7 @@ impl PortState {
         replies
     }
 
+    /// Clears `EnableHold` state on async scope abort.
     pub(crate) fn cancel_enable_hold_on_abort(&mut self) {
         self.runner.pending_enable_until = None;
         self.runner.pending_enable_waiters.clear();
@@ -2186,26 +2175,6 @@ impl PortState {
         )
     }
 
-    /// Whether a disabled port is eligible for stuck-source / client-disable recovery retries.
-    pub(crate) fn can_retry_self_disable(&self) -> bool {
-        self.runner.pending_enable_until.is_none()
-            && self
-                .machine
-                .disabled_origin()
-                .is_some_and(|origin| origin.should_recover(self.runner.hw.is_source_enabled()))
-    }
-
-    /// Which mutually exclusive backoff policy applies in the current port state, if any.
-    pub(crate) fn active_backoff_kind(&self) -> Option<BackoffKind> {
-        if self.can_retry_self_disable() {
-            Some(BackoffKind::SelfDisable)
-        } else if self.can_retry_detection() {
-            Some(BackoffKind::Detection)
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn can_disarm_vsafe0v(&self) -> bool {
         self.runner.hw.vbus_discharge.is_enabled() && self.machine.allows_vsafe0v_disarm()
     }
@@ -2229,7 +2198,7 @@ impl PortState {
     /// Clears `RoleSync::DetectionPending` and any active or exhausted detection retry state.
     pub(crate) fn clear_detection_pending(&mut self) {
         self.runner.hw.role_sync.clear_detection_pending();
-        self.runner.backoff.clear_kind(BackoffKind::Detection);
+        self.runner.detection_retry.clear();
     }
 
     pub(crate) fn has_uncommitted_sink_role(&self) -> bool {

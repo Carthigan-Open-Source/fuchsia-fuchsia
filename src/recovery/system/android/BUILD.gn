@@ -46,6 +46,7 @@ rustc_binary("bin") {
     "//src/recovery/system:*",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
     "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
     "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
@@ -101,6 +102,7 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
+             "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
              "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
              "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
              "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
@@ -170,6 +172,7 @@ rustc_binary("bin_with_fake_time") {
     "//src/recovery/integration/android:*",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
     "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
     "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",

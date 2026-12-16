@@ -99,8 +99,12 @@ filegroup(
         "//build/bazel/rules/rust/tests:build_only_tests",
         # Tests `fostr_fidl()`.
         "//src/lib/fostr/build/tests:build_only_tests",
+        # Tests `golden_go_proto()`.
+        "//build/bazel/rules/go/tests:build_only_tests",
         # Tests `power_config()`.
         "//tools/power_config/build/tests:build_only_tests",
+        # Tests `hwreg_asm_header()`.
+        "//build/bazel/rules/tests/hwreg_asm_header:build_only_tests",
         # Not yet built elsewhere.
         "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
@@ -195,6 +199,7 @@ filegroup(
         "//build/bazel/rules/rust/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
+        "//build/bazel/rules/tests/hwreg_asm_header:build_only_tests",
         "//build/beads/verifications:beads_host_binaries",
         "//build/config/sanitizers/tests:analysis_tests",
         "//build/rbe:type_checked_scripts",
@@ -248,7 +253,6 @@ filegroup(
         "//tools/fidl/fidlgen_rust_next:fidlgen_rust_next_golden_tests",
         "//tools/fidl/fidlgen_rust_next:goldens",
         "//tools/fidl/fidlgen_rust_next/convert:fidlgen_rust_next_convert_golden_tests",
-        "//tools/fidl/fidlgen_rust_next/convert:goldens",
         "//tools/fidl/fidlgen_syzkaller:fidlgen_syzkaller_golden_tests",
         "//tools/fidl/gidl:gidl_golden_tests",
         "//tools/fidl/lib/fidlgen/testing:roundtrip_tests",
@@ -326,7 +330,9 @@ test_suite(
         "//build/bazel/rules/fidl/tests:analysis_tests",
         "//build/bazel/rules/fidl/tests/banjo:analysis_tests",
         "//build/bazel/rules/fuzzing/tests:analysis_tests",
+        "//build/bazel/rules/go/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
+        "//build/bazel/rules/tests/hwreg_asm_header:analysis_tests",
         "//tools/power_config/build/tests:analysis_tests",
     ],
 )

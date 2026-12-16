@@ -12,18 +12,20 @@ use battery_manager_test_harness::{
     setup_realm_with_config, setup_realm_with_wake_alarms, wait_for_battery_info,
     wait_for_inspect_match, wait_for_matching_battery_info,
 };
-use diagnostics_assertions::{TreeAssertion, tree_assertion};
+use diagnostics_assertions::tree_assertion;
 use fake_governor_votes::{FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA, FAKE_GOVERNOR_OPERATING_MODE};
 use fake_telemetry_governor_votes::{
     MAX_INTERVAL_MILLIS, SAMPLED_RESPONSES, charge_current_limit_ua_for_level,
     charge_term_current_ua_for_phase, input_current_limit_ua_for_responses,
 };
+use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_hardware_power_battery as fbattery;
 use fidl_fuchsia_hardware_power_charger as fcharger;
 use fidl_fuchsia_power_battery as fpower;
 use fidl_fuchsia_power_battery_test as spower;
 use fidl_fuchsia_testing as ftesting;
 use fidl_test_hardwarepowercontrol as ftest_battery;
+use fuchsia_component_test::RealmInstance;
 use futures::channel::mpsc;
 use futures::{Stream, StreamExt as _};
 use test_case::test_case;
@@ -45,6 +47,11 @@ const FAKE_TELEMETRY_GOVERNOR_URL: &str = "#meta/fake_telemetry_governor.cm";
 const FAKE_TELEMETRY_GOVERNOR_NAME: &str = "fake_telemetry_governor";
 /// Battery level the fake battery reports after the governor received the default status.
 const TELEMETRY_UPDATED_LEVEL_PERCENT: f32 = 42.0;
+/// Per-governor override of the fake governor's charge current limit, above its vote so that
+/// only the override explains the result.
+const GOVERNOR_OVERRIDE_CHARGE_CURRENT_LIMIT_UA: u32 = 2 * FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA;
+/// Aggregate override of the charge current limit, distinct from the per-governor override.
+const DEBUG_OVERRIDE_CHARGE_CURRENT_LIMIT_UA: u32 = 3 * FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA;
 
 fn assert_default_battery_info(info: &fpower::BatteryInfo) {
     assert_eq!(info.level_percent, Some(ftest_battery::DEFAULT_ROUNDED_LEVEL_PERCENT as f32));
@@ -1571,22 +1578,92 @@ async fn test_governor_votes_attributed_by_name() -> Result<()> {
     wait_for_inspect_match(&moniker, &assertion).await
 }
 
+/// Returns the charger controls that the fake governor votes for.
+fn fake_governor_controls() -> fcharger::ControlOptions {
+    fcharger::ControlOptions {
+        operating_mode: Some(FAKE_GOVERNOR_OPERATING_MODE),
+        charge_current_limit_ua: Some(FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA),
+        ..Default::default()
+    }
+}
+
+/// Test fixture running `battery-manager` with a configured governor and a charging `FakeCharger`.
+struct GovernorTestRealm {
+    realm: RealmInstance,
+    fake_charger: FakeCharger,
+    governor_debug: spower::GovernorDebugProxy,
+}
+
+impl GovernorTestRealm {
+    /// Starts the realm with `governor_url` and connects to `GovernorDebug`.
+    async fn start_with_url(governor_url: &str) -> Result<Self> {
+        let fake_charger = FakeCharger::default_usb_charging();
+        let (realm, _lease_events) = setup_realm_with_config(
+            FidlRouteMode::NewOnly,
+            false,
+            Some(fake_charger.clone()),
+            Some(governor_config_json(governor_url)?),
+        )
+        .await?;
+        // Connecting starts battery-manager, which then launches its configured governors.
+        let governor_debug: spower::GovernorDebugProxy =
+            realm.root.connect_to_protocol_at_exposed_dir()?;
+        Ok(Self { realm, fake_charger, governor_debug })
+    }
+
+    /// Starts the realm with `FAKE_GOVERNOR_URL` and waits until its votes reach the charger.
+    async fn start() -> Result<Self> {
+        let env = Self::start_with_url(FAKE_GOVERNOR_URL).await?;
+        env.fake_charger.wait_for_controls(&fake_governor_controls()).await;
+        Ok(env)
+    }
+
+    /// Opens `name` through `self.governor_debug`.
+    async fn open_governor_named(&self, name: &str) -> Result<spower::GovernorProxy> {
+        let (governor, server) = fidl::endpoints::create_proxy::<spower::GovernorMarker>();
+        self.governor_debug.open_governor(name, server).await?.map_err(zx::Status::err_from_raw)?;
+        Ok(governor)
+    }
+
+    /// Opens `FAKE_GOVERNOR_NAME` through `self.governor_debug`.
+    async fn open_governor(&self) -> Result<spower::GovernorProxy> {
+        self.open_governor_named(FAKE_GOVERNOR_NAME).await
+    }
+
+    /// Waits until `battery-manager` records `name` as `"running"` in Inspect, which
+    /// `SupervisedGovernor::set_lifecycle` updates synchronously with
+    /// `GovernorLifecycle::Running` once `GovernorRunner::run_once` finishes `start()`.
+    async fn wait_for_governor_running(&self, name: &str) -> Result<()> {
+        wait_for_inspect_match(
+            &battery_manager_moniker(&self.realm),
+            &tree_assertion!(root: contains {
+                governors: contains {
+                    var name: contains {
+                        state: "running",
+                    },
+                },
+            }),
+        )
+        .await
+    }
+
+    /// Connects to the fake battery driver's `Control` protocol in the test realm.
+    async fn battery_control(&self) -> Result<ftest_battery::ControlProxy> {
+        let service = fuchsia_component::client::Service::open_from_dir(
+            self.realm.root.get_exposed_dir(),
+            ftest_battery::ServiceMarker,
+        )?;
+        Ok(service.watch_for_any().await?.connect_to_control()?)
+    }
+}
+
 /// Verifies that battery-manager applies a governor's votes to the charger driver's `Controller`
 /// and replays them when a new `Controller` instance appears.
 #[fuchsia::test]
 async fn test_governor_votes_reach_charger_driver() -> Result<()> {
-    let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, _lease_events) = setup_realm_with_config(
-        FidlRouteMode::NewOnly,
-        false,
-        Some(fake_charger.clone()),
-        Some(governor_config_json(FAKE_GOVERNOR_URL)?),
-    )
-    .await?;
-
-    // Connecting starts battery-manager, which then launches its configured governors.
+    let env = GovernorTestRealm::start().await?;
     let battery_mgr: fpower::BatteryManagerProxy =
-        realm.root.connect_to_protocol_at_exposed_dir()?;
+        env.realm.root.connect_to_protocol_at_exposed_dir()?;
     let (watcher_client, mut watcher_stream) =
         fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
     battery_mgr.watch(watcher_client)?;
@@ -1595,71 +1672,123 @@ async fn test_governor_votes_reach_charger_driver() -> Result<()> {
     })
     .await?;
 
-    let expected = fcharger::ControlOptions {
-        operating_mode: Some(FAKE_GOVERNOR_OPERATING_MODE),
-        charge_current_limit_ua: Some(FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA),
-        ..Default::default()
-    };
-    fake_charger.wait_for_controls(&expected).await;
-
     // Disconnecting resets FakeCharger's recorded controls; once battery-manager observes the
     // disconnection, publishing a new instance verifies that it rebinds `Controller` and replays
     // the active governor votes.
-    fake_charger.disconnect();
+    env.fake_charger.disconnect();
     let _ = wait_for_matching_battery_info(&mut watcher_stream, |info| {
         info.charge_source == Some(fpower::ChargeSource::AcAdapter)
     })
     .await?;
-    fake_charger.publish_instance("reconnected");
-    fake_charger.wait_for_controls(&expected).await;
+    env.fake_charger.publish_instance("reconnected");
+    env.fake_charger.wait_for_controls(&fake_governor_controls()).await;
     Ok(())
 }
 
-/// Returns an assertion that the fake telemetry governor's vote reflects `level_percent`.
-fn telemetry_vote_assertion(level_percent: f32) -> TreeAssertion {
-    let expected_limit = u64::from(charge_current_limit_ua_for_level(level_percent));
-    tree_assertion!(root: contains {
-        charge_limit_arbiter: {
-            elections: contains {
-                charge_current_limit_ua: contains {
-                    votes: {
-                        var FAKE_TELEMETRY_GOVERNOR_NAME: expected_limit,
-                    },
-                },
-            },
-        },
-    })
+/// Verifies that `GovernorDebug` and `Governor` report the running governor and its votes, and that
+/// pausing stops the governor and withdraws its votes from the charger until resumed.
+#[fuchsia::test]
+async fn test_governor_debug_lifecycle_and_state() -> Result<()> {
+    let env = GovernorTestRealm::start().await?;
+    let governor = env.open_governor().await?;
+
+    env.wait_for_governor_running(FAKE_GOVERNOR_NAME).await?;
+    let state = governor.get_state().await?;
+    assert_eq!(state.lifecycle, Some(spower::GovernorLifecycle::Running));
+    assert_eq!(state.name.as_deref(), Some(FAKE_GOVERNOR_NAME));
+    assert_eq!(state.url.as_deref(), Some(FAKE_GOVERNOR_URL));
+    assert_eq!(state.restarts, Some(0));
+    assert_eq!(state.votes, Some(fake_governor_controls()));
+    assert_eq!(state.overrides, Some(fcharger::ControlOptions::default()));
+
+    let charge_control = env.governor_debug.get_state().await?;
+    assert_eq!(charge_control.governors, Some(vec![state]));
+    assert_eq!(charge_control.overrides, Some(fcharger::ControlOptions::default()));
+    assert_eq!(charge_control.effective, Some(fake_governor_controls()));
+
+    governor.pause().await?;
+    let paused = governor.get_state().await?;
+    assert_eq!(paused.lifecycle, Some(spower::GovernorLifecycle::Paused));
+    assert_eq!(paused.votes, Some(fcharger::ControlOptions::default()));
+    env.fake_charger.wait_for_controls(&fcharger::ControlOptions::default()).await;
+
+    governor.resume().await?;
+    env.fake_charger.wait_for_controls(&fake_governor_controls()).await;
+    env.wait_for_governor_running(FAKE_GOVERNOR_NAME).await?;
+    assert_eq!(governor.get_state().await?.lifecycle, Some(spower::GovernorLifecycle::Running));
+    Ok(())
+}
+
+/// Verifies that per-governor (`Governor`) and aggregate (`GovernorDebug`) overrides reach the
+/// charger in precedence order, outlive the connections that set them, and restore the underlying
+/// votes when cleared.
+#[fuchsia::test]
+async fn test_governor_debug_and_per_governor_overrides() -> Result<()> {
+    let mut env = GovernorTestRealm::start().await?;
+
+    // Per-governor override above the governor's vote so only the override explains it.
+    let gov_overrides = fcharger::ControlOptions {
+        charge_current_limit_ua: Some(GOVERNOR_OVERRIDE_CHARGE_CURRENT_LIMIT_UA),
+        ..Default::default()
+    };
+    let gov_effective = fcharger::ControlOptions {
+        charge_current_limit_ua: gov_overrides.charge_current_limit_ua,
+        ..fake_governor_controls()
+    };
+    assert_eq!(env.open_governor().await?.set_control(&gov_overrides).await?, Ok(()));
+    env.fake_charger.wait_for_controls(&gov_effective).await;
+
+    let gov_state = env.open_governor().await?.get_state().await?;
+    assert_eq!(gov_state.votes, Some(fake_governor_controls()));
+    assert_eq!(gov_state.overrides, Some(gov_overrides.clone()));
+
+    // Aggregate override takes precedence over the per-governor override and outlives its proxy.
+    let debug_overrides = fcharger::ControlOptions {
+        charge_current_limit_ua: Some(DEBUG_OVERRIDE_CHARGE_CURRENT_LIMIT_UA),
+        ..Default::default()
+    };
+    let debug_effective = fcharger::ControlOptions {
+        charge_current_limit_ua: debug_overrides.charge_current_limit_ua,
+        ..fake_governor_controls()
+    };
+    assert_eq!(env.governor_debug.set_control(&debug_overrides).await?, Ok(()));
+    env.fake_charger.wait_for_controls(&debug_effective).await;
+
+    // Hold a `Governor` opened on the first `GovernorDebug` connection and wait for it to close
+    // so we know `serve_debug` tore down before checking the override survived on a new proxy.
+    let old_governor = env.open_governor().await?;
+    env.governor_debug = env.realm.root.connect_to_protocol_at_exposed_dir()?;
+    let _ = old_governor.on_closed().await?;
+    let state = env.governor_debug.get_state().await?;
+    assert_eq!(state.overrides, Some(debug_overrides));
+    assert_eq!(state.effective, Some(debug_effective));
+
+    // Clearing the aggregate override reveals the still-active per-governor override.
+    assert_eq!(
+        env.governor_debug.clear_control(&fcharger::ControlOptions::default()).await?,
+        Ok(())
+    );
+    env.fake_charger.wait_for_controls(&gov_effective).await;
+
+    // Clearing the per-governor override restores the governor's own votes.
+    assert_eq!(
+        env.open_governor().await?.clear_control(&fcharger::ControlOptions::default()).await?,
+        Ok(())
+    );
+    env.fake_charger.wait_for_controls(&fake_governor_controls()).await;
+    Ok(())
 }
 
 /// Verifies that a governor watching `fuchsia.hardware.power.battery.Battery` through
 /// battery-manager receives the fake battery's telemetry: first the current status, then a pushed
-/// update. The governor votes a value derived from each status, observed in Inspect.
+/// update, reflected in the votes reaching the charger.
 #[fuchsia::test]
 async fn test_governor_receives_battery_telemetry() -> Result<()> {
-    let (realm, _lease_events) = setup_realm_with_config(
-        FidlRouteMode::NewOnly,
-        false,
-        None,
-        Some(governor_config_json(FAKE_TELEMETRY_GOVERNOR_URL)?),
-    )
-    .await?;
+    let env = GovernorTestRealm::start_with_url(FAKE_TELEMETRY_GOVERNOR_URL).await?;
+    let control = env.battery_control().await?;
 
-    // Connecting starts battery-manager, which then launches its configured governors.
-    let battery_mgr: fpower::BatteryManagerProxy =
-        realm.root.connect_to_protocol_at_exposed_dir()?;
-    let _ = battery_mgr.get_battery_info().await?;
-    let service = fuchsia_component::client::Service::open_from_dir(
-        realm.root.get_exposed_dir(),
-        ftest_battery::ServiceMarker,
-    )?;
-    let control = service.watch_for_any().await?.connect_to_control()?;
-
-    let moniker = battery_manager_moniker(&realm);
-    wait_for_inspect_match(
-        &moniker,
-        &telemetry_vote_assertion(ftest_battery::DEFAULT_LEVEL_PERCENT),
-    )
-    .await?;
+    let initial_fcc = Some(charge_current_limit_ua_for_level(ftest_battery::DEFAULT_LEVEL_PERCENT));
+    env.fake_charger.wait_for_controls_matching(|c| c.charge_current_limit_ua == initial_fcc).await;
 
     control
         .set_battery_status(&fbattery::Status {
@@ -1667,58 +1796,28 @@ async fn test_governor_receives_battery_telemetry() -> Result<()> {
             ..Default::default()
         })
         .await?;
-    wait_for_inspect_match(&moniker, &telemetry_vote_assertion(TELEMETRY_UPDATED_LEVEL_PERCENT))
-        .await
-}
-
-/// Returns an assertion that the fake telemetry governor's vote reflects `charge_phase`.
-fn charge_phase_vote_assertion(charge_phase: fcharger::ChargePhase) -> TreeAssertion {
-    let expected_current = u64::from(charge_term_current_ua_for_phase(charge_phase));
-    tree_assertion!(root: contains {
-        charge_limit_arbiter: {
-            elections: contains {
-                charge_term_current_ua: contains {
-                    votes: {
-                        var FAKE_TELEMETRY_GOVERNOR_NAME: expected_current,
-                    },
-                },
-            },
-        },
-    })
+    let updated_fcc = Some(charge_current_limit_ua_for_level(TELEMETRY_UPDATED_LEVEL_PERCENT));
+    env.fake_charger.wait_for_controls_matching(|c| c.charge_current_limit_ua == updated_fcc).await;
+    Ok(())
 }
 
 /// Verifies that a governor watching `fuchsia.hardware.power.charger.Charger` through
 /// battery-manager receives the fake charger's status: first the current status, then a pushed
-/// charge phase change. The governor votes a value derived from each, observed in Inspect.
+/// charge phase change, reflected in the votes reaching the charger.
 #[fuchsia::test]
 async fn test_governor_receives_charger_status() -> Result<()> {
-    let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, _lease_events) = setup_realm_with_config(
-        FidlRouteMode::NewOnly,
-        false,
-        Some(fake_charger.clone()),
-        Some(governor_config_json(FAKE_TELEMETRY_GOVERNOR_URL)?),
-    )
-    .await?;
+    let env = GovernorTestRealm::start_with_url(FAKE_TELEMETRY_GOVERNOR_URL).await?;
 
-    // Connecting starts battery-manager, which then launches its configured governors.
-    let battery_mgr: fpower::BatteryManagerProxy =
-        realm.root.connect_to_protocol_at_exposed_dir()?;
-    let _ = battery_mgr.get_battery_info().await?;
+    let fast_iterm = Some(charge_term_current_ua_for_phase(fcharger::ChargePhase::Fast));
+    env.fake_charger.wait_for_controls_matching(|c| c.charge_term_current_ua == fast_iterm).await;
 
-    let moniker = battery_manager_moniker(&realm);
-    wait_for_inspect_match(&moniker, &charge_phase_vote_assertion(fcharger::ChargePhase::Fast))
-        .await?;
-
-    fake_charger.set_status(fcharger::Status {
-        online: Some(true),
-        source_type: Some(fcharger::SourceType::Usb),
-        operating_mode: Some(fcharger::OperatingMode::Charging),
+    env.fake_charger.set_status(fcharger::Status {
         charge_phase: Some(fcharger::ChargePhase::Taper),
-        ..Default::default()
+        ..FakeCharger::default_usb_charging_status()
     });
-    wait_for_inspect_match(&moniker, &charge_phase_vote_assertion(fcharger::ChargePhase::Taper))
-        .await
+    let taper_iterm = Some(charge_term_current_ua_for_phase(fcharger::ChargePhase::Taper));
+    env.fake_charger.wait_for_controls_matching(|c| c.charge_term_current_ua == taper_iterm).await;
+    Ok(())
 }
 
 /// Verifies that a governor that configures `max_interval` on its `Battery` connection votes for
@@ -1726,48 +1825,22 @@ async fn test_governor_receives_charger_status() -> Result<()> {
 /// battery status does not change.
 #[fuchsia::test]
 async fn test_governor_receives_periodic_samples() -> Result<()> {
-    let (realm, _lease_events) = setup_realm_with_config(
-        FidlRouteMode::NewOnly,
-        false,
-        None,
-        Some(governor_config_json(FAKE_TELEMETRY_GOVERNOR_URL)?),
-    )
-    .await?;
+    let env = GovernorTestRealm::start_with_url(FAKE_TELEMETRY_GOVERNOR_URL).await?;
 
-    // Connecting starts battery-manager, which then launches its configured governors.
-    let battery_mgr: fpower::BatteryManagerProxy =
-        realm.root.connect_to_protocol_at_exposed_dir()?;
-    let _ = battery_mgr.get_battery_info().await?;
-
-    let moniker = battery_manager_moniker(&realm);
     // Battery-manager wakes with timers on the fake clock here, as wake alarms are not routed to
     // it; once the governor has received `SAMPLED_RESPONSES` responses (which only periodic
     // samples provide while the battery status does not change), its `input_current_limit_ua` vote
     // saturates at `SAMPLED_RESPONSES`.
-    let expected_limit = u64::from(input_current_limit_ua_for_responses(SAMPLED_RESPONSES));
-    let sampled = tree_assertion!(root: contains {
-        governor_telemetry: contains {
-            battery_sample_interval: {
-                result: MAX_INTERVAL_MILLIS,
-                overridden: false,
-                votes: contains {
-                    var FAKE_TELEMETRY_GOVERNOR_NAME: MAX_INTERVAL_MILLIS,
-                },
-            },
-        },
-        charge_limit_arbiter: {
-            elections: contains {
-                input_current_limit_ua: {
-                    result: expected_limit,
-                    overridden: false,
-                    votes: {
-                        var FAKE_TELEMETRY_GOVERNOR_NAME: expected_limit,
-                    },
-                },
-            },
-        },
-    });
-    wait_for_inspect_match(&moniker, &sampled).await
+    let saturated_icl = Some(input_current_limit_ua_for_responses(SAMPLED_RESPONSES));
+    env.fake_charger
+        .wait_for_controls_matching(|c| c.input_current_limit_ua == saturated_icl)
+        .await;
+
+    let state = env.open_governor_named(FAKE_TELEMETRY_GOVERNOR_NAME).await?.get_state().await?;
+    let expected_interval_ns =
+        zx::BootDuration::from_millis(i64::try_from(MAX_INTERVAL_MILLIS)?).into_nanos();
+    assert_eq!(state.sample_interval, Some(expected_interval_ns));
+    Ok(())
 }
 
 /// Verifies that with suspend enabled, battery-manager takes a governor's periodic sample, which

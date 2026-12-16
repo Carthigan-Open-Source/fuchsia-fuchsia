@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Harness for integration tests that run battery-manager with fake drivers and
+# fake time. Test packages that use it must include
+# `//src/power/battery-manager/tests:harness_components`.
+rustc_library(
+    name = "battery_manager_test_harness",
+    testonly = True,
+    srcs = [
+        "src/fake_charger.rs",
+        "src/fake_sag.rs",
+        "src/fake_wake_alarms.rs",
+        "src/lib.rs",
+        "src/realm.rs",
+        "src/wait.rs",
+    ],
+    edition = "2024",
+    visibility = [
+        "//src/power/battery-manager/tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_rust",
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fake-clock/fidl:fidl_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-sync",
+        "//src/power/lib/governor",
+        "//src/power/testing/fake-hardware-power-control:test.hardwarepowercontrol_rust",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

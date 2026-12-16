@@ -492,12 +492,10 @@ impl SecurityServer {
             // Look up the filesystem root using `dir` so classless `/` and `-d` root rules apply
             // while non-directory class-specific rules (such as `--`) are ignored, falling back
             // to `unlabeled` if no rule matches the root, matching Linux.
-            let genfscon_sid = if let Some(context) =
-                active_policy.parsed.genfscon_label_for_fs_and_path(
-                    fs_type,
-                    ROOT_PATH.into(),
-                    Some(FileClass::Dir.into()),
-                ) {
+            let genfscon_sid = if let Some(context) = active_policy
+                .parsed
+                .genfscon_label_for_fs_and_path(fs_type, ROOT_PATH.into(), FileClass::Dir)
+            {
                 resolve_sid(Cow::Borrowed(context))?
             } else {
                 InitialSid::Unlabeled.into()
@@ -550,7 +548,7 @@ impl SecurityServer {
         &self,
         fs_type: NullessByteStr<'_>,
         node_path: NullessByteStr<'_>,
-        class: Option<KernelClass>,
+        class: FileClass,
     ) -> Result<SecurityId, anyhow::Error> {
         self.compute_optional_sid(|_scope, active_policy| {
             Ok(active_policy
@@ -756,6 +754,66 @@ impl SecurityServer {
         let (source_context, target_context) =
             active_policy.sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
         active_policy.parsed.compute_access_decision(source_context, target_context, target_class)
+    }
+
+    /// Returns whether `task_sid` may transition an object of `target_class` from `old_sid` to
+    /// `new_sid` under the loaded policy's `validatetrans` / `mlsvalidatetrans` constraints.
+    ///
+    /// Returns `true` if the transition satisfies all constraints, if no policy is loaded, or if
+    /// `target_class` is undefined by the policy. Does not check global enforcing mode; callers
+    /// decide whether to enforce denials.
+    pub fn validate_transition(
+        &self,
+        old_sid: SecurityId,
+        new_sid: SecurityId,
+        task_sid: SecurityId,
+        target_class: impl Into<KernelClass>,
+    ) -> bool {
+        self.validate_transition_for_class(
+            old_sid,
+            new_sid,
+            task_sid,
+            ObjectClass::Kernel(target_class.into()),
+        )
+        .unwrap_or(true)
+    }
+
+    /// Evaluates policy `validatetrans` / `mlsvalidatetrans` constraints for transitioning an
+    /// object of raw `target_class` from `old_sid` to `new_sid` by `task_sid`.
+    ///
+    /// Returns `None` if `target_class` is not defined by the loaded policy, `Some(true)` if
+    /// allowed (or no policy is loaded), and `Some(false)` if denied by policy.
+    // TODO: https://fxbug.dev/335397745 - APIs should not mix SecurityId and (raw) ClassId.
+    pub fn validate_transition_raw(
+        &self,
+        old_sid: SecurityId,
+        new_sid: SecurityId,
+        task_sid: SecurityId,
+        target_class: ClassId,
+    ) -> Option<bool> {
+        self.validate_transition_for_class(old_sid, new_sid, task_sid, target_class.into())
+    }
+
+    fn validate_transition_for_class(
+        &self,
+        old_sid: SecurityId,
+        new_sid: SecurityId,
+        task_sid: SecurityId,
+        target_class: ObjectClass,
+    ) -> Option<bool> {
+        let scope = RcuReadScope::new();
+        let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
+            return Some(true);
+        };
+        let (old_context, new_context) =
+            active_policy.sid_table.sids_to_security_contexts(&scope, old_sid, new_sid);
+        let task_context = active_policy.sid_table.sid_to_security_context(&scope, task_sid);
+        active_policy.parsed.validate_transition(
+            old_context,
+            new_context,
+            task_context,
+            target_class,
+        )
     }
 }
 
@@ -1885,11 +1943,7 @@ pub(crate) mod tests {
         }
 
         let sid = security_server
-            .genfscon_label_for_fs_and_path(
-                "fs_wc".into(),
-                "/typed/mynode".into(),
-                Some(FileClass::Dir.into()),
-            )
+            .genfscon_label_for_fs_and_path("fs_wc".into(), "/typed/mynode".into(), FileClass::Dir)
             .expect("resolve wildcard genfscon label");
         assert_eq!(
             security_server.sid_to_security_context(sid).as_deref(),
@@ -1938,7 +1992,7 @@ pub(crate) mod tests {
                 .genfscon_label_for_fs_and_path(
                     "fs_root_file_only".into(),
                     "/".into(),
-                    Some(FileClass::Dir.into()),
+                    FileClass::Dir,
                 )
                 .expect("unmatched root dir falls back to unlabeled"),
             InitialSid::Unlabeled.into()
@@ -1947,7 +2001,7 @@ pub(crate) mod tests {
             .genfscon_label_for_fs_and_path(
                 "fs_root_file_only".into(),
                 "/file".into(),
-                Some(FileClass::File.into()),
+                FileClass::File,
             )
             .expect("matched file rule resolves");
         assert_eq!(

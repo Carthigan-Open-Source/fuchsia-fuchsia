@@ -16,6 +16,11 @@ from honeydew.transports.ffx.types import (
 from honeydew.typing import custom_types
 from honeydew.utils import properties
 
+# Default timeout for `FfxImpl.__init__()` / `FFXWithMonitor.__init__()`,
+# bounding initial USB address refresh and RCS connectivity check so an
+# unreachable target does not hang indefinitely with `ffx target wait --timeout 0`.
+DEFAULT_INIT_TIMEOUT_SECS = 30.0
+
 # Default timeout for `get_target_address()`, bounding target address
 # resolution and polling when waiting for a specific address family (IP or USB)
 # to appear in `ffx target list`.
@@ -61,11 +66,15 @@ class FFX(transport.Transport):
         """Checks the FFX connection from host to Fuchsia device.
 
         Args:
-            timeout: Maximum time in seconds to wait for the connection. If
-                None (default), waits indefinitely.
+            timeout: Maximum time in seconds to wait for the connection. Must
+                be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
 
         Raises:
-            FfxConnectionError
+            ValueError: If `timeout` is NaN or `<= 0`.
+            FfxTimeoutError: If the connection check budget expires before
+                waiting for RCS.
+            FfxConnectionError: If FFX connection check fails.
         """
 
     @abc.abstractmethod

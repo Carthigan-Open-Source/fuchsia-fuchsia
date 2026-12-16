@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::polisher::ChargerFlapEvent;
+use fidl_fuchsia_hardware_power_charger as fcharger;
 use fidl_fuchsia_power_battery::{self as fpower, ChargeStatus};
 use fuchsia_async as fasync;
 use fuchsia_inspect::{
@@ -21,6 +22,12 @@ use strum_macros::{Display, EnumIter, FromRepr, IntoStaticStr};
 
 const MAX_BATTERY_LEVEL_MEASUREMENTS: usize = 200;
 const MAX_CHARGE_STATUS_MEASUREMENTS: usize = 20;
+// A single charge cycle traverses multiple phases (Trickle -> Fast -> Taper -> TopOff -> Done),
+// so allocate more history slots than `charge_status`.
+const MAX_CHARGE_PHASE_MEASUREMENTS: usize = 50;
+// One Inspect shard of event-sampled input current readings (recorded on charger pushes and
+// changed periodic samples).
+const MAX_INPUT_CURRENT_MEASUREMENTS: usize = state_recorder::SHARD_CAPACITY;
 const MAX_FAULT_MEASUREMENTS: usize = 20;
 const MAX_HEALTH_MEASUREMENTS: usize = 20;
 const MAX_POWER_CONSUMPTION_MEASUREMENTS: usize = 20;
@@ -125,6 +132,49 @@ impl From<fidl_fuchsia_power_battery::ChargeStatus> for BatteryChargeStatus {
             fidl_fuchsia_power_battery::ChargeStatus::Full => BatteryChargeStatus::Full,
         }
     }
+}
+
+/// Local representation of `fidl_fuchsia_hardware_power_charger::ChargePhase` defined
+/// for compatibility with the `state_recorder` library.
+#[derive(Copy, Clone, Debug, Display, EnumIter, Eq, PartialEq, Hash, FromRepr)]
+#[repr(u8)]
+pub(crate) enum BatteryChargePhase {
+    Unknown = 0,
+    None = 1,
+    Trickle = 2,
+    Fast = 3,
+    Taper = 4,
+    TopOff = 5,
+    Done = 6,
+}
+
+impl From<BatteryChargePhase> for u64 {
+    fn from(value: BatteryChargePhase) -> Self {
+        value as Self
+    }
+}
+
+impl From<fcharger::ChargePhase> for BatteryChargePhase {
+    fn from(phase: fcharger::ChargePhase) -> Self {
+        match phase {
+            fcharger::ChargePhase::None => BatteryChargePhase::None,
+            fcharger::ChargePhase::Trickle => BatteryChargePhase::Trickle,
+            fcharger::ChargePhase::Fast => BatteryChargePhase::Fast,
+            fcharger::ChargePhase::Taper => BatteryChargePhase::Taper,
+            fcharger::ChargePhase::TopOff => BatteryChargePhase::TopOff,
+            fcharger::ChargePhase::Done => BatteryChargePhase::Done,
+            _ => BatteryChargePhase::Unknown,
+        }
+    }
+}
+
+/// Charger-sourced telemetry passed alongside `BatteryInfo` when recording Inspect updates.
+#[derive(Default)]
+pub(crate) struct ChargerInspectSnapshot {
+    pub(crate) charge_phase: Option<fcharger::ChargePhase>,
+    pub(crate) input_current_ua: Option<i32>,
+    pub(crate) premature_charge_done: bool,
+    pub(crate) charge_source: Option<fpower::ChargeSource>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -355,6 +405,7 @@ pub struct BatteryInfoRecorders {
     remaining_capacity: RefCell<NumericStateRecorder<u32>>,
     present_current: RefCell<NumericStateRecorder<i32>>,
     average_current: RefCell<NumericStateRecorder<i32>>,
+    input_current: RefCell<NumericStateRecorder<i32>>,
     time_to_full: RefCell<NumericStateRecorder<u64>>,
     temperature_mc: RefCell<NumericStateRecorder<i32>>,
     previous_temperature_mc: RefCell<Option<i32>>,
@@ -368,6 +419,8 @@ pub struct BatteryInfoRecorders {
     previous_charge_status: RefCell<Option<BatteryChargeStatus>>,
     previous_charge_source: Cell<Option<fpower::ChargeSource>>,
     previous_charge_source_connected: Cell<Option<bool>>,
+    charge_phase: RefCell<EnumStateRecorder<BatteryChargePhase>>,
+    previous_charge_phase: RefCell<Option<BatteryChargePhase>>,
     fault_detector: Rc<FaultDetector>,
 
     // Diagnostics Inspect node for transport/FIDL reliability counters, wake-lease state,
@@ -413,6 +466,7 @@ impl BatteryInfoRecorders {
         let mut remaining_capacity_opts = PersistenceOptions::new("remaining_capacity".to_string());
         let mut present_current_opts = PersistenceOptions::new("charge_current".to_string());
         let mut average_current_opts = PersistenceOptions::new("average_current".to_string());
+        let mut input_current_opts = PersistenceOptions::new("input_current".to_string());
         let mut time_to_full_opts = PersistenceOptions::new("time_to_full".to_string());
         let mut temperature_mc_opts = PersistenceOptions::new("temperature_mc".to_string());
         let mut full_capacity_opts = PersistenceOptions::new("full_capacity".to_string());
@@ -420,6 +474,7 @@ impl BatteryInfoRecorders {
             PersistenceOptions::new("state_of_health_percent".to_string());
         let mut health_opts = PersistenceOptions::new("health".to_string());
         let mut charge_status_opts = PersistenceOptions::new("charge_status".to_string());
+        let mut charge_phase_opts = PersistenceOptions::new("charge_phase".to_string());
 
         // Apply overrides and create persistence directories before initializing any recorders
         if let Some(PersistenceDirs { storage_dir, volatile_dir }) = &config.persistence_dirs {
@@ -438,6 +493,8 @@ impl BatteryInfoRecorders {
                 present_current_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
             average_current_opts =
                 average_current_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
+            input_current_opts =
+                input_current_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
             time_to_full_opts =
                 time_to_full_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
             temperature_mc_opts =
@@ -449,6 +506,8 @@ impl BatteryInfoRecorders {
             health_opts = health_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
             charge_status_opts =
                 charge_status_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
+            charge_phase_opts =
+                charge_phase_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
         }
 
         let fault_detector = FaultDetector::new(STALE_DATA_TIMER, config.persistence_dirs);
@@ -489,6 +548,12 @@ impl BatteryInfoRecorders {
             MAX_POWER_CONSUMPTION_MEASUREMENTS,
             average_current_opts,
         );
+        let input_current_recorder = Self::create_recorder(
+            "input_current",
+            units!(Micro, Amps),
+            MAX_INPUT_CURRENT_MEASUREMENTS,
+            input_current_opts,
+        );
         let time_to_full_recorder = Self::create_recorder(
             "time_to_full",
             units!(Seconds),
@@ -519,6 +584,11 @@ impl BatteryInfoRecorders {
             "charge_status",
             MAX_CHARGE_STATUS_MEASUREMENTS,
             charge_status_opts,
+        );
+        let charge_phase_recorder = Self::create_enum_recorder(
+            "charge_phase",
+            MAX_CHARGE_PHASE_MEASUREMENTS,
+            charge_phase_opts,
         );
 
         let diagnostics_root = inspect::component::inspector().root().create_child("diagnostics");
@@ -584,6 +654,7 @@ impl BatteryInfoRecorders {
             remaining_capacity: RefCell::new(remaining_capacity_recorder),
             present_current: RefCell::new(present_current_recorder),
             average_current: RefCell::new(average_current_recorder),
+            input_current: RefCell::new(input_current_recorder),
             time_to_full: RefCell::new(time_to_full_recorder),
             temperature_mc: RefCell::new(temperature_mc_recorder),
             previous_temperature_mc: RefCell::new(None),
@@ -597,6 +668,8 @@ impl BatteryInfoRecorders {
             previous_charge_status: RefCell::new(None),
             previous_charge_source: Cell::new(None),
             previous_charge_source_connected: Cell::new(None),
+            charge_phase: RefCell::new(charge_phase_recorder),
+            previous_charge_phase: RefCell::new(None),
             fault_detector,
             _diagnostics_root: diagnostics_root,
             _fidl_errors_node: fidl_errors_node,
@@ -661,25 +734,25 @@ impl BatteryInfoRecorders {
         }
     }
 
-    pub fn record_level_on_change(&self, info: &fidl_fuchsia_power_battery::BatteryInfo) {
+    fn record_level_on_change(&self, info: &fpower::BatteryInfo, anchor_on_status_change: bool) {
         if let Some(level_to_publish) = info.level_percent {
             let val = level_to_publish.round() as u8;
             let mut previous_level = self.previous_level.borrow_mut();
-            if Some(val) != *previous_level {
+            let level_changed = Some(val) != *previous_level;
+            if level_changed || anchor_on_status_change {
                 *previous_level = Some(val);
                 self.level_percent.borrow_mut().record(val);
-
-                if let Some(fidl_fuchsia_power_battery::TimeRemaining::FullCharge(nanos)) =
-                    info.time_remaining
-                {
-                    match u64::try_from(nanos) {
-                        Ok(nanos_u64) => {
-                            let seconds = std::time::Duration::from_nanos(nanos_u64).as_secs();
-                            self.time_to_full.borrow_mut().record(seconds);
-                        }
-                        Err(_) => {
-                            error!("Received negative time remaining: {}", nanos);
-                        }
+            }
+            if level_changed
+                && let Some(fpower::TimeRemaining::FullCharge(nanos)) = info.time_remaining
+            {
+                match u64::try_from(nanos) {
+                    Ok(nanos_u64) => {
+                        let seconds = std::time::Duration::from_nanos(nanos_u64).as_secs();
+                        self.time_to_full.borrow_mut().record(seconds);
+                    }
+                    Err(_) => {
+                        error!("Received negative time remaining: {}", nanos);
                     }
                 }
             }
@@ -695,6 +768,12 @@ impl BatteryInfoRecorders {
     pub fn record_average_current(&self, current: Option<i32>) {
         if let Some(current) = current {
             self.average_current.borrow_mut().record(current);
+        }
+    }
+
+    fn record_input_current(&self, current_ua: Option<i32>) {
+        if let Some(current_ua) = current_ua {
+            self.input_current.borrow_mut().record(current_ua);
         }
     }
 
@@ -749,10 +828,7 @@ impl BatteryInfoRecorders {
         }
     }
 
-    pub fn record_charge_status_on_change(
-        &self,
-        status: Option<fidl_fuchsia_power_battery::ChargeStatus>,
-    ) {
+    fn record_charge_status_on_change(&self, status: Option<fpower::ChargeStatus>) -> bool {
         if let Some(status) = status {
             let battery_status = BatteryChargeStatus::from(status);
             let mut previous_status = self.previous_charge_status.borrow_mut();
@@ -760,6 +836,19 @@ impl BatteryInfoRecorders {
                 *previous_status = Some(battery_status);
                 self.latest_charge_status.set(battery_status.into());
                 self.charge_status.borrow_mut().record(battery_status);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_charge_phase_on_change(&self, phase: Option<fcharger::ChargePhase>) {
+        if let Some(phase) = phase {
+            let battery_phase = BatteryChargePhase::from(phase);
+            let mut previous_phase = self.previous_charge_phase.borrow_mut();
+            if Some(battery_phase) != *previous_phase {
+                *previous_phase = Some(battery_phase);
+                self.charge_phase.borrow_mut().record(battery_phase);
             }
         }
     }
@@ -798,28 +887,32 @@ impl BatteryInfoRecorders {
     /// Publishes polished battery telemetry to both the `state_recorder` time-series histories
     /// and the `diagnostics` Inspect node.
     ///
-    /// `charge_source` is passed separately from `info.charge_source` so callers can pass
+    /// `charger.charge_source` is passed separately from `info.charge_source` so callers can pass
     /// `ChargeSource::Unknown` when charger telemetry is absent, avoiding synthetic transitions
     /// from current-direction fallbacks.
-    pub fn record_battery_update(
+    pub(crate) fn record_battery_update(
         &self,
         info: &fpower::BatteryInfo,
-        premature_charge_done: bool,
-        charge_source: Option<fpower::ChargeSource>,
+        charger: ChargerInspectSnapshot,
     ) {
-        self.record_level_on_change(info);
+        // Record `charge_status` before `level_percent` so that anchor samples emitted on
+        // status transitions carry a timestamp >= the transition timestamp, preventing
+        // time-series viewers from linearly interpolating across charging/discharging boundaries.
+        let charge_status_changed = self.record_charge_status_on_change(info.charge_status);
+        self.record_level_on_change(info, charge_status_changed);
         self.record_present_current(info.present_charging_current_ua);
         self.record_average_current(info.average_charging_current_ua);
+        self.record_input_current(charger.input_current_ua);
+        self.record_charge_phase_on_change(charger.charge_phase);
         self.record_temperature_on_change(info.temperature_mc);
         self.record_capacity_and_soh_on_change(info);
         self.record_health_on_change(info.health);
-        self.record_charge_status_on_change(info.charge_status);
-        self.record_charge_source_on_change(charge_source);
+        self.record_charge_source_on_change(charger.charge_source);
 
         let timestamp_ns = info.timestamp.unwrap_or(0);
         self.last_update_timestamp_ns.set(timestamp_ns);
 
-        if premature_charge_done {
+        if charger.premature_charge_done {
             self.premature_charge_done_count.add(1);
             self.last_anomaly_timestamp_ns.set(timestamp_ns);
             self.last_anomaly_reason.set("premature_charge_done_below_95_percent");
@@ -877,6 +970,11 @@ impl BatteryInfoRecorders {
 
     pub fn record_charger_disconnect(&self) {
         self.charger_disconnect_count.add(1);
+        let mut previous_phase = self.previous_charge_phase.borrow_mut();
+        if matches!(*previous_phase, Some(prev) if prev != BatteryChargePhase::Unknown) {
+            *previous_phase = Some(BatteryChargePhase::Unknown);
+            self.charge_phase.borrow_mut().record(BatteryChargePhase::Unknown);
+        }
     }
 
     /// Records what the charger flap detector saw on the update taken at `timestamp_ns`.
@@ -1314,8 +1412,12 @@ mod tests {
         assert_eq!(get_fault_state(&detector), FaultState::DriverDisconnected);
     }
 
+    /// Verifies that diagnostics counters, anomaly tracking, and state recorder histories reflect
+    /// recorded updates.
     #[fuchsia::test]
     async fn test_recorders_diagnostics_and_state_recorder_histories() {
+        const INPUT_CURRENT_UA: i32 = 1_500_000;
+
         let (_dir, recorders) = create_recorders();
 
         recorders.record_battery_watch_error();
@@ -1351,7 +1453,15 @@ mod tests {
             ..Default::default()
         };
 
-        recorders.record_battery_update(&info, true, info.charge_source);
+        recorders.record_battery_update(
+            &info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::Done),
+                input_current_ua: Some(INPUT_CURRENT_UA),
+                premature_charge_done: true,
+                charge_source: info.charge_source,
+            },
+        );
         recorders.record_update_latency_us(45);
 
         let global_inspector = inspect::component::inspector();
@@ -1420,6 +1530,33 @@ mod tests {
                         }
                     }
                 },
+                charge_phase: contains {
+                    metadata: contains {
+                        name: "charge_phase",
+                        type: "enum",
+                    },
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![BatteryChargePhase::Done as u64],
+                            }
+                        }
+                    }
+                },
+                input_current: contains {
+                    metadata: contains {
+                        name: "input_current",
+                        type: "numeric",
+                        units: "uA",
+                    },
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![i64::from(INPUT_CURRENT_UA)],
+                            }
+                        }
+                    }
+                },
             }
         });
 
@@ -1437,6 +1574,328 @@ mod tests {
                     last_anomaly_reason: "charger_flapping",
                 },
             },
+        });
+    }
+
+    /// Verifies that charge_phase records only on phase transitions (including unknown ordinals)
+    /// and input_current records positive, zero, and negative microamp readings while ignoring
+    /// absent values.
+    #[fuchsia::test]
+    async fn test_charge_phase_and_input_current_recorders() {
+        const INPUT_CURRENT_CHARGING_UA: i32 = 1_500_000;
+        const INPUT_CURRENT_ZERO_UA: i32 = 0;
+        const INPUT_CURRENT_OTG_UA: i32 = -500_000;
+
+        let (_dir, recorders) = create_recorders();
+        let base_info = fpower::BatteryInfo::default();
+
+        recorders.record_battery_update(
+            &base_info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::None),
+                input_current_ua: Some(INPUT_CURRENT_CHARGING_UA),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        recorders.record_battery_update(
+            &base_info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::Trickle),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        recorders.record_battery_update(
+            &base_info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::Fast),
+                input_current_ua: Some(INPUT_CURRENT_ZERO_UA),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        // Repeated Fast phase should be deduplicated, while the negative OTG input current still
+        // records.
+        recorders.record_battery_update(
+            &base_info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::Fast),
+                input_current_ua: Some(INPUT_CURRENT_OTG_UA),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        // Absent phase leaves `previous_charge_phase` unchanged.
+        recorders.record_battery_update(&base_info, ChargerInspectSnapshot::default());
+        for phase in [
+            fcharger::ChargePhase::Taper,
+            fcharger::ChargePhase::TopOff,
+            fcharger::ChargePhase::Done,
+            fcharger::ChargePhase::unknown(),
+        ] {
+            recorders.record_battery_update(
+                &base_info,
+                ChargerInspectSnapshot {
+                    charge_phase: Some(phase),
+                    ..ChargerInspectSnapshot::default()
+                },
+            );
+        }
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            power_observability_state_recorders: contains {
+                charge_phase: contains {
+                    metadata: contains {
+                        name: "charge_phase",
+                        type: "enum",
+                        states: {
+                            "Unknown": BatteryChargePhase::Unknown as u64,
+                            "None": BatteryChargePhase::None as u64,
+                            "Trickle": BatteryChargePhase::Trickle as u64,
+                            "Fast": BatteryChargePhase::Fast as u64,
+                            "Taper": BatteryChargePhase::Taper as u64,
+                            "TopOff": BatteryChargePhase::TopOff as u64,
+                            "Done": BatteryChargePhase::Done as u64,
+                        }
+                    },
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargePhase::None as u64,
+                                    BatteryChargePhase::Trickle as u64,
+                                    BatteryChargePhase::Fast as u64,
+                                    BatteryChargePhase::Taper as u64,
+                                    BatteryChargePhase::TopOff as u64,
+                                    BatteryChargePhase::Done as u64,
+                                    BatteryChargePhase::Unknown as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                input_current: contains {
+                    metadata: contains {
+                        name: "input_current",
+                        type: "numeric",
+                        units: "uA",
+                    },
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    i64::from(INPUT_CURRENT_CHARGING_UA),
+                                    i64::from(INPUT_CURRENT_ZERO_UA),
+                                    i64::from(INPUT_CURRENT_OTG_UA),
+                                ],
+                            }
+                        }
+                    }
+                },
+            }
+        });
+    }
+
+    /// Verifies that level_percent emits an anchor sample on charge_status transitions without
+    /// duplicating samples when level and status change together or polluting time_to_full, and
+    /// that each level_percent timestamp is at least as recent as the matching charge_status
+    /// timestamp.
+    #[fuchsia::test]
+    async fn test_level_percent_anchors_on_charge_status_transitions() {
+        const LEVEL_FULL: f32 = 100.0;
+        const LEVEL_DROP: f32 = 99.0;
+        const EXPECTED_TRANSITIONS: usize = 4;
+        const TTF_INITIAL_SECS: u64 = 600;
+        const TTF_IGNORED_SECS: u64 = 500;
+        const TTF_RESUME_SECS: u64 = 900;
+        const BATTERY_LIFE_SECS: i64 = 3_600;
+
+        let (_dir, recorders) = create_recorders();
+
+        // 1. Initial (100%, Charging, FullCharge(600s)) records level and time_to_full once.
+        recorders.record_battery_update(
+            &fpower::BatteryInfo {
+                level_percent: Some(LEVEL_FULL),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                time_remaining: Some(fpower::TimeRemaining::FullCharge(
+                    zx::MonotonicDuration::from_seconds(TTF_INITIAL_SECS as i64).into_nanos(),
+                )),
+                ..Default::default()
+            },
+            ChargerInspectSnapshot::default(),
+        );
+
+        // 2. Unchanged (100%, Charging) is a no-op for level_percent, charge_status, and
+        //    time_to_full.
+        recorders.record_battery_update(
+            &fpower::BatteryInfo {
+                level_percent: Some(LEVEL_FULL),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                time_remaining: Some(fpower::TimeRemaining::FullCharge(
+                    zx::MonotonicDuration::from_seconds(TTF_IGNORED_SECS as i64).into_nanos(),
+                )),
+                ..Default::default()
+            },
+            ChargerInspectSnapshot::default(),
+        );
+
+        // 3. Status transitions Charging -> Full at unchanged 100%: anchors level_percent without
+        //    appending to time_to_full.
+        recorders.record_battery_update(
+            &fpower::BatteryInfo {
+                level_percent: Some(LEVEL_FULL),
+                charge_status: Some(fpower::ChargeStatus::Full),
+                time_remaining: Some(fpower::TimeRemaining::FullCharge(0)),
+                ..Default::default()
+            },
+            ChargerInspectSnapshot::default(),
+        );
+
+        // 4. Status transitions Full -> Discharging at unchanged 100%: anchors level_percent again.
+        recorders.record_battery_update(
+            &fpower::BatteryInfo {
+                level_percent: Some(LEVEL_FULL),
+                charge_status: Some(fpower::ChargeStatus::Discharging),
+                time_remaining: Some(fpower::TimeRemaining::BatteryLife(
+                    zx::MonotonicDuration::from_seconds(BATTERY_LIFE_SECS).into_nanos(),
+                )),
+                ..Default::default()
+            },
+            ChargerInspectSnapshot::default(),
+        );
+
+        // 5. Simultaneous level drop and status change (99%, Charging): records 99 once and
+        //    updates time_to_full.
+        recorders.record_battery_update(
+            &fpower::BatteryInfo {
+                level_percent: Some(LEVEL_DROP),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                time_remaining: Some(fpower::TimeRemaining::FullCharge(
+                    zx::MonotonicDuration::from_seconds(TTF_RESUME_SECS as i64).into_nanos(),
+                )),
+                ..Default::default()
+            },
+            ChargerInspectSnapshot::default(),
+        );
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            power_observability_state_recorders: contains {
+                level_percent: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    LEVEL_FULL as u64,
+                                    LEVEL_FULL as u64,
+                                    LEVEL_FULL as u64,
+                                    LEVEL_DROP as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                charge_status: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargeStatus::Charging as u64,
+                                    BatteryChargeStatus::Full as u64,
+                                    BatteryChargeStatus::Discharging as u64,
+                                    BatteryChargeStatus::Charging as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                time_to_full: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![TTF_INITIAL_SECS, TTF_RESUME_SECS],
+                            }
+                        }
+                    }
+                },
+            }
+        });
+
+        let hierarchy = inspect::reader::read(global_inspector).await.unwrap();
+        let read_times = |recorder_name: &str| -> Vec<i64> {
+            let prop = hierarchy
+                .get_property_by_path(&[
+                    "power_observability_state_recorders",
+                    recorder_name,
+                    "history",
+                    "shards",
+                    "0",
+                    "times",
+                ])
+                .expect("times property present");
+            match prop.int_array().expect("times is IntArray") {
+                inspect::hierarchy::ArrayContent::Values(values) => values.clone(),
+                other => panic!("unexpected times array format: {other:?}"),
+            }
+        };
+        let status_times = read_times("charge_status");
+        let level_times = read_times("level_percent");
+        assert_eq!(status_times.len(), EXPECTED_TRANSITIONS);
+        assert_eq!(level_times.len(), EXPECTED_TRANSITIONS);
+        // Persisted `state_recorder` timestamps are truncated to milliseconds, so equal
+        // timestamps are expected when both recorders log inside the same update.
+        for (i, (level_ts, status_ts)) in level_times.iter().zip(status_times.iter()).enumerate() {
+            assert!(
+                level_ts >= status_ts,
+                "transition {i}: level timestamp ({level_ts}) < status timestamp ({status_ts})"
+            );
+        }
+    }
+
+    /// Verifies that charger disconnects transition an active `charge_phase` to `Unknown`
+    /// once, do not record before a phase has been observed, and allow subsequent updates to
+    /// record again.
+    #[fuchsia::test]
+    async fn test_charger_disconnect_unlatches_charge_phase() {
+        let (_dir, recorders) = create_recorders();
+        let base_info = fpower::BatteryInfo::default();
+
+        // Disconnect before any charger phase is observed must not create a spurious entry.
+        recorders.record_charger_disconnect();
+
+        recorders.record_battery_update(
+            &base_info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::Fast),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        recorders.record_charger_disconnect();
+        // Consecutive disconnects must not duplicate `Unknown`.
+        recorders.record_charger_disconnect();
+        recorders.record_battery_update(
+            &base_info,
+            ChargerInspectSnapshot {
+                charge_phase: Some(fcharger::ChargePhase::Fast),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            power_observability_state_recorders: contains {
+                charge_phase: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargePhase::Fast as u64,
+                                    BatteryChargePhase::Unknown as u64,
+                                    BatteryChargePhase::Fast as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+            }
         });
     }
 

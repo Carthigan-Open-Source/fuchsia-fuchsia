@@ -2,15 +2,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN because `bazel2gn` skips `fx_package` and
-# `//src/starnix/tests/thermal:starnix_thermal_module_test` includes
-# `//src/power/testing/fake-thermal-sensor-manager:package` in `subpackages`.
-fuchsia_package("package") {
+# Bridged in GN because
+# `//src/starnix/tests/thermal:starnix_thermal_module_test` consumes this
+# package via `subpackages`, and `bazel2gn` ignores non-test `fx_package()`.
+bazel_fuchsia_package("package") {
   testonly = true
+  bazel_config = "fuchsia_platform"
   package_name = "fake-thermal-sensor-manager"
-  deps = [ ":component" ]
 }
 
 group("tests") {

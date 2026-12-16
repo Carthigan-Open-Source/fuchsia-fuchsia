@@ -25,7 +25,6 @@ group("tests") {
     "ld:tests",
     "memory_barriers:tests",
     "power:tests",
-    "scheduler:tests",
     "sys/component:tests",
     "sys/service/cpp:tests",
     "syslog:tests",

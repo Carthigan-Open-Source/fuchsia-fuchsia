@@ -65,8 +65,10 @@ REMEDIATION_BY_RULE = {
         "(in a separate CL below the migration when the directory is outside its scope)."
     ),
     "bazel_no_test_suite_rollups": (
-        "Delete the test_suite() and any references to it; the area's\n"
-        "bazel_test_suite() pattern in BUILD.gn finds the tests instead."
+        "Delete the rollup target (test_suite(), or a stamp_group(), alias(), or\n"
+        "filegroup() that only wraps tests) and any references to it, including\n"
+        "deps from parent BUILD.gn groups; the area's bazel_test_suite() pattern\n"
+        "in BUILD.gn finds the tests instead."
     ),
     "bazel_target_visibility": (
         "Replace \"//visibility:public\" with the visibility find_rdeps recommends\n"

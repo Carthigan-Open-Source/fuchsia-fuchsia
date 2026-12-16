@@ -48,13 +48,6 @@ class LdStartupSpawnProcessTests : public ::testing::Test, public LdLoadZirconPr
 
   ~LdStartupSpawnProcessTests();
 
- protected:
-  static void SetUpTestSuite() {
-    GTEST_SKIP() << "TODO(https://fxbug.dev/479521328): system program loader "
-                    "testing disabled due to stack size issues "
-                    "in startup dynamic linker";
-  }
-
  private:
   zx::vmo executable_;
 };

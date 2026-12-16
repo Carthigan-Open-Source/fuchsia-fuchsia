@@ -59,7 +59,9 @@ test("dl-unittests") {
     # need it.
     ldflags = [ "-Wl,--export-dynamic-symbol=__tls_get_addr" ]
 
-    if (!is_fuchsia) {
+    if (is_fuchsia) {
+      sources += [ "dl-ldsvc-tests.cc" ]
+    } else {
       # For the host test, this sets a DT_RUNPATH using $ORIGIN to find where
       # the modules are copied into a subdirectory of $host_out_dir (where the
       # test executable will be).

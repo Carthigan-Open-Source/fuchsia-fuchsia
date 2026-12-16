@@ -4,7 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::allocator::{AllocError, Allocator, DefaultAllocator};
+use crate::allocator::{AllocError, Allocator, DefaultAllocator, PinSafeAllocator};
+use core::convert::Infallible;
 use core::mem::{DropGuard, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
@@ -176,26 +177,45 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
         this.ptr.as_ptr()
     }
 
-    /// Consumes the `Box`, returning a mutable reference to `T`.
-    ///
-    /// The memory will be leaked, and never deallocated.
-    ///
-    /// # Note
-    ///
-    /// The allocator `A` is also leaked. This is intentional and matches the
-    /// behavior of `std::boxed::Box::leak`, ensuring that a stateful allocator
-    /// remains valid as long as the leaked reference.
-    ///
     /// Consumes the `Box`, returning a raw pointer and the allocator.
     ///
     /// The memory will be leaked, and never deallocated unless reconstructed.
     pub fn into_raw_with_allocator(this: Self) -> (*mut T, A) {
+        let (ptr, allocator) = Self::into_non_null_with_allocator(this);
+        (ptr.as_ptr(), allocator)
+    }
+
+    /// Consumes the `Box`, returning its pointer and the allocator.
+    ///
+    /// The memory will be leaked, and never deallocated unless reconstructed.
+    #[inline]
+    #[must_use = "losing the pointer will leak memory"]
+    pub fn into_non_null_with_allocator(this: Self) -> (NonNull<T>, A) {
         let me = core::mem::ManuallyDrop::new(this);
-        let ptr = me.ptr.as_ptr();
+        let ptr = me.ptr;
         // SAFETY: We are moving the allocator out of `me`, and `me` is ManuallyDrop
         // so its Drop implementation (which would deallocate) will not run.
         let allocator = unsafe { core::ptr::read(&me.allocator) };
         (ptr, allocator)
+    }
+
+    /// Pins the `Box`. A value that is not `Unpin` can't move again: `Box` gives no `&mut T` out
+    /// of a `Pin`.
+    ///
+    /// `A: PinSafeAllocator` so that leaking the `Pin` can't free the block under a pinned value.
+    pub const fn into_pin(this: Self) -> Pin<Self>
+    where
+        A: PinSafeAllocator,
+    {
+        // SAFETY: `Box` is not `#[fundamental]` or `Clone`, and its `Deref` and `DerefMut` keep the
+        // pointee at the same address across moves of the `Box` (by `Allocator` Clause 3), which
+        // `Pin::new_unchecked` requires of the pointer. `Box` never moves the value, and gives no
+        // `&mut T` out of a `Pin`, so it is never moved out of the pinned `Box`. `Box` drops the
+        // value in place before `A` frees the block, and `A: PinSafeAllocator` keeps the block
+        // valid and not reused until then, even if the `Pin` is leaked, so the value is never
+        // invalidated without being dropped. (The value is not necessarily on the heap: a
+        // zero-sized value or an empty slice uses a dangling pointer, which is never freed.)
+        unsafe { Pin::new_unchecked(this) }
     }
 }
 
@@ -230,6 +250,15 @@ impl<T: ?Sized> Box<T, DefaultAllocator> {
     pub fn into_raw(this: Self) -> *mut T {
         let (ptr, _) = Box::into_raw_with_allocator(this);
         ptr
+    }
+
+    /// Consumes the `Box`, returning its pointer.
+    ///
+    /// The memory will be leaked, and never deallocated unless reconstructed.
+    #[inline]
+    #[must_use = "losing the pointer will leak memory"]
+    pub fn into_non_null(this: Self) -> NonNull<T> {
+        Self::into_non_null_with_allocator(this).0
     }
 }
 
@@ -285,13 +314,81 @@ impl<T, A: Allocator> Box<[T], A> {
             }
         });
         let (slice, init) = &mut *guard;
-        for (i, dst) in slice.iter_mut().enumerate() {
-            dst.write(f(i)?);
+        let slice = &mut **slice;
+        // Avoid `iter_mut()` so LLVM keeps `calloc` fusion and exact trip counts.
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..slice.len() {
+            slice[i].write(f(i)?);
             *init += 1;
         }
         let (slice, _) = DropGuard::dismiss(guard);
         // SAFETY: Every element of `slice` was initialized in the loop above.
         Ok(unsafe { slice.assume_init() })
+    }
+
+    /// Tries to allocate a new slice of the given length with every element `T::default()`.
+    pub fn try_new_default_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
+    where
+        T: Default,
+    {
+        Self::try_from_fn_in(len, allocator, |_| Ok(T::default()))
+    }
+
+    /// Tries to allocate a new pinned slice of length `len` and initialize each element in place
+    /// with the initializer `init()` returns.
+    ///
+    /// If an initializer panics, the elements initialized so far are dropped in place before the
+    /// storage is freed, so pinned elements are never deallocated without being dropped first.
+    pub fn try_pin_init_slice_in<I, F>(
+        len: usize,
+        mut init: F,
+        allocator: A,
+    ) -> Result<Pin<Self>, AllocError>
+    where
+        A: PinSafeAllocator,
+        F: FnMut() -> I,
+        I: PinInit<T, Infallible>,
+    {
+        let slice = Self::try_new_uninit_slice_in(len, allocator)?;
+        // The elements are initialized through `base`, never through a reference to the slice,
+        // so that neither initialized elements nor the pointers they hold are invalidated.
+        let (raw, allocator) = Box::into_non_null_with_allocator(slice);
+        let base = raw.cast::<T>();
+        let mut guard =
+            DropGuard::new((raw, allocator, 0usize), |(raw, allocator, initialized)| {
+                core::hint::cold_path();
+                let _free = DropGuard::new((raw, allocator), |(raw, allocator)| {
+                    // SAFETY: `raw` and `allocator` came from
+                    // `Box::into_non_null_with_allocator`, and the elements are `MaybeUninit`, so
+                    // freeing drops nothing.
+                    drop(unsafe { Box::from_non_null_in(raw, allocator) });
+                });
+                if core::mem::needs_drop::<T>() {
+                    // SAFETY: The first `initialized` elements were initialized in place below and
+                    // have not yet been dropped; slice drop glue drops the rest even if one `Drop`
+                    // unwinds, before `_free` deallocates the storage.
+                    unsafe { NonNull::slice_from_raw_parts(base, initialized).drop_in_place() };
+                }
+            });
+        for i in 0..len {
+            // SAFETY: `i < len`, so `base.add(i)` is in bounds of the allocation.
+            let slot = unsafe { base.add(i) };
+            // SAFETY: `slot` is a valid, aligned, writable pointer to uninitialized memory inside
+            // the newly allocated buffer. The buffer is never moved or resized, and it is returned
+            // as a `Pin` below (or its initialized elements are dropped in place by `guard`), so
+            // the element is never moved before it is dropped, satisfying `PinInit`.
+            match unsafe { init().__pinned_init(slot.as_ptr()) } {
+                Ok(()) => guard.2 += 1,
+                Err(never) => match never {},
+            }
+        }
+        let (_, allocator, _) = DropGuard::dismiss(guard);
+
+        // SAFETY: `raw` and `allocator` came from `Box::into_non_null_with_allocator`, and all
+        // `len` elements were initialized by the loop above.
+        let b =
+            unsafe { Box::from_non_null_in(NonNull::slice_from_raw_parts(base, len), allocator) };
+        Ok(Box::into_pin(b))
     }
 }
 
@@ -325,6 +422,24 @@ impl<T> Box<[T], DefaultAllocator> {
         F: FnMut(usize) -> Result<T, E>,
     {
         Self::try_from_fn_in(len, DefaultAllocator, f)
+    }
+
+    /// Tries to allocate a new slice of the given length with every element `T::default()`.
+    pub fn try_new_default_slice(len: usize) -> Result<Self, AllocError>
+    where
+        T: Default,
+    {
+        Self::try_new_default_slice_in(len, DefaultAllocator)
+    }
+
+    /// Tries to allocate a new pinned slice of length `len` and initialize each element in place
+    /// with the initializer `init()` returns.
+    pub fn try_pin_init_slice<I, F>(len: usize, init: F) -> Result<Pin<Self>, AllocError>
+    where
+        F: FnMut() -> I,
+        I: PinInit<T, Infallible>,
+    {
+        Self::try_pin_init_slice_in(len, init, DefaultAllocator)
     }
 }
 
@@ -369,10 +484,10 @@ impl<T, A: Allocator> Box<[MaybeUninit<T>], A> {
     ///
     /// The caller must guarantee that the values are initialized.
     pub unsafe fn assume_init(self) -> Box<[T], A> {
-        let (ptr, allocator) = Box::into_raw_with_allocator(self);
-        let ptr = ptr as *mut [T];
+        let (ptr, allocator) = Box::into_non_null_with_allocator(self);
+        let ptr = NonNull::slice_from_raw_parts(ptr.cast::<T>(), ptr.len());
         // SAFETY: The caller must guarantee that the values are initialized.
-        unsafe { Box::from_raw_in(ptr, allocator) }
+        unsafe { Box::from_non_null_in(ptr, allocator) }
     }
 
     /// Tries to grow the slice to a new length.
@@ -471,7 +586,10 @@ impl<T, A: Allocator> Box<T, A> {
     pub fn try_pin_init_in<E: PinInitError>(
         init: impl PinInit<T, E>,
         allocator: A,
-    ) -> Result<Pin<Self>, E::Error> {
+    ) -> Result<Pin<Self>, E::Error>
+    where
+        A: PinSafeAllocator,
+    {
         let mut b = Self::try_new_uninit_in(allocator).map_err(E::from_alloc_error)?;
         // SAFETY: `b.as_mut_ptr()` points to valid, aligned, uninitialized storage for `T`, which
         // is never moved out of the box as the box is pinned below (or is deallocated without
@@ -479,8 +597,7 @@ impl<T, A: Allocator> Box<T, A> {
         unsafe { init.__pinned_init(b.as_mut_ptr()).map_err(E::into_error)? };
         // SAFETY: `b` was fully initialized in place above.
         let b = unsafe { b.assume_init() };
-        // SAFETY: The allocation owned by `b` is never moved out of the box.
-        Ok(unsafe { Pin::new_unchecked(b) })
+        Ok(Box::into_pin(b))
     }
 
     /// Constructs a new box with uninitialized contents on the heap.
@@ -531,9 +648,9 @@ impl<T, A: Allocator> Box<MaybeUninit<T>, A> {
     ///
     /// The caller must guarantee that the value is initialized.
     pub unsafe fn assume_init(self) -> Box<T, A> {
-        let (ptr, allocator) = Box::into_raw_with_allocator(self);
+        let (ptr, allocator) = Box::into_non_null_with_allocator(self);
         // SAFETY: The caller must guarantee that the value is initialized.
-        unsafe { Box::from_raw_in(ptr as *mut T, allocator) }
+        unsafe { Box::from_non_null_in(ptr.cast::<T>(), allocator) }
     }
 }
 
@@ -560,14 +677,20 @@ impl<T: ?Sized, A: Allocator> DerefMut for Box<T, A> {
 
 impl<T: ?Sized, A: Allocator> Drop for Box<T, A> {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` is valid and was allocated by this allocator.
-        unsafe {
-            let value = self.ptr.as_mut();
-            let layout = core::alloc::Layout::for_value(value);
-            core::ptr::drop_in_place(value);
-            if layout.size() > 0 {
-                self.allocator.deallocate(self.ptr.cast::<u8>(), layout);
-            }
+        // SAFETY: `self.ptr` is a valid pointer to `T` whose total size fits in `isize`, so its
+        // layout is safe to read without creating a reference.
+        let layout = unsafe { core::alloc::Layout::for_value_raw(self.ptr.as_ptr()) };
+        // SAFETY: `self.ptr` is non-null, aligned, and valid for reads and writes of an
+        // initialized `T`, uniquely owned by this `Box`, and dropped only here. No reference to
+        // the pointee exists (`drop` has `&mut self` and none was created above), so the
+        // destructors of its parts do not alias anything.
+        unsafe { core::ptr::drop_in_place(self.ptr.as_ptr()) };
+        if layout.size() > 0 {
+            // SAFETY: A nonzero size excludes the dangling sentinels of empty slices and
+            // zero-sized types, so `self.ptr` is non-null and aligned, and was allocated by
+            // `self.allocator` with the layout of this value, which `layout` is. The value was
+            // just dropped and nothing aliases the block.
+            unsafe { self.allocator.deallocate(self.ptr.cast::<u8>(), layout) };
         }
     }
 }
@@ -676,6 +799,178 @@ mod tests {
     }
 
     #[test]
+    fn test_box_try_new_default_slice() {
+        let b = Box::<[u32]>::try_new_default_slice(5).unwrap();
+        assert_eq!(*b, [0; 5]);
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct MyInt(i32);
+        impl Default for MyInt {
+            fn default() -> Self {
+                Self(42)
+            }
+        }
+        let b = Box::<[MyInt]>::try_new_default_slice(3).unwrap();
+        assert_eq!(*b, [MyInt(42), MyInt(42), MyInt(42)]);
+
+        // An empty slice and a slice of ZSTs never touch the allocator.
+        let empty = Box::<[u32], AlwaysFailingAllocator>::try_new_default_slice_in(
+            0,
+            AlwaysFailingAllocator,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+        let zsts = Box::<[()], AlwaysFailingAllocator>::try_new_default_slice_in(
+            4,
+            AlwaysFailingAllocator,
+        )
+        .unwrap();
+        assert_eq!(zsts.len(), 4);
+    }
+
+    #[test]
+    fn test_box_try_new_default_slice_drop() {
+        static DROPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        #[derive(Default)]
+        struct Counted(u8);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        DROPS.store(0, core::sync::atomic::Ordering::Relaxed);
+        let alloc = TrackingAllocator::new();
+        {
+            let b = Box::<[Counted], TrackingAllocator>::try_new_default_slice_in(3, alloc.clone())
+                .unwrap();
+            assert!(b.iter().all(|c| c.0 == 0));
+            assert_eq!(b.len(), 3);
+            assert_eq!(alloc.allocated.borrow().len(), 1);
+            assert_eq!(DROPS.load(core::sync::atomic::Ordering::Relaxed), 0);
+        }
+        assert_eq!(DROPS.load(core::sync::atomic::Ordering::Relaxed), 3);
+        assert!(alloc.allocated.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_box_try_new_default_slice_failing() {
+        let b = Box::<[u32], AlwaysFailingAllocator>::try_new_default_slice_in(
+            5,
+            AlwaysFailingAllocator,
+        );
+        assert!(b.is_err());
+    }
+
+    #[test]
+    fn test_box_try_pin_init_slice() {
+        let dropped = core::cell::Cell::new(false);
+        let mut init_count = 0;
+        {
+            let b = Box::<[PinnedTest<'_>]>::try_pin_init_slice(3, || {
+                init_count += 1;
+                PinnedTest::new(&dropped)
+            })
+            .unwrap();
+            assert_eq!(b.len(), 3);
+            assert!(b.iter().all(|e| core::ptr::eq(e.self_ptr, e)));
+            let b = core::convert::identity(b);
+            assert!(b.iter().all(|e| core::ptr::eq(e.self_ptr, e)));
+            assert!(!dropped.get());
+        }
+        assert_eq!(init_count, 3);
+        assert!(dropped.get());
+
+        let empty = Box::<[u32], AlwaysFailingAllocator>::try_pin_init_slice_in(
+            0,
+            || -> u32 { panic!("initializer must not run for an empty slice") },
+            AlwaysFailingAllocator,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+        let zsts = Box::<[()], AlwaysFailingAllocator>::try_pin_init_slice_in(
+            4,
+            || (),
+            AlwaysFailingAllocator,
+        )
+        .unwrap();
+        assert_eq!(zsts.len(), 4);
+    }
+
+    #[test]
+    fn test_box_try_pin_init_slice_failing() {
+        let b = Box::<[u32], AlwaysFailingAllocator>::try_pin_init_slice_in(
+            5,
+            || -> u32 { panic!("initializer must not run on allocation failure") },
+            AlwaysFailingAllocator,
+        );
+        assert!(b.is_err());
+    }
+
+    #[test]
+    fn test_box_try_pin_init_slice_drop() {
+        let drop_log = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let alloc = TrackingAllocator::new();
+        {
+            let mut next = 0;
+            let b = Box::<[OrderedDrop<'_>], TrackingAllocator>::try_pin_init_slice_in(
+                3,
+                || {
+                    next += 1;
+                    OrderedDrop { index: next, log: &drop_log }
+                },
+                alloc.clone(),
+            )
+            .unwrap();
+            assert_eq!(b.iter().map(|e| e.index).sum::<usize>(), 1 + 2 + 3);
+            assert_eq!(alloc.allocated.borrow().len(), 1);
+            assert!(drop_log.borrow().is_empty());
+        }
+        assert_eq!(*drop_log.borrow(), [1, 2, 3]);
+        assert!(alloc.allocated.borrow().is_empty());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    #[should_panic(expected = "init panic at 3")]
+    fn test_box_try_pin_init_slice_unwind_cleanup() {
+        let drop_log = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let alloc = TrackingAllocator::new();
+        let _verify = DropGuard::new((), |()| {
+            assert_eq!(*drop_log.borrow(), [0, 1, 2]);
+            assert!(alloc.allocated.borrow().is_empty());
+        });
+        let mut next = 0;
+        let _ = Box::<[OrderedDrop<'_>], TrackingAllocator>::try_pin_init_slice_in(
+            5,
+            || {
+                if next == 3 {
+                    panic!("init panic at 3");
+                }
+                next += 1;
+                OrderedDrop { index: next - 1, log: &drop_log }
+            },
+            alloc.clone(),
+        );
+    }
+
+    #[test]
+    fn test_box_into_pin() {
+        let mut b = Box::<[u32]>::try_new_default_slice(2).unwrap();
+        b[0] = 1;
+        b[1] = 2;
+        let elements: *const [u32] = &*b;
+
+        let mut pinned = Box::into_pin(b);
+        assert!(core::ptr::eq(&*pinned, elements));
+        assert_eq!(*pinned, [1, 2]);
+
+        // `Unpin` elements may still be mutated through the pin.
+        pinned.as_mut().get_mut()[0] = 3;
+        assert_eq!(*pinned, [3, 2]);
+    }
+
+    #[test]
     #[should_panic]
     fn test_box_slice_out_of_bounds() {
         let b = Box::<[u32]>::try_new_uninit_slice(5).unwrap();
@@ -722,6 +1017,9 @@ mod tests {
             Err(AllocError)
         }
     }
+
+    // SAFETY: `AlwaysFailingAllocator` never yields an allocation.
+    unsafe impl PinSafeAllocator for AlwaysFailingAllocator {}
 
     #[test]
     fn test_box_try_new_failing() {
@@ -942,6 +1240,9 @@ mod tests {
             Ok(new_ptr)
         }
     }
+
+    // SAFETY: `TrackingAllocator` allocates from `DefaultAllocator` and frees only in `deallocate`.
+    unsafe impl PinSafeAllocator for TrackingAllocator {}
 
     #[test]
     fn test_empty_slice_and_zst_allocator_interactions() {

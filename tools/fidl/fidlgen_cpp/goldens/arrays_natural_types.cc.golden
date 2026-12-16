@@ -47,6 +47,46 @@ test_arrays::StructSmallArray::a() const {
   return *this;
 }
 
+::test_arrays::StructConstSizedArray::StructConstSizedArray(Storage_ storage) noexcept : storage_(std::move(storage)) {}
+::test_arrays::StructConstSizedArray::StructConstSizedArray(::std::array<uint32_t, 4> a) noexcept
+    : storage_({.a = std::move(a)}) {}
+
+::test_arrays::StructConstSizedArray::StructConstSizedArray(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : StructConstSizedArray(Storage_{
+                                                                                                                              .a = ::fidl::internal::DefaultConstructPossiblyInvalidObject<::std::array<uint32_t, 4>>::Make(),
+                                                                                                                          }) {}
+::test_arrays::StructConstSizedArray::StructConstSizedArray(const ::test_arrays::StructConstSizedArray& other) noexcept : ::test_arrays::StructConstSizedArray(other.CloneStorage_()) {}
+
+::test_arrays::StructConstSizedArray& test_arrays::StructConstSizedArray::operator=(const ::test_arrays::StructConstSizedArray& other) noexcept {
+  storage_ = other.CloneStorage_();
+  return *this;
+}
+
+bool test_arrays::StructConstSizedArray::operator==(const StructConstSizedArray& other) const noexcept {
+  return ::fidl::internal::NaturalStructCodingTraits<::test_arrays::StructConstSizedArray, 16>::Equal(this, &other);
+}
+
+bool test_arrays::StructConstSizedArray::operator!=(const StructConstSizedArray& other) const noexcept {
+  return !::fidl::internal::NaturalStructCodingTraits<::test_arrays::StructConstSizedArray, 16>::Equal(this, &other);
+}
+
+::test_arrays::StructConstSizedArray::Storage_ test_arrays::StructConstSizedArray::CloneStorage_() const {
+  return Storage_{
+      ::fidl::internal::NaturalClone(storage_.a)};
+}
+const ::std::array<uint32_t, 4>&
+test_arrays::StructConstSizedArray::a() const {
+  return storage_.a;
+}
+
+::std::array<uint32_t, 4>& ::test_arrays::StructConstSizedArray::a() {
+  return storage_.a;
+}
+
+::test_arrays::StructConstSizedArray& ::test_arrays::StructConstSizedArray::a(::std::array<uint32_t, 4> value) {
+  storage_.a = std::move(value);
+  return *this;
+}
+
 ::test_arrays::StructLargeArray::StructLargeArray(Storage_ storage) noexcept : storage_(std::move(storage)) {}
 ::test_arrays::StructLargeArray::StructLargeArray(::std::array<uint32_t, 100> a) noexcept
     : storage_({.a = std::move(a)}) {}

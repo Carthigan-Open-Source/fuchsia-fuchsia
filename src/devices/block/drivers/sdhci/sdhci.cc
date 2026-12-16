@@ -420,6 +420,20 @@ void Sdhci::RegisterVmo(RegisterVmoRequestView request, fdf::Arena& arena,
       completer.buffer(arena).ReplyError(status);
       return;
     }
+    // The ADMA2 path pins the entire VMO and computes physical addresses from the registered
+    // offset, so the registered range must lie within the pinned VMO. Check against the pinned
+    // length rather than an earlier size query, as a VMO cannot be resized while it is pinned.
+    const fzl::PinnedVmo& pinned = stored_vmo.pinned_vmo();
+    uint64_t pinned_size = 0;
+    for (uint32_t i = 0; i < pinned.region_count(); i++) {
+      pinned_size += pinned.region(i).size;
+    }
+    if (request->offset > pinned_size || request->size > (pinned_size - request->offset)) {
+      fdf::error("Invalid size or offset for VMO {} for client {}", request->vmo_id,
+                 request->client_id);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
   } else {
     zx_status_t status = stored_vmo.Map(ZX_VM_PERM_READ | write_perm);
     if (status != ZX_OK) {

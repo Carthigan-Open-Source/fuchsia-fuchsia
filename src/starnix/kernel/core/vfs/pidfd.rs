@@ -188,6 +188,10 @@ impl FileOps for PidFdFileObject {
         Ok(self.pid.clone())
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -196,7 +200,10 @@ impl FileOps for PidFdFileObject {
         events: FdEvents,
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
-        let terminated_event = self.terminated_event.as_ref()?;
+        let Some(terminated_event) = self.terminated_event.as_ref() else {
+            // Already-exited zombie pidfds are immediately readable (`POLLIN`) via `query_events`.
+            return Some(WaitCanceler::new_noop());
+        };
         let signal_handler = SignalHandler {
             inner: SignalHandlerInner::ZxHandle(PidFdFileObject::get_events_from_signals),
             event_handler: handler,
@@ -262,6 +269,34 @@ mod test {
             assert_eq!(file.as_pid().unwrap(), thread_group.leader);
             assert!(file.flags().contains(OpenFlags::NONBLOCK));
             assert_eq!(file.query_events(current_task).unwrap(), FdEvents::empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_zombie_pidfd_supports_epoll() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(PidFdFileObject {
+                    pid: current_task.thread_group().leader.clone(),
+                    terminated_event: None,
+                }),
+                OpenFlags::RDONLY,
+                "[pidfd]",
+            );
+            assert!(file.supports_epoll());
+            let waiter = Waiter::new();
+            let canceler =
+                file.wait_async(current_task, &waiter, FdEvents::POLLIN, EventHandler::None);
+            assert!(canceler.is_some());
+            if let Some(canceler) = canceler {
+                canceler.cancel();
+            }
+            assert_eq!(
+                file.query_events(current_task).unwrap(),
+                FdEvents::POLLIN | FdEvents::POLLRDNORM
+            );
         })
         .await;
     }

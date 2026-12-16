@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.hardware.compat",
+    testonly = True,
+    srcs = ["compat.test.fidl"],
+    enable_banjo = True,
+    # fidlgen_rust_next panics on the @transport("Banjo") protocol in compat.test.fidl.
+    enable_rust_next = False,
+    visibility = [
+        "//src/devices/tests/v2/compat/leaf:__pkg__",
+        "//src/devices/tests/v2/compat/root:__pkg__",
+    ],
+    deps = ["//zircon/vdso/zx"],
+)

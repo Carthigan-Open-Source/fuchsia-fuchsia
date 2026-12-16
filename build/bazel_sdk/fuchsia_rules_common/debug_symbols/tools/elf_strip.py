@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 
 from debug_symbols.tools.pylib import elf_info
 
@@ -39,7 +40,7 @@ def create_empty(path: str) -> None:
     write_file(path, "")
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--debug", action="store_true", default=False, help="Enable debug logs"
@@ -49,7 +50,7 @@ def main() -> int:
     parser.add_argument("elf_stripped", help="Output ELF file path.")
     parser.add_argument("ids_txt", help="Output ids.txt file path.")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     log_func = None
     if args.debug:
@@ -73,11 +74,16 @@ def main() -> int:
     env.pop("RUNFILES_DIR", None)
     env.pop("RUNFILES_MANIFEST_FILE", None)
 
-    # Strip symbols from the ELF.
+    # Strip section headers from executables to match GN (--strip-sections).
+    # Keep --strip-all for shared libraries and drivers so they retain section
+    # headers and match GN solink outputs.
+    strip_flag = (
+        "--strip-sections" if elf_file.is_executable() else "--strip-all"
+    )
     subprocess.check_call(
         [
             args.objcopy,
-            "--strip-all",
+            strip_flag,
             args.elf_with_symbols_file,
             args.elf_stripped,
         ],

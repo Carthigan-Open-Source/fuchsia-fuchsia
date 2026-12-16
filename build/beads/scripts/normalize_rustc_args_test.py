@@ -77,6 +77,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             ("@shell:foo", ""),
             ("--emit=dep-info", ""),
             ("-Zdep-info-omit-d-target", ""),
+            ("-Ztemps-dir=exe.unstripped/foo.rustc_temps", ""),
             ("--error-format=human", ""),
             ("--remote-only", ""),
             ("--remote-inputs=foo.json", ""),

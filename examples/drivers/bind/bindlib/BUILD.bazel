@@ -5,24 +5,21 @@
 load(
     "@rules_fuchsia//fuchsia:defs.bzl",
     "fuchsia_bind_cc_library",
-    "fuchsia_bind_library",
 )
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-fuchsia_bind_library(
+bind_library(
     name = "gizmo.example",
-    srcs = [
-        "gizmo.example.bind",
-    ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
+    src = "gizmo.example.bind",
+    visibility = ["//examples/drivers:__subpackages__"],
 )
 
+# Retained for pre-existing Bazel compatibility alongside bind_library().
+# @bazel2gn:skip
 fuchsia_bind_cc_library(
     name = "gizmo.example_cc",
-    library = "gizmo.example",
+    library = ":gizmo.example",
     target_compatible_with = ["@platforms//os:fuchsia"],
 )

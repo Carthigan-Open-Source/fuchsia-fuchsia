@@ -2,11 +2,51 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::rcu_droppable::RcuDroppable;
 use crate::rcu_ptr::{RcuPtr, RcuReadGuard};
 use crate::rcu_read_scope::RcuReadScope;
 use crate::state_machine::rcu_drop;
+use std::ptr::NonNull;
 
-use crate::rcu_droppable::RcuDroppable;
+/// Owns a displaced `Box<T>` allocation across the RCU grace period so `Box::from_raw` is not
+/// called while concurrent readers may still hold `&T` references.
+struct DeferredBox<T: RcuDroppable + Sync>(NonNull<T>);
+
+// SAFETY: `T: RcuDroppable` implies `T: Send`, so transferring unique ownership of the displaced
+// `Box<T>` allocation across threads is sound.
+unsafe impl<T: RcuDroppable + Sync> Send for DeferredBox<T> {}
+
+// SAFETY: `DeferredBox` exposes no `&self` access to `T`, and `Drop` runs uniquely after the
+// RCU grace period.
+unsafe impl<T: RcuDroppable + Sync> Sync for DeferredBox<T> {}
+
+// SAFETY: `T: RcuDroppable` guarantees dropping `T` does not block and is safe from any thread.
+unsafe impl<T: RcuDroppable + Sync> RcuDroppable for DeferredBox<T> {}
+
+impl<T: RcuDroppable + Sync> Drop for DeferredBox<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `Box::into_raw`, and `replace_box` only drops `DeferredBox`
+        // via `rcu_drop` so the RCU grace period has elapsed and no reader references remain.
+        unsafe {
+            drop(Box::from_raw(self.0.as_ptr()));
+        }
+    }
+}
+
+/// Atomically swaps `ptr` into `rcu_ptr` and schedules any displaced `Box<T>` allocation to be
+/// reclaimed after the RCU grace period.
+///
+/// # Safety
+///
+/// `ptr` and any non-null pointer stored in `rcu_ptr` must have been created by `Box::into_raw`
+/// (or be `std::ptr::null_mut()`).
+pub(crate) unsafe fn replace_box<T: RcuDroppable + Sync>(rcu_ptr: &RcuPtr<T>, ptr: *mut T) {
+    if let Some(old_ptr) = NonNull::new(rcu_ptr.replace(ptr)) {
+        // Deferring `Box::from_raw` inside `DeferredBox::drop` via `rcu_drop` delays taking
+        // unique ownership until after the RCU grace period.
+        rcu_drop(DeferredBox(old_ptr));
+    }
+}
 
 /// An RCU (Read-Copy-Update) wrapper around a `Box`.
 ///
@@ -45,19 +85,8 @@ impl<T: RcuDroppable + Sync> RcuBox<T> {
     /// made sufficient progress to ensure that no concurrent readers are holding read guards.
     pub fn update(&self, data: T) {
         let ptr = Box::into_raw(Box::new(data));
-        // SAFETY: We can pass `Box::into_raw` to `Self::replace`.
-        unsafe { self.replace(ptr) };
-    }
-
-    /// Replace the Box pointer in the RCU wrapper with a new pointer.
-    ///
-    /// # Safety
-    ///
-    /// The pointer must have been created by `Box::into_raw` or from `std::ptr::null_mut`.
-    unsafe fn replace(&self, ptr: *mut T) {
-        let old_ptr = self.ptr.replace(ptr);
-        let object = unsafe { Box::from_raw(old_ptr) };
-        rcu_drop(object);
+        // SAFETY: `ptr` was created by `Box::into_raw`, matching `self.ptr`.
+        unsafe { replace_box(&self.ptr, ptr) };
     }
 }
 
@@ -72,8 +101,9 @@ impl<T: Clone + RcuDroppable + Sync> RcuBox<T> {
 
 impl<T: RcuDroppable + Sync> Drop for RcuBox<T> {
     fn drop(&mut self) {
-        // SAFETY: We can pass `std::ptr::null_mut` to `Self::replace`.
-        unsafe { self.replace(std::ptr::null_mut()) };
+        // SAFETY: Passing `std::ptr::null_mut()` clears `self.ptr` and schedules any displaced
+        // `Box<T>` for deferred reclamation.
+        unsafe { replace_box(&self.ptr, std::ptr::null_mut()) };
     }
 }
 
@@ -111,8 +141,12 @@ mod tests {
     #[test]
     fn test_rcu_cell_set_deferred() {
         let value = RcuBox::new(42);
+        let old_scope = RcuReadScope::new();
+        let old_val = value.as_ref(&old_scope);
         value.update(43);
+        assert_eq!(old_val, &42);
         assert_eq!(value.read().deref(), &43);
+        drop(old_scope);
         rcu_run_callbacks();
     }
 

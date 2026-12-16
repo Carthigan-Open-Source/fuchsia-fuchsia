@@ -205,6 +205,9 @@ std::optional<std::vector<uint8_t>> RndisFunction::QueryOid(uint32_t oid, void* 
 }
 
 zx_status_t RndisFunction::SetOid(uint32_t oid, const uint8_t* buffer, size_t length) {
+  if (shutting_down_ || pending_set_configured_.has_value() || !configured_) {
+    return ZX_ERR_BAD_STATE;
+  }
   switch (oid) {
     case OID_GEN_CURRENT_PACKET_FILTER: {
       bool indicate_status = false;
@@ -214,23 +217,37 @@ zx_status_t RndisFunction::SetOid(uint32_t oid, const uint8_t* buffer, size_t le
         indicate_status = true;
       }
 
-      fdf::Arena arena(kArenaTag);
-      std::array<frequest::wire::Request, kRequestPoolSize> requests;
-      auto reqs_iter = requests.begin();
-      while (reqs_iter != requests.end()) {
-        std::optional req = bulk_out_ep_.GetRequest();
-        if (!req.has_value()) {
-          break;
+      if (!bulk_out_endpoint_dead_ && bulk_out_ep_.client().is_valid()) {
+        fdf::Arena arena(kArenaTag);
+        std::array<frequest::wire::Request, kRequestPoolSize> requests;
+        auto reqs_iter = requests.begin();
+        std::vector<usb::FidlRequest> failed_reqs;
+        while (reqs_iter != requests.end()) {
+          std::optional req = bulk_out_ep_.GetRequest();
+          if (!req.has_value()) {
+            break;
+          }
+          req->reset_buffers(bulk_out_ep_.GetMapped());
+          // Clean and invalidate RX buffers before exposing them to non-coherent DMA so dirty cache
+          // lines cannot evict over incoming hardware writes.
+          if (zx_status_t status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
+              status != ZX_OK) {
+            fdf::error("Failed to invalidate rx cache: {}", zx_status_get_string(status));
+            failed_reqs.push_back(std::move(*req));
+            continue;
+          }
+          *reqs_iter++ = fidl::ToWire(arena, req->take_request());
         }
-        req.value().reset_buffers(bulk_out_ep_.GetMapped());
-        *reqs_iter++ = fidl::ToWire(arena, req.value().take_request());
-      }
-      if (reqs_iter != requests.begin()) {
-        fidl::OneWayStatus status =
-            bulk_out_ep_.QueueRequests(fidl::VectorView<frequest::wire::Request>::FromExternal(
-                requests.data(), std::distance(requests.begin(), reqs_iter)));
-        if (!status.ok()) {
-          fdf::error("Failed to queue requests: {}", status.FormatDescription());
+        for (auto& req : failed_reqs) {
+          bulk_out_ep_.PutRequest(std::move(req));
+        }
+        if (reqs_iter != requests.begin()) {
+          fidl::OneWayStatus status =
+              bulk_out_ep_.QueueRequests(fidl::VectorView<frequest::wire::Request>::FromExternal(
+                  requests.data(), std::distance(requests.begin(), reqs_iter)));
+          if (!status.ok()) {
+            fdf::error("Failed to queue requests: {}", status.FormatDescription());
+          }
         }
       }
 
@@ -518,32 +535,55 @@ zx::result<std::vector<uint8_t>> RndisFunction::HandleResponse(size_t size) {
   return zx::ok(std::move(response));
 }
 
-zx_status_t RndisFunction::Halt() {
-  Reset();
+zx::result<> RndisFunction::DisableEndpoint(std::string_view name, uint8_t address) {
+  fidl::Result result = function_->DisableEndpoint({address});
+  if (result.is_error()) {
+    zx_status_t error = result.error_value().is_framework_error()
+                            ? result.error_value().framework_error().status()
+                            : result.error_value().domain_error();
+    // The endpoint is already inactive once the device or usb-peripheral disconnects.
+    if (error == ZX_ERR_PEER_CLOSED || error == ZX_ERR_CANCELED || error == ZX_ERR_IO_NOT_PRESENT) {
+      return zx::ok();
+    }
+    fdf::error("Failed to disable {} endpoint: {}", name, result.error_value().FormatDescription());
+    return zx::error(error);
+  }
+  return zx::ok();
+}
 
-  zx_status_t status = ZX_OK;
+zx::result<> RndisFunction::DisableEndpoints() {
+  zx::result<> status = zx::ok();
   for (auto ep_info : GetEndpoints()) {
-    fidl::Result result = function_->DisableEndpoint({ep_info.address});
-    if (result.is_error()) {
-      zx_status_t error = result.error_value().is_framework_error()
-                              ? result.error_value().framework_error().status()
-                              : result.error_value().domain_error();
-      // The endpoint is already inactive once the device or usb-peripheral disconnects.
-      if (error == ZX_ERR_PEER_CLOSED || error == ZX_ERR_CANCELED ||
-          error == ZX_ERR_IO_NOT_PRESENT) {
-        continue;
-      }
-      fdf::error("Failed to disable {} endpoint: {}", ep_info.name,
-                 result.error_value().FormatDescription());
-      if (status == ZX_OK) {
-        status = error;
-      }
+    zx::result<> ep_status = DisableEndpoint(ep_info.name, ep_info.address);
+    if (ep_status.is_error() && status.is_ok()) {
+      status = ep_status;
     }
   }
   return status;
 }
 
+zx_status_t RndisFunction::Halt() {
+  if (shutting_down_ || pending_set_configured_.has_value()) {
+    return ZX_ERR_BAD_STATE;
+  }
+  Reset();
+  if (!configured_ && !needs_endpoint_disable_) {
+    return ZX_OK;
+  }
+  zx::result<> status = DisableEndpoints();
+  if (status.is_ok()) {
+    configured_ = false;
+    needs_endpoint_disable_ = false;
+  } else {
+    needs_endpoint_disable_ = true;
+  }
+  return status.status_value();
+}
+
 void RndisFunction::Reset() {
+  if (shutting_down_) {
+    return;
+  }
   for (auto& c : rx_completion_queue_) {
     if (c.request().has_value()) {
       bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(c.request().value())));
@@ -562,6 +602,15 @@ void RndisFunction::Reset() {
 }
 
 void RndisFunction::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
+  if (shutting_down_) {
+    completer.Reply(zx::error(ZX_ERR_CANCELED));
+    return;
+  }
+  if (pending_set_configured_.has_value()) {
+    fdf::warn("Control request rejected while SetConfigured is in progress");
+    completer.Reply(zx::error(ZX_ERR_BAD_STATE));
+    return;
+  }
   auto& setup = request.setup();
   auto& write_buffer = request.write();
 
@@ -590,11 +639,121 @@ void RndisFunction::Control(ControlRequest& request, ControlCompleter::Sync& com
   completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
 }
 
+void RndisFunction::CancelEndpointsAsync() {
+  for (auto& ep_info : GetEndpoints()) {
+    if (ep_info.dead || !ep_info.ep.client().is_valid() || ep_info.ep.RequestsFull()) {
+      continue;
+    }
+    pending_cancels_++;
+    ep_info.ep->CancelAll().Then([this, name = ep_info.name](
+                                     fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
+      if (result.is_error()) {
+        const zx_status_t err = result.error_value().is_framework_error()
+                                    ? result.error_value().framework_error().status()
+                                    : result.error_value().domain_error();
+        if (err != ZX_ERR_PEER_CLOSED && err != ZX_ERR_CANCELED && err != ZX_ERR_IO_NOT_PRESENT) {
+          fdf::warn("Failed to cancel {} requests: {}", name,
+                    result.error_value().FormatDescription());
+        }
+      }
+      ZX_DEBUG_ASSERT(pending_cancels_ > 0);
+      if (pending_cancels_ > 0) {
+        pending_cancels_--;
+      }
+      ContinueSetConfigured();
+      ContinueStop();
+    });
+  }
+  ContinueSetConfigured();
+  ContinueStop();
+}
+
 void RndisFunction::SetConfigured(SetConfiguredRequest& request,
                                   SetConfiguredCompleter::Sync& completer) {
-  if (!request.configured()) {
-    completer.Reply(zx::make_result(Halt()));
+  if (shutting_down_) {
+    completer.Reply(zx::error(ZX_ERR_CANCELED));
     return;
+  }
+
+  const bool had_pending_disable =
+      pending_set_configured_.has_value() && pending_set_configured_->disable_endpoints;
+  if (pending_set_configured_.has_value()) {
+    pending_set_configured_->completer.Reply(zx::error(ZX_ERR_CANCELED));
+    pending_set_configured_.reset();
+  }
+
+  const bool disable_endpoints = configured_ || needs_endpoint_disable_ || had_pending_disable;
+  if (disable_endpoints || rndis_ready_ || !control_responses_.empty()) {
+    for (auto& c : rx_completion_queue_) {
+      if (c.request().has_value()) {
+        bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(c.request().value())));
+      }
+    }
+    rx_completion_queue_.clear();
+    bulk_out_inspect_.UpdateRxPendingProcessing(0);
+    DiscardPendingTxBuffers(ZX_ERR_CANCELED);
+    while (!control_responses_.empty()) {
+      control_responses_.pop();
+    }
+    rndis_ready_ = false;
+    link_speed_ = 0;
+    UpdatePortStatus();
+  }
+
+  pending_set_configured_.emplace(PendingSetConfigured{
+      .configured = request.configured(),
+      .speed = request.speed(),
+      .disable_endpoints = disable_endpoints,
+      .completer = completer.ToAsync(),
+  });
+  CancelEndpointsAsync();
+}
+
+void RndisFunction::ContinueSetConfigured() {
+  if (!pending_set_configured_.has_value() || shutting_down_) {
+    return;
+  }
+  if (pending_cancels_ > 0) {
+    return;
+  }
+
+  for (auto& ep_info : GetEndpoints()) {
+    if (!ep_info.dead && !ep_info.ep.RequestsFull()) {
+      return;
+    }
+  }
+
+  PendingSetConfigured pending = std::move(*pending_set_configured_);
+  pending_set_configured_.reset();
+
+  if (pending.disable_endpoints) {
+    zx::result<> halt_status = DisableEndpoints();
+    if (halt_status.is_error()) {
+      needs_endpoint_disable_ = true;
+      pending.completer.Reply(halt_status);
+      return;
+    }
+    configured_ = false;
+    needs_endpoint_disable_ = false;
+  }
+
+  if (!pending.configured) {
+    for (auto& ep_info : GetEndpoints()) {
+      (void)ep_info.ep.DeleteFreeRequests();
+    }
+    pending.completer.Reply(zx::ok());
+    return;
+  }
+
+  for (auto& ep_info : GetEndpoints()) {
+    if (ep_info.dead || !ep_info.ep.client().is_valid()) {
+      fdf::error("Cannot configure RNDIS while {} endpoint is dead or invalid", ep_info.name);
+      for (auto& cleanup_ep : GetEndpoints()) {
+        (void)cleanup_ep.ep.DeleteFreeRequests();
+      }
+      pending.completer.Reply(zx::error(ep_info.dead ? ZX_ERR_PEER_CLOSED : ZX_ERR_INTERNAL));
+      return;
+    }
   }
 
   auto config_ep = [&](const usb_endpoint_info_descriptor_t& desc) -> zx_status_t {
@@ -608,7 +767,8 @@ void RndisFunction::SetConfigured(SetConfiguredRequest& request,
     fidl::Result result =
         function_->ConfigureEndpoint({desc.b_endpoint_address, std::move(ep_config)});
     if (result.is_error()) {
-      fdf::error("Failed to configure endpoint: {}", result.error_value().FormatDescription());
+      fdf::error("Failed to configure endpoint {:#x}: {}", desc.b_endpoint_address,
+                 result.error_value().FormatDescription());
       return result.error_value().is_framework_error()
                  ? result.error_value().framework_error().status()
                  : result.error_value().domain_error();
@@ -616,27 +776,72 @@ void RndisFunction::SetConfigured(SetConfiguredRequest& request,
     return ZX_OK;
   };
 
-  zx_status_t status = config_ep(descriptors_.notification_ep);
-  if (status != ZX_OK) {
-    fdf::error("Failed to configure control endpoint: {}", zx_status_get_string(status));
-    completer.Reply(zx::error(status));
+  struct ConfiguredEp {
+    std::string_view name;
+    uint8_t address;
+  };
+  std::array<ConfiguredEp, 3> configured_eps{};
+  size_t configured_count = 0;
+  auto rollback_and_reply = [&](zx_status_t status) {
+    for (size_t i = configured_count; i > 0; --i) {
+      if (DisableEndpoint(configured_eps[i - 1].name, configured_eps[i - 1].address).is_error()) {
+        needs_endpoint_disable_ = true;
+      }
+    }
+    configured_ = false;
+    for (auto& ep_info : GetEndpoints()) {
+      if (ep_info.ep.GetTotalCount() > 0) {
+        (void)ep_info.ep.DeleteFreeRequests();
+      }
+    }
+    pending.completer.Reply(zx::error(status));
+  };
+
+  const std::array<std::pair<std::string_view, const usb_endpoint_info_descriptor_t*>, 3>
+      ep_configs = {{
+          {"notification", &descriptors_.notification_ep},
+          {"bulk in", &descriptors_.in_ep},
+          {"bulk out", &descriptors_.out_ep},
+      }};
+  for (const auto& [name, desc] : ep_configs) {
+    zx_status_t status = config_ep(*desc);
+    if (status != ZX_OK) {
+      fdf::error("Failed to configure {} endpoint: {}", name, zx_status_get_string(status));
+      rollback_and_reply(status);
+      return;
+    }
+    configured_eps[configured_count++] = {name, desc->b_endpoint_address};
+  }
+
+  auto ensure_pool = [](usb::EndpointClient<RndisFunction>& ep, std::string_view name,
+                        size_t size) -> bool {
+    const size_t existing = ep.GetTotalCount();
+    if (existing == kRequestPoolSize) {
+      return true;
+    }
+    if (existing > 0) {
+      (void)ep.DeleteFreeRequests();
+    }
+    const size_t actual = ep.AddRequests(kRequestPoolSize, size);
+    if (actual == 0) {
+      fdf::error("Failed to allocate {} requests: want {}, got 0", name, kRequestPoolSize);
+      return false;
+    }
+    if (actual < kRequestPoolSize) {
+      fdf::warn("Allocated partial {} request pool: want {}, got {}", name, kRequestPoolSize,
+                actual);
+    }
+    return true;
+  };
+
+  if (!ensure_pool(notification_ep_, "notification", kNotificationMaxPacketSize) ||
+      !ensure_pool(bulk_in_ep_, "bulk in", RNDIS_MAX_XFER_SIZE) ||
+      !ensure_pool(bulk_out_ep_, "bulk out", RNDIS_MAX_XFER_SIZE)) {
+    rollback_and_reply(ZX_ERR_NO_RESOURCES);
     return;
   }
 
-  status = config_ep(descriptors_.in_ep);
-  if (status != ZX_OK) {
-    fdf::error("Failed to configure bulk in endpoint: {}", zx_status_get_string(status));
-    completer.Reply(zx::error(status));
-    return;
-  }
-  status = config_ep(descriptors_.out_ep);
-  if (status != ZX_OK) {
-    fdf::error("Failed to configure bulk out endpoint: {}", zx_status_get_string(status));
-    completer.Reply(zx::error(status));
-    return;
-  }
-
-  switch (request.speed()) {
+  switch (pending.speed) {
     case fdescriptor::UsbSpeed::kLow:
       link_speed_ = 15'000;
       break;
@@ -653,7 +858,8 @@ void RndisFunction::SetConfigured(SetConfiguredRequest& request,
       link_speed_ = 0;
       break;
   }
-  completer.Reply(zx::ok());
+  configured_ = true;
+  pending.completer.Reply(zx::ok());
 }
 
 void RndisFunction::SetInterface(SetInterfaceRequest& request,
@@ -744,8 +950,14 @@ void RndisFunction::QueueTx(QueueTxRequestView request, fdf::Arena& arena,
   fidl::VectorView<uint32_t> queued_ids(arena, count);
 
   bool offline = shutting_down_ || !Online();
+  bool bulk_in_dead = bulk_in_endpoint_dead_ || !bulk_in_ep_.client().is_valid();
 
   for (const auto& buffer : request->buffers) {
+    if (bulk_in_dead) {
+      results[results_count++] = {.id = buffer.id, .status = ZX_ERR_PEER_CLOSED};
+      transmit_errors_++;
+      continue;
+    }
     if (offline) {
       results[results_count++] = {.id = buffer.id, .status = ZX_ERR_BAD_STATE};
       transmit_errors_++;
@@ -909,6 +1121,7 @@ void RndisFunction::NotifyComplete(std::vector<fendpoint::Completion> completion
     }
   }
   notification_inspect_.UpdateTxQueue(notification_ep_.GetInFlightCount());
+  ContinueSetConfigured();
   ContinueStop();
 }
 
@@ -952,6 +1165,7 @@ void RndisFunction::TxComplete(std::vector<fendpoint::Completion> completions) {
 
   CompleteTxBatch(arena, std::span(results.data(), results_count));
   bulk_in_inspect_.UpdateTxQueue(bulk_in_ep_.GetInFlightCount());
+  ContinueSetConfigured();
   ContinueStop();
 }
 
@@ -967,6 +1181,7 @@ void RndisFunction::RxComplete(std::vector<fendpoint::Completion> completions) {
   }
 
   ProcessRxCompletions(std::move(completions));
+  ContinueSetConfigured();
 }
 
 void RndisFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> completions) {
@@ -1016,7 +1231,8 @@ void RndisFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> comp
     }
     const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
     if (status == ZX_ERR_CANCELED || status == ZX_ERR_BAD_STATE ||
-        status == ZX_ERR_IO_NOT_PRESENT || !rndis_ready_) {
+        status == ZX_ERR_IO_NOT_PRESENT || !rndis_ready_ || bulk_out_endpoint_dead_ ||
+        !bulk_out_ep_.client().is_valid()) {
       bulk_out_ep_.PutRequest(usb::FidlRequest{std::move(completion.request().value())});
       continue;
     }
@@ -1153,6 +1369,10 @@ void RndisFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> comp
 }
 
 void RndisFunction::Notify() {
+  if (shutting_down_ || pending_set_configured_.has_value() || !configured_ ||
+      notification_endpoint_dead_ || !notification_ep_.client().is_valid()) {
+    return;
+  }
   rndis_notification notification{
       .notification = htole32(1),
       .reserved = 0,
@@ -1391,31 +1611,34 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
     fdf::error("Could not init intr endpoint client: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (notification_ep_.AddRequests(kRequestPoolSize, kNotificationMaxPacketSize) !=
-      kRequestPoolSize) {
-    fdf::error("Failed to allocate intr requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
+  notification_ep_.SetOnUnbind([this]() {
+    notification_endpoint_dead_ = true;
+    ContinueSetConfigured();
+    ContinueStop();
+  });
 
   status = bulk_in_ep_.Init(std::move(in_ep_res->client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("Could not init in endpoint client: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (bulk_in_ep_.AddRequests(kRequestPoolSize, RNDIS_MAX_XFER_SIZE) != kRequestPoolSize) {
-    fdf::error("Failed to allocate in requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
+  bulk_in_ep_.SetOnUnbind([this]() {
+    bulk_in_endpoint_dead_ = true;
+    DiscardPendingTxBuffers(ZX_ERR_PEER_CLOSED);
+    ContinueSetConfigured();
+    ContinueStop();
+  });
 
   status = bulk_out_ep_.Init(std::move(out_ep_res->client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("Could not init out endpoint client: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (bulk_out_ep_.AddRequests(kRequestPoolSize, RNDIS_MAX_XFER_SIZE) != kRequestPoolSize) {
-    fdf::error("Failed to allocate out requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
+  bulk_out_ep_.SetOnUnbind([this]() {
+    bulk_out_endpoint_dead_ = true;
+    ContinueSetConfigured();
+    ContinueStop();
+  });
 
   auto protocol = [this](fdf::ServerEnd<fnetdev::NetworkDeviceImpl> server_end) mutable {
     fdf::BindServer(driver_dispatcher()->get(), std::move(server_end), this);
@@ -1583,12 +1806,25 @@ void RndisFunction::ContinueStop() {
   if (!shutting_down_ || !stop_completer_.has_value()) {
     return;
   }
+  if (pending_cancels_ > 0) {
+    return;
+  }
 
   for (auto& ep_info : GetEndpoints()) {
-    if (!ep_info.ep.RequestsFull()) {
+    if (!ep_info.dead && !ep_info.ep.RequestsFull()) {
       fdf::info("waiting for {} requests to complete", ep_info.name);
       return;
     }
+  }
+
+  if (configured_ || needs_endpoint_disable_) {
+    (void)DisableEndpoints();
+    configured_ = false;
+    needs_endpoint_disable_ = false;
+  }
+  for (auto& ep_info : GetEndpoints()) {
+    ep_info.ep.SetOnUnbind(nullptr);
+    (void)ep_info.ep.DeleteFreeRequests();
     ep_info.ep.Close();
   }
 
@@ -1603,6 +1839,10 @@ void RndisFunction::Stop(fdf::StopCompleter completer) {
   }
   shutting_down_ = true;
   stop_completer_.emplace(std::move(completer));
+  if (pending_set_configured_.has_value()) {
+    pending_set_configured_->completer.Reply(zx::error(ZX_ERR_CANCELED));
+    pending_set_configured_.reset();
+  }
 
   for (auto& c : rx_completion_queue_) {
     if (c.request().has_value()) {
@@ -1614,14 +1854,13 @@ void RndisFunction::Stop(fdf::StopCompleter completer) {
 
   DiscardPendingTxBuffers(ZX_ERR_CANCELED);
   ReturnPendingRxSpace();
-  CancelAllRequests();
-  ContinueStop();
+  CancelEndpointsAsync();
 }
 
 void RndisFunction::CancelAllRequests() {
   for (auto& ep_info : GetEndpoints()) {
-    // No need to cancel, nothing in flight.
-    if (ep_info.ep.RequestsFull()) {
+    // No need to cancel if already unbound or nothing is in flight.
+    if (ep_info.dead || !ep_info.ep.client().is_valid() || ep_info.ep.RequestsFull()) {
       continue;
     }
     fidl::WireResult result = ep_info.ep.client().wire_sync()->CancelAll();

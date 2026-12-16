@@ -95,10 +95,49 @@ source_set("handlers") {
     ":*",
     "//sdk/lib/ld/*",
     "//src/firmware/gigaboot/cpp:*",
-    "//zircon/kernel/lib/instrumentation/ubsan:*",
-    "//zircon/kernel/phys:*",
   ]
   public_deps = [ ":types" ]
+}
+
+rustc_library("ubsan-custom-rs") {
+  sources = [
+    "src/bindings.rs",
+    "src/lib.rs",
+  ]
+  crate_name = "ubsan_custom"
+  edition = "2024"
+  link_deps = [ ":rust-runtime" ]
+  validations = [ ":ubsan_custom_bindgen_golden" ]
+  visibility = [
+    ":*",
+    "//zircon/kernel/*",
+  ]
+}
+
+rustc_bindgen_golden("ubsan_custom_bindgen_golden") {
+  additional_clang_flags = [
+    "-x",
+    "c++",
+    "-std=c++20",
+  ]
+  checked_in_source = "src/bindings.rs"
+  headers = [ "//src/lib/ubsan-custom/types.h" ]
+  notice_year = 2026
+  type_allowlist = [ "ubsan::SourceLocation" ]
+  deps = [ ":types" ]
+}
+
+source_set("rust-runtime") {
+  sources = [ "rust-runtime.cc" ]
+  configs += [ ":no-ubsan" ]
+  deps = [ ":handlers" ]
+  visibility = [ ":*" ]
+  if (is_kernel) {
+    deps += [
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+    ]
+  }
 }
 
 source_set("types") {

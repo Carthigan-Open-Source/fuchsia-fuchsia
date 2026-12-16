@@ -51,6 +51,10 @@ impl NotificationData {
         }
     }
 
+    pub fn expected_response_time(&self) -> Option<fasync::MonotonicInstant> {
+        self.expected_response_time
+    }
+
     fn send(
         &mut self,
         value: Result<Notification, fidl_avrcp::TargetAvcError>,

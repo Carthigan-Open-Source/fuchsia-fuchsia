@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -130,6 +131,14 @@ void HandleMknod(int fd, fuse_in_header* in_header) {
 
   FileNode new_node;
   new_node.attr.st_ino = g_filesystem.size() + 1;  // 0 is not valid.
+  // Like Android's MediaProvider FUSE daemon, return the node ID of an existing name that differs
+  // only in case.
+  for (auto const& [key, val] : g_filesystem) {
+    if (strcasecmp(key.c_str(), path.c_str()) == 0) {
+      new_node.attr.st_ino = val.attr.st_ino;
+      break;
+    }
+  }
   new_node.attr.st_mode = in_payload->mode;
   new_node.attr.st_nlink = 1;
   g_filesystem[path] = new_node;

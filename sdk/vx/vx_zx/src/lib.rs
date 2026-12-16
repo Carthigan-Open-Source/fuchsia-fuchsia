@@ -61,8 +61,8 @@ pub use signals::Signals;
 pub use status::{Status, ok};
 pub use stream::{SeekFrom, Stream, StreamOptions, StreamWriteOptions};
 pub use system::{
-    BootInstant, SystemEventType, clock_get_boot, clock_get_monotonic, system_get_event,
-    system_get_page_size,
+    BootInstant, SystemEventType, clock_get_boot, clock_get_monotonic, cprng_draw,
+    system_get_event, system_get_page_size,
 };
 pub use thread::Thread;
 pub use vmar::{ChildVmar, Vmar, VmarFlags, VmarFlagsExtended};

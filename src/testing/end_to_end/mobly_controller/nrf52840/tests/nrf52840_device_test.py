@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import termios
 import time
 import unittest
@@ -524,6 +525,192 @@ class Nrf52840DeviceTests(unittest.TestCase):
                 "dataset clear",
             ],
         )
+
+    def test_get_ipaddrs(self) -> None:
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"SRP client callback: status=OK\r\n",
+            b"host: ot-host\r\n",
+            b"fe80:0:0:0:1011:2233:4455:6677\r\n",
+            b"not:an:ipv6:addr\r\n",
+            b"Done\r\n",
+        ]
+        addrs = self.device.get_ipaddrs()
+        self.assertSequenceEqual(
+            addrs,
+            (
+                ipaddress.IPv6Address("fd11:22::1234"),
+                ipaddress.IPv6Address("fe80::1011:2233:4455:6677"),
+            ),
+        )
+        self.mock_serial.write.assert_called_once_with(b"ipaddr\r\n")
+
+    def test_get_omr_addresses(self) -> None:
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"fd22:33::5678\r\n",
+            b"fdde:ad00:beef:0:0:ff:fe00:fc10\r\n",
+            b"fdde:ad00:beef:0:0:ff:fe00:fc00\r\n",
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"fe80:0:0:0:1011:2233:4455:6677\r\n",
+            b"Done\r\n",
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"Done\r\n",
+            b"fdde:ad00:beef:0:0:ff:fe00:fc00\r\n",
+            b"Done\r\n",
+        ]
+        omr = self.device.get_omr_addresses()
+        self.assertSequenceEqual(
+            omr,
+            (
+                ipaddress.IPv6Address("fd11:22::1234"),
+                ipaddress.IPv6Address("fd22:33::5678"),
+            ),
+        )
+        written = tuple(
+            call.args[0].decode("utf-8").strip()
+            for call in self.mock_serial.write.call_args_list
+        )
+        self.assertSequenceEqual(
+            written, ("ipaddr", "ipaddr mleid", "ipaddr rloc")
+        )
+
+    def test_get_omr_addresses_prefix_filter_and_errors(self) -> None:
+        # Prefix filter returns only addresses in the requested prefix.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"fd22:33::5678\r\n",
+            b"Done\r\n",
+            b"Error 13: InvalidState\r\n",
+            b"Error 13: InvalidState\r\n",
+        ]
+        filtered = self.device.get_omr_addresses(
+            omr_prefix=ipaddress.IPv6Network("fd22:33::/64")
+        )
+        self.assertSequenceEqual(
+            filtered, (ipaddress.IPv6Address("fd22:33::5678"),)
+        )
+
+        # Without omr_prefix or a known Mesh-Local /64 (both mleid and rloc
+        # unavailable), return empty instead of leaking Mesh-Local ULAs.
+        self.mock_serial.readline.side_effect = [
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"Done\r\n",
+            b"Error 13: InvalidState\r\n",
+            b"Error 13: InvalidState\r\n",
+        ]
+        self.assertSequenceEqual(self.device.get_omr_addresses(), ())
+
+        # Malformed ML-EID raises HoneydewThreadError instead of crashing later.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"Done\r\n",
+            b"not-an-ipv6\r\n",
+            b"Done\r\n",
+        ]
+        with self.assertRaises(HoneydewThreadError):
+            self.device.get_omr_addresses()
+
+        # Multiple addresses from a single-address query raise HoneydewThreadError.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"Done\r\n",
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"fdde:ad00:beef:0:99aa:bbcc:ddee:ff00\r\n",
+            b"Done\r\n",
+        ]
+        with self.assertRaises(HoneydewThreadError):
+            self.device.get_omr_addresses()
+
+        # Mobly abort signals must propagate instead of being swallowed.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"Done\r\n",
+            _FakeAbortSignal("SIGTERM"),
+        ]
+        with self.assertRaises(_FakeAbortSignal):
+            self.device.get_omr_addresses()
+
+    def test_ping_success_loss_timeout_and_validation(self) -> None:
+        target_ip = ipaddress.IPv6Address("fd00::1")
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value=(
+                "16 bytes from fd00::1: icmp_seq=1 hlim=64 time=12ms\r\n"
+                "10 packets transmitted, 10 packets received. Packet loss = 0.0%. "
+                "Round-trip min/avg/max = 10/12.500/15 ms.\r\n"
+                "Done\r\n"
+            ),
+        ) as mock_send:
+            res = self.device.ping(
+                target_ip, size=32, count=10, interval=0.5, timeout=3.0
+            )
+            self.assertEqual(
+                res,
+                nrf52840_device.PingResult(transmitted=10, received=10),
+            )
+            # (10 - 1) * 0.5 + 3.0 + 5.0 = 12.5s
+            mock_send.assert_called_once_with(
+                "ping fd00::1 32 10 0.5 64 3.0", timeout=12.5
+            )
+
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value=(
+                "1 packets transmitted, 0 packets received. Packet loss = 100.0%.\r\n"
+                "Done\r\n"
+            ),
+        ):
+            loss_res = self.device.ping(target_ip)
+            self.assertEqual(
+                loss_res,
+                nrf52840_device.PingResult(transmitted=1, received=0),
+            )
+
+        # Multicast or duplicate replies omit packet loss and can have rx > tx.
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value=(
+                "1 packets transmitted, 2 packets received. "
+                "Round-trip min/avg/max = 5/7.500/10 ms.\r\n"
+                "Done\r\n"
+            ),
+        ):
+            multicast_res = self.device.ping(ipaddress.IPv6Address("ff03::1"))
+            self.assertEqual(
+                multicast_res,
+                nrf52840_device.PingResult(transmitted=1, received=2),
+            )
+
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value="unexpected output\r\nDone\r\n",
+        ):
+            with self.assertRaises(HoneydewThreadError):
+                self.device.ping(target_ip)
+
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            side_effect=ThreadCommandError("ping", "Error 7: InvalidArgs"),
+        ):
+            with self.assertRaises(ThreadCommandError):
+                self.device.ping(target_ip)
+
+        with self.assertRaises(ValueError):
+            self.device.ping(ipaddress.IPv6Address("fe80::1%eth0"))
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, size=-1)
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, count=0)
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, interval=0.0)
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, timeout=0.0)
 
 
 if __name__ == "__main__":

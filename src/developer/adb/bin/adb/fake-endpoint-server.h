@@ -396,10 +396,8 @@ class FakeTxEndpointServer : public FakeEndpointServerBase {
     for (auto& req : request.req()) {
       std::optional<TxExpectation> expect;
       std::vector<uint8_t> actual;
-      std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> binding;
       zx_status_t injected_error = ZX_OK;
       fit::closure on_error;
-      bool held = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         ASSERT_TRUE(req.data().has_value());
@@ -432,9 +430,14 @@ class FakeTxEndpointServer : public FakeEndpointServerBase {
 
         if (hold_tx_) {
           held_requests_.push(HeldTx{.req = std::move(req), .len = actual.size()});
-          held = true;
-        } else {
-          binding = binding_;
+        } else if (binding_.has_value()) {
+          zx_status_t status = expect.has_value() ? expect->status : ZX_OK;
+          if (injected_error != ZX_OK) {
+            status = injected_error;
+          }
+          // Emit OnCompletion while holding `mutex_` so callers observing `expectations_empty()`
+          // are guaranteed the completion event has already been written to the endpoint channel.
+          SendCompletion(*binding_, std::move(req), status, actual.size());
         }
       }
 
@@ -444,12 +447,6 @@ class FakeTxEndpointServer : public FakeEndpointServerBase {
                                expect->expected.end()));
       }
 
-      if (!held && binding.has_value()) {
-        const zx_status_t status = injected_error != ZX_OK
-                                       ? injected_error
-                                       : (expect.has_value() ? expect->status : ZX_OK);
-        SendCompletion(*binding, std::move(req), status, actual.size());
-      }
       if (on_error) {
         on_error();
       }

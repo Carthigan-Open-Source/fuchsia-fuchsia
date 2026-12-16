@@ -2,34 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Discovery, pre-fetch selector filtering, and concurrent loading of external
-//! [`LinkNodeDisposition::Blob`] payloads for [`SnapshotTree`](crate::reader::snapshot::SnapshotTree).
+//! Pre-fetch selector filtering and concurrent loading of external
+//! [`LinkNodeDisposition::Blob`](inspect_format::LinkNodeDisposition::Blob) payloads during
+//! hierarchy expansion in `tree_reader`.
 //!
-//! Rather than issuing `fuchsia.inspect/Tree.ListBlobChildNames` IPCs or eagerly materializing a
-//! full [`PartialNodeHierarchy`](crate::reader::PartialNodeHierarchy) for every snapshotted VMO,
-//! [`BlobChildrenReader`] inspects only [`BlockType::LinkValue`] blocks in each [`Snapshot`],
-//! reconstructs each link's node path by walking `parent_index` pointers up to
-//! [`BlockIndex::ROOT`], skips unselected or tombstoned blobs before calling
-//! [`ReadableTree::read_blob`], and fetches all selected `"BLOB"` VMOs concurrently.
+//! Blob links are discovered during the single
+//! [`PartialNodeHierarchy`](crate::reader::PartialNodeHierarchy) parse and expansion pass in
+//! `tree_reader`, avoiding both `fuchsia.inspect/Tree.ListBlobChildNames` IPCs and a separate
+//! pre-expansion [`Snapshot::scan`] pass. Unselected blobs are omitted before calling
+//! [`ReadableTree::read_blob`], and all selected `"BLOB"` VMOs are fetched concurrently.
 
 use crate::reader::error::ReaderError;
-use crate::reader::tree_reader::{MAX_EXPAND_DEPTH, Trees};
 use crate::reader::{MissingValueReason, ReadableTree, Snapshot};
 use crate::{NumericProperty, UintProperty};
 use diagnostics_hierarchy::HierarchyMatcher;
 use fuchsia_async::{DurationExt, TimeoutExt};
 use futures::prelude::*;
-use inspect_format::{BlockIndex, BlockType, Link, LinkNodeDisposition, Node};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Pre-fetch allowlist wrapper around a [`HierarchyMatcher`] that applies **only** to external
-/// [`LinkNodeDisposition::Blob`] links during
-/// [`SnapshotTree`](crate::reader::snapshot::SnapshotTree) loading.
+/// [`LinkNodeDisposition::Blob`](inspect_format::LinkNodeDisposition::Blob) links during
+/// [`read_with_timeout_and_blob_filter`](crate::reader::read_with_timeout_and_blob_filter).
 ///
 /// Wrapping [`HierarchyMatcher`] makes it explicit at call sites that non-blob properties and
-/// lazy `Child`/`Inline` trees are not filtered by this matcher during snapshotting.
+/// lazy `Child`/`Inline` trees are not filtered by this matcher during expansion.
 #[derive(Clone, Copy, Debug)]
 pub struct BlobMatcher<'a>(pub &'a HierarchyMatcher);
 
@@ -46,11 +42,12 @@ impl<'a> From<&'a HierarchyMatcher> for BlobMatcher<'a> {
     }
 }
 
-/// Pre-fetch selection policy for external [`LinkNodeDisposition::Blob`] links during
-/// [`SnapshotTree`](crate::reader::snapshot::SnapshotTree) loading.
+/// Pre-fetch selection policy for external
+/// [`LinkNodeDisposition::Blob`](inspect_format::LinkNodeDisposition::Blob) links during
+/// [`read_with_timeout_and_blob_filter`](crate::reader::read_with_timeout_and_blob_filter).
 ///
 /// Applies **only** to external blob links; non-blob properties and lazy `Child`/`Inline` trees
-/// are not filtered during snapshotting.
+/// are not filtered during expansion.
 #[derive(Clone, Copy, Debug)]
 pub enum BlobFilter<'a, 'm> {
     /// Fetch all reachable external blobs.
@@ -75,221 +72,59 @@ impl BlobFilter<'_, '_> {
             }
         }
     }
+    /// Returns whether evaluating this filter depends on a blob's hierarchy node path.
+    pub(super) fn needs_node_path(&self) -> bool {
+        matches!(self, Self::IntersectAllowLists(matchers) if !matchers.is_empty())
+    }
 }
 
-/// Resolution state of a single [`LinkNodeDisposition::Blob`] link recorded on a [`Trees`] node.
-#[derive(Debug)]
-pub(super) enum BlobSnapshot {
-    /// Excluded by pre-fetch [`HierarchyMatcher`] filtering before calling
-    /// [`ReadableTree::read_blob`]. Hierarchy expansion omits this link silently instead of
-    /// recording [`MissingValueReason::LinkNotFound`].
-    Skipped,
-    /// Raw payload bytes extracted from a consistent `"BLOB"` VMO snapshot (excluding the 32-byte
-    /// `"BLOB"` header and any trailing page-alignment padding).
-    Loaded(Vec<u8>),
-    /// Reason the blob could not be loaded or parsed, recorded on the parent node's `missing` list
-    /// during hierarchy expansion without failing sibling nodes or properties.
-    Missing(MissingValueReason),
+/// A selected external [`LinkNodeDisposition::Blob`](inspect_format::LinkNodeDisposition::Blob)
+/// link queued during hierarchy expansion for concurrent fetching.
+pub(super) struct PendingBlob<T> {
+    /// Handle to the [`ReadableTree`] that owns this blob link.
+    pub(super) node: T,
+    /// Target `content` identifier in the owning tree (for example, `"events-0"`).
+    pub(super) content: String,
+    /// Property name of the `LINK_VALUE` block (for example, `"events"`).
+    pub(super) name: String,
+    /// Child-index path from the root `DiagnosticsHierarchy` to the parent node that receives the
+    /// expanded `Property::Bytes` or `MissingValue`.
+    pub(super) target_indices: Vec<usize>,
 }
 
-/// Map from a blob link's target `content` identifier (for example, `"events-0"`) to its
-/// [`BlobSnapshot`] within a single [`Trees`] / [`SnapshotTree`](crate::reader::snapshot::SnapshotTree)
-/// node.
-pub(super) type SnapshotBlobMap = BTreeMap<String, BlobSnapshot>;
-
-/// Walks snapshotted [`Trees`] nodes to filter [`LinkNodeDisposition::Blob`] links against
-/// pre-fetch [`HierarchyMatcher`]s and concurrently read all selected external blob VMOs.
+/// Concurrently fetches and snapshots all selected `"BLOB"` VMOs in `pending`.
 ///
-/// # Execution Ordering
-///
-/// `load_snapshot_tree` runs [`BlobChildrenReader::read_blobs`] after:
-/// 1. All `Child` and `Inline` links have been opened via [`ReadableTree::read_tree`] and
-///    registered in `Trees::children` or `Trees::child_errors`.
-/// 2. `resolve_snapshot` has completed on all trees, subtrees, and reachable nodes.
-pub(super) struct BlobChildrenReader<'a, 'm, T> {
-    /// Pre-fetch selection policy for external blob links.
-    filter: BlobFilter<'a, 'm>,
-    /// Selected `(owning_tree, blob_content_name)` pairs queued during [`Self::collect_tree`] for
-    /// concurrent fetching in [`Self::read_blobs`].
-    pending_reads: Vec<(Arc<Trees<T>>, String)>,
-}
-
-impl<'a, 'm, T> BlobChildrenReader<'a, 'm, T>
+/// Each [`ReadableTree::read_blob`] call runs under `timeout`, incrementing `timeout_counter` and
+/// returning `Err(MissingValueReason::Timeout)` if it does not complete in time.
+pub(super) async fn fetch_pending_blobs<T>(
+    pending: Vec<PendingBlob<T>>,
+    timeout: Duration,
+    timeout_counter: &UintProperty,
+) -> Vec<(Vec<usize>, String, Result<Vec<u8>, MissingValueReason>)>
 where
     T: ReadableTree + Send + Sync,
 {
-    /// Creates a new [`BlobChildrenReader`] configured with the given pre-fetch `filter`.
-    pub(super) fn new(filter: BlobFilter<'a, 'm>) -> Self {
-        Self { filter, pending_reads: Vec::new() }
-    }
-
-    /// Discovers all reachable [`LinkNodeDisposition::Blob`] links under `root`, marks unselected
-    /// links as [`BlobSnapshot::Skipped`], and concurrently reads and snapshots all selected
-    /// `"BLOB"` VMOs.
-    ///
-    /// Each `read_blob` call runs under `timeout`, incrementing `timeout_counter` and recording
-    /// `BlobSnapshot::Missing(MissingValueReason::Timeout)` if it does not complete in time.
-    pub(super) async fn read_blobs(
-        mut self,
-        root: &Arc<Trees<T>>,
-        timeout: Duration,
-        timeout_counter: &UintProperty,
-    ) {
-        self.collect_tree(root, None);
-        if self.pending_reads.is_empty() {
-            return;
-        }
-        future::join_all(self.pending_reads.into_iter().map(|(node, content)| async move {
-            let result = node
-                .node
-                .read_blob(&content)
-                .on_timeout(timeout.after_now(), || {
-                    timeout_counter.add(1);
-                    Err(ReaderError::TreeTimedOut)
-                })
-                .await
-                .and_then(|source| {
-                    Snapshot::try_from_blob_vmo(&source).and_then(Snapshot::into_blob_payload)
-                });
-            let blob_snapshot = match result {
-                Ok(bytes) => BlobSnapshot::Loaded(bytes),
-                Err(ReaderError::FailedToLoadBlob(_)) => {
-                    BlobSnapshot::Missing(MissingValueReason::LinkNotFound)
-                }
-                Err(ReaderError::TreeTimedOut) => {
-                    BlobSnapshot::Missing(MissingValueReason::Timeout)
-                }
-                Err(_) => BlobSnapshot::Missing(MissingValueReason::LinkParseFailure),
-            };
-            node.blobs.lock().insert(content, blob_snapshot);
-        }))
-        .await;
-    }
-
-    /// Synchronously scans `tree`'s resolved [`Snapshot`] for [`BlockType::LinkValue`] blocks,
-    /// queuing selected blob reads (or recording [`BlobSnapshot::Skipped`]) and recursing into
-    /// resolved lazy child trees (`Child` and `Inline`) with their inherited hierarchy path prefix.
-    ///
-    /// `inherited_path` is `None` for the top-level root tree (whose root node path is `["root"]`)
-    /// and `Some(prefix)` when visiting a lazy subtree mounted at `prefix`. Malformed, tombstoned,
-    /// or over-depth links are ignored here and left for hierarchy expansion to handle.
-    fn collect_tree(&mut self, tree: &Arc<Trees<T>>, inherited_path: Option<&[String]>) {
-        let mut child_trees: BTreeMap<String, Arc<Trees<T>>> = tree
-            .children
-            .lock()
-            .iter()
-            .filter_map(|child| child.name.as_ref().map(|name| (name.clone(), Arc::clone(child))))
-            .collect();
-
-        let mut child_visits = Vec::new();
-        {
-            let resolved_guard = tree.resolved_snapshot.lock();
-            let Some(Ok(ref snapshot)) = *resolved_guard else {
-                return;
-            };
-            let mut seen_blobs = HashSet::new();
-
-            for block in snapshot.scan() {
-                if block.block_type() != Some(BlockType::LinkValue) {
-                    continue;
-                }
-                let link_block = block.cast_unchecked::<Link>();
-                let parent_index = link_block.parent_index();
-                match link_block.link_node_disposition() {
-                    Some(LinkNodeDisposition::Blob) => {
-                        let Ok(link_value) = snapshot.parse_link(link_block) else {
-                            continue;
-                        };
-                        let Some(node_path) =
-                            resolve_node_path(snapshot, parent_index, inherited_path)
-                        else {
-                            continue;
-                        };
-                        if !seen_blobs.insert(link_value.content.clone()) {
-                            continue;
-                        }
-                        if self.filter.matches(&node_path, &link_value.name) {
-                            self.pending_reads.push((Arc::clone(tree), link_value.content));
-                        } else {
-                            tree.blobs.lock().insert(link_value.content, BlobSnapshot::Skipped);
-                        }
-                    }
-                    Some(
-                        disposition @ (LinkNodeDisposition::Child | LinkNodeDisposition::Inline),
-                    ) if !child_trees.is_empty() => {
-                        let Ok(link_value) = snapshot.parse_link(link_block) else {
-                            continue;
-                        };
-                        // Verify `node_path` is reachable before removing from `child_trees`: if
-                        // an earlier malformed, tombstoned, or over-depth `LinkValue` block shares
-                        // `content` with a reachable link, removing first would drop the child
-                        // tree and prevent its blobs from being visited.
-                        if !child_trees.contains_key(&link_value.content) {
-                            continue;
-                        }
-                        let Some(mut child_path) =
-                            resolve_node_path(snapshot, parent_index, inherited_path)
-                        else {
-                            continue;
-                        };
-                        let Some(child_tree) = child_trees.remove(&link_value.content) else {
-                            continue;
-                        };
-                        if disposition == LinkNodeDisposition::Child {
-                            child_path.push(link_value.name);
-                        }
-                        child_visits.push((child_tree, child_path));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        for (child_tree, child_path) in child_visits {
-            self.collect_tree(&child_tree, Some(&child_path));
-        }
-    }
-}
-
-/// Resolves the full node path within `snapshot` for a `LINK_VALUE` whose `parent_index` is
-/// `current`, prepending `inherited_prefix` (or `["root"]` for the top-level root tree).
-///
-/// Walks upward through [`BlockType::NodeValue`] blocks until reaching [`BlockIndex::ROOT`].
-/// Returns `None` if any ancestor block is missing, not a `NodeValue` (for example,
-/// [`BlockType::Tombstone`] after an ancestor node was dropped), self-referential, or at depth
-/// `>= MAX_EXPAND_DEPTH` (where `expand_inner` records `MaxDepthExceeded` without consuming blobs
-/// or child trees).
-fn resolve_node_path(
-    snapshot: &Snapshot,
-    mut current: BlockIndex,
-    inherited_prefix: Option<&[String]>,
-) -> Option<Vec<String>> {
-    let mut relative_segments = Vec::new();
-    let mut depth = 0;
-    while current != BlockIndex::ROOT {
-        depth += 1;
-        if depth >= MAX_EXPAND_DEPTH {
-            return None;
-        }
-        let block = snapshot.get_block(current).ok()?;
-        if block.block_type() != Some(BlockType::NodeValue) {
-            return None;
-        }
-        let node = block.cast_unchecked::<Node>();
-        let name = snapshot.get_name(node.name_index())?;
-        let next = node.parent_index();
-        if next == current {
-            return None;
-        }
-        relative_segments.push(name);
-        current = next;
-    }
-    let mut path = match inherited_prefix {
-        Some(prefix) => prefix.to_vec(),
-        None => vec!["root".to_string()],
-    };
-    path.extend(relative_segments.into_iter().rev());
-    Some(path)
+    future::join_all(pending.into_iter().map(|blob| async move {
+        let result = blob
+            .node
+            .read_blob(&blob.content)
+            .on_timeout(timeout.after_now(), || {
+                timeout_counter.add(1);
+                Err(ReaderError::TreeTimedOut)
+            })
+            .await
+            .and_then(|source| {
+                Snapshot::try_from_blob_vmo(&source).and_then(Snapshot::into_blob_payload)
+            });
+        let outcome = match result {
+            Ok(bytes) => Ok(bytes),
+            Err(ReaderError::FailedToLoadBlob(_)) => Err(MissingValueReason::LinkNotFound),
+            Err(ReaderError::TreeTimedOut) => Err(MissingValueReason::Timeout),
+            Err(_) => Err(MissingValueReason::LinkParseFailure),
+        };
+        (blob.target_indices, blob.name, outcome)
+    }))
+    .await
 }
 
 #[cfg(test)]
@@ -297,12 +132,14 @@ mod tests {
     use super::*;
     use crate::Inspector;
     use crate::reader::readable_tree::SnapshotSource;
-    use crate::reader::snapshot::SnapshotTree;
-    use crate::reader::{DiagnosticsHierarchy, Property, read, read_with_timeout};
-    use assert_matches::assert_matches;
+    use crate::reader::tree_reader::{ExpandableTree, MAX_EXPAND_DEPTH, load_snapshot_tree};
+    use crate::reader::{Property, read, read_with_timeout, read_with_timeout_and_blob_filter};
     use diagnostics_assertions::assert_data_tree;
     use diagnostics_hierarchy::filter_hierarchy;
     use fuchsia_sync::Mutex;
+    use inspect_format::LinkNodeDisposition;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const FAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -360,7 +197,7 @@ mod tests {
 
         async fn blob_names(&self) -> Result<Vec<String>, ReaderError> {
             panic!(
-                "BlobChildrenReader must discover blob links from Snapshot::scan() without calling blob_names()"
+                "blob expansion must discover blob links from parsed snapshots without calling blob_names()"
             );
         }
 
@@ -456,8 +293,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn blob_children_reader_populates_loaded_skipped_and_missing_states()
-    -> Result<(), anyhow::Error> {
+    async fn snapshot_tree_defers_blob_reads_until_async_expansion() -> Result<(), anyhow::Error> {
         let inspector = Inspector::default();
         inspector.root().record_blob_property("keep", 4, |writer| {
             writer.write_at(0, b"data").unwrap();
@@ -473,36 +309,44 @@ mod tests {
             .with_blob_behavior("fail-2", FakeBlobBehavior::NotFound)
             .with_blob_behavior("corrupt-3", FakeBlobBehavior::CorruptHeader);
 
-        let vmo = tree.vmo().await?;
-        let snapshot = Snapshot::try_from(&vmo)?;
-        let root = Arc::new(Trees {
-            node: tree,
-            name: None,
-            resolved_snapshot: Mutex::new(Some(Ok(snapshot))),
-            blobs: Mutex::new(BTreeMap::new()),
-            children: Mutex::new(vec![]),
-            child_errors: Mutex::new(BTreeMap::new()),
-        });
+        let counter = UintProperty::default();
+        let _snapshot_tree = load_snapshot_tree(&tree, FAKE_TIMEOUT, &counter).await?;
+        assert!(
+            tree.read_blob_calls.lock().is_empty(),
+            "SnapshotTree construction must not fetch blobs"
+        );
+
+        let expandable = ExpandableTree::load(&tree, FAKE_TIMEOUT, &counter).await?;
+        assert!(
+            tree.read_blob_calls.lock().is_empty(),
+            "ExpandableTree::load must not fetch blobs eagerly"
+        );
 
         let matcher =
             HierarchyMatcher::from_selector_strs(["*:root:keep", "*:root:fail", "*:root:corrupt"])?;
-        let counter = UintProperty::default();
-        BlobChildrenReader::new(BlobFilter::IntersectAllowLists(&[BlobMatcher(&matcher)]))
-            .read_blobs(&root, FAKE_TIMEOUT, &counter)
-            .await;
+        let mut hierarchy = expandable
+            .expand(
+                FAKE_TIMEOUT,
+                &counter,
+                BlobFilter::IntersectAllowLists(&[BlobMatcher(&matcher)]),
+            )
+            .await?;
 
-        let mut blobs = root.blobs.lock();
-        assert_matches!(blobs.remove("keep-0"), Some(BlobSnapshot::Loaded(ref b)) if b == b"data");
-        assert_matches!(blobs.remove("skip-1"), Some(BlobSnapshot::Skipped));
-        assert_matches!(
-            blobs.remove("fail-2"),
-            Some(BlobSnapshot::Missing(MissingValueReason::LinkNotFound))
+        assert_data_tree!(hierarchy, root: {
+            keep: b"data".to_vec(),
+        });
+        hierarchy.missing.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            hierarchy
+                .missing
+                .iter()
+                .map(|missing| (missing.name.as_str(), missing.reason.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("corrupt", MissingValueReason::LinkParseFailure),
+                ("fail", MissingValueReason::LinkNotFound),
+            ]
         );
-        assert_matches!(
-            blobs.remove("corrupt-3"),
-            Some(BlobSnapshot::Missing(MissingValueReason::LinkParseFailure))
-        );
-        assert!(blobs.is_empty());
         Ok(())
     }
 
@@ -649,14 +493,13 @@ mod tests {
     #[fuchsia::test]
     async fn pre_fetch_blob_filter_allow_all_fetches_all_blobs() -> Result<(), anyhow::Error> {
         let tree = FakeBlobTree::new(pre_fetch_filter_test_inspector());
-        let hierarchy: DiagnosticsHierarchy = SnapshotTree::try_from_with_timeout_and_blob_filter(
+        let hierarchy = read_with_timeout_and_blob_filter(
             &tree,
             FAKE_TIMEOUT,
             &UintProperty::default(),
             BlobFilter::AllowAll,
         )
-        .await?
-        .try_into()?;
+        .await?;
         assert!(hierarchy.missing.is_empty());
         assert_eq!(tree.read_blob_calls.lock().len(), 10);
         Ok(())
@@ -666,14 +509,13 @@ mod tests {
     async fn pre_fetch_blob_filter_intersect_allow_lists_empty_skips_all_blobs()
     -> Result<(), anyhow::Error> {
         let tree = pre_fetch_filter_panicking_tree();
-        let hierarchy: DiagnosticsHierarchy = SnapshotTree::try_from_with_timeout_and_blob_filter(
+        let hierarchy = read_with_timeout_and_blob_filter(
             &tree,
             FAKE_TIMEOUT,
             &UintProperty::default(),
             BlobFilter::IntersectAllowLists(&[]),
         )
-        .await?
-        .try_into()?;
+        .await?;
         assert!(hierarchy.missing.is_empty());
         assert!(tree.read_blob_calls.lock().is_empty());
         assert_data_tree!(hierarchy, root: {
@@ -689,14 +531,13 @@ mod tests {
     #[fuchsia::test]
     async fn pre_fetch_blob_filter_deny_all_skips_all_blobs() -> Result<(), anyhow::Error> {
         let tree = pre_fetch_filter_panicking_tree();
-        let hierarchy: DiagnosticsHierarchy = SnapshotTree::try_from_with_timeout_and_blob_filter(
+        let hierarchy = read_with_timeout_and_blob_filter(
             &tree,
             FAKE_TIMEOUT,
             &UintProperty::default(),
             BlobFilter::DenyAll,
         )
-        .await?
-        .try_into()?;
+        .await?;
         assert!(hierarchy.missing.is_empty());
         assert!(tree.read_blob_calls.lock().is_empty());
         assert_data_tree!(hierarchy, root: {
@@ -720,15 +561,13 @@ mod tests {
             "*:root/lazy_node:wanted",
             "*:root/lazy_node/nested_child:nested_wanted",
         ])?;
-        let single_hierarchy: DiagnosticsHierarchy =
-            SnapshotTree::try_from_with_timeout_and_blob_filter(
-                &tree,
-                FAKE_TIMEOUT,
-                &counter,
-                BlobFilter::IntersectAllowLists(&[BlobMatcher(&single_matcher)]),
-            )
-            .await?
-            .try_into()?;
+        let single_hierarchy = read_with_timeout_and_blob_filter(
+            &tree,
+            FAKE_TIMEOUT,
+            &counter,
+            BlobFilter::IntersectAllowLists(&[BlobMatcher(&single_matcher)]),
+        )
+        .await?;
         let filtered = filter_hierarchy(single_hierarchy, &single_matcher).expect("non-empty");
         assert!(filtered.missing.is_empty());
         assert_data_tree!(filtered, root: {
@@ -749,15 +588,13 @@ mod tests {
         // Non-matching selector skips all blobs and filters to `None`.
         tree.read_blob_calls.lock().clear();
         let empty_matcher = HierarchyMatcher::from_selector_strs(["*:root:does_not_exist"])?;
-        let empty_hierarchy: DiagnosticsHierarchy =
-            SnapshotTree::try_from_with_timeout_and_blob_filter(
-                &tree,
-                FAKE_TIMEOUT,
-                &counter,
-                BlobFilter::IntersectAllowLists(&[BlobMatcher(&empty_matcher)]),
-            )
-            .await?
-            .try_into()?;
+        let empty_hierarchy = read_with_timeout_and_blob_filter(
+            &tree,
+            FAKE_TIMEOUT,
+            &counter,
+            BlobFilter::IntersectAllowLists(&[BlobMatcher(&empty_matcher)]),
+        )
+        .await?;
         assert_eq!(filter_hierarchy(empty_hierarchy, &empty_matcher), None);
         assert!(tree.read_blob_calls.lock().is_empty());
 
@@ -796,18 +633,16 @@ mod tests {
             "*:root/lazy_node",
         ])?;
 
-        let unfiltered_regular_hierarchy: DiagnosticsHierarchy =
-            SnapshotTree::try_from_with_timeout_and_blob_filter(
-                &tree,
-                FAKE_TIMEOUT,
-                &UintProperty::default(),
-                BlobFilter::IntersectAllowLists(&[
-                    BlobMatcher::from(&allowlist),
-                    BlobMatcher::from(&client_matcher),
-                ]),
-            )
-            .await?
-            .try_into()?;
+        let unfiltered_regular_hierarchy = read_with_timeout_and_blob_filter(
+            &tree,
+            FAKE_TIMEOUT,
+            &UintProperty::default(),
+            BlobFilter::IntersectAllowLists(&[
+                BlobMatcher::from(&allowlist),
+                BlobMatcher::from(&client_matcher),
+            ]),
+        )
+        .await?;
         assert!(unfiltered_regular_hierarchy.missing.is_empty());
         assert_data_tree!(unfiltered_regular_hierarchy, root: {
             unselected_int: 42i64,
@@ -856,15 +691,13 @@ mod tests {
         // When an unselected dangling blob link is filtered out pre-fetch, it does not leak into
         // `hierarchy.missing` as `MissingValueReason::LinkNotFound`.
         let other_matcher = HierarchyMatcher::from_selector_strs(["*:root:other"])?;
-        let filtered_dangling: DiagnosticsHierarchy =
-            SnapshotTree::try_from_with_timeout_and_blob_filter(
-                &dangling_inspector,
-                FAKE_TIMEOUT,
-                &UintProperty::default(),
-                BlobFilter::IntersectAllowLists(&[BlobMatcher(&other_matcher)]),
-            )
-            .await?
-            .try_into()?;
+        let filtered_dangling = read_with_timeout_and_blob_filter(
+            &dangling_inspector,
+            FAKE_TIMEOUT,
+            &UintProperty::default(),
+            BlobFilter::IntersectAllowLists(&[BlobMatcher(&other_matcher)]),
+        )
+        .await?;
         let filtered_dangling =
             filter_hierarchy(filtered_dangling, &other_matcher).expect("other matched");
         assert!(filtered_dangling.missing.is_empty());
@@ -1015,6 +848,107 @@ mod tests {
         );
 
         drop((node_at_128, nodes));
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn duplicate_blob_content_in_single_tree_records_link_not_found()
+    -> Result<(), anyhow::Error> {
+        let inspector = Inspector::default();
+        inspector.root().record_blob_property("first", 5, |writer| {
+            writer.write_at(0, b"hello").unwrap();
+        });
+        // Add a second blob link in the same tree pointing to the same content (`first-0`).
+        if let Some(state) = inspector.state() {
+            let mut state = state.try_lock().expect("lock state");
+            state
+                .allocate_link("duplicate", "first-0", LinkNodeDisposition::Blob, 0.into())
+                .unwrap();
+        }
+
+        let tree = FakeBlobTree::new(inspector);
+        let hierarchy = read(&tree).await?;
+
+        assert_eq!(*tree.read_blob_calls.lock(), vec!["first-0".to_string()]);
+        assert_eq!(hierarchy.missing.len(), 1);
+        assert_eq!(hierarchy.missing[0].name, "duplicate");
+        assert_eq!(hierarchy.missing[0].reason, MissingValueReason::LinkNotFound);
+        assert_data_tree!(hierarchy, root: {
+            first: b"hello".to_vec(),
+        });
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn identical_blob_content_across_lazy_trees_are_not_deduplicated()
+    -> Result<(), anyhow::Error> {
+        // Each fresh `Inspector` starts link IDs at 0, so the root tree, lazy child trees, and
+        // inline lazy values all generate the same blob content identifier (`events-0`).
+        let inspector = Inspector::default();
+        inspector.root().record_blob_property("events", 6, |writer| {
+            writer.write_at(0, b"parent").unwrap();
+        });
+
+        inspector.root().record_lazy_child("lazy_child", || {
+            async move {
+                let lazy = Inspector::default();
+                lazy.root().record_blob_property("events", 5, |writer| {
+                    writer.write_at(0, b"child").unwrap();
+                });
+                Ok(lazy)
+            }
+            .boxed()
+        });
+
+        inspector.root().record_lazy_child("lazy_sibling", || {
+            async move {
+                let sibling = Inspector::default();
+                sibling.root().record_blob_property("events", 7, |writer| {
+                    writer.write_at(0, b"sibling").unwrap();
+                });
+                Ok(sibling)
+            }
+            .boxed()
+        });
+
+        let inline_holder = inspector.root().create_child("inline_holder");
+        inline_holder.record_lazy_values("lazy_vals", || {
+            async move {
+                let inline = Inspector::default();
+                inline.root().record_blob_property("events", 6, |writer| {
+                    writer.write_at(0, b"inline").unwrap();
+                });
+                Ok(inline)
+            }
+            .boxed()
+        });
+        inspector.root().record(inline_holder);
+
+        let tree = FakeBlobTree::new(inspector);
+        let hierarchy = read(&tree).await?;
+
+        assert!(hierarchy.missing.is_empty());
+        assert_eq!(
+            *tree.read_blob_calls.lock(),
+            vec![
+                "events-0".to_string(),
+                "events-0".to_string(),
+                "events-0".to_string(),
+                "events-0".to_string(),
+            ]
+        );
+        assert_data_tree!(hierarchy, root: {
+            events: b"parent".to_vec(),
+            lazy_child: {
+                events: b"child".to_vec(),
+            },
+            lazy_sibling: {
+                events: b"sibling".to_vec(),
+            },
+            inline_holder: {
+                events: b"inline".to_vec(),
+            },
+        });
         Ok(())
     }
 }

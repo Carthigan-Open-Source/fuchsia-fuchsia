@@ -6,7 +6,11 @@
 package runtests
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -251,6 +255,82 @@ type TestResult struct {
 
 	// Runner is the test's runner, if known.
 	Runner string `json:"runner,omitempty"`
+}
+
+// LifecycleOutcome describes the observed execution lifecycle of a test suite.
+type LifecycleOutcome int
+
+const (
+	// LifecycleUnobserved means no valid lifecycle was observed (e.g. skipped
+	// or canceled before start).
+	LifecycleUnobserved LifecycleOutcome = iota
+	// LifecycleSetupFailed means execution failed during setup or before any
+	// test case was reported.
+	LifecycleSetupFailed
+	// LifecycleInterruptedInCase means setup succeeded, but execution stopped
+	// during a test case before reaching teardown.
+	LifecycleInterruptedInCase
+	// LifecycleTeardownFailed means setup succeeded, but execution failed
+	// during teardown or outside of test cases.
+	LifecycleTeardownFailed
+	// LifecycleCompleted means both setup and teardown finished cleanly,
+	// regardless of whether individual test cases failed.
+	LifecycleCompleted
+)
+
+// SetLifecycle sets SetupSucceeded and TeardownSucceeded according to o.
+func (r *TestResult) SetLifecycle(o LifecycleOutcome) {
+	switch o {
+	case LifecycleUnobserved:
+		r.SetupSucceeded, r.TeardownSucceeded = nil, nil
+	case LifecycleSetupFailed:
+		r.SetupSucceeded, r.TeardownSucceeded = new(false), nil
+	case LifecycleInterruptedInCase:
+		r.SetupSucceeded, r.TeardownSucceeded = new(true), nil
+	case LifecycleTeardownFailed:
+		r.SetupSucceeded, r.TeardownSucceeded = new(true), new(false)
+	case LifecycleCompleted:
+		r.SetupSucceeded, r.TeardownSucceeded = new(true), new(true)
+	default:
+		panic(fmt.Sprintf("unexpected LifecycleOutcome: %d", o))
+	}
+}
+
+// SetLifecycleFromRunError populates SetupSucceeded, TeardownSucceeded, and
+// ExitCode from runErr, where failExitCodes are the exit codes used by the test
+// binary for test failures. r.Cases must already be set; skip if execution was
+// canceled before start.
+func (r *TestResult) SetLifecycleFromRunError(runErr error, failExitCodes ...int) {
+	var exitErr *exec.ExitError
+	switch {
+	case runErr == nil:
+		r.ExitCode = new(0)
+		r.SetLifecycle(LifecycleCompleted)
+	case errors.As(runErr, &exitErr):
+		// ExitCode() is -1 if the binary was terminated by a signal.
+		exitCode := exitErr.ExitCode()
+		if exitCode >= 0 {
+			r.ExitCode = &exitCode
+		}
+		switch {
+		case len(r.Cases) == 0:
+			r.SetLifecycle(LifecycleSetupFailed)
+		case exitCode <= 0 || !slices.Contains(failExitCodes, exitCode):
+			r.SetLifecycle(LifecycleTeardownFailed)
+		case slices.ContainsFunc(r.Cases, func(c TestCaseResult) bool { return IsFailure(c.Status) }):
+			r.SetLifecycle(LifecycleCompleted)
+		default:
+			r.SetLifecycle(LifecycleTeardownFailed)
+		}
+	case errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded):
+		if len(r.Cases) == 0 {
+			r.SetLifecycle(LifecycleSetupFailed)
+		} else {
+			r.SetLifecycle(LifecycleTeardownFailed)
+		}
+	default:
+		r.SetLifecycle(LifecycleSetupFailed)
+	}
 }
 
 // FailureReasonError represents a problem that caused a test to fail, such as a crash

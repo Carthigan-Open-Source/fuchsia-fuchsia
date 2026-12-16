@@ -1,0 +1,69 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Unit, golden, and architecture-boundary tests for `fidlgen_curry/codegen`."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/vx:lean_binary.bzl", "lean_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_test(
+    name = "codegen_test",
+    size = "small",
+    src = "CodegenTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/doc",
+        "//tools/fidl/fidlgen_curry/codegen/lean:ast",
+        "//tools/fidl/fidlgen_curry/codegen/lean:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+    ],
+)
+
+_ARCH_BOUNDARY_DATA = [
+    "//tools/fidl/fidlgen_curry/arch:arch_neutral_srcs",
+    "//tools/fidl/fidlgen_curry/codegen/coding_table:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/doc:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/lean:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/crate:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/async_client:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/persist:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/server:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/sync_client:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/types:srcs",
+    "//tools/fidl/fidlgen_curry/ir:srcs",
+    "//tools/fidl/fidlgen_curry/schema:srcs",
+]
+
+host_py_test(
+    name = "fidlgen_arch_boundary_test",
+    srcs = ["fidlgen_arch_boundary_test.py"],
+    data = _ARCH_BOUNDARY_DATA,
+    main = "fidlgen_arch_boundary_test.py",
+    main_callable = "main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "$(rootpaths //tools/fidl/fidlgen_curry/arch:arch_neutral_srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/coding_table:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/doc:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/lean:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/crate:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/async_client:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/persist:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/server:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/sync_client:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/types:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/ir:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/schema:srcs)",
+    ],
+    test_data = _ARCH_BOUNDARY_DATA,
+)

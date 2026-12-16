@@ -8,9 +8,6 @@ load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary"
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/422826819): fx_cc_binary does not have an output_name
-# attribute; fx_packaged_binary sets the packaged binary name in Bazel.
-# @bazel2gn:raw_attribute:output_name = "c_time_example"
 fx_cc_binary(
     name = "bin",
     srcs = ["main.c"],

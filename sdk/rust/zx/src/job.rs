@@ -9,6 +9,7 @@ use crate::{
     Task, Topic, Vmar, ok, sys,
 };
 use bitflags::bitflags;
+use std::sync::OnceLock;
 
 /// An object representing a Zircon job.
 ///
@@ -179,6 +180,55 @@ impl Job {
         ok(unsafe {
             sys::zx_job_set_critical(self.raw_handle(), opts.bits(), process.raw_handle())
         })
+    }
+
+    /// Suspend the job and all tasks in its subtree.
+    ///
+    /// Wraps the
+    /// [zx_job_suspend](https://fuchsia.dev/fuchsia-src/reference/syscalls/job_suspend.md)
+    /// syscall, which is only available in the next vDSO.
+    ///
+    /// Resume the job by closing the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// - `Status::NOT_SUPPORTED`: The calling process does not use the next vDSO.
+    /// - `Status::BAD_HANDLE`: `self` is not a valid handle.
+    /// - `Status::WRONG_TYPE`: `self` is not a job handle.
+    /// - `Status::ACCESS_DENIED`: `self` lacks `ZX_RIGHT_WRITE` or `ZX_RIGHT_ENUMERATE`, or the
+    ///   job subtree contains the calling process.
+    /// - `Status::BAD_STATE`: The target job is dying or dead.
+    /// - `Status::NO_MEMORY`: Failure due to lack of memory.
+    pub fn suspend_job(&self) -> Result<NullableHandle, Status> {
+        type ZxJobSuspendFn =
+            unsafe extern "C" fn(sys::zx_handle_t, *mut sys::zx_handle_t) -> sys::zx_status_t;
+
+        // Linking `zx_job_suspend` directly would fail to relocate in shared libraries loaded
+        // with the stable vDSO, so look the symbol up dynamically, as `IobSharedRegion::create`
+        // does.
+        static ZX_JOB_SUSPEND_FN: OnceLock<Option<ZxJobSuspendFn>> = OnceLock::new();
+        let zx_job_suspend = ZX_JOB_SUSPEND_FN.get_or_init(|| {
+            // SAFETY: `RTLD_DEFAULT` and a NUL-terminated C string literal are valid arguments to
+            // `dlsym`.
+            let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"zx_job_suspend".as_ptr()) };
+            if symbol.is_null() {
+                None
+            } else {
+                // SAFETY: `ZxJobSuspendFn` matches the C ABI signature of `zx_job_suspend` in the
+                // next vDSO.
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, ZxJobSuspendFn>(symbol) })
+            }
+        });
+        let Some(zx_job_suspend) = zx_job_suspend else {
+            return Err(Status::NOT_SUPPORTED);
+        };
+
+        let mut suspend_token = sys::ZX_HANDLE_INVALID;
+        // SAFETY: `suspend_token` is a valid out-pointer to a `zx_handle_t`.
+        let status = unsafe { zx_job_suspend(self.raw_handle(), &mut suspend_token) };
+        ok(status)?;
+        // SAFETY: `zx_job_suspend` succeeded and transferred ownership of `suspend_token` to us.
+        unsafe { Ok(NullableHandle::from_raw(suspend_token)) }
     }
 
     /// Wraps the
@@ -495,5 +545,21 @@ mod tests {
         let reported_process_handle =
             reported_job_handle.get_child(&reported_process_koid, zx::Rights::SAME_RIGHTS).unwrap();
         assert_eq!(reported_process_handle.koid(), created_process.koid());
+    }
+
+    #[cfg(not(feature = "vdso_next"))]
+    #[test]
+    fn suspend_job_without_next_vdso_returns_not_supported() {
+        let job =
+            fuchsia_runtime::job_default().create_child_job().expect("failed to create child job");
+        assert_eq!(job.suspend_job(), Err(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[cfg(feature = "vdso_next")]
+    #[test]
+    fn suspend_job_stub_returns_not_supported() {
+        let job =
+            fuchsia_runtime::job_default().create_child_job().expect("failed to create child job");
+        assert_eq!(job.suspend_job(), Err(zx::Status::NOT_SUPPORTED));
     }
 }

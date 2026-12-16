@@ -16,6 +16,7 @@
             directory: "data",
             rights: [ "r*" ],
             path: "/data",
+            availability: "optional",
         },
     ],
     expose: [

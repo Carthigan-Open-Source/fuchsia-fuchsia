@@ -345,8 +345,9 @@ _USB_ZERO_REQ_CTRL_LOOPBACK_OUT: int = 0x5B
 _USB_ZERO_REQ_CTRL_LOOPBACK_IN: int = 0x5C
 _CTRL_LOOPBACK_LENGTHS: tuple[int, ...] = (63, 64, 65, 512)
 
-# Standard USB Device Feature Selectors
+# Standard USB Device & Endpoint Feature Selectors
 # [USB 2.0 Specification, Chapter 9, Section 9.4: Standard Device Requests]
+_USB_ENDPOINT_HALT: int = 0x00
 USB_DEVICE_TEST_MODE: int = 0x02
 
 
@@ -515,10 +516,11 @@ class LoopbackTestId(enum.IntEnum):
 
 
 class InterruptTestId(enum.IntEnum):
-    """Test IDs for userspace interrupt source/sink and unlink tests."""
+    """Test IDs for userspace interrupt source/sink, unlink, and halt tests."""
 
     SOURCE_SINK_QUEUED = 41
     UNLINK_QUEUED = 42
+    HALT_TOGGLE_SYNC = 43
 
 
 class USBTestIoctlBackend(USBTestBackend):
@@ -2268,6 +2270,278 @@ class USBTestIoctlBackend(USBTestBackend):
             bytes_transferred=total_bytes,
         )
 
+    def run_interrupt_halt_toggle_sync(
+        self,
+        params: TestParams,
+        test_id: int = 43,
+        test_name: str = "Test 43: INT_HALT_TOGGLE_SYNC",
+    ) -> TestResult:
+        """Exercises Interrupt OUT/IN ENDPOINT_HALT, EPIPE, CLEAR_HALT, and toggle sync."""
+        if not self.is_open or self._fd is None:
+            raise RuntimeError("Backend is not open")
+
+        (
+            ep_out,
+            ep_in,
+            claim_ifnum,
+            err_res,
+        ) = self._ensure_source_sink_interrupt_endpoints(test_id, test_name)
+        if err_res is not None:
+            return err_res
+        assert ep_out is not None
+        assert ep_in is not None
+
+        cdll = _get_libc()
+        intr_mps = self._default_maxpacket(USB_ENDPOINT_XFER_INT)
+        pkt_buf = ctypes.create_string_buffer(intr_mps)
+        status_buf = ctypes.create_string_buffer(2)
+
+        start_time = time.perf_counter()
+        total_bytes = 0
+        iterations_done = 0
+        error_msg: str | None = None
+        completed_ok = False
+
+        def set_endpoint_halt(
+            ep_addr: int, dir_name: str, context: str
+        ) -> str | None:
+            assert self._fd is not None
+            set_halt = _make_set_feature_transfer(
+                feature_selector=_USB_ENDPOINT_HALT,
+                index=ep_addr,
+                recipient=_USB_RECIP_ENDPOINT,
+                timeout_ms=params.timeout_ms,
+            )
+            if (
+                cdll.ioctl(self._fd, USBDEVFS_CONTROL, ctypes.byref(set_halt))
+                < 0
+            ):
+                err = ctypes.get_errno()
+                return (
+                    f"Interrupt {dir_name} SET_FEATURE(ENDPOINT_HALT) "
+                    f"failed {context}: errno {err} ({os.strerror(err)})"
+                )
+            return None
+
+        def clear_endpoint_halt(
+            ep_addr: int, dir_name: str, context: str
+        ) -> str | None:
+            assert self._fd is not None
+            ep_c = ctypes.c_uint(ep_addr)
+            if (
+                cdll.ioctl(self._fd, USBDEVFS_CLEAR_HALT, ctypes.byref(ep_c))
+                < 0
+            ):
+                err = ctypes.get_errno()
+                return (
+                    f"Interrupt {dir_name} USBDEVFS_CLEAR_HALT failed "
+                    f"{context}: errno {err} ({os.strerror(err)})"
+                )
+            return None
+
+        def check_endpoint_status(
+            ep_addr: int,
+            dir_name: str,
+            expected_status: int,
+            phase: str,
+            iteration: int,
+        ) -> str | None:
+            assert self._fd is not None
+            # Pre-fill with a non-matching sentinel (0x00 when expecting halted,
+            # 0xFF when expecting cleared) so stale buffer contents cannot pass.
+            ctypes.memset(status_buf, 0x00 if expected_status else 0xFF, 2)
+            get_status = _make_ctrl_transfer(
+                request_type=USB_DIR_IN
+                | _USB_TYPE_STANDARD
+                | _USB_RECIP_ENDPOINT,
+                request=_USB_REQ_GET_STATUS,
+                value=0,
+                index=ep_addr,
+                length=2,
+                timeout_ms=params.timeout_ms,
+                data_ptr=ctypes.addressof(status_buf),
+            )
+            res_stat = cdll.ioctl(
+                self._fd, USBDEVFS_CONTROL, ctypes.byref(get_status)
+            )
+            if res_stat < 0:
+                err = ctypes.get_errno()
+                return (
+                    f"Interrupt {dir_name} GET_STATUS {phase} "
+                    f"failed at iteration {iteration}: errno {err} "
+                    f"({os.strerror(err)})"
+                )
+            if res_stat != 2:
+                raw_hex = status_buf.raw[: max(res_stat, 0)].hex()
+                return (
+                    f"Interrupt {dir_name} GET_STATUS {phase} "
+                    f"returned unexpected length at iteration {iteration} "
+                    f"(res={res_stat}, raw={raw_hex!r}, "
+                    f"expected=0x{expected_status:04x})"
+                )
+            actual_status = int.from_bytes(status_buf.raw[:2], "little")
+            if actual_status != expected_status:
+                return (
+                    f"Interrupt {dir_name} GET_STATUS {phase} "
+                    f"returned unexpected status at iteration {iteration} "
+                    f"(status=0x{actual_status:04x}, "
+                    f"expected=0x{expected_status:04x})"
+                )
+            return None
+
+        def run_endpoint_cycle(
+            ep_addr: int, dir_name: str, iteration: int
+        ) -> tuple[int, str | None]:
+            assert self._fd is not None
+            ep_bytes = 0
+            xfer = UsbdevfsBulktransfer()
+            xfer.ep = ep_addr
+            xfer.len = intr_mps
+            xfer.timeout = params.timeout_ms
+            xfer.data = ctypes.addressof(pkt_buf)
+
+            # 1. Advance toggle/sequence to 1 before halting so a missing
+            # toggle/sequence reset on CLEAR_HALT is exposed (deterministically
+            # via SuperSpeed sequence numbers; on USB 2.0 Source/Sink, a
+            # 1-packet DATA0/DATA1 mismatch can still be absorbed by
+            # duplicate-packet ACK/discard).
+            res_pre = cdll.ioctl(self._fd, USBDEVFS_BULK, ctypes.byref(xfer))
+            if res_pre < 0:
+                err = ctypes.get_errno()
+                return (
+                    ep_bytes,
+                    f"Interrupt {dir_name} pre-halt transfer failed at "
+                    f"iteration {iteration}: errno {err} ({os.strerror(err)})",
+                )
+            if res_pre != intr_mps:
+                return (
+                    ep_bytes,
+                    f"Interrupt {dir_name} pre-halt transfer short at "
+                    f"iteration {iteration}: expected {intr_mps}, got {res_pre}",
+                )
+            ep_bytes += res_pre
+
+            # 2. Set ENDPOINT_HALT via standard SET_FEATURE
+            err_msg = set_endpoint_halt(
+                ep_addr, dir_name, f"at iteration {iteration}"
+            )
+            if err_msg is not None:
+                return ep_bytes, err_msg
+
+            # 3. Verify GET_STATUS(ENDPOINT) reports 0x0001 (Halt bit == 1,
+            # reserved bits D1..D15 == 0 per USB 2.0/3.x §9.4.5).
+            err_msg = check_endpoint_status(
+                ep_addr, dir_name, 0x0001, "after SET_HALT", iteration
+            )
+            if err_msg is not None:
+                return ep_bytes, err_msg
+
+            # 4. Verify transfer against halted endpoint fails with EPIPE
+            res_halted = cdll.ioctl(self._fd, USBDEVFS_BULK, ctypes.byref(xfer))
+            if res_halted >= 0:
+                return (
+                    ep_bytes,
+                    f"Interrupt {dir_name} transfer on halted endpoint "
+                    f"expected EPIPE at iteration {iteration}, got res={res_halted}",
+                )
+            err_halted = ctypes.get_errno()
+            if err_halted != errno.EPIPE:
+                return (
+                    ep_bytes,
+                    f"Interrupt {dir_name} transfer on halted endpoint "
+                    f"expected EPIPE at iteration {iteration}, got errno "
+                    f"{err_halted} ({os.strerror(err_halted)})",
+                )
+
+            # 5. Clear halt via USBDEVFS_CLEAR_HALT (resets host + device toggle/seq)
+            err_msg = clear_endpoint_halt(
+                ep_addr, dir_name, f"at iteration {iteration}"
+            )
+            if err_msg is not None:
+                return ep_bytes, err_msg
+
+            # 6. Verify GET_STATUS(ENDPOINT) reports 0x0000 (Halt bit == 0,
+            # reserved bits D1..D15 == 0).
+            err_msg = check_endpoint_status(
+                ep_addr, dir_name, 0x0000, "after CLEAR_HALT", iteration
+            )
+            if err_msg is not None:
+                return ep_bytes, err_msg
+
+            # 7. Execute two consecutive transfers to verify DATA0/DATA1 (or seq 0/1) sync
+            for pkt_idx in range(2):
+                res_rec = cdll.ioctl(
+                    self._fd, USBDEVFS_BULK, ctypes.byref(xfer)
+                )
+                if res_rec < 0:
+                    err = ctypes.get_errno()
+                    return (
+                        ep_bytes,
+                        f"Interrupt {dir_name} post-halt recovery packet "
+                        f"{pkt_idx} failed at iteration {iteration}: errno {err} "
+                        f"({os.strerror(err)})",
+                    )
+                if res_rec != intr_mps:
+                    return (
+                        ep_bytes,
+                        f"Interrupt {dir_name} post-halt recovery packet "
+                        f"{pkt_idx} short at iteration {iteration}: expected "
+                        f"{intr_mps}, got {res_rec}",
+                    )
+                ep_bytes += res_rec
+
+            return ep_bytes, None
+
+        def run_all() -> str | None:
+            nonlocal total_bytes, iterations_done
+            # Establish a known DATA0 / sequence-0 baseline on both endpoints
+            # before iteration 0 so even a single-iteration run after prior
+            # Config 1 traffic starts from a known toggle/sequence state.
+            # Halt before clearing so controllers that ignore CLEAR_HALT on
+            # unhalted endpoints (e.g. DWC3) still execute a real clear-stall.
+            for ep_addr, dir_name in ((ep_out, "OUT"), (ep_in, "IN")):
+                err_msg = set_endpoint_halt(
+                    ep_addr, dir_name, "during baseline reset"
+                )
+                if err_msg is not None:
+                    return err_msg
+                err_msg = clear_endpoint_halt(
+                    ep_addr, dir_name, "during baseline reset"
+                )
+                if err_msg is not None:
+                    return err_msg
+
+            for i in range(params.iterations):
+                for ep_addr, dir_name in ((ep_out, "OUT"), (ep_in, "IN")):
+                    ep_bytes, err_msg = run_endpoint_cycle(ep_addr, dir_name, i)
+                    total_bytes += ep_bytes
+                    if err_msg is not None:
+                        return err_msg
+                iterations_done += 1
+            return None
+
+        with self.claimed_interface(claim_ifnum):
+            try:
+                error_msg = run_all()
+                completed_ok = error_msg is None
+            finally:
+                if not completed_ok:
+                    self._clear_halt(ep_out)
+                    self._clear_halt(ep_in)
+
+        elapsed = time.perf_counter() - start_time
+        return TestResult(
+            test_id=test_id,
+            test_name=test_name,
+            status=TestStatus.FAIL
+            if error_msg is not None
+            else TestStatus.PASS,
+            duration_secs=elapsed,
+            error_message=error_msg,
+            iterations_completed=iterations_done,
+            bytes_transferred=total_bytes,
+        )
+
     def run_control_loopback(
         self,
         params: TestParams,
@@ -2799,7 +3073,7 @@ class USBTestIoctlBackend(USBTestBackend):
         test_case = ALL_TEST_CASES.get(test_id)
         test_name = test_case.name if test_case else f"Test {test_id}"
 
-        # Dispatch userspace loopback and interrupt tests (32..42) via pattern matching
+        # Dispatch userspace loopback and interrupt tests (32..43) via pattern matching
         match test_id:
             case LoopbackTestId.BULK_FIXED:
                 return self.run_bulk_loopback(
@@ -2871,6 +3145,12 @@ class USBTestIoctlBackend(USBTestBackend):
                 )
             case InterruptTestId.UNLINK_QUEUED:
                 return self.run_interrupt_unlink(
+                    params,
+                    test_id=test_id,
+                    test_name=test_name,
+                )
+            case InterruptTestId.HALT_TOGGLE_SYNC:
+                return self.run_interrupt_halt_toggle_sync(
                     params,
                     test_id=test_id,
                     test_name=test_name,

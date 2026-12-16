@@ -835,6 +835,28 @@ fn test_transition_table_arms() {
         Case {
             initial: Phase::AttachWait {
                 role: PowerRole::Sink,
+                stage: AttachWaitStage::DebouncingSnkExit,
+            },
+            sink_debug: false,
+            event: Event::CcChanged(snk_cc2),
+            next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
+            step: Step::Advanced(None),
+            deltas: Deltas { cancelled: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::DebouncingSnkExit,
+            },
+            sink_debug: true,
+            event: Event::CcChanged(snk_dbg),
+            next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
+            step: Step::Advanced(None),
+            deltas: Deltas { cancelled: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
                 stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
             },
             sink_debug: false,
@@ -1775,7 +1797,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     assert!(!disable_held.has_faultable_source_session());
     assert_eq!(disable_held.retry_held_source_attach(), None);
 
-    machine.enter_disabled(DisableOrigin::Client);
+    machine.enter_disabled(DisabledReasonLabel::Requested);
     assert_eq!(machine.retry_held_source_attach(), None);
     machine.exit_disabled();
     machine.cc_status = src_dbg;
@@ -1796,7 +1818,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     assert!(machine.allows_vsafe0v_disarm());
     assert!(!machine.allows_on_vsafe0v());
 
-    machine.enter_disabled(DisableOrigin::Client);
+    machine.enter_disabled(DisabledReasonLabel::Requested);
     assert!(!machine.exit_error_recovery());
     assert_eq!(machine.phase, Phase::ErrorRecovery);
     machine.exit_disabled();

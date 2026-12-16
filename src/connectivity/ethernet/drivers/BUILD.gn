@@ -10,7 +10,6 @@ group("tests") {
     "asix-88179:tests",
     "dwmac:tests",
     "ethernet:tests",
-    "gvnic:tests",
     "realtek-8111:tests",
     "realtek-8211f:tests",
     "rndis-function:tests",

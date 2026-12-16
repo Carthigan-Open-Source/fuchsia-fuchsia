@@ -7,10 +7,7 @@ load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("@rules_rust//rust:defs.bzl", "rust_static_library")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["meta/debug.shard.cml"],
@@ -59,6 +56,10 @@ rustc_library(
     crate_root = "src/driver_lab_lib.rs",
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
     deps = [
         ":core",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust",
@@ -104,6 +105,10 @@ cc_library(
     ],
     includes = ["cpp/include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
     deps = [
         ":driver_lab_c",
         "//sdk/lib/component/outgoing/cpp",
@@ -119,5 +124,11 @@ fuchsia_prebuilt_package(
     archive = "@gn_targets//src/devices/driver-lab:pkg",
     drivers = [
         "meta/lab_proxy.cm",
+    ],
+    visibility = [
+        "//boards:__subpackages__",
+        "//bundles/assembly:__subpackages__",
+        "//products:__subpackages__",
+        "//vendor:__subpackages__",
     ],
 )

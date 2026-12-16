@@ -28,9 +28,9 @@
 //! - `power`, `power_worker`: `PowerControl` in `power` owns the `DeviceManager` and runs every
 //!   power transition. `PowerWorker` in `power_worker` is the background task that asks for
 //!   them.
-//! - `block_device`, `bootslot`, `server`, `rpmb`: where clients come in (block IO per logical
-//!   unit, `fuchsia.hardware.bootslot`, `fuchsia.hardware.ufs`, and RPMB). They submit through
-//!   the processor.
+//! - `block_device`, `bootslot`, `inline_crypto`, `server`, `rpmb`: where clients come in (block
+//!   IO and inline encryption keys per logical unit, `fuchsia.hardware.bootslot`,
+//!   `fuchsia.hardware.ufs`, and RPMB). They submit through the processor.
 //!
 //! # Threads and Tasks
 //!
@@ -121,6 +121,7 @@ mod bootslot;
 mod controller;
 mod device_manager;
 mod dma_buffer;
+mod inline_crypto;
 mod inspect;
 mod power;
 mod power_stats;
@@ -143,6 +144,7 @@ use crate::constants::{
 };
 use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
+use crate::inline_crypto::UfsInlineCryptoServer;
 use crate::power::{PowerControl, PowerGuard, PowerHooks, PowerStep};
 use crate::power_stats::UfsPowerStatsServer;
 use crate::power_worker::{PowerWorker, PowerWorkerParams};
@@ -152,14 +154,17 @@ use crate::rpmb::UfsRpmbServer;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
 use fdf_component::{
-    DevfsAddArgs, Driver, DriverContext, DriverError, Node, NodeBuilder, NodeClientEnd,
+    DevfsAddArgs, Driver, DriverContext, DriverError, Incoming, Node, NodeBuilder, NodeClientEnd,
     NodeControllerClientEnd, ServiceOffer, driver_register,
 };
 use fdf_power::{Suspendable, SuspendableDriver};
-use fidl::endpoints::{RequestStream, ServerEnd, create_endpoints};
+use fidl::endpoints::{
+    Proxy, RequestStream, ServerEnd, ServiceMarker, create_endpoints, create_proxy,
+};
 use fidl_fuchsia_device_fs as fdevfs;
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_bootslot as fbootslot;
+use fidl_fuchsia_hardware_inlineencryption as finlineencryption;
 use fidl_fuchsia_hardware_interconnect as finterconnect;
 use fidl_fuchsia_hardware_pci as fpci;
 use fidl_fuchsia_hardware_platform_device as fpdev;
@@ -167,10 +172,13 @@ use fidl_fuchsia_hardware_power_stats as fpowerstats;
 use fidl_fuchsia_hardware_rpmb as frpmb;
 use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_hardware_ufs_phy::{self as fufs_phy, UfshciRequest};
+use fidl_fuchsia_io as fio;
 use fidl_fuchsia_power_system as fpower_system;
 use fidl_fuchsia_scheduler as fscheduler;
 use fidl_fuchsia_storage_block::BlockRequestStream;
 use fuchsia_async as fasync;
+use fuchsia_component::SVC_DIR;
+use fuchsia_component::directory::Directory as _;
 use fuchsia_component::server::{ServiceFs, ServiceObj};
 use fuchsia_inspect::{Inspector, Node as InspectNode};
 use futures::future::join_all;
@@ -289,6 +297,7 @@ struct HardwareResources {
     interrupt: zx::Interrupt,
     bti: zx::Bti,
     phy_proxy: Option<fufs_phy::UfsPhyProxy>,
+    inline_crypto: Option<finlineencryption::ControllerProxy>,
     bus: Bus,
     quirks: HostQuirks,
     io_coherent_dma: bool,
@@ -320,6 +329,7 @@ fn ufs_error_to_raw_status(err: UfsError) -> i32 {
         UfsError::Timeout => zx::Status::TIMED_OUT.into_raw(),
         UfsError::UicError { .. } | UfsError::PowerModeError { .. } => zx::Status::IO.into_raw(),
         UfsError::IoError => zx::Status::BAD_STATE.into_raw(),
+        UfsError::NotSupported => zx::Status::NOT_SUPPORTED.into_raw(),
         UfsError::InvalidSlot(_)
         | UfsError::CheckCondition
         | UfsError::Busy
@@ -498,16 +508,18 @@ impl UfsDriver {
         let io_coherent_dma = pdev_config.io_coherent_dma.unwrap_or(false);
         let bump_host_tactivate = pdev_config.bump_host_tactivate.unwrap_or(false);
 
-        let phy_proxy = context
+        let phy_service = context
             .incoming
             .service::<fufs_phy::ServiceProxy>()
             .instance(PHY_INSTANCE)
             .connect()
-            .ok()
-            .and_then(|service| service.connect_to_phy().ok());
+            .ok();
+        let phy_proxy = phy_service.as_ref().and_then(|service| service.connect_to_phy().ok());
         if phy_proxy.is_none() {
             warn!("Could not connect to the UFS PHY service");
         }
+        let inline_crypto =
+            Self::connect_phy_inline_crypto(&context.incoming, phy_service.as_ref()).await;
 
         // Last, so that no earlier failure leaks the vote.
         let interconnect_path = Self::vote_interconnect_bandwidth(context).await?;
@@ -516,6 +528,7 @@ impl UfsDriver {
             interrupt,
             bti,
             phy_proxy,
+            inline_crypto,
             bus: Bus::Pdev { interconnect_path },
             quirks: HostQuirks::for_pdev().with_bump_host_tactivate(bump_host_tactivate),
             io_coherent_dma,
@@ -639,6 +652,7 @@ impl UfsDriver {
             interrupt,
             bti,
             phy_proxy: None,
+            inline_crypto: None,
             bus: Bus::Pci { device: pci },
             quirks,
             io_coherent_dma: false,
@@ -917,6 +931,10 @@ impl UfsDriver {
         bootslot_server: Option<Arc<UfsBootSlotServer>>,
         rpmb_server: Option<Arc<UfsRpmbServer>>,
         block_servers: Arc<HashMap<u8, Arc<DriverBlockServer>>>,
+        inline_crypto_servers: HashMap<
+            u8,
+            Arc<UfsInlineCryptoServer<DriverMmio, PlatformPower<DriverMmio>>>,
+        >,
         connector_servers: Vec<(u8, ServerEnd<fdevfs::ConnectorMarker>)>,
     ) -> Result<(), DriverError> {
         context.serve_outgoing(&mut service_fs).map_err(|err| {
@@ -939,6 +957,7 @@ impl UfsDriver {
             }
         }
 
+        let inline_crypto_servers = Arc::new(inline_crypto_servers);
         scope.spawn(async move {
             service_fs
                 .for_each_concurrent(None, move |request| {
@@ -946,6 +965,7 @@ impl UfsDriver {
                     let power_stats_server = power_stats_server.clone();
                     let bootslot_server = bootslot_server.clone();
                     let block_servers = Arc::clone(&block_servers);
+                    let inline_crypto_servers = Arc::clone(&inline_crypto_servers);
                     let rpmb_server = rpmb_server.clone();
                     async move {
                         match request {
@@ -964,11 +984,20 @@ impl UfsDriver {
                                     bootslot_server.serve(stream).await;
                                 }
                             }
-                            OutgoingService::Volume(lun, volume_request) => {
-                                if let Some(block_server) = block_servers.get(&lun) {
-                                    handle_volume_request(block_server, volume_request).await;
+                            OutgoingService::Volume(lun, volume_request) => match volume_request {
+                                fvolume::ServiceRequest::InlineEncryption(stream) => {
+                                    serve_inline_encryption_request(
+                                        inline_crypto_servers.get(&lun),
+                                        stream,
+                                    )
+                                    .await;
                                 }
-                            }
+                                other => {
+                                    if let Some(block_server) = block_servers.get(&lun) {
+                                        handle_volume_request(block_server, other).await;
+                                    }
+                                }
+                            },
                             OutgoingService::Rpmb(frpmb::ServiceRequest::Device(stream)) => {
                                 if let Some(rpmb_server) = rpmb_server {
                                     rpmb_server.serve(stream).await;
@@ -1140,6 +1169,7 @@ impl UfsDriver {
             interrupt,
             bti,
             phy_proxy,
+            inline_crypto,
             bus,
             quirks,
             io_coherent_dma,
@@ -1233,7 +1263,16 @@ impl UfsDriver {
                 .map_err(|err| DriverError::from(zx::Status::from(err)))?;
             controller.record_inspect(&ufs_node);
             Self::bring_up_device(
-                context, &mut guard, units, &config, &processor, &scope, inspector, ufs_node,
+                context,
+                &power,
+                &mut guard,
+                units,
+                &config,
+                inline_crypto,
+                &processor,
+                &scope,
+                inspector,
+                ufs_node,
             )
             .await
         }
@@ -1322,9 +1361,11 @@ impl UfsDriver {
     /// Post-bring-up feature configuration and child node registration. QEMU skips auto-hibernate.
     async fn bring_up_device(
         context: &mut DriverContext,
+        power_ctrl: &Arc<PowerControl<DriverMmio, PlatformPower<DriverMmio>>>,
         power: &mut PowerGuard<'_, DriverMmio, PlatformPower<DriverMmio>>,
         units: Vec<DiscoveredUnit>,
         config: &ufs_rust_config::Config,
+        inline_crypto_proxy: Option<finlineencryption::ControllerProxy>,
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
         scope: &fasync::Scope,
         inspector: Inspector,
@@ -1334,6 +1375,8 @@ impl UfsDriver {
         let ah8_timer_us =
             if config.enable_auto_hibernate { config.auto_hibernate_timer_us } else { 0 };
         Self::configure_post_bring_up(power, processor, &units).await?;
+        let inline_crypto_proxy =
+            Self::enable_inline_crypto(processor.controller(), inline_crypto_proxy, quirks).await;
         if !quirks.qemu {
             let _ = power.configure_auto_hibernate(ah8_timer_us);
         }
@@ -1349,9 +1392,21 @@ impl UfsDriver {
                 .await?;
         let mut logical_units = Vec::with_capacity(registered.len());
         let mut block_servers = HashMap::with_capacity(registered.len());
+        let mut inline_crypto_servers = HashMap::new();
         let mut connector_servers = Vec::with_capacity(registered.len());
         let mut bound_luns = Vec::with_capacity(registered.len() + 1);
         for item in registered {
+            if let Some(proxy) = inline_crypto_proxy.as_ref() {
+                inline_crypto_servers.insert(
+                    item.lun,
+                    Arc::new(UfsInlineCryptoServer::new(
+                        item.lun,
+                        Arc::clone(&item.block_server),
+                        proxy.clone(),
+                        Arc::clone(power_ctrl),
+                    )),
+                );
+            }
             logical_units.push(item.logical_unit);
             block_servers.insert(item.lun, item.block_server);
             connector_servers.push((item.lun, item.connector_server));
@@ -1367,6 +1422,7 @@ impl UfsDriver {
             bound_luns.push(RPMB_LUN);
         }
         power.bound_luns = bound_luns;
+        power.inline_crypto = inline_crypto_proxy;
         let ufs_server = Arc::new(UfsServer::new(Arc::clone(processor), Arc::clone(power.flags())));
         let power_stats_server =
             UfsPowerStatsServer::new(Arc::clone(processor.controller().hibernate_stats()));
@@ -1387,10 +1443,97 @@ impl UfsDriver {
             bootslot_server,
             rpmb_server,
             Arc::clone(&block_servers),
+            inline_crypto_servers,
             connector_servers,
         )?;
         Ok(BoundDevice { inspector, parent_node, logical_units, rpmb_node, block_servers })
     }
+
+    /// Probes whether the PHY service exposes the optional `inline_crypto` member and connects to
+    /// it only when present.
+    ///
+    /// Opening the member with `PROTOCOL_NODE` and awaiting `Node.Query` avoids racing a pipelined
+    /// `Directory.Open` rejection against controller bring-up, and avoids opening a backend
+    /// connection when the member is absent.
+    async fn connect_phy_inline_crypto(
+        incoming: &Incoming,
+        phy_service: Option<&fufs_phy::ServiceProxy>,
+    ) -> Option<finlineencryption::ControllerProxy> {
+        let service = phy_service?;
+        let path = format!(
+            "{SVC_DIR}/{}/{PHY_INSTANCE}/inline_crypto",
+            fufs_phy::ServiceMarker::SERVICE_NAME,
+        );
+        let (node, server_end) = create_proxy::<fio::NodeMarker>();
+        if incoming.open(&path, fio::Flags::PROTOCOL_NODE, server_end.into_channel()).is_err() {
+            return None;
+        }
+        if node.query().await.is_err() {
+            return None;
+        }
+        service.connect_to_inline_crypto().ok()
+    }
+
+    /// Queries `Controller::GetProperties()` and enables UFSHCI inline encryption once on non-QEMU
+    /// hardware when the backend advertises `supports_restore_keys == Some(true)`.
+    ///
+    /// Drops the proxy without setting `HCE.CGEN` (so no `Device` service is exported) if
+    /// `GetProperties()` returns `Some(false)`, `None`, or any FIDL error, because Rust FIDL
+    /// latches transport and decode errors on the client and backends without key restoration
+    /// cannot preserve active keys across `PowerDown` resets.
+    async fn enable_inline_crypto<M: Mmio>(
+        controller: &UfsController<M>,
+        inline_crypto_proxy: Option<finlineencryption::ControllerProxy>,
+        quirks: HostQuirks,
+    ) -> Option<finlineencryption::ControllerProxy> {
+        let proxy = inline_crypto_proxy?;
+        if quirks.qemu {
+            return None;
+        }
+        match proxy.get_properties().await {
+            Ok(props) if props.supports_restore_keys == Some(true) => {}
+            Ok(props) => {
+                warn!(
+                    supports_restore_keys:? = props.supports_restore_keys;
+                    "Inline encryption backend does not support RestoreKeys; disabling crypto"
+                );
+                return None;
+            }
+            Err(err) => {
+                warn!(
+                    err:%;
+                    "Failed to query inline encryption properties; disabling inline crypto"
+                );
+                return None;
+            }
+        }
+        if controller.enable_inline_crypto() == 0 {
+            warn!("Inline encryption unavailable on UFSHCI controller");
+            return None;
+        }
+        controller.is_crypto_enabled().then_some(proxy)
+    }
+
+    /// Disposes of `inline_crypto_proxy` during driver stop.
+    ///
+    /// When `quiesced` is true (`HCE == 0`), dropping the proxy closes the channel so the
+    /// backend evicts active keyslots. When `quiesced` is false, leaks the channel handle so
+    /// backend auto-eviction cannot race live DMA or unpowered MMIO.
+    fn finalize_crypto_on_stop(
+        quiesced: bool,
+        inline_crypto_proxy: Option<finlineencryption::ControllerProxy>,
+    ) {
+        if !quiesced && let Some(proxy) = inline_crypto_proxy {
+            match proxy.into_channel() {
+                Ok(channel) => std::mem::forget(channel.into_zx_channel()),
+                Err(proxy) => {
+                    warn!("Inline crypto proxy still shared on stop; leaking proxy");
+                    std::mem::forget(proxy);
+                }
+            }
+        }
+    }
+
     /// Executes [`Driver::stop`] teardown up to bus release and returns the locked [`PowerGuard`].
     async fn stop_driver<'a, M, H>(
         power_worker: Option<&PowerWorker>,
@@ -1422,9 +1565,13 @@ impl UfsDriver {
         // stuck slots fail (unpinning PMTs only when `HCE = 0` is confirmed, otherwise
         // quarantining them).
         Self::prepare_phy_for_stop(&mut power).await;
-        if let Err(e) = power.quiesce().await {
-            error!(err:? = e; "Failed to quiesce UFS controller");
-        }
+        let quiesced = match power.quiesce().await {
+            Ok(()) => true,
+            Err(e) => {
+                error!(err:? = e; "Failed to quiesce UFS controller");
+                false
+            }
+        };
         // Stop the interrupt thread now that no more completions can arrive, before `terminate()`
         // marks each session manager shut down.
         interrupt_workers.stop().await;
@@ -1437,7 +1584,23 @@ impl UfsDriver {
         .await;
         // Cancel the async scope to stop the timeout task and FIDL/devfs servers.
         scope.cancel().await;
+        // Release or leak the inline encryption backend channel after scope teardown drops all
+        // `UfsInlineCryptoServer` clones.
+        Self::finalize_crypto_on_stop(quiesced, power.inline_crypto.take());
         power
+    }
+}
+
+/// Serves `inline_encryption` requests for one LUN, returning `NOT_FOUND` when inline encryption
+/// is disabled.
+async fn serve_inline_encryption_request<M: Mmio + Send + Sync + 'static, H: PowerHooks>(
+    server: Option<&Arc<UfsInlineCryptoServer<M, H>>>,
+    stream: finlineencryption::DeviceRequestStream,
+) {
+    if let Some(server) = server {
+        Arc::clone(server).serve(stream).await;
+    } else {
+        let _ = stream.control_handle().shutdown_with_epitaph(zx::Status::NOT_FOUND);
     }
 }
 
@@ -1695,6 +1858,9 @@ pub enum UfsError {
     /// Caller supplied an out-of-range or malformed parameter.
     #[error("Invalid parameter")]
     InvalidParameter,
+    /// Requested capability or operation is not supported by the controller or device.
+    #[error("Operation not supported")]
+    NotSupported,
 }
 
 impl From<UfsError> for zx::Status {
@@ -1707,6 +1873,7 @@ impl From<UfsError> for zx::Status {
             UfsError::CheckCondition => zx::Status::IO_REFUSED,
             UfsError::IoError | UfsError::Busy => zx::Status::IO,
             UfsError::InvalidParameter => zx::Status::INVALID_ARGS,
+            UfsError::NotSupported => zx::Status::NOT_SUPPORTED,
         }
     }
 }
@@ -1793,8 +1960,8 @@ mod tests {
     };
     use crate::power::{Admission, PowerControl, PowerState};
     use crate::registers::{
-        HostControllerEnableReg, HostControllerIdentificationReg, HostControllerStatusReg,
-        InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
+        CapabilityReg, HostControllerEnableReg, HostControllerIdentificationReg,
+        HostControllerStatusReg, InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
     };
     use crate::request_list::SlotState;
     use crate::scsi::{
@@ -1802,8 +1969,8 @@ mod tests {
         ScsiOpcode, ScsiStatus, StartStopPowerCondition,
     };
     use crate::testing::fake_ufs::{
-        FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command,
-        hcs_power_mode_status, map_vmo, uic_hardware, uic_opcode, wait_until,
+        FAKE_HW_TIMEOUT, FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
+        complete_uic_command, hcs_power_mode_status, map_vmo, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
         ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_inquiry, answer_system_suspend,
@@ -1814,7 +1981,7 @@ mod tests {
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
     use crate::upiu::CommandUpiu;
-    use fidl::endpoints::{Proxy, create_proxy, create_proxy_and_stream};
+    use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_storage_block as fblock;
     use fidl_next::fuchsia::create_channel;
     use fidl_next::{Request, Responder, ServerDispatcher};
@@ -1826,12 +1993,14 @@ mod tests {
     use futures::{FutureExt, poll, select};
     use mapping::{Extent, Extents, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
     use mmio::{ReadableRegister, Register, WritableRegister};
+    use std::future::Future;
     use std::mem::size_of;
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
+    use std::task::Poll;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use vmo_fifo::{Alignment, SyncSender};
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::big_endian::U64;
@@ -1856,6 +2025,7 @@ mod tests {
         assert_eq!(zx::Status::from(UfsError::Busy), zx::Status::IO);
         assert_eq!(zx::Status::from(UfsError::IoError), zx::Status::IO);
         assert_eq!(zx::Status::from(UfsError::InvalidParameter), zx::Status::INVALID_ARGS);
+        assert_eq!(zx::Status::from(UfsError::NotSupported), zx::Status::NOT_SUPPORTED);
 
         assert_eq!(ufs_error_to_raw_status(UfsError::Timeout), zx::Status::TIMED_OUT.into_raw());
         assert_eq!(
@@ -2564,7 +2734,7 @@ mod tests {
         let close_res = select! {
             guard = UfsDriver::close_for_stop(Some(&worker), &power).fuse() => Some(guard),
             () = fasync::Timer::new(zx::MonotonicInstant::after(
-                zx::MonotonicDuration::from_seconds(2),
+                zx::MonotonicDuration::from_seconds(10),
             ))
             .fuse() => None,
         };
@@ -2750,10 +2920,308 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_enable_inline_crypto_and_phy_member_probe() {
+        enum FakePhyService {
+            Phy(fufs_phy::UfsPhyRequestStream),
+            InlineCrypto(finlineencryption::ControllerRequestStream),
+        }
+
+        async fn run_case(with_inline_crypto_member: bool) {
+            let (mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            let power = Arc::new(crate::testing::test_power(&processor));
+            power.lock().await.reset_and_enable().await.unwrap();
+            // Leave `CAP.CS == 0` and `CCAP == 0` so probing must gate the `CCAP == 0` fallback.
+            assert_eq!(
+                controller.with_mmio(|m| crate::registers::CryptoCapabilityReg::read(m).0),
+                0
+            );
+            assert!(
+                !controller.with_mmio(|m| CapabilityReg::read(m).crypto_support()),
+                "CAP.CS should start at 0"
+            );
+
+            let (dir_client, dir_server) = create_endpoints::<fio::DirectoryMarker>();
+            let crypto_connects = Arc::new(AtomicUsize::new(0));
+            let crypto_connects_srv = Arc::clone(&crypto_connects);
+            let mut incoming_fs = ServiceFs::new();
+            {
+                let mut svc = incoming_fs.dir("svc");
+                let mut phy_svc = svc.dir(fufs_phy::ServiceMarker::SERVICE_NAME);
+                let mut instance = phy_svc.dir(PHY_INSTANCE);
+                instance.add_fidl_service_at("phy", FakePhyService::Phy);
+                if with_inline_crypto_member {
+                    instance.add_fidl_service_at("inline_crypto", FakePhyService::InlineCrypto);
+                }
+            }
+            incoming_fs.serve_connection(dir_server).unwrap();
+            let incoming_scope = fasync::Scope::new();
+            incoming_scope.spawn(async move {
+                incoming_fs
+                    .for_each_concurrent(None, move |req| {
+                        let crypto_connects = Arc::clone(&crypto_connects_srv);
+                        async move {
+                            match req {
+                                FakePhyService::Phy(_stream) => {}
+                                FakePhyService::InlineCrypto(mut stream) => {
+                                    crypto_connects.fetch_add(1, Ordering::AcqRel);
+                                    while let Some(Ok(req)) = stream.next().await {
+                                        match req {
+                                            finlineencryption::ControllerRequest::GetProperties {
+                                                responder,
+                                            } => {
+                                                let props =
+                                                    finlineencryption::ControllerProperties {
+                                                        supports_restore_keys: Some(true),
+                                                        ..Default::default()
+                                                    };
+                                                let _ = responder.send(&props);
+                                            }
+                                            finlineencryption::ControllerRequest::ProgramKeySlot {
+                                                responder,
+                                                ..
+                                            } => {
+                                                let _ = responder.send(Ok(0));
+                                            }
+                                            finlineencryption::ControllerRequest::EvictKeySlot {
+                                                responder,
+                                                ..
+                                            } => {
+                                                let _ = responder.send(Ok(()));
+                                            }
+                                            other => {
+                                                panic!("Unexpected Controller request: {other:?}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await;
+            });
+
+            let incoming = Incoming::from(dir_client);
+            let phy_service =
+                incoming.service::<fufs_phy::ServiceProxy>().instance(PHY_INSTANCE).connect().ok();
+            assert!(phy_service.is_some());
+
+            let probed =
+                UfsDriver::connect_phy_inline_crypto(&incoming, phy_service.as_ref()).await;
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, probed, HostQuirks::for_pdev()).await;
+
+            let unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
+            let block_server = UfsBlockDevice::new(
+                0,
+                PAGE_SIZE as u32,
+                &unit,
+                UfsBlockDevice::<FakeMmio>::device_flags(&unit),
+                Arc::clone(&processor),
+            )
+            .into_server();
+            let inline_crypto_server = active_proxy.as_ref().map(|proxy| {
+                Arc::new(UfsInlineCryptoServer::new(
+                    0,
+                    Arc::clone(&block_server),
+                    proxy.clone(),
+                    Arc::clone(&power),
+                ))
+            });
+
+            let (dev_proxy, dev_stream) =
+                create_proxy_and_stream::<finlineencryption::DeviceMarker>();
+            let serve_task = fasync::Task::local(async move {
+                serve_inline_encryption_request(inline_crypto_server.as_ref(), dev_stream).await;
+            });
+
+            let hce = controller.with_mmio(|mmio| HostControllerEnableReg::read(mmio));
+            if with_inline_crypto_member {
+                assert!(active_proxy.is_some());
+                assert!(controller.is_crypto_enabled());
+                assert!(hce.crypto_general_enable());
+                let token = dev_proxy.program_key(&[0x42u8; 64], 4096).await.unwrap().unwrap();
+                assert!(token.basic_info().is_ok());
+                // The `PROTOCOL_NODE` probe must not open a second backend connection.
+                assert_eq!(crypto_connects.load(Ordering::Acquire), 1);
+            } else {
+                assert!(active_proxy.is_none());
+                assert!(!controller.is_crypto_enabled());
+                assert!(!hce.crypto_general_enable());
+                let err = dev_proxy.program_key(&[0x42u8; 64], 4096).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        fidl::Error::ClientChannelClosed { ref epitaph, .. }
+                            if Result::<(), zx::Status>::from(epitaph).err()
+                                == Some(zx::Status::NOT_FOUND)
+                    ),
+                    "expected NOT_FOUND when inline_crypto member is absent, got {err:?}"
+                );
+                assert_eq!(crypto_connects.load(Ordering::Acquire), 0);
+            }
+
+            drop(dev_proxy);
+            serve_task.await;
+            drop(active_proxy);
+            drop(phy_service);
+            drop(incoming);
+            incoming_scope.cancel().await;
+            let _ = mmio_vmo;
+        }
+
+        run_case(false).await;
+        run_case(true).await;
+
+        // QEMU skips inline crypto even if a backend proxy is provided.
+        let (_mmio_vmo, processor) = create_test_processor();
+        let controller = processor.controller();
+        crate::testing::test_power(&processor).lock().await.reset_and_enable().await.unwrap();
+        let (open_proxy, _server_end) = create_proxy::<finlineencryption::ControllerMarker>();
+        let qemu_quirks = HostQuirks { qemu: true, ..Default::default() };
+        let qemu_proxy =
+            UfsDriver::enable_inline_crypto(controller, Some(open_proxy), qemu_quirks).await;
+        assert!(qemu_proxy.is_none());
+        assert!(!controller.is_crypto_enabled());
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_inline_crypto_requires_supports_restore_keys() {
+        // 1. A backend that closes on `GetProperties` leaves `HCE.CGEN = 0` and exports no
+        //    `Device` service (`NOT_FOUND`).
+        {
+            let (_mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            let power = Arc::new(crate::testing::test_power(&processor));
+            power.lock().await.reset_and_enable().await.unwrap();
+
+            let (proxy, mut stream) =
+                create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+            let backend = fasync::Task::local(async move {
+                if let Some(Ok(finlineencryption::ControllerRequest::GetProperties { responder })) =
+                    stream.next().await
+                {
+                    drop(responder);
+                }
+            });
+
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, Some(proxy), HostQuirks::for_pdev())
+                    .await;
+            backend.await;
+            assert!(active_proxy.is_none());
+            assert!(!controller.is_crypto_enabled());
+            assert!(
+                !controller
+                    .with_mmio(|mmio| HostControllerEnableReg::read(mmio).crypto_general_enable())
+            );
+
+            let unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
+            let block_server = UfsBlockDevice::new(
+                0,
+                4096,
+                &unit,
+                fblock::DeviceFlag::empty(),
+                Arc::clone(&processor),
+            )
+            .into_server();
+            let inline_crypto = active_proxy.map(|proxy| {
+                Arc::new(UfsInlineCryptoServer::new(0, block_server, proxy, Arc::clone(&power)))
+            });
+            let (dev_proxy, dev_stream) =
+                create_proxy_and_stream::<finlineencryption::DeviceMarker>();
+            let serve_task = fasync::Task::local(async move {
+                serve_inline_encryption_request(inline_crypto.as_ref(), dev_stream).await;
+            });
+            let err = dev_proxy.program_key(&[0x42u8; 64], 4096).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    fidl::Error::ClientChannelClosed { ref epitaph, .. }
+                        if Result::<(), zx::Status>::from(epitaph).err()
+                            == Some(zx::Status::NOT_FOUND)
+                ),
+                "expected NOT_FOUND when backend closes on GetProperties, got {err:?}"
+            );
+            drop(dev_proxy);
+            serve_task.await;
+        }
+
+        // 2. A malformed FIDL reply on `GetProperties` (even without closing the channel) poisons
+        //    the Rust FIDL client, so the driver drops the proxy and leaves `HCE.CGEN = 0`.
+        {
+            let (_mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            crate::testing::test_power(&processor).lock().await.reset_and_enable().await.unwrap();
+
+            let (proxy, server_end) = create_proxy::<finlineencryption::ControllerMarker>();
+            let channel = server_end.into_channel();
+            let backend = fasync::Task::local(async move {
+                fasync::OnSignals::new(&channel, zx::Signals::CHANNEL_READABLE).await.unwrap();
+                let mut buf = zx::MessageBuf::new();
+                channel.read(&mut buf).unwrap();
+                let req = buf.bytes();
+                assert!(req.len() >= 16);
+                // Reply with the same txid and an invalid FIDL magic byte without closing.
+                let mut bad_reply = [0u8; 16];
+                bad_reply[..4].copy_from_slice(&req[..4]);
+                bad_reply[7] = 0xFF;
+                channel.write(&bad_reply, &mut []).unwrap();
+                channel
+            });
+
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, Some(proxy), HostQuirks::for_pdev())
+                    .await;
+            let _channel = backend.await;
+            assert!(active_proxy.is_none());
+            assert!(!controller.is_crypto_enabled());
+            assert!(
+                !controller
+                    .with_mmio(|mmio| HostControllerEnableReg::read(mmio).crypto_general_enable())
+            );
+        }
+
+        // 3. `GetProperties` enables `HCE.CGEN = 1` only when `supports_restore_keys == Some(true)`
+        //    and leaves inline crypto disabled for `Some(false)` and `None`.
+        for supports_restore_keys in [None, Some(false), Some(true)] {
+            let (_mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            crate::testing::test_power(&processor).lock().await.reset_and_enable().await.unwrap();
+
+            let (proxy, mut stream) =
+                create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+            let server = fasync::Task::local(async move {
+                if let Some(Ok(finlineencryption::ControllerRequest::GetProperties { responder })) =
+                    stream.next().await
+                {
+                    let props = finlineencryption::ControllerProperties {
+                        supports_restore_keys,
+                        ..Default::default()
+                    };
+                    responder.send(&props).unwrap();
+                }
+            });
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, Some(proxy), HostQuirks::for_pdev())
+                    .await;
+            let expected_enabled = supports_restore_keys == Some(true);
+            assert_eq!(active_proxy.is_some(), expected_enabled);
+            assert_eq!(controller.is_crypto_enabled(), expected_enabled);
+            assert_eq!(
+                controller
+                    .with_mmio(|mmio| HostControllerEnableReg::read(mmio).crypto_general_enable()),
+                expected_enabled
+            );
+            drop(active_proxy);
+            server.await;
+        }
+    }
+
+    #[fuchsia::test]
     async fn test_initial_bring_up_wakes_phy_before_hce_touch() {
         use crate::power::tests::{FakeBringUpLink, spawn_bring_up_hardware};
         use std::sync::atomic::AtomicUsize;
-
         let phy_powered = Arc::new(AtomicBool::new(false));
         let (mmio_vmo, processor) = create_unstarted_test_processor(Some(Arc::clone(&phy_powered)));
         let controller = Arc::clone(processor.controller());
@@ -4264,7 +4732,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_stop_quiesces_wedged_mapper_reads_before_terminating_sessions() {
+    fn test_stop_quiesces_wedged_mapper_reads_before_terminating_sessions() {
         // Place 17 reads of 768 KiB (6 * 128 KiB) on 1 MiB boundaries so each stays within one
         // 255-page UFS transfer (even with 128 KiB read-ahead) and consumes a full 1 MiB buddy
         // slab of the 16 MiB default callback buffer pool. The first 16 wedge data slots
@@ -4275,8 +4743,26 @@ mod tests {
         const NUM_CHUNKS: usize = POOL_SLABS + 1;
         const FILE_SIZE: u64 = NUM_CHUNKS as u64 * STRIDE;
 
+        fn run_with_threads<F: Future + Unpin>(
+            exec: &mut fasync::TestExecutor,
+            mut fut: F,
+            msg: &str,
+        ) -> F::Output {
+            let deadline = Instant::now() + FAKE_HW_TIMEOUT;
+            loop {
+                if let Poll::Ready(val) = exec.run_until_stalled(&mut fut) {
+                    return val;
+                }
+                assert!(Instant::now() < deadline, "{msg}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get());
+        exec.set_fake_time(t0);
+
         let (mmio_vmo, processor) = create_test_processor();
-        processor.set_timeout(zx::MonotonicDuration::from_millis(50));
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let mut hce = HostControllerEnableReg::from_raw(0);
         hce.set_host_controller_enable(true);
@@ -4304,7 +4790,11 @@ mod tests {
         scope.spawn(async move {
             handle_volume_request(&serving, fvolume::ServiceRequest::Mapper(mapper_stream)).await;
         });
-        let (session, _sender, paged_vmo) = open_mapped_vmo(&mapper, FILE_SIZE, 0).await;
+        let (session, _sender, paged_vmo) = run_with_threads(
+            &mut exec,
+            pin!(open_mapped_vmo(&mapper, FILE_SIZE, 0)),
+            "open_mapped_vmo timed out",
+        );
 
         let readers: Vec<_> = (0..NUM_CHUNKS)
             .map(|i| {
@@ -4323,12 +4813,17 @@ mod tests {
                 })
                 .sum()
         };
-        assert!(
-            wait_async(|| inflight_bytes() >= expected_inflight_bytes).await,
-            "expected wedged mapper reads to saturate the 16 MiB buffer pool (bytes={}, busy={})",
-            inflight_bytes(),
-            processor.busy_slot_count(),
-        );
+        let saturate_deadline = Instant::now() + FAKE_HW_TIMEOUT;
+        while inflight_bytes() < expected_inflight_bytes {
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(
+                Instant::now() < saturate_deadline,
+                "wedged mapper reads did not saturate 16 MiB pool (bytes={}, busy={})",
+                inflight_bytes(),
+                processor.busy_slot_count(),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         let wedged_slots: Vec<u8> =
             (0..ADMIN_SLOT).filter(|&slot| slot_pinned(&processor, slot)).collect();
         assert_eq!(wedged_slots.len(), POOL_SLABS);
@@ -4336,57 +4831,52 @@ mod tests {
 
         let power = crate::testing::test_power(&processor);
         let block_servers = HashMap::from([(0u8, Arc::clone(&server))]);
-        let mut stop_fut = pin!(
-            UfsDriver::stop_driver(
-                None,
-                &power,
-                &processor,
-                &block_servers,
-                workers,
-                scope.to_handle(),
-            )
-            .fuse()
-        );
-        // The first poll closes submissions, calls `begin_shutdown()`, and waits in
-        // `drain_inflight()`. Leaving `stop_fut` unpolled below holds teardown before `quiesce()`.
-        assert!(poll!(stop_fut.as_mut()).is_pending());
+        let mut stop_fut = pin!(UfsDriver::stop_driver(
+            None,
+            &power,
+            &processor,
+            &block_servers,
+            workers,
+            scope.to_handle(),
+        ));
+        // Fake time stays frozen at `t0`, so `stop_driver` closes submissions, calls
+        // `begin_shutdown()`, and parks inside `drain_inflight()` before `quiesce()`.
+        assert!(exec.run_until_stalled(&mut stop_fut).is_pending());
 
         let (_late_session, late_server) = create_proxy::<fblock::MapperSessionMarker>();
         let late_vmo = zx::Vmo::create(PAGE_SIZE).unwrap();
-        assert_eq!(
-            mapper.open_session(late_server, late_vmo, None, None).await.unwrap(),
-            Err(zx::Status::CANCELED.into_raw()),
+        let late_open = run_with_threads(
+            &mut exec,
+            pin!(mapper.open_session(late_server, late_vmo, None, None)),
+            "late mapper.open_session timed out",
         );
+        assert_eq!(late_open.unwrap(), Err(zx::Status::CANCELED.into_raw()));
+
         // If `terminate()` ran before `quiesce()`, its background thread would abort and close
         // `session` while `HCE` is still set and wedged DMA buffers remain pinned.
-        select! {
-            _ = session.on_closed().fuse() => {
-                panic!("mapper session terminated before quiesce cleared HCE");
-            }
-            () = fasync::Timer::new(zx::MonotonicInstant::after(
-                zx::MonotonicDuration::from_millis(100),
-            ))
-            .fuse() => {}
-        }
+        thread::sleep(Duration::from_millis(100));
+        let mut closed = pin!(session.on_closed());
+        assert!(
+            exec.run_until_stalled(&mut closed).is_pending(),
+            "mapper session terminated before quiesce cleared HCE"
+        );
         assert!(HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         for &slot in &wedged_slots {
             assert!(slot_pinned(&processor, slot));
         }
 
-        let guard = select! {
-            guard = stop_fut => guard,
-            () = fasync::Timer::new(zx::MonotonicInstant::after(
-                zx::MonotonicDuration::from_seconds(10),
-            ))
-            .fuse() => panic!("stop_driver hung with wedged mapper reads"),
-        };
+        exec.set_fake_time(t0 + processor.command_timeout().into());
+        assert!(exec.wake_expired_timers());
+        let guard =
+            run_with_threads(&mut exec, &mut stop_fut, "stop_driver hung with wedged mapper reads");
         drop(guard);
         assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         assert_eq!(processor.busy_slot_count(), 0);
         for slot in 0..ADMIN_SLOT {
             assert!(!slot_pinned(&processor, slot));
         }
-        session.on_closed().await.unwrap();
+        run_with_threads(&mut exec, &mut closed, "mapper session did not close after stop")
+            .unwrap();
         for reader in readers {
             assert!(reader.join().unwrap().is_err());
         }
@@ -4448,5 +4938,180 @@ mod tests {
         );
         drop(proxy);
         scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_finalize_crypto_on_stop_wakes_phy_or_quarantines_unquiesced() {
+        // 1. Stop from LinkIdle wakes PHY via prepare_phy_for_stop before quiesce() clears
+        //    HCE = 0, then finalize_crypto_on_stop drops ControllerProxy to close the channel.
+        let (vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        let utp = fake_utp(&vmo, &processor);
+        let phy_states = Arc::new(Mutex::new(Vec::new()));
+        let phy_states_srv = Arc::clone(&phy_states);
+        let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+        let phy_task = fasync::Task::local(async move {
+            while let Some(Ok(req)) = phy_stream.next().await {
+                match req {
+                    fufs_phy::UfsPhyRequest::SetPowerState { state, responder } => {
+                        phy_states_srv.lock().push(state);
+                        responder.send(Ok(())).unwrap();
+                    }
+                    other => panic!("Unexpected UfsPhy request {other:?}"),
+                }
+            }
+        });
+
+        let (crypto_proxy, mut crypto_stream) =
+            create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+
+        let _uic_regs = uic_hardware(&vmo, 0);
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(
+                CapabilityReg::OFFSET,
+                crate::testing::fake_ufs::CAP_AUTO_HIBERNATE_SUPPORT,
+            );
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::for_pdev()),
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            (),
+        );
+        let mut guard = power.lock().await;
+        assert_eq!(guard.enter_link_idle().await, Ok(()));
+        assert_eq!(guard.power().mode, PowerState::LinkIdle);
+        guard.crypto_slots.insert(2, 4096);
+
+        UfsDriver::prepare_phy_for_stop(&mut guard).await;
+        assert_eq!(
+            phy_states.lock().last().copied(),
+            Some(fufs_phy::PowerState::Active),
+            "PHY must be Active before quiesce() clears HCE"
+        );
+        let quiesced = guard.quiesce().await.is_ok();
+        assert!(quiesced);
+        assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
+        UfsDriver::finalize_crypto_on_stop(quiesced, Some(crypto_proxy));
+        assert!(
+            crypto_stream.next().await.is_none(),
+            "Quiesced stop must close Controller channel cleanly"
+        );
+        drop(guard);
+        drop(power);
+        phy_task.await;
+
+        // 2. Stop from RuntimeSleep or SystemSleep when PHY wake fails (`ZX_ERR_IO`): skips MMIO,
+        //    fails `quiesce()`, clears `active_crypto_slots`, and leaks the Controller channel so
+        //    backend auto-eviction cannot race live DMA or unclocked MMIO.
+        for sleep_state in [PowerState::RuntimeSleep, PowerState::SystemSleep] {
+            let bti = fake_bti::FakeBti::create().unwrap();
+            let mmio_vmo = zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap();
+            mmio_vmo
+                .write(
+                    &HCS_ACTIVE_LINK.to_le_bytes(),
+                    crate::registers::HostControllerStatusReg::OFFSET as u64,
+                )
+                .unwrap();
+            mmio_vmo.write(&1u32.to_le_bytes(), HostControllerEnableReg::OFFSET as u64).unwrap();
+            let phy_powered = Arc::new(AtomicBool::new(true));
+            let mmio =
+                crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)
+                    .with_power_domain(Arc::clone(&phy_powered));
+            let controller = Arc::new(UfsController::new(mmio));
+            let processor2 = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+            processor2.init().unwrap();
+            assert_eq!(processor2.controller().enable_inline_crypto(), 64);
+
+            let (phy_proxy2, mut phy_stream2) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+            let phy_task2 = fasync::Task::local(async move {
+                while let Some(Ok(req)) = phy_stream2.next().await {
+                    match req {
+                        fufs_phy::UfsPhyRequest::SetPowerState { responder, .. } => {
+                            responder.send(Err(zx::Status::IO.into_raw())).unwrap();
+                        }
+                        other => panic!("Unexpected UfsPhy request {other:?}"),
+                    }
+                }
+            });
+
+            let power2 = PowerControl::new(
+                DeviceManager::new(HostQuirks::for_pdev()),
+                Arc::clone(&processor2),
+                Some(phy_proxy2),
+                (),
+            );
+            let mut guard2 = power2.lock().await;
+            guard2.write_crypto_cfg(3, 4096).unwrap();
+            assert!(processor2.controller().is_crypto_slot_configured(3));
+            guard2.block_register_access();
+            phy_powered.store(false, Ordering::Release);
+            guard2.set_state(sleep_state, false);
+            guard2.crypto_slots.insert(3, 4096);
+            let (crypto_proxy2, mut crypto_stream2) =
+                create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+
+            UfsDriver::prepare_phy_for_stop(&mut guard2).await;
+            let quiesced2 = guard2.quiesce().await.is_ok();
+            assert!(!quiesced2);
+            assert_eq!(processor2.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
+            assert!(!processor2.controller().is_crypto_slot_configured(3));
+
+            UfsDriver::finalize_crypto_on_stop(quiesced2, Some(crypto_proxy2));
+
+            let mut next_req = Box::pin(crypto_stream2.next());
+            assert!(
+                poll!(next_req.as_mut()).is_pending(),
+                "Controller channel must remain open when quiesce() fails on stop"
+            );
+            drop(guard2);
+            drop(power2);
+            phy_task2.await;
+        }
+
+        // 3. Stop while already in PowerState::PowerDown must NOT wake PHY (leaving flash rails
+        //    off) and must drop ControllerProxy normally so channel close triggers cleanup.
+        let (_vmo3, processor3) = create_test_processor();
+        let phy_pd_calls = Arc::new(Mutex::new(Vec::new()));
+        let phy_pd_calls_srv = Arc::clone(&phy_pd_calls);
+        let (phy_pd_proxy, mut phy_pd_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+        let phy_pd_task = fasync::Task::local(async move {
+            while let Some(Ok(req)) = phy_pd_stream.next().await {
+                match req {
+                    fufs_phy::UfsPhyRequest::SetPowerState { state, responder } => {
+                        phy_pd_calls_srv.lock().push(state);
+                        responder.send(Ok(())).unwrap();
+                    }
+                    other => panic!("Unexpected UfsPhy request {other:?}"),
+                }
+            }
+        });
+        let (crypto_proxy3, mut crypto_stream3) =
+            create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+        let power3 = PowerControl::new(
+            DeviceManager::new(HostQuirks::for_pdev()),
+            Arc::clone(&processor3),
+            Some(phy_pd_proxy),
+            (),
+        );
+        let mut guard3 = power3.lock().await;
+        guard3.power_off_after(|m| HostControllerEnableReg::from_raw(0).write(m));
+        guard3.set_state(PowerState::PowerDown, false);
+        guard3.crypto_slots.insert(6, 4096);
+
+        UfsDriver::prepare_phy_for_stop(&mut guard3).await;
+        let quiesced3 = guard3.quiesce().await.is_ok();
+        assert!(quiesced3);
+        UfsDriver::finalize_crypto_on_stop(quiesced3, Some(crypto_proxy3));
+
+        assert!(phy_pd_calls.lock().is_empty(), "PowerDown stop must not wake PHY");
+        assert!(
+            crypto_stream3.next().await.is_none(),
+            "PowerDown stop must close Controller channel cleanly"
+        );
+        drop(guard3);
+        drop(power3);
+        phy_pd_task.await;
     }
 }

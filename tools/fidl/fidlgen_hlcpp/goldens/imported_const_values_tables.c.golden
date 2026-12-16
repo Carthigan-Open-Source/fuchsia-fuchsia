@@ -4,6 +4,50 @@
 
 #include <lib/fidl/internal.h>
 
+static const struct FidlCodedVector Vector3notnullable_20fidl_internal_kUint8Table;
+static const struct FidlCodedString String3notnullableTable;
+
+static const struct FidlStructElement Fields38test_importedconstvalues_MyConstBounds[] = {
+    {
+        .padding = {
+            .header = {
+                .element_type = kFidlStructElementType_Padding64,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 0,
+            .mask_64 = 0xffffffffff000000,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 8,
+            .field_type = (const fidl_type_t*)&Vector3notnullable_20fidl_internal_kUint8Table,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 24,
+            .field_type = (const fidl_type_t*)&String3notnullableTable,
+        },
+    },
+};
+const struct FidlCodedStruct test_importedconstvalues_MyConstBoundsTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.importedconstvalues/MyConstBounds",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 40,
+    .elements = Fields38test_importedconstvalues_MyConstBounds,
+    .element_count = 3,
+};
+
 const struct FidlCodedStruct test_importedconstvalues_MyStructTable = {
     .tag = kFidlTypeStruct,
     .name = "test.importedconstvalues/MyStruct",
@@ -11,4 +55,18 @@ const struct FidlCodedStruct test_importedconstvalues_MyStructTable = {
     .size_v2 = 1,
     .elements = NULL,
     .element_count = 0,
+};
+
+static const struct FidlCodedVector Vector3notnullable_20fidl_internal_kUint8Table = {
+    .tag = kFidlTypeVector,
+    .element = (const fidl_type_t*)&fidl_internal_kUint8Table,
+    .max_count = 3,
+    .nullable = kFidlNullability_Nonnullable,
+    .element_size_v2 = 1,
+};
+
+static const struct FidlCodedString String3notnullableTable = {
+    .tag = kFidlTypeString,
+    .max_size = 3,
+    .nullable = kFidlNullability_Nonnullable,
 };

@@ -8,6 +8,7 @@ use futures::FutureExt;
 use mdns::protocol as dns;
 use netext::{IsLocalAddr, McastInterface, get_mcast_interfaces};
 use packet::{InnerPacketBuilder, ParseBuffer};
+use safe_string::DebugEscaped;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -711,13 +712,16 @@ fn make_target<B: SplitByteSlice + Copy>(
                             port: ssh_port,
                         }));
                     }
+                    // Wrap `record.domain` in `DebugEscaped` instead of logging `{:?}` or `{}`
+                    // directly so raw wire bytes and control/BiDi characters are escaped
+                    // consistently.
                     log::debug!(
                         "emulator mdns txt {:?} {}",
                         txt_lines,
-                        EscapedDomain(&record.domain)
+                        DebugEscaped::new(&record.domain)
                     );
                 } else {
-                    log::debug!("no data in txt record {}", EscapedDomain(&record.domain));
+                    log::debug!("no data in txt record {}", DebugEscaped::new(&record.domain));
                 }
             }
             dns::Type::A => {
@@ -790,38 +794,6 @@ fn make_target<B: SplitByteSlice + Copy>(
         },
         ttl,
     ))
-}
-
-// TODO(https://fxbug.dev/594466507): Generalize and extract this lazy escaping
-// `Display` wrapper (and/or fix `dns::Domain`'s manual `Debug` impl) for reuse
-// outside this crate.
-/// Lazy, zero-allocation `Display` wrapper that formats a `dns::Domain` using
-/// Rust `str::Debug`-style escaping and surrounding double quotes.
-///
-/// `dns::Domain`'s manual `Debug`/`Display` writes raw wire bytes via `as char`
-/// without escaping; formatting lazily inside `Display::fmt` avoids heap
-/// allocations when debug logging is filtered out.
-struct EscapedDomain<'a, B: SplitByteSlice>(&'a dns::Domain<B>);
-
-impl<B: SplitByteSlice + Copy> std::fmt::Display for EscapedDomain<'_, B> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        struct EscapeDebugWriter<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
-        impl std::fmt::Write for EscapeDebugWriter<'_, '_> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                for c in s.chars() {
-                    if c == '\'' {
-                        self.0.write_char('\'')?;
-                    } else {
-                        write!(self.0, "{}", c.escape_debug())?;
-                    }
-                }
-                Ok(())
-            }
-        }
-        f.write_char('"')?;
-        write!(EscapeDebugWriter(f), "{}", self.0)?;
-        f.write_char('"')
-    }
 }
 
 /// Lazy `Display` wrapper for `make_target` debug logs so formatting work is
@@ -1657,7 +1629,7 @@ mod tests {
         let mut view = &mut slice;
         let domain = dns::Domain::parse(&mut view, None).expect("parse wire domain");
         assert_eq!(
-            EscapedDomain(&domain).to_string(),
+            DebugEscaped::new(&domain).to_string(),
             "\"node\\u{1b}[31m\\nfake\\r\\u{7f}\\u{9b}\\\"\\\\.local\""
         );
 
@@ -1666,7 +1638,7 @@ mod tests {
         let mut clean_view = &mut clean_slice;
         let clean_domain =
             dns::Domain::parse(&mut clean_view, None).expect("parse clean wire domain");
-        assert_eq!(EscapedDomain(&clean_domain).to_string(), "\"node.local\"");
+        assert_eq!(DebugEscaped::new(&clean_domain).to_string(), "\"node.local\"");
 
         let addrs =
             vec![TargetAddrInfo::Ip(TargetIp { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), scope_id: 0 })];
@@ -1674,14 +1646,14 @@ mod tests {
             nodename: "bad\x1b[2J\n\"address: \\spoof",
             discovered_addresses: &addrs,
             fastboot_interface: Some(FastbootInterface::Tcp),
-            serial: Some("ser\x1b[31m\n\"x"),
+            serial: Some("ser\x1b[31m\n\u{202e}\"x"),
         }
         .to_string();
         assert!(
-            !log_line.chars().any(char::is_control),
-            "unexpected control character in log line: {log_line:?}"
+            !safe_string::contains_term_unsafe_characters(&log_line),
+            "unexpected terminal-unsafe character in log line: {log_line:?}"
         );
         assert!(log_line.contains("nodename: \"bad\\u{1b}[2J\\n\\\"address: \\\\spoof\""));
-        assert!(log_line.contains("serial: Some(\"ser\\u{1b}[31m\\n\\\"x\")"));
+        assert!(log_line.contains("serial: Some(\"ser\\u{1b}[31m\\n\\u{202e}\\\"x\")"));
     }
 }

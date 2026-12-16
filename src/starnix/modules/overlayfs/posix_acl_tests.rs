@@ -137,7 +137,7 @@ fn make_depth2_lower_only(
         &overlay2.root().node,
         Some(ActiveEntry {
             entry: overlay1_entry.entry.clone(),
-            mount: overlay1_entry.mount.clone(),
+            mount: overlay1_entry.mount.to_passive(),
         }),
         None,
     );
@@ -629,9 +629,9 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
         on_read_held: Mutex<Option<mpsc::Sender<()>>>,
     }
     impl HookNode {
-        fn new() -> Self {
+        fn new(kernel: &Kernel) -> Self {
             Self {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 on_before_read: Mutex::new(None),
                 on_read_held: Mutex::new(None),
             }
@@ -684,7 +684,8 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
                 .expect("create hook lower fs");
         let mut lower_info = FsNodeInfo::new(mode!(IFREG, 0o600), FsCred::root());
         lower_info.time_status_change = old_ctime;
-        let lower_file = lower_fs.create_node_and_allocate_node_id(HookNode::new(), lower_info);
+        let lower_file =
+            lower_fs.create_node_and_allocate_node_id(HookNode::new(kernel), lower_info);
         let lower_dir = SimpleDirectory::new();
         lower_dir.edit(&lower_fs, |dir| {
             dir.node("file".into(), lower_file.clone());
@@ -730,7 +731,8 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
                 .expect("create hook upper fs");
         let mut upper_info = FsNodeInfo::new(mode!(IFREG, 0o600), FsCred::root());
         upper_info.time_status_change = old_ctime;
-        let upper_node = upper_fs.create_node_and_allocate_node_id(HookNode::new(), upper_info);
+        let upper_node =
+            upper_fs.create_node_and_allocate_node_id(HookNode::new(kernel), upper_info);
         let upper_root_dir = SimpleDirectory::new();
         upper_root_dir.edit(&upper_fs, |dir| {
             dir.node("file".into(), upper_node.clone());
@@ -742,7 +744,7 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
             ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
         let overlay2_fs = OverlayStack::build_fs(
             kernel,
-            ActiveEntry { entry: lower_root2.entry, mount: lower_root2.mount },
+            ActiveEntry { entry: lower_root2.entry, mount: lower_root2.mount.to_passive() },
             upper_active.clone(),
             || Ok(upper_active),
             Credentials::root(),
@@ -904,7 +906,7 @@ async fn test_posix_acl_non_acl_upper_and_lower() {
             error!(ENOENT)
         );
         let work_entries =
-            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.clone() }
+            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.to_passive() }
                 .read_dir_entries(current_task)
                 .expect("read work dir");
         assert!(work_entries.is_empty(), "work dir must be empty after failed copy-up");
@@ -987,7 +989,7 @@ async fn test_posix_acl_non_acl_upper_and_lower() {
             error!(ENOENT)
         );
         let work_entries =
-            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.clone() }
+            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.to_passive() }
                 .read_dir_entries(current_task)
                 .expect("read work dir");
         assert!(work_entries.is_empty(), "work dir must be empty after failed fifo copy-up");
@@ -1305,66 +1307,126 @@ async fn test_posix_acl_mounter_ro_upper_and_fowner_checks() {
             Some(errno!(EROFS))
         );
 
-        // Part 2: Mounter lacking ownership and `CAP_FOWNER` returns `EPERM` before copy-up
-        // (and on already-copied-up nodes) even when the caller owns the file.
+        // Part 2: Match Linux `ovl_set_or_remove_acl`: a mounter lacking ownership and
+        // `CAP_FOWNER` still returns `ENODATA` without copy-up when removing an absent ACL on a
+        // lower-only node, promotes lower-only nodes (preserving owner, mode, and lower ACL) on
+        // `set_acl` or present-ACL `remove_acl` before rejecting with `EPERM`, and rejects
+        // mutations on already-copied-up nodes with `EPERM`.
         let mut mounter_no_fowner = Credentials::clone(&Credentials::root());
         mounter_no_fowner.cap_effective.remove(CAP_FOWNER);
         let (lower_root2, upper_root2, overlay_root2) =
             new_tmpfs_overlay(current_task, Arc::new(mounter_no_fowner));
 
         current_task.set_creds(Credentials::clone(&Credentials::root()));
-        let lower_owned = lower_root2
-            .create_node(current_task, "owned_lower".into(), mode!(IFREG, 0o600), DeviceId::NONE)
-            .expect("create owned_lower");
-        lower_owned
-            .entry
-            .node
-            .update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
-                info.uid = 1000;
-                info.gid = 1000;
-                Ok(())
-            })
-            .expect("chown owned_lower");
+        let create_owned_file =
+            |root: &NamespaceNode, name: &str, initial_acl: Option<&PosixAcl>| {
+                let file = root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                    .unwrap_or_else(|e| panic!("create {name}: {e:?}"));
+                if let Some(initial_acl) = initial_acl {
+                    set_acl(current_task, &file, PosixAclKind::Access, initial_acl)
+                        .unwrap_or_else(|e| panic!("set ACL on {name}: {e:?}"));
+                }
+                file.entry
+                    .node
+                    .update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                        info.uid = 1000;
+                        info.gid = 1000;
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("chown {name}: {e:?}"));
+            };
+        create_owned_file(&lower_root2, "owned_lower_no_acl", None);
+        create_owned_file(&lower_root2, "owned_lower", Some(&acl));
+        create_owned_file(&lower_root2, "owned_lower_remove", Some(&acl));
+        create_owned_file(&upper_root2, "owned_upper", Some(&acl));
 
-        let upper_owned = upper_root2
-            .create_node(current_task, "owned_upper".into(), mode!(IFREG, 0o600), DeviceId::NONE)
-            .expect("create owned_upper");
-        set_acl(current_task, &upper_owned, PosixAclKind::Access, &acl)
-            .expect("set ACL on owned_upper");
-        upper_owned
-            .entry
-            .node
-            .update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
-                info.uid = 1000;
-                info.gid = 1000;
-                Ok(())
-            })
-            .expect("chown owned_upper");
-
-        // Caller is file owner (uid 1000), so outer ownership checks pass, while mounter
-        // (uid 0 without `CAP_FOWNER`) must fail with `EPERM` before copy-up or upper write.
+        // Removing an absent ACL on a lower-only node returns `ENODATA` without promoting to
+        // upper even when the mounter lacks `CAP_FOWNER`. Once promoted via `set_acl`, removing
+        // the still-absent ACL on the upper-backed node returns `EPERM` instead of `ENODATA`.
         current_task.set_creds(Credentials::with_ids(1000, 1000));
-        let overlay_owned_lower = overlay_root2
-            .lookup_child(current_task, &mut LookupContext::default(), "owned_lower".into())
-            .expect("lookup owned_lower");
+        let overlay_owned_lower_no_acl = overlay_root2
+            .lookup_child(current_task, &mut LookupContext::default(), "owned_lower_no_acl".into())
+            .expect("lookup owned_lower_no_acl");
+        assert!(!has_upper(&overlay_owned_lower_no_acl));
         assert_eq!(
-            set_acl(current_task, &overlay_owned_lower, PosixAclKind::Access, &acl),
-            error!(EPERM)
+            remove_acl(current_task, &overlay_owned_lower_no_acl, PosixAclKind::Access),
+            error!(ENODATA)
         );
-        assert_eq!(
-            remove_acl(current_task, &overlay_owned_lower, PosixAclKind::Access),
-            error!(EPERM)
-        );
+        assert!(!has_upper(&overlay_owned_lower_no_acl));
         current_task.set_creds(Credentials::clone(&Credentials::root()));
         assert_eq!(
             upper_root2.lookup_child(
                 current_task,
                 &mut LookupContext::default(),
-                "owned_lower".into(),
+                "owned_lower_no_acl".into(),
             ),
             error!(ENOENT),
-            "mounter lacking CAP_FOWNER must fail before copy-up"
+            "removing absent lower ACL must return ENODATA without copy-up"
         );
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        assert_eq!(
+            set_acl(current_task, &overlay_owned_lower_no_acl, PosixAclKind::Access, &updated_acl),
+            error!(EPERM)
+        );
+        assert!(has_upper(&overlay_owned_lower_no_acl));
+        assert_eq!(
+            remove_acl(current_task, &overlay_owned_lower_no_acl, PosixAclKind::Access),
+            error!(EPERM)
+        );
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        let copied_upper_no_acl = upper_root2
+            .lookup_child(current_task, &mut LookupContext::default(), "owned_lower_no_acl".into())
+            .expect("lower-only file without ACL should be promoted to upper before mounter EPERM");
+        let info = copied_upper_no_acl.entry.node.info();
+        assert_eq!(info.uid, 1000);
+        assert_eq!(info.gid, 1000);
+        assert_eq!(info.mode, mode!(IFREG, 0o600));
+        drop(info);
+        assert_acl_eq(current_task, &copied_upper_no_acl, PosixAclKind::Access, None);
+        assert_acl_eq(current_task, &overlay_owned_lower_no_acl, PosixAclKind::Access, None);
+
+        // Caller is file owner (uid 1000), so outer ownership checks pass, while mounter
+        // (uid 0 without `CAP_FOWNER`) copies up lower-only nodes (preserving lower ACL, owner,
+        // and mode) before rejecting `set_acl` and present-ACL `remove_acl` with `EPERM`.
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        let overlay_owned_lower = overlay_root2
+            .lookup_child(current_task, &mut LookupContext::default(), "owned_lower".into())
+            .expect("lookup owned_lower");
+        assert!(!has_upper(&overlay_owned_lower));
+        assert_eq!(
+            set_acl(current_task, &overlay_owned_lower, PosixAclKind::Access, &updated_acl),
+            error!(EPERM)
+        );
+        assert!(has_upper(&overlay_owned_lower));
+        assert_eq!(
+            remove_acl(current_task, &overlay_owned_lower, PosixAclKind::Access),
+            error!(EPERM)
+        );
+        let overlay_owned_lower_remove = overlay_root2
+            .lookup_child(current_task, &mut LookupContext::default(), "owned_lower_remove".into())
+            .expect("lookup owned_lower_remove");
+        assert!(!has_upper(&overlay_owned_lower_remove));
+        assert_eq!(
+            remove_acl(current_task, &overlay_owned_lower_remove, PosixAclKind::Access),
+            error!(EPERM)
+        );
+        assert!(has_upper(&overlay_owned_lower_remove));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        for name in ["owned_lower", "owned_lower_remove"] {
+            let copied_upper = upper_root2
+                .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                .expect("lower-only file should be promoted to upper before mounter EPERM");
+            let info = copied_upper.entry.node.info();
+            assert_eq!(info.uid, 1000);
+            assert_eq!(info.gid, 1000);
+            assert_eq!(info.mode, mode!(IFREG, 0o660));
+            drop(info);
+            assert_acl_eq(current_task, &copied_upper, PosixAclKind::Access, Some(&acl));
+        }
+        assert_acl_eq(current_task, &overlay_owned_lower, PosixAclKind::Access, Some(&acl));
+        assert_acl_eq(current_task, &overlay_owned_lower_remove, PosixAclKind::Access, Some(&acl));
 
         current_task.set_creds(Credentials::with_ids(1000, 1000));
         let overlay_owned_upper = overlay_root2
@@ -1491,7 +1553,7 @@ async fn test_posix_acl_noacl_upper_fails_before_copy_file_content() {
         let with_acl_opens = Arc::new(AtomicUsize::new(0));
         let with_acl_node = lower_fs.create_node_and_allocate_node_id(
             TrackingAclLowerNode {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 acl: Some(acl),
                 open_count: with_acl_opens.clone(),
             },
@@ -1500,7 +1562,7 @@ async fn test_posix_acl_noacl_upper_fails_before_copy_file_content() {
         let plain_opens = Arc::new(AtomicUsize::new(0));
         let plain_node = lower_fs.create_node_and_allocate_node_id(
             TrackingAclLowerNode {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 acl: None,
                 open_count: plain_opens.clone(),
             },
@@ -1539,7 +1601,7 @@ async fn test_posix_acl_noacl_upper_fails_before_copy_file_content() {
             error!(ENOENT)
         );
         let work_entries =
-            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.clone() }
+            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.to_passive() }
                 .read_dir_entries(current_task)
                 .expect("read work dir");
         assert!(work_entries.is_empty());
@@ -1709,7 +1771,7 @@ async fn test_posix_acl_failed_upper_mutation_restores_seeded_ctime() {
         upper_info.time_status_change = old_ctime;
         let upper_node = upper_fs.create_node_and_allocate_node_id(
             FailingUpperNode {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 concurrent_ctime_on_set_acl: Mutex::new(None),
             },
             upper_info,
@@ -1725,7 +1787,7 @@ async fn test_posix_acl_failed_upper_mutation_restores_seeded_ctime() {
             ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
         let overlay_fs = OverlayStack::build_fs(
             kernel,
-            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount.to_passive() },
             upper_active.clone(),
             || Ok(upper_active),
             Credentials::root(),

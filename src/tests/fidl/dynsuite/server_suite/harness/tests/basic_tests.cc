@@ -27,6 +27,48 @@ CLOSED_SERVER_TEST(2, OneWayNoPayload) {
   ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedClosedTargetOneWayNoPayload);
 }
 
+// The server should receive a one-way method request (struct payload).
+CLOSED_SERVER_TEST(114, OneWayStructPayload) {
+  Bytes request = {
+      Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OneWayStructPayload},
+      {uint8(0xab), padding(7)},
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedClosedTargetOneWay);
+  auto payload = std::get<fidl_serversuite::OneWayPayload>(runner_event_payload());
+  ASSERT_EQ(payload.Which(), fidl_serversuite::OneWayPayload::Tag::kStructV);
+  ASSERT_EQ(payload.struct_v().value(), static_cast<int8_t>(0xab));
+}
+
+// The server should receive a one-way method request (table payload).
+CLOSED_SERVER_TEST(115, OneWayTablePayload) {
+  Bytes request = {
+      Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OneWayTablePayload},
+      table_max_ordinal(1),
+      pointer_present(),
+      inline_envelope(uint8(0xab)),
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedClosedTargetOneWay);
+  auto payload = std::get<fidl_serversuite::OneWayPayload>(runner_event_payload());
+  ASSERT_EQ(payload.Which(), fidl_serversuite::OneWayPayload::Tag::kTableV);
+  ASSERT_EQ(payload.table_v().value(), static_cast<int8_t>(0xab));
+}
+
+// The server should receive a one-way method request (union payload).
+CLOSED_SERVER_TEST(116, OneWayUnionPayload) {
+  Bytes request = {
+      Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OneWayUnionPayload},
+      union_ordinal(1),
+      inline_envelope(uint8(0xab)),
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedClosedTargetOneWay);
+  auto payload = std::get<fidl_serversuite::OneWayPayload>(runner_event_payload());
+  ASSERT_EQ(payload.Which(), fidl_serversuite::OneWayPayload::Tag::kUnionV);
+  ASSERT_EQ(payload.union_v().value(), static_cast<int8_t>(0xab));
+}
+
 // The server should reply to a two-way method request (no payload).
 CLOSED_SERVER_TEST(3, TwoWayNoPayload) {
   Bytes bytes = Header{.txid = kTwoWayTxid, .ordinal = kOrdinal_ClosedTarget_TwoWayNoPayload};
@@ -89,6 +131,46 @@ CLOSED_SERVER_TEST(5, TwoWayResultWithError) {
   };
   ASSERT_OK(client_end().write(bytes));
   ASSERT_OK(client_end().read_and_check(bytes));
+}
+
+// The server should send an event (no payload).
+CLOSED_SERVER_TEST(117, EventNoPayload) {
+  Bytes expected_event = Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OnEventNoPayload};
+  ASSERT_RESULT_OK(runner()->SendClosedTargetNoPayloadEvent());
+  ASSERT_OK(client_end().read_and_check(expected_event));
+}
+
+// The server should send an event (struct payload).
+CLOSED_SERVER_TEST(118, EventStructPayload) {
+  Bytes expected_event = {
+      Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OnEventStructPayload},
+      {uint8(0xab), padding(7)},
+  };
+  ASSERT_RESULT_OK(runner()->SendClosedTargetStructPayloadEvent({static_cast<int8_t>(0xab)}));
+  ASSERT_OK(client_end().read_and_check(expected_event));
+}
+
+// The server should send an event (table payload).
+CLOSED_SERVER_TEST(119, EventTablePayload) {
+  Bytes expected_event = {
+      Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OnEventTablePayload},
+      table_max_ordinal(1),
+      pointer_present(),
+      inline_envelope(uint8(0xab)),
+  };
+  ASSERT_RESULT_OK(runner()->SendClosedTargetTablePayloadEvent({static_cast<int8_t>(0xab)}));
+  ASSERT_OK(client_end().read_and_check(expected_event));
+}
+
+// The server should send an event (union payload).
+CLOSED_SERVER_TEST(120, EventUnionPayload) {
+  Bytes expected_event = {
+      Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OnEventUnionPayload},
+      union_ordinal(1),
+      inline_envelope(uint8(0xab)),
+  };
+  ASSERT_RESULT_OK(runner()->SendClosedTargetUnionPayloadEvent({static_cast<int8_t>(0xab)}));
+  ASSERT_OK(client_end().read_and_check(expected_event));
 }
 
 }  // namespace

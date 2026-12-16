@@ -212,6 +212,7 @@ libc_source_set("musl-glue") {
     "//zircon/third_party/ulib/musl:musl_internal",
   ]
 
+  non_test_deps = [ ":musl-ldsvc" ]
   libc_deps = [
     ":log-storage",
     ":musl-glue.basic",
@@ -265,5 +266,53 @@ libc_source_set("musl-glue.basic") {
     "//src/lib/elfldltl:headers",
     "//zircon/system/ulib/fbl",
     "//zircon/third_party/ulib/musl:musl_internal",
+  ]
+}
+
+source_set("musl-ldsvc.headers") {
+  visibility = [
+    ":*",
+    "//zircon/third_party/ulib/musl/ldso:*",
+  ]
+  public = [ "musl-ldsvc.h" ]
+}
+
+# This is called during startup before the compiler ABI is set up, as well as
+# from dlopen later.  Building it as its own basic-ABI hermetic_source_set()
+# (rather than libc_source_set()) keeps it free of libc-internal headers and
+# ensures it never relies on the compiler ABI or sanitizer runtimes.
+user_basic_redirect("musl-ldsvc") {
+  visibility = [ ":*" ]
+  public_deps = [ ":musl-ldsvc.basic" ]
+}
+
+hermetic_source_set("musl-ldsvc.basic") {
+  visibility = [ ":*" ]
+
+  global_symbols = [
+    "_dl_ldsvc_client_abort",
+    "_dl_ldsvc_client_destroy",
+    "_dl_ldsvc_client_fetch",
+    "_dl_ldsvc_client_init",
+    "_dl_ldsvc_client_prefetch",
+    "_dl_ldsvc_get",
+    "_dl_ldsvc_init",
+    "_dl_ldsvc_set",
+  ]
+
+  undefined_symbols = libc_hermetic_undefs + [
+                        "${libc_asm_namespace}_gLog",
+                        "_dl_ldsvc_dso_name",
+                        "_dl_ldsvc_dso_needed_by",
+                        "_dl_ldsvc_dso_vmo",
+                        "_dl_ldsvc_error",
+                      ]
+
+  public_deps = [ ":musl-ldsvc.headers" ]
+  sources = [ "musl-ldsvc.cc" ]
+  deps = [
+    ":log-panic",
+    "//sdk/lib/ld:fuchsia-ldsvc",
+    "//src/zircon/lib/zircon:hermetic_source_set-underscores-rewrite",
   ]
 }

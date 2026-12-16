@@ -2,35 +2,136 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use block_server::async_interface::Interface;
-use block_server::{DeviceInfo, ReadOptions, WriteFlags, WriteOptions};
-use fuchsia_sync::{Mutex, MutexGuard};
+use block_server::callback_interface::{Interface, Request, Session, SessionManager};
+use block_server::{DeviceInfo, Operation, ReadOptions, WriteFlags, WriteOptions};
+use fuchsia_sync::{Condvar, Mutex, MutexGuard};
 use fxfs_crypto::{FscryptSoftwareInoLblk32FileCipher, UnwrappedKey};
 use rand::RngExt as _;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::num::NonZero;
-use std::sync::Arc;
-use std::time::Duration;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 pub struct Data {
     pub info: DeviceInfo,
     pub block_size: u32,
     pub data: zx::Vmo,
     pub write_cache: Option<Mutex<WriteCache>>,
-    pub max_jitter_usec: Option<u64>,
+    pub jitter: Option<JitterWorker>,
     pub observer: Option<Box<dyn Observer>>,
     // Maps keyslots to lblk32 software ciphers used to encrypt/decrypt file contents.
     pub fscrypt_keys: Mutex<FscryptKeys>,
+    pub disable_mapper: bool,
+    pub session_manager: OnceLock<Weak<SessionManager<Self>>>,
+}
+
+struct DelayedRequest {
+    deadline: Instant,
+    seq: u64,
+    sm: Arc<SessionManager<Data>>,
+    request: Request,
+}
+
+impl Ord for DelayedRequest {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline.cmp(&other.deadline).then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for DelayedRequest {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for DelayedRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedRequest {}
+
+struct JitterState {
+    queue: BinaryHeap<Reverse<DelayedRequest>>,
+    next_seq: u64,
+    stopped: bool,
+}
+
+pub struct JitterWorker {
+    max_jitter_usec: u64,
+    state: Arc<(Mutex<JitterState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl JitterWorker {
+    pub fn new(max_jitter_usec: u64) -> Self {
+        let state = Arc::new((
+            Mutex::new(JitterState { queue: BinaryHeap::new(), next_seq: 0, stopped: false }),
+            Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        let thread = std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            let mut guard = lock.lock();
+            loop {
+                let Some(Reverse(next)) = guard.queue.peek() else {
+                    if guard.stopped {
+                        return;
+                    }
+                    cvar.wait(&mut guard);
+                    continue;
+                };
+                let now = Instant::now();
+                if next.deadline > now {
+                    let wait = next.deadline - now;
+                    cvar.wait_for(&mut guard, wait);
+                    continue;
+                }
+                let Reverse(item) = guard.queue.pop().unwrap();
+                drop(guard);
+                let status = item.sm.interface().handle_request(&item.request);
+                item.sm.complete_request(item.request.request_id, status);
+                // Drop `item` (and its `Arc<SessionManager<Data>>`) before re-acquiring `lock`
+                // so `JitterWorker::drop` cannot deadlock if this was the last strong reference.
+                drop(item);
+                guard = lock.lock();
+            }
+        });
+        Self { max_jitter_usec, state, thread: Some(thread) }
+    }
+
+    fn schedule(&self, sm: Arc<SessionManager<Data>>, request: Request) {
+        let delay = if self.max_jitter_usec > 0 {
+            Duration::from_micros(rand::random_range(0..self.max_jitter_usec))
+        } else {
+            Duration::ZERO
+        };
+        let deadline = Instant::now() + delay;
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock();
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        guard.queue.push(Reverse(DelayedRequest { deadline, seq, sm, request }));
+        cvar.notify_one();
+    }
+}
+
+impl Drop for JitterWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().stopped = true;
+        cvar.notify_one();
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Data {
-    async fn add_jitter(&self) {
-        if let Some(max) = self.max_jitter_usec {
-            fuchsia_async::Timer::new(Duration::from_micros(rand::random_range(0..max))).await
-        }
-    }
-
     fn write_cache(&self) -> Option<MutexGuard<'_, WriteCache>> {
         self.write_cache.as_ref().map(Mutex::lock)
     }
@@ -52,23 +153,43 @@ impl Data {
     pub fn fscrypt_keys(&self) -> MutexGuard<'_, FscryptKeys> {
         self.fscrypt_keys.lock()
     }
-}
 
-impl Interface for Data {
-    fn get_info(&self) -> Cow<'_, DeviceInfo> {
-        Cow::Borrowed(&self.info)
+    fn handle_request(&self, request: &Request) -> Result<(), zx::Status> {
+        match request.operation {
+            Operation::Read { device_block_offset, block_count, vmo_offset, options, .. } => self
+                .read(
+                    device_block_offset,
+                    block_count,
+                    request.vmo.as_ref().unwrap(),
+                    vmo_offset,
+                    options,
+                ),
+            Operation::Write { device_block_offset, block_count, vmo_offset, options, .. } => self
+                .write(
+                    device_block_offset,
+                    block_count,
+                    request.vmo.as_ref().unwrap(),
+                    vmo_offset,
+                    options,
+                ),
+            Operation::Flush => self.flush(),
+            Operation::Trim { device_block_offset, block_count } => {
+                self.trim(device_block_offset, block_count)
+            }
+            Operation::CloseVmo
+            | Operation::StartDecompressedRead { .. }
+            | Operation::ContinueDecompressedRead { .. } => Err(zx::Status::NOT_SUPPORTED),
+        }
     }
 
-    async fn read(
+    pub(crate) fn read(
         &self,
         device_block_offset: u64,
         block_count: u32,
         vmo: &Arc<zx::Vmo>,
         vmo_offset: u64,
         opts: ReadOptions,
-        _trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
-        self.add_jitter().await;
         if let Some(observer) = self.observer.as_ref() {
             observer.read(device_block_offset, block_count, vmo, vmo_offset);
         }
@@ -77,7 +198,10 @@ impl Interface for Data {
             // Requests should be split up by the core library
             assert!(block_count <= max.get());
         }
-        if device_block_offset + block_count as u64 > self.info.block_count().unwrap() {
+        if device_block_offset
+            .checked_add(block_count as u64)
+            .is_none_or(|end| end > self.info.block_count().unwrap())
+        {
             Err(zx::Status::OUT_OF_RANGE)
         } else {
             let mut data = if let Some(cache) = self.write_cache() {
@@ -100,16 +224,14 @@ impl Interface for Data {
         }
     }
 
-    async fn write(
+    pub(crate) fn write(
         &self,
         device_block_offset: u64,
         block_count: u32,
         vmo: &Arc<zx::Vmo>,
         vmo_offset: u64,
         opts: WriteOptions,
-        _trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
-        self.add_jitter().await;
         if let Some(observer) = self.observer.as_ref() {
             match observer.write(device_block_offset, block_count, vmo, vmo_offset, opts) {
                 WriteAction::Write => {}
@@ -127,7 +249,10 @@ impl Interface for Data {
             // Requests should be split up by the core library
             assert!(block_count <= max.get());
         }
-        if device_block_offset + block_count as u64 > self.info.block_count().unwrap() {
+        if device_block_offset
+            .checked_add(block_count as u64)
+            .is_none_or(|end| end > self.info.block_count().unwrap())
+        {
             Err(zx::Status::OUT_OF_RANGE)
         } else {
             let mut data =
@@ -147,9 +272,7 @@ impl Interface for Data {
         }
     }
 
-    async fn flush(&self, _trace_flow_id: Option<NonZero<u64>>) -> Result<(), zx::Status> {
-        self.add_jitter().await;
-
+    fn flush(&self) -> Result<(), zx::Status> {
         let mut cache = self.write_cache();
         if let Some(observer) = self.observer.as_ref() {
             match cache.as_mut() {
@@ -160,21 +283,49 @@ impl Interface for Data {
         if let Some(w) = cache.as_mut() { w.apply(&self.data) } else { Ok(()) }
     }
 
-    async fn trim(
-        &self,
-        device_block_offset: u64,
-        block_count: u32,
-        _trace_flow_id: Option<NonZero<u64>>,
-    ) -> Result<(), zx::Status> {
-        self.add_jitter().await;
-
+    fn trim(&self, device_block_offset: u64, block_count: u32) -> Result<(), zx::Status> {
         if let Some(observer) = self.observer.as_ref() {
             observer.trim(device_block_offset, block_count);
         }
-        if device_block_offset + block_count as u64 > self.info.block_count().unwrap() {
+        if device_block_offset
+            .checked_add(block_count as u64)
+            .is_none_or(|end| end > self.info.block_count().unwrap())
+        {
             Err(zx::Status::OUT_OF_RANGE)
         } else {
             Ok(())
+        }
+    }
+}
+
+impl Interface for Data {
+    type Orchestrator = SessionManager<Self>;
+
+    fn supports_mapper(&self) -> bool {
+        !self.disable_mapper
+    }
+
+    fn get_info(&self) -> Cow<'_, DeviceInfo> {
+        Cow::Borrowed(&self.info)
+    }
+
+    fn spawn_session(&self, session: Arc<Session<Self>>) {
+        std::thread::spawn(move || session.run());
+    }
+
+    fn on_requests(&self, requests: &[Request]) {
+        let Some(sm) = self.session_manager.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if let Some(jitter) = &self.jitter {
+            for request in requests {
+                jitter.schedule(sm.clone(), request.clone());
+            }
+            return;
+        }
+        for request in requests {
+            let status = self.handle_request(request);
+            sm.complete_request(request.request_id, status);
         }
     }
 }

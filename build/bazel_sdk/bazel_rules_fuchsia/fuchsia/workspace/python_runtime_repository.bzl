@@ -4,6 +4,11 @@
 
 """Defines a WORKSPACE rule for fetching python3 from CIPD server based on ensure file."""
 
+load(
+    "//fuchsia/workspace:check_bazel_version.bzl",
+    "MIN_BAZEL_VERSION",
+    "assert_bazel_version",
+)
 load("//fuchsia/workspace:utils.bzl", "fetch_cipd_contents")
 
 _BUILD_CONTENT = """
@@ -33,6 +38,7 @@ toolchain(
 """
 
 def _python_runtime_repository_impl(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     fetch_cipd_contents(ctx, ctx.attr._cipd_bin, ctx.attr._cipd_ensure_file)
 
     ctx.file(

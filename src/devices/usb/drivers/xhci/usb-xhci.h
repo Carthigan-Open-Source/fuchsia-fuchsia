@@ -27,7 +27,6 @@
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/profile.h>
-#include <lib/zx/result.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -35,12 +34,10 @@
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <utility>
 
 #include <fbl/array.h>
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
-#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/xhci-context.h"
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
@@ -189,10 +186,8 @@ class UsbXhci : public fdf::DriverBase2,
   fpromise::promise<void, zx_status_t> UsbHciDisableEndpoint(
       uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
       const usb_ss_ep_comp_descriptor_t* ss_com_desc);
-  fpromise::promise<void, zx_status_t> UsbHciResetEndpointAsync(
-      uint32_t device_id, uint8_t ep_address,
-      const fbl::RefPtr<DeviceState>& expected_state = nullptr);
-  fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
+  fpromise::promise<void, zx_status_t> UsbHciResetEndpointAsync(uint32_t device_id,
+                                                                uint8_t ep_address);
 
   bool Running() const;
 
@@ -214,21 +209,12 @@ class UsbXhci : public fdf::DriverBase2,
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id, std::optional<HubInfo> hub_info,
                                   bool bsr);
 
-  // Issues Address Device (BSR=0) for a slot in Default state (e.g., after
-  // BSR=1). Returns ZX_ERR_INVALID_ARGS on invalid slot_id,
-  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting
-  // or if the controller is halted or stopping, ZX_ERR_NO_MEMORY on command
-  // context allocation or command-ring growth failure, or a status from
-  // PeekCommandRingControlRegister() / command_ring_.AddTRB().
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id);
 
   // Issues Evaluate Context to update Endpoint 0 MAX_PACKET_SIZE (Full-Speed
   // sizes {8, 16, 32, 64} per USB 2.0 §9.6.1 Table 9-8). Returns
-  // ZX_ERR_INVALID_ARGS on invalid slot_id/bMaxPacketSize0,
-  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting
-  // or if the controller is halted or stopping, ZX_ERR_NO_MEMORY on command
-  // context allocation or command-ring growth failure, or a status from
-  // command_ring_.AddTRB().
+  // ZX_ERR_INVALID_ARGS on invalid slot_id/bMaxPacketSize0, or
+  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting.
   TRBPromise SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketSize0);
 
   // Returns the speed for slot, or std::nullopt if the slot is invalid,
@@ -327,14 +313,6 @@ class UsbXhci : public fdf::DriverBase2,
       return nullptr;
     }
     return std::move(device_state_[device_id]);
-  }
-
-  bool IsDeviceStateInstalled(uint32_t device_id, const DeviceState* expected) const {
-    if (!expected) {
-      return false;
-    }
-    fbl::AutoLock _(&device_state_lock_);
-    return device_id < device_state_.size() && device_state_[device_id].get() == expected;
   }
 
   void ClearDeviceStateIfMatches(uint32_t device_id, const DeviceState* expected) {
@@ -566,21 +544,7 @@ class UsbXhci : public fdf::DriverBase2,
     hub_remove_enqueued_for_testing_ = std::move(completion);
   }
 
-  // Enqueues |command| on command_ring_ and rings Doorbell 0. Returns a
-  // synchronous error without enqueueing a TRB or ringing Doorbell 0 if the
-  // controller is halted or stopping, |trb_context| is null, or
-  // command_ring_.AddTRB() fails. May be called while holding
-  // DeviceState::transaction_lock() (lock order: transaction_lock_ ->
-  // command_ring_.mutex_).
-  zx::result<TRBPromise> TrySubmitCommand(const TRB& command,
-                                          std::unique_ptr<TRBContext> trb_context);
-
-  // Asynchronously submits a command to the command queue. Returns
-  // ZX_ERR_IO_NOT_PRESENT if the controller is halted or stopping,
-  // ZX_ERR_NO_MEMORY if trb_context is null, or an error from
-  // command_ring_.AddTRB(). May be called while holding
-  // DeviceState::transaction_lock() (lock order: transaction_lock_ ->
-  // command_ring_.mutex_).
+  // Asynchronously submits a command to the command queue.
   TRBPromise SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context);
 
   // Retrieves the current test harness
@@ -590,12 +554,6 @@ class UsbXhci : public fdf::DriverBase2,
   }
 
   dma_buffer::BufferFactory& buffer_factory() const { return *buffer_factory_; }
-
-  // Test-only seam; caller must synchronize with concurrent DMA allocations.
-  std::unique_ptr<dma_buffer::BufferFactory> SetBufferFactoryForTesting(
-      std::unique_ptr<dma_buffer::BufferFactory> factory) {
-    return std::exchange(buffer_factory_, std::move(factory));
-  }
 
   inspect::Node& inspect_root_node() { return inspect_.root; }
 
@@ -627,19 +585,6 @@ class UsbXhci : public fdf::DriverBase2,
   static constexpr zx::duration kHaltPollInterval = zx::usec(250);
 
   static bool CanBlockCurrentThread();
-
-  // Runs |setup| under state->transaction_lock() to populate the slot's
-  // InputContext and command TRB, issues DataMemoryBarrier(), and submits the
-  // command via TrySubmitCommand(), restoring InputContext on |setup| or
-  // pre-enqueue submission failure. Returns ZX_ERR_IO_NOT_PRESENT if the slot
-  // or controller is unavailable, ZX_ERR_NO_MEMORY on context allocation
-  // failure, or a status from |setup| / TrySubmitCommand().
-  TRBPromise SubmitEp0ContextCommand(
-      std::string_view caller, uint8_t slot_id,
-      fit::function<zx_status_t(TransferRing& ep0_ring, uint32_t* control,
-                                EndpointContext* endpoint_context,
-                                usb_xhci::AddressDeviceStruct* cmd, TRBContext* context)>
-          setup);
   void InitiateControllerHalt();
   void WaitForControllerHalt(std::string_view caller);
   bool AssertControllerHaltedOrTerminate(std::string_view caller) const;
@@ -719,6 +664,7 @@ class UsbXhci : public fdf::DriverBase2,
   // UsbHci Helper Functions
   // Queues a control request
   void UsbHciControlRequestQueue(Request request);
+  fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
   fpromise::promise<void, zx_status_t> UsbHciHubDeviceAddedAsync(uint32_t device_id, uint32_t port,
                                                                  usb_speed_t speed);
 

@@ -12,7 +12,10 @@ Patterns are loaded by `github.com/google/licenseclassifier/v2` from
 `assets/patterns/<MatchType>/<SPDXID>/<variant>.txt`.
 
 -   **Default-approved categories** (no `allowed_licenses` entry required):
-    `Approved`, `Permissive`, `Notice`, `Unencumbered`.
+    `Approved`, `Permissive`, `Notice`, `Unencumbered`. Adding a pattern under
+    these categories marks matching license texts as approved without going
+    through `allowed_licenses/`, so new license classifications here require
+    OSRB review first.
 -   **Allowlist-gated categories** (require an OSRB-approved entry under
     `allowed_licenses/`): `Exception`, `Reciprocal`, `Restricted`, and vendor
     `Proprietary`.
@@ -31,19 +34,27 @@ Patterns are loaded by `github.com/google/licenseclassifier/v2` from
 
         (`classify` loads both public patterns and any present vendor pattern
         overlay via `MasterConfig.Classify.PatternDirs`.)
-    4.  If the category is allowlist-gated and `<SPDXID>` is brand new, also
-        create the initial OSRB-approved file under
-        `assets/configs/allowed_licenses/<Category>/<SPDXID>/` so
-        `allowlist add` knows its category.
+    4.  If the category is allowlist-gated and `<SPDXID>` is brand new, wait
+        until OSRB review is approved before creating the initial file under
+        `assets/configs/allowed_licenses/<Category>/<SPDXID>/` (which also
+        registers the category for future `allowlist add` calls).
 
 ## 2. License Allowlists (`assets/configs/allowed_licenses/`)
 
 Path convention: `allowed_licenses/<Category>/<SPDXID>/<project>.json`.
 
--   **Prefer the CLI** when the license category already exists:
+Every entry under `allowed_licenses/` records formal legal approval from
+Fuchsia's Open Source Review Board (OSRB). Obtain OSRB approval **before**
+adding an allowlist entry or uploading a CL via the
+[OSRB Process](/docs/contribute/governance/policy/osrb-process.md) and the
+[OSRB Issue Tracker template](https://issuetracker.google.com/issues/new?component=1477857&template=1911599).
+Do **not** reuse a feature, bringup, or general tracking bug.
+
+-   **Prefer the CLI** after OSRB approval when the license category already
+    exists:
 
     ```bash
-    fx check-licenses allowlist add -bug <BUG_ID> -desc "<reason>" <SPDXID> <project_path>
+    fx check-licenses allowlist add -bug <OSRB_BUG_ID> -desc "<OSRB approval reason>" <SPDXID> <project_path>
     ```
 
 -   **JSON schema**:
@@ -53,7 +64,7 @@ Path convention: `allowed_licenses/<Category>/<SPDXID>/<project>.json`.
         "allowed_licenses": {
             "<SPDXID>": [
                 {
-                    "bug": "<BUG_ID>",
+                    "bug": "<OSRB_BUG_ID>",
                     "description": "<OSRB approval context>",
                     "paths": [
                         "<repo-relative-path>"
@@ -65,15 +76,28 @@ Path convention: `allowed_licenses/<Category>/<SPDXID>/<project>.json`.
     ```
 
 -   **Invariants**:
-    -   Use bare numeric Buganizer IDs consistently where possible.
+    -   `"bug"` must reference an approved OSRB issue (Buganizer component
+        `1477857`), never a general feature or bringup bug. Use bare numeric
+        Buganizer IDs consistently where possible.
     -   Paths are normalized (`//` and leading `/` stripped, cleaned) and match
         against a file's relative path or its enclosing project root.
-    -   `allowlist add` rejects `"Uncategorized"` licenses; obtain OSRB review
-        and add the first file under `<Category>/<SPDXID>/` manually.
+    -   `allowlist add` rejects `"Uncategorized"` licenses. Do **not** manually
+        create `<Category>/<SPDXID>/` to work around this error; obtain OSRB
+        approval first, then add the initial entry under
+        `<Category>/<SPDXID>/` with the approved OSRB bug ID.
 
 ## 3. Policy Exceptions (`assets/configs/policy_exceptions/`)
 
 Path convention: `policy_exceptions/<CheckName>/<project>.json`.
+
+`AllLicenseTextsMustBeRecognized` and `AllProjectsMustHaveALicense` exceptions
+waive unrecognized or missing licenses (and `AllLicenseTextsMustBeRecognized`
+also satisfies `AllProjectsMustHaveALicense`). Obtain OSRB approval (component
+`1477857`, using the
+[OSRB Issue Tracker template](https://issuetracker.google.com/issues/new?component=1477857&template=1911599))
+**before** adding entries for either check. Non-license policy exceptions
+(`AllFuchsiaAuthorSourceFilesMustHaveCopyrightHeaders`,
+`AllProjectsMustHaveAReadme`) require a regular tracking bug.
 
 -   **Prefer the CLI**:
 
@@ -115,10 +139,12 @@ Path convention: `policy_exceptions/<CheckName>/<project>.json`.
     }
     ```
 
--   **Bug requirements (`IsBugRequired`)**: A bug is required unless the config
-    sets `"require_bug": false`, sets `"is_baseline": true`, or uses one of the
-    baseline basenames (`default.json`, `hidden_dirs.json`, `test_dirs.json`,
-    `bazel_vendor.json`).
+-   **Bug requirements (`IsBugRequired`)**: A real, non-placeholder bug ID is
+    required (empty strings, whitespace, `BUG_ID`, `OSRB_BUG_ID`, and `TODO...`
+    placeholders are rejected by `ValidateBugID` and `config/builder.go`) unless
+    the config sets `"require_bug": false`, sets `"is_baseline": true`, or uses
+    one of the baseline basenames (`default.json`, `hidden_dirs.json`,
+    `test_dirs.json`, `bazel_vendor.json`).
 
 ## 4. Barriers, Skips & Extension Lists
 

@@ -17,6 +17,7 @@
 
 #include <cstring>
 #include <filesystem>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -131,6 +132,8 @@ void LdStartupSpawnProcessTests::Load(std::string_view executable_name,
 }
 
 int64_t LdStartupSpawnProcessTests::Run() {
+  auto redirect_fds = TakeRedirectFds();
+
   SpawnPlan spawn;
 
   spawn.Name(process_name());
@@ -140,15 +143,22 @@ int64_t LdStartupSpawnProcessTests::Run() {
     spawn.AddLdsvc(std::move(ldsvc));
   }
 
-  // Put the log pipe on stderr to collect any diagnostics.
-  fbl::unique_fd log_fd;
-  InitLog(log_fd);
-  if (log_fd) {
-    spawn.Dup2(std::move(log_fd), STDERR_FILENO);
+  // Put the log pipe on stderr to collect any diagnostics unless RedirectFd
+  // already set STDERR_FILENO.
+  {
+    fbl::unique_fd log_fd;
+    InitLog(log_fd);
+    if (log_fd) {
+      redirect_fds.try_emplace(STDERR_FILENO, std::move(log_fd));
+    }
   }
 
   if (HasFailure()) {
     return -1;
+  }
+
+  for (auto& [target_fd, fd] : redirect_fds) {
+    spawn.Dup2(std::move(fd), target_fd);
   }
 
   // Launch the child and save the process handle.

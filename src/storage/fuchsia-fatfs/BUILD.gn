@@ -161,7 +161,8 @@ fs_test_suite("fatfs") {
   ]
   extra_components = [ ":fatfs-fat-filename-tests" ]
 
-  # TODO(https://fxbug.dev/297201368): Remove when these tests pass on RISC-V.
+  # Excluded from the regular suite on riscv64 due to timeouts under emulation
+  # (https://fxbug.dev/297201368).
   if (current_cpu == "riscv64") {
     omit_components += [
       ":fatfs-full-tests",
@@ -178,8 +179,8 @@ slow_fs_test_suite("fatfs") {
   ]
   component_deps = [ ":test_fatfs_component_manifest_shard" ]
 
-  # TODO(b/297201368): These tests are disabled in the regular test suite above
-  # due to timeouts.
+  # Run in the slow suite on riscv64 because they time out in the regular suite
+  # above under emulation.
   if (current_cpu == "riscv64") {
     extra_components = [
       ":fatfs-full-tests",

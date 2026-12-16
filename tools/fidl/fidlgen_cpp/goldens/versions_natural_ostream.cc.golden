@@ -7,12 +7,27 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wshadow"
 
+std::ostream& fidl::ostream::Formatter<::test_versions::ReplacementEnum>::Format(std::ostream& os, const ::test_versions::ReplacementEnum& value) {
+  os << "test_versions::ReplacementEnum";
+  os << "::";
+  switch (value) {
+    case ::test_versions::ReplacementEnum::kA:
+      os << "kA";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<uint32_t>(value) << ")";
+  }
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_versions::Enum>::Format(std::ostream& os, const ::test_versions::Enum& value) {
   os << "test_versions::Enum";
   os << "::";
   switch (value) {
     case ::test_versions::Enum::kA:
       os << "kA";
+      break;
+    case ::test_versions::Enum::kRenamedB:
+      os << "kRenamedB";
       break;
     default:
       os << "UNKNOWN(" << static_cast<uint32_t>(value) << ")";
@@ -53,6 +68,10 @@ std::ostream& fidl::ostream::Formatter<::test_versions::Table>::Format(std::ostr
     os << "x";
     os << " = " << fidl::ostream::Formatted<uint32_t>(value.x().value()) << ", ";
   }
+  if (value.replaced_field().has_value()) {
+    os << "replaced_field";
+    os << " = " << fidl::ostream::Formatted<uint64_t>(value.replaced_field().value()) << ", ";
+  }
   os << "}";
   return os;
 }
@@ -62,6 +81,9 @@ std::ostream& fidl::ostream::Formatter<::test_versions::Union>::Format(std::ostr
   switch (value.Which()) {
     case ::test_versions::Union::Tag::kX:
       os << "x(" << fidl::ostream::Formatted<uint32_t>(value.x().value()) << ")";
+      break;
+    case ::test_versions::Union::Tag::kRenamedY:
+      os << "renamed_y(" << fidl::ostream::Formatted<uint32_t>(value.renamed_y().value()) << ")";
       break;
     default:
       os << "Unknown";
@@ -102,6 +124,10 @@ std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_versio
 
 #endif  // __FIDL_SUPPORT_HANDLES
 namespace test_versions {
+
+std::ostream& operator<<(std::ostream& os, const ::test_versions::ReplacementEnum& value) {
+  return fidl::ostream::Formatter<::test_versions::ReplacementEnum>::Format(os, value);
+}
 
 std::ostream& operator<<(std::ostream& os, const ::test_versions::Bits& value) {
   return fidl::ostream::Formatter<::test_versions::Bits>::Format(os, value);

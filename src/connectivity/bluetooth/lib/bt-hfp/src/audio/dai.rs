@@ -7,6 +7,8 @@ use fidl_fuchsia_hardware_audio::{self as audio, PcmFormat};
 use fidl_fuchsia_media as media;
 use fuchsia_audio_dai::{self as dai, DaiAudioDevice, DigitalAudioInterface};
 use fuchsia_bluetooth::types::{PeerId, peer_audio_stream_id};
+use fuchsia_inspect as inspect;
+use fuchsia_inspect_derive::{AttachError, Inspect};
 use fuchsia_sync::Mutex;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -30,6 +32,16 @@ pub struct DaiControl {
     audio_core: media::AudioDeviceEnumeratorProxy,
     active_connection: Option<sco::Connection>,
     sender: Mutex<futures::channel::mpsc::Sender<ControlEvent>>,
+    inspect_node: inspect::Node,
+}
+
+impl Inspect for &mut DaiControl {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect_node = parent.create_child(name.as_ref());
+        self.input.iattach(&self.inspect_node, "input")?;
+        self.output.iattach(&self.inspect_node, "output")?;
+        Ok(())
+    }
 }
 
 impl DaiControl {
@@ -88,7 +100,14 @@ impl DaiControl {
     ) -> Self {
         // Sender will be overwritten when the stream is taken.
         let (sender, _) = futures::channel::mpsc::channel(0);
-        Self { input, output, audio_core, active_connection: None, sender: Mutex::new(sender) }
+        Self {
+            input,
+            output,
+            audio_core,
+            active_connection: None,
+            sender: Mutex::new(sender),
+            inspect_node: inspect::Node::default(),
+        }
     }
 
     fn start_device(
@@ -177,12 +196,17 @@ impl Control for DaiControl {
     fn failed_request(&self, _request: ControlEvent, _error: Error) {
         // We do not send requests, so do nothing here.
     }
+
+    fn attach_inspect(&mut self, parent: &inspect::Node, name: &str) -> Result<(), AttachError> {
+        self.iattach(parent, name)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use diagnostics_assertions::{AnyProperty, NonZeroIntProperty, assert_data_tree};
     use fidl::endpoints::Proxy;
     use fuchsia_async as fasync;
     use futures::SinkExt;
@@ -313,6 +337,133 @@ mod tests {
         };
 
         let _ = audio.stop(TEST_PEER).expect_err("audio should not be able to stop after stopping");
+    }
+
+    #[fuchsia::test]
+    async fn inspect_tree_tracks_input_and_output_devices() {
+        let inspector = inspect::Inspector::default();
+        let (proxy, audio_requests) =
+            fidl::endpoints::create_proxy_and_stream::<media::AudioDeviceEnumeratorMarker>();
+        let (send, mut new_client_recv) = mpsc::channel(2);
+        let _audio_req_task = fasync::Task::spawn(handle_audio_requests(audio_requests, send));
+
+        let (input, _input_handle) = dai::test::test_digital_audio_interface(true);
+        let (output, _output_handle) = dai::test::test_digital_audio_interface(false);
+        let mut audio = DaiControl::setup(vec![input, output], proxy).await.unwrap();
+        audio.attach_inspect(inspector.root(), "audio_controller").expect("can attach inspect");
+
+        assert_data_tree!(inspector, root: {
+            audio_controller: {
+                input: {
+                    driver: {
+                        path: "",
+                        connected: true,
+                    },
+                    is_input: true,
+                    dai_formats: {
+                        "0": AnyProperty,
+                    },
+                    pcm_formats: {
+                        "0": AnyProperty,
+                    },
+                    started: 0i64,
+                },
+                output: {
+                    driver: {
+                        path: "",
+                        connected: true,
+                    },
+                    is_input: false,
+                    dai_formats: {
+                        "0": AnyProperty,
+                    },
+                    pcm_formats: {
+                        "0": AnyProperty,
+                    },
+                    started: 0i64,
+                },
+            }
+        });
+
+        let (connection, _stream) = connection_for_codec(TEST_PEER, CodecId::CVSD, false);
+        audio.start(TEST_PEER, connection, CodecId::CVSD).expect("audio should start okay");
+        let _client_one = new_client_recv.next().await.expect("first audio device");
+        let _client_two = new_client_recv.next().await.expect("second audio device");
+
+        assert_data_tree!(inspector, root: {
+            audio_controller: {
+                input: contains {
+                    is_input: true,
+                    configured_format: {
+                        dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                        pcm: "8000 Hz, 16-bit signed, 1 channel",
+                    },
+                    started: NonZeroIntProperty,
+                    device: {
+                        name: "HFP Audio",
+                        unique_id: AnyProperty,
+                        manufacturer: "Fuchsia",
+                        product: "Sapphire HFP Headset",
+                    },
+                },
+                output: contains {
+                    is_input: false,
+                    configured_format: {
+                        dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                        pcm: "8000 Hz, 16-bit signed, 1 channel",
+                    },
+                    started: NonZeroIntProperty,
+                    device: {
+                        name: "HFP Audio",
+                        unique_id: AnyProperty,
+                        manufacturer: "Fuchsia",
+                        product: "Sapphire HFP Headset",
+                    },
+                },
+            }
+        });
+
+        audio.stop(TEST_PEER).expect("audio should stop okay");
+        assert_data_tree!(inspector, root: {
+            audio_controller: {
+                input: {
+                    driver: {
+                        path: "",
+                        connected: true,
+                    },
+                    is_input: true,
+                    dai_formats: {
+                        "0": AnyProperty,
+                    },
+                    pcm_formats: {
+                        "0": AnyProperty,
+                    },
+                    configured_format: {
+                        dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                        pcm: "8000 Hz, 16-bit signed, 1 channel",
+                    },
+                    started: 0i64,
+                },
+                output: {
+                    driver: {
+                        path: "",
+                        connected: true,
+                    },
+                    is_input: false,
+                    dai_formats: {
+                        "0": AnyProperty,
+                    },
+                    pcm_formats: {
+                        "0": AnyProperty,
+                    },
+                    configured_format: {
+                        dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                        pcm: "8000 Hz, 16-bit signed, 1 channel",
+                    },
+                    started: 0i64,
+                },
+            }
+        });
     }
 
     struct TestAudioClient {

@@ -11,131 +11,352 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use assert_matches::assert_matches;
-use async_ringbuf::traits::{
-    AsyncConsumer as _, AsyncProducer, Consumer as _, Observer as _, Producer as _, Raw as _,
-    Split as _,
-};
+use async_ringbuf::traits::{AsyncConsumer as _, AsyncProducer, Split as _};
 use fuchsia_async::{self as fasync, ReadableHandle as _, WritableHandle as _};
-use log::{debug, warn};
-use pin_project::pin_project;
-
 use futures::channel::{mpsc, oneshot};
+use futures::task::AtomicWaker;
 use futures::{FutureExt as _, StreamExt as _};
+use log::{debug, warn};
 use netstack3_core::IpExt;
 use netstack3_core::socket::ShutdownType;
 use netstack3_core::tcp::{
     Buffer, BufferLimits, FragmentedPayload, NoConnection, Payload, ReceiveBuffer, SendBuffer,
 };
+use pin_project::pin_project;
+use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Raw as _};
 
 use super::TcpSocketId;
+use crate::bindings::sync::{CoreMutex, CoreMutexGuard};
 use crate::bindings::util::DataNotifier;
 use crate::bindings::{BindingsCtx, Ctx};
 
 // Consider buffers idle after this much time with no data.
 const TCP_IDLE_BUFFER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 
-/// Error emitted when new buffers are instantiated but there's no send/recv
-/// task listening on the other side.
-#[derive(Debug)]
-struct TaskStoppedError;
+type RingBufferProd = ringbuf::Prod<Arc<ringbuf::HeapRb<u8>>>;
+type RingBufferCons = ringbuf::Cons<Arc<ringbuf::HeapRb<u8>>>;
+
+/// Allocates a heap ringbuffer with direct (non-caching) producer and consumer
+/// halves so index updates are immediately visible across threads and both
+/// halves implement `Sync`.
+fn new_ring_buffer(capacity: usize) -> (RingBufferProd, RingBufferCons) {
+    let rb = Arc::new(ringbuf::HeapRb::new(capacity));
+    (ringbuf::Prod::new(rb.clone()), ringbuf::Cons::new(rb))
+}
+
+/// Allocates a new ringbuffer of `new_capacity` bytes and copies all readable
+/// bytes from `old_cons` plus the leading `ooo_high_water` bytes of
+/// `old_prod`'s vacant region (used by receive buffers for out-of-order
+/// segments).
+///
+/// # Panics
+///
+/// Panics if `new_capacity < old_cons.occupied_len() + ooo_high_water`.
+fn realloc_ring_buffer(
+    old_prod: &RingBufferProd,
+    old_cons: &RingBufferCons,
+    new_capacity: usize,
+    ooo_high_water: usize,
+) -> (RingBufferProd, RingBufferCons) {
+    let (mut new_prod, new_cons) = new_ring_buffer(new_capacity);
+
+    // Copy readable bytes into the new ringbuffer.
+    let (occ_a, occ_b) = old_cons.as_slices();
+    assert_eq!(new_prod.push_slice(occ_a), occ_a.len());
+    assert_eq!(new_prod.push_slice(occ_b), occ_b.len());
+
+    // Copy any out-of-order bytes living in the vacant prefix. Because
+    // `new_prod` is freshly allocated (`read_index == 0`), its vacant region is
+    // always a single contiguous slice (`dst_b` is empty).
+    if ooo_high_water > 0 {
+        let (src_a, src_b) = old_prod.vacant_slices();
+        let (dst, dst_b) = new_prod.vacant_slices_mut();
+        assert!(dst_b.is_empty());
+        let a_len = ooo_high_water.min(src_a.len());
+        dst[..a_len].copy_from_slice(&src_a[..a_len]);
+        let b_len = ooo_high_water - a_len;
+        dst[a_len..ooo_high_water].copy_from_slice(&src_b[..b_len]);
+    }
+
+    (new_prod, new_cons)
+}
+
+/// Outcome of attempting to live-resize a ringbuffer.
+#[must_use]
+enum ResizeOutcome {
+    /// The ringbuffer now has the requested capacity.
+    Applied,
+    /// The resize could not be applied yet and remains pending.
+    Deferred,
+}
+
+/// Lifecycle state of the task-owned ringbuffer half inside [`SharedHalfState`].
+enum TaskHalf<H> {
+    /// No ringbuffer is currently allocated, and the task is still running.
+    Unallocated,
+    /// A ringbuffer is allocated and currently held by the task.
+    Active(H),
+    /// The task has stopped (or started shutdown); no new half may be installed.
+    Stopped,
+}
+
+impl<H> TaskHalf<H> {
+    /// Takes the active half and transitions back to [`Self::Unallocated`],
+    /// leaving [`Self::Stopped`] unchanged.
+    fn take_active(&mut self) -> Option<H> {
+        match self {
+            Self::Active(_) => match std::mem::replace(self, Self::Unallocated) {
+                Self::Active(half) => Some(half),
+                Self::Unallocated | Self::Stopped => unreachable!(),
+            },
+            Self::Unallocated | Self::Stopped => None,
+        }
+    }
+}
+
+/// Mutex-protected state shared between a core TCP buffer and its async I/O
+/// task.
+///
+/// `H` is the task-owned ringbuffer half (for example, [`RingBufferCons`] for
+/// receive).
+struct SharedHalfState<H> {
+    half: TaskHalf<H>,
+    /// Set when the core-side handle is dropped.
+    closed: bool,
+}
+
+/// Synchronization state shared between a core TCP buffer and its async I/O
+/// task, pairing the mutex-protected [`SharedHalfState`] with an
+/// [`AtomicWaker`] for waking the task on state or ringbuffer updates.
+///
+/// `H` is the task-owned ringbuffer half (see [`SharedHalfState`]).
+struct SharedRingHalf<H> {
+    state: CoreMutex<SharedHalfState<H>>,
+    waker: AtomicWaker,
+}
+
+impl<H> SharedRingHalf<H> {
+    fn new_unallocated() -> Self {
+        Self {
+            state: CoreMutex::new(SharedHalfState { half: TaskHalf::Unallocated, closed: false }),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    fn lock(&self) -> CoreMutexGuard<'_, SharedHalfState<H>> {
+        self.state.lock()
+    }
+
+    /// Wakes the task after updating the shared state or advancing a ringbuffer
+    /// index.
+    fn wake(&self) {
+        self.waker.wake();
+    }
+
+    /// Registers `cx`'s waker before inspecting the shared state.
+    ///
+    /// Registering before locking and checking the condition guarantees that
+    /// concurrent updates followed by [`Self::wake`] (including ringbuffer
+    /// index updates made without locking `self.state`) cannot lose a wakeup.
+    fn poll_state<R>(
+        &self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&SharedHalfState<H>) -> Poll<R>,
+    ) -> Poll<R> {
+        self.waker.register(cx.waker());
+        f(&self.state.lock())
+    }
+}
+
+/// Core-side handle to a [`SharedRingHalf`] shared with an async I/O task.
+///
+/// Dropping either an unestablished handle (for example when `SynSent`
+/// transitions straight to `Closed` on an ICMP error) or an established buffer
+/// marks the shared state closed and wakes the task.
+pub(super) struct SharedCoreHandle<H>(Arc<SharedRingHalf<H>>);
+
+/// Task-side handle to a [`SharedRingHalf`] shared with a core TCP buffer.
+///
+/// Dropping marks the task stopped and drops any installed ringbuffer half.
+pub(super) struct SharedTaskHandle<H>(Arc<SharedRingHalf<H>>);
+
+impl<H> Debug for SharedCoreHandle<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedCoreHandle").finish_non_exhaustive()
+    }
+}
+
+impl<H> Debug for SharedTaskHandle<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTaskHandle").finish_non_exhaustive()
+    }
+}
+
+impl<H> SharedCoreHandle<H> {
+    pub(super) fn new_pair() -> (Self, SharedTaskHandle<H>) {
+        let shared = Arc::new(SharedRingHalf::new_unallocated());
+        (Self(Arc::clone(&shared)), SharedTaskHandle(shared))
+    }
+
+    fn lock(&self) -> CoreMutexGuard<'_, SharedHalfState<H>> {
+        self.0.lock()
+    }
+
+    fn wake(&self) {
+        self.0.wake();
+    }
+}
+
+impl<H> Drop for SharedCoreHandle<H> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.0.lock();
+            guard.closed = true;
+        }
+        self.0.wake();
+    }
+}
+
+impl<H> SharedTaskHandle<H> {
+    fn lock(&self) -> CoreMutexGuard<'_, SharedHalfState<H>> {
+        self.0.lock()
+    }
+
+    fn poll_state<R>(
+        &self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&SharedHalfState<H>) -> Poll<R>,
+    ) -> Poll<R> {
+        self.0.poll_state(cx, f)
+    }
+
+    fn detach_and_stop(&self) -> Option<H> {
+        let mut guard = self.0.lock();
+        match std::mem::replace(&mut guard.half, TaskHalf::Stopped) {
+            TaskHalf::Active(half) => Some(half),
+            TaskHalf::Unallocated | TaskHalf::Stopped => None,
+        }
+    }
+}
+
+impl<H> Drop for SharedTaskHandle<H> {
+    fn drop(&mut self) {
+        let _: Option<H> = self.detach_and_stop();
+    }
+}
+
+/// Producer-side handle passed into [`CoreReceiveBuffer::new`] and retained
+/// inside [`CoreReceiveBuffer`].
+pub(super) type ReceiveBufferCoreHandle = SharedCoreHandle<RingBufferCons>;
+
+/// Consumer-side handle passed to [`receive_task`].
+pub(super) type ReceiveBufferReader = SharedTaskHandle<RingBufferCons>;
 
 #[derive(Debug)]
 pub(crate) struct CoreReceiveBuffer {
     inner: CoreReceiveBufferInner,
     notifier: Option<DataNotifier>,
-    new_buffer_sender: mpsc::UnboundedSender<ReceiveBufferReader>,
+    // Declared last so `inner` drops its ringbuffer half before the handle
+    // marks the shared state closed and wakes `receive_task`.
+    shared: ReceiveBufferCoreHandle,
 }
 
 pub(crate) enum CoreReceiveBufferInner {
-    Unallocated { capacity: usize },
-    Ready { buffer: async_ringbuf::AsyncHeapProd<u8>, empty: bool, pending_capacity: Option<usize> },
+    Unallocated {
+        capacity: usize,
+    },
+    Ready {
+        buffer: RingBufferProd,
+        /// Upper bound on out-of-order bytes written past `write_index` that
+        /// have not yet been marked readable.
+        ooo_high_water: usize,
+        /// Target capacity for a deferred shrink when buffered readable +
+        /// out-of-order bytes did not yet fit in the requested capacity.
+        pending_capacity: Option<usize>,
+    },
     Defunct,
 }
 
-pub(super) type ReceiveBufferReader = async_ringbuf::AsyncHeapCons<u8>;
-
 impl CoreReceiveBuffer {
     pub(super) fn new(
-        new_buffer_sender: mpsc::UnboundedSender<ReceiveBufferReader>,
+        shared: ReceiveBufferCoreHandle,
         capacity: usize,
         notifier: Option<DataNotifier>,
     ) -> Self {
-        Self {
-            inner: CoreReceiveBufferInner::Unallocated { capacity },
-            notifier,
-            new_buffer_sender,
-        }
-    }
-
-    fn alloc_new_buffer(
-        capacity: usize,
-        new_buffer_sender: &mpsc::UnboundedSender<ReceiveBufferReader>,
-    ) -> Result<async_ringbuf::AsyncHeapProd<u8>, TaskStoppedError> {
-        let ring_buffer = async_ringbuf::AsyncHeapRb::new(capacity);
-        let (prod, cons) = ring_buffer.split();
-        new_buffer_sender
-            .unbounded_send(cons)
-            .map_err(|_: mpsc::TrySendError<_>| TaskStoppedError)?;
-        Ok(prod)
+        Self { inner: CoreReceiveBufferInner::Unallocated { capacity }, notifier, shared }
     }
 
     pub(super) fn set_notifier(&mut self, notifier: DataNotifier) {
         assert_matches!(self.notifier.replace(notifier), None);
     }
 
-    fn maybe_update_capacity(&mut self) {
-        let Self { inner, notifier: _, new_buffer_sender } = self;
-        match inner {
-            CoreReceiveBufferInner::Unallocated { capacity: _ }
-            | CoreReceiveBufferInner::Defunct => {}
-            CoreReceiveBufferInner::Ready { buffer: _, empty, pending_capacity } => {
-                // When we turn to empty and we have a pending capacity request,
-                // update our buffers.
-                let (true, Some(cap)) = (*empty, pending_capacity.as_ref()) else {
-                    return;
-                };
-                match Self::alloc_new_buffer(*cap, new_buffer_sender) {
-                    Ok(new_buffer) => {
-                        *inner = CoreReceiveBufferInner::Ready {
-                            buffer: new_buffer,
-                            empty: true,
-                            pending_capacity: None,
-                        };
-                    }
-                    // If the task is stopped give up attempting to update
-                    // the capacity.
-                    Err(TaskStoppedError) => {
-                        *pending_capacity = None;
-                    }
-                }
-            }
+    /// Live-resizes an allocated receive ringbuffer pair to `size`, preserving
+    /// all readable bytes and the leading `ooo_high_water` bytes of the vacant
+    /// region.
+    ///
+    /// Returns [`ResizeOutcome::Deferred`] if a shrink cannot yet fit the
+    /// buffered bytes (`size < occupied + ooo_high_water`) or if the receive
+    /// task has detached its consumer half, and [`ResizeOutcome::Applied`] once
+    /// the ringbuffer matches `size`.
+    fn try_resize(
+        shared: &ReceiveBufferCoreHandle,
+        buffer: &mut RingBufferProd,
+        ooo_high_water: usize,
+        size: usize,
+    ) -> ResizeOutcome {
+        if size == buffer.capacity().get() {
+            return ResizeOutcome::Applied;
         }
+
+        let (old_prod, old_cons, should_wake) = {
+            let mut guard = shared.lock();
+            let old_cons = match &mut guard.half {
+                TaskHalf::Active(cons) => cons,
+                TaskHalf::Unallocated | TaskHalf::Stopped => return ResizeOutcome::Deferred,
+            };
+            let occupied = old_cons.occupied_len();
+            if size < occupied + ooo_high_water {
+                return ResizeOutcome::Deferred;
+            }
+            let (new_prod, new_cons) = realloc_ring_buffer(buffer, old_cons, size, ooo_high_water);
+            (
+                std::mem::replace(buffer, new_prod),
+                std::mem::replace(old_cons, new_cons),
+                occupied > 0,
+            )
+        };
+        // Drop old allocations outside the mutex lock.
+        drop(old_prod);
+        drop(old_cons);
+        if should_wake {
+            shared.wake();
+        }
+        ResizeOutcome::Applied
     }
 
     fn try_dealloc(&mut self) {
-        let Self { inner, notifier: _, new_buffer_sender: _ } = self;
-        let stash_capacity = match inner {
+        let Self { inner, notifier: _, shared } = self;
+        let (stash_capacity, old_cons) = match inner {
             CoreReceiveBufferInner::Unallocated { capacity: _ }
-            | CoreReceiveBufferInner::Defunct => {
-                // Nothing to do.
-                return;
-            }
-            CoreReceiveBufferInner::Ready { buffer, empty, pending_capacity } => {
-                if !*empty {
+            | CoreReceiveBufferInner::Defunct => return,
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water, pending_capacity } => {
+                if *ooo_high_water > 0 {
                     // There's possibly out of order data in the buffer, can't
                     // get rid of it.
                     return;
                 }
-
+                let mut guard = shared.lock();
                 if !buffer.is_empty() {
                     // The reader is not caught up to the writer.
                     return;
                 }
-
-                pending_capacity.unwrap_or_else(|| buffer.capacity().get())
+                let cap = pending_capacity.unwrap_or_else(|| buffer.capacity().get());
+                let old_cons = guard.half.take_active();
+                (cap, old_cons)
             }
         };
         *inner = CoreReceiveBufferInner::Unallocated { capacity: stash_capacity };
+        drop(old_cons);
     }
 }
 
@@ -146,11 +367,11 @@ impl Debug for CoreReceiveBufferInner {
                 .debug_struct("CoreReceiveBufferInner::Unallocated")
                 .field("capacity", capacity)
                 .finish_non_exhaustive(),
-            CoreReceiveBufferInner::Ready { buffer, empty, pending_capacity } => f
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water, pending_capacity } => f
                 .debug_struct("CoreReceiveBufferInner::Ready")
                 .field("buffer_capacity", &buffer.capacity())
-                .field("empty", &empty)
-                .field("pending_capacity", &pending_capacity)
+                .field("ooo_high_water", ooo_high_water)
+                .field("pending_capacity", pending_capacity)
                 .finish_non_exhaustive(),
             CoreReceiveBufferInner::Defunct => {
                 f.debug_struct("CoreReceiveBufferInner::Defunct").finish()
@@ -165,9 +386,17 @@ impl Buffer for CoreReceiveBuffer {
             CoreReceiveBufferInner::Unallocated { capacity } => {
                 BufferLimits { capacity: *capacity, len: 0 }
             }
-            CoreReceiveBufferInner::Ready { buffer, empty: _, pending_capacity: _ } => {
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water: _, pending_capacity } => {
                 let len = buffer.occupied_len();
-                let capacity = buffer.capacity().into();
+                let actual_capacity = buffer.capacity().get();
+                let capacity = match pending_capacity {
+                    // Cap the reported capacity to the pending shrink target
+                    // (clamped below at `len` so `capacity >= len` always
+                    // holds) so TCP stops opening the advertised receive window
+                    // up to the old allocation while draining.
+                    Some(pending) => actual_capacity.min(*pending).max(len),
+                    None => actual_capacity,
+                };
                 BufferLimits { capacity, len }
             }
             CoreReceiveBufferInner::Defunct => BufferLimits { capacity: 0, len: 0 },
@@ -177,7 +406,7 @@ impl Buffer for CoreReceiveBuffer {
     fn target_capacity(&self) -> usize {
         match &self.inner {
             CoreReceiveBufferInner::Unallocated { capacity } => *capacity,
-            CoreReceiveBufferInner::Ready { buffer, empty: _, pending_capacity } => {
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water: _, pending_capacity } => {
                 pending_capacity.as_ref().copied().unwrap_or_else(|| buffer.capacity().into())
             }
             CoreReceiveBufferInner::Defunct => 0,
@@ -185,16 +414,19 @@ impl Buffer for CoreReceiveBuffer {
     }
 
     fn request_capacity(&mut self, size: usize) {
-        match &mut self.inner {
+        let Self { inner, notifier: _, shared } = self;
+        match inner {
             CoreReceiveBufferInner::Unallocated { capacity } => {
                 *capacity = size;
             }
-            CoreReceiveBufferInner::Ready { pending_capacity, .. } => {
-                *pending_capacity = Some(size);
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water, pending_capacity } => {
+                *pending_capacity = match Self::try_resize(shared, buffer, *ooo_high_water, size) {
+                    ResizeOutcome::Applied => None,
+                    ResizeOutcome::Deferred => Some(size),
+                };
             }
             CoreReceiveBufferInner::Defunct => {}
         }
-        self.maybe_update_capacity();
     }
 }
 
@@ -223,53 +455,61 @@ fn write_payload<P: Payload>(
 
 impl ReceiveBuffer for CoreReceiveBuffer {
     fn write_at<P: Payload>(&mut self, offset: usize, data: &P) -> usize {
-        let Self { inner, notifier: _, new_buffer_sender } = self;
+        let Self { inner, notifier: _, shared } = self;
         match inner {
             CoreReceiveBufferInner::Defunct => 0,
             CoreReceiveBufferInner::Unallocated { capacity } => {
-                // We don't have any buffer space yet. Allocate the capacity
-                // that we've promised via the API and write into the newly
-                // created buffer.
-                let new_buffer = match Self::alloc_new_buffer(*capacity, new_buffer_sender) {
-                    Ok(buffer) => buffer,
-                    Err(TaskStoppedError) => {
-                        debug!("failed to allocate buffer, rx task is stopped");
-                        *inner = CoreReceiveBufferInner::Defunct;
-                        return 0;
+                // Allocate the ringbuffer outside the lock, then publish the
+                // consumer half if the receive task is still alive.
+                let (prod, cons) = new_ring_buffer(*capacity);
+                let stopped = {
+                    let mut guard = shared.lock();
+                    match &guard.half {
+                        TaskHalf::Stopped => true,
+                        TaskHalf::Unallocated => {
+                            guard.half = TaskHalf::Active(cons);
+                            false
+                        }
+                        TaskHalf::Active(_) => {
+                            unreachable!("receive buffer already has an active consumer")
+                        }
                     }
                 };
+                if stopped {
+                    debug!("failed to allocate buffer, rx task is stopped");
+                    *inner = CoreReceiveBufferInner::Defunct;
+                    return 0;
+                }
                 *inner = CoreReceiveBufferInner::Ready {
-                    buffer: new_buffer,
-                    empty: false,
+                    buffer: prod,
+                    ooo_high_water: 0,
                     pending_capacity: None,
                 };
                 // Recurse, in our new state we can accept the data.
                 self.write_at(offset, data)
             }
-            CoreReceiveBufferInner::Ready { buffer, empty, pending_capacity: _ } => {
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water, pending_capacity: _ } => {
                 let (a, b) = buffer.vacant_slices_mut();
                 let mut written = write_payload(offset, 0, a, data);
                 if let Some(offset) = (offset + written).checked_sub(a.len()) {
                     written += write_payload(offset, written, b, data);
                 }
-                // We must update `empty` here since we can't guarantee
-                // `make_readable` will be called to update `empty`. So until it
-                // does, we must assume that empty can only go from
-                // `true->false` here whenever we write any bytes to the buffer.
-                *empty &= written == 0;
+                if written > 0 {
+                    *ooo_high_water = (*ooo_high_water).max(offset + written);
+                }
                 written
             }
         }
     }
 
     fn make_readable(&mut self, count: usize, has_outstanding: bool) {
-        let Self { inner, notifier, new_buffer_sender: _ } = self;
+        let Self { inner, notifier, shared } = self;
         match inner {
-            CoreReceiveBufferInner::Defunct => {}
+            CoreReceiveBufferInner::Defunct => return,
             CoreReceiveBufferInner::Unallocated { capacity: _ } => {
                 unreachable!("unallocated buffer can't be marked readable")
             }
-            CoreReceiveBufferInner::Ready { buffer, empty, pending_capacity: _ } => {
+            CoreReceiveBufferInner::Ready { buffer, ooo_high_water, pending_capacity } => {
                 // TODO(https://fxbug.dev/440396857): fix the race condition where incoming data
                 // may not have been written into the zircon socket before the client is
                 // notified of the data being available.
@@ -277,12 +517,11 @@ impl ReceiveBuffer for CoreReceiveBuffer {
                     notifier.notify();
                 }
 
-                // `empty` is tracking whether the *producer* side of the buffer
-                // is empty, i.e., no outstanding bytes so we can always
-                // overwrite with what the assembler tells us. The receive task
-                // is responsible to drain every *consumer* side before moving
-                // on to the next in case of capacity updates.
-                *empty = !has_outstanding;
+                if has_outstanding {
+                    *ooo_high_water = ooo_high_water.saturating_sub(count);
+                } else {
+                    *ooo_high_water = 0;
+                }
                 // SAFETY:
                 // - Not called concurrently (we hold a mutable reference here).
                 // - Per ReceiveBuffer contract, all the bytes must've been
@@ -290,7 +529,15 @@ impl ReceiveBuffer for CoreReceiveBuffer {
                 //   otherwise we'd be sending garbage to the application either
                 //   way.
                 unsafe { buffer.advance_write_index(count) };
-                self.maybe_update_capacity();
+                if count > 0 {
+                    shared.wake();
+                }
+                if let Some(size) = *pending_capacity {
+                    match Self::try_resize(shared, buffer, *ooo_high_water, size) {
+                        ResizeOutcome::Applied => *pending_capacity = None,
+                        ResizeOutcome::Deferred => {}
+                    }
+                }
             }
         }
     }
@@ -340,55 +587,112 @@ impl<I: IpExt> ReceiveTaskOps for ReceiveTaskArgs<I> {
     }
 }
 
+enum SocketWriteOutcome {
+    Empty { closed: bool, has_buffer: bool },
+    WaitWritable,
+    Wrote(usize),
+    Shutdown,
+}
+
+fn try_write_to_socket(reader: &ReceiveBufferReader, socket: &zx::Socket) -> SocketWriteOutcome {
+    let mut guard = reader.lock();
+    let closed = guard.closed;
+    let cons = match &mut guard.half {
+        TaskHalf::Active(cons) => cons,
+        TaskHalf::Unallocated | TaskHalf::Stopped => {
+            return SocketWriteOutcome::Empty { closed, has_buffer: false };
+        }
+    };
+    let (a, b) = cons.as_slices();
+    if a.is_empty() && b.is_empty() {
+        return SocketWriteOutcome::Empty { closed, has_buffer: true };
+    }
+    let a_written = match socket.write(a).map_err(SocketErrorAction::from) {
+        Err(SocketErrorAction::Wait) => return SocketWriteOutcome::WaitWritable,
+        Err(SocketErrorAction::Shutdown) => return SocketWriteOutcome::Shutdown,
+        Ok(written) => written,
+    };
+    let b_written = if a_written == a.len() && !b.is_empty() {
+        match socket.write(b).map_err(SocketErrorAction::from) {
+            Ok(written) => written,
+            Err(SocketErrorAction::Wait) => 0,
+            Err(SocketErrorAction::Shutdown) => return SocketWriteOutcome::Shutdown,
+        }
+    } else {
+        0
+    };
+    let total_written = a_written + b_written;
+    assert_eq!(ringbuf::traits::Consumer::skip(cons, total_written), total_written);
+    SocketWriteOutcome::Wrote(total_written)
+}
+
+/// Waits until `handle` becomes writable (or peer-closed) after a non-blocking
+/// write returns `SHOULD_WAIT`.
+async fn wait_writable(handle: &fasync::RWHandle<&zx::Socket>) {
+    let mut registered = false;
+    futures::future::poll_fn(|cx| {
+        if !registered {
+            registered = true;
+            futures::ready!(handle.need_writable(cx).map(|r| r.expect("waiting for writable")));
+        }
+        let _: fasync::WritableState =
+            futures::ready!(handle.poll_writable(cx).map(|r| r.expect("poll writable")));
+        Poll::Ready(())
+    })
+    .await
+}
+
 /// Shuttles bytes from the core buffers into a zircon socket.
 pub(super) async fn receive_task<O: ReceiveTaskOps>(
     socket: Arc<zx::Socket>,
     mut ops: O,
-    mut receiver: mpsc::UnboundedReceiver<ReceiveBufferReader>,
+    reader: ReceiveBufferReader,
 ) {
     let handle = fasync::RWHandle::new(&*socket);
     let timer = fasync::Timer::new(zx::MonotonicInstant::INFINITE);
     let mut timer = pin!(timer);
     let mut can_wait_for_idle = false;
-    while let Some(mut buffer) = receiver.next().await {
-        loop {
-            let (a, b) = buffer.as_mut_slices();
-            let avail = a.len() + b.len();
-            // If there is no data for us to write into the zx socket, wait for
-            // data to be written into the buffer by core as it receives
-            // segments.
-            if avail == 0 {
-                if buffer.is_closed() {
-                    // Curb a possible ring buffer race here. The producer side
-                    // can write some data and then close so we need to
-                    // double-check that the buffer is empty before dropping the
-                    // consumer side to avoid data loss.
-                    if buffer.is_empty() {
-                        break;
-                    } else {
-                        continue;
-                    }
-                }
 
-                let timer_fut = if can_wait_for_idle {
+    loop {
+        match try_write_to_socket(&reader, handle.get_ref()) {
+            SocketWriteOutcome::WaitWritable => {
+                wait_writable(&handle).await;
+            }
+            SocketWriteOutcome::Shutdown => {
+                // No more bytes can be written. Close the receive buffer, so
+                // our peer knows we can't read anymore. Then shutdown the task.
+                let _: Result<bool, NoConnection> = ops.shutdown_recv();
+                return;
+            }
+            SocketWriteOutcome::Wrote(total_written) => {
+                // We've seen data coming in from core, we can wait for idle again.
+                can_wait_for_idle = true;
+                if total_written > 0 {
+                    ops.on_receive_buffer_read();
+                }
+            }
+            SocketWriteOutcome::Empty { closed, has_buffer } => {
+                if closed {
+                    break;
+                }
+                let timer_fut = if can_wait_for_idle && has_buffer {
                     timer.as_mut().reset(fasync::MonotonicInstant::after(TCP_IDLE_BUFFER_TIMEOUT));
                     timer.as_mut().left_future()
                 } else {
                     futures::future::pending().right_future()
                 };
-                // Unblock either when we have some data in the buffer or we hit idle timeout.
-                let fut = futures::future::select(buffer.wait_occupied(1), timer_fut);
-                match fut.await {
-                    futures::future::Either::Left((res, _timer)) => {
-                        // We got more data in the buffer, or the producer closed.
-                        match res {
-                            Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
-                            Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
-                                unreachable!("requested {requested} exceeds capacity {capacity}");
-                            }
-                        }
-                    }
-                    futures::future::Either::Right(((), _wait_occupied)) => {
+                let wait_data = futures::future::poll_fn(|cx| {
+                    reader.poll_state(cx, |guard| {
+                        let has_data = match &guard.half {
+                            TaskHalf::Active(c) => !c.is_empty(),
+                            TaskHalf::Unallocated | TaskHalf::Stopped => false,
+                        };
+                        if guard.closed || has_data { Poll::Ready(()) } else { Poll::Pending }
+                    })
+                });
+                match futures::future::select(wait_data, timer_fut).await {
+                    futures::future::Either::Left(((), _timer)) => {}
+                    futures::future::Either::Right(((), _wait)) => {
                         // Timed out. Try to get rid of this buffer.
                         let _: Option<()> = ops.with_receive_buffer(|b| b.try_dealloc());
                         // Regardless of whether this actually deallocated the
@@ -397,80 +701,10 @@ pub(super) async fn receive_task<O: ReceiveTaskOps>(
                         can_wait_for_idle = false;
                     }
                 }
-                // Loop again, these are the exit conditions.
-                //
-                // 1. We got more data in the buffer, we'll proceed as normal.
-                // 2. The idle timer expired and we successfully deallocated the
-                //    buffer. The buffer is observed as closed early in the loop
-                //    and we move to waiting for a new buffer.
-                // 3. The idle timer expired, but we failed to deallocate the
-                //    buffer because more data came in. We can proceed as
-                //    normal, looping again to consume the new data.
-                continue;
-            }
-
-            // We've seen data coming in from core, we can wait for idle again.
-            can_wait_for_idle = true;
-            let a_written = if a.len() != 0 {
-                futures::future::poll_fn(|ctx| {
-                    loop {
-                        futures::ready!(
-                            handle.poll_writable(ctx).map(|r| r.expect("poll writable"))
-                        );
-                        let res = handle.get_ref().write(a).map_err(SocketErrorAction::from);
-                        match res {
-                            Err(SocketErrorAction::Wait) => {
-                                futures::ready!(
-                                    handle
-                                        .need_writable(ctx)
-                                        .map(|r| r.expect("waiting for writable"))
-                                )
-                            }
-                            Err(SocketErrorAction::Shutdown) => return Poll::Ready(None),
-                            Ok(written) => return Poll::Ready(Some(written)),
-                        }
-                    }
-                })
-                .await
-            } else {
-                Some(0)
-            };
-            let b_written = if a_written == Some(a.len()) && b.len() != 0 {
-                // If we wrote everything into the socket then attempt a
-                // non-waiting write from b.
-                match handle.get_ref().write(b).map_err(SocketErrorAction::from) {
-                    Ok(v) => Some(v),
-                    Err(SocketErrorAction::Wait) => Some(0),
-                    Err(SocketErrorAction::Shutdown) => None,
-                }
-            } else {
-                Some(0)
-            };
-
-            let total_written = match (a_written, b_written) {
-                (Some(a_written), Some(b_written)) => a_written + b_written,
-                _ => {
-                    // No more bytes can be written. Close the receive buffer, so our peer
-                    // knows we can't read anymore. Then shutdown the task.
-                    let _ = ops.shutdown_recv();
-                    return;
-                }
-            };
-
-            // Notify core that we've dequeued some bytes in case it wants to send an
-            // updated window.
-            if total_written > 0 {
-                // NB: `skip` is a weird name for this method, it calls drop for all
-                // the consumed bytes and then advances the read index.
-                assert_eq!(
-                    async_ringbuf::traits::Consumer::skip(&mut buffer, total_written),
-                    total_written
-                );
-
-                ops.on_receive_buffer_read();
             }
         }
     }
+
     // If core has dropped its sender it means we're not receiving data anymore.
     // Notify applications so they're aware of it only if core is still holding
     // on to the send buffer. If it's not, then the send task should also exit
@@ -1385,6 +1619,15 @@ mod test {
         }
 
         #[test]
+        fn rcv_buffer_resize_with_out_of_order((warm, ops, new_cap) in (
+            0..TEST_CAPACITY,
+            anybuffer::with_payload_ranges(),
+            1..(TEST_CAPACITY * 3),
+        )) {
+            prop_rcv_buffer_resize_with_out_of_order(warm, ops, new_cap)?
+        }
+
+        #[test]
         fn rcv_task_byte_shuttling(p in (1..=TEST_CAPACITY)){
             prop_rcv_task_byte_shuttling(p)?
         }
@@ -1429,31 +1672,62 @@ mod test {
     const TEST_PAYLOAD: [u8; TEST_CAPACITY] =
         [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
+    fn active_half<H>(half: &TaskHalf<H>) -> &H {
+        let TaskHalf::Active(h) = half else { panic!("expected active task half") };
+        h
+    }
+
+    fn active_half_mut<H>(half: &mut TaskHalf<H>) -> &mut H {
+        let TaskHalf::Active(h) = half else { panic!("expected active task half") };
+        h
+    }
+
+    fn reader_occupied_len(reader: &ReceiveBufferReader) -> usize {
+        match &reader.lock().half {
+            TaskHalf::Active(c) => c.occupied_len(),
+            TaskHalf::Unallocated | TaskHalf::Stopped => 0,
+        }
+    }
+
+    fn reader_capacity(reader: &ReceiveBufferReader) -> usize {
+        active_half(&reader.lock().half).capacity().get()
+    }
+
+    fn reader_clone_bytes(reader: &ReceiveBufferReader) -> Vec<u8> {
+        let guard = reader.lock();
+        clone_ringbuf(active_half(&guard.half))
+    }
+
+    fn reader_skip(reader: &ReceiveBufferReader, count: usize) -> usize {
+        let mut guard = reader.lock();
+        ringbuf::traits::Consumer::skip(active_half_mut(&mut guard.half), count)
+    }
+
     fn prop_rcv_buffer_ready_in_order(
         warm: usize,
         ops: impl IntoIterator<Item = Range<usize>>,
     ) -> Result<(), TestCaseError> {
         // Use half capacity to test partial writes.
         const CAPACITY: usize = TEST_CAPACITY / 2;
-        let (mut buffer, mut reader) = new_ready_receive_buffer(CAPACITY);
-        warm_receive_buffer(&mut buffer, &mut reader, warm);
+        let (mut buffer, reader) = new_ready_receive_buffer(CAPACITY);
+        warm_receive_buffer(&mut buffer, &reader, warm);
         prop_assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: CAPACITY });
 
         let len = ops.into_iter().try_fold(0, |offset, test_range| {
             let wr = buffer.write_at(0, &&TEST_PAYLOAD[test_range.clone()]);
             prop_assert_eq!(wr, test_range.end.min(CAPACITY) - offset);
 
-            prop_assert_eq!(reader.occupied_len(), offset);
+            prop_assert_eq!(reader_occupied_len(&reader), offset);
             prop_assert_eq!(buffer.limits(), BufferLimits { len: offset, capacity: CAPACITY });
 
             buffer.make_readable(wr, false);
             let end = wr + offset;
-            prop_assert_eq!(reader.occupied_len(), end);
-            prop_assert_eq!(clone_ringbuf(&reader), &TEST_PAYLOAD[0..end]);
+            prop_assert_eq!(reader_occupied_len(&reader), end);
+            prop_assert_eq!(reader_clone_bytes(&reader), &TEST_PAYLOAD[0..end]);
             prop_assert_eq!(buffer.limits(), BufferLimits { len: end, capacity: CAPACITY });
             Ok(end)
         })?;
-        prop_assert_eq!(async_ringbuf::traits::Consumer::skip(&mut reader, len), len);
+        prop_assert_eq!(reader_skip(&reader, len), len);
         prop_assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: CAPACITY });
 
         Ok(())
@@ -1463,8 +1737,8 @@ mod test {
         warm: usize,
         ops: impl IntoIterator<Item = Range<usize>>,
     ) -> Result<(), TestCaseError> {
-        let (mut buffer, mut reader) = new_ready_receive_buffer(TEST_CAPACITY);
-        warm_receive_buffer(&mut buffer, &mut reader, warm);
+        let (mut buffer, reader) = new_ready_receive_buffer(TEST_CAPACITY);
+        warm_receive_buffer(&mut buffer, &reader, warm);
         prop_assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: TEST_CAPACITY });
 
         let len = ops.into_iter().try_fold(0, |written, test_range| {
@@ -1479,10 +1753,72 @@ mod test {
         buffer.make_readable(len, false);
         prop_assert_eq!(buffer.limits(), BufferLimits { len, capacity: TEST_CAPACITY });
 
-        prop_assert_eq!(clone_ringbuf(&reader), &TEST_PAYLOAD[0..len]);
-        prop_assert_eq!(async_ringbuf::traits::Consumer::skip(&mut reader, len), len);
+        prop_assert_eq!(reader_clone_bytes(&reader), &TEST_PAYLOAD[0..len]);
+        prop_assert_eq!(reader_skip(&reader, len), len);
         prop_assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: TEST_CAPACITY });
 
+        Ok(())
+    }
+
+    fn prop_rcv_buffer_resize_with_out_of_order(
+        warm: usize,
+        [r0, r1, r2]: [Range<usize>; 3],
+        new_cap: usize,
+    ) -> Result<(), TestCaseError> {
+        let (mut buffer, reader) = new_ready_receive_buffer(TEST_CAPACITY);
+        warm_receive_buffer(&mut buffer, &reader, warm);
+
+        // Write a readable prefix so wrapped readable bytes exist alongside
+        // out-of-order bytes during the resize.
+        let wr0 = buffer.write_at(0, &&TEST_PAYLOAD[r0.clone()]);
+        prop_assert_eq!(wr0, r0.len());
+        buffer.make_readable(wr0, /* has_outstanding */ false);
+
+        // Write `r2` out of order past the `r1` gap.
+        let wr2 = buffer.write_at(r1.len(), &&TEST_PAYLOAD[r2.clone()]);
+        prop_assert_eq!(wr2, r2.len());
+
+        let ooo_high_water = if wr2 > 0 { r1.len() + wr2 } else { 0 };
+        let needed = wr0 + ooo_high_water;
+
+        buffer.request_capacity(new_cap);
+        prop_assert_eq!(buffer.target_capacity(), new_cap);
+        let deferred = new_cap < needed;
+        let current_cap = if deferred { TEST_CAPACITY } else { new_cap };
+        let expected_limits_cap = if deferred { new_cap.max(wr0) } else { new_cap };
+        prop_assert_eq!(buffer.limits(), BufferLimits { len: wr0, capacity: expected_limits_cap });
+        prop_assert_eq!(reader_capacity(&reader), current_cap);
+
+        // Fill the `r1` gap and mark both `r1` and `r2` readable. If `r2` was
+        // empty and `new_cap` shrunk immediately below `r0.len() + r1.len()`,
+        // `write_at` truncates `r1` to the remaining vacant space.
+        let expected_wr1 = r1.len().min(current_cap - wr0);
+        let wr1 = buffer.write_at(0, &&TEST_PAYLOAD[r1.clone()]);
+        prop_assert_eq!(wr1, expected_wr1);
+        let newly_readable = wr1 + wr2;
+        buffer.make_readable(newly_readable, /* has_outstanding */ false);
+
+        let total_len = wr0 + newly_readable;
+        let expected_limits_cap = if deferred { new_cap.max(total_len) } else { new_cap };
+        prop_assert_eq!(
+            buffer.limits(),
+            BufferLimits { len: total_len, capacity: expected_limits_cap }
+        );
+        prop_assert_eq!(reader_capacity(&reader), current_cap);
+        prop_assert_eq!(reader_clone_bytes(&reader), &TEST_PAYLOAD[0..total_len]);
+
+        if deferred {
+            let to_drain = total_len - new_cap;
+            prop_assert_eq!(reader_skip(&reader, to_drain), to_drain);
+            buffer.make_readable(0, /* has_outstanding */ false);
+            prop_assert_eq!(buffer.limits(), BufferLimits { len: new_cap, capacity: new_cap });
+            prop_assert_eq!(reader_capacity(&reader), new_cap);
+            prop_assert_eq!(reader_clone_bytes(&reader), &TEST_PAYLOAD[to_drain..total_len]);
+            prop_assert_eq!(reader_skip(&reader, new_cap), new_cap);
+        } else {
+            prop_assert_eq!(reader_skip(&reader, total_len), total_len);
+        }
+        prop_assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: new_cap });
         Ok(())
     }
 
@@ -1491,7 +1827,7 @@ mod test {
         // partial writes by the read task. The happy byte-shuttling case is
         // covered by integration tests.
         let mut executor = fasync::TestExecutor::new_with_fake_time();
-        let (mut buffer, chan) = new_receive_buffer_and_channel(TEST_CAPACITY);
+        let (mut buffer, reader) = new_receive_buffer_and_reader(TEST_CAPACITY);
         let (socket, task_socket) = zx::Socket::create_stream();
 
         let zx::SocketInfo { rx_buf_max, .. } = socket.info().unwrap();
@@ -1504,7 +1840,7 @@ mod test {
         let mut recvbuf = vec![0u8; total_msg.len()];
         prop_assert_eq!(task_socket.write(&total_msg[..socket_preamble]), Ok(socket_preamble));
 
-        let rcv_task = receive_task(Arc::new(task_socket), (), chan);
+        let rcv_task = receive_task(Arc::new(task_socket), (), reader);
         let mut rcv_task = pin!(rcv_task);
 
         prop_assert_eq!(executor.run_until_stalled(&mut rcv_task), Poll::Pending);
@@ -1751,7 +2087,7 @@ mod test {
 
     #[test]
     fn rcv_buffer_update_capacity() {
-        let (mut buffer, mut chan) = new_receive_buffer_and_channel(TEST_CAPACITY / 2);
+        let (mut buffer, reader) = new_receive_buffer_and_reader(TEST_CAPACITY / 2);
         assert_eq!(buffer.target_capacity(), TEST_CAPACITY / 2);
         // Requesting capacity in unallocated state takes effect immediately.
         assert_matches!(&buffer.inner, CoreReceiveBufferInner::Unallocated { .. });
@@ -1760,56 +2096,205 @@ mod test {
         assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: TEST_CAPACITY });
 
         force_receive_buffer_ready(&mut buffer);
-        let reader = chan.next().now_or_never().flatten().unwrap();
         assert_eq!(buffer.target_capacity(), TEST_CAPACITY);
+        assert_eq!(reader_capacity(&reader), TEST_CAPACITY);
 
         const CAP1: usize = 2;
         const CAP2: usize = 4;
         const CAP3: usize = 8;
 
-        // Attempt to update capacity on an empty buffer, should succeed
-        // immediately.
+        // Updating capacity on an empty buffer takes effect immediately.
         buffer.request_capacity(CAP1);
         assert_eq!(buffer.target_capacity(), CAP1);
-        assert!(reader.is_closed());
-        let reader = chan.next().now_or_never().flatten().unwrap();
-        assert_eq!(reader.capacity().get(), CAP1);
+        assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: CAP1 });
+        assert_eq!(reader_capacity(&reader), CAP1);
 
-        const PAYLOAD: &'static [u8] = &[1, 2];
+        // Growing while there are out-of-order bytes takes effect immediately
+        // and preserves the out-of-order bytes.
+        const PAYLOAD: &[u8] = &[1, 2];
         assert_eq!(buffer.write_at(0, &PAYLOAD), PAYLOAD.len());
         buffer.request_capacity(CAP2);
         assert_eq!(buffer.target_capacity(), CAP2);
-        assert!(!reader.is_closed());
+        assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: CAP2 });
+        assert_eq!(reader_capacity(&reader), CAP2);
 
-        assert_eq!(buffer.write_at(0, &()), 0);
         buffer.request_capacity(CAP3);
         assert_eq!(buffer.target_capacity(), CAP3);
-        assert!(!reader.is_closed());
+        assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: CAP3 });
+        assert_eq!(reader_capacity(&reader), CAP3);
 
         buffer.make_readable(1, /* has_outstanding */ true);
-        assert!(!reader.is_closed());
         buffer.make_readable(1, /* has_outstanding */ false);
+        assert_eq!(reader_clone_bytes(&reader), PAYLOAD);
 
-        assert!(reader.is_closed());
-        assert_eq!(clone_ringbuf(&reader), PAYLOAD);
-        let reader = chan.next().now_or_never().flatten().unwrap();
-        assert_eq!(reader.capacity().get(), CAP3);
-        assert!(!reader.is_closed());
+        // Shrinking below occupied bytes defers the resize until bytes drain
+        // and `make_readable` runs, while immediately capping `limits()` to
+        // `max(target, len)` and reporting the target capacity.
+        buffer.request_capacity(1);
+        assert_eq!(buffer.target_capacity(), 1);
+        assert_eq!(buffer.limits(), BufferLimits { len: PAYLOAD.len(), capacity: PAYLOAD.len() });
+        assert_eq!(reader_capacity(&reader), CAP3);
+        assert_eq!(reader_skip(&reader, 1), 1);
+        assert_eq!(buffer.limits(), BufferLimits { len: 1, capacity: 1 });
+        assert_eq!(reader_capacity(&reader), CAP3);
+        buffer.make_readable(0, /* has_outstanding */ false);
+        assert_eq!(buffer.limits(), BufferLimits { len: 1, capacity: 1 });
+        assert_eq!(reader_capacity(&reader), 1);
+        assert_eq!(reader_clone_bytes(&reader), &PAYLOAD[1..]);
 
-        // After dropping the buffer the channel should be closed no more
-        // surprise readers.
+        // `try_dealloc` preserves a pending shrink target once drained.
+        buffer.request_capacity(CAP1);
+        assert_eq!(buffer.write_at(0, &&PAYLOAD[..1]), 1);
+        buffer.make_readable(1, /* has_outstanding */ false);
+        buffer.request_capacity(1);
+        assert_eq!(reader_skip(&reader, 2), 2);
+        buffer.try_dealloc();
+        assert_matches!(&buffer.inner, CoreReceiveBufferInner::Unallocated { capacity: 1 });
+
+        // After dropping the buffer the shared state is marked closed.
         drop(buffer);
-        assert!(reader.is_closed());
-        assert!(chan.next().now_or_never().unwrap().is_none());
+        assert!(reader.lock().closed);
+    }
+
+    #[test]
+    fn rcv_task_resize_while_blocked_on_socket() {
+        let mut executor = fasync::TestExecutor::new();
+        const INITIAL_CAP: usize = 8;
+        const SHRUNK_CAP: usize = 4;
+        let (buffer, reader) = new_ready_receive_buffer(INITIAL_CAP);
+        let buffer = Rc::new(RefCell::new(buffer));
+        let (socket, task_socket) = zx::Socket::create_stream();
+
+        // Fill the zircon socket so `receive_task` stalls in `wait_writable`.
+        let zx::SocketInfo { rx_buf_max, .. } = socket.info().unwrap();
+        let fill = vec![0xAAu8; rx_buf_max];
+        assert_eq!(task_socket.write(&fill), Ok(rx_buf_max));
+
+        let rcv_task = receive_task(Arc::new(task_socket), Rc::clone(&buffer), reader);
+        let mut rcv_task = pin!(rcv_task);
+
+        let payload = &TEST_PAYLOAD[..INITIAL_CAP];
+        {
+            let mut buffer = buffer.borrow_mut();
+            assert_eq!(buffer.write_at(0, &payload), INITIAL_CAP);
+            buffer.make_readable(INITIAL_CAP, /* has_outstanding */ false);
+        }
+        assert_eq!(executor.run_until_stalled(&mut rcv_task), Poll::Pending);
+
+        // Defer a shrink, let `receive_task` drain half while staying blocked
+        // on the full socket, then trigger the resize while it waits.
+        buffer.borrow_mut().request_capacity(SHRUNK_CAP);
+        let mut read_buf = vec![0u8; SHRUNK_CAP];
+        assert_eq!(socket.read(&mut read_buf), Ok(SHRUNK_CAP));
+        assert_eq!(executor.run_until_stalled(&mut rcv_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().limits(),
+            BufferLimits { len: SHRUNK_CAP, capacity: SHRUNK_CAP }
+        );
+        assert_matches!(
+            &buffer.borrow().inner,
+            CoreReceiveBufferInner::Ready { buffer, pending_capacity: Some(SHRUNK_CAP), .. }
+                if buffer.capacity().get() == INITIAL_CAP
+        );
+
+        buffer.borrow_mut().make_readable(0, /* has_outstanding */ false);
+        assert_eq!(
+            buffer.borrow().limits(),
+            BufferLimits { len: SHRUNK_CAP, capacity: SHRUNK_CAP }
+        );
+        assert_matches!(
+            &buffer.borrow().inner,
+            CoreReceiveBufferInner::Ready { buffer, pending_capacity: None, .. }
+                if buffer.capacity().get() == SHRUNK_CAP
+        );
+
+        // Drain the zircon socket and verify `receive_task` picks up the
+        // resized ringbuffer and delivers all bytes in order.
+        let mut remainder = vec![0u8; rx_buf_max];
+        assert_eq!(socket.read(&mut remainder), Ok(rx_buf_max));
+        assert_eq!(executor.run_until_stalled(&mut rcv_task), Poll::Pending);
+        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: SHRUNK_CAP });
+
+        let mut tail = [0u8; SHRUNK_CAP];
+        assert_eq!(socket.read(&mut tail), Ok(SHRUNK_CAP));
+        assert_eq!(&remainder[rx_buf_max - SHRUNK_CAP..], &payload[..SHRUNK_CAP]);
+        assert_eq!(&tail[..], &payload[SHRUNK_CAP..]);
+    }
+
+    #[test]
+    fn rcv_buffer_pending_shrink_applied_when_make_readable_clears_ooo() {
+        const INITIAL_CAP: usize = 8;
+        const SHRUNK_CAP: usize = 4;
+        let (mut buffer, reader) = new_ready_receive_buffer(INITIAL_CAP);
+
+        // Write an in-order prefix and an out-of-order segment past `SHRUNK_CAP`.
+        let prefix = &TEST_PAYLOAD[..2];
+        let ooo = &TEST_PAYLOAD[4..6];
+        assert_eq!(buffer.write_at(0, &prefix), prefix.len());
+        assert_eq!(buffer.write_at(4, &ooo), ooo.len());
+
+        // Shrink is deferred while `ooo_high_water` (6) exceeds `SHRUNK_CAP`,
+        // while `limits()` already caps reported capacity to `SHRUNK_CAP`.
+        buffer.request_capacity(SHRUNK_CAP);
+        assert_eq!(buffer.target_capacity(), SHRUNK_CAP);
+        assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: SHRUNK_CAP });
+        assert_eq!(reader_capacity(&reader), INITIAL_CAP);
+
+        // Marking the prefix readable with `has_outstanding == false` clears
+        // `ooo_high_water`, so the pending shrink is applied immediately.
+        buffer.make_readable(prefix.len(), /* has_outstanding */ false);
+        assert_eq!(buffer.limits(), BufferLimits { len: prefix.len(), capacity: SHRUNK_CAP });
+        assert_eq!(reader_capacity(&reader), SHRUNK_CAP);
+        assert_eq!(reader_clone_bytes(&reader), prefix);
+    }
+
+    #[test]
+    fn rcv_buffer_cancel_pending_shrink() {
+        const INITIAL_CAP: usize = 8;
+        const SHRUNK_CAP: usize = 2;
+        let (mut buffer, reader) = new_ready_receive_buffer(INITIAL_CAP);
+
+        let payload = &TEST_PAYLOAD[..6];
+        assert_eq!(buffer.write_at(0, &payload), payload.len());
+        buffer.make_readable(payload.len(), /* has_outstanding */ false);
+
+        buffer.request_capacity(SHRUNK_CAP);
+        assert_eq!(buffer.target_capacity(), SHRUNK_CAP);
+        assert_eq!(buffer.limits(), BufferLimits { len: payload.len(), capacity: payload.len() });
+
+        // Requesting the current capacity cancels the pending shrink.
+        buffer.request_capacity(INITIAL_CAP);
+        assert_eq!(buffer.target_capacity(), INITIAL_CAP);
+        assert_eq!(buffer.limits(), BufferLimits { len: payload.len(), capacity: INITIAL_CAP });
+
+        // Draining below `SHRUNK_CAP` leaves capacity at `INITIAL_CAP`.
+        assert_eq!(reader_skip(&reader, payload.len()), payload.len());
+        buffer.make_readable(0, /* has_outstanding */ false);
+        assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: INITIAL_CAP });
+        assert_eq!(reader_capacity(&reader), INITIAL_CAP);
+    }
+
+    #[test]
+    fn rcv_buffer_write_at_transitions_unallocated_to_defunct_when_task_stopped() {
+        let (mut buffer, reader) = new_receive_buffer_and_reader(TEST_CAPACITY);
+        assert_matches!(&buffer.inner, CoreReceiveBufferInner::Unallocated { .. });
+
+        // Dropping the reader transitions the shared half to `TaskHalf::Stopped`.
+        drop(reader);
+
+        assert_eq!(buffer.write_at(0, &&TEST_PAYLOAD[..]), 0);
+        assert_matches!(&buffer.inner, CoreReceiveBufferInner::Defunct);
+        assert_eq!(buffer.limits(), BufferLimits { len: 0, capacity: 0 });
+        assert_eq!(buffer.target_capacity(), 0);
     }
 
     #[test]
     fn receive_task_discard_on_idle() {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
-        let (buffer, chan) = new_receive_buffer_and_channel(TEST_CAPACITY);
+        let (buffer, reader) = new_receive_buffer_and_reader(TEST_CAPACITY);
         let (socket, task_socket) = zx::Socket::create_stream();
         let buffer = Rc::new(RefCell::new(buffer));
-        let rcv_task = receive_task(Arc::new(task_socket), Rc::clone(&buffer), chan);
+        let rcv_task = receive_task(Arc::new(task_socket), Rc::clone(&buffer), reader);
         let mut rcv_task = pin!(rcv_task);
         assert_eq!(executor.run_until_stalled(&mut rcv_task), Poll::Pending);
         assert_matches!(&buffer.borrow().inner, CoreReceiveBufferInner::Unallocated { .. });
@@ -2070,17 +2555,31 @@ mod test {
         }
     }
 
-    fn clone_ringbuf<B: async_ringbuf::traits::Consumer<Item = u8>>(b: &B) -> Vec<u8> {
+    fn clone_ringbuf<B: ringbuf::traits::Consumer<Item = u8>>(b: &B) -> Vec<u8> {
         let (a, b) = b.as_slices();
         [a, b].concat()
     }
 
-    fn new_receive_buffer_and_channel(
-        capacity: usize,
-    ) -> (CoreReceiveBuffer, mpsc::UnboundedReceiver<ReceiveBufferReader>) {
-        let (snd, rcv) = mpsc::unbounded();
-        let b = CoreReceiveBuffer::new(snd, capacity, /* notifier */ None);
-        (b, rcv)
+    #[test]
+    fn unestablished_receive_core_handle_wakes_and_closes_task_on_drop() {
+        let mut executor = fasync::TestExecutor::new();
+        let (local, _peer) = zx::Socket::create_stream();
+        let socket = Arc::new(local);
+
+        let (rx_handle, rx_reader) = ReceiveBufferCoreHandle::new_pair();
+        let mut rx_task = pin!(receive_task(socket, (), rx_reader));
+        assert_eq!(executor.run_until_stalled(&mut rx_task), Poll::Pending);
+
+        // Dropping an unestablished handle (e.g. SynSent => Closed before
+        // `into_buffers`) must wake and terminate the receive task.
+        drop(rx_handle);
+        assert_eq!(executor.run_until_stalled(&mut rx_task), Poll::Ready(()));
+    }
+
+    fn new_receive_buffer_and_reader(capacity: usize) -> (CoreReceiveBuffer, ReceiveBufferReader) {
+        let (core_handle, reader) = ReceiveBufferCoreHandle::new_pair();
+        let b = CoreReceiveBuffer::new(core_handle, capacity, /* notifier */ None);
+        (b, reader)
     }
 
     fn force_receive_buffer_ready(buffer: &mut CoreReceiveBuffer) {
@@ -2092,21 +2591,20 @@ mod test {
     }
 
     fn new_ready_receive_buffer(capacity: usize) -> (CoreReceiveBuffer, ReceiveBufferReader) {
-        let (mut b, mut rcv) = new_receive_buffer_and_channel(capacity);
+        let (mut b, rd) = new_receive_buffer_and_reader(capacity);
         force_receive_buffer_ready(&mut b);
-        let rd = rcv.next().now_or_never().flatten().unwrap();
         (b, rd)
     }
 
     fn warm_receive_buffer(
         buffer: &mut CoreReceiveBuffer,
-        reader: &mut ReceiveBufferReader,
+        reader: &ReceiveBufferReader,
         warm: usize,
     ) {
         let CoreReceiveBuffer { inner, .. } = buffer;
-        let buffer = assert_matches!(inner, CoreReceiveBufferInner::Ready { buffer, .. } => buffer);
-        assert_eq!(buffer.push_iter(std::iter::repeat(0xAA).take(warm)), warm);
-        assert_eq!(async_ringbuf::traits::Consumer::skip(reader, warm), warm);
+        let prod = assert_matches!(inner, CoreReceiveBufferInner::Ready { buffer, .. } => buffer);
+        assert_eq!(prod.push_iter(std::iter::repeat(0xAA).take(warm)), warm);
+        assert_eq!(reader_skip(reader, warm), warm);
     }
 
     mod anybuffer {

@@ -14,10 +14,10 @@ NodePage::~NodePage() = default;
 
 void NodePage::FillNodeFooter(nid_t nid, nid_t ino, size_t ofs) {
   NodeFooter &raw_footer = node().footer;
-  raw_footer.nid = CpuToLe(nid);
-  raw_footer.ino = CpuToLe(ino);
-  raw_footer.flag = CpuToLe(
-      safemath::checked_cast<uint32_t>(ofs << static_cast<uint32_t>(BitShift::kOffsetBitShift)));
+  raw_footer.nid = nid;
+  raw_footer.ino = ino;
+  raw_footer.flag = safemath::checked_cast<uint32_t>(
+      ofs << static_cast<uint32_t>(std::to_underlying(BitShift::kOffsetBitShift)));
 }
 
 void NodePage::CopyNodeFooterFrom(NodePage &src) {
@@ -26,22 +26,22 @@ void NodePage::CopyNodeFooterFrom(NodePage &src) {
 
 void NodePage::FillNodeFooterBlkaddr(block_t blkaddr, uint64_t ver) {
   NodeFooter &raw_footer = node().footer;
-  raw_footer.cp_ver = CpuToLe(ver);
-  raw_footer.next_blkaddr = CpuToLe(blkaddr);
+  raw_footer.cp_ver = ver;
+  raw_footer.next_blkaddr = blkaddr;
 }
 
-nid_t NodePage::InoOfNode() const { return LeToCpu(node().footer.ino); }
+nid_t NodePage::InoOfNode() const { return node().footer.ino; }
 
-nid_t NodePage::NidOfNode() const { return LeToCpu(node().footer.nid); }
+nid_t NodePage::NidOfNode() const { return node().footer.nid; }
 
 uint32_t NodePage::OfsOfNode() const {
-  uint32_t flag = LeToCpu(node().footer.flag);
+  uint32_t flag = node().footer.flag;
   return flag >> static_cast<int>(BitShift::kOffsetBitShift);
 }
 
-uint64_t NodePage::CpverOfNode() const { return LeToCpu(node().footer.cp_ver); }
+uint64_t NodePage::CpverOfNode() const { return node().footer.cp_ver; }
 
-block_t NodePage::NextBlkaddrOfNode() const { return LeToCpu(node().footer.next_blkaddr); }
+block_t NodePage::NextBlkaddrOfNode() const { return node().footer.next_blkaddr; }
 
 // f2fs assigns the following node offsets described as (num).
 // N = kNidsPerBlock
@@ -75,35 +75,35 @@ bool NodePage::IsDnode() const {
 
 void NodePage::SetNid(size_t off, nid_t nid) {
   if (IsInode()) {
-    node().i.i_nid[off - kNodeDir1Block] = CpuToLe(nid);
+    node().i.i_nid[off - kNodeDir1Block] = nid;
   } else {
-    node().in.nid[off] = CpuToLe(nid);
+    node().in.nid[off] = nid;
   }
 }
 
 nid_t NodePage::GetNid(size_t off) const {
   if (IsInode()) {
-    return LeToCpu(node().i.i_nid[off - kNodeDir1Block]);
+    return node().i.i_nid[off - kNodeDir1Block];
   }
-  return LeToCpu(node().in.nid[off]);
+  return node().in.nid[off];
 }
 
 bool NodePage::IsColdNode() const {
-  uint32_t flag = LeToCpu(node().footer.flag);
+  uint32_t flag = node().footer.flag;
   uint32_t bit =
       safemath::CheckLsh(1U, static_cast<uint32_t>(BitShift::kColdBitShift)).ValueOrDie();
   return flag & bit;
 }
 
 bool NodePage::IsFsyncDnode() const {
-  uint32_t flag = LeToCpu(node().footer.flag);
+  uint32_t flag = node().footer.flag;
   uint32_t bit =
       safemath::CheckLsh(1U, static_cast<uint32_t>(BitShift::kFsyncBitShift)).ValueOrDie();
   return flag & bit;
 }
 
 bool NodePage::IsDentDnode() const {
-  uint32_t flag = LeToCpu(node().footer.flag);
+  uint32_t flag = node().footer.flag;
   uint32_t bit =
       safemath::CheckLsh(1U, static_cast<uint32_t>(BitShift::kDentBitShift)).ValueOrDie();
   return flag & bit;
@@ -111,7 +111,7 @@ bool NodePage::IsDentDnode() const {
 
 void NodePage::SetColdNode(const bool is_dir) {
   Node &raw_node = node();
-  uint32_t flag = LeToCpu(raw_node.footer.flag);
+  uint32_t flag = raw_node.footer.flag;
   uint32_t bit =
       safemath::CheckLsh(1U, static_cast<uint32_t>(BitShift::kColdBitShift)).ValueOrDie();
   if (is_dir) {
@@ -119,12 +119,12 @@ void NodePage::SetColdNode(const bool is_dir) {
   } else {
     flag |= bit;
   }
-  raw_node.footer.flag = CpuToLe(flag);
+  raw_node.footer.flag = flag;
 }
 
 void NodePage::SetFsyncMark(bool mark) {
   Node &raw_node = node();
-  uint32_t flag = LeToCpu(raw_node.footer.flag);
+  uint32_t flag = raw_node.footer.flag;
   uint32_t bit =
       safemath::CheckLsh(1U, static_cast<uint32_t>(BitShift::kFsyncBitShift)).ValueOrDie();
   if (mark) {
@@ -132,12 +132,12 @@ void NodePage::SetFsyncMark(bool mark) {
   } else {
     flag &= ~bit;
   }
-  raw_node.footer.flag = CpuToLe(flag);
+  raw_node.footer.flag = flag;
 }
 
 void NodePage::SetDentryMark(bool mark) {
   Node &raw_node = node();
-  uint32_t flag = LeToCpu(raw_node.footer.flag);
+  uint32_t flag = raw_node.footer.flag;
   uint32_t bit =
       safemath::CheckLsh(1U, static_cast<uint32_t>(BitShift::kDentBitShift)).ValueOrDie();
   if (mark) {
@@ -145,7 +145,7 @@ void NodePage::SetDentryMark(bool mark) {
   } else {
     flag &= ~bit;
   }
-  raw_node.footer.flag = CpuToLe(flag);
+  raw_node.footer.flag = flag;
 }
 
 size_t NodePage::StartBidxOfNode(size_t num_addrs) const {
@@ -185,7 +185,7 @@ bool NodePage::IsInode() const {
 // and reads the on-disk field only where no vnode exists. This method has no vnode to consult
 // -- recovery and GC reach it straight from a page -- so it bounds the start it reads rather
 // than trusting it.
-std::span<const block_t> NodePage::addrs_array() const {
+std::span<const Le32> NodePage::addrs_array() const {
   const Node &raw_node = node();
   if (!IsInode()) {
     return {raw_node.dn.addr, kAddrsPerBlock};
@@ -195,33 +195,33 @@ std::span<const block_t> NodePage::addrs_array() const {
   if (inode.i_inline & kExtraAttr) {
     // Read straight from the page, which recovery and GC reach without a vnode to reject a
     // corrupted layout first, so the start can name an entry the array does not have.
-    start = LeToCpu(inode.i_extra_isize) / sizeof(uint32_t);
+    start = inode.i_extra_isize / sizeof(uint32_t);
     if (start >= kAddrsPerInode) {
       return {};
     }
   }
-  return std::span<const block_t>(inode.i_addr, kAddrsPerInode).subspan(start);
+  return std::span<const Le32>(inode.i_addr, kAddrsPerInode).subspan(start);
 }
 
-std::span<block_t> NodePage::addrs_array() {
+std::span<Le32> NodePage::addrs_array() {
   // This overload is chosen only for a NodePage that is not const, so the array it names is
   // not const either and both overloads can share the one bounds calculation.
-  const std::span<const block_t> addrs = static_cast<const NodePage *>(this)->addrs_array();
-  return {const_cast<block_t *>(addrs.data()), addrs.size()};
+  const std::span<const Le32> addrs = static_cast<const NodePage *>(this)->addrs_array();
+  return {const_cast<Le32 *>(addrs.data()), addrs.size()};
 }
 
 block_t NodePage::GetBlockAddr(const size_t offset) const {
-  std::span<const block_t> addrs = addrs_array();
+  std::span<const Le32> addrs = addrs_array();
   if (offset >= addrs.size()) {
     FX_LOGS(WARNING) << "node " << NidOfNode() << " holds " << addrs.size()
                      << " block addresses, but offset " << offset << " was requested";
     return kNullAddr;
   }
-  return LeToCpu(addrs[offset]);
+  return addrs[offset];
 }
 
 void NodePage::SetDataBlkaddr(size_t ofs_in_node, block_t new_addr) {
-  std::span<block_t> addrs = addrs_array();
+  std::span<Le32> addrs = addrs_array();
   if (ofs_in_node >= addrs.size()) {
     // The array bounds come from the image, so this is a corrupted node rather than a caller
     // that got its arithmetic wrong. Drop the update instead of writing outside the block.
@@ -233,7 +233,7 @@ void NodePage::SetDataBlkaddr(size_t ofs_in_node, block_t new_addr) {
 
   // A newly reserved block may only take the place of a hole, and any other address may only
   // replace one that is already there. Violating that is a caller bug, not a corrupted image.
-  const block_t old_addr = LeToCpu(addrs[ofs_in_node]);
+  const block_t old_addr = addrs[ofs_in_node];
   const bool replaces_hole_iff_new = (new_addr == kNewAddr) == (old_addr == kNullAddr);
   if (!replaces_hole_iff_new) {
     FX_LOGS(WARNING) << "node " << NidOfNode() << " records " << new_addr << " at " << ofs_in_node
@@ -241,7 +241,7 @@ void NodePage::SetDataBlkaddr(size_t ofs_in_node, block_t new_addr) {
     ZX_DEBUG_ASSERT(replaces_hole_iff_new);
   }
 
-  addrs[ofs_in_node] = CpuToLe(new_addr);
+  addrs[ofs_in_node] = new_addr;
 }
 
 }  // namespace f2fs

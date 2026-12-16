@@ -65,6 +65,75 @@
         </tr>
 </table>
 
+### RecursiveNode  {#RecursiveNode data-text="RecursiveNode"}
+*Defined in [test.nullable/nullable.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/nullable.test.fidl;l=62)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="RecursiveNode.value">
+            <td><code>value</code></td>
+            <td>
+                <code>int32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="RecursiveNode.next">
+            <td><code>next</code></td>
+            <td>
+                <code><a class='link' href='#RecursiveNode'>RecursiveNode</a>?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### StructWithNullableBoundedString  {#StructWithNullableBoundedString data-text="StructWithNullableBoundedString"}
+*Defined in [test.nullable/nullable.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/nullable.test.fidl;l=51)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="StructWithNullableBoundedString.bounded">
+            <td><code>bounded</code></td>
+            <td>
+                <code>string:16?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="StructWithNullableBoundedString.max_bounded">
+            <td><code>max_bounded</code></td>
+            <td>
+                <code>string?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### StructWithNullableBoundedVector  {#StructWithNullableBoundedVector data-text="StructWithNullableBoundedVector"}
+*Defined in [test.nullable/nullable.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/nullable.test.fidl;l=56)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="StructWithNullableBoundedVector.bounded">
+            <td><code>bounded</code></td>
+            <td>
+                <code>vector&lt;int32&gt;:16?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="StructWithNullableBoundedVector.max_bounded">
+            <td><code>max_bounded</code></td>
+            <td>
+                <code>vector&lt;int32&gt;?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
 ### StructWithNullableHandle [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#StructWithNullableHandle data-text="StructWithNullableHandle"}
 *Defined in [test.nullable/nullable.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/nullable.test.fidl;l=13)*
 
@@ -174,6 +243,28 @@
 
 
 ## **UNIONS**
+
+### RecursiveUnion [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#RecursiveUnion data-text="RecursiveUnion"}
+*Defined in [test.nullable/nullable.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/nullable.test.fidl;l=68)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="RecursiveUnion.value">
+<td><h3 id="RecursiveUnion.value" class="add-link hide-from-toc">1</h3></td>
+            <td><code>value</code></td>
+            <td>
+                <code>int32</code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="RecursiveUnion.children">
+<td><h3 id="RecursiveUnion.children" class="add-link hide-from-toc">2</h3></td>
+            <td><code>children</code></td>
+            <td>
+                <code>vector&lt;<a class='link' href='#RecursiveUnion'>RecursiveUnion</a>?&gt;</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
 
 ### SimpleUnion [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#SimpleUnion data-text="SimpleUnion"}
 *Defined in [test.nullable/nullable.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/nullable.test.fidl;l=42)*

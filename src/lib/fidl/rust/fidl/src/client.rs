@@ -5,10 +5,14 @@
 //! An implementation of a client for a fidl interface.
 
 use crate::Error;
+#[cfg(target_os = "fuchsia")]
+use crate::encoding::DefaultFuchsiaResourceDialect;
+#[cfg(not(target_os = "fuchsia"))]
+use crate::encoding::NoHandleResourceDialect as DefaultFuchsiaResourceDialect;
 use crate::encoding::{
-    Decode, Decoder, DefaultFuchsiaResourceDialect, DynamicFlags, Encode, Encoder, EpitaphBody,
-    MessageBufFor, ProxyChannelBox, ProxyChannelFor, ResourceDialect, TransactionHeader,
-    TransactionMessage, TransactionMessageType, TypeMarker, decode_transaction_header,
+    Decode, Decoder, DynamicFlags, Encode, Encoder, EpitaphBody, MessageBufFor, ProxyChannelBox,
+    ProxyChannelFor, ResourceDialect, TransactionHeader, TransactionMessage,
+    TransactionMessageType, TypeMarker, decode_transaction_header,
 };
 use fuchsia_sync::Mutex;
 use futures::future::{self, FusedFuture, Future, FutureExt, Map, MaybeDone};

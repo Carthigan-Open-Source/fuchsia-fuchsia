@@ -9,7 +9,9 @@ use fidl_fuchsia_hardware_light::{
     LightServiceMarker, Rgb,
 };
 use fidl_fuchsia_io as fio;
-use fidl_fuchsia_settings::{LightGroup, LightMarker, LightProxy, LightValue};
+use fidl_fuchsia_settings::{
+    LightGroup, LightMarker, LightProxy, LightValue, LightWatcherMarker, LightWatcherProxy,
+};
 use fidl_fuchsia_ui_policy::{
     DeviceListenerRegistryMarker, DeviceListenerRegistryRequest,
     DeviceListenerRegistryRequestStream, MediaButtonsListenerProxy,
@@ -94,7 +96,7 @@ impl LightRealm {
             builder,
             settings: &setui_service,
             has_config_data: true,
-            capabilities: vec![LightMarker::PROTOCOL_NAME],
+            capabilities: vec![LightMarker::PROTOCOL_NAME, LightWatcherMarker::PROTOCOL_NAME],
         };
         // Add basic Settings service realm information.
         utils::create_realm_basic(&info).await?;
@@ -106,15 +108,21 @@ impl LightRealm {
         return instance.root.connect_to_protocol_at_exposed_dir().expect("connecting to Light");
     }
 
+    pub fn connect_to_light_watcher_marker(instance: &RealmInstance) -> LightWatcherProxy {
+        instance.root.connect_to_protocol_at_exposed_dir().expect("connecting to LightWatcher")
+    }
+
     async fn input_device_registry_service(
         handles: LocalComponentHandles,
         listener_sender: Sender<MediaButtonsListenerProxy>,
     ) -> Result<(), Error> {
+        let listeners = Arc::new(Mutex::new(Vec::new()));
         let mut fs = ServiceFs::new();
         let _ = fs.dir("svc").add_fidl_service(
             move |mut stream: DeviceListenerRegistryRequestStream| {
                 fasync::Task::spawn({
                     let mut listener_sender = listener_sender.clone();
+                    let listeners = Arc::clone(&listeners);
                     async move {
                         while let Ok(Some(request)) = stream.try_next().await {
                             match request {
@@ -123,9 +131,13 @@ impl LightRealm {
                                     responder,
                                 } => {
                                     let proxy = listener.into_proxy();
-                                    listener_sender.try_send(proxy).expect("test should listen");
+                                    // Retain the listener proxy for the mock component's lifetime
+                                    // so callers that drop the received proxy do not close the
+                                    // channel.
+                                    listeners.lock().await.push(proxy.clone());
+                                    let _ = listener_sender.try_send(proxy);
                                     // Acknowledge the registration.
-                                    responder.send().expect("failed to ack RegisterListener call");
+                                    let _ = responder.send();
                                 }
                                 _ => {
                                     panic!("Unsupported request {request:?}")

@@ -121,7 +121,11 @@ func TestApplyStabilityExoneration(t *testing.T) {
 								Format:                 "GoogleTest",
 								Status:                 runtests.TestExonerated,
 								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
-								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+								Tags: []build.TestTag{
+									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "structured"},
+								},
 							},
 							{SuiteName: "SuiteA", CaseName: "Case2", Format: "GoogleTest", Status: runtests.TestSuccess},
 						},
@@ -172,6 +176,8 @@ func TestApplyStabilityExoneration(t *testing.T) {
 								Tags: []build.TestTag{
 									{Key: exonerationFailureRateTagKey, Value: "true"},
 									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
 								},
 							},
 							{SuiteName: "SuiteB", CaseName: "RealRegression", Format: "GoogleTest", Status: runtests.TestFailure},
@@ -221,7 +227,11 @@ func TestApplyStabilityExoneration(t *testing.T) {
 								Format:                 "GoogleTest",
 								Status:                 runtests.TestExonerated,
 								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
-								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+								Tags: []build.TestTag{
+									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
+								},
 							},
 							{SuiteName: "SuiteC", CaseName: "NeverRan", Format: "GoogleTest", Status: runtests.TestPrecluded},
 						},
@@ -293,6 +303,8 @@ func TestApplyStabilityExoneration(t *testing.T) {
 					Tags: []build.TestTag{
 						{Key: exonerationDryRunTagKey, Value: "true"},
 						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
 					},
 				},
 				{
@@ -318,6 +330,8 @@ func TestApplyStabilityExoneration(t *testing.T) {
 								Tags: []build.TestTag{
 									{Key: exonerationDryRunTagKey, Value: "true"},
 									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "structured"},
 								},
 							},
 						},
@@ -339,6 +353,8 @@ func TestApplyStabilityExoneration(t *testing.T) {
 								Tags: []build.TestTag{
 									{Key: exonerationDryRunTagKey, Value: "true"},
 									{Key: exonerationFailureRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
 								},
 							},
 							{
@@ -390,7 +406,11 @@ func TestApplyStabilityExoneration(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 				{Name: "host_x64/real_regression", Status: runtests.TestFailure},
 			},
@@ -415,6 +435,8 @@ func TestApplyStabilityExoneration(t *testing.T) {
 					Tags: []build.TestTag{
 						{Key: exonerationDryRunTagKey, Value: "true"},
 						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
 					},
 				},
 				{
@@ -423,6 +445,8 @@ func TestApplyStabilityExoneration(t *testing.T) {
 					Tags: []build.TestTag{
 						{Key: exonerationDryRunTagKey, Value: "true"},
 						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
 					},
 				},
 			},
@@ -639,7 +663,11 @@ func TestApplyStabilityExoneration(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 				{Name: "host_x64/exonerated_then_fail", Status: runtests.TestExonerated},
 				{
@@ -648,7 +676,11 @@ func TestApplyStabilityExoneration(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -784,6 +816,14 @@ func TestLoadExonerationConfigAndDefaultRdbRPC(t *testing.T) {
 	}
 	if _, err := LoadExonerationConfig(noHostPath); err == nil {
 		t.Errorf("expected error for missing luci_analysis_host, got nil")
+	}
+
+	noProjectPath := filepath.Join(cfgDir, "no_project.json")
+	if err := os.WriteFile(noProjectPath, []byte(`{"luci_analysis_host":"analysis.api.luci.app"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile no_project: %v", err)
+	}
+	if _, err := LoadExonerationConfig(noProjectPath); err == nil {
+		t.Errorf("expected error for missing project, got nil")
 	}
 
 	// Exercise defaultRunRdbRPC via a fake rdb script on PATH.
@@ -1170,7 +1210,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -1213,6 +1257,8 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					Tags: []build.TestTag{
 						{Key: exonerationFailureRateTagKey, Value: "true"},
 						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
 					},
 				},
 			},
@@ -1306,7 +1352,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "structured"},
+					},
 				},
 			},
 		},
@@ -1340,7 +1390,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFailureRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -1413,7 +1467,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -1456,6 +1514,8 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					Tags: []build.TestTag{
 						{Key: exonerationFailureRateTagKey, Value: "true"},
 						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "mixed"},
 					},
 				},
 			},
@@ -1518,7 +1578,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -1554,7 +1618,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "true"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -1621,7 +1689,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 								Format:                 "GoogleTest",
 								Status:                 runtests.TestExonerated,
 								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
-								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+								Tags: []build.TestTag{
+									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
+								},
 							},
 						},
 					},
@@ -1661,7 +1733,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 								Format:                 "GoogleTest",
 								Status:                 runtests.TestExonerated,
 								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
-								Tags:                   []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+								Tags: []build.TestTag{
+									{Key: exonerationFailureRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
+								},
 							},
 						},
 					},
@@ -1719,7 +1795,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 								Format:                 "Mobly",
 								Status:                 runtests.TestExonerated,
 								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
-								Tags:                   []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+								Tags: []build.TestTag{
+									{Key: exonerationFailureRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
+								},
 							},
 						},
 					},
@@ -1779,7 +1859,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 								Format:                 "Mobly",
 								Status:                 runtests.TestExonerated,
 								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
-								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+								Tags: []build.TestTag{
+									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "legacy"},
+								},
 							},
 						},
 					},
@@ -1870,7 +1954,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "structured"},
+					},
 				},
 			},
 		},
@@ -1906,7 +1994,11 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 					TestResult: runtests.TestResult{
 						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					},
-					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+					Tags: []build.TestTag{
+						{Key: exonerationFlakeRateTagKey, Value: "true"},
+						{Key: exonerationCIEvidenceTagKey, Value: "false"},
+						{Key: exonerationIDSourceTagKey, Value: "legacy"},
+					},
 				},
 			},
 		},
@@ -2078,6 +2170,572 @@ func TestDualIDFreshnessTransition(t *testing.T) {
 			newer, older, olderPos := orderByFreshness(oc.structuredTV, oc.legacyTV)
 			if newer != oc.wantNewer || older != oc.wantOlder || olderPos != oc.wantOlderPos {
 				t.Errorf("orderByFreshness = (%v, %v, %d), want (%v, %v, %d)", newer, older, olderPos, oc.wantNewer, oc.wantOlder, oc.wantOlderPos)
+			}
+		})
+	}
+}
+
+func TestMultiRunSameTargetMasking(t *testing.T) {
+	targetName := "host_x64/multi_run_mobly"
+	moblySample := &runtests.TestDetails{
+		Name: targetName,
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{
+				{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly"},
+				{SuiteName: "MoblySuite", CaseName: "other_flaky_case", Format: "Mobly"},
+			},
+		},
+	}
+	scheme := resultdb.DetermineScheme(moblySample)
+	subTarget := resultdb.DetermineSubInvocationTarget(moblySample)
+	flakyID := structuredCaseTestID(subTarget, scheme, moblySample, &moblySample.Cases[0])
+	otherFlakyID := structuredCaseTestID(subTarget, scheme, moblySample, &moblySample.Cases[1])
+
+	caselessTarget := "fuchsia-pkg://fuchsia.com/multi#meta/caseless.cm"
+	caselessID := structuredDetailTestID(&runtests.TestDetails{Name: caselessTarget})
+
+	tests := []struct {
+		name         string
+		dryRun       bool
+		inputTests   []runtests.TestDetails
+		respVariants []*analysispb.TestVariantStabilityAnalysis
+		wantTests    []runtests.TestDetails
+	}{
+		{
+			name: "blocks exoneration when earlier run has unexonerated case",
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "real_bug", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: flakyID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "real_bug", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "blocks earlier exonerated run when later run is unexonerated caseless failure",
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: flakyID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+				},
+			},
+		},
+		{
+			name: "exonerates all failing runs when every run qualifies",
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "other_flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: flakyID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+				{TestId: otherFlakyID, FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: suiteExonerationExplanation,
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "MoblySuite",
+								CaseName:               "flaky_case",
+								Format:                 "Mobly",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+								Tags: []build.TestTag{
+									{Key: exonerationFailureRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "structured"},
+								},
+							},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: suiteExonerationExplanation,
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "MoblySuite",
+								CaseName:               "other_flaky_case",
+								Format:                 "Mobly",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+								Tags: []build.TestTag{
+									{Key: exonerationFlakeRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "structured"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "dry-run blocks suite and case tags when sibling run is unexonerated",
+			dryRun: true,
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "real_bug", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: flakyID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName: "MoblySuite",
+								CaseName:  "flaky_case",
+								Format:    "Mobly",
+								Status:    runtests.TestFailure,
+								Tags:      []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+							},
+						},
+					},
+					Tags: []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+				},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName: "MoblySuite",
+								CaseName:  "real_bug",
+								Format:    "Mobly",
+								Status:    runtests.TestFailure,
+								Tags:      []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+							},
+						},
+					},
+					Tags: []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+				},
+			},
+		},
+		{
+			name:   "dry-run blocks caseless detail when paired with unexonerated sibling",
+			dryRun: true,
+			inputTests: []runtests.TestDetails{
+				{Name: caselessTarget, Status: runtests.TestFailure},
+				{
+					Name:   caselessTarget,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "S", CaseName: "real_bug", Format: "GoogleTest", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: caselessID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   caselessTarget,
+					Status: runtests.TestFailure,
+					Tags:   []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+				},
+				{
+					Name:   caselessTarget,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName: "S",
+								CaseName:  "real_bug",
+								Format:    "GoogleTest",
+								Status:    runtests.TestFailure,
+								Tags:      []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+							},
+						},
+					},
+					Tags: []build.TestTag{{Key: exonerationDryRunTagKey, Value: "false"}},
+				},
+			},
+		},
+		{
+			name: "passing sibling run excludes target via shouldExcludeTarget",
+			inputTests: []runtests.TestDetails{
+				{Name: targetName, Status: runtests.TestSuccess},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: flakyID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{Name: targetName, Status: runtests.TestSuccess},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "skipped sibling run does not block single failing run",
+			inputTests: []runtests.TestDetails{
+				{Name: targetName, Status: runtests.TestSkipped},
+				{
+					Name:   targetName,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "MoblySuite", CaseName: "flaky_case", Format: "Mobly", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: flakyID, FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantTests: []runtests.TestDetails{
+				{Name: targetName, Status: runtests.TestSkipped},
+				{
+					Name:   targetName,
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: suiteExonerationExplanation,
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "MoblySuite",
+								CaseName:               "flaky_case",
+								Format:                 "Mobly",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+								Tags: []build.TestTag{
+									{Key: exonerationFailureRateTagKey, Value: "true"},
+									{Key: exonerationCIEvidenceTagKey, Value: "false"},
+									{Key: exonerationIDSourceTagKey, Value: "structured"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseTestExonerationConfig(tc.dryRun, func(_ context.Context, _ string, _ []byte) ([]byte, error) {
+				return protojson.Marshal(&analysispb.QueryTestVariantStabilityResponse{
+					TestVariants: tc.respVariants,
+				})
+			})
+			summary := &runtests.TestSummary{Tests: tc.inputTests}
+			if err := ApplyStabilityExoneration(context.Background(), cfg, &TestingOutputs{TestSummary: summary}); err != nil {
+				t.Fatalf("ApplyStabilityExoneration failed: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantTests, summary.Tests); diff != "" {
+				t.Errorf("summary.Tests mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestExonerationTelemetryTags(t *testing.T) {
+	detail := &runtests.TestDetails{Name: "fuchsia-pkg://fuchsia.com/telemetry_pkg#meta/test.cm"}
+	structID := structuredDetailTestID(detail)
+	legacyID := detail.Name
+	cl := &analysispb.Changelist{Host: "fuchsia-review.googlesource.com", Change: 12345, Patchset: 1}
+
+	tests := []struct {
+		name         string
+		dryRun       bool
+		respVariants []*analysispb.TestVariantStabilityAnalysis
+		wantStatus   runtests.TestStatus
+		wantTags     []build.TestTag
+	}{
+		{
+			name: "CI unexpected failure verdict sets ci_evidence true",
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: structID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet: true,
+						RecentVerdicts: []*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict{
+							{Position: 293000, UnexpectedRuns: 1, TotalRuns: 1},
+						},
+					},
+				},
+			},
+			wantStatus: runtests.TestExonerated,
+			wantTags: []build.TestTag{
+				{Key: exonerationFailureRateTagKey, Value: "true"},
+				{Key: exonerationCIEvidenceTagKey, Value: "true"},
+				{Key: exonerationIDSourceTagKey, Value: "structured"},
+			},
+		},
+		{
+			name: "CI passing verdict with CL unexpected verdict sets ci_evidence false",
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: structID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet: true,
+						RecentVerdicts: []*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict{
+							{Position: 293000, UnexpectedRuns: 0, TotalRuns: 1},
+							{Position: 293001, UnexpectedRuns: 1, TotalRuns: 1, Changelists: []*analysispb.Changelist{cl}},
+						},
+					},
+				},
+			},
+			wantStatus: runtests.TestExonerated,
+			wantTags: []build.TestTag{
+				{Key: exonerationFailureRateTagKey, Value: "true"},
+				{Key: exonerationCIEvidenceTagKey, Value: "false"},
+				{Key: exonerationIDSourceTagKey, Value: "structured"},
+			},
+		},
+		{
+			name: "CL-only flake examples set ci_evidence false",
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: legacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 100,
+						FlakeExamples: []*analysispb.TestVariantStabilityAnalysis_FlakeRate_VerdictExample{
+							{Position: 293000, Changelists: []*analysispb.Changelist{cl}},
+						},
+					},
+				},
+			},
+			wantStatus: runtests.TestExonerated,
+			wantTags: []build.TestTag{
+				{Key: exonerationFlakeRateTagKey, Value: "true"},
+				{Key: exonerationCIEvidenceTagKey, Value: "false"},
+				{Key: exonerationIDSourceTagKey, Value: "legacy"},
+			},
+		},
+		{
+			name: "CI flake example plus CL failure sets ci_evidence true and mixed source",
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: structID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet: true,
+						RecentVerdicts: []*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict{
+							{Position: 293100, UnexpectedRuns: 1, TotalRuns: 1, Changelists: []*analysispb.Changelist{cl}},
+						},
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         false,
+						EndPosition:   293100,
+						TotalVerdicts: 3,
+					},
+				},
+				{
+					TestId: legacyID,
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 500,
+						FlakeExamples: []*analysispb.TestVariantStabilityAnalysis_FlakeRate_VerdictExample{
+							{Position: 293000},
+						},
+					},
+				},
+			},
+			wantStatus: runtests.TestExonerated,
+			wantTags: []build.TestTag{
+				{Key: exonerationFailureRateTagKey, Value: "true"},
+				{Key: exonerationFlakeRateTagKey, Value: "true"},
+				{Key: exonerationCIEvidenceTagKey, Value: "true"},
+				{Key: exonerationIDSourceTagKey, Value: "mixed"},
+			},
+		},
+		{
+			name: "CI failure in unmet FailureRate sets ci_evidence true when FlakeRate is met",
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: structID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet: false,
+						RecentVerdicts: []*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict{
+							{Position: 293000, UnexpectedRuns: 1, TotalRuns: 1},
+						},
+					},
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{
+						IsMet:         true,
+						EndPosition:   293000,
+						TotalVerdicts: 100,
+						FlakeExamples: []*analysispb.TestVariantStabilityAnalysis_FlakeRate_VerdictExample{
+							{Position: 293000, Changelists: []*analysispb.Changelist{cl}},
+						},
+					},
+				},
+			},
+			wantStatus: runtests.TestExonerated,
+			wantTags: []build.TestTag{
+				{Key: exonerationFlakeRateTagKey, Value: "true"},
+				{Key: exonerationCIEvidenceTagKey, Value: "true"},
+				{Key: exonerationIDSourceTagKey, Value: "structured"},
+			},
+		},
+		{
+			name:   "dry-run records ci_evidence and id_source alongside dry_run true",
+			dryRun: true,
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId: structID,
+					FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{
+						IsMet: true,
+						RecentVerdicts: []*analysispb.TestVariantStabilityAnalysis_FailureRate_RecentVerdict{
+							{Position: 293000, UnexpectedRuns: 1, TotalRuns: 1},
+						},
+					},
+				},
+			},
+			wantStatus: runtests.TestFailure,
+			wantTags: []build.TestTag{
+				{Key: exonerationDryRunTagKey, Value: "true"},
+				{Key: exonerationFailureRateTagKey, Value: "true"},
+				{Key: exonerationCIEvidenceTagKey, Value: "true"},
+				{Key: exonerationIDSourceTagKey, Value: "structured"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseTestExonerationConfig(tc.dryRun, func(_ context.Context, _ string, _ []byte) ([]byte, error) {
+				return protojson.Marshal(&analysispb.QueryTestVariantStabilityResponse{
+					TestVariants: tc.respVariants,
+				})
+			})
+			summary := &runtests.TestSummary{
+				Tests: []runtests.TestDetails{{Name: detail.Name, Status: runtests.TestFailure}},
+			}
+			if err := ApplyStabilityExoneration(context.Background(), cfg, &TestingOutputs{TestSummary: summary}); err != nil {
+				t.Fatalf("ApplyStabilityExoneration failed: %v", err)
+			}
+			if len(summary.Tests) != 1 {
+				t.Fatalf("len(summary.Tests) = %d, want 1", len(summary.Tests))
+			}
+			got := summary.Tests[0]
+			if got.Status != tc.wantStatus {
+				t.Errorf("Status = %v, want %v", got.Status, tc.wantStatus)
+			}
+			if diff := cmp.Diff(tc.wantTags, got.Tags); diff != "" {
+				t.Errorf("Tags mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

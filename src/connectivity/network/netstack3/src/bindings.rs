@@ -410,6 +410,7 @@ pub(crate) struct GlobalConfig {
     pub(crate) max_rolling_capture_buffer_size: u32,
     pub(crate) tcp_gro_enabled: bool,
     pub(crate) tcp_gso_enabled: bool,
+    pub(crate) udp_gro_enabled: bool,
 }
 
 impl Default for GlobalConfig {
@@ -421,6 +422,7 @@ impl Default for GlobalConfig {
             max_rolling_capture_buffer_size: 16777216,
             tcp_gro_enabled: false,
             tcp_gso_enabled: false,
+            udp_gro_enabled: false,
         }
     }
 }

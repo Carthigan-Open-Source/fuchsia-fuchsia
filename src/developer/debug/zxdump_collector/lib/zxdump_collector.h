@@ -75,6 +75,20 @@ uint64_t GetStackPointer(const zx_restricted_state_t& state);
 // the unrelocated ELF file on disk.
 bool IsRelroMapping(const zx_info_maps_t& mapping);
 
+// Summary of one ELF PT_LOAD program header used to check whether a mapping is a loaded ELF image.
+struct ElfLoadSegment {
+  uint64_t vaddr = 0;
+  uint64_t memsz = 0;
+  bool execute = false;
+};
+
+// Returns whether every non-empty PT_LOAD segment in |load_segments| is covered by a mapping in
+// |mappings| (ZX_INFO_MAPS_TYPE_MAPPING entries sorted by base) at its expected virtual address,
+// and whether executable segments are mapped with ZX_VM_PERM_EXECUTE. This filters out ELF files
+// mapped purely as non-executable data (such as read-only file mmaps).
+bool HasMatchingLoadMappings(std::span<const zx_info_maps_t> mappings, uint64_t elf_base,
+                             std::span<const ElfLoadSegment> load_segments, uint64_t page_size);
+
 // Returns whether a core holds the bytes of a writable (or RELRO) mapping.
 // - Sanitizer shadow VMOs ("asan-shadow", "hwasan-shadow") are left out.
 // - A kSharedChild leaves out its shared address space (via IsSharedChildMapping).

@@ -132,6 +132,9 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
     completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetConfigurationDescriptorResponse{
         {.descriptor = std::move(desc)}}));
   }
+  void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override;
+  void GetStringDescriptor(GetStringDescriptorRequest& request,
+                           GetStringDescriptorCompleter::Sync& completer) override;
   void GetConfiguration(GetConfigurationCompleter::Sync& completer) override {
     completer.Reply({{.configuration = UsbGetConfiguration()}});
   }
@@ -223,6 +226,11 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
     }
     completer.Reply(fit::ok());
   }
+  void GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) override {
+    completer.Reply({{.frame = UsbGetCurrentFrame()}});
+  }
+  void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
+                          GetMaxTransferSizeCompleter::Sync& completer) override;
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
 

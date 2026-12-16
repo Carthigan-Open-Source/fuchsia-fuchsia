@@ -63,6 +63,58 @@ class Int32Wrapper:
 
 
 @dataclass
+class RecursiveNode:
+    value: int
+    next_: typing.Optional[RecursiveNode]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "RecursiveNode"
+    __fidl_raw_type__ = "test.nullable/RecursiveNode"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_int32(self.value, _offset + 0)
+        encoder.write_optional_struct(
+            self.next_, _offset + 8, RecursiveNode._encode, 16
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        value = decoder.read_int32(_offset + 0)
+        next_ = decoder.read_optional_struct(
+            _offset + 8, RecursiveNode._decode, 16
+        )
+        return cls(
+            value=value,
+            next_=next_,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "value": None,  # type: ignore[arg-type,unused-ignore]
+                "next_": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
 class SimpleProtocolAddRequest:
     a: int
     b: int
@@ -149,6 +201,116 @@ class SimpleProtocolAddResponse:
         return cls(
             **{
                 "sum_": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class StructWithNullableBoundedString:
+    bounded: typing.Optional[str]
+    max_bounded: typing.Optional[str]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "StructWithNullableBoundedString"
+    __fidl_raw_type__ = "test.nullable/StructWithNullableBoundedString"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 32)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 32)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_string(self.bounded, _offset + 0)
+        encoder.write_string(self.max_bounded, _offset + 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        bounded = decoder.read_string(_offset + 0, nullable=True)
+        max_bounded = decoder.read_string(_offset + 16, nullable=True)
+        return cls(
+            bounded=bounded,
+            max_bounded=max_bounded,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "bounded": None,  # type: ignore[arg-type,unused-ignore]
+                "max_bounded": None,  # type: ignore[arg-type,unused-ignore]
+            }
+        )
+
+
+@dataclass
+class StructWithNullableBoundedVector:
+    bounded: typing.Optional[typing.Sequence[int]]
+    max_bounded: typing.Optional[typing.Sequence[int]]
+
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "StructWithNullableBoundedVector"
+    __fidl_raw_type__ = "test.nullable/StructWithNullableBoundedVector"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 32)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 32)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        encoder.write_vector(
+            self.bounded,
+            _offset + 0,
+            lambda val, enc, off: enc.write_int32(val, off),
+            4,
+        )
+        encoder.write_vector(
+            self.max_bounded,
+            _offset + 16,
+            lambda val, enc, off: enc.write_int32(val, off),
+            4,
+        )
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        bounded = decoder.read_vector(
+            _offset + 0, lambda dec, off: dec.read_int32(off), 4, nullable=True
+        )
+        max_bounded = decoder.read_vector(
+            _offset + 16, lambda dec, off: dec.read_int32(off), 4, nullable=True
+        )
+        return cls(
+            bounded=bounded,
+            max_bounded=max_bounded,
+        )
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(
+            **{
+                "bounded": None,  # type: ignore[arg-type,unused-ignore]
+                "max_bounded": None,  # type: ignore[arg-type,unused-ignore]
             }
         )
 
@@ -470,6 +632,155 @@ class StructWithNullableVector:
                 "val": None,  # type: ignore[arg-type,unused-ignore]
             }
         )
+
+
+class RecursiveUnion:
+    _value: typing.Optional[int]
+    _children: typing.Optional[typing.Sequence[typing.Optional[RecursiveUnion]]]
+
+    __fidl_kind__ = "union"
+    __fidl_type__ = "RecursiveUnion"
+    __fidl_raw_type__ = "test.nullable/RecursiveUnion"
+    _is_result = False
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, type(self)):
+            return False
+        if self.value != other.value:
+            return False
+        if self.children != other.children:
+            return False
+        return True
+
+    def __repr__(self) -> str:
+        """Returns the union repr in the format <'foo.bar.baz/FooUnion' object({value})>
+
+        If {value} is not set, will write None."""
+        variant = ""
+        if self.value:
+            variant = f"value={self.value!r}"
+        if self.children:
+            variant = f"children={self.children!r}"
+        return f"<'{self.__fidl_type__}' object({variant})>"
+
+    def __init__(
+        self,
+        value: typing.Optional[int] = _UNDEFINED,
+        children: typing.Optional[
+            typing.Sequence[typing.Optional[RecursiveUnion]]
+        ] = _UNDEFINED,
+        _empty: typing.Optional[tuple[()]] = None,
+    ):
+        object.__init__(self)
+        if _empty is not None:
+            return
+
+        number_of_variants = 0
+        variants = []
+
+        if value is not _UNDEFINED:
+            if value is not None:
+                self._value = value
+                variants.append("value")
+                number_of_variants += 1
+        if children is not _UNDEFINED:
+            if children is not None:
+                self._children = children
+                variants.append("children")
+                number_of_variants += 1
+        if number_of_variants != 1:
+            raise TypeError(
+                f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
+            )
+
+    @property
+    def value(self) -> int | None:
+        return getattr(self, "_value", None)
+
+    @property
+    def children(
+        self,
+    ) -> typing.Sequence[typing.Optional[RecursiveUnion]] | None:
+        return getattr(self, "_children", None)
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        if hasattr(self, "_value"):
+            encoder.write_uint64(1, _offset)
+            encoder.write_envelope(
+                getattr(self, "_value"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_int32(val, off),
+                4,
+                True,
+            )
+            return
+        if hasattr(self, "_children"):
+            encoder.write_uint64(2, _offset)
+            encoder.write_envelope(
+                getattr(self, "_children"),
+                _offset + 8,
+                lambda val, enc, off: enc.write_vector(
+                    val,
+                    off,
+                    lambda val, enc, off: RecursiveUnion._encode(val, enc, off)
+                    if val is not None
+                    else enc.write_inline(off, b"\x00" * 16),
+                    16,
+                ),
+                16,
+                False,
+            )
+            return
+        encoder.write_inline(_offset, b"\x00" * 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        ordinal = decoder.read_uint64(_offset)
+        if ordinal == 0:
+            return cls(_empty=())
+        if ordinal == 1:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_int32(off),
+                4,
+            )
+            return cls(value=val)
+        if ordinal == 2:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: dec.read_vector(
+                    off,
+                    lambda dec, off: None
+                    if dec.read_uint64(off) == 0
+                    else RecursiveUnion._decode(dec, off),
+                    16,
+                    nullable=False,
+                ),
+                16,
+            )
+            return cls(children=val)
+
+        # Skip unknown envelope
+        decoder.skip_envelope(_offset + 8)
+        raise ValueError(f"Unknown union ordinal {ordinal}")
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(_empty=())
 
 
 class SimpleUnion:

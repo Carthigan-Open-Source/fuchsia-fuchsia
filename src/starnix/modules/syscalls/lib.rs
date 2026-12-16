@@ -7,4 +7,7 @@
 pub mod misc;
 pub mod mm;
 pub mod reboot;
+pub mod sched;
 pub mod signals;
+pub mod task;
+pub mod time;

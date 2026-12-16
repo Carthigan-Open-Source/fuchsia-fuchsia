@@ -14,12 +14,12 @@
 #![recursion_limit = "256"]
 
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
-use starnix_core::device::power_stats::PowerStatsProvider;
 use starnix_core::device::service_watcher::ServiceBindingScope;
 use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
 use starnix_logging::log_warn;
+use starnix_power_stats::PowerStatsProvider;
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;

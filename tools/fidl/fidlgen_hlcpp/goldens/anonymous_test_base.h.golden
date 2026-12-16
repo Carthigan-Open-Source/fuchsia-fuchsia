@@ -16,6 +16,9 @@ class SomeProtocol_TestBase : public ::test::anonymous::SomeProtocol {
   void SomeMethod(::test::anonymous::UnionMember union_member, ::test::anonymous::TableMember table_member, SomeMethodCallback callback) override {
     NotImplemented_("SomeMethod");
   }
+  void DeeplyNested(::test::anonymous::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) override {
+    NotImplemented_("DeeplyNested");
+  }
 };
 }  // namespace testing
 }  // namespace anonymous

@@ -31,7 +31,7 @@ impl FixedCid {
     }
 }
 
-/// Fixed CIDs as specified in Core Spec v6.0, Vol 3, Part A, Table 2.[1, 2, 3]
+/// Fixed CIDs as specified in Core Spec v6.0, Vol 3, Part A, Tables 2.1, 2.2, and 2.3
 impl FixedCid {
     /// CID for the LE Attribute Protocol channel
     pub const ATTRIBUTE_PROTOCOL: Self = Self(Cid::new(0x0004).expect("Fixed value is non-zero"));

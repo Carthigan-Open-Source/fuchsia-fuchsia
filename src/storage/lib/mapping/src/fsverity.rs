@@ -87,8 +87,8 @@ pub fn decode_fsverity_metadata(
 /// Asynchronously reads, optionally decrypts, and validates a file's fsverity metadata from
 /// `metadata_extents` (`AttributeId::FSVERITY_MERKLE`), invoking `callback` with the resulting
 /// [`Transform::Fsverity`] once the Merkle tree has been verified against its root digest, or
-/// `Err(zx::Status)` (`IO` on storage read errors, `IO_DATA_INTEGRITY` on invalid/corrupted
-/// metadata).
+/// `Err(zx::Status)` (`CANCELED` on cancellation, `IO` on storage read errors, `IO_DATA_INTEGRITY`
+/// on invalid/corrupted metadata).
 pub fn read_fsverity_metadata(
     service: &(impl BlockService + ?Sized),
     metadata_extents: &Extents,
@@ -146,11 +146,14 @@ fn read_fsverity_metadata_boxed(
         let mut buffer = match res {
             Ok(buffer) => buffer,
             Err(error) => {
-                if !is_cancelled(&error) {
+                let status = if is_cancelled(&error) {
+                    zx::Status::CANCELED
+                } else {
                     log::error!(error:?; "Failed to read fsverity metadata blocks");
-                }
+                    zx::Status::IO
+                };
                 if let Some(cb) = callback.take() {
-                    cb(Err(zx::Status::IO));
+                    cb(Err(status));
                 }
                 return ControlFlow::Break(());
             }
@@ -828,5 +831,52 @@ mod tests {
         send_fsverity_mappings_command(&files, 121, 4096, &data_extents, &oversized_meta, None)
             .unwrap();
         assert_eq!(files.failed_status(121), Some(zx::Status::IO_DATA_INTEGRITY));
+    }
+
+    #[fuchsia::test]
+    fn test_read_fsverity_metadata_canceled_aborts_loading() {
+        struct CancelingBlockService(FakeBlockService);
+
+        impl BlockService for CancelingBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                self.0.allocate_buffer(max_len)
+            }
+
+            fn read_blocks(
+                &self,
+                _device_offset: u64,
+                _dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                on_complete(Err(zx::Status::CANCELED.into()));
+                Ok(())
+            }
+        }
+
+        let service = Arc::new(CancelingBlockService(FakeBlockService::new(vec![0u8; 8192])));
+        let files = Arc::new(Files::new(
+            service.clone(),
+            TestDeliveryHandler(|_k, r| TestVecBuffer::new_with_range(r).0),
+            zx::Port::create(),
+        ));
+        let data_extents = Extents::try_new([Extent::new(0..4096, Some(0))], 0).unwrap();
+        let meta_extents = Extents::try_new([Extent::new(0..4096, Some(BLOCK_SIZE))], 0).unwrap();
+
+        // Direct `read_fsverity_metadata` reports `Err(CANCELED)` without logging an error.
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_fsverity_metadata(service.as_ref(), &meta_extents, 4096, None, move |res| {
+            let _ = tx.send(res);
+        });
+        assert_eq!(
+            rx.recv().expect("callback should be invoked").err(),
+            Some(zx::Status::CANCELED)
+        );
+
+        // `process_mapping_command` aborts loading cleanly (no `Failed(IO)` state recorded).
+        send_fsverity_mappings_command(&files, 122, 4096, &data_extents, &meta_extents, None)
+            .unwrap();
+        assert!(!files.is_loading(122));
+        assert_eq!(files.failed_status(122), None);
+        assert!(files.get_file(122).is_none());
     }
 }

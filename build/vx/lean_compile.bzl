@@ -40,18 +40,14 @@ _RESERVED_STRIPPED_MODULE_ROOTS = (
 )
 
 LeanInfo = provider(
-    doc = "Transitive Lean 4 compilation outputs, module roles, and direct `.olean`.",
+    doc = "Transitive Lean 4 compilation outputs, module roles, direct `.olean`, and emitted `.c` source.",
     fields = {
         "role": "Trust role of this library: `trusted`, `spec`, `proof`, or `test`.",
         "oleans": "Depset of direct and transitive Lean output files.",
         "olean_roots": "Depset of directory paths (strings) to add to `LEAN_PATH`.",
         "module_roles": "Depset of `(module_name, role, olean_short_path)` triples for this target and its transitive deps.",
         "direct_olean": "Primary `.olean` `File` emitted by this target (for strict direct-import checks).",
-        "src": "Source `.lean` `File` of this target (used by `lean_binary` C-codegen aspect).",
-        "stage_rel": "Path of `src` relative to `lean -R` staging root.",
-        "dep_oleans": "Depset of transitive dependency `.olean` files (excluding this target).",
-        "dep_olean_roots": "Depset of `LEAN_PATH` root strings for transitive dependencies.",
-        "warnings_as_errors": "Whether `-DwarningAsError=true` was enabled on this target.",
+        "c_src": "Generated C source `File` emitted alongside `.olean` via `lean -c` (compiled to `.o` on demand by `lean_binary`).",
     },
 )
 
@@ -334,8 +330,8 @@ def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
       module_roles: Sequence of `(module_name, role, olean_short_path)` triples
         to audit. Fails if two distinct `.olean` outputs claim the same
         `module_name`.
-      allowed_axioms: Sequence of permitted kernel axiom names (`sorryAx` is
-        always rejected).
+      allowed_axioms: Sequence of permitted kernel axiom names (`sorryAx` and
+        `lcProof` are always rejected).
 
     Returns:
       A `(cli_args, err)` pair where `err` is `None` on success (or an error
@@ -348,8 +344,8 @@ def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
     cli_args = []
     for ax in allowed_axioms:
         _validate_lean_ident(label_str, "axiom", ax)
-        if ax == "sorryAx":
-            return None, "{}: `sorryAx` can never be added to `allowed_axioms`.".format(label_str)
+        if ax in ("sorryAx", "lcProof"):
+            return None, "{}: `{}` can never be added to `allowed_axioms`.".format(label_str, ax)
         cli_args.append("--allow-axiom=" + ax)
 
     seen = {}

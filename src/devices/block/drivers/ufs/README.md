@@ -86,6 +86,7 @@ deadlock without extra dispatcher threads.
 | `src/power.rs` | `PowerControl`, `PowerGuard`, and `PowerState` transitions. |
 | `src/power_stats.rs` | `fuchsia.hardware.power.stats` residency server. |
 | `src/power_worker.rs` | Serialized `PowerWorker` for runtime idle and suspend/resume. |
+| `src/inline_crypto.rs` | UFSHCI inline encryption keyslot management. |
 | `src/quirks.rs` | Host controller and device UniPro timing quirks. |
 | `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, I/O stats). |
 | `src/transfer_request_processor.rs` | 32-slot UTP engine, BTI pin, and ISR. |
@@ -194,9 +195,9 @@ controller:
   bandwidth dropped after the runtime sleep delay (unless deferred for
   WriteBooster flush or urgent background operations). Incoming IO wakes the
   device on demand.
-* `SystemSleep`: System-suspend fallback where the device enters sleep, the
-  link hibernates, and interconnect bandwidth votes drop to zero while parking
-  client IO.
+* `SystemSleep`: System-suspend fallback when the PHY does not support
+  power-down, where the device enters sleep, the link hibernates, and
+  interconnect bandwidth votes drop to zero while parking client IO.
 * `PowerDown`: Deep system suspend where the device enters power-down, the link
   hibernates, and the controller is disabled, parking client IO.
 
@@ -207,7 +208,8 @@ device churn.
 
 Because `PowerDown` clears volatile controller state, waking resets and
 re-enables the controller, re-initializes the PHY, UniPro link, and pre-pinned
-transfer ring, and clears logical unit attention before reopening client IO.
+transfer ring, clears logical unit attention, and restores active inline
+encryption keyslots before reopening client IO.
 
 If a suspend step fails, the driver does not undo earlier steps. It keeps client
 IO parked and resets the hardware on the next demand wake. If that reset fails,

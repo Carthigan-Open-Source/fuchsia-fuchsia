@@ -1899,12 +1899,9 @@ mod tests {
                 let devtmpfs_root =
                     crate::fs::devtmpfs::DevTmpFs::from_kernel(kernel).root().clone();
                 let has_colliding_dev_for = |expected_devt| {
-                    devtmpfs_root.get_children(|children| {
-                        children
-                            .get("colliding_dev".into())
-                            .and_then(|weak| weak.upgrade())
-                            .is_some_and(|child| child.node.info().rdev == expected_devt)
-                    })
+                    devtmpfs_root
+                        .lookup_cached_child("colliding_dev".into())
+                        .is_some_and(|child| child.node.info().rdev == expected_devt)
                 };
                 assert!(has_colliding_dev_for(dev1_devt));
 
@@ -1927,9 +1924,7 @@ mod tests {
                 assert!(has_colliding_dev_for(dev1_devt));
 
                 registry.remove_device(&current_task, dev1);
-                assert!(devtmpfs_root.get_children(|children| {
-                    children.get("colliding_dev".into()).and_then(|weak| weak.upgrade()).is_none()
-                }));
+                assert!(devtmpfs_root.lookup_cached_child("colliding_dev".into()).is_none());
             },
             KernelFeatures { devtmpfs: true, ..Default::default() },
         )

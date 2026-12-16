@@ -280,6 +280,40 @@ func TestRun(t *testing.T) {
 		}
 	})
 
+	t.Run("should respect custom CleanupGracePeriod", func(t *testing.T) {
+		if runtime.GOOS == "darwin" {
+			t.Skip("Skipping on Mac because setting pgid doesn't work")
+		}
+		customGrace := 5 * time.Second
+		script := writeScript(t, "#!/bin/bash\ntrap '' TERM\necho ready\nwhile true; do sleep 1; done\n")
+
+		stdoutReader, stdout := io.Pipe()
+		defer stdoutReader.Close()
+		defer stdout.Close()
+		fakeClock := clock.NewFakeClock()
+		ctx := clock.NewContext(ctx, fakeClock)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			buf := make([]byte, 16)
+			if _, err := stdoutReader.Read(buf); err != nil || !bytes.Contains(buf, []byte("ready")) {
+				t.Errorf("Failed to read `ready` from stdout: %v, got: %q", err, string(buf))
+				return
+			}
+			cancel()
+			<-fakeClock.AfterCalledChan()
+			// Advancing by customGrace (less than default 10s cleanupGracePeriod)
+			// must be enough to trigger SIGKILL.
+			fakeClock.Advance(customGrace)
+		}()
+
+		r := Runner{CleanupGracePeriod: customGrace}
+		err := r.Run(ctx, []string{script}, RunOptions{Stdout: stdout, Setpgid: true})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Expected Run() to return context.Canceled, got: %v", err)
+		}
+	})
+
 	t.Run("should kill orphaned child processes when command exits with Setpgid", func(t *testing.T) {
 		if runtime.GOOS == "darwin" {
 			t.Skip("Skipping on Mac because setting pgid doesn't work")

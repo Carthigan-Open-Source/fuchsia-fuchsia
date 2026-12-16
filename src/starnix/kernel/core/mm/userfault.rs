@@ -8,6 +8,7 @@ use range_map::RangeMap;
 use starnix_logging::track_stub;
 use starnix_sync::{LockDepMutex, UserFaultInner};
 use starnix_uapi::errors::Errno;
+use starnix_uapi::range_ext::RangeExt as _;
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     UFFD_FEATURE_EVENT_FORK, UFFD_FEATURE_EVENT_REMAP, UFFD_FEATURE_EVENT_REMOVE,
@@ -50,6 +51,27 @@ impl UserFault {
         !self.state.lock().userfault_pages.remove(range).is_empty()
     }
 
+    /// Resets any populated pages already registered with this `UserFault` inside `range` back to
+    /// unpopulated (`false`), without registering addresses outside this `UserFault`'s ownership.
+    pub fn reset_pages(&self, range: Range<UserAddress>) {
+        let mut state = self.state.lock();
+        let to_reset: Vec<Range<UserAddress>> = state
+            .userfault_pages
+            .range(range.clone())
+            .filter_map(|(entry_range, is_populated)| {
+                if *is_populated {
+                    let overlap = entry_range.intersect(&range);
+                    (!overlap.is_empty()).then_some(overlap)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for subrange in to_reset {
+            let _ = state.userfault_pages.insert(subrange, false);
+        }
+    }
+
     pub fn get_registered_pages_overlapping_range(
         &self,
         range: Range<UserAddress>,
@@ -64,24 +86,46 @@ impl UserFault {
     /// Returns whether every address in `range` is registered with this `UserFault` (regardless of
     /// whether individual pages are currently populated).
     pub fn covers_range(&self, range: &Range<UserAddress>) -> bool {
-        let state = self.state.lock();
-        let mut cursor = range.start;
-        for (entry_range, _) in state.userfault_pages.range(range.clone()) {
-            if entry_range.start > cursor {
-                return false;
-            }
-            cursor = cursor.max(entry_range.end);
-            if cursor >= range.end {
-                return true;
-            }
-        }
-        cursor >= range.end
+        self.state.lock().covers_range(range)
     }
 
-    pub fn get_first_populated_page_after(&self, addr: UserAddress) -> Option<UserAddress> {
-        self.state.lock().userfault_pages.get(addr).map(|(affected_range, is_populated)| {
-            if *is_populated { addr } else { affected_range.end }
-        })
+    /// Validates full-range ownership and populated state under `self.state`, invokes
+    /// `populate_and_expose` with the leading unpopulated byte count, and marks those pages
+    /// populated before releasing `self.state`.
+    pub fn populate_range<F>(
+        &self,
+        range: Range<UserAddress>,
+        populate_and_expose: F,
+    ) -> Result<usize, Errno>
+    where
+        F: FnOnce(usize) -> Result<(), Errno>,
+    {
+        if range.is_empty() {
+            return error!(EINVAL);
+        }
+        let mut state = self.state.lock();
+        // Cross-uffd operations are not supported yet; check the entire range before mutating
+        // backing memory or VMAR protections.
+        if !state.covers_range(&range) {
+            std::mem::drop(state);
+            track_stub!(TODO("https://fxbug.dev/391599171"), "operations across different uffds");
+            return error!(ENOTSUP);
+        }
+
+        // Determine how many pages in the requested range are already populated.
+        let first_populated =
+            state.get_first_populated_page_after(range.start).ok_or_else(|| errno!(ENOENT))?;
+        // If the very first page is already populated, uffd operations should just return EEXIST.
+        if first_populated == range.start {
+            return error!(EEXIST);
+        }
+        // Otherwise populate pages up to the first already-populated page.
+        let trimmed_end = std::cmp::min(first_populated, range.end);
+        let effective_length = trimmed_end - range.start;
+
+        populate_and_expose(effective_length)?;
+        let _ = state.userfault_pages.insert(range.start..trimmed_end, true);
+        Ok(effective_length)
     }
 
     pub fn is_initialized(self: &Arc<Self>) -> bool {
@@ -182,6 +226,28 @@ impl UserFault {
 impl UserFaultState {
     pub fn new() -> Self {
         Self { features: None, userfault_pages: RangeMap::default() }
+    }
+
+    fn covers_range(&self, range: &Range<UserAddress>) -> bool {
+        let mut cursor = range.start;
+        for (entry_range, _) in self.userfault_pages.range(range.clone()) {
+            if entry_range.start > cursor {
+                return false;
+            }
+            cursor = cursor.max(entry_range.end);
+            if cursor >= range.end {
+                return true;
+            }
+        }
+        cursor >= range.end
+    }
+
+    fn get_first_populated_page_after(&self, addr: UserAddress) -> Option<UserAddress> {
+        self.userfault_pages.get(addr).map(
+            |(affected_range, is_populated)| {
+                if *is_populated { addr } else { affected_range.end }
+            },
+        )
     }
 }
 

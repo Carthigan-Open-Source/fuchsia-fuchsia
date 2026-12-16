@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/components:expect_includes.bzl",
     "expect_includes",
@@ -12,9 +13,20 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -59,4 +71,59 @@ fx_component(
     testonly = True,
     compiled_manifest = ":platform_component_manifest",
     deps = [":platform_driver_test_realm_packaged_bin"],
+)
+
+# GN defines group("platform") above the bazel2gn sentinel bundling
+# `:client_includes` with `:platform_component`, `//sdk/lib/driver_test_realm:static`,
+# and `//src/devices/bus/drivers/platform`. In Bazel, packages embed those
+# components explicitly via `driver_test_realm_deps.bzl`, so this alias forwards
+# `:client_includes`.
+# @bazel2gn:skip
+alias(
+    name = "platform",
+    testonly = True,
+    actual = ":client_includes",
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether test should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    aspect_hints = [
+        ":platform",
+        "//sdk/lib/driver_test_realm:client_includes",
+    ],
+    gn_output_name = "platform_driver_test_realm_test",
+    # Uses Fuchsia-only device-watcher and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/device-watcher/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_unittest_component(
+    name = "platform_driver_test_realm_test_component",
+    binary = ":test",
+    component_name = "platform_driver_test_realm_test",
+)
+
+# Needs reviewer attention (bazel2gn skip): uses DriverTestRealm component/resource lists.
+# @bazel2gn:skip
+fx_package(
+    name = "platform_driver_test_realm_test.package",
+    package_name = "platform_driver_test_realm_test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":platform_component",
+        "//src/devices/bus/drivers/platform",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":platform_driver_test_realm_test_component"],
+)
+
+fx_test(
+    name = "platform_driver_test_realm_test",
+    package = ":platform_driver_test_realm_test.package",
 )

@@ -4,12 +4,7 @@
 
 load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = [
-        "//visibility:public",
-    ],
-)
+package(default_applicable_licenses = ["//:license"])
 
 # The 'canary' flavor of WebEngine, taken directly from the CIPD prebuilt.
 # See //manifests/third_party/chromium/chromium.
@@ -24,4 +19,5 @@ prebuilt_package(
 alias(
     name = "web_engine",
     actual = ":web_engine_canary",
+    visibility = ["//products/core:__pkg__"],
 )

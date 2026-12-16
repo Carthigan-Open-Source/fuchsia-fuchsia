@@ -92,7 +92,7 @@ func (c *MasterConfig) AddAllowlistEntry(projectPath, licenseName, bug, descript
 
 	category := c.CategoryForLicense(licenseName)
 	if category == "Uncategorized" {
-		return "", fmt.Errorf("unknown or unapproved license name %q. If this is a brand new license, it must first be reviewed by the OSRB and manually categorized under allowed_licenses/ first", licenseName)
+		return "", fmt.Errorf("unknown or unapproved license name %q: STOP and obtain OSRB approval before adding this license (https://issuetracker.google.com/issues/new?component=1477857&template=1911599). Do NOT manually create an allowed_licenses/ directory or substitute a feature/bringup bug; only after OSRB approves may the initial entry be placed under allowed_licenses/<Category>/%s/ with the approved OSRB bug ID", licenseName, licenseName)
 	}
 
 	configDir := filepath.Join(c.ConfigRootFor(relPath), "allowed_licenses", category, licenseName)

@@ -32,7 +32,7 @@ group("tests") {
   visibility = [
     ":*",
     "//:*",
-    "//src/connectivity/nfc:*",
+    "//src/connectivity:*",
   ]
   deps = [ "//sdk/fidl/fuchsia.hardware.nfc:fuchsia.hardware.nfc_cpp" ]
 }

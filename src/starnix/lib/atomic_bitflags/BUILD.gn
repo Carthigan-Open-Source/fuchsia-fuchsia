@@ -42,6 +42,7 @@ rustc_library("atomic_bitflags") {
     ":*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/lib:*",
+    "//src/starnix/lib/starnix_sync:*",
     "//src/starnix/lib/starnix_uapi:*",
   ]
   deps = [ "//third_party/rust_crates:bitflags" ]

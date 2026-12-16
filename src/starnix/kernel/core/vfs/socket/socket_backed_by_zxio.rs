@@ -32,7 +32,7 @@ use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     AF_PACKET, BPF_MAXINSNS, FIONREAD, MSG_DONTWAIT, MSG_WAITALL, SO_ATTACH_BPF, SO_ATTACH_FILTER,
     SO_BINDTODEVICE, SO_BINDTOIFINDEX, SO_COOKIE, c_int, errno, errno_from_zxio_code, error,
-    from_status_like_fdio, sock_filter, uapi, ucred, uid_t,
+    from_status_like_fdio, sock_filter, uapi, ucred,
 };
 use static_assertions::const_assert_eq;
 use std::mem::size_of;
@@ -120,9 +120,6 @@ pub struct ZxioBackedSocket {
 
     // Token resolver for this socket.
     token_resolver: Arc<SocketTokenResolver>,
-
-    // UID of the process that created socket.
-    uid: uid_t,
 }
 
 impl ZxioBackedSocket {
@@ -198,7 +195,7 @@ impl ZxioBackedSocket {
             .kernel()
             .socket_tokens_store
             .get_token_resolver(current_task.kernel(), uid);
-        ZxioBackedSocket { zxio, cookie: Default::default(), token_resolver, uid }
+        ZxioBackedSocket { zxio, cookie: Default::default(), token_resolver }
     }
 
     fn sendmsg(
@@ -464,10 +461,6 @@ impl ZxioBackedSocket {
         let _: Result<(), u64> = self.cookie.set(cookie);
 
         return Ok(cookie);
-    }
-
-    pub fn uid(&self) -> uid_t {
-        self.uid
     }
 }
 
@@ -980,7 +973,7 @@ mod tokens_store {
     }
 
     // Collection of tokens associated with a UID.
-    #[derive(Debug)]
+    #[derive(Debug, RcuDroppable)]
     struct TokenCollection {
         // Sharing domain token. Allocated lazily on first use.
         sharing_domain_token: OnceLock<zx::Event>,
@@ -1027,7 +1020,7 @@ mod tokens_store {
 
     // Information stored for each UID in `SocketTokensStore`. Each entry is kept
     // only as long as there may be sockets associated with this UID.
-    #[derive(Derivative)]
+    #[derive(Derivative, RcuDroppable)]
     #[derivative(Clone(bound = ""))]
     struct UidEntry<H: SocketTokenStoreHost> {
         tokens: Arc<TokenCollection>,
@@ -1038,9 +1031,6 @@ mod tokens_store {
         // Whether the cleanup task is running.
         cleanup_task_running: bool,
     }
-
-    // SAFETY: UidEntry does not have Drop side effects.
-    unsafe impl<H: SocketTokenStoreHost> RcuDroppable for UidEntry<H> {}
 
     impl<H: SocketTokenStoreHost> UidEntry<H> {
         fn new() -> Self {

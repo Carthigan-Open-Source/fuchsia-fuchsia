@@ -240,8 +240,8 @@ void AudioOutput::SetupMixTask(const DeviceConfig::OutputDeviceProfile& profile,
 }
 
 void AudioOutput::Cleanup() {
-  AudioDevice::Cleanup();
   mix_timer_.Cancel();
+  AudioDevice::Cleanup();
 }
 
 fpromise::promise<void, fuchsia::media::audio::UpdateEffectError> AudioOutput::UpdateEffect(

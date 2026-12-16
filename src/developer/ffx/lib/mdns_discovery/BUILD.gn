@@ -49,6 +49,7 @@ if (is_host) {
     ]
     deps = [
       "//src/developer/ffx/lib/netext:lib",
+      "//src/developer/ffx/lib/safe_string:lib",
       "//src/developer/ffx/lib/target_errors:lib",
       "//src/developer/ffx/lib/timeout:lib",
       "//src/lib/fuchsia-async",
@@ -71,6 +72,7 @@ if (is_host) {
     edition = "2024"
     deps = [
              "//src/developer/ffx/lib/netext:lib",
+             "//src/developer/ffx/lib/safe_string:lib",
              "//src/developer/ffx/lib/target_errors:lib",
              "//src/developer/ffx/lib/timeout:lib",
              "//src/lib/fuchsia-async",

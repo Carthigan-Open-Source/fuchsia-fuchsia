@@ -25,9 +25,10 @@ follow these guidelines:
   * The 50 characters limit is not a hard limit.
 
 * Make use of [issue tracker integration](#add-bug), but not in the first line.
-* Use the [imperative mood](https://en.wikipedia.org/wiki/Imperative_mood) to
-  summarize the commit. For example, "Fix memory leak in file.cc", not "I fixed
-  a memory leak in file.cc".
+* Use the [imperative mood](https://en.wikipedia.org/wiki/Imperative_mood)
+  with a specific verb that states the behavioral change or outcome. For
+  example, "Drop expired neighbor entries" or "Fix memory leak in file.cc",
+  not "Align neighbor cache handling" or "I fixed a memory leak in file.cc".
 
 * Do not reference relative points in time, private URLs, private API keys, or
   passwords. Avoid referencing individuals or user names unless they are
@@ -35,20 +36,30 @@ follow these guidelines:
 
 ## Add paragraph {#add-paragraph}
 
-Keep the body concise. Typically start with a brief summary of the resulting
-behavior and its purpose, optionally followed by short paragraphs for
-non-obvious rationale, trade-offs, or caveats (or a brief bulleted list when
-a change covers several distinct behaviors or edge cases).
+Help reviewers understand the change in the context of the surrounding project
+and related changes: explain what changes in concept, why it is needed now
+(rather than relying solely on a linked bug), and any subtleties, trade-offs,
+or caveats that do not belong in code comments. Keep the body concise and
+scannable, using short paragraphs as the default and brief bullets when a
+change covers several distinct behaviors, edge cases, or non-obvious choices.
 
 When writing the body:
 
-* Focus on the behavioral change (at whatever level it operates) and why it is
-  needed, rather than prior state, unchanged behavior, incidental details, or
-  how the change was developed.
-* Write in plain language rather than walking through files, listing test
-  cases, or repeating implementation details that are clearer in the diff.
+* Focus on the behavioral change (at whatever level it operates), its user or
+  caller impact, and why it is needed, rather than prior state, unchanged
+  behavior, incidental details, or how the change was developed.
+* Apply a high bar when documenting rationale or trade-offs: cover
+  hard-to-reverse choices, public interface changes, risks, and real
+  alternatives you seriously considered. Omit routine choices, never
+  invent straw-man alternatives, and do not cite private discussions or
+  attribute choices to individuals.
+* Write in plain language using short, direct, active-voice sentences rather
+  than walking through files, pasting commands, listing test cases, or repeating
+  implementation details that are clearer in the diff.
 * Mention specific symbols only when they are part of an external or
   user-facing interface.
+* Keep messages self-contained and timeless. Track out-of-scope follow-ups and
+  remaining gaps on the bug rather than listing them in the commit body.
 
 For example, see [this commit][style-guide-example]:
 
@@ -84,6 +95,9 @@ whereas `Bug:` only comments on your issue once submitted. If you have multiple
 changes attached to your issue, use the `Bug:` tag for all the changes up until
 the final change. Use `Fixed:` or `Fixes:` on the final change, so that the
 issue is closed.
+
+When no tracking issue applies, omit the issue footer rather than writing
+`Bug: None`, and never invent an issue ID.
 
 ## Indicate multiple steps {#indicate-multiple-steps}
 
@@ -142,10 +156,13 @@ For more commit message options, see the
 ## Keep footers in the final paragraph {#footers}
 
 The Change-Id gets added automatically when you commit your changes. Place all
-footers (such as `Bug:`, `Fixed:`, `Test:`, and options in
-[Commit message options][commit-message-options]) in the final paragraph with
-`Change-Id:` and no blank lines between them, so Git, Gerrit, and presubmit can
-parse them.
+colon footers (such as `Bug:`, `Fixed:`, `Test:`, and options in
+[Commit message options][commit-message-options]) in a single contiguous final
+paragraph with no blank lines between them and `Change-Id:` last, so Git,
+Gerrit, and presubmit can parse them. Keep every footer unwrapped on a single
+line (use multiple lines for multiple entries), and place equals-sign
+pseudo-footers (such as `NO_IFTTT=`) in a separate paragraph immediately above
+the colon trailer block so `git interpret-trailers` parsing stays intact.
 
 For more specific details, see the
 [Git interpret trailer rules](https://git-scm.com/docs/git-interpret-trailers).

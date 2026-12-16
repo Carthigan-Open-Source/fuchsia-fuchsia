@@ -79,8 +79,11 @@ Do not use public visibility (`"//visibility:public"` or `visibility("public")`)
 _\[<span style="color:red">SHAC error</span>\]_ outside
 `//build/bazel_sdk/*rules*/...` directories. This level of access is
 [only appropriate if the code is used by external
-repositories][bazel-official-build-style-visibility]{:.external}, which is not
-applicable to non-SDK code in fuchsia.git.
+repositories][bazel-official-build-style-visibility]{:.external}, which is
+generally not applicable to non-SDK code in fuchsia.git. Rare exceptions exist
+for core macros and constants (such as `fx_cc_*` and `HOST_OS_CONSTRAINTS`)
+used in Fuchsia-owned `BUILD.bazel` files for third-party projects exposed as
+external repositories.
 
 ### Do not reference vendor subpaths {:#do-not-reference-vendor-subpaths}
 
@@ -198,6 +201,13 @@ Do NOT use _\[<span style="color:red">SHAC error</span>\]_:
   the label after the colon (`:`).
 
   * There are rare exceptions for integrating third-party libraries.
+
+* Main-repository labels (`//...`) targeting directories in `//third_party` that
+  are registered as repositories in `//build/bazel/toplevel.MODULE.bazel`.
+
+  * Use the registered `@<repo>` label instead (for example, `@zlib` rather than
+    `//third_party/zlib`) so Bazel does not build the same project under two
+    different repositories.
 
 ### Prefer literal strings for labels {:#prefer-literal-strings}
 

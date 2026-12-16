@@ -1112,7 +1112,6 @@ config("Wno-vla-cxx-extension") {
     "//sdk/lib/fdio/tests:*",
     "//sdk/lib/zxio:*",
     "//src/bringup/bin/console:*",
-    "//src/bringup/bin/console-launcher:*",
     "//src/bringup/bin/dlog:*",
     "//src/camera/bin/camera-gym/controller_parser:*",
     "//src/camera/bin/factory_cli:*",
@@ -1568,7 +1567,6 @@ config("thread_safety_annotations") {
       # TODO(https://fxbug.dev/42085252): Clang is catching instances of these in the kernel and drivers.
       # Temporarily disable them for now to facilitate the roll then come back
       # and fix them.
-      "-Wno-unknown-warning-option",
       "-Wno-thread-safety-reference-return",
     ]
     defines = [ "_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS=1" ]

@@ -8,6 +8,93 @@ pub mod natural {
 
     #[derive(Debug, PartialEq)]
     #[repr(C)]
+    pub struct CounterHandle {
+        pub counter_handle: ::fidl_next::fuchsia::zx::Counter,
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::CounterHandle, ___E> for CounterHandle
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::fuchsia::HandleEncoder,
+    {
+        const COPY_OPTIMIZATION: ::fidl_next::CopyOptimization<Self, crate::wire::CounterHandle> = unsafe {
+            ::fidl_next::CopyOptimization::enable_if(
+                true && <::fidl_next::fuchsia::zx::Counter as ::fidl_next::Encode<
+                    ::fidl_next::wire::fuchsia::Counter,
+                    ___E,
+                >>::COPY_OPTIMIZATION
+                    .is_enabled(),
+            )
+        };
+
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::CounterHandle>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::CounterHandle {
+                    counter_handle,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.counter_handle, encoder_, counter_handle, ())?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(counter_handle.as_mut_ptr()) };
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::EncodeOption<::fidl_next::wire::Box<'static, crate::wire::CounterHandle>, ___E>
+        for CounterHandle
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        CounterHandle: ::fidl_next::Encode<crate::wire::CounterHandle, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<'static, crate::wire::CounterHandle>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::CounterHandle> for CounterHandle {
+        const COPY_OPTIMIZATION: ::fidl_next::CopyOptimization<crate::wire::CounterHandle, Self> = unsafe {
+            ::fidl_next::CopyOptimization::enable_if(
+                true && <::fidl_next::fuchsia::zx::Counter as ::fidl_next::FromWire<
+                    ::fidl_next::wire::fuchsia::Counter,
+                >>::COPY_OPTIMIZATION
+                    .is_enabled(),
+            )
+        };
+
+        #[inline]
+        fn from_wire(wire: crate::wire::CounterHandle) -> Self {
+            Self { counter_handle: ::fidl_next::FromWire::from_wire(wire.counter_handle) }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    #[repr(C)]
     pub struct FdfHandles {
         pub fdf_channel_handle: ::fdf_fidl::DriverChannel,
 
@@ -205,6 +292,10 @@ pub mod natural {
 
         pub rights_handle: ::fidl_next::fuchsia::zx::Vmo,
 
+        pub rights_basic_handle: ::fidl_next::fuchsia::zx::Socket,
+
+        pub optional_rights_handle: ::core::option::Option<::fidl_next::fuchsia::zx::Vmo>,
+
         pub aliased_plain_handle_field: ::fidl_next::fuchsia::zx::NullableHandle,
 
         pub aliased_subtype_handle_field: ::fidl_next::fuchsia::zx::Vmo,
@@ -225,194 +316,157 @@ pub mod natural {
     {
         const COPY_OPTIMIZATION: ::fidl_next::CopyOptimization<Self, crate::wire::Handles> = unsafe {
             ::fidl_next::CopyOptimization::enable_if(
-                true && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<
-                    ::fidl_next::wire::fuchsia::NullableHandle,
-                    ___E,
-                >>::COPY_OPTIMIZATION
-                    .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Bti as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Bti,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Channel as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Channel,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Clock as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Clock,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::DebugLog as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::DebugLog,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Event as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Event,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::EventPair as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::EventPair,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Exception as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Exception,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Fifo as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Fifo,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Guest as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Guest,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Interrupt as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Interrupt,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Iob as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Iob,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Iommu as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Iommu,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Job as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Job,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::NullableHandle,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Pager as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Pager,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Pmt as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Pmt,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Port as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Port,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Process as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Process,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Profile as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Profile,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Resource as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Resource,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Socket as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Socket,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Stream as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Stream,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::NullableHandle,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Thread as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Thread,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Timer as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Timer,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vcpu as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Vcpu,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmar as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Vmar,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::NullableHandle,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::ClientEnd<
-                        crate::SomeProtocol,
-                        ::fidl_next::fuchsia::zx::Channel,
-                    > as ::fidl_next::Encode<
-                        ::fidl_next::ClientEnd<
-                            crate::SomeProtocol,
-                            ::fidl_next::wire::fuchsia::Channel,
-                        >,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::ServerEnd<
-                        crate::SomeProtocol,
-                        ::fidl_next::fuchsia::zx::Channel,
-                    > as ::fidl_next::Encode<
-                        ::fidl_next::ServerEnd<
-                            crate::SomeProtocol,
-                            ::fidl_next::wire::fuchsia::Channel,
-                        >,
-                        ___E,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled(),
-            )
+            true
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Bti as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Bti, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Channel as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Channel, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Clock as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Clock, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::DebugLog as ::fidl_next::Encode<::fidl_next::wire::fuchsia::DebugLog, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Event as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Event, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::EventPair as ::fidl_next::Encode<::fidl_next::wire::fuchsia::EventPair, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Exception as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Exception, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Fifo as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Fifo, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Guest as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Guest, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Interrupt as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Interrupt, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Iob as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Iob, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Iommu as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Iommu, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Job as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Job, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Pager as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Pager, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Pmt as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Pmt, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Port as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Port, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Process as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Process, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Profile as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Profile, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Resource as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Resource, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Socket as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Socket, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Stream as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Stream, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Thread as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Thread, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Timer as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Timer, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vcpu as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vcpu, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmar as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmar, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Socket as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Socket, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::core::option::Option<::fidl_next::fuchsia::zx::Vmo> as ::fidl_next::Encode<::fidl_next::wire::fuchsia::OptionalVmo, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::ClientEnd<crate::SomeProtocol, ::fidl_next::fuchsia::zx::Channel> as ::fidl_next::Encode<::fidl_next::ClientEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::fuchsia::zx::Channel> as ::fidl_next::Encode<::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>, ___E>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+        )
         };
 
         #[inline]
@@ -454,6 +508,8 @@ pub mod natural {
                     vmar_handle,
                     vmo_handle,
                     rights_handle,
+                    rights_basic_handle,
+                    optional_rights_handle,
                     aliased_plain_handle_field,
                     aliased_subtype_handle_field,
                     aliased_rights_handle_field,
@@ -602,6 +658,26 @@ pub mod natural {
                 unsafe { ::fidl_next::Slot::new_unchecked(rights_handle.as_mut_ptr()) };
 
             ::fidl_next::Encode::encode(
+                self.rights_basic_handle,
+                encoder_,
+                rights_basic_handle,
+                (),
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(rights_basic_handle.as_mut_ptr()) };
+
+            ::fidl_next::Encode::encode(
+                self.optional_rights_handle,
+                encoder_,
+                optional_rights_handle,
+                (),
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(optional_rights_handle.as_mut_ptr()) };
+
+            ::fidl_next::Encode::encode(
                 self.aliased_plain_handle_field,
                 encoder_,
                 aliased_plain_handle_field,
@@ -683,159 +759,157 @@ pub mod natural {
     impl ::fidl_next::FromWire<crate::wire::Handles> for Handles {
         const COPY_OPTIMIZATION: ::fidl_next::CopyOptimization<crate::wire::Handles, Self> = unsafe {
             ::fidl_next::CopyOptimization::enable_if(
-                true && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<
-                    ::fidl_next::wire::fuchsia::NullableHandle,
-                >>::COPY_OPTIMIZATION
-                    .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Bti as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Bti,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Channel as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Channel,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Clock as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Clock,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::DebugLog as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::DebugLog,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Event as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Event,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::EventPair as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::EventPair,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Exception as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Exception,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Fifo as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Fifo,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Guest as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Guest,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Interrupt as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Interrupt,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Iob as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Iob,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Iommu as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Iommu,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Job as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Job,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::NullableHandle,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Pager as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Pager,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Pmt as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Pmt,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Port as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Port,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Process as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Process,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Profile as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Profile,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Resource as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Resource,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Socket as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Socket,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Stream as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Stream,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::NullableHandle,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Thread as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Thread,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Timer as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Timer,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vcpu as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Vcpu,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmar as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Vmar,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::NullableHandle,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<
-                        ::fidl_next::wire::fuchsia::Vmo,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::ClientEnd<
-                        crate::SomeProtocol,
-                        ::fidl_next::fuchsia::zx::Channel,
-                    > as ::fidl_next::FromWire<
-                        ::fidl_next::ClientEnd<
-                            crate::SomeProtocol,
-                            ::fidl_next::wire::fuchsia::Channel,
-                        >,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled()
-                    && <::fidl_next::ServerEnd<
-                        crate::SomeProtocol,
-                        ::fidl_next::fuchsia::zx::Channel,
-                    > as ::fidl_next::FromWire<
-                        ::fidl_next::ServerEnd<
-                            crate::SomeProtocol,
-                            ::fidl_next::wire::fuchsia::Channel,
-                        >,
-                    >>::COPY_OPTIMIZATION
-                        .is_enabled(),
-            )
+            true
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::NullableHandle>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Bti as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Bti>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Channel as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Channel>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Clock as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Clock>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::DebugLog as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::DebugLog>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Event as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Event>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::EventPair as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::EventPair>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Exception as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Exception>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Fifo as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Fifo>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Guest as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Guest>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Interrupt as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Interrupt>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Iob as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Iob>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Iommu as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Iommu>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Job as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Job>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::NullableHandle>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Pager as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Pager>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Pmt as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Pmt>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Port as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Port>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Process as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Process>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Profile as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Profile>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Resource as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Resource>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Socket as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Socket>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Stream as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Stream>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::NullableHandle>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Thread as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Thread>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Timer as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Timer>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vcpu as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Vcpu>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmar as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Vmar>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Vmo>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Vmo>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Socket as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Socket>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::core::option::Option<::fidl_next::fuchsia::zx::Vmo> as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::OptionalVmo>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::NullableHandle as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::NullableHandle>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Vmo>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::fuchsia::zx::Vmo as ::fidl_next::FromWire<::fidl_next::wire::fuchsia::Vmo>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::ClientEnd<crate::SomeProtocol, ::fidl_next::fuchsia::zx::Channel> as ::fidl_next::FromWire<::fidl_next::ClientEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+                && <
+                    ::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::fuchsia::zx::Channel> as ::fidl_next::FromWire<::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>>
+                >::COPY_OPTIMIZATION.is_enabled()
+
+        )
         };
 
         #[inline]
@@ -901,6 +975,12 @@ pub mod natural {
 
                 rights_handle: ::fidl_next::FromWire::from_wire(wire.rights_handle),
 
+                rights_basic_handle: ::fidl_next::FromWire::from_wire(wire.rights_basic_handle),
+
+                optional_rights_handle: ::fidl_next::FromWire::from_wire(
+                    wire.optional_rights_handle,
+                ),
+
                 aliased_plain_handle_field: ::fidl_next::FromWire::from_wire(
                     wire.aliased_plain_handle_field,
                 ),
@@ -924,6 +1004,74 @@ pub mod natural {
 pub mod wire {
 
     pub use fidl_next_common_test_handles::wire::*;
+
+    /// The wire type corresponding to [`CounterHandle`].
+    #[derive(Debug)]
+    #[repr(C)]
+    pub struct CounterHandle {
+        pub counter_handle: ::fidl_next::wire::fuchsia::Counter,
+    }
+
+    static_assertions::const_assert_eq!(std::mem::size_of::<CounterHandle>(), 4);
+    static_assertions::const_assert_eq!(std::mem::align_of::<CounterHandle>(), 4);
+
+    static_assertions::const_assert_eq!(std::mem::offset_of!(CounterHandle, counter_handle), 0);
+
+    impl ::fidl_next::Constrained for CounterHandle {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for CounterHandle {
+        type Narrowed<'de> = CounterHandle;
+
+        #[inline]
+        fn zero_padding(out_: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge! {
+                let Self {
+                    counter_handle,
+
+                } = &mut *out_;
+            }
+
+            ::fidl_next::Wire::zero_padding(counter_handle);
+        }
+    }
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for CounterHandle
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::fuchsia::HandleDecoder,
+    {
+        fn decode(
+            slot_: ::fidl_next::Slot<'_, Self>,
+            decoder_: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge! {
+                let Self {
+                    mut counter_handle,
+
+                } = slot_;
+            }
+
+            let _field = counter_handle.as_mut();
+
+            ::fidl_next::Decode::decode(counter_handle, decoder_, ())?;
+
+            Ok(())
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for CounterHandle {
+        type Natural = crate::natural::CounterHandle;
+    }
 
     /// The wire type corresponding to [`FdfHandles`].
     #[derive(Debug)]
@@ -1092,6 +1240,10 @@ pub mod wire {
 
         pub rights_handle: ::fidl_next::wire::fuchsia::Vmo,
 
+        pub rights_basic_handle: ::fidl_next::wire::fuchsia::Socket,
+
+        pub optional_rights_handle: ::fidl_next::wire::fuchsia::OptionalVmo,
+
         pub aliased_plain_handle_field: ::fidl_next::wire::fuchsia::NullableHandle,
 
         pub aliased_subtype_handle_field: ::fidl_next::wire::fuchsia::Vmo,
@@ -1105,7 +1257,7 @@ pub mod wire {
             ::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>,
     }
 
-    static_assertions::const_assert_eq!(std::mem::size_of::<Handles>(), 140);
+    static_assertions::const_assert_eq!(std::mem::size_of::<Handles>(), 148);
     static_assertions::const_assert_eq!(std::mem::align_of::<Handles>(), 4);
 
     static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, plain_handle), 0);
@@ -1168,24 +1320,28 @@ pub mod wire {
 
     static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, rights_handle), 116);
 
+    static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, rights_basic_handle), 120);
+
+    static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, optional_rights_handle), 124);
+
     static_assertions::const_assert_eq!(
         std::mem::offset_of!(Handles, aliased_plain_handle_field),
-        120
+        128
     );
 
     static_assertions::const_assert_eq!(
         std::mem::offset_of!(Handles, aliased_subtype_handle_field),
-        124
+        132
     );
 
     static_assertions::const_assert_eq!(
         std::mem::offset_of!(Handles, aliased_rights_handle_field),
-        128
+        136
     );
 
-    static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, some_protocol), 132);
+    static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, some_protocol), 140);
 
-    static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, request_some_protocol), 136);
+    static_assertions::const_assert_eq!(std::mem::offset_of!(Handles, request_some_protocol), 144);
 
     impl ::fidl_next::Constrained for Handles {
         type Constraint = ();
@@ -1235,6 +1391,8 @@ pub mod wire {
                     vmar_handle,
                     vmo_handle,
                     rights_handle,
+                    rights_basic_handle,
+                    optional_rights_handle,
                     aliased_plain_handle_field,
                     aliased_subtype_handle_field,
                     aliased_rights_handle_field,
@@ -1304,6 +1462,10 @@ pub mod wire {
 
             ::fidl_next::Wire::zero_padding(rights_handle);
 
+            ::fidl_next::Wire::zero_padding(rights_basic_handle);
+
+            ::fidl_next::Wire::zero_padding(optional_rights_handle);
+
             ::fidl_next::Wire::zero_padding(aliased_plain_handle_field);
 
             ::fidl_next::Wire::zero_padding(aliased_subtype_handle_field);
@@ -1358,6 +1520,8 @@ pub mod wire {
                     mut vmar_handle,
                     mut vmo_handle,
                     mut rights_handle,
+                    mut rights_basic_handle,
+                    mut optional_rights_handle,
                     mut aliased_plain_handle_field,
                     mut aliased_subtype_handle_field,
                     mut aliased_rights_handle_field,
@@ -1487,6 +1651,14 @@ pub mod wire {
 
             ::fidl_next::Decode::decode(rights_handle, decoder_, ())?;
 
+            let _field = rights_basic_handle.as_mut();
+
+            ::fidl_next::Decode::decode(rights_basic_handle, decoder_, ())?;
+
+            let _field = optional_rights_handle.as_mut();
+
+            ::fidl_next::Decode::decode(optional_rights_handle, decoder_, ())?;
+
             let _field = aliased_plain_handle_field.as_mut();
 
             ::fidl_next::Decode::decode(aliased_plain_handle_field, decoder_, ())?;
@@ -1524,6 +1696,64 @@ pub mod wire_optional {
 pub mod generic {
 
     pub use fidl_next_common_test_handles::generic::*;
+
+    /// The generic type corresponding to [`CounterHandle`].
+    pub struct CounterHandle<T0> {
+        pub counter_handle: T0,
+    }
+
+    unsafe impl<___E, T0> ::fidl_next::Encode<crate::wire::CounterHandle, ___E> for CounterHandle<T0>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::fuchsia::HandleEncoder,
+        T0: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Counter, ___E>,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::CounterHandle>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::CounterHandle {
+                    counter_handle,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.counter_handle, encoder_, counter_handle, ())?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E, T0> ::fidl_next::Encode<crate::wire::CounterHandle, ___E>
+        for &'a CounterHandle<T0>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::fuchsia::HandleEncoder,
+        &'a T0: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Counter, ___E>,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::CounterHandle>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::CounterHandle {
+                    counter_handle,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.counter_handle, encoder_, counter_handle, ())?;
+
+            Ok(())
+        }
+    }
 
     /// The generic type corresponding to [`FdfHandles`].
     pub struct FdfHandles<T0, T1, T2> {
@@ -1658,6 +1888,8 @@ pub mod generic {
         T32,
         T33,
         T34,
+        T35,
+        T36,
     > {
         pub plain_handle: T0,
 
@@ -1719,15 +1951,19 @@ pub mod generic {
 
         pub rights_handle: T29,
 
-        pub aliased_plain_handle_field: T30,
+        pub rights_basic_handle: T30,
 
-        pub aliased_subtype_handle_field: T31,
+        pub optional_rights_handle: T31,
 
-        pub aliased_rights_handle_field: T32,
+        pub aliased_plain_handle_field: T32,
 
-        pub some_protocol: T33,
+        pub aliased_subtype_handle_field: T33,
 
-        pub request_some_protocol: T34,
+        pub aliased_rights_handle_field: T34,
+
+        pub some_protocol: T35,
+
+        pub request_some_protocol: T36,
     }
 
     unsafe impl<
@@ -1767,6 +2003,8 @@ pub mod generic {
         T32,
         T33,
         T34,
+        T35,
+        T36,
     > ::fidl_next::Encode<crate::wire::Handles, ___E>
         for Handles<
             T0,
@@ -1804,6 +2042,8 @@ pub mod generic {
             T32,
             T33,
             T34,
+            T35,
+            T36,
         >
     where
         ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
@@ -1838,14 +2078,16 @@ pub mod generic {
         T27: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmar, ___E>,
         T28: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
         T29: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
-        T30: ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>,
-        T31: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
-        T32: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
-        T33: ::fidl_next::Encode<
+        T30: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Socket, ___E>,
+        T31: ::fidl_next::Encode<::fidl_next::wire::fuchsia::OptionalVmo, ___E>,
+        T32: ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>,
+        T33: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
+        T34: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
+        T35: ::fidl_next::Encode<
                 ::fidl_next::ClientEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>,
                 ___E,
             >,
-        T34: ::fidl_next::Encode<
+        T36: ::fidl_next::Encode<
                 ::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>,
                 ___E,
             >,
@@ -1889,6 +2131,8 @@ pub mod generic {
                     vmar_handle,
                     vmo_handle,
                     rights_handle,
+                    rights_basic_handle,
+                    optional_rights_handle,
                     aliased_plain_handle_field,
                     aliased_subtype_handle_field,
                     aliased_rights_handle_field,
@@ -1964,6 +2208,20 @@ pub mod generic {
             ::fidl_next::Encode::encode(self.rights_handle, encoder_, rights_handle, ())?;
 
             ::fidl_next::Encode::encode(
+                self.rights_basic_handle,
+                encoder_,
+                rights_basic_handle,
+                (),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                self.optional_rights_handle,
+                encoder_,
+                optional_rights_handle,
+                (),
+            )?;
+
+            ::fidl_next::Encode::encode(
                 self.aliased_plain_handle_field,
                 encoder_,
                 aliased_plain_handle_field,
@@ -2035,6 +2293,8 @@ pub mod generic {
         T32,
         T33,
         T34,
+        T35,
+        T36,
     > ::fidl_next::Encode<crate::wire::Handles, ___E>
         for &'a Handles<
             T0,
@@ -2072,6 +2332,8 @@ pub mod generic {
             T32,
             T33,
             T34,
+            T35,
+            T36,
         >
     where
         ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
@@ -2106,14 +2368,16 @@ pub mod generic {
         &'a T27: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmar, ___E>,
         &'a T28: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
         &'a T29: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
-        &'a T30: ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>,
-        &'a T31: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
-        &'a T32: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
-        &'a T33: ::fidl_next::Encode<
+        &'a T30: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Socket, ___E>,
+        &'a T31: ::fidl_next::Encode<::fidl_next::wire::fuchsia::OptionalVmo, ___E>,
+        &'a T32: ::fidl_next::Encode<::fidl_next::wire::fuchsia::NullableHandle, ___E>,
+        &'a T33: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
+        &'a T34: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Vmo, ___E>,
+        &'a T35: ::fidl_next::Encode<
                 ::fidl_next::ClientEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>,
                 ___E,
             >,
-        &'a T34: ::fidl_next::Encode<
+        &'a T36: ::fidl_next::Encode<
                 ::fidl_next::ServerEnd<crate::SomeProtocol, ::fidl_next::wire::fuchsia::Channel>,
                 ___E,
             >,
@@ -2157,6 +2421,8 @@ pub mod generic {
                     vmar_handle,
                     vmo_handle,
                     rights_handle,
+                    rights_basic_handle,
+                    optional_rights_handle,
                     aliased_plain_handle_field,
                     aliased_subtype_handle_field,
                     aliased_rights_handle_field,
@@ -2230,6 +2496,20 @@ pub mod generic {
             ::fidl_next::Encode::encode(&self.vmo_handle, encoder_, vmo_handle, ())?;
 
             ::fidl_next::Encode::encode(&self.rights_handle, encoder_, rights_handle, ())?;
+
+            ::fidl_next::Encode::encode(
+                &self.rights_basic_handle,
+                encoder_,
+                rights_basic_handle,
+                (),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                &self.optional_rights_handle,
+                encoder_,
+                optional_rights_handle,
+                (),
+            )?;
 
             ::fidl_next::Encode::encode(
                 &self.aliased_plain_handle_field,

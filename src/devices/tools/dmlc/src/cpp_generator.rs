@@ -470,10 +470,19 @@ namespace {{
             let mut sorted_fields = struct_def.fields.clone();
             sorted_fields.sort_by(|a, b| a.name.cmp(&b.name));
 
+            if sorted_fields.is_empty() {
+                cc_code.push_str(
+                    "    if (!GetBool(dict, prefix).value_or(false)) { return std::nullopt; }\n",
+                );
+            }
+
             let all_optional =
                 !sorted_fields.is_empty() && sorted_fields.iter().all(|f| f.optional);
             if all_optional {
                 cc_code.push_str("    bool has_any_field = false;\n");
+                cc_code.push_str(
+                    "    if (GetBool(dict, prefix).value_or(false)) { has_any_field = true; }\n",
+                );
             }
 
             for field in &sorted_fields {
@@ -1194,6 +1203,28 @@ mod tests {
         assert!(
             cc_code.contains("if (!has_any_field) { return std::nullopt; }"),
             "Generated code missing !has_any_field check:\n{}",
+            cc_code
+        );
+        assert!(
+            cc_code
+                .contains("if (GetBool(dict, prefix).value_or(false)) { has_any_field = true; }"),
+            "Generated code missing empty-object boolean marker check:\n{}",
+            cc_code
+        );
+    }
+
+    #[test]
+    fn test_empty_struct_requires_true_marker() {
+        let empty_struct = StructDef { name: "EmptyMarker".to_string(), fields: vec![] };
+        let schema = make_schema(vec![empty_struct]);
+        let res =
+            generate_cpp_parser(&[schema], "my_driver", "my_driver", "my_driver_parser.h", "2026");
+        assert!(res.is_ok());
+        let (_, cc_code) = res.unwrap();
+        assert!(
+            cc_code
+                .contains("if (!GetBool(dict, prefix).value_or(false)) { return std::nullopt; }"),
+            "Generated code missing presence check for empty struct:\n{}",
             cc_code
         );
     }

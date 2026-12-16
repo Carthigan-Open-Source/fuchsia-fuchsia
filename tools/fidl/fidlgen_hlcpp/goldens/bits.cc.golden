@@ -24,6 +24,13 @@ constexpr const ::test::bits::EmptyBits EmptyBits::kMask = ::test::bits::EmptyBi
 
 #endif  // (__cplusplus < 201703)
 
+#if (__cplusplus < 201703)
+constexpr const ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::FIRST = ::test::bits::FlexibleUint8Bits(1u);
+constexpr const ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::LAST = ::test::bits::FlexibleUint8Bits(128u);
+constexpr const ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::kMask = ::test::bits::FlexibleUint8Bits(129u);
+
+#endif  // (__cplusplus < 201703)
+
 //
 // Proxies and stubs definitions
 //

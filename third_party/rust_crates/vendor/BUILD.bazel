@@ -454,7 +454,7 @@ alias(
 )
 
 alias(
-    name = "byteorder-1.5.0",
+    name = "byteorder-1.5.1",
     actual = "//third_party/rust_crates/ask2patch/byteorder:byteorder",
     tags = ["manual"],
 )
@@ -1342,14 +1342,14 @@ alias(
 )
 
 alias(
-    name = "http-1.5.0",
-    actual = "//third_party/rust_crates/vendor/http-1.5.0:http",
+    name = "http-1.6.0",
+    actual = "//third_party/rust_crates/vendor/http-1.6.0:http",
     tags = ["manual"],
 )
 
 alias(
     name = "http",
-    actual = "//third_party/rust_crates/vendor/http-1.5.0:http",
+    actual = "//third_party/rust_crates/vendor/http-1.6.0:http",
     tags = ["manual"],
 )
 
@@ -2068,14 +2068,14 @@ alias(
 )
 
 alias(
-    name = "pin-project-lite-0.2.17",
-    actual = "//third_party/rust_crates/vendor/pin-project-lite-0.2.17:pin_project_lite",
+    name = "pin-project-lite-0.2.19",
+    actual = "//third_party/rust_crates/vendor/pin-project-lite-0.2.19:pin_project_lite",
     tags = ["manual"],
 )
 
 alias(
     name = "pin-project-lite",
-    actual = "//third_party/rust_crates/vendor/pin-project-lite-0.2.17:pin_project_lite",
+    actual = "//third_party/rust_crates/vendor/pin-project-lite-0.2.19:pin_project_lite",
     tags = ["manual"],
 )
 
@@ -2160,6 +2160,18 @@ alias(
 alias(
     name = "png",
     actual = "//third_party/rust_crates/vendor/png-0.18.1:png",
+    tags = ["manual"],
+)
+
+alias(
+    name = "polyval-0.7.3",
+    actual = "//third_party/rust_crates/vendor/polyval-0.7.3:polyval",
+    tags = ["manual"],
+)
+
+alias(
+    name = "polyval",
+    actual = "//third_party/rust_crates/vendor/polyval-0.7.3:polyval",
     tags = ["manual"],
 )
 
@@ -2954,14 +2966,14 @@ alias(
 )
 
 alias(
-    name = "sha2-0.11.1",
-    actual = "//third_party/rust_crates/vendor/sha2-0.11.1:sha2",
+    name = "sha2-0.11.3",
+    actual = "//third_party/rust_crates/vendor/sha2-0.11.3:sha2",
     tags = ["manual"],
 )
 
 alias(
     name = "sha2",
-    actual = "//third_party/rust_crates/vendor/sha2-0.11.1:sha2",
+    actual = "//third_party/rust_crates/vendor/sha2-0.11.3:sha2",
     tags = ["manual"],
 )
 

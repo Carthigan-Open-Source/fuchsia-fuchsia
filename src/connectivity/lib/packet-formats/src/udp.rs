@@ -180,12 +180,17 @@ impl<B: SplitByteSlice, A: IpAddress, C: UdpParseContext>
             .ok_or_else(|_| debug_err!(ParseError::Format, "too few bytes for header"))?;
         let body = raw.body.ok_or_else(|_| debug_err!(ParseError::Format, "incomplete body"))?;
 
+        // A 0 checksum indicates that the checksum wasn't computed. In IPv6,
+        // the checksum is mandatory, so reject it unconditionally even when
+        // checksum verification is skipped (e.g. hardware offload).
+        if header.checksum == [0, 0] && A::Version::VERSION.is_v6() {
+            return debug_err!(Err(ParseError::Format), "missing checksum");
+        }
+
         context.verify_checksum_if_needed(|| {
-            let checksum = header.checksum;
-            // A 0 checksum indicates that the checksum wasn't computed. In
-            // IPv4, this means that it shouldn't be validated. In IPv6, the
-            // checksum is mandatory, so this is an error.
-            if checksum != [0, 0] {
+            // In IPv4, a 0 checksum indicates that the checksum wasn't
+            // computed and shouldn't be validated.
+            if header.checksum != [0, 0] {
                 let parts = [Ref::bytes(&header), body.deref().as_ref()];
                 let checksum = compute_transport_checksum_parts(
                     src_ip,
@@ -210,8 +215,6 @@ impl<B: SplitByteSlice, A: IpAddress, C: UdpParseContext>
                         header.checksum,
                     );
                 }
-            } else if A::Version::VERSION.is_v6() {
-                return debug_err!(Err(ParseError::Format), "missing checksum");
             }
 
             Ok(())
@@ -238,6 +241,17 @@ impl<B: SplitByteSlice, A: IpAddress, C: UdpParseContext> ParsablePacket<B, UdpP
         UdpPacketRaw::<B>::parse(buffer, IpVersionMarker::<A::Version>::default())
             .and_then(|u| UdpPacket::try_from_raw_with(u, args))
     }
+}
+
+/// Controls whether a [`UdpPacketBuilder`] constructed from a [`UdpPacket`]
+/// computes a checksum.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UdpChecksumBehavior {
+    /// Always compute a checksum, even if the original packet omitted one.
+    AlwaysCompute,
+    /// Preserve checksum omission on IPv4 if the original packet was
+    /// unchecksummed; IPv6 always computes a checksum.
+    PreserveUnchecksummed,
 }
 
 impl<B: SplitByteSlice> UdpPacket<B> {
@@ -334,6 +348,10 @@ impl<B: SplitByteSlice> UdpPacket<B> {
     }
 
     /// Constructs a builder with the same contents as this packet.
+    ///
+    /// The returned builder always computes a checksum, even if this packet
+    /// omitted one. Use [`UdpPacket::into_builder_and_body`] with
+    /// [`UdpChecksumBehavior::PreserveUnchecksummed`] to preserve checksum omission on IPv4.
     pub fn builder<A: IpAddress>(&self, src_ip: A, dst_ip: A) -> UdpPacketBuilder<A> {
         UdpPacketBuilder {
             src_ip,
@@ -346,12 +364,28 @@ impl<B: SplitByteSlice> UdpPacket<B> {
 
     /// Consumes this packet and returns a builder with the same header contents
     /// alongside the packet body.
+    ///
+    /// `checksum` controls whether the returned builder computes a checksum on
+    /// IPv4 when this packet omitted one; IPv6 always computes a checksum.
     pub fn into_builder_and_body<A: IpAddress>(
         self,
         src_ip: A,
         dst_ip: A,
+        checksum: UdpChecksumBehavior,
     ) -> (UdpPacketBuilder<A>, B) {
-        let builder = self.builder(src_ip, dst_ip);
+        let checksummed = match checksum {
+            UdpChecksumBehavior::AlwaysCompute => true,
+            UdpChecksumBehavior::PreserveUnchecksummed => {
+                A::Version::VERSION.is_v6() || self.checksummed()
+            }
+        };
+        let builder = UdpPacketBuilder {
+            src_ip,
+            dst_ip,
+            src_port: self.src_port(),
+            dst_port: Some(self.dst_port()),
+            checksummed,
+        };
         (builder, self.body)
     }
 
@@ -882,7 +916,7 @@ mod tests {
         Buf, NestableSerializer as _, ParseBuffer, ParseBufferMut, PartialSerializeResult,
         PartialSerializer as _, SerializeError, new_buf_vec,
     };
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
 
     use super::*;
     use crate::ethernet::{EthernetFrame, EthernetFrameLengthCheck};
@@ -1113,6 +1147,33 @@ mod tests {
         } else {
             assert_matches!(res, Err(ParseError::Checksum));
         }
+    }
+
+    #[test_case(true; "skip")]
+    #[test_case(false; "validate")]
+    fn test_parse_ipv6_missing_checksum_always_rejected(skip: bool) {
+        let mut buf = UdpPacketBuilder::new(
+            TEST_SRC_IPV6,
+            TEST_DST_IPV6,
+            NonZeroU16::new(1),
+            NonZeroU16::new(2).unwrap(),
+        )
+        .wrap_body(EmptyBuf)
+        .serialize_vec_outer(&mut NoOpSerializationContext)
+        .unwrap()
+        .as_ref()
+        .to_vec();
+
+        buf[CHECKSUM_OFFSET] = 0;
+        buf[CHECKSUM_OFFSET + 1] = 0;
+
+        let mut bv = &buf[..];
+        let res = bv.parse_with::<_, UdpPacket<_>>(UdpParseArgs::with_context(
+            TEST_SRC_IPV6,
+            TEST_DST_IPV6,
+            ForceSkipChecksumValidation(skip),
+        ));
+        assert_matches!(res, Err(ParseError::Format));
     }
 
     #[test]
@@ -1408,6 +1469,62 @@ mod tests {
         assert!(!packet.checksummed());
         assert_eq!(packet.checksum(), [0, 0]);
         assert_eq!(packet.body(), &[1, 2, 3, 4]);
+    }
+
+    #[test_matrix(
+        [(TEST_SRC_IPV4, TEST_DST_IPV4), (TEST_SRC_IPV6, TEST_DST_IPV6)],
+        [true, false],
+        [UdpChecksumBehavior::AlwaysCompute, UdpChecksumBehavior::PreserveUnchecksummed]
+    )]
+    fn test_udp_into_builder_and_body_checksum<A: IpAddress>(
+        (src_ip, dst_ip): (A, A),
+        input_checksummed: bool,
+        checksum_behavior: UdpChecksumBehavior,
+    ) {
+        // Construct and parse the input packet over IPv4 because unchecksummed
+        // UDP packets are only valid in IPv4; passing IPv6 `src_ip`/`dst_ip` to
+        // `into_builder_and_body` exercises the IPv6-always-checksummed guard.
+        let input_builder = if input_checksummed {
+            UdpPacketBuilder::new(
+                TEST_SRC_IPV4,
+                TEST_DST_IPV4,
+                NonZeroU16::new(1),
+                NonZeroU16::new(2).unwrap(),
+            )
+        } else {
+            UdpPacketBuilder::new_unchecksummed(
+                TEST_SRC_IPV4,
+                TEST_DST_IPV4,
+                NonZeroU16::new(1),
+                NonZeroU16::new(2).unwrap(),
+            )
+        };
+        let input_buf = input_builder
+            .wrap_body((&[1, 2, 3, 4]).into_serializer())
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap()
+            .unwrap_b();
+        let mut slice = input_buf.as_ref();
+        let packet =
+            UdpPacket::parse(&mut slice, UdpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4)).unwrap();
+        assert_eq!(packet.checksummed(), input_checksummed);
+
+        let expect_checksummed = match checksum_behavior {
+            UdpChecksumBehavior::AlwaysCompute => true,
+            UdpChecksumBehavior::PreserveUnchecksummed => {
+                A::Version::VERSION.is_v6() || input_checksummed
+            }
+        };
+        let (rebuilt_builder, body) =
+            packet.into_builder_and_body(src_ip, dst_ip, checksum_behavior);
+        let rebuilt_buf = rebuilt_builder
+            .wrap_body(body.into_serializer())
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap()
+            .unwrap_b();
+        let mut slice = rebuilt_buf.as_ref();
+        let rebuilt = UdpPacket::parse(&mut slice, UdpParseArgs::new(src_ip, dst_ip)).unwrap();
+        assert_eq!(rebuilt.checksummed(), expect_checksummed);
     }
 
     #[test]

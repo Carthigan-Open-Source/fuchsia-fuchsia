@@ -49,6 +49,7 @@ void SetVmoName(zx::unowned_vmo vmo, std::string_view base_name, size_t n) {
 namespace elfldltl {
 
 VmarLoader::VmoName VmarLoader::GetVmoName(zx::unowned_vmo vmo) {
+  ZX_DEBUG_ASSERT(vmo->is_valid());
   VmarLoader::VmoName base_vmo_name{};
   zx_status_t status = vmo->get_property(ZX_PROP_NAME, base_vmo_name.data(), base_vmo_name.size());
 
@@ -62,6 +63,7 @@ VmarLoader::VmoName VmarLoader::GetVmoName(zx::unowned_vmo vmo) {
 zx_status_t VmarLoader::AllocateVmar(size_t vaddr_start, size_t vaddr_size,
                                      std::optional<size_t> vmar_offset) {
   ZX_DEBUG_ASSERT_MSG(!load_image_vmar_, "AllocateVmar called twice");
+  ZX_DEBUG_ASSERT(vmar_->is_valid());
   zx_vaddr_t child_addr;
   constexpr zx_vm_option_t kFlags =
       ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE | ZX_VM_CAN_MAP_EXECUTE | ZX_VM_CAN_MAP_SPECIFIC;
@@ -86,6 +88,7 @@ zx_status_t VmarLoader::MapWritable(uintptr_t vmar_offset, zx::unowned_vmo vmo, 
   if constexpr (!ZeroInVmo) {
     ZX_DEBUG_ASSERT((size & (page_size() - 1)) == 0);
   }
+  ZX_DEBUG_ASSERT(vmo->is_valid());
 
   zx::vmo writable_vmo;
   zx::unowned_vmo map_vmo;

@@ -4,23 +4,26 @@
 
 use fidl::endpoints::ControlHandle;
 use fidl::prelude::*;
-use fidl::{Event, MethodType, Status};
+use fidl::{Event, MethodType, Rights, Status};
 use fidl_fidl_serversuite::{
     AjarTargetControlHandle, AjarTargetRequest, AjarTargetRequestStream, AnyTarget,
-    ClosedTargetControlHandle, ClosedTargetRequest, ClosedTargetRequestStream,
-    ClosedTargetTwoWayResultRequest, ClosedTargetTwoWayTablePayloadResponse,
-    ClosedTargetTwoWayUnionPayloadRequest, ClosedTargetTwoWayUnionPayloadResponse, Empty,
-    OpenTargetControlHandle, OpenTargetFlexibleTwoWayErrRequest,
-    OpenTargetFlexibleTwoWayFieldsErrRequest, OpenTargetRequest, OpenTargetRequestStream,
-    OpenTargetStrictTwoWayErrRequest, OpenTargetStrictTwoWayFieldsErrRequest, RunnerControlHandle,
-    RunnerRequest, RunnerRequestStream, SERVER_SUITE_VERSION, StartError, TeardownReason, Test,
-    UnknownMethodType,
+    ChildTargetRequest, ChildTargetRequestStream, ClosedTargetControlHandle,
+    ClosedTargetDeferredTwoWayResponder, ClosedTargetRequest, ClosedTargetRequestStream,
+    ClosedTargetTwoWayResultRequest, Empty, OneWayPayload, OpenTargetControlHandle,
+    OpenTargetFlexibleTwoWayErrRequest, OpenTargetFlexibleTwoWayFieldsErrRequest,
+    OpenTargetRequest, OpenTargetRequestStream, OpenTargetStrictTwoWayErrRequest,
+    OpenTargetStrictTwoWayFieldsErrRequest, RunnerControlHandle, RunnerRequest,
+    RunnerRequestStream, SERVER_SUITE_VERSION, StartError, TablePayload, TeardownReason, Test,
+    UnionPayload, UnknownMethodType,
 };
 use fuchsia_component::server::ServiceFs;
 use futures::future::{BoxFuture, Fuse};
 use futures::prelude::*;
 use futures::select;
+use futures::stream::FuturesUnordered;
 use log::info;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const DISABLED_TESTS: &[Test] = &[
     // This is for testing the test disabling functionality itself.
@@ -30,6 +33,18 @@ const DISABLED_TESTS: &[Test] = &[
     // have to set it to None at the end (see the other comment about
     // https://fxbug.dev/42161447 below), we effectively re-introduce the race condition.
     Test::EventSendingDoNotReportPeerClosed,
+    Test::FlexibleEventSendingDoNotReportPeerClosed,
+    // Rust ControlHandle::send_* returns Err(ServerResponseWrite) on event write
+    // failures without automatically shutting down the server channel (unlike Responder::send).
+    Test::EventSendsWrongHandleType,
+    Test::EventSendsTooFewRights,
+    Test::EventExceedsByteLimit,
+    Test::EventExceedsHandleLimit,
+    // Rust RequestStream dispatches EPITAPH_ORDINAL with the FLEXIBLE dynamic flag
+    // to _UnknownMethod instead of rejecting it as an unexpected message.
+    Test::ServerReceivesEpitaphFlexibleOpenProtocol,
+    Test::ServerReceivesEpitaphFlexibleAjarProtocol,
+    Test::ServerReceivesEpitaphFlexibleTwoWayOpenProtocol,
 ];
 
 // TestTag displays as the GoogleTest test name from the server suite harness.
@@ -67,7 +82,6 @@ fn get_teardown_reason(error: Option<fidl::Error>) -> TeardownReason {
         | fidl::Error::Utf8Error
         | fidl::Error::InvalidBitsValue
         | fidl::Error::InvalidEnumValue
-        | fidl::Error::UnknownUnionTag
         | fidl::Error::InvalidPresenceIndicator
         | fidl::Error::InvalidInlineBitInEnvelope
         | fidl::Error::InvalidInlineMarkerInEnvelope
@@ -75,6 +89,12 @@ fn get_teardown_reason(error: Option<fidl::Error>) -> TeardownReason {
         | fidl::Error::InvalidHostHandle
         | fidl::Error::IncorrectHandleSubtype { .. }
         | fidl::Error::MissingExpectedHandleRights { .. } => TeardownReason::DECODE_FAILURE,
+
+        // Rust uses Error::UnknownUnionTag for both decoding unknown strict
+        // union variants and re-encoding unknown flexible union variants.
+        fidl::Error::UnknownUnionTag => {
+            TeardownReason::DECODE_FAILURE | TeardownReason::ENCODE_FAILURE
+        }
 
         fidl::Error::IncompatibleMagicNumber(_) | fidl::Error::UnsupportedWireFormatVersion => {
             TeardownReason::INCOMPATIBLE_FORMAT
@@ -116,17 +136,77 @@ fn method_name(request_or_event: &impl std::fmt::Debug) -> String {
 // other errors (e.g. reply sending that should never fail), they should panic.
 type ErrorExpectedUnderTest = fidl::Error;
 
+async fn serve_child_target(mut stream: ChildTargetRequestStream) {
+    while let Ok(Some(request)) = stream.try_next().await {
+        match request {
+            ChildTargetRequest::Echo { v, responder } => {
+                responder.send(v).unwrap();
+            }
+        }
+    }
+}
+
 async fn serve_closed_target(
     mut stream: ClosedTargetRequestStream,
     runner_ctrl: RunnerControlHandle,
+    deferred_responders: Arc<Mutex<HashMap<u32, ClosedTargetDeferredTwoWayResponder>>>,
     tag: TestTag,
 ) -> Result<(), ErrorExpectedUnderTest> {
     info!("{tag} Serving ClosedTarget...");
-    while let Some(request) = stream.try_next().await? {
+    let mut child_futs: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
+    loop {
+        let request = select! {
+            item = stream.next() => match item {
+                Some(req) => req?,
+                None => break,
+            },
+            () = child_futs.select_next_some() => continue,
+        };
         info!("{tag} Handling ClosedTarget request: {}", method_name(&request));
         match request {
             ClosedTargetRequest::OneWayNoPayload { .. } => {
                 runner_ctrl.send_on_received_closed_target_one_way_no_payload().unwrap();
+            }
+            ClosedTargetRequest::OneWayStructPayload { v, .. } => {
+                runner_ctrl
+                    .send_on_received_closed_target_one_way(&OneWayPayload::StructV(v))
+                    .unwrap();
+            }
+            ClosedTargetRequest::OneWayTablePayload { payload, .. } => {
+                let v = payload.v.expect("expected table field v to be present");
+                runner_ctrl
+                    .send_on_received_closed_target_one_way(&OneWayPayload::TableV(v))
+                    .unwrap();
+            }
+            ClosedTargetRequest::OneWayUnionPayload { payload, .. } => {
+                let UnionPayload::V(v) = payload else {
+                    panic!("{tag} unexpected union value: {payload:?}");
+                };
+                runner_ctrl
+                    .send_on_received_closed_target_one_way(&OneWayPayload::UnionV(v))
+                    .unwrap();
+            }
+            ClosedTargetRequest::OneWaySignalableEvent { handle, .. } => {
+                let basic_info = handle.as_handle_ref().basic_info().unwrap();
+                runner_ctrl
+                    .send_on_received_closed_target_one_way(&OneWayPayload::Rights(
+                        basic_info.rights,
+                    ))
+                    .unwrap();
+            }
+            ClosedTargetRequest::OneWayByteVector { vec, .. } => {
+                runner_ctrl
+                    .send_on_received_closed_target_one_way(&OneWayPayload::Count(
+                        vec.len().try_into().unwrap(),
+                    ))
+                    .unwrap();
+            }
+            ClosedTargetRequest::OneWayHandleVector { vec, .. } => {
+                runner_ctrl
+                    .send_on_received_closed_target_one_way(&OneWayPayload::Count(
+                        vec.len().try_into().unwrap(),
+                    ))
+                    .unwrap();
             }
             ClosedTargetRequest::TwoWayNoPayload { responder } => {
                 responder.send().unwrap();
@@ -135,18 +215,10 @@ async fn serve_closed_target(
                 responder.send(v).unwrap();
             }
             ClosedTargetRequest::TwoWayTablePayload { payload, responder } => {
-                responder
-                    .send(&ClosedTargetTwoWayTablePayloadResponse {
-                        v: payload.v,
-                        ..Default::default()
-                    })
-                    .unwrap();
+                responder.send(&TablePayload { v: payload.v, ..Default::default() }).unwrap();
             }
             ClosedTargetRequest::TwoWayUnionPayload { payload, responder } => {
-                let ClosedTargetTwoWayUnionPayloadRequest::V(v) = payload else {
-                    panic!("{tag} unexpected union value: {payload:?}");
-                };
-                responder.send(&ClosedTargetTwoWayUnionPayloadResponse::V(v)).unwrap();
+                responder.send(&payload)?;
             }
             ClosedTargetRequest::TwoWayResult { payload, responder } => match payload {
                 ClosedTargetTwoWayResultRequest::Payload(value) => {
@@ -167,6 +239,10 @@ async fn serve_closed_target(
             ClosedTargetRequest::EchoAsTransferableSignalableEvent { handle, responder } => {
                 responder.send(fidl::Event::from(handle))?;
             }
+            ClosedTargetRequest::CreateEventWithoutTransferRight { responder } => {
+                let stripped = Event::create().replace_handle(Rights::SIGNAL).unwrap();
+                responder.send(stripped)?;
+            }
             ClosedTargetRequest::ByteVectorSize { vec, responder } => {
                 responder.send(vec.len().try_into().unwrap()).unwrap();
             }
@@ -184,6 +260,31 @@ async fn serve_closed_target(
                 }
                 responder.send(handles)?;
             }
+            ClosedTargetRequest::ByteAndHandleVectorSize { bytes, handles, responder } => {
+                responder
+                    .send(bytes.len().try_into().unwrap(), handles.len().try_into().unwrap())
+                    .unwrap();
+            }
+            ClosedTargetRequest::CreateNByteAndHandleVector {
+                num_bytes,
+                num_handles,
+                responder,
+            } => {
+                let bytes: Vec<u8> = vec![0; num_bytes.try_into().unwrap()];
+                let mut handles = Vec::new();
+                for _ in 0..num_handles {
+                    handles.push(Event::create());
+                }
+                responder.send(&bytes, handles)?;
+            }
+            ClosedTargetRequest::DeferredTwoWay { id, responder } => {
+                let prev = deferred_responders.lock().unwrap().insert(id, responder);
+                assert!(prev.is_none(), "{tag} duplicate deferred id {id}");
+                runner_ctrl.send_on_received_deferred_two_way(id).unwrap();
+            }
+            ClosedTargetRequest::OpenChild { server_end, .. } => {
+                child_futs.push(serve_child_target(server_end.into_stream()).boxed());
+            }
         }
     }
     Ok(())
@@ -198,6 +299,12 @@ async fn serve_ajar_target(
     while let Some(request) = stream.try_next().await? {
         info!("{tag} Handling AjarTarget request: {}", method_name(&request));
         match request {
+            AjarTargetRequest::StrictOneWay { .. } => {
+                runner_ctrl.send_on_received_ajar_target_strict_one_way().unwrap();
+            }
+            AjarTargetRequest::StrictTwoWay { responder } => {
+                responder.send().unwrap();
+            }
             AjarTargetRequest::_UnknownMethod { ordinal, .. } => {
                 runner_ctrl
                     .send_on_received_unknown_method(ordinal, UnknownMethodType::OneWay)
@@ -294,6 +401,20 @@ impl TargetControlHandle {
         }
     }
 
+    fn as_closed(&self) -> &ClosedTargetControlHandle {
+        match self {
+            TargetControlHandle::Closed(ctrl) => ctrl,
+            _ => panic!("target is not ClosedTarget"),
+        }
+    }
+
+    fn as_ajar(&self) -> &AjarTargetControlHandle {
+        match self {
+            TargetControlHandle::Ajar(ctrl) => ctrl,
+            _ => panic!("target is not AjarTarget"),
+        }
+    }
+
     fn as_open(&self) -> &OpenTargetControlHandle {
         match self {
             TargetControlHandle::Open(ctrl) => ctrl,
@@ -305,12 +426,18 @@ impl TargetControlHandle {
 struct RunnerServer {
     target_ctrl: Option<TargetControlHandle>,
     target_serve_fut: Fuse<BoxFuture<'static, Result<(), ErrorExpectedUnderTest>>>,
+    deferred_responders: Arc<Mutex<HashMap<u32, ClosedTargetDeferredTwoWayResponder>>>,
     tag: TestTag,
 }
 
 impl RunnerServer {
     fn new() -> RunnerServer {
-        RunnerServer { target_ctrl: None, target_serve_fut: Fuse::terminated(), tag: TestTag(None) }
+        RunnerServer {
+            target_ctrl: None,
+            target_serve_fut: Fuse::terminated(),
+            deferred_responders: Arc::new(Mutex::new(HashMap::new())),
+            tag: TestTag(None),
+        }
     }
 
     fn target_ctrl(&self) -> &TargetControlHandle {
@@ -327,9 +454,10 @@ impl RunnerServer {
                     self.handle_request(request.unwrap()).await;
                 }
                 result = &mut self.target_serve_fut => {
-                    // TODO(https://fxbug.dev/42161447): The control handle keeps the Target channel alive.
-                    // We must drop it otherwise the harness will hang waiting for PEER_CLOSED.
-                    // This shouldn't be necessary: control handles should hold weak references.
+                    // TODO(https://fxbug.dev/42161447): The control handle (and any stashed
+                    // responders) keep the Target channel alive. We must drop them otherwise the
+                    // harness will hang waiting for PEER_CLOSED.
+                    drop(std::mem::take(&mut *self.deferred_responders.lock().unwrap()));
                     self.target_ctrl = None;
                     info!("{} Target completed: {:?}", self.tag, &result);
                     let reason = get_teardown_reason(result.err());
@@ -364,8 +492,14 @@ impl RunnerServer {
                     AnyTarget::Closed(target) => {
                         let (stream, ctrl) = target.into_stream_and_control_handle();
                         self.target_ctrl = Some(TargetControlHandle::Closed(ctrl));
-                        self.target_serve_fut =
-                            serve_closed_target(stream, runner_ctrl, self.tag).boxed().fuse();
+                        self.target_serve_fut = serve_closed_target(
+                            stream,
+                            runner_ctrl,
+                            Arc::clone(&self.deferred_responders),
+                            self.tag,
+                        )
+                        .boxed()
+                        .fuse();
                     }
                     AnyTarget::Ajar(target) => {
                         let (stream, ctrl) = target.into_stream_and_control_handle();
@@ -383,8 +517,66 @@ impl RunnerServer {
                 responder.send(Ok(())).unwrap();
             }
             RunnerRequest::ShutdownWithEpitaph { epitaph_status, responder } => {
-                let status = Status::ok(epitaph_status);
-                self.target_ctrl().as_trait().shutdown_with_epitaph(status.into());
+                if let Some(ctrl) = &self.target_ctrl {
+                    let status = Status::ok(epitaph_status);
+                    ctrl.as_trait().shutdown_with_epitaph(status.into());
+                }
+                responder.send().unwrap();
+            }
+            RunnerRequest::CloseWithoutEpitaph { responder } => {
+                if let Some(ctrl) = &self.target_ctrl {
+                    ctrl.as_trait().shutdown();
+                }
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetNoPayloadEvent { responder } => {
+                self.target_ctrl().as_closed().send_on_event_no_payload().unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetStructPayloadEvent { v, responder } => {
+                self.target_ctrl().as_closed().send_on_event_struct_payload(v).unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetTablePayloadEvent { v, responder } => {
+                self.target_ctrl()
+                    .as_closed()
+                    .send_on_event_table_payload(&TablePayload { v: Some(v), ..Default::default() })
+                    .unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetUnionPayloadEvent { v, responder } => {
+                self.target_ctrl()
+                    .as_closed()
+                    .send_on_event_union_payload(&UnionPayload::V(v))
+                    .unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetTransferableSignalableEvent { handle, responder } => {
+                let _ = self
+                    .target_ctrl()
+                    .as_closed()
+                    .send_on_event_transferable_signalable_event(fidl::Event::from(handle));
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetByteVectorEvent { n, responder } => {
+                let bytes: Vec<u8> = vec![0; n.try_into().unwrap()];
+                let _ = self.target_ctrl().as_closed().send_on_event_byte_vector(&bytes);
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendClosedTargetHandleVectorEvent { n, responder } => {
+                let mut handles = Vec::new();
+                for _ in 0..n {
+                    handles.push(Event::create());
+                }
+                let _ = self.target_ctrl().as_closed().send_on_event_handle_vector(handles);
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendAjarTargetStrictEvent { responder } => {
+                self.target_ctrl().as_ajar().send_strict_event().unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::SendAjarTargetFlexibleEvent { responder } => {
+                self.target_ctrl().as_ajar().send_flexible_event().unwrap();
                 responder.send().unwrap();
             }
             RunnerRequest::SendOpenTargetStrictEvent { responder } => {
@@ -393,6 +585,26 @@ impl RunnerServer {
             }
             RunnerRequest::SendOpenTargetFlexibleEvent { responder } => {
                 self.target_ctrl().as_open().send_flexible_event().unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::CompleteDeferredTwoWay { id, responder } => {
+                let deferred = self
+                    .deferred_responders
+                    .lock()
+                    .unwrap()
+                    .remove(&id)
+                    .unwrap_or_else(|| panic!("{} no deferred call with id {id}", self.tag));
+                deferred.send(id).unwrap();
+                responder.send().unwrap();
+            }
+            RunnerRequest::DropDeferredTwoWay { id, responder } => {
+                let deferred = self
+                    .deferred_responders
+                    .lock()
+                    .unwrap()
+                    .remove(&id)
+                    .unwrap_or_else(|| panic!("{} no deferred call with id {id}", self.tag));
+                drop(deferred);
                 responder.send().unwrap();
             }
         }

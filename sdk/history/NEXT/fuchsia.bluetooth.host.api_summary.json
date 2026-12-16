@@ -490,12 +490,6 @@
     },
     {
         "kind": "union/member",
-        "name": "fuchsia.bluetooth.host/ProtocolRequest.gatt_server",
-        "ordinal": "3",
-        "type": "server_end:fuchsia.bluetooth.gatt/Server"
-    },
-    {
-        "kind": "union/member",
         "name": "fuchsia.bluetooth.host/ProtocolRequest.peripheral",
         "ordinal": "2",
         "type": "server_end:fuchsia.bluetooth.le/Peripheral"

@@ -4,9 +4,15 @@
 
 """Defines a WORKSPACE rule for generating SDK companion image targets."""
 
+load(
+    "//fuchsia/workspace:check_bazel_version.bzl",
+    "MIN_BAZEL_VERSION",
+    "assert_bazel_version",
+)
 load("//fuchsia/workspace:utils.bzl", "fetch_cipd_contents")
 
 def _fuchsia_products_repository_impl(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     if (bool(ctx.attr.cipd_bin) and bool(ctx.attr.ensure_file)) == bool(ctx.attr.metadata_file):
         fail("Either cipd_bin and ensure_file must be defined or metadata_file, but not both.")
 

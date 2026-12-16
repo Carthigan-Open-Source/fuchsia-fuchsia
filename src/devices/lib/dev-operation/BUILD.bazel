@@ -13,7 +13,6 @@ fx_cc_source_library_zx(
     srcs = ["alloc_checker.cc"],
     hdrs = [
         "include/lib/operation/ethernet.h",
-        "include/lib/operation/helpers/algorithm.h",
         "include/lib/operation/helpers/alloc_checker.h",
         "include/lib/operation/helpers/intrusive_container_node_utils.h",
         "include/lib/operation/helpers/intrusive_container_utils.h",
@@ -33,7 +32,10 @@ fx_cc_source_library_zx(
         "//src/devices/nand/drivers:__subpackages__",
         "//src/devices/usb/lib/usb:__pkg__",
     ],
-    deps = ["//src/lib/ddk"],
+    deps = [
+        "//src/lib/ddk",
+        "//zircon/third_party/ulib/safemath",
+    ],
 )
 
 fx_cc_source_library_zx(
@@ -41,7 +43,6 @@ fx_cc_source_library_zx(
     srcs = ["alloc_checker.cc"],
     hdrs = [
         "include/lib/operation/ethernet.h",
-        "include/lib/operation/helpers/algorithm.h",
         "include/lib/operation/helpers/alloc_checker.h",
         "include/lib/operation/helpers/intrusive_container_node_utils.h",
         "include/lib/operation/helpers/intrusive_container_utils.h",
@@ -59,12 +60,15 @@ fx_cc_source_library_zx(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88772b:__pkg__",
         "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:__pkg__",
         "//src/connectivity/ethernet/drivers/virtio:__pkg__",
         "//src/devices/usb/lib/usb:__pkg__",
-        "//src/media/audio/drivers/usb-audio:__pkg__",
     ],
-    deps = ["//sdk/lib/driver/compat/cpp:logging"],
+    deps = [
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//zircon/third_party/ulib/safemath",
+    ],
 )
 
 fx_cc_test_binary(

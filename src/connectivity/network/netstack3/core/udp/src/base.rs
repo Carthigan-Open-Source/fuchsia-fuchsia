@@ -1606,9 +1606,12 @@ fn receive_ip_packet<
 ) -> Result<(), (B, I::IcmpError)> {
     let LocalDeliveryPacketInfo { meta, header_info, marks, packet_type, gso_info } = info;
     let ReceiveIpPacketMeta { broadcast, transparent_override, parsing_context } = meta;
+    // A packet coalesced by GRO carries several datagrams, all but the last of
+    // which are `gso_size` bytes long. They're split back apart on delivery.
+    let datagrams = gso_info
+        .map_or(1, |GsoInfo { gso_segs, gso_size: _, ipv4_id_mode: _ }| u64::from(gso_segs.get()));
 
     trace_duration!("udp::receive_ip_packet");
-    CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx).rx.increment();
     trace!("received UDP packet: {:x?}", buffer.as_mut());
     let src_ip: I::Addr = src_ip.into_addr();
 
@@ -1619,9 +1622,12 @@ fn receive_ip_packet<
     )) else {
         // There isn't much we can do if the UDP packet is
         // malformed.
-        CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx).rx_malformed.increment();
+        let counters = CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx);
+        counters.rx.increment();
+        counters.rx_malformed.increment();
         return Ok(());
     };
+    CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx).rx.add(datagrams);
 
     let src_ip = if let Some(src_ip) = SpecifiedAddr::new(src_ip) {
         match src_ip.try_into() {
@@ -1629,7 +1635,7 @@ fn receive_ip_packet<
             Err(AddrIsMappedError {}) => {
                 CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx)
                     .rx_mapped_addr
-                    .increment();
+                    .add(datagrams);
                 trace!("udp::receive_ip_packet: mapped source address");
                 return Ok(());
             }
@@ -1649,7 +1655,7 @@ fn receive_ip_packet<
         Err(AddrIsMappedError {}) => {
             CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx)
                 .rx_mapped_addr
-                .increment();
+                .add(datagrams);
             trace!("udp::receive_ip_packet: mapped destination address");
             return Ok(());
         }
@@ -1728,7 +1734,7 @@ fn receive_ip_packet<
         buffer.undo_parse(parse_meta);
         CounterContext::<UdpCountersWithoutSocket<I>>::counters(core_ctx)
             .rx_unknown_dest_port
-            .increment();
+            .add(datagrams);
         Err((buffer, I::IcmpError::port_unreachable()))
     } else {
         Ok(())
@@ -1736,6 +1742,11 @@ fn receive_ip_packet<
 }
 
 /// Tries to deliver the given UDP packet to the given UDP socket.
+///
+/// If `gso_info` is set, `packet` was coalesced by GRO: the socket ingress
+/// filter sees the coalesced packet along with `gso_info`, and if accepted, the
+/// payload is split into `gso_size`-byte datagrams (save for a possibly shorter
+/// last one) for socket delivery.
 fn try_deliver<
     I: IpExt,
     CC: StateContext<I, BC> + UdpCounterContext<I, CC::WeakDeviceId, BC>,
@@ -1795,6 +1806,8 @@ fn try_deliver<
         let packet_buf = FragmentedByteSlice::new(&mut slices);
         let header_len = ip_prefix.len() + ip_options.len() + udp_header.len();
         let marks = BC::update_ingress_marks(*packet_marks, state.options().marks());
+        // Pass the coalesced GRO packet along with `gso_info` to the socket
+        // ingress filter as-is before splitting into individual datagrams.
         let filter_result = bindings_ctx.socket_ops_filter().on_ingress(
             WireI::VERSION,
             packet_buf,
@@ -1809,7 +1822,23 @@ fn try_deliver<
 
         match filter_result {
             SocketIngressFilterResult::Accept => {
-                Some(bindings_ctx.receive_udp(id, device_id, meta, packet.body()))
+                let mut counts = DeliveryCounts::default();
+                let mut deliver_one = |data: &[u8], meta: UdpPacketMeta<I>| {
+                    counts.delivered += 1;
+                    match bindings_ctx.receive_udp(id, device_id, meta, data) {
+                        Ok(()) => {}
+                        Err(ReceiveUdpError::QueueFull) => counts.queue_full += 1,
+                    }
+                };
+                match gso_info {
+                    None => deliver_one(data, meta),
+                    Some(GsoInfo { gso_size, gso_segs: _, ipv4_id_mode: _ }) => {
+                        for datagram in data.chunks(usize::from(gso_size.get())) {
+                            deliver_one(datagram, meta.clone());
+                        }
+                    }
+                }
+                Some(counts)
             }
             SocketIngressFilterResult::Drop => None,
         }
@@ -1817,17 +1846,24 @@ fn try_deliver<
 
     match delivered {
         None => false,
-        Some(result) => {
-            core_ctx.increment_both(id, |c| &c.rx_delivered);
-            match result {
-                Ok(()) => {}
-                Err(ReceiveUdpError::QueueFull) => {
-                    core_ctx.increment_both(id, |c| &c.rx_queue_full);
-                }
+        Some(DeliveryCounts { delivered, queue_full }) => {
+            core_ctx.add_both_usize(id, delivered, |c| &c.rx_delivered);
+            if queue_full != 0 {
+                core_ctx.add_both_usize(id, queue_full, |c| &c.rx_queue_full);
             }
             true
         }
     }
+}
+
+/// Per-socket delivery counts for one or more datagrams.
+#[derive(Default)]
+struct DeliveryCounts {
+    /// The number of datagrams delivered to the socket.
+    delivered: usize,
+    /// The number of datagrams that were dropped because the socket's receive
+    /// queue was full.
+    queue_full: usize,
 }
 
 /// A wrapper for [`try_deliver`] that supports dual stack delivery.
@@ -4324,6 +4360,87 @@ mod tests {
                     rx_queue_full: 1,
                     ..Default::default()
                 },
+            )],
+        )
+    }
+
+    /// Tests that a UDP packet coalesced by GRO is split back into its
+    /// constituent datagrams on delivery.
+    #[ip_test(I)]
+    #[test_case(&[4, 4, 4, 2]; "shorter last datagram")]
+    #[test_case(&[4, 4, 4]; "equal datagrams")]
+    #[test_case(&[4]; "single datagram")]
+    fn test_receive_udp_gro_coalesced<I: TestIpExt>(datagram_lens: &[usize]) {
+        set_logger_for_test();
+        let mut ctx = UdpFakeDeviceCtx::with_core_ctx(UdpFakeDeviceCoreCtx::new_fake_device::<I>());
+        let mut api = UdpApi::<I, _>::new(ctx.as_mut());
+        let local_ip = local_ip::<I>();
+        let remote_ip = remote_ip::<I>();
+        let socket = api.create();
+        api.listen(&socket, Some(ZonedAddr::Unzoned(local_ip)), Some(LOCAL_PORT))
+            .expect("listen_udp failed");
+
+        let datagrams = datagram_lens
+            .iter()
+            .enumerate()
+            .map(|(i, len)| vec![u8::try_from(i).unwrap(); *len])
+            .collect::<Vec<_>>();
+        let body = datagrams.concat();
+        let buffer =
+            UdpPacketBuilder::new(remote_ip.get(), local_ip.get(), Some(REMOTE_PORT), LOCAL_PORT)
+                .wrap_body(Buf::new(body, ..))
+                .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                .unwrap()
+                .into_inner();
+
+        let (core_ctx, bindings_ctx) = api.contexts();
+        <UdpIpTransportContext as IpTransportContext<I, _, _>>::receive_ip_packet(
+            core_ctx,
+            bindings_ctx,
+            &FakeDeviceId,
+            I::into_recv_src_addr(remote_ip.get()),
+            local_ip,
+            buffer,
+            &mut LocalDeliveryPacketInfo {
+                gso_info: Some(GsoInfo {
+                    gso_size: NonZeroU16::new(4).unwrap(),
+                    gso_segs: NonZeroU16::new(datagram_lens.len().try_into().unwrap()).unwrap(),
+                    ipv4_id_mode: None,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("receive udp packet should succeed");
+
+        let meta = UdpPacketMeta::<I> {
+            src_ip: remote_ip.get(),
+            src_port: Some(REMOTE_PORT),
+            dst_ip: local_ip.get(),
+            dst_port: LOCAL_PORT,
+            dscp_and_ecn: DscpAndEcn::default(),
+        };
+        assert_eq!(
+            bindings_ctx.state.received::<I>(),
+            &HashMap::from([(
+                socket.downgrade(),
+                SocketReceived {
+                    packets: datagrams
+                        .into_iter()
+                        .map(|body| ReceivedPacket { meta: meta.clone(), body })
+                        .collect(),
+                    max_size: usize::MAX
+                }
+            )])
+        );
+        let delivered = u64::try_from(datagram_lens.len()).unwrap();
+        assert_counters(
+            api.core_ctx(),
+            CounterExpectationsWithSocket { rx_delivered: delivered, ..Default::default() },
+            CounterExpectationsWithoutSocket { rx: delivered, ..Default::default() },
+            [(
+                &socket,
+                CounterExpectationsWithSocket { rx_delivered: delivered, ..Default::default() },
             )],
         )
     }

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use chrono::DateTime;
-use chrono::naive::NaiveDateTime;
 use objects::{Builder, ObexObjectError as Error, Parser};
 use std::collections::HashSet;
 use std::fmt;
@@ -15,7 +14,7 @@ use xml::reader::{ParserConfig, XmlEvent};
 use xml::writer::{EmitterConfig, XmlEvent as XmlWriteEvent};
 
 use crate::MessageType;
-use crate::packets::{ISO_8601_TIME_FORMAT, bool_to_string, str_to_bool, truncate_string};
+use crate::packets::{MapTimestamp, bool_to_string, parse_handle, str_to_bool, truncate_string};
 
 // From MAP v1.4.2 section 3.1.6 Message-Listing Object:
 //
@@ -208,7 +207,7 @@ impl FromStr for MessagesListingVersion {
 pub enum AttributeV1_0 {
     Handle(u64),
     Subject(String),
-    Datetime(NaiveDateTime),
+    Datetime(MapTimestamp),
     SenderName(String),
     SenderAddressing(String),
     ReplyToAddressing(String),
@@ -248,20 +247,7 @@ impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
     fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
         let attr_name = src.name.local_name.as_str();
         let attribute = match attr_name {
-            HANDLE_ATTR => {
-                // MAP v1.4.2 section 3.1.6.1 - "handle" is the message handle in hexadecimal representation with up to 16
-                // digits; leading zero digits may be used so the MCE shall accept both handles with and without leading zeros.
-                if src.value.len() > 16 {
-                    return Err(Error::invalid_data(&src.value));
-                }
-                Self::Handle(u64::from_be_bytes(
-                    hex::decode(format!("{:0>16}", src.value.as_str()))
-                        .map_err(|e| Error::invalid_data(e))?
-                        .as_slice()
-                        .try_into()
-                        .unwrap(),
-                ))
-            }
+            HANDLE_ATTR => Self::Handle(parse_handle(&src.value)?),
             SUBJECT_ATTR => {
                 // MAP v1.4.2 section 3.1.6.1 - "subject" parameter shall not exceed 256 bytes.
                 if src.value.len() > 256 {
@@ -269,10 +255,7 @@ impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
                 }
                 Self::Subject(src.value.clone())
             }
-            DATETIME_ATTR => Self::Datetime(
-                NaiveDateTime::parse_from_str(src.value.as_str(), ISO_8601_TIME_FORMAT)
-                    .map_err(|e| Error::invalid_data(e))?,
-            ),
+            DATETIME_ATTR => Self::Datetime(src.value.parse()?),
             // Below attributes have max byte data length 256 limit. See MAP v1.5.2 section 3.1.6.1 for details.
             SENDER_NAME_ATTR => Self::SenderName(truncate_string(&src.value, 256)),
             SENDER_ADDRESSING_ATTR => Self::SenderAddressing(truncate_string(&src.value, 256)),
@@ -345,7 +328,7 @@ impl AttributeV1_0 {
         match self {
             Self::Handle(v) => hex::encode(v.to_be_bytes()),
             Self::Subject(v) => truncate_string(v, 256),
-            Self::Datetime(v) => v.format(ISO_8601_TIME_FORMAT).to_string(),
+            Self::Datetime(v) => v.to_string(),
             Self::SenderName(v) => v.clone(),
             Self::SenderAddressing(v) => v.clone(),
             Self::ReplyToAddressing(v) => v.clone(),
@@ -370,7 +353,9 @@ impl AttributeV1_0 {
         let required_attrs = vec![
             AttributeV1_0::Handle(0),
             AttributeV1_0::Subject(String::new()),
-            AttributeV1_0::Datetime(DateTime::from_timestamp(0, 0).unwrap().naive_utc()),
+            AttributeV1_0::Datetime(MapTimestamp::Local(
+                DateTime::from_timestamp(0, 0).unwrap().naive_utc(),
+            )),
             AttributeV1_0::RecipientAddressing(Vec::new()),
             AttributeV1_0::Type(MessageType::Email),
         ];
@@ -777,7 +762,7 @@ impl Builder for MessagesListing {
 mod tests {
     use super::*;
 
-    use chrono::{NaiveDate, NaiveTime};
+    use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
     use std::fs;
     use std::io::Cursor;
 
@@ -825,10 +810,10 @@ mod tests {
             Message::v1_0(HashSet::from([
                 AttributeV1_0::Handle(0x20000100001u64),
                 AttributeV1_0::Subject("Hello".to_string()),
-                AttributeV1_0::Datetime(NaiveDateTime::new(
+                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
                     NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                )),
+                ))),
                 AttributeV1_0::SenderName("Jamie".to_string()),
                 AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
                 AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
@@ -846,10 +831,10 @@ mod tests {
             Message::v1_0(HashSet::from([
                 AttributeV1_0::Handle(0x20000100002u64),
                 AttributeV1_0::Subject("Guten Tag".to_string()),
-                AttributeV1_0::Datetime(NaiveDateTime::new(
+                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2007, 12, 14).unwrap(),
                     NaiveTime::from_hms_opt(09, 22, 00).unwrap(),
-                )),
+                ))),
                 AttributeV1_0::SenderName("Dmitri".to_string()),
                 AttributeV1_0::SenderAddressing("8765432109".to_string()),
                 AttributeV1_0::RecipientAddressing(vec!["+49-9012-345678".to_string()]),
@@ -867,10 +852,10 @@ mod tests {
             Message::v1_0(HashSet::from([
                 AttributeV1_0::Handle(0x20000100003u64),
                 AttributeV1_0::Subject("Ohayougozaimasu".to_string()),
-                AttributeV1_0::Datetime(NaiveDateTime::new(
+                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2007, 12, 15).unwrap(),
                     NaiveTime::from_hms_opt(13, 43, 26).unwrap(),
-                )),
+                ))),
                 AttributeV1_0::SenderName("Andy".to_string()),
                 AttributeV1_0::SenderAddressing("+49-7654-321098".to_string()),
                 AttributeV1_0::RecipientAddressing(vec!["+49-89-01234567".to_string()]),
@@ -888,10 +873,10 @@ mod tests {
             Message::v1_0(HashSet::from([
                 AttributeV1_0::Handle(0x20000100000u64),
                 AttributeV1_0::Subject("Bonjour".to_string()),
-                AttributeV1_0::Datetime(NaiveDateTime::new(
+                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2007, 12, 15).unwrap(),
                     NaiveTime::from_hms_opt(17, 12, 04).unwrap(),
-                )),
+                ))),
                 AttributeV1_0::SenderName("Marc".to_string()),
                 AttributeV1_0::SenderAddressing("marc@carworkinggroup.bluetooth".to_string()),
                 AttributeV1_0::RecipientAddressing(vec![
@@ -918,10 +903,10 @@ mod tests {
                 HashSet::from([
                     AttributeV1_0::Handle(0x20000100001u64),
                     AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
-                    AttributeV1_0::Datetime(NaiveDateTime::new(
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
                         NaiveTime::from_hms_opt(09, 50, 00).unwrap(),
-                    )),
+                    ))),
                     AttributeV1_0::SenderName("Max".to_string()),
                     AttributeV1_0::SenderAddressing("4924689753@s.whateverapp.net".to_string()),
                     AttributeV1_0::RecipientAddressing(vec!["".to_string()]),
@@ -945,10 +930,10 @@ mod tests {
                 HashSet::from([
                     AttributeV1_0::Handle(0x20000100002u64),
                     AttributeV1_0::Subject("What’s the progress Max?".to_string()),
-                    AttributeV1_0::Datetime(NaiveDateTime::new(
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2014, 07, 05).unwrap(),
                         NaiveTime::from_hms_opt(09, 22, 00).unwrap(),
-                    )),
+                    ))),
                     AttributeV1_0::SenderName("Jonas".to_string()),
                     AttributeV1_0::SenderAddressing("4913579864@s.whateverapp.net".to_string()),
                     AttributeV1_0::RecipientAddressing(vec!["".to_string()]),
@@ -1016,10 +1001,10 @@ mod tests {
             messages: vec![Message::v1_0(HashSet::from([
                 AttributeV1_0::Handle(0x20000100001u64),
                 AttributeV1_0::Subject("Hello".to_string()),
-                AttributeV1_0::Datetime(NaiveDateTime::new(
+                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
                     NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                )),
+                ))),
                 AttributeV1_0::SenderName("Jamie".to_string()),
                 AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
                 AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
@@ -1047,10 +1032,10 @@ mod tests {
                 HashSet::from([
                     AttributeV1_0::Handle(0x20000100001u64),
                     AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
-                    AttributeV1_0::Datetime(NaiveDateTime::new(
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
                         NaiveTime::from_hms_opt(09, 50, 00).unwrap(),
-                    )),
+                    ))),
                     AttributeV1_0::SenderName("Max".to_string()),
                     AttributeV1_0::SenderAddressing("4924689753@s.whateverapp.net".to_string()),
                     AttributeV1_0::RecipientAddressing(vec!["".to_string()]),
@@ -1086,10 +1071,10 @@ mod tests {
                 Message::v1_0(HashSet::from([
                     AttributeV1_0::Handle(0x20000100001u64),
                     AttributeV1_0::Subject("Hello".to_string()),
-                    AttributeV1_0::Datetime(NaiveDateTime::new(
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
                         NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                    )),
+                    ))),
                     AttributeV1_0::SenderName("Jamie".to_string()),
                     AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
                     AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
@@ -1105,10 +1090,10 @@ mod tests {
                     HashSet::from([
                         AttributeV1_0::Handle(0x20000100001u64),
                         AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
-                        AttributeV1_0::Datetime(NaiveDateTime::new(
+                        AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                             NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
                             NaiveTime::from_hms_opt(09, 50, 00).unwrap(),
-                        )),
+                        ))),
                         AttributeV1_0::SenderName("Max".to_string()),
                         AttributeV1_0::SenderAddressing("4924689753@s.whateverapp.net".to_string()),
                         AttributeV1_0::RecipientAddressing(vec!["".to_string()]),
@@ -1130,5 +1115,122 @@ mod tests {
         let mut buf = Vec::new();
         assert_eq!(messages_listing.mime_type(), "application/xml");
         let _ = messages_listing.build(&mut buf).expect_err("should have failed");
+    }
+
+    #[fuchsia::test]
+    fn parse_and_build_messages_listing_with_local_datetime() {
+        let expected = MapTimestamp::Local(
+            NaiveDate::from_ymd_opt(2014, 7, 6).unwrap().and_hms_opt(9, 50, 0).unwrap(),
+        );
+
+        let v1_1_xml = r#"<MAP-msg-listing version="1.1">
+            <msg handle="1" subject="A" datetime="20140706T095000" recipient_addressing="" type="IM" size="10" conversation_id="E1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4" direction="incoming"/>
+        </MAP-msg-listing>"#;
+        let v1_1_listing =
+            MessagesListing::parse(Cursor::new(v1_1_xml)).expect("valid v1.1 listing");
+        let Message::V1_1 { attrs_v1_0, .. } = &v1_1_listing.messages[0] else {
+            panic!("expected v1.1 message");
+        };
+        assert!(
+            attrs_v1_0.iter().any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected))
+        );
+        let mut v1_1_buf = Vec::new();
+        v1_1_listing.build(&mut v1_1_buf).expect("v1.1 build should succeed");
+        assert!(
+            String::from_utf8(v1_1_buf.clone()).unwrap().contains("datetime=\"20140706T095000\"")
+        );
+        assert_eq!(
+            MessagesListing::parse(Cursor::new(v1_1_buf)).expect("v1.1 reparse should succeed"),
+            v1_1_listing
+        );
+
+        let v1_0_xml = r#"<MAP-msg-listing version="1.0">
+            <msg handle="1" subject="A" datetime="20140706T095000" recipient_addressing="+123" type="SMS_GSM" size="10"/>
+        </MAP-msg-listing>"#;
+        let v1_0_listing =
+            MessagesListing::parse(Cursor::new(v1_0_xml)).expect("valid v1.0 listing");
+        let Message::V1_0 { attrs } = &v1_0_listing.messages[0] else {
+            panic!("expected v1.0 message");
+        };
+        assert!(attrs.iter().any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected)));
+        let mut v1_0_buf = Vec::new();
+        v1_0_listing.build(&mut v1_0_buf).expect("v1.0 build should succeed");
+        assert!(
+            String::from_utf8(v1_0_buf.clone()).unwrap().contains("datetime=\"20140706T095000\"")
+        );
+        assert_eq!(
+            MessagesListing::parse(Cursor::new(v1_0_buf)).expect("v1.0 reparse should succeed"),
+            v1_0_listing
+        );
+    }
+
+    #[fuchsia::test]
+    fn parse_and_build_messages_listing_with_utc_offset_datetime() {
+        let xml = r#"<MAP-msg-listing version="1.1">
+            <msg handle="1" subject="A" datetime="20140706T095000+0530" recipient_addressing="" type="IM" size="10" conversation_id="E1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4" direction="incoming"/>
+            <msg handle="2" subject="B" datetime="20140705T092200-0800" recipient_addressing="" type="IM" size="20" conversation_id="E1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4" direction="incoming"/>
+        </MAP-msg-listing>"#;
+
+        let listing = MessagesListing::parse(Cursor::new(xml)).expect("valid listing");
+        assert_eq!(listing.messages.len(), 2);
+
+        let extract_datetime = |msg: &Message| match msg {
+            Message::V1_1 { attrs_v1_0, .. } => attrs_v1_0.iter().find_map(|a| match a {
+                AttributeV1_0::Datetime(dt) => Some(*dt),
+                _ => None,
+            }),
+            _ => None,
+        };
+
+        let expected_first = MapTimestamp::Offset(
+            NaiveDate::from_ymd_opt(2014, 7, 6)
+                .unwrap()
+                .and_hms_opt(9, 50, 0)
+                .unwrap()
+                .and_local_timezone(FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap())
+                .unwrap(),
+        );
+        let expected_second = MapTimestamp::Offset(
+            NaiveDate::from_ymd_opt(2014, 7, 5)
+                .unwrap()
+                .and_hms_opt(9, 22, 0)
+                .unwrap()
+                .and_local_timezone(FixedOffset::west_opt(8 * 3600).unwrap())
+                .unwrap(),
+        );
+
+        assert_eq!(extract_datetime(&listing.messages[0]), Some(expected_first));
+        assert_eq!(extract_datetime(&listing.messages[1]), Some(expected_second));
+
+        let mut buf = Vec::new();
+        listing.build(&mut buf).expect("build should succeed");
+        let built_xml = String::from_utf8(buf.clone()).expect("valid utf8");
+        assert!(built_xml.contains("datetime=\"20140706T095000+0530\""));
+        assert!(built_xml.contains("datetime=\"20140705T092200-0800\""));
+
+        let reparsed = MessagesListing::parse(Cursor::new(buf)).expect("reparse should succeed");
+        assert_eq!(extract_datetime(&reparsed.messages[0]), Some(expected_first));
+        assert_eq!(extract_datetime(&reparsed.messages[1]), Some(expected_second));
+
+        let v1_0_xml = r#"<MAP-msg-listing version="1.0">
+            <msg handle="1" subject="A" datetime="20140706T095000+0530" recipient_addressing="+123" type="SMS_GSM" size="10"/>
+        </MAP-msg-listing>"#;
+        let v1_0_listing =
+            MessagesListing::parse(Cursor::new(v1_0_xml)).expect("valid v1.0 listing");
+        let Message::V1_0 { attrs } = &v1_0_listing.messages[0] else {
+            panic!("expected v1.0 message");
+        };
+        assert!(
+            attrs.iter().any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected_first))
+        );
+        let mut v1_0_buf = Vec::new();
+        v1_0_listing.build(&mut v1_0_buf).expect("v1.0 build should succeed");
+        assert!(String::from_utf8(v1_0_buf).unwrap().contains("datetime=\"20140706T095000+0530\""));
+
+        let invalid_dt_xml = r#"<MAP-msg-listing version="1.0">
+            <msg handle="1" subject="A" datetime="20140706T095000Z" recipient_addressing="+123" type="SMS_GSM" size="10"/>
+        </MAP-msg-listing>"#;
+        let _ = MessagesListing::parse(Cursor::new(invalid_dt_xml))
+            .expect_err("invalid datetime should fail");
     }
 }

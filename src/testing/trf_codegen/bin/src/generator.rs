@@ -5,7 +5,9 @@
 // Generates final FIDL, component manifest (CML), and Rust integration artifacts
 // from the validated AST.
 
-use crate::consistency_checker::AutoRoutes;
+use crate::consistency_checker::{
+    AutoRoutes, ComponentManifest, ConfigType, collect_known_protocols, resolve_rust_marker_to_fidl,
+};
 use crate::parser::ParsedAstResult;
 use anyhow::Result;
 use handlebars::Handlebars;
@@ -161,6 +163,7 @@ closed protocol {{struct_name}}Control {
 /// and accepting a `hat` configuration parameter.
 fn generate_iu_cml(
     ast: &ParsedAstResult,
+    manifest: Option<&ComponentManifest>,
     iu_bin_name: &str,
     target_name: Option<&str>,
 ) -> Result<String> {
@@ -194,10 +197,13 @@ fn generate_iu_cml(
     ]
 }"##;
 
+    let known_protocols = collect_known_protocols(ast, manifest);
     let mut protocols = Vec::new();
     for mock_declaration in &ast.mock_declarations {
-        if !protocols.contains(&mock_declaration.protocol) {
-            protocols.push(mock_declaration.protocol.clone());
+        let resolved_protocol =
+            resolve_rust_marker_to_fidl(&mock_declaration.protocol, &known_protocols);
+        if !protocols.contains(&resolved_protocol) {
+            protocols.push(resolved_protocol);
         }
         if mock_declaration.has_control_impl {
             let control_protocol =
@@ -219,6 +225,7 @@ fn generate_iu_cml(
 /// and control proxies.
 fn generate_iu_component_source(
     ast: &ParsedAstResult,
+    manifest: Option<&ComponentManifest>,
     mock_paths: &[String],
     target_name: Option<&str>,
 ) -> Result<String> {
@@ -326,10 +333,12 @@ async fn run_{{struct_name}}() -> Result<(), Error> {
         })
         .collect();
 
+    let known_protocols = collect_known_protocols(ast, manifest);
     let mut mocks = Vec::new();
     for mock in &ast.mock_declarations {
-        let proto = fidl_name_to_protocol(&mock.protocol);
-        let fidl_crate = fidl_name_to_rust_crate(&mock.protocol);
+        let resolved_protocol = resolve_rust_marker_to_fidl(&mock.protocol, &known_protocols);
+        let proto = fidl_name_to_protocol(&resolved_protocol);
+        let fidl_crate = fidl_name_to_rust_crate(&resolved_protocol);
         let snake_proto = to_snake_case(&proto);
 
         let mut control_methods = Vec::new();
@@ -361,11 +370,212 @@ async fn run_{{struct_name}}() -> Result<(), Error> {
     Ok(reg.render("iu_rs", &data)?)
 }
 
+fn format_config_override_value(
+    config_value: &crate::parser::ConfigValue,
+    expected_type: Option<&ConfigType>,
+) -> Result<String> {
+    match config_value {
+        crate::parser::ConfigValue::Boolean(bool_value) => {
+            Ok(format!("fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool({bool_value}))"))
+        }
+        crate::parser::ConfigValue::Integer(integer_value) => {
+            format_scalar_int_override(*integer_value, expected_type)
+        }
+        crate::parser::ConfigValue::String(string_value) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::String({string_value:?}.into()))"
+        )),
+        crate::parser::ConfigValue::Vector(elements) => {
+            format_vector_override(elements, expected_type)
+        }
+    }
+}
+
+fn format_scalar_int_override(
+    integer_value: i128,
+    expected_type: Option<&ConfigType>,
+) -> Result<String> {
+    match expected_type {
+        Some(ConfigType::Uint8) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint8({integer_value}u8))"
+        )),
+        Some(ConfigType::Uint16) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint16({integer_value}u16))"
+        )),
+        Some(ConfigType::Uint32) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint32({integer_value}u32))"
+        )),
+        Some(ConfigType::Uint64) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint64({integer_value}u64))"
+        )),
+        Some(ConfigType::Int8) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Int8({integer_value}i8))"
+        )),
+        Some(ConfigType::Int16) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Int16({integer_value}i16))"
+        )),
+        Some(ConfigType::Int32) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Int32({integer_value}i32))"
+        )),
+        Some(ConfigType::Int64) => Ok(format!(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Int64({integer_value}i64))"
+        )),
+        None => {
+            if (i64::MIN as i128..=i64::MAX as i128).contains(&integer_value) {
+                Ok(format!(
+                    "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Int64({integer_value}i64))"
+                ))
+            } else if (0..=u64::MAX as i128).contains(&integer_value) {
+                Ok(format!(
+                    "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint64({integer_value}u64))"
+                ))
+            } else {
+                anyhow::bail!(
+                    "Integer config override value {integer_value} is outside 64-bit bounds"
+                )
+            }
+        }
+        Some(unexpected_type) => {
+            anyhow::bail!(
+                "Expected {unexpected_type:?} config override, got integer {integer_value}"
+            )
+        }
+    }
+}
+
+fn format_empty_vector_override(expected_element_type: Option<&ConfigType>) -> Result<String> {
+    let variant = match expected_element_type {
+        Some(ConfigType::Boolean) => "BoolVector",
+        Some(ConfigType::Uint8) => "Uint8Vector",
+        Some(ConfigType::Uint16) => "Uint16Vector",
+        Some(ConfigType::Uint32) => "Uint32Vector",
+        Some(ConfigType::Uint64) => "Uint64Vector",
+        Some(ConfigType::Int8) => "Int8Vector",
+        Some(ConfigType::Int16) => "Int16Vector",
+        Some(ConfigType::Int32) => "Int32Vector",
+        Some(ConfigType::Int64) => "Int64Vector",
+        Some(ConfigType::String) => "StringVector",
+        _ => anyhow::bail!(
+            "Cannot infer element type for empty vector config override; provide `tested_component_manifest` so the schema element type can be resolved"
+        ),
+    };
+    Ok(format!("fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::{variant}(vec![]))"))
+}
+
+fn select_int_vector_variant_and_suffix(
+    elements: &[crate::parser::ConfigValue],
+    expected_element_type: Option<&ConfigType>,
+) -> Result<(&'static str, &'static str)> {
+    match expected_element_type {
+        Some(ConfigType::Uint8) => Ok(("Uint8Vector", "u8")),
+        Some(ConfigType::Uint16) => Ok(("Uint16Vector", "u16")),
+        Some(ConfigType::Uint32) => Ok(("Uint32Vector", "u32")),
+        Some(ConfigType::Uint64) => Ok(("Uint64Vector", "u64")),
+        Some(ConfigType::Int8) => Ok(("Int8Vector", "i8")),
+        Some(ConfigType::Int16) => Ok(("Int16Vector", "i16")),
+        Some(ConfigType::Int32) => Ok(("Int32Vector", "i32")),
+        Some(ConfigType::Int64) => Ok(("Int64Vector", "i64")),
+        None => {
+            let all_fit_i64 = elements.iter().all(|element| {
+                matches!(element, crate::parser::ConfigValue::Integer(value) if (i64::MIN as i128..=i64::MAX as i128).contains(value))
+            });
+            let all_fit_u64 = elements.iter().all(|element| {
+                matches!(element, crate::parser::ConfigValue::Integer(value) if (0..=u64::MAX as i128).contains(value))
+            });
+            if all_fit_i64 {
+                Ok(("Int64Vector", "i64"))
+            } else if all_fit_u64 {
+                Ok(("Uint64Vector", "u64"))
+            } else {
+                anyhow::bail!("Integer config vector contains values outside 64-bit bounds")
+            }
+        }
+        Some(unexpected_type) => {
+            anyhow::bail!("Expected {unexpected_type:?} config vector element, got integer")
+        }
+    }
+}
+
+fn format_int_vector_override(
+    elements: &[crate::parser::ConfigValue],
+    expected_element_type: Option<&ConfigType>,
+) -> Result<String> {
+    let (variant_name, literal_suffix) =
+        select_int_vector_variant_and_suffix(elements, expected_element_type)?;
+    let mut formatted_items = Vec::with_capacity(elements.len());
+    for element in elements {
+        if let crate::parser::ConfigValue::Integer(integer_value) = element {
+            formatted_items.push(format!("{integer_value}{literal_suffix}"));
+        } else {
+            anyhow::bail!("Mixed element types in integer config vector");
+        }
+    }
+    Ok(format!(
+        "fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::{variant_name}(vec![{}]))",
+        formatted_items.join(", ")
+    ))
+}
+
+fn format_bool_vector_override(elements: &[crate::parser::ConfigValue]) -> Result<String> {
+    let mut formatted_items = Vec::with_capacity(elements.len());
+    for element in elements {
+        if let crate::parser::ConfigValue::Boolean(bool_value) = element {
+            formatted_items.push(bool_value.to_string());
+        } else {
+            anyhow::bail!("Mixed element types in boolean config vector");
+        }
+    }
+    Ok(format!(
+        "fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::BoolVector(vec![{}]))",
+        formatted_items.join(", ")
+    ))
+}
+
+fn format_string_vector_override(elements: &[crate::parser::ConfigValue]) -> Result<String> {
+    let mut formatted_items = Vec::with_capacity(elements.len());
+    for element in elements {
+        if let crate::parser::ConfigValue::String(string_value) = element {
+            formatted_items.push(format!("{string_value:?}.into()"));
+        } else {
+            anyhow::bail!("Mixed element types in string config vector");
+        }
+    }
+    Ok(format!(
+        "fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::StringVector(vec![{}]))",
+        formatted_items.join(", ")
+    ))
+}
+
+fn format_vector_override(
+    elements: &[crate::parser::ConfigValue],
+    expected_type: Option<&ConfigType>,
+) -> Result<String> {
+    let expected_element_type = match expected_type {
+        Some(ConfigType::VectorOf(inner_type)) => Some(inner_type.as_ref()),
+        _ => None,
+    };
+    if elements.is_empty() {
+        return format_empty_vector_override(expected_element_type);
+    }
+    match &elements[0] {
+        crate::parser::ConfigValue::Boolean(_) => format_bool_vector_override(elements),
+        crate::parser::ConfigValue::String(_) => format_string_vector_override(elements),
+        crate::parser::ConfigValue::Integer(_) => {
+            format_int_vector_override(elements, expected_element_type)
+        }
+        crate::parser::ConfigValue::Vector(_) => {
+            anyhow::bail!("Nested vectors of vectors in configs are not supported")
+        }
+    }
+}
 /// Emits Rust source code for the generated `realm_builder_generated.rs` used by TD
-fn generate_realm_builder_rs(ast: &ParsedAstResult, target_name: Option<&str>) -> Result<String> {
+fn generate_realm_builder_rs(
+    ast: &ParsedAstResult,
+    manifest: Option<&ComponentManifest>,
+    target_name: Option<&str>,
+) -> Result<String> {
     let suffix = target_name.unwrap_or("test").replace("_", "").replace("-", "");
     let template = format!(
-        "// Auto-generated RealmBuilder wrapper for TD\n\n#![allow(unused_imports, unused_crate_dependencies, non_camel_case_types, non_snake_case)]\nuse anyhow::Result;\nuse fidl_fuchsia_trf_factory::{{ConfigOverride, ConfigValue}};\nuse fidl_fuchsia_trf_mockcontrol_{} as trf_mc;\npub use trf_codegen_runtime::LifecycleEvent;\n\n",
+        "// Auto-generated RealmBuilder wrapper for TD\n\n#![allow(unused_imports, unused_crate_dependencies, non_camel_case_types, non_snake_case)]\nuse anyhow::Result;\nuse fidl_fuchsia_component_decl as fdecl;\nuse fidl_fuchsia_trf_factory::ConfigOverride;\nuse fidl_fuchsia_trf_mockcontrol_{} as trf_mc;\npub use trf_codegen_runtime::LifecycleEvent;\n\n",
         suffix
     ) + r##"
 
@@ -405,7 +615,7 @@ pub async fn build_realm_for_{{fn_name}}() -> Result<TestRealm_{{fn_name}}> {
         {{#each configs}}
         ConfigOverride {
             key: Some("{{key}}".into()),
-            value: Some({{value_str}}),
+            value: Some({{{value_str}}}),
             ..Default::default()
         },
         {{/each}}
@@ -417,13 +627,15 @@ pub async fn build_realm_for_{{fn_name}}() -> Result<TestRealm_{{fn_name}}> {
 "##;
 
     let mut tests = Vec::new();
-    for test_fn in &ast.test_functions {
+    for test_function in &ast.test_functions {
         let mut test_mocks = Vec::new();
-        for mock_name in &test_fn.selected_mocks {
-            if let Some(mock) = ast.mock_declarations.iter().find(|m| &m.struct_name == mock_name) {
-                if mock.has_control_impl {
+        for mock_name in &test_function.selected_mocks {
+            if let Some(mock_declaration) =
+                ast.mock_declarations.iter().find(|mock_decl| &mock_decl.struct_name == mock_name)
+            {
+                if mock_declaration.has_control_impl {
                     let mut control_methods = Vec::new();
-                    for method in &mock.control_methods {
+                    for method in &mock_declaration.control_methods {
                         let mut args = Vec::new();
                         for arg in &method.args {
                             args.push(serde_json::json!({
@@ -439,65 +651,36 @@ pub async fn build_realm_for_{{fn_name}}() -> Result<TestRealm_{{fn_name}}> {
                         }));
                     }
                     test_mocks.push(serde_json::json!({
-                        "struct_name": mock.struct_name,
+                        "struct_name": mock_declaration.struct_name,
                         "control_methods": control_methods,
                     }));
                 }
             }
         }
 
-        let mut configs = Vec::new();
-        for cfg in &test_fn.config_overrides {
-            let value_str = match &cfg.value {
-                crate::parser::ConfigValue::Boolean(b) => format!("ConfigValue::BoolValue({b})"),
-                crate::parser::ConfigValue::Integer(i) => format!("ConfigValue::Int64Value({i})"),
-                crate::parser::ConfigValue::String(s) => {
-                    format!("ConfigValue::StringValue(\"{s}\".into())")
-                }
-                crate::parser::ConfigValue::Vector(_) => {
-                    anyhow::bail!("Nested vectors in configs are not supported")
-                }
-            };
-            configs.push(serde_json::json!({
-                "key": cfg.key,
-                "value_str": value_str,
+        let mut config_entries = Vec::new();
+        for config_override in &test_function.config_overrides {
+            let expected_type =
+                manifest.and_then(|manifest| manifest.config_schema.get(&config_override.key));
+            let formatted_value =
+                format_config_override_value(&config_override.value, expected_type)?;
+            config_entries.push(serde_json::json!({
+                "key": config_override.key,
+                "value_str": formatted_value,
             }));
         }
 
         tests.push(serde_json::json!({
-            "fn_name": test_fn.function_name,
+            "fn_name": test_function.function_name,
             "mocks": test_mocks,
-            "configs": configs,
+            "configs": config_entries,
         }));
     }
 
-    let mut reg = Handlebars::new();
-    reg.register_template_string("rb_rs", template)?;
-    let data = serde_json::json!({ "tests": tests });
-    Ok(reg.render("rb_rs", &data)?)
-}
-
-/// Derives the FIDL marker protocol string from a rust marker.
-/// Note: FIDL library names can contain underscores (e.g. `fuchsia.hardware_usb`).
-/// In Rust, this maps to `fidl_fuchsia_hardware_usb`, which this function
-/// will incorrectly map back to `fuchsia.hardware.usb` because it aggressively replaces
-/// all underscores with dots. There is no easy workaround to unambiguously recover the
-/// original library name without broader metadata context.
-fn rust_marker_to_fidl_string(rust_marker: &str) -> String {
-    let parts: Vec<&str> = rust_marker.split("::").collect();
-    if parts.len() == 2 {
-        let pkg = parts[0];
-        let marker = parts[1];
-        if let Some(pkg_suffix) = pkg.strip_prefix("fidl_") {
-            let mut fidl_name = pkg_suffix.replace("_", ".");
-            fidl_name.push('.');
-            if let Some(protocol) = marker.strip_suffix("Marker") {
-                fidl_name.push_str(protocol);
-                return fidl_name;
-            }
-        }
-    }
-    rust_marker.to_string()
+    let mut handlebars = Handlebars::new();
+    handlebars.register_template_string("rb_rs", template)?;
+    let template_data = serde_json::json!({ "tests": tests });
+    Ok(handlebars.render("rb_rs", &template_data)?)
 }
 
 fn is_valid_capability_name(name: &str) -> bool {
@@ -515,24 +698,24 @@ fn is_valid_config_key(key: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
 }
 
-fn resolve_config_capability_mappings(
-    ast: &ParsedAstResult,
-    config_capabilities: Option<&BTreeMap<String, String>>,
-    cut_config_namespace: Option<&str>,
-) -> Result<(Vec<serde_json::Value>, Option<String>)> {
-    let normalized_namespace = match cut_config_namespace {
+fn normalize_config_namespace(cut_config_namespace: Option<&str>) -> Result<Option<String>> {
+    match cut_config_namespace {
         Some(raw_namespace) => {
-            let trimmed = raw_namespace.trim().trim_end_matches('.');
-            if !is_valid_capability_name(trimmed) {
+            let trimmed_namespace = raw_namespace.trim().trim_end_matches('.');
+            if !is_valid_capability_name(trimmed_namespace) {
                 anyhow::bail!(
                     "Invalid cut_config_namespace '{raw_namespace}': expected non-empty capability namespace containing only [0-9a-zA-Z_.-]"
                 );
             }
-            Some(trimmed.to_string())
+            Ok(Some(trimmed_namespace.to_string()))
         }
-        None => None,
-    };
+        None => Ok(None),
+    }
+}
 
+fn collect_manifest_config_capabilities(
+    config_capabilities: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>> {
     let mut resolved_mappings = BTreeMap::new();
     if let Some(manifest_capabilities) = config_capabilities {
         for (config_key, capability_name) in manifest_capabilities {
@@ -547,6 +730,37 @@ fn resolve_config_capability_mappings(
             resolved_mappings.insert(config_key.clone(), capability_name.clone());
         }
     }
+    Ok(resolved_mappings)
+}
+
+fn derive_namespace_capability_name(
+    namespace: &str,
+    config_key: &str,
+    function_name: &str,
+) -> Result<String> {
+    let camel_key = to_upper_camel_case(config_key);
+    if camel_key.is_empty() {
+        anyhow::bail!(
+            "Config override key '{config_key}' in test '{function_name}' produced an empty UpperCamelCase suffix"
+        );
+    }
+    let capability_name = format!("{namespace}.{camel_key}");
+    if !is_valid_capability_name(&capability_name) {
+        anyhow::bail!(
+            "Derived configuration capability name '{capability_name}' for key '{config_key}' exceeds length or character constraints"
+        );
+    }
+    Ok(capability_name)
+}
+
+fn resolve_config_capability_mappings(
+    ast: &ParsedAstResult,
+    manifest: Option<&ComponentManifest>,
+    config_capabilities: Option<&BTreeMap<String, String>>,
+    cut_config_namespace: Option<&str>,
+) -> Result<(Vec<serde_json::Value>, Option<String>)> {
+    let normalized_namespace = normalize_config_namespace(cut_config_namespace)?;
+    let mut resolved_mappings = collect_manifest_config_capabilities(config_capabilities)?;
 
     for test_function in &ast.test_functions {
         for config_override in &test_function.config_overrides {
@@ -560,26 +774,21 @@ fn resolve_config_capability_mappings(
             if resolved_mappings.contains_key(&config_override.key) {
                 continue;
             }
+            // Structured config keys (`config: { ... }`) without a config capability are applied
+            // via `ChildOptions::config_overrides` rather than `Capability::configuration`.
+            if manifest.is_some_and(|m| m.config_schema.contains_key(&config_override.key)) {
+                continue;
+            }
             if let Some(ref namespace) = normalized_namespace {
-                let camel_key = to_upper_camel_case(&config_override.key);
-                if camel_key.is_empty() {
-                    anyhow::bail!(
-                        "Config override key '{}' in test '{}' produced an empty UpperCamelCase suffix",
-                        config_override.key,
-                        test_function.function_name
-                    );
-                }
-                let capability_name = format!("{namespace}.{camel_key}");
-                if !is_valid_capability_name(&capability_name) {
-                    anyhow::bail!(
-                        "Derived configuration capability name '{capability_name}' for key '{}' exceeds length or character constraints",
-                        config_override.key
-                    );
-                }
+                let capability_name = derive_namespace_capability_name(
+                    namespace,
+                    &config_override.key,
+                    &test_function.function_name,
+                )?;
                 resolved_mappings.insert(config_override.key.clone(), capability_name);
             } else {
                 anyhow::bail!(
-                    "Cannot resolve configuration capability name for config override '{}' in test '{}': pass --manifest (`cut_manifest` in GN) declaring a `use` config capability for '{}', or pass --cut-config-namespace (`cut_config_namespace` in GN)",
+                    "Cannot resolve configuration capability name for config override '{}' in test '{}': pass --manifest (`tested_component_manifest` in GN) declaring '{}' in `config` or `use`, or pass --cut-config-namespace (`tested_component_config_namespace` in GN)",
                     config_override.key,
                     test_function.function_name,
                     config_override.key
@@ -605,13 +814,20 @@ fn resolve_config_capability_mappings(
 fn generate_realm_factory_rs(
     ast: &ParsedAstResult,
     auto_routes: &AutoRoutes,
+    manifest: Option<&ComponentManifest>,
     cut_name: &str,
     target_name: Option<&str>,
     config_capabilities: Option<&BTreeMap<String, String>>,
     cut_config_namespace: Option<&str>,
 ) -> Result<String> {
-    let (config_mappings, fallback_namespace) =
-        resolve_config_capability_mappings(ast, config_capabilities, cut_config_namespace)?;
+    let effective_config_capabilities =
+        config_capabilities.or_else(|| manifest.map(|manifest| &manifest.config_capabilities));
+    let (config_mappings, fallback_namespace) = resolve_config_capability_mappings(
+        ast,
+        manifest,
+        effective_config_capabilities,
+        cut_config_namespace,
+    )?;
     let has_config_mappings = !config_mappings.is_empty();
     let has_config_support = has_config_mappings || fallback_namespace.is_some();
     let iu_prefix =
@@ -634,30 +850,25 @@ async fn create_realm(
     overrides: Vec<fidl_fuchsia_trf_factory::ConfigOverride>
 ) -> Result<RealmInstance> {
     let builder = RealmBuilder::new().await?;
-    let cut_options = ChildOptions::new();
-    builder.add_child("{{cut_name}}", "{{cut_name}}#meta/{{cut_name}}.cm", cut_options).await?;
+    let mut cut_options = ChildOptions::new();
+    let mut cut_overrides = Vec::new();
     {{#if has_config_support}}
-    for cfg in overrides {
-        let Some(key) = cfg.key else {
+    let mut config_cap_overrides: Vec<(String, cm_rust::ConfigValue)> = Vec::new();
+    {{/if}}
+    for config_override in overrides {
+        let Some(key) = config_override.key else {
             anyhow::bail!("ConfigOverride key must not be None");
         };
-        let value = match cfg.value {
-            Some(fidl_fuchsia_trf_factory::ConfigValue::BoolValue(b)) => {
-                cm_rust::ConfigValue::Single(cm_rust::ConfigSingleValue::Bool(b))
-            }
-            Some(fidl_fuchsia_trf_factory::ConfigValue::Int64Value(i)) => {
-                cm_rust::ConfigValue::Single(cm_rust::ConfigSingleValue::Int64(i))
-            }
-            Some(fidl_fuchsia_trf_factory::ConfigValue::StringValue(s)) => {
-                cm_rust::ConfigValue::Single(cm_rust::ConfigSingleValue::String(s.into()))
-            }
-            None => anyhow::bail!("ConfigValue must not be None"),
-            _ => anyhow::bail!("Unknown ConfigValue type"),
+        let Some(fdecl_value) = config_override.value else {
+            anyhow::bail!("ConfigValue must not be None");
         };
-        {{#if has_config_mappings}}
-        let cap_name = match key.as_str() {
+        {{#if has_config_support}}
+        let capability_name_opt: Option<String> = match key.as_str() {
             {{#each config_mappings}}
-            "{{key}}" => "{{capability_name}}".to_string(),
+            "{{key}}" => Some("{{capability_name}}".to_string()),
+            {{/each}}
+            {{#each structured_config_keys}}
+            "{{this}}" => None,
             {{/each}}
             {{#if fallback_namespace}}
             other => {
@@ -675,57 +886,73 @@ async fn create_realm(
                 if camel_key.is_empty() {
                     anyhow::bail!("ConfigOverride key '{other}' must not be empty");
                 }
-                format!("{{fallback_namespace}}.{camel_key}")
+                Some(format!("{{fallback_namespace}}.{camel_key}"))
             }
             {{else}}
-            other => anyhow::bail!(
-                "Unknown ConfigOverride key '{other}'; no configuration capability mapping found in manifest"
-            ),
+            _ => None,
             {{/if}}
         };
-        {{else}}
-        let camel_key: String = key
-            .split('_')
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let mut chars = part.chars();
-                match chars.next() {
-                    None => String::new(),
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                }
-            })
-            .collect();
-        if camel_key.is_empty() {
-            anyhow::bail!("ConfigOverride key '{key}' must not be empty");
+        if let Some(capability_name) = capability_name_opt {
+            match &fdecl_value {
+                fdecl::ConfigValue::Single(
+                    fdecl::ConfigSingleValue::Bool(_)
+                    | fdecl::ConfigSingleValue::Uint8(_)
+                    | fdecl::ConfigSingleValue::Uint16(_)
+                    | fdecl::ConfigSingleValue::Uint32(_)
+                    | fdecl::ConfigSingleValue::Uint64(_)
+                    | fdecl::ConfigSingleValue::Int8(_)
+                    | fdecl::ConfigSingleValue::Int16(_)
+                    | fdecl::ConfigSingleValue::Int32(_)
+                    | fdecl::ConfigSingleValue::Int64(_)
+                    | fdecl::ConfigSingleValue::String(_),
+                )
+                | fdecl::ConfigValue::Vector(
+                    fdecl::ConfigVectorValue::BoolVector(_)
+                    | fdecl::ConfigVectorValue::Uint8Vector(_)
+                    | fdecl::ConfigVectorValue::Uint16Vector(_)
+                    | fdecl::ConfigVectorValue::Uint32Vector(_)
+                    | fdecl::ConfigVectorValue::Uint64Vector(_)
+                    | fdecl::ConfigVectorValue::Int8Vector(_)
+                    | fdecl::ConfigVectorValue::Int16Vector(_)
+                    | fdecl::ConfigVectorValue::Int32Vector(_)
+                    | fdecl::ConfigVectorValue::Int64Vector(_)
+                    | fdecl::ConfigVectorValue::StringVector(_),
+                ) => {}
+                _ => anyhow::bail!("Unsupported ConfigValue variant for key '{key}'"),
+            }
+            config_cap_overrides.push((
+                capability_name,
+                cm_rust::FidlIntoNative::fidl_into_native(fdecl_value),
+            ));
+            continue;
         }
-        let cap_name = format!("{{fallback_namespace}}.{camel_key}");
         {{/if}}
+        cut_overrides.push(fdecl::ConfigOverride {
+            key: Some(key),
+            value: Some(fdecl_value),
+            ..Default::default()
+        });
+    }
+    if !cut_overrides.is_empty() {
+        cut_options = cut_options.config_overrides(cut_overrides);
+    }
+    builder.add_child("{{cut_name}}", "{{cut_name}}#meta/{{cut_name}}.cm", cut_options).await?;
+    {{#if has_config_support}}
+    for (capability_name, value) in config_cap_overrides {
         builder
             .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: cap_name.parse()?,
+                name: capability_name.parse()?,
                 value,
             }))
             .await?;
         builder
             .add_route(
                 Route::new()
-                    .capability(Capability::configuration(cap_name))
+                    .capability(Capability::configuration(capability_name))
                     .from(Ref::self_())
                     .to(Ref::child("{{cut_name}}")),
             )
             .await?;
-    }
-    {{else}}
-    if let Some(cfg) = overrides.into_iter().next() {
-        let Some(key) = cfg.key else {
-            anyhow::bail!("ConfigOverride key must not be None");
-        };
-        if cfg.value.is_none() {
-            anyhow::bail!("ConfigValue must not be None");
-        }
-        anyhow::bail!(
-            "Unknown ConfigOverride key '{key}'; no configuration capabilities configured for {{cut_name}}"
-        );
     }
     {{/if}}
 
@@ -877,33 +1104,37 @@ async fn main() -> Result<()> {
 }
 "##;
 
+    let known_protocols = collect_known_protocols(ast, manifest);
     let mut mocks = Vec::new();
     let mut mock_routes = Vec::new();
     let mut added_mock_routes = Vec::new();
     let mut added_control_protos = Vec::new(); // In case of duplicate mocks
 
-    for mock in &ast.mock_declarations {
+    for mock_declaration in &ast.mock_declarations {
         mocks.push(serde_json::json!({
-            "struct_name": mock.struct_name,
+            "struct_name": mock_declaration.struct_name,
         }));
 
-        let cap_str = rust_marker_to_fidl_string(&mock.protocol);
-        let control_proto = control_protocol_name(&mock.struct_name, target_name);
+        let capability_name =
+            resolve_rust_marker_to_fidl(&mock_declaration.protocol, &known_protocols);
+        let control_protocol = control_protocol_name(&mock_declaration.struct_name, target_name);
 
-        if !added_mock_routes.contains(&cap_str) {
-            added_mock_routes.push(cap_str.clone());
+        if !added_mock_routes.contains(&capability_name) {
+            added_mock_routes.push(capability_name.clone());
 
             let mut add_control = false;
-            if mock.has_control_impl && !added_control_protos.contains(&control_proto) {
-                added_control_protos.push(control_proto.clone());
+            if mock_declaration.has_control_impl
+                && !added_control_protos.contains(&control_protocol)
+            {
+                added_control_protos.push(control_protocol.clone());
                 add_control = true;
             }
 
             mock_routes.push(serde_json::json!({
-                "struct_name": mock.struct_name,
-                "cap_str": cap_str,
+                "struct_name": mock_declaration.struct_name,
+                "cap_str": capability_name,
                 "has_control": add_control,
-                "control_proto": control_proto,
+                "control_proto": control_protocol,
             }));
         }
     }
@@ -911,17 +1142,32 @@ async fn main() -> Result<()> {
     let mut auto_routes_extracted = Vec::new();
     for route in &auto_routes.routes {
         if route.source == "CUT" && route.target == "TD" {
-            let cap_str = rust_marker_to_fidl_string(&route.protocol);
+            let capability_name = resolve_rust_marker_to_fidl(&route.protocol, &known_protocols);
             auto_routes_extracted.push(serde_json::json!({
-                "cap_str": cap_str,
+                "cap_str": capability_name,
             }));
         }
     }
 
+    let mut structured_config_keys: Vec<String> = manifest
+        .map(|parsed_manifest| {
+            parsed_manifest
+                .config_schema
+                .keys()
+                .filter(|key| {
+                    !effective_config_capabilities
+                        .is_some_and(|caps| caps.contains_key(key.as_str()))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    structured_config_keys.sort();
+
     let template = template.replace("IU_URL_TEMPLATE", &iu_url);
-    let mut reg = Handlebars::new();
-    reg.register_template_string("rf_rs", &template)?;
-    let data = serde_json::json!({
+    let mut handlebars = Handlebars::new();
+    handlebars.register_template_string("rf_rs", &template)?;
+    let template_data = serde_json::json!({
         "cut_name": cut_name,
         "mocks": mocks,
         "mock_routes": mock_routes,
@@ -929,10 +1175,11 @@ async fn main() -> Result<()> {
         "has_config_support": has_config_support,
         "has_config_mappings": has_config_mappings,
         "config_mappings": config_mappings,
+        "structured_config_keys": structured_config_keys,
         "fallback_namespace": fallback_namespace,
     });
 
-    Ok(reg.render("rf_rs", &data)?)
+    Ok(handlebars.render("rf_rs", &template_data)?)
 }
 
 /// Emits CML manifest JSON for the Test Driver component.
@@ -1057,6 +1304,7 @@ fn generate_test_root_cml(_ast: &ParsedAstResult, target_name: Option<&str>) -> 
 pub fn generate_artifacts(
     ast: &ParsedAstResult,
     auto_routes: &AutoRoutes,
+    manifest: Option<&ComponentManifest>,
     target_name: Option<&str>,
     cut_component_name: Option<&str>,
     mock_paths: &[String],
@@ -1073,14 +1321,16 @@ pub fn generate_artifacts(
         target_name.map(|t| format!("{t}_rf_bin")).unwrap_or_else(|| "realm_factory".to_string());
 
     let mock_control_fidl = generate_mock_control_fidl(ast, target_name)?;
-    let injectable_universe_rs = generate_iu_component_source(ast, mock_paths, target_name)?;
-    let injectable_universe_cml = generate_iu_cml(ast, &iu_bin_name, target_name)?;
+    let injectable_universe_rs =
+        generate_iu_component_source(ast, manifest, mock_paths, target_name)?;
+    let injectable_universe_cml = generate_iu_cml(ast, manifest, &iu_bin_name, target_name)?;
     let test_driver_cml = generate_test_driver_cml(&td_bin_name, ast);
-    let realm_builder_rs = generate_realm_builder_rs(ast, target_name)?;
+    let realm_builder_rs = generate_realm_builder_rs(ast, manifest, target_name)?;
 
     let realm_factory_rs = generate_realm_factory_rs(
         ast,
         auto_routes,
+        manifest,
         cut_name,
         target_name,
         config_capabilities,
@@ -1180,7 +1430,7 @@ mod tests {
             control_methods: vec![],
         });
 
-        let cml = generate_iu_cml(&ast, "my_iu_bin", None).unwrap();
+        let cml = generate_iu_cml(&ast, None, "my_iu_bin", None).unwrap();
         assert!(cml.contains("fuchsia.examples.reverser.Reverser"));
         assert!(cml.contains("fuchsia.trf.mockcontrol.test.MockReverserControl"));
         assert!(cml.contains("bin/my_iu_bin"));
@@ -1197,7 +1447,7 @@ mod tests {
         });
 
         let paths = vec!["mocks.rs".to_string()];
-        let rs = generate_iu_component_source(&ast, &paths, None).unwrap();
+        let rs = generate_iu_component_source(&ast, None, &paths, None).unwrap();
         assert!(rs.contains("pub mod mock_0_mocks;"));
         assert!(rs.contains("\"MockReverser\" => run_MockReverser().await?"));
     }
@@ -1212,7 +1462,7 @@ mod tests {
             protocol_connections: vec![],
         });
 
-        let rs = generate_realm_builder_rs(&ast, None).unwrap();
+        let rs = generate_realm_builder_rs(&ast, None, None).unwrap();
         assert!(rs.contains("pub struct TestRealm_test_reverse_string"));
         assert!(rs.contains(
             "pub async fn build_realm_for_test_reverse_string() -> Result<TestRealm_test_reverse_string>"
@@ -1220,16 +1470,79 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_realm_builder_rs_uint_and_vector_configs() {
+        let mut ast = ParsedAstResult::default();
+        ast.test_functions.push(crate::parser::TestFunction {
+            function_name: "test_configs".to_string(),
+            config_overrides: vec![
+                crate::parser::ConfigOverride {
+                    key: "retry_count".to_string(),
+                    value: crate::parser::ConfigValue::Integer(5),
+                },
+                crate::parser::ConfigOverride {
+                    key: "max_mask".to_string(),
+                    value: crate::parser::ConfigValue::Integer(u64::MAX as i128),
+                },
+                crate::parser::ConfigOverride {
+                    key: "min_offset".to_string(),
+                    value: crate::parser::ConfigValue::Integer(i64::MIN as i128),
+                },
+                crate::parser::ConfigOverride {
+                    key: "ports".to_string(),
+                    value: crate::parser::ConfigValue::Vector(vec![
+                        crate::parser::ConfigValue::Integer(8080),
+                        crate::parser::ConfigValue::Integer(8081),
+                    ]),
+                },
+                crate::parser::ConfigOverride {
+                    key: "tags".to_string(),
+                    value: crate::parser::ConfigValue::Vector(vec![
+                        crate::parser::ConfigValue::String("alpha".to_string()),
+                    ]),
+                },
+            ],
+            selected_mocks: vec![],
+            protocol_connections: vec![],
+        });
+
+        let mut manifest = ComponentManifest::default();
+        manifest.config_schema.insert("retry_count".to_string(), ConfigType::Uint32);
+        manifest.config_schema.insert("max_mask".to_string(), ConfigType::Uint64);
+        manifest.config_schema.insert("min_offset".to_string(), ConfigType::Int64);
+        manifest
+            .config_schema
+            .insert("ports".to_string(), ConfigType::VectorOf(Box::new(ConfigType::Uint16)));
+        manifest
+            .config_schema
+            .insert("tags".to_string(), ConfigType::VectorOf(Box::new(ConfigType::String)));
+
+        let rs = generate_realm_builder_rs(&ast, Some(&manifest), None).unwrap();
+        assert!(rs.contains("fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint32(5u32))"));
+        assert!(rs.contains(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Uint64(18446744073709551615u64))"
+        ));
+        assert!(rs.contains(
+            "fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Int64(-9223372036854775808i64))"
+        ));
+        assert!(rs.contains(
+            "fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::Uint16Vector(vec![8080u16, 8081u16]))"
+        ));
+        assert!(rs.contains(
+            "fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::StringVector(vec![\"alpha\".into()]))"
+        ));
+    }
+
+    #[test]
     fn test_generate_realm_factory_rs() {
         let ast = ParsedAstResult::default();
         let auto_routes = AutoRoutes::default();
-        let rs =
-            generate_realm_factory_rs(&ast, &auto_routes, "reverser", None, None, None).unwrap();
+        let rs = generate_realm_factory_rs(&ast, &auto_routes, None, "reverser", None, None, None)
+            .unwrap();
         assert!(rs.contains(
             "builder.add_child(\"reverser\", \"reverser#meta/reverser.cm\", cut_options).await?;"
         ));
-        assert!(rs.contains("let Some(key) = cfg.key else {"));
-        assert!(!rs.contains("cfg.key.unwrap()"));
+        assert!(rs.contains("let Some(key) = config_override.key else {"));
+        assert!(!rs.contains("config_override.key.unwrap()"));
         assert!(!rs.contains("fuchsia.examples."));
     }
 
@@ -1255,15 +1568,16 @@ mod tests {
         let rs = generate_realm_factory_rs(
             &ast,
             &auto_routes,
+            None,
             "sampler",
             None,
             Some(&config_capabilities),
             None,
         )
         .unwrap();
-        assert!(rs.contains("let Some(key) = cfg.key else {"));
+        assert!(rs.contains("let Some(key) = config_override.key else {"));
         assert!(rs.contains(
-            "\"poll_rate_sec\" => \"fuchsia.diagnostics.sampler.PollRateSec\".to_string()"
+            "\"poll_rate_sec\" => Some(\"fuchsia.diagnostics.sampler.PollRateSec\".to_string())"
         ));
         assert!(!rs.contains("fuchsia.examples."));
     }
@@ -1285,17 +1599,18 @@ mod tests {
         let rs = generate_realm_factory_rs(
             &ast,
             &auto_routes,
+            None,
             "http_client",
             None,
             None,
             Some("fuchsia.net.http"),
         )
         .unwrap();
-        assert!(rs.contains("let Some(key) = cfg.key else {"));
-        assert!(
-            rs.contains("\"max_connections\" => \"fuchsia.net.http.MaxConnections\".to_string()")
-        );
-        assert!(rs.contains("format!(\"fuchsia.net.http.{camel_key}\")"));
+        assert!(rs.contains("let Some(key) = config_override.key else {"));
+        assert!(rs.contains(
+            "\"max_connections\" => Some(\"fuchsia.net.http.MaxConnections\".to_string())"
+        ));
+        assert!(rs.contains("Some(format!(\"fuchsia.net.http.{camel_key}\"))"));
     }
 
     #[test]
@@ -1312,8 +1627,8 @@ mod tests {
         });
         let auto_routes = AutoRoutes::default();
 
-        let err =
-            generate_realm_factory_rs(&ast, &auto_routes, "my_comp", None, None, None).unwrap_err();
+        let err = generate_realm_factory_rs(&ast, &auto_routes, None, "my_comp", None, None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("enable_feature"));
     }
 
@@ -1329,5 +1644,41 @@ mod tests {
         let ast = ParsedAstResult::default();
         let cml = generate_realm_factory_cml("my_rf_bin", &ast);
         assert!(cml.contains("bin/my_rf_bin"));
+    }
+
+    #[test]
+    fn test_extracted_generator_helpers() {
+        let elements = vec![crate::parser::ConfigValue::Integer(10)];
+        assert_eq!(
+            select_int_vector_variant_and_suffix(&elements, Some(&ConfigType::Uint8)).unwrap(),
+            ("Uint8Vector", "u8")
+        );
+        assert_eq!(
+            select_int_vector_variant_and_suffix(&elements, None).unwrap(),
+            ("Int64Vector", "i64")
+        );
+        assert_eq!(
+            format_empty_vector_override(Some(&ConfigType::Uint16)).unwrap(),
+            "fdecl::ConfigValue::Vector(fdecl::ConfigVectorValue::Uint16Vector(vec![]))"
+        );
+        assert!(format_empty_vector_override(None).is_err());
+        assert!(is_valid_capability_name("fuchsia.examples.reverser.SwitchCase"));
+        assert!(!is_valid_capability_name(""));
+        assert!(is_valid_config_key("switch_case"));
+        assert!(!is_valid_config_key("invalid.key"));
+        assert_eq!(
+            normalize_config_namespace(Some(" fuchsia.examples.reverser. ")).unwrap(),
+            Some("fuchsia.examples.reverser".to_string())
+        );
+        assert!(normalize_config_namespace(Some("invalid/namespace")).is_err());
+        assert_eq!(
+            derive_namespace_capability_name(
+                "fuchsia.examples.reverser",
+                "switch_case",
+                "test_fn",
+            )
+            .unwrap(),
+            "fuchsia.examples.reverser.SwitchCase"
+        );
     }
 }

@@ -4,9 +4,5 @@
 
 group("integration_tests") {
   testonly = true
-  public_deps = [
-    "accessibility_tests",
-    "audio_tests",
-    "display_tests",
-  ]
+  public_deps = []
 }

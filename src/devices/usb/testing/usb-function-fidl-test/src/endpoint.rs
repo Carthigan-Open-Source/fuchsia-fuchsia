@@ -7,7 +7,7 @@ use crate::inspect::{
     snapshot_endpoint_inspect_nodes,
 };
 use crate::mock::{MockEvent, MockUsbFunction};
-use crate::{ParsedUsbConfig, configure_and_activate_endpoints};
+use crate::{ParsedUsbConfig, configure_and_activate_endpoints, send_rndis_keepalive};
 use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async as fasync;
@@ -15,6 +15,43 @@ use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use zx::Status;
+
+/// Waits until all `EndpointInspect` nodes report zero `in_flight_requests` and
+/// `rx_pending_requests`, ensuring asynchronous `OnCompletion` handlers have returned all
+/// cancelled requests to their endpoint pools.
+pub(crate) async fn wait_for_endpoint_inspect_drain(context: &str) {
+    // Intentionally unbounded: relies on the test framework timeout on a stuck driver rather than
+    // silently breaking on timeout and masking an incomplete drain.
+    let mut polls: u64 = 0;
+    loop {
+        let ep_nodes = snapshot_endpoint_inspect_nodes().await;
+        let pending: Vec<(&str, u64, u64)> = ep_nodes
+            .iter()
+            .filter_map(|n| {
+                let in_flight = inspect_uint(n, "in_flight_requests").unwrap_or(0);
+                let rx_pending = inspect_uint(n, "rx_pending_requests").unwrap_or(0);
+                (in_flight != 0 || rx_pending != 0).then_some((
+                    n.name.as_str(),
+                    in_flight,
+                    rx_pending,
+                ))
+            })
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        polls += 1;
+        if polls.is_multiple_of(200) {
+            log::warn!(
+                "Still waiting for EndpointInspect drain after {}: \
+                 (node, in_flight_requests, rx_pending_requests) = {:?}",
+                context,
+                pending
+            );
+        }
+        fasync::Timer::new(Duration::from_millis(5)).await;
+    }
+}
 
 /// Deactivates the USB function driver via `SetConfigured(false)` and waits until all endpoints
 /// have drained in-flight requests both in the mock and in `EndpointInspect` (when exposed).
@@ -44,50 +81,23 @@ pub async fn deactivate_endpoints(
         }
     }
 
-    // Intentionally unbounded: relies on the test framework timeout on a stuck driver rather than
-    // silently breaking on timeout and masking an incomplete SetConfigured(false) drain.
-    let mut polls: u64 = 0;
-    loop {
-        let ep_nodes = snapshot_endpoint_inspect_nodes().await;
-        let pending: Vec<(&str, u64, u64)> = ep_nodes
-            .iter()
-            .filter_map(|n| {
-                let in_flight = inspect_uint(n, "in_flight_requests").unwrap_or(0);
-                let rx_pending = inspect_uint(n, "rx_pending_requests").unwrap_or(0);
-                (in_flight != 0 || rx_pending != 0).then_some((
-                    n.name.as_str(),
-                    in_flight,
-                    rx_pending,
-                ))
-            })
-            .collect();
-        if pending.is_empty() {
-            break;
-        }
-        polls += 1;
-        if polls.is_multiple_of(200) {
-            log::warn!(
-                "Still waiting for EndpointInspect drain after SetConfigured(false): \
-                 (node, in_flight_requests, rx_pending_requests) = {:?}",
-                pending
-            );
-        }
-        fasync::Timer::new(Duration::from_millis(5)).await;
-    }
+    wait_for_endpoint_inspect_drain("SetConfigured(false)").await;
 }
 
 /// Verifies `Endpoint.RegisterVmos`, initial `Endpoint.QueueRequests` buffer sizing and bounds
-/// against registered VMO capacities, `SetInterface(0, 0)` `EndpointClearStall` behavior, and
-/// `CancelAll` -> `DisableEndpoint` -> `UnregisterVmos` ordering on `SetConfigured(false)`.
+/// against registered VMO capacities, `SetInterface(default_iface, 0)` `EndpointClearStall`
+/// behavior, and `CancelAll` -> `DisableEndpoint` -> `UnregisterVmos` ordering on
+/// `SetConfigured(false)`.
 pub async fn verify_endpoint_vmo_registration_and_teardown_order(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     parsed_config: &ParsedUsbConfig,
 ) {
-    // 1. While unconfigured, SetInterface(0, 0) must not issue EndpointClearStall on disabled
-    // endpoints.
+    // 1. While unconfigured, SetInterface(default_iface, 0) must not issue EndpointClearStall on
+    // disabled endpoints.
+    let default_iface = parsed_config.first_interface();
     let uncfg_set_iface_start = mock.state.lock().events.len();
-    let _ = proxy.set_interface(0, 0).await;
+    let _ = proxy.set_interface(default_iface, 0).await;
     {
         let state = mock.state.lock();
         let clear_stall_while_unconfigured = state.events[uncfg_set_iface_start..]
@@ -95,7 +105,8 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
             .any(|e| matches!(e, MockEvent::EndpointClearStall { .. }));
         assert!(
             !clear_stall_while_unconfigured,
-            "SetInterface(0, 0) while unconfigured unexpectedly issued EndpointClearStall"
+            "SetInterface({}, 0) while unconfigured unexpectedly issued EndpointClearStall",
+            default_iface
         );
     }
 
@@ -121,13 +132,20 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
             }
             let is_bulk = parsed_config.is_bulk_endpoint(addr);
             if is_bulk && !ep_state.requests.is_empty() && !ep_state.vmo_sizes.is_empty() {
+                let expected_depth = if parsed_config.is_usb_zero_loopback()
+                    && (addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0
+                {
+                    (ep_state.vmo_sizes.len() / 2).max(1)
+                } else {
+                    ep_state.vmo_sizes.len()
+                };
                 assert_eq!(
                     ep_state.requests.len(),
-                    ep_state.vmo_sizes.len(),
-                    "Active bulk endpoint 0x{:02x} queued {} requests, expected full registered VMO pool depth {}",
+                    expected_depth,
+                    "Active bulk endpoint 0x{:02x} queued {} requests, expected pre-queued VMO pool depth {}",
                     addr,
                     ep_state.requests.len(),
-                    ep_state.vmo_sizes.len()
+                    expected_depth
                 );
             }
             for req in &ep_state.requests {
@@ -161,7 +179,9 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
                         req_size,
                         registered_size
                     );
-                    if is_bulk {
+                    // Loopback bulk OUT pre-queues max_packet_bytes() transfers in shared
+                    // DEFAULT_VMO_SIZE VMOs (covered by the offset + size <= registered_size check above).
+                    if is_bulk && !parsed_config.is_usb_zero_loopback() {
                         assert_eq!(
                             req_size, registered_size,
                             "Bulk endpoint 0x{:02x} pre-queued Request size {} did not use full registered VMO size {}",
@@ -174,13 +194,15 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
     }
 
     // 3. For drivers with a single default interface (no alternate settings with endpoints),
-    // verify SetInterface(0, 0) while configured either succeeds (clearing all configured endpoints
-    // if it clears endpoint halts) or returns NOT_SUPPORTED per USB 2.0 §9.4.10.
-    let has_alt_interfaces =
-        parsed_config.interfaces.iter().any(|i| i.alt_setting > 0 && !i.endpoints.is_empty());
+    // verify SetInterface(default_iface, 0) while configured either succeeds (clearing
+    // `default_iface`'s configured endpoints if it clears endpoint halts) or returns
+    // NOT_SUPPORTED per USB 2.0 §9.4.10.
+    let has_alt_interfaces = !parsed_config.alt_interfaces().is_empty();
     if !has_alt_interfaces {
         let cfg_set_iface_start = mock.state.lock().events.len();
-        match proxy.set_interface(0, 0).await.expect("SetInterface(0, 0) FIDL call failed") {
+        match proxy.set_interface(default_iface, 0).await.unwrap_or_else(|e| {
+            panic!("SetInterface({}, 0) FIDL call failed: {:?}", default_iface, e)
+        }) {
             Ok(()) => {
                 let state = mock.state.lock();
                 let cleared_eps: HashSet<u8> = state.events[cfg_set_iface_start..]
@@ -191,19 +213,20 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
                     })
                     .collect();
                 if !cleared_eps.is_empty() {
-                    let expected_configured: HashSet<u8> =
-                        state.configured_endpoints.keys().copied().collect();
+                    let expected_iface_eps: HashSet<u8> =
+                        parsed_config.interface_endpoints(default_iface, 0).into_iter().collect();
                     assert_eq!(
-                        cleared_eps, expected_configured,
-                        "SetInterface(0, 0) EndpointClearStall set {:?} did not match configured endpoints {:?}",
-                        cleared_eps, expected_configured
+                        cleared_eps, expected_iface_eps,
+                        "SetInterface({}, 0) EndpointClearStall set {:?} did not match interface {} endpoints {:?}",
+                        default_iface, cleared_eps, default_iface, expected_iface_eps
                     );
                 }
             }
             Err(raw) => assert_eq!(
                 Status::err_from_raw(raw),
                 Status::NOT_SUPPORTED,
-                "SetInterface(0, 0) while configured returned unexpected error"
+                "SetInterface({}, 0) while configured returned unexpected error",
+                default_iface
             ),
         }
     }
@@ -563,6 +586,76 @@ pub async fn wait_for_requeue_or_buffered_inspect(
     }
 }
 
+fn read_queue_snapshot(mock: &MockUsbFunction, ep_addr: u8) -> (usize, usize, usize) {
+    let state = mock.state.lock();
+    let ep_state = state
+        .endpoints
+        .get(&ep_addr)
+        .unwrap_or_else(|| panic!("Endpoint 0x{:02x} not found in mock state", ep_addr))
+        .state
+        .lock();
+    let depth = ep_state.requests.len();
+    let calls = ep_state.queue_requests_calls;
+    let events = state
+        .events
+        .iter()
+        .filter(|e| matches!(e, MockEvent::QueueRequests { ep_addr: a, .. } if *a == ep_addr))
+        .count();
+    (depth, calls, events)
+}
+
+async fn verify_canceled_via_trailing_ok_probe(
+    mock: &MockUsbFunction,
+    addr: u8,
+    actual: u64,
+    before_depth: usize,
+    before_calls: usize,
+    before_events: usize,
+    context: &str,
+) -> (usize, usize) {
+    {
+        let state = mock.state.lock();
+        let ep = state
+            .endpoints
+            .get(&addr)
+            .unwrap_or_else(|| panic!("Endpoint 0x{:02x} not found in mock state", addr));
+        let sent = ep.complete_batch(&[(Err(Status::CANCELED), 0), (Ok(()), actual)]);
+        assert_eq!(
+            sent.len(),
+            2,
+            "Expected at least 2 queued requests on endpoint 0x{:02x} for batched CANCELED + Ok probe ({})",
+            addr,
+            context
+        );
+    }
+    mock.wait_for_endpoint_queue_calls_above(addr, before_calls).await;
+    let (after_depth, after_calls, after_events) = read_queue_snapshot(mock, addr);
+    assert_eq!(
+        after_calls,
+        before_calls + 1,
+        "Endpoint 0x{:02x} unexpectedly re-queued on {} before trailing Ok probe",
+        addr,
+        context
+    );
+    assert_eq!(
+        after_events,
+        before_events + 1,
+        "Endpoint 0x{:02x} emitted extra QueueRequests event before trailing Ok probe ({})",
+        addr,
+        context
+    );
+    assert_eq!(
+        after_depth,
+        before_depth - 1,
+        "Endpoint 0x{:02x} queue depth {} != {} after {} + trailing Ok probe (unexpected CANCELED batch re-queue)",
+        addr,
+        after_depth,
+        before_depth - 1,
+        context
+    );
+    (after_calls, after_events)
+}
+
 async fn verify_non_requeuing_error_completion(
     mock: &MockUsbFunction,
     addr: u8,
@@ -571,18 +664,34 @@ async fn verify_non_requeuing_error_completion(
     allows_buffered_error_replies: bool,
     status: Status,
     status_label: &str,
-) {
+) -> usize {
     let before_metrics = wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect).await;
 
-    let (before_depth, before_queue_calls) = {
-        let state = mock.state.lock();
-        let ep = state.endpoints.get(&addr).unwrap();
-        let ep_state = ep.state.lock();
-        (ep_state.requests.len(), ep_state.queue_requests_calls)
-    };
+    let (before_depth, before_queue_calls, before_queue_events) = read_queue_snapshot(mock, addr);
+    if before_metrics.is_none() && status == Status::CANCELED {
+        // Send CANCELED + Ok in one OnCompletion batch so its single QueueRequests reply proves
+        // Status::CANCELED was polled and dropped without re-queuing before SetConfigured(false)
+        // aborts usb-zero-function's pump task. (IO_NOT_PRESENT returns from the pump task
+        // immediately, so post-deactivation event checks cover it.)
+        let _ = verify_canceled_via_trailing_ok_probe(
+            mock,
+            addr,
+            if is_in { 0 } else { 64 },
+            before_depth,
+            before_queue_calls,
+            before_queue_events,
+            status_label,
+        )
+        .await;
+        return 1;
+    }
+
     {
         let state = mock.state.lock();
-        let ep = state.endpoints.get(&addr).unwrap();
+        let ep = state
+            .endpoints
+            .get(&addr)
+            .unwrap_or_else(|| panic!("Endpoint 0x{:02x} not found in mock state", addr));
         let sent = ep.complete_next(Err(status), 0);
         assert!(
             sent.is_some(),
@@ -593,10 +702,7 @@ async fn verify_non_requeuing_error_completion(
     }
 
     let Some(before) = before_metrics else {
-        // Endpoints without bulk_out EndpointInspect (e.g. usb-zero-function) have their
-        // cumulative queue_requests_calls verified after deactivate_endpoints synchronizes with
-        // the driver over SetConfigured(false).
-        return;
+        return 0;
     };
 
     assert!(
@@ -674,6 +780,7 @@ async fn verify_non_requeuing_error_completion(
         "Endpoint 0x{:02x} failed_bytes_rx unexpectedly changed on {}",
         addr, status_label
     );
+    0
 }
 
 /// Verifies `Endpoint.OnCompletion` error-status handling and batched vector completions across
@@ -695,7 +802,7 @@ pub async fn verify_endpoint_completion_error_statuses(
     let expected_eps = parsed_config.expected_prequeued_endpoints(&active);
     let allows_buffered_error_replies = parsed_config.is_adb();
     let expects_bulk_out_inspect =
-        !parsed_config.is_usb_zero_source_sink() && !parsed_config.is_virtual_bus_tester();
+        !parsed_config.is_usb_zero() && !parsed_config.is_virtual_bus_tester();
 
     let (active_eps, has_active_in_pump): (Vec<(u8, bool, usize)>, bool) = {
         let state = mock.state.lock();
@@ -723,7 +830,7 @@ pub async fn verify_endpoint_completion_error_statuses(
         (eps, has_in)
     };
 
-    let mut expected_final_queue_calls = Vec::with_capacity(active_eps.len());
+    let mut expected_final_queue_counts = Vec::with_capacity(active_eps.len());
 
     for (addr, is_in, _initial_depth) in active_eps {
         // 1b. Mixed batched OnCompletion([ZX_ERR_CANCELED, ZX_ERR_IO_REFUSED]):
@@ -886,16 +993,13 @@ pub async fn verify_endpoint_completion_error_statuses(
             }
         }
 
-        // Record queue_requests_calls before the non-requeuing checks (1a, 3, 4) so that
-        // post-deactivate_endpoints verification catches any delayed/async-task re-queues too.
-        let non_requeue_baseline_calls = {
-            let state = mock.state.lock();
-            state.endpoints.get(&addr).unwrap().state.lock().queue_requests_calls
-        };
-        expected_final_queue_calls.push((addr, non_requeue_baseline_calls));
+        // Record queue_requests_calls and MockEvent::QueueRequests count before the
+        // non-requeuing checks (1a, 3, 4) so that post-deactivate_endpoints verification catches
+        // any delayed or post-DisableEndpoint re-queues too.
+        let (_, mut expected_calls, mut expected_events) = read_queue_snapshot(mock, addr);
 
         // 1a. Standalone OnCompletion(ZX_ERR_CANCELED) must never re-queue or record failed_bytes_rx.
-        verify_non_requeuing_error_completion(
+        let probe_calls = verify_non_requeuing_error_completion(
             mock,
             addr,
             is_in,
@@ -905,11 +1009,13 @@ pub async fn verify_endpoint_completion_error_statuses(
             "ZX_ERR_CANCELED",
         )
         .await;
+        expected_calls += probe_calls;
+        expected_events += probe_calls;
 
-        // 3. OnCompletion(ZX_ERR_BAD_STATE) on non-SourceSink endpoints must return to pool
+        // 3. OnCompletion(ZX_ERR_BAD_STATE) on non-usb-zero endpoints must return to pool
         // without re-queuing in a tight loop or incrementing failed_bytes_rx.
-        if !has_active_in_pump {
-            verify_non_requeuing_error_completion(
+        if !has_active_in_pump && !parsed_config.is_usb_zero() {
+            let probe_calls = verify_non_requeuing_error_completion(
                 mock,
                 addr,
                 is_in,
@@ -919,11 +1025,13 @@ pub async fn verify_endpoint_completion_error_statuses(
                 "ZX_ERR_BAD_STATE",
             )
             .await;
+            expected_calls += probe_calls;
+            expected_events += probe_calls;
         }
 
         // 4. Disconnect OnCompletion(ZX_ERR_IO_NOT_PRESENT) must halt/return to pool without
         // re-queuing in a tight loop or incrementing failed_bytes_rx.
-        verify_non_requeuing_error_completion(
+        let probe_calls = verify_non_requeuing_error_completion(
             mock,
             addr,
             is_in,
@@ -933,18 +1041,23 @@ pub async fn verify_endpoint_completion_error_statuses(
             "ZX_ERR_IO_NOT_PRESENT",
         )
         .await;
+        expected_calls += probe_calls;
+        expected_events += probe_calls;
+        expected_final_queue_counts.push((addr, expected_calls, expected_events));
     }
 
     deactivate_endpoints(mock, proxy).await;
 
-    for (addr, expected_calls) in expected_final_queue_calls {
-        let after_calls = {
-            let state = mock.state.lock();
-            state.endpoints.get(&addr).unwrap().state.lock().queue_requests_calls
-        };
+    for (addr, expected_calls, expected_events) in expected_final_queue_counts {
+        let (_, after_calls, after_events) = read_queue_snapshot(mock, addr);
         assert_eq!(
             after_calls, expected_calls,
             "Endpoint 0x{:02x} unexpectedly re-queued after non-requeuing error completions",
+            addr
+        );
+        assert_eq!(
+            after_events, expected_events,
+            "Endpoint 0x{:02x} emitted unexpected QueueRequests event after non-requeuing error completions",
             addr
         );
     }
@@ -1401,11 +1514,8 @@ pub async fn verify_endpoint_offline_and_barrier_completions(
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     parsed_config: &ParsedUsbConfig,
 ) {
-    let alt_iface = parsed_config
-        .interfaces
-        .iter()
-        .find(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
-        .map(|i| (i.interface_num, i.alt_setting));
+    let alt_iface =
+        parsed_config.alt_interfaces().into_iter().next().map(|i| (i.interface_num, i.alt_setting));
 
     // Part 1: Buffered RX completion drained on SetInterface(alt 0) and SetConfigured(false).
     let (_, endpoints_with_queued_requests) =
@@ -1613,4 +1723,200 @@ pub async fn verify_endpoint_offline_and_barrier_completions(
     .await;
 
     deactivate_endpoints(mock, proxy).await;
+}
+
+pub(crate) async fn wait_for_prequeued_interrupt_endpoints(
+    mock: &MockUsbFunction,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let intr_eps = parsed_config.interrupt_endpoints();
+    if parsed_config.is_usb_zero_source_sink() {
+        for addr in intr_eps {
+            mock.wait_for_endpoint_full_queue(addr).await;
+        }
+    } else if parsed_config.is_usb_zero_loopback() {
+        for addr in intr_eps
+            .into_iter()
+            .filter(|addr| (*addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0)
+        {
+            mock.wait_for_endpoint_half_queue(addr).await;
+        }
+    } else if parsed_config.is_cdc() {
+        // CDC queues a 2-request notification batch (NETWORK_CONNECTION + CONNECTION_SPEED_CHANGE)
+        // on SetConfigured(true), exercising Ok(8) and Err(CANCELED) below.
+        for addr in intr_eps {
+            mock.wait_for_endpoint_min_queued_requests(addr, 2).await;
+        }
+    }
+}
+
+/// Verifies `Endpoint.OnCompletion` handling on interrupt endpoints (both `ZX_OK` and
+/// non-requeuing error statuses `ZX_ERR_CANCELED` / `ZX_ERR_IO_NOT_PRESENT`) using purely
+/// event-driven mock waiters.
+pub async fn verify_interrupt_endpoint_completions(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let intr_eps = parsed_config.interrupt_endpoints();
+    if intr_eps.is_empty() {
+        return;
+    }
+
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(true) failed");
+
+    if parsed_config.is_usb_zero() || parsed_config.is_cdc() {
+        wait_for_prequeued_interrupt_endpoints(mock, parsed_config).await;
+    } else if let Some(comm_iface) = parsed_config.rndis_comm_interface() {
+        // Queue 3 RNDIS notifications via RNDIS_KEEPALIVE_MSG so the interrupt IN endpoint
+        // exercises all 3 completion paths: Ok(8), Err(CANCELED), and Err(IO_NOT_PRESENT).
+        let intr_in_eps = parsed_config.interrupt_in_endpoints();
+        for req_id in 1..=3u32 {
+            let before_calls: Vec<(u8, usize)> = {
+                let state = mock.state.lock();
+                intr_in_eps
+                    .iter()
+                    .filter_map(|&addr| {
+                        state
+                            .endpoints
+                            .get(&addr)
+                            .map(|ep| (addr, ep.state.lock().queue_requests_calls))
+                    })
+                    .collect()
+            };
+            send_rndis_keepalive(proxy, comm_iface, req_id).await;
+            for (addr, prev_calls) in before_calls {
+                mock.wait_for_endpoint_queue_calls_above(addr, prev_calls).await;
+            }
+        }
+    }
+
+    let complete_intr_next = |ep_addr: u8, status: Result<(), Status>, actual: u64, label: &str| {
+        let state = mock.state.lock();
+        let ep = state
+            .endpoints
+            .get(&ep_addr)
+            .unwrap_or_else(|| panic!("Endpoint 0x{:02x} not found in mock state", ep_addr));
+        assert!(
+            ep.complete_next(status, actual).is_some(),
+            "Expected queued request on interrupt endpoint 0x{:02x} for {}",
+            ep_addr,
+            label
+        );
+    };
+
+    let mut expected_final_queue_counts = Vec::new();
+    let mut deferred_io_not_present = Vec::new();
+    for &addr in &intr_eps {
+        if parsed_config.is_usb_zero_loopback()
+            && (addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) != 0
+        {
+            // Loopback forwards completed OUT buffers asynchronously to interrupt IN; wait until
+            // all 3 transfers triggered on OUT arrive so IN exercises Ok(8), CANCELED, and IO_NOT_PRESENT.
+            mock.wait_for_endpoint_min_queued_requests(addr, 3).await;
+        }
+        let (initial_depth, before_ok_calls) = {
+            let state = mock.state.lock();
+            let Some(ep) = state.endpoints.get(&addr) else {
+                continue;
+            };
+            let ep_state = ep.state.lock();
+            if ep_state.requests.is_empty() {
+                continue;
+            }
+            (ep_state.requests.len(), ep_state.queue_requests_calls)
+        };
+
+        complete_intr_next(addr, Ok(()), 8, "Ok(8)");
+
+        // Loopback only re-queues interrupt OUT; write_task does not re-queue interrupt IN.
+        let re_queues_on_completion = parsed_config.is_usb_zero_source_sink()
+            || (parsed_config.is_usb_zero_loopback()
+                && (addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0);
+
+        if re_queues_on_completion {
+            mock.wait_for_endpoint_queue_calls_above(addr, before_ok_calls).await;
+            let (after_depth, _, _) = read_queue_snapshot(mock, addr);
+            assert_eq!(
+                after_depth, initial_depth,
+                "Interrupt endpoint 0x{:02x} did not restore full depth after Ok(8) completion (expected {}, got {})",
+                addr, initial_depth, after_depth
+            );
+            if parsed_config.is_usb_zero_loopback() {
+                // Seed a second forwarded IN transfer (alongside the initial Ok(8) and trailing
+                // CANCELED Ok(8) probe below) so interrupt IN accumulates 3 requests.
+                let (_, seed_before_calls, _) = read_queue_snapshot(mock, addr);
+                complete_intr_next(addr, Ok(()), 8, "Loopback IN seed Ok(8)");
+                mock.wait_for_endpoint_queue_calls_above(addr, seed_before_calls).await;
+            }
+        }
+
+        let (remaining, canceled_before_calls, canceled_before_events) =
+            read_queue_snapshot(mock, addr);
+        if remaining > 0 {
+            if re_queues_on_completion && remaining > 2 {
+                // Send CANCELED + Ok(8) in one OnCompletion batch so its single QueueRequests
+                // reply proves Status::CANCELED was polled and dropped without re-queuing before
+                // SetConfigured(false) aborts the pump task.
+                let (after_probe_calls, after_probe_events) =
+                    verify_canceled_via_trailing_ok_probe(
+                        mock,
+                        addr,
+                        8,
+                        remaining,
+                        canceled_before_calls,
+                        canceled_before_events,
+                        "Status::CANCELED",
+                    )
+                    .await;
+                expected_final_queue_counts.push((addr, after_probe_calls, after_probe_events));
+            } else {
+                complete_intr_next(addr, Err(Status::CANCELED), 0, "Status::CANCELED");
+                expected_final_queue_counts.push((
+                    addr,
+                    canceled_before_calls,
+                    canceled_before_events,
+                ));
+            }
+            if remaining > 1 {
+                if parsed_config.is_usb_zero_loopback() {
+                    // Loopback shares one task across OUT and IN streams; defer IO_NOT_PRESENT
+                    // until all interrupt endpoints finish their Ok(8) / CANCELED checks.
+                    deferred_io_not_present.push(addr);
+                } else {
+                    complete_intr_next(
+                        addr,
+                        Err(Status::IO_NOT_PRESENT),
+                        0,
+                        "Status::IO_NOT_PRESENT",
+                    );
+                }
+            }
+        }
+    }
+
+    for addr in deferred_io_not_present {
+        complete_intr_next(addr, Err(Status::IO_NOT_PRESENT), 0, "Status::IO_NOT_PRESENT");
+    }
+
+    deactivate_endpoints(mock, proxy).await;
+
+    for (addr, expected_calls, expected_events) in expected_final_queue_counts {
+        let (_, after_calls, after_events) = read_queue_snapshot(mock, addr);
+        assert_eq!(
+            after_calls, expected_calls,
+            "Interrupt endpoint 0x{:02x} unexpectedly re-queued after CANCELED/IO_NOT_PRESENT completions",
+            addr
+        );
+        assert_eq!(
+            after_events, expected_events,
+            "Interrupt endpoint 0x{:02x} emitted unexpected QueueRequests event after CANCELED/IO_NOT_PRESENT/deactivation",
+            addr
+        );
+    }
 }

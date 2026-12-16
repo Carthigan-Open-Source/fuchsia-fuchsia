@@ -10,7 +10,6 @@ group("tests") {
     "aml-sdmmc:tests",
     "cqhci:tests",
     "ftl:tests",
-    "nvme:tests",
     "pci-sdhci:tests",
     "ramdisk:tests",
     "sdhci:tests",

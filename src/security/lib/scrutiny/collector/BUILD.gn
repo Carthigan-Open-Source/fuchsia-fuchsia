@@ -7,7 +7,6 @@ import("//build/host.gni")
 import("//build/images/args.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/testing/host_test_data.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 if (is_host) {
   files = {
@@ -51,6 +50,7 @@ if (is_host) {
       "//src/sys/pkg/lib/far/rust:fuchsia-archive",
       "//src/sys/pkg/lib/fuchsia-hash",
       "//src/sys/pkg/lib/fuchsia-merkle",
+      "//src/sys/pkg/lib/fuchsia-pkg",
       "//src/sys/pkg/lib/update-package",
       "//third_party/rust_crates:anyhow",
       "//third_party/rust_crates:base64",

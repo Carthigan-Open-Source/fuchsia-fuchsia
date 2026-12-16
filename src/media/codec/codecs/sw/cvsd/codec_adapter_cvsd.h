@@ -12,7 +12,7 @@
 #include <cmath>
 #include <optional>
 
-// These are default values recommended in Bluetooth Core spec v5.3 section 9.2.
+// These are default values recommended in Bluetooth Core Spec v5.3, Vol 2, Part B, Section 9.2.
 static constexpr uint32_t kK = 4;
 static constexpr uint32_t kJ = 4;
 static constexpr int16_t kStepDecaySizeMin = 10;    // delta min
@@ -46,7 +46,7 @@ static_assert(kAccumulatorPosSaturation <= std::numeric_limits<int16_t>::max());
 static_assert(kAccumulatorNegSaturation >= std::numeric_limits<int16_t>::min());
 static_assert(kAccumDecayNumerator < kAccumDecayDenominator);
 
-// See Bluetooth Core v5.3 section 9.2 CVSD CODEC.
+// See Bluetooth Core Spec v5.3, Vol 2, Part B, Section 9.2 (CVSD codec).
 struct CvsdParams {
   const uint32_t k;
   const uint32_t j;

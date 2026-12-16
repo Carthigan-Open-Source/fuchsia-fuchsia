@@ -77,9 +77,10 @@ use starnix_uapi::{
     binder_driver_command_protocol_BC_REQUEST_FREEZE_NOTIFICATION,
     binder_driver_command_protocol_BC_TRANSACTION,
     binder_driver_command_protocol_BC_TRANSACTION_SG, binder_driver_return_protocol_BR_OK,
-    binder_extended_error, binder_freeze_info, binder_frozen_status_info, binder_transaction_data,
-    binder_transaction_data_sg, binder_uintptr_t, binder_version, binder_write_read, errno, error,
-    flat_binder_object, transaction_flags_TF_DEFER_COMPLETE, transaction_flags_TF_ONE_WAY, uapi,
+    binder_extended_error, binder_freeze_info, binder_frozen_status_info, binder_node_info_for_ref,
+    binder_transaction_data, binder_transaction_data_sg, binder_uintptr_t, binder_version,
+    binder_write_read, errno, error, flat_binder_object, transaction_flags_TF_DEFER_COMPLETE,
+    transaction_flags_TF_ONE_WAY, uapi,
 };
 use std::borrow::BorrowMut;
 use std::cell::Cell;
@@ -205,6 +206,10 @@ impl FileOps for BinderConnection {
                 Err(_) => FdEvents::POLLERR,
             })
         })
+    }
+
+    fn supports_epoll(&self) -> bool {
+        true
     }
 
     fn wait_async(
@@ -1072,11 +1077,47 @@ impl BinderDriver {
                     error!(EOPNOTSUPP)
                 }
                 uapi::BINDER_GET_NODE_INFO_FOR_REF => {
-                    track_stub!(
-                        TODO("https://fxbug.dev/322874148"),
-                        "binder GET_NODE_INFO_FOR_REF"
-                    );
-                    error!(EOPNOTSUPP)
+                    let memory_accessor =
+                        binder_proc.get_memory_accessor(current_task, remote_memory_accessor);
+                    let user_ref = UserRef::<binder_node_info_for_ref>::new(user_arg);
+                    let mut info = memory_accessor.read_object(user_ref)?;
+                    // Only `handle` may be non-zero on input.
+                    if info.strong_count != 0
+                        || info.weak_count != 0
+                        || info.reserved1 != 0
+                        || info.reserved2 != 0
+                        || info.reserved3 != 0
+                    {
+                        return error!(EINVAL);
+                    }
+                    // Only the registered context manager may query node reference counts.
+                    {
+                        let context_manager = self.context_manager.lock();
+                        let is_context_manager = context_manager
+                            .as_ref()
+                            .is_some_and(|cm| WeakRef::ptr_eq(&cm.owner, &binder_proc.weak_self));
+                        if !is_context_manager {
+                            return error!(EPERM);
+                        }
+                    }
+                    let Handle::Object { index } = Handle::from(info.handle) else {
+                        return error!(EINVAL);
+                    };
+                    {
+                        let proc_state = binder_proc.lock();
+                        let object = proc_state
+                            .handles
+                            .get_strong_object(index)
+                            .ok_or_else(|| errno!(EINVAL))?;
+                        let object_state = object.lock();
+                        info.strong_count =
+                            object_state.strong_count().try_into().unwrap_or(u32::MAX);
+                        // Linux reports only local weak refs (not remote BC_INCREFS), which
+                        // Starnix does not track.
+                        info.weak_count = 0;
+                    }
+                    memory_accessor.write_object(user_ref, &info)?;
+                    Ok(SUCCESS)
                 }
 
                 _ => {

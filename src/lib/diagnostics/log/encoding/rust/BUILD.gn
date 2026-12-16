@@ -79,6 +79,7 @@ rustc_library("rust") {
     "//src/lib/diagnostics/fake-log-sink/rust/*",
     "//src/lib/diagnostics/log/*",
     "//src/starnix/kernel/*",
+    "//src/starnix/modules/android_logd:*",
   ]
   deps = []
   deps += [

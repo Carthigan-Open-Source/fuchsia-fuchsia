@@ -16,6 +16,10 @@ namespace fidl {
 namespace internal {
 
 template <>
+struct NaturalToHLCPPTraits<::test_versions::ReplacementEnum> : public NaturalToHLCPPTraitsEnum<::test_versions::ReplacementEnum, ::test::versions::ReplacementEnum, uint32_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::versions::ReplacementEnum> : public HLCPPToNaturalTraitsEnum<::test::versions::ReplacementEnum, ::test_versions::ReplacementEnum> {};
+template <>
 struct NaturalToHLCPPTraits<::test_versions::Enum> : public NaturalToHLCPPTraitsEnum<::test_versions::Enum, ::test::versions::Enum, uint32_t> {};
 template <>
 struct HLCPPToNaturalTraits<::test::versions::Enum> : public HLCPPToNaturalTraitsEnum<::test::versions::Enum, ::test_versions::Enum> {};
@@ -174,6 +178,9 @@ struct HLCPPToNaturalTraits<::test::versions::Union> {
   if (value.x().has_value()) {
     hlcpp.set_x(::fidl::NaturalToHLCPP(std::move(value.x().value())));
   }
+  if (value.replaced_field().has_value()) {
+    hlcpp.set_replaced_field(::fidl::NaturalToHLCPP(std::move(value.replaced_field().value())));
+  }
   return hlcpp;
 }
 
@@ -181,6 +188,9 @@ struct HLCPPToNaturalTraits<::test::versions::Union> {
   ::test_versions::Table natural;
   if (value.has_x()) {
     natural.x() = ::fidl::HLCPPToNatural(std::move(*value.mutable_x()));
+  }
+  if (value.has_replaced_field()) {
+    natural.replaced_field() = ::fidl::HLCPPToNatural(std::move(*value.mutable_replaced_field()));
   }
   return natural;
 }
@@ -190,6 +200,9 @@ struct HLCPPToNaturalTraits<::test::versions::Union> {
   switch (value.Which()) {
     case ::test_versions::Union::Tag::kX:
       hlcpp.set_x(::fidl::NaturalToHLCPP(std::move(value.x().value())));
+      break;
+    case ::test_versions::Union::Tag::kRenamedY:
+      hlcpp.set_renamed_y(::fidl::NaturalToHLCPP(std::move(value.renamed_y().value())));
       break;
     default:
       break;
@@ -203,6 +216,9 @@ struct HLCPPToNaturalTraits<::test::versions::Union> {
     case ::test::versions::Union::Tag::kX:
       return _NaturalUnion::WithX(
           ::fidl::HLCPPToNatural(std::move(value.x())));
+    case ::test::versions::Union::Tag::kRenamedY:
+      return _NaturalUnion::WithRenamedY(
+          ::fidl::HLCPPToNatural(std::move(value.renamed_y())));
     default:
       return _NaturalUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
   }

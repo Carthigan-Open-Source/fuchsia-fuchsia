@@ -32,7 +32,7 @@ pub use ffx_command_error::{
 
 // FfxCommandLine and TargetNeed are re-exported so they can easily be used by subtools and
 // derive macros.
-pub use ffx_command::{FfxCommandLine, TargetNeed};
+pub use ffx_command::{FfxCommandLine, TargetNeed, is_valid_strict_target};
 
 #[doc(hidden)]
 pub mod macro_deps {

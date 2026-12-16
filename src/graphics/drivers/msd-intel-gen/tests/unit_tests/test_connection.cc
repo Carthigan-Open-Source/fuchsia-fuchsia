@@ -34,37 +34,7 @@ class TestMsdIntelConnection : public ::testing::Test,
   magma::PlatformBusMapper* GetBusMapper() override { return &mock_bus_mapper_; }
 
   // msd::NotificationHandler impl
-  void NotificationChannelSend(cpp20::span<uint8_t> data) override {
-    channel_send_count_ += 1;
-    callback_count_ += 1;
-
-    // Checks below are specific to BufferCompletions test
-    if (test_buffer_ids_.empty())
-      return;
-
-    switch (channel_send_count_) {
-      case 1:
-        EXPECT_EQ(MsdIntelConnection::kMaxUint64PerChannelSend, data.size() / sizeof(uint64_t));
-
-        for (uint32_t i = 0; i < data.size() / sizeof(uint64_t); i++) {
-          EXPECT_EQ(test_buffer_ids_[i], reinterpret_cast<uint64_t*>(&data[0])[i]);
-        }
-        break;
-
-      case 2:
-        EXPECT_EQ(test_buffer_ids_.size() - MsdIntelConnection::kMaxUint64PerChannelSend,
-                  data.size() / sizeof(uint64_t));
-
-        for (uint32_t i = 0; i < data.size() / sizeof(uint64_t); i++) {
-          EXPECT_EQ(test_buffer_ids_[MsdIntelConnection::kMaxUint64PerChannelSend + i],
-                    reinterpret_cast<uint64_t*>(&data[0])[i]);
-        }
-        break;
-
-      default:
-        EXPECT_TRUE(false);
-    }
-  }
+  void NotificationChannelSend(cpp20::span<uint8_t> data) override { EXPECT_TRUE(false); }
 
   void ContextKilled() override {
     context_killed_count_ += 1;
@@ -78,20 +48,6 @@ class TestMsdIntelConnection : public ::testing::Test,
   async_dispatcher_t* GetAsyncDispatcher() override {
     callback_count_ += 1;
     return loop_.dispatcher();
-  }
-
-  void BufferCompletions() {
-    auto connection = MsdIntelConnection::Create(this, 0);
-    ASSERT_TRUE(connection);
-
-    connection->SetNotificationCallback(this);
-
-    // +2 so we force multiple notification callbacks
-    for (uint32_t i = 0; i < MsdIntelConnection::kMaxUint64PerChannelSend + 2; i++) {
-      test_buffer_ids_.push_back(i);
-    }
-
-    connection->SendNotification(test_buffer_ids_);
   }
 
   void ReleaseBuffer() {
@@ -313,7 +269,6 @@ class TestMsdIntelConnection : public ::testing::Test,
     EXPECT_EQ(wait_callback_count, 1u);
 
     EXPECT_EQ(command_buffer_stuck ? 1u : 0u, context_killed_count_);
-    EXPECT_EQ(command_buffer_stuck ? 0u : 1u, channel_send_count_);
 
     if (command_buffer_stuck) {
       EXPECT_TRUE(connection->sent_context_killed());
@@ -385,16 +340,12 @@ class TestMsdIntelConnection : public ::testing::Test,
 
  private:
   MockBusMapper mock_bus_mapper_;
-  std::vector<uint64_t> test_buffer_ids_;
   uint64_t callback_count_ = 0;
-  uint64_t channel_send_count_ = 0;
   uint64_t context_killed_count_ = 0;
   std::function<void(std::unique_ptr<MappedBatch> batch)> submit_batch_handler_;
   // Notifications to be cleaned up to avoid leaks
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
 };
-
-TEST_F(TestMsdIntelConnection, BufferCompletions) { BufferCompletions(); }
 
 TEST_F(TestMsdIntelConnection, ReleaseBuffer) { ReleaseBuffer(); }
 

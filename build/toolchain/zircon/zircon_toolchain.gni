@@ -698,18 +698,43 @@ template("zircon_toolchain") {
   }
 
   _rust_link_common = {
-    forward_variables_from(_link_common, "*", _rust_exclude)
+    forward_variables_from(_link_common,
+                           "*",
+                           _rust_exclude + [ "strip_command" ])
     forward_variables_from(_rust_common,
                            "*",
                            [
+                             "command_prefix",
                              "outputs",
                              "link_outputs",
                            ])
     outputs += link_outputs + [ rmeta ]
-    command_prefix += [
-      "-o",
-      unstripped_outfile,
-    ]
+
+    # Isolate per-target rustc link temporaries (such as
+    # *.rustc_link_symbols.rcgu.o) so targets sharing a dotted stem prefix in
+    # the same output directory cannot collide on disk or in linker depfiles.
+    # Clear any stale directory before invoking rustc (chained with `&&` so
+    # Beads command extraction still locates rustc), and remove non-empty
+    # directories on failure unless `-C save-temps` is enabled.
+    _rust_temps_dir = "$unstripped_outfile.rustc_temps"
+    _finalize_rust_depfile_cmd =
+        [
+          rebase_path(python_exe_src, root_build_dir),
+          "-S",
+        ] + python_forkserver_client_args +
+        [ rebase_path("//build/toolchain/finalize_rust_depfile.py",
+                      root_build_dir) ]
+    command_prefix = [
+                       "rm",
+                       "-rf",
+                       "\"$_rust_temps_dir\"",
+                       "&&",
+                     ] + _rust_common.command_prefix +
+                     [
+                       "-Ztemps-dir=\"$_rust_temps_dir\"",
+                       "-o",
+                       unstripped_outfile,
+                     ]
 
     link_switches = []
     foreach(arg, linker_switches) {
@@ -723,20 +748,29 @@ template("zircon_toolchain") {
       link_switches += [ "-Clink-arg=--dependency-file=$_link_depfile" ]
     }
 
+    strip_command = [
+                      "||",
+                      "{",
+                      "_rc=\$?;",
+                    ] + _finalize_rust_depfile_cmd +
+                    [
+                      "--cleanup-temps-on-failure=\"$_rust_temps_dir\"",
+                      "--",
+                      "{{rustflags}}",
+                      ";",
+                      "exit",
+                      "\$_rc;",
+                      "}",
+                    ] + _link_common.strip_command
+
     post_strip_command +=
-        [
-          "&&",
-          rebase_path(python_exe_src, root_build_dir),
-          "-S",
-        ] + python_forkserver_client_args +
-        [
-          rebase_path("//build/toolchain/finalize_rust_depfile.py",
-                      root_build_dir),
+        [ "&&" ] + _finalize_rust_depfile_cmd + [
           "--label='{{label}}'",
           "--ignore-prefix=$rebased_rustc_prefix",
           "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
           "--source-root=" + rebase_path("//", root_build_dir),
           "--depfile=$depfile",
+          "--cleanup-temps-dir=\"$_rust_temps_dir\"",
           "--sources-file",
           "{{target_gen_dir}}/{{label_name}}.rust_sources",
         ]

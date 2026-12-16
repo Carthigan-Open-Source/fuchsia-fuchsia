@@ -48,7 +48,8 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   void EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
                            ethernet_impl_queue_tx_callback completion_cb, void* cookie);
   zx_status_t EthernetImplSetParam(uint32_t param, int32_t value, const uint8_t* data,
-                                   size_t data_size);
+                                   size_t data_size)
+      __TA_EXCLUDES(&mutex_, &ethernet_mutex_, &packet_filter_mutex_);
   void EthernetImplGetBti(zx::bti* bti) { bti->reset(); }
 
   uint32_t us_bps() const { return us_bps_.load(std::memory_order_relaxed); }
@@ -60,6 +61,9 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   uint64_t tx_endpoint_delay_for_testing() const {
     return tx_endpoint_delay_.load(std::memory_order_relaxed);
   }
+
+  // Thread-safe test hook.
+  uint16_t rx_packet_filter_for_testing() const __TA_EXCLUDES(&packet_filter_mutex_);
 
  private:
   // Name of the child node this driver publishes the EthernetImpl protocol on.
@@ -88,7 +92,8 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   // Decrements in_flight_requests_ and returns stop_completer_ once the count reaches zero.
   std::optional<fdf::StopCompleter> TakeStopCompleterOnLastRequestLocked() __TA_REQUIRES(mutex_);
 
-  zx_status_t SetPacketFilterMode(uint16_t mode, bool on);
+  zx_status_t SetPacketFilterMode(uint16_t mode, bool on)
+      __TA_EXCLUDES(&mutex_, &ethernet_mutex_, &packet_filter_mutex_);
 
   // Returns with ZX_OK if its able to set the completion callback and queues the request
   // successfully. It returns with the appropriate error status otherwise.
@@ -172,7 +177,10 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   std::optional<EcmEndpoint> rx_endpoint_;
   usb::RequestPool<void> rx_request_pool_ __TA_GUARDED(mutex_);
   std::atomic<uint64_t> rx_endpoint_delay_ = 0;  // microseconds between recv requests
-  uint16_t rx_packet_filter_;
+  // Serializes SetPacketFilterMode() ControlOut() calls and rx_packet_filter_
+  // updates; never acquired together with mutex_ or ethernet_mutex_.
+  mutable fbl::Mutex packet_filter_mutex_;
+  uint16_t rx_packet_filter_ __TA_GUARDED(packet_filter_mutex_) = 0;
   uint8_t comm_intf_num_ = 0;
 };
 

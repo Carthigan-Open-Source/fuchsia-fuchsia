@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/drivers.gni")
 import("//build/testing/environments.gni")
 
 group("tests") {
@@ -20,13 +19,6 @@ group("tests") {
 
 group("vim3-dml") {
   deps = [ ":component" ]
-}
-
-# This is the target that will be referenced by board input bundle.
-fuchsia_driver_package("package") {
-  package_name = "vim3-dml"
-  driver_components = [ ":component" ]
-  export_to_bazel = true
 }
 
 # Integration test package blocked on //sdk/lib/driver_test_realm:package.

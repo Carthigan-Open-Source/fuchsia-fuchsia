@@ -8,6 +8,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -55,4 +56,11 @@ fx_component(
     name = "component",
     compiled_manifest = ":manifest",
     visibility = ["//:__subpackages__"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "devfs-driver",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

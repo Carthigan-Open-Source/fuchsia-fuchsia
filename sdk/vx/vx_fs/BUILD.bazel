@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "vx_fs",
+    srcs = [
+        "src/directory.rs",
+        "src/file.rs",
+        "src/lib.rs",
+        "src/node.rs",
+        "src/stream.rs",
+    ],
+    crate_name = "vx_fs",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//src/developer/build_info/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/fidl:fuchsia_io_fidl_rs",
+        "//sdk/vx/vx_core",
+        "//sdk/vx/vx_fidl:vx_fidl_async_client",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+host_rustc_test(
+    name = "vx_fs_test",
+    srcs = ["tests/host_unit_test.rs"],
+    crate_root = "tests/host_unit_test.rs",
+    edition = "2024",
+    deps = [
+        ":vx_fs",
+        "//sdk/vx/fidl:fuchsia_io_fidl_rs",
+        "//sdk/vx/vx_fidl:vx_fidl_async_client",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_zx",
+    ],
+)

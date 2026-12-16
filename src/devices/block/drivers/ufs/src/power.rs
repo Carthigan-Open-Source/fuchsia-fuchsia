@@ -197,7 +197,7 @@ fn is_recoverable_error(err: UfsError) -> bool {
                 | zx::Status::INVALID_ARGS
                 | zx::Status::NOT_SUPPORTED
         ),
-        UfsError::InvalidParameter | UfsError::InvalidSlot(_) => false,
+        UfsError::InvalidParameter | UfsError::InvalidSlot(_) | UfsError::NotSupported => false,
     }
 }
 
@@ -258,7 +258,11 @@ fn log_transition(
 /// Inspect `power_step` value when no external power transition step is pending.
 pub const POWER_STEP_IDLE: &str = "idle";
 
-/// A call to another driver that a power transition or bring-up waits for.
+/// Label for an untimed cross-driver call awaited while holding [`PowerControl`].
+///
+/// Includes inline-crypto keyslot requests because holding [`PowerControl`] blocks subsequent
+/// power transitions, so tagging them exposes a hung backend in Inspect `power_step` and stall
+/// warnings without introducing a separate mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerStep {
     BusRestore,
@@ -269,6 +273,9 @@ pub enum PowerStep {
     PhyPowerDown,
     PhyInit,
     PhyPrePowerModeChange,
+    ProgramKeySlot,
+    EvictKeySlot,
+    RestoreKeys,
 }
 
 impl PowerStep {
@@ -282,11 +289,18 @@ impl PowerStep {
             Self::PhyPowerDown => "phy_power_down",
             Self::PhyInit => "phy_init",
             Self::PhyPrePowerModeChange => "phy_pre_power_mode_change",
+            Self::ProgramKeySlot => "program_key_slot",
+            Self::EvictKeySlot => "evict_key_slot",
+            Self::RestoreKeys => "restore_keys",
         }
     }
 }
 
 impl DeviceManager {
+    fn can_power_down(&self) -> bool {
+        self.power_down_supported
+    }
+
     /// Awaits an external power step without a timeout, warning at [`POWER_STEP_STALL_WARN`] and
     /// every [`POWER_STEP_STALL_REPEAT`] while keeping Inspect `power_step` updated.
     ///
@@ -349,6 +363,33 @@ impl<M: Mmio, H: PowerHooks> PowerControl<M, H> {
             inner: self.inner.lock().await,
             processor: &self.processor,
             phy: self.phy.as_ref(),
+        }
+    }
+
+    /// Acquires [`PowerControl`] in [`PowerState::Active`] with client IO admission open.
+    ///
+    /// Used by inline encryption updates to wake a suspended controller without holding a client
+    /// transaction guard across [`Self::lock`], which would deadlock [`PowerGuard::suspend`].
+    ///
+    /// 1. Wait for open admission via [`TransferRequestProcessor::wait_for_io_admission`].
+    /// 2. Lock `PowerControl`.
+    /// 3. Confirm the processor is open, `Active`, and admitting client IO; else drop and retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::IoError`] if the processor closes or stops while waiting.
+    pub async fn acquire_active(&self) -> Result<PowerGuard<'_, M, H>, UfsError> {
+        loop {
+            self.processor.wait_for_io_admission().await?;
+            let guard = self.lock().await;
+            let state = {
+                let reqs = guard.processor.requests();
+                reqs.check_open()?;
+                reqs.power()
+            };
+            if state.mode == PowerState::Active && state.allows_client_io() {
+                return Ok(guard);
+            }
         }
     }
 }
@@ -858,7 +899,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             }
             // Client IO stays parked until resume, so the flush covers every dirty LU.
             paused.flush_dirty_volatile_cache(false).await?;
-            if paused.power_down_supported {
+            if target == PowerState::PowerDown {
                 paused.enter_power_down().await
             } else {
                 paused.enter_sleep().await
@@ -897,7 +938,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         let start = zx::MonotonicInstant::get();
         let from = state.mode;
         let target =
-            if self.power_down_supported { PowerState::PowerDown } else { PowerState::SystemSleep };
+            if self.can_power_down() { PowerState::PowerDown } else { PowerState::SystemSleep };
         let res = match from {
             PowerState::SystemSleep | PowerState::PowerDown => {
                 // Dark-wake re-suspend: switch demand-wake admission back to parked while keeping
@@ -964,6 +1005,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             }
             return Err(("UFS PHY init", err));
         }
+        with_step("Enable inline crypto", self.ensure_cgen_enabled())?;
         with_step("UFS link startup", self.link_startup().await)?;
         with_step("Transfer list init", self.reinit_after_power_down())?;
         with_step("NOP OUT", self.processor.send_nop_out().await)?;
@@ -997,8 +1039,8 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     ///    if they are still running.
     /// 2. Reset and enable the host controller, initialize the PHY, and start the link.
     /// 3. Verify transport (`NOP OUT`) and run `fDeviceInit`.
-    /// 4. Put the device in `Active` (`START STOP UNIT`), restore link/device settings, and clear
-    ///    post-reset Unit Attentions.
+    /// 4. Put the device in `Active` (`START STOP UNIT`), restore link/device settings, clear
+    ///    post-reset Unit Attentions, and restore active inline encryption keyslots.
     async fn reset_hardware(&mut self) -> Result<(), UfsError> {
         debug_assert_eq!(
             self.processor.requests().dirty_volatile_cache_mask(),
@@ -1022,7 +1064,24 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         let bring_up = async {
             self.reset_link_and_init_device().await?;
             with_step("Restore config", self.restore_config().await)?;
-            with_step("Clear unit attentions", self.clear_unit_attentions().await)
+            with_step("Clear unit attentions", self.clear_unit_attentions().await)?;
+            if !self.inner.manager.crypto_slots.is_empty() {
+                with_step("Restore inline crypto keys", self.restore_keys().await)?;
+                let slots: Vec<(u8, u32)> = self
+                    .inner
+                    .manager
+                    .crypto_slots
+                    .iter()
+                    .map(|(&slot, &data_unit_size)| (slot, data_unit_size))
+                    .collect();
+                for (slot, data_unit_size) in slots {
+                    with_step(
+                        "Restore inline crypto cfg",
+                        self.write_crypto_cfg(slot, data_unit_size),
+                    )?;
+                }
+            }
+            Ok(())
         }
         .await;
         if let Err((step, err)) = bring_up {
@@ -1678,6 +1737,7 @@ pub mod tests {
 
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
+    use fidl_fuchsia_hardware_inlineencryption as finlineencryption;
     use fidl_fuchsia_hardware_ufs as fufs;
     use fuchsia_async as fasync;
     use fuchsia_inspect::{self as inspect, reader as inspect_reader};
@@ -1712,12 +1772,13 @@ pub mod tests {
     use crate::testing::{
         ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_admin_query, answer_admin_query_val,
         answer_admin_sync_cache, answer_admin_sync_cache_with, answer_link_startup_and_nop_out,
-        answer_runtime_sleep_entry, answer_sleep_resume, answer_start_stop_unit,
-        answer_start_stop_unit_with, answer_system_suspend, answer_uic, check_condition,
-        complete_power_down_reinit, create_test_processor, create_test_processor_with_power_domain,
-        create_unstarted_test_processor, delivered, expire_deadline, fake_phy,
-        fake_phy_on_set_power, fake_phy_with_set_power, fake_utp, io_callback, reject_admin_query,
-        scsi_response, slot_state, ufs_histogram_samples, wait_async, wait_for_any_doorbell,
+        answer_reinit_through_tur, answer_runtime_sleep_entry, answer_sleep_resume,
+        answer_start_stop_unit, answer_start_stop_unit_with, answer_system_suspend, answer_uic,
+        check_condition, complete_power_down_reinit, create_test_processor,
+        create_test_processor_with_power_domain, create_unstarted_test_processor, delivered,
+        expire_deadline, fake_phy, fake_phy_on_set_power, fake_phy_with_set_power, fake_utp,
+        io_callback, reject_admin_query, scsi_response, slot_state, ufs_histogram_samples,
+        wait_async, wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::{ClientTransactionGuard, DataTransfer};
     use crate::uic::UicCommandOpcode;
@@ -4774,16 +4835,35 @@ pub mod tests {
         pub wp_en_sets: Vec<usize>,
     }
 
+    /// Expires `ADMIN_SLOT` immediately and wakes `run_io_timeout_task` without shortening
+    /// timeouts for healthy commands in the same test.
+    fn expire_admin_slot(processor: &TransferRequestProcessor<crate::testing::fake_ufs::FakeMmio>) {
+        processor.request_list().lock().slot_mut(ADMIN_SLOT).unwrap().deadline =
+            Some(zx::MonotonicInstant::get() - zx::MonotonicDuration::from_seconds(1));
+        processor.set_timeout(processor.command_timeout());
+    }
+
     /// Drives full UTP + UIC initial bring-up and an optional reset retry until `done` is set.
     ///
     /// Derives the current attempt from `init_phy_calls`, so a failure as early as `UfsPhy.Init`
     /// or `DME_LINKSTARTUP` still moves the fake on to `attempts[1]` for the retry.
     pub fn spawn_bring_up_hardware(
+        utp: FakeUtp,
+        uic_regs: DriverMmio,
+        attempts: [FakeBringUpLink; 2],
+        init_phy_calls: Arc<AtomicUsize>,
+        done: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<BringUpTrace> {
+        spawn_bring_up_hardware_with_expire(utp, uic_regs, attempts, init_phy_calls, done, None)
+    }
+
+    fn spawn_bring_up_hardware_with_expire(
         mut utp: FakeUtp,
         mut uic_regs: DriverMmio,
         attempts: [FakeBringUpLink; 2],
         init_phy_calls: Arc<AtomicUsize>,
         done: Arc<AtomicBool>,
+        expire_processor: Option<Arc<TransferRequestProcessor<crate::testing::fake_ufs::FakeMmio>>>,
     ) -> thread::JoinHandle<BringUpTrace> {
         use crate::constants::{
             LU_ENABLED, MAX_NUMBER_LU_8, PA_GRANULARITY, PA_HIBERN8TIME, PA_REMOTEVERINFO,
@@ -4834,6 +4914,9 @@ pub mod tests {
                             // Leave `UTRLDBR[ADMIN_SLOT]` asserted so `run_io_timeout_task` expires
                             // the slot and the `HCE = 0` before the retry must clear it.
                             timed_out_slot_attempt = Some(attempt_idx);
+                            if let Some(processor) = expire_processor.as_deref() {
+                                expire_admin_slot(processor);
+                            }
                         } else {
                             let mut resp = crate::testing::nop_in(ADMIN_SLOT);
                             if cfg.fail_step == Some(BringUpFailStep::NopOut) {
@@ -4860,6 +4943,9 @@ pub mod tests {
                             && cfg.fail_step == Some(BringUpFailStep::DeviceInitTimeout)
                         {
                             timed_out_slot_attempt = Some(attempt_idx);
+                            if let Some(processor) = expire_processor.as_deref() {
+                                expire_admin_slot(processor);
+                            }
                             continue;
                         }
                         if req.opcode == QueryOpcode::ReadDescriptor as u8
@@ -4868,6 +4954,9 @@ pub mod tests {
                             && cfg.fail_step == Some(BringUpFailStep::UnitDescriptorTimeout)
                         {
                             timed_out_slot_attempt = Some(attempt_idx);
+                            if let Some(processor) = expire_processor.as_deref() {
+                                expire_admin_slot(processor);
+                            }
                             continue;
                         }
                         let mut resp = req;
@@ -5081,21 +5170,19 @@ pub mod tests {
     ) -> BringUpRun {
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
         let (mmio_vmo, processor) = create_test_processor();
-        if with_timeout_task {
-            processor.set_timeout(zx::MonotonicDuration::from_millis(100));
-        }
         let utp = fake_utp(&mmio_vmo, &processor);
         let uic_regs = uic_hardware(&mmio_vmo, hcs);
         let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
         let hooks = make_hooks(&processor);
         let init_phy_calls = Arc::clone(&hooks.init_phy_calls);
         let done = Arc::new(AtomicBool::new(false));
-        let hw = spawn_bring_up_hardware(
+        let hw = spawn_bring_up_hardware_with_expire(
             utp,
             uic_regs,
             attempts,
             Arc::clone(&init_phy_calls),
             Arc::clone(&done),
+            with_timeout_task.then(|| Arc::clone(&processor)),
         );
         let scope = fasync::Scope::new();
         if with_timeout_task {
@@ -6130,15 +6217,6 @@ pub mod tests {
 
             let processor_hw = Arc::clone(&processor);
             let hardware = thread::spawn(move || {
-                let expire_admin_slot = |processor: &TransferRequestProcessor<
-                    crate::testing::fake_ufs::FakeMmio,
-                >| {
-                    processor.request_list().lock().slot_mut(ADMIN_SLOT).unwrap().deadline =
-                        Some(zx::MonotonicInstant::get() - zx::MonotonicDuration::from_seconds(1));
-                    // Re-applying the configured timeout wakes `run_io_timeout_task` without
-                    // shortening timeouts for other commands in this test.
-                    processor.set_timeout(processor.command_timeout());
-                };
                 match case {
                     StalledResumeCommand::PowerDownBoundLunTur => {
                         answer_system_suspend(
@@ -7911,6 +7989,142 @@ pub mod tests {
         drop(power);
         drop(stats_proxy);
         scope.cancel().await;
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_power_down_suspend_and_resume_restores_crypto_keys_and_retries() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, phy_calls, phy_task) = fake_phy(0);
+
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let restore_calls_srv = Arc::clone(&restore_calls);
+        let (crypto_proxy, mut crypto_stream) =
+            create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+        let crypto_task = fasync::Task::local(async move {
+            while let Some(req) = crypto_stream.try_next().await.unwrap() {
+                match req {
+                    finlineencryption::ControllerRequest::RestoreKeys { responder } => {
+                        let attempt = restore_calls_srv.fetch_add(1, Ordering::AcqRel);
+                        if attempt == 0 {
+                            responder.send(Err(zx::Status::IO.into_raw())).unwrap();
+                        } else {
+                            responder.send(Ok(())).unwrap();
+                        }
+                    }
+                    other => panic!("Unexpected Controller request: {other:?}"),
+                }
+            }
+        });
+
+        let hardware = thread::spawn(move || {
+            // 1. Suspend to `PowerDown` even with active inline encryption keyslots.
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            // 2. Resume call #1 fails at `RestoreKeys` (before BkOps), and call #2 succeeds
+            //    completely (including `SetFlag(BackgroundOpsEn)`).
+            answer_reinit_through_tur(&mut utp, &mut uic_regs);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        mgr.crypto_slots.insert(4, 4096);
+        mgr.inline_crypto = Some(crypto_proxy);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        p.write_crypto_cfg(4, 4096).unwrap();
+
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+        assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::PowerDown]);
+        assert!(p.hooks().drop_bandwidth_called);
+        // Volatile active-slot bitmap cleared on `PowerDown`.
+        assert!(!processor.controller().is_crypto_slot_configured(4));
+
+        // Resume retries after attempt #1 fails `RestoreKeys`, and restores slot 4 on attempt #2.
+        p.resume().await;
+        assert_eq!(p.power(), DevicePowerState::ACTIVE);
+        assert_eq!(restore_calls.load(Ordering::Acquire), 2);
+        assert!(processor.controller().is_crypto_slot_configured(4));
+
+        drop(p);
+        drop(power);
+        phy_task.await;
+        crypto_task.await;
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_resume_from_power_down_reasserts_cgen_or_fails_if_hce_cleared() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+
+        // 1. Simulate UfsPhy::Init power-cycling the controller domain and leaving
+        //    `HCE = 1, CGEN = 0`; `reset_hardware` must re-assert `HCE.CGEN = 1`.
+        let vmo_for_hook = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        p.hooks_mut().on_init_phy = Some(Arc::new(move |_| {
+            map_vmo(&vmo_for_hook, MMIO_SIZE).store32(HostControllerEnableReg::OFFSET, 1);
+        }));
+        p.resume().await;
+        assert_eq!(p.power(), DevicePowerState::ACTIVE);
+        let check_regs = fake_utp(&mmio_vmo, &processor).regs;
+        let hce = HostControllerEnableReg::read(&check_regs);
+        assert!(hce.host_controller_enable());
+        assert!(hce.crypto_general_enable());
+
+        // 2. If init_phy leaves HCE == 0, ensure_cgen_enabled returns Err(UfsError::IoError).
+        p.hooks_mut().on_init_phy = None;
+        assert_eq!(p.suspend().await, Ok(()));
+        hardware.join().unwrap();
+        let vmo_for_zero = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        p.hooks_mut().on_init_phy = Some(Arc::new(move |_| {
+            map_vmo(&vmo_for_zero, MMIO_SIZE).store32(HostControllerEnableReg::OFFSET, 0);
+        }));
+        let (failed_state, attempts, err) = p.try_resume().await.unwrap_err();
+        assert_eq!(err, UfsError::IoError);
+        assert_eq!(attempts, HARDWARE_RESET_ATTEMPTS);
+        assert_eq!(
+            failed_state,
+            DevicePowerState {
+                mode: PowerState::PowerDown,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
+        );
+        drop(p);
+        drop(power);
         phy_task.await;
     }
 }

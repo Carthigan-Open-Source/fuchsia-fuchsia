@@ -7,8 +7,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-# Keep test data file list in sync with BUILD.gn.
-# LINT.IfChange
 host_test_data_files(
     name = "device-child-of-scope",
     testonly = True,
@@ -19,7 +17,6 @@ host_test_data_files(
     dest_dir = "test_data/acpi_host_tests/tables/device-child-of-scope",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
-# LINT.ThenChange(BUILD.gn)
 
 filegroup(
     name = "test-data",

@@ -110,7 +110,7 @@ func doTest(ctx context.Context) error {
 	productBundle := builds[0].ProductBundle
 	version := builds[0].Version
 
-	if err := util.RunWithTimeout(ctx, c.paveTimeout, func() error {
+	if err := util.RunWithTimeout(ctx, c.paveTimeout, func(ctx context.Context) error {
 		return initializeDevice(
 			ctx,
 			deviceClient,
@@ -146,7 +146,7 @@ func testRecovery(
 		// Protect against the test stalling out by wrapping it in a closure,
 		// setting a timeout on the context, and running the actual test in a
 		// closure.
-		if err := util.RunWithTimeout(ctx, c.cycleTimeout, func() error {
+		if err := util.RunWithTimeout(ctx, c.cycleTimeout, func(ctx context.Context) error {
 			return doTestRecovery(
 				ctx,
 				ffxTool,

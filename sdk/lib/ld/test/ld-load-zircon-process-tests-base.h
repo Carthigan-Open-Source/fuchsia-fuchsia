@@ -6,14 +6,16 @@
 #define LIB_LD_TEST_LD_LOAD_ZIRCON_PROCESS_TESTS_BASE_H_
 
 #include <lib/elfldltl/soname.h>
-#include <lib/fit/function.h>
 #include <lib/ld/testing/test-processargs.h>
 #include <lib/ld/vmar.h>
 #include <lib/zx/process.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/vmar.h>
 
-#include <vector>
+#include <map>
+#include <utility>
+
+#include <fbl/unique_fd.h>
 
 #include "ld-load-zircon-ldsvc-tests-base.h"
 
@@ -56,9 +58,8 @@ class LdLoadZirconProcessTestsBase : public LdLoadZirconLdsvcTestsBase {
   // Assert that the process is valid and not terminated.
   void CheckProcess();
 
-  // Use transfer_fd as the child's target_number fd in the main (libc)
-  // bootstrap message.  STDERR_FILENO is already implicitly redirected to
-  // process_log_fd() before this is applied.
+  // Use transfer_fd as the child's target_number fd.  STDERR_FILENO is
+  // redirected to the log pipe unless overridden by RedirectFd.
   void RedirectFd(int target_number, fbl::unique_fd transfer_fd);
 
   [[gnu::const]] zx_info_vmar_t RootVmarInfo() const;
@@ -110,11 +111,14 @@ class LdLoadZirconProcessTestsBase : public LdLoadZirconLdsvcTestsBase {
   // This clears the process() so a new one can be installed.
   int64_t Wait();
 
+  std::map<int, fbl::unique_fd> TakeRedirectFds() { return std::exchange(redirect_fds_, {}); }
+
  private:
   void ClearVmarReservation();
 
   uint32_t create_options_ = 0;
   zx::process process_;
+  std::map<int, fbl::unique_fd> redirect_fds_;
 
   // Not all subclasses use these.
   fbl::unique_fd process_log_fd_;
@@ -122,7 +126,6 @@ class LdLoadZirconProcessTestsBase : public LdLoadZirconLdsvcTestsBase {
   ld::VmarReservation reserve_vmar_;
   zx::thread thread_;
   TestProcessArgs procargs_;
-  std::vector<fit::function<void(TestProcessArgs&)>> procargs_deferred_;
   uintptr_t entry_ = 0;
   uintptr_t vdso_base_ = 0;
   std::optional<size_t> stack_size_;

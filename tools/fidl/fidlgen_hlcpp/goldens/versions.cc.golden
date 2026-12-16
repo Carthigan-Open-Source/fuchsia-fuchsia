@@ -13,6 +13,10 @@ namespace test {
 namespace versions {
 
 #if (__cplusplus < 201703)
+constexpr const ::test::versions::ReplacementEnum ReplacementEnum::A = ::test::versions::ReplacementEnum(1u);
+#endif  // (__cplusplus < 201703)
+
+#if (__cplusplus < 201703)
 constexpr const ::test::versions::Bits Bits::A = ::test::versions::Bits(1u);
 constexpr const ::test::versions::Bits Bits::kMask = ::test::versions::Bits(1u);
 
@@ -20,6 +24,7 @@ constexpr const ::test::versions::Bits Bits::kMask = ::test::versions::Bits(1u);
 
 #if (__cplusplus < 201703)
 constexpr const ::test::versions::Enum Enum::A = ::test::versions::Enum(1u);
+constexpr const ::test::versions::Enum Enum::RENAMED_B = ::test::versions::Enum(3u);
 #endif  // (__cplusplus < 201703)
 
 #ifdef __Fuchsia__
@@ -65,11 +70,17 @@ Table::Table(Table&& other) {
   if (field_presence_.IsSet<0>()) {
     Construct(&x_value_.value, std::move(other.x_value_.value));
   }
+  if (field_presence_.IsSet<2>()) {
+    Construct(&replaced_field_value_.value, std::move(other.replaced_field_value_.value));
+  }
 }
 
 Table::~Table() {
   if (field_presence_.IsSet<0>()) {
     Destruct(&x_value_.value);
+  }
+  if (field_presence_.IsSet<2>()) {
+    Destruct(&replaced_field_value_.value);
   }
 }
 
@@ -85,6 +96,17 @@ Table& Table::operator=(Table&& other) {
     field_presence_.Clear<0>();
     Destruct(&x_value_.value);
   }
+  if (other.field_presence_.IsSet<2>()) {
+    if (field_presence_.IsSet<2>()) {
+      replaced_field_value_.value = std::move(other.replaced_field_value_.value);
+    } else {
+      field_presence_.Set<2>();
+      Construct(&replaced_field_value_.value, std::move(other.replaced_field_value_.value));
+    }
+  } else if (field_presence_.IsSet<2>()) {
+    field_presence_.Clear<2>();
+    Destruct(&replaced_field_value_.value);
+  }
   return *this;
 }
 
@@ -97,6 +119,15 @@ Table& Table::set_x(uint32_t _value) {
     Construct(&x_value_.value, std::move(_value));
   } else {
     x_value_.value = std::move(_value);
+  }
+  return *this;
+}
+Table& Table::set_replaced_field(uint64_t _value) {
+  if (!field_presence_.IsSet<2>()) {
+    field_presence_.Set<2>();
+    Construct(&replaced_field_value_.value, std::move(_value));
+  } else {
+    replaced_field_value_.value = std::move(_value);
   }
   return *this;
 }
@@ -131,6 +162,30 @@ void Table::Encode(::fidl::Encoder* _encoder, size_t _offset,
       envelope->flags = 0;
     }
   }
+  if (field_presence_.IsSet<2>()) {
+    const size_t length_before = _encoder->CurrentLength();
+    const size_t handles_before = _encoder->CurrentHandleCount();
+
+    size_t envelope_base = base + (3 - 1) * sizeof(fidl_envelope_t);
+
+    if (::fidl::EncodingInlineSize<uint64_t>(_encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+      ::fidl::Encode(_encoder, &replaced_field_value_.value, envelope_base);
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+    } else {
+      ::fidl::Encode(
+          _encoder,
+          &replaced_field_value_.value,
+          _encoder->Alloc(::fidl::EncodingInlineSize<uint64_t, ::fidl::Encoder>(_encoder)));
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_bytes = static_cast<uint32_t>(_encoder->CurrentLength() - length_before);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = 0;
+    }
+  }
 }
 
 void Table::Decode(::fidl::Decoder* _decoder, Table* _value, size_t _offset) {
@@ -139,6 +194,7 @@ void Table::Decode(::fidl::Decoder* _decoder, Table* _value, size_t _offset) {
   [[maybe_unused]] size_t count;
   if (!encoded->data) {
     _value->clear_x();
+    _value->clear_replaced_field();
     return;
   }
 
@@ -158,6 +214,14 @@ void Table::Decode(::fidl::Decoder* _decoder, Table* _value, size_t _offset) {
           _value->clear_x();
         }
         break;
+      case 3:
+        if (*reinterpret_cast<const void* const*>(envelope) != nullptr) {
+          ::fidl::Decode(_decoder, _value->mutable_replaced_field(),
+                         _decoder->EnvelopeValueOffset(envelope));
+        } else {
+          _value->clear_replaced_field();
+        }
+        break;
       default:
         _decoder->CloseUnknownHandlesInEnvelope(envelope);
         break;
@@ -165,6 +229,9 @@ void Table::Decode(::fidl::Decoder* _decoder, Table* _value, size_t _offset) {
   }
   if (count < 1) {
     _value->clear_x();
+  }
+  if (count < 3) {
+    _value->clear_replaced_field();
   }
 
   return;
@@ -177,6 +244,13 @@ zx_status_t Table::Clone(Table* result) const {
       return _status;
   } else {
     result->clear_x();
+  }
+  if (field_presence_.IsSet<2>()) {
+    zx_status_t _status = ::fidl::Clone(replaced_field_value_.value, result->mutable_replaced_field());
+    if (_status != ZX_OK)
+      return _status;
+  } else {
+    result->clear_replaced_field();
   }
   return ZX_OK;
 }
@@ -197,6 +271,9 @@ Union::Union(Union&& other) : tag_(other.tag_) {
     case ::test::versions::Union::Tag::kX:
       x_ = std::move(other.x_);
       break;
+    case ::test::versions::Union::Tag::kRenamedY:
+      renamed_y_ = std::move(other.renamed_y_);
+      break;
     case static_cast<fidl_union_tag_t>(::test::versions::Union::Tag::Invalid):
       break;
     default:
@@ -214,6 +291,9 @@ Union& Union::operator=(Union&& other) {
       case ::test::versions::Union::Tag::kX:
         x_ = std::move(other.x_);
         break;
+      case ::test::versions::Union::Tag::kRenamedY:
+        renamed_y_ = std::move(other.renamed_y_);
+        break;
       case static_cast<fidl_union_tag_t>(::test::versions::Union::Tag::Invalid):
         break;
       default:
@@ -228,6 +308,11 @@ Union& Union::operator=(Union&& other) {
 Union Union::WithX(uint32_t&& val) {
   Union result;
   result.set_x(std::move(val));
+  return result;
+}
+Union Union::WithRenamedY(uint32_t&& val) {
+  Union result;
+  result.set_renamed_y(std::move(val));
   return result;
 }
 
@@ -251,6 +336,29 @@ void Union::Encode(::fidl::Encoder* encoder, size_t offset,
       ::fidl::Encode(
           encoder,
           &x_,
+          encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::versions::Union::Tag::kRenamedY: {
+      if (::fidl::EncodingInlineSize<uint32_t>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &renamed_y_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &renamed_y_,
           encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(encoder)));
 
       fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
@@ -289,6 +397,12 @@ void Union::Decode(::fidl::Decoder* _decoder, Union* value, size_t offset) {
       ::fidl::Decode(_decoder, &value->x_, value_offset);
       break;
     }
+    case ::test::versions::Union::Tag::kRenamedY: {
+      ::fidl::Decode(_decoder, &value->renamed_y_, value_offset);
+      break;
+    }
+    case static_cast<fidl_union_tag_t>(::test::versions::Union::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.bytes.resize(unknown_info.num_bytes);
@@ -307,6 +421,8 @@ zx_status_t Union::Clone(Union* result) const {
       return ZX_OK;
     case ::test::versions::Union::Tag::kX:
       return ::fidl::Clone(x_, &result->x_);
+    case ::test::versions::Union::Tag::kRenamedY:
+      return ::fidl::Clone(renamed_y_, &result->renamed_y_);
     default:
       new (&result->unknown_data_) decltype(unknown_data_);
       return ::fidl::Clone(unknown_data_, &result->unknown_data_);
@@ -319,8 +435,15 @@ Union& Union::set_x(uint32_t value) {
   x_ = std::move(value);
   return *this;
 }
+
+Union& Union::set_renamed_y(uint32_t value) {
+  EnsureStorageInitialized(::test::versions::Union::Tag::kRenamedY);
+  renamed_y_ = std::move(value);
+  return *this;
+}
 Union& Union::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::versions::Union::Tag::kUnknown);
   unknown_data_.bytes = std::move(bytes);
   unknown_data_.handles = std::move(handles);
   return *this;
@@ -329,6 +452,8 @@ Union& Union::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> byte
 void Union::Destroy() {
   switch (tag_) {
     case ::test::versions::Union::Tag::kX:
+      break;
+    case ::test::versions::Union::Tag::kRenamedY:
       break;
 
     case static_cast<fidl_union_tag_t>(::test::versions::Union::Tag::Invalid):
@@ -349,6 +474,9 @@ void Union::EnsureStorageInitialized(::fidl_union_tag_t tag) {
         break;
       case ::test::versions::Union::Tag::kX:
         new (&x_) uint32_t();
+        break;
+      case ::test::versions::Union::Tag::kRenamedY:
+        new (&renamed_y_) uint32_t();
         break;
       default:
         new (&unknown_data_) decltype(unknown_data_);
@@ -473,6 +601,10 @@ const fidl_type_t* ::test::versions::Protocol_RequestDecoder::GetType(uint64_t o
       *out_is_known = true;
       return nullptr;
       ;
+    case ::test::versions::internal::kProtocol_RenamedBar_Ordinal:
+      *out_is_known = true;
+      return nullptr;
+      ;
     default:
       return nullptr;
   }
@@ -523,6 +655,11 @@ void Protocol_Proxy::Foo() {
   ::fidl::MessageEncoder _encoder(::test::versions::internal::kProtocol_Foo_Ordinal, ::test::versions::internal::kProtocol_Foo_DynamicFlags);
   const fidl_type_t* req_type = nullptr;
   controller_->Send(req_type, ::test::versions::Protocol_RequestEncoder::Foo(&_encoder), nullptr);
+}
+void Protocol_Proxy::RenamedBar() {
+  ::fidl::MessageEncoder _encoder(::test::versions::internal::kProtocol_RenamedBar_Ordinal, ::test::versions::internal::kProtocol_RenamedBar_DynamicFlags);
+  const fidl_type_t* req_type = nullptr;
+  controller_->Send(req_type, ::test::versions::Protocol_RequestEncoder::RenamedBar(&_encoder), nullptr);
 }
 
 Protocol_Stub::Protocol_Stub(::test::versions::Protocol_Stub::Protocol_clazz* impl) : impl_(impl) {
@@ -591,6 +728,10 @@ zx_status_t Protocol_Stub::Dispatch_(
       impl_->Foo();
       break;
     }
+    case ::test::versions::internal::kProtocol_RenamedBar_Ordinal: {
+      impl_->RenamedBar();
+      break;
+    }
     default: {
       // Unknown ordinals are handled at the beginning of dispatching, so this
       // should be unreachable.
@@ -609,6 +750,12 @@ zx_status_t Protocol_SyncProxy::Foo() {
   ::fidl::MessageEncoder _encoder(::test::versions::internal::kProtocol_Foo_Ordinal, ::test::versions::internal::kProtocol_Foo_DynamicFlags);
   const fidl_type_t* req_type = nullptr;
   return proxy_.Send(req_type, ::test::versions::Protocol_RequestEncoder::Foo(&_encoder));
+}
+
+zx_status_t Protocol_SyncProxy::RenamedBar() {
+  ::fidl::MessageEncoder _encoder(::test::versions::internal::kProtocol_RenamedBar_Ordinal, ::test::versions::internal::kProtocol_RenamedBar_DynamicFlags);
+  const fidl_type_t* req_type = nullptr;
+  return proxy_.Send(req_type, ::test::versions::Protocol_RequestEncoder::RenamedBar(&_encoder));
 }
 
 #endif  // __Fuchsia__

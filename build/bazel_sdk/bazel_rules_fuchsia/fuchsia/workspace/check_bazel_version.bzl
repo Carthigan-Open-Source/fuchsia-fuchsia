@@ -8,6 +8,8 @@
 # specific to the Fuchsia Bazel SDK.
 
 # buildifier: disable=module-docstring
+MIN_BAZEL_VERSION = "8.9.0"
+
 _MIN_VERSION_FAIL_MESSAGE = """
 **************************************************************************
 The version of bazel does not meet the minimum version requirements.
@@ -64,3 +66,12 @@ def assert_bazel_version(min = None, max = None):
         fail(_MIN_VERSION_FAIL_MESSAGE.format(bazel_version = bazel_version, min_version = min))
     if not _is_at_most(max, bazel_version):
         fail(_MAX_VERSION_FAIL_MESSAGE.format(bazel_version = bazel_version, max_version = max))
+
+def _enforce_min_bazel_version():
+    # Guarded because //build/bazel/bazel_sdk/docs (starlark_doc_extract)
+    # loads WORKSPACE-facing .bzl files in BUILD context where
+    # native.bazel_version is not defined.
+    if hasattr(native, "bazel_version"):
+        assert_bazel_version(min = MIN_BAZEL_VERSION)
+
+_enforce_min_bazel_version()

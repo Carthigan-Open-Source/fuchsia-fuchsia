@@ -72,10 +72,6 @@ fx_cc_test_binary(
         "tpm-lpc.h",
         "unit-tests.cc",
     ],
-    # unit-tests.cc includes <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
-    # relative to the workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     deps = [
         "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
         "//sdk/lib/async:async-cpp",

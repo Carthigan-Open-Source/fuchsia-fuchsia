@@ -59,8 +59,8 @@ class NodePage : public Page, public fbl::Recyclable<NodePage> {
   // Returns the block address array this node carries, bounded to the part of it that stays
   // within the node block. On-disk fields decide where an inode's array starts, so a
   // corrupted image can push the start past the end; the span is empty in that case.
-  std::span<const block_t> addrs_array() const;
-  std::span<block_t> addrs_array();
+  std::span<const Le32> addrs_array() const;
+  std::span<Le32> addrs_array();
 
   static constexpr uint32_t kOfsInode = 0;
   static constexpr uint32_t kOfsDirectNode1 = 1;

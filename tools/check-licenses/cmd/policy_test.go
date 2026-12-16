@@ -296,3 +296,18 @@ func TestPolicyCommand_Execute_AllProjectsMustHaveAReadme(t *testing.T) {
 		t.Errorf("Expected config to contain logical root \"prebuilt/third_party/ovmf\", got:\n%s", string(data))
 	}
 }
+
+func TestPolicyCommand_Execute_RejectsPlaceholderBugs(t *testing.T) {
+	tempDir := t.TempDir()
+	cmd := &PolicyCommand{fuchsiaDir: tempDir}
+	ctx := context.Background()
+
+	for _, bug := range []string{"   ", "BUG_ID", "OSRB_BUG_ID", "TODO: Auto-generated"} {
+		f := flag.NewFlagSet("test_placeholder", flag.ContinueOnError)
+		cmd.SetFlags(f)
+		f.Parse([]string{"add", "-bug", bug, "AllProjectsMustHaveAReadme", "third_party/foo"})
+		if status := cmd.Execute(ctx, f); status != subcommands.ExitUsageError {
+			t.Errorf("bug=%q: expected ExitUsageError, got %v", bug, status)
+		}
+	}
+}

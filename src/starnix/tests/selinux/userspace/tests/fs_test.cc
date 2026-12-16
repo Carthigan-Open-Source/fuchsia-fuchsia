@@ -5,6 +5,8 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -12,6 +14,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <cstring>
+#include <initializer_list>
 #include <utility>
 
 #include <fbl/unique_fd.h>
@@ -25,9 +29,31 @@
 
 extern std::string GetTestPolicyName() { return "fs_policy"; }
 
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
+
 namespace {
 constexpr char kDirLabel[] = "test_u:object_r:test_fs_readdir_dir_t:s0";
 constexpr char kSendfileSrcLabel[] = "test_u:object_r:test_fs_sendfile_src_t:s0";
+
+// Runs `action` in a forked child that drops `caps_to_drop` before transitioning to `label`
+// (avoiding `process { getcap }` denials from reading capabilities in a restricted domain).
+template <typename T>
+::testing::AssertionResult RunSubprocessAsWithoutCaps(std::string_view label,
+                                                      std::initializer_list<int> caps_to_drop,
+                                                      T action) {
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.RunInForkedProcess([&] {
+    for (int cap : caps_to_drop) {
+      test_helper::UnsetCapability(cap);
+    }
+    ASSERT_THAT(WriteTaskAttr("current", label), SyscallResultIsOk());
+    action();
+  });
+  return fork_helper.WaitForChildren();
+}
 
 TEST(FsTest, ReaddirAllowed) {
   // Create a directory with the specific label.
@@ -143,6 +169,106 @@ TEST(FsTest, TmpfileDeniedWithoutWrite) {
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_search_only_t:s0", [&]() {
     fbl::unique_fd fd(open(temp_dir.path().c_str(), O_TMPFILE | O_RDWR, 0600));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that unlink(2) and rmdir(2) check read-only mount status and parent `dir { write }`
+// before entry-type mismatches and mountpoint `EBUSY` (except for a trailing slash on `unlink(2)`),
+// while the unlink/rmdir LSM hooks (`dir { remove_name }`, `file { unlink }`, `dir { rmdir }`) run
+// after `EBUSY`.
+TEST(FsTest, UnlinkMountpointAccessOrdering) {
+  if (!test_helper::HasSysAdmin()) {
+    ASSERT_FALSE(test_helper::IsStarnix());
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping test.";
+  }
+
+  auto parent_dir = ScopedTempDirWithLabel(kTmpfileDirLabel);
+  test_helper::ScopedTempDir tmpfs_parent;
+  test_helper::ScopedTempDir ro_parent;
+  test_helper::ScopedTempDir mount_src_dir;
+  test_helper::ScopedTempFD mount_src_file;
+  ASSERT_TRUE(mount_src_file.is_valid());
+
+  struct DirEntries {
+    std::string mounted_file;
+    std::string mounted_dir;
+    std::string plain_file;
+    std::string plain_dir;
+    test_helper::ScopedMount file_mount;
+    test_helper::ScopedMount dir_mount;
+  };
+  auto setup_entries = [&](const std::string& base, bool create_plain, DirEntries& out) {
+    out.mounted_file = base + "/mounted_file";
+    out.mounted_dir = base + "/mounted_dir";
+    ASSERT_THAT(fbl::unique_fd(open(out.mounted_file.c_str(), O_CREAT | O_RDWR, 0600)).get(),
+                SyscallSucceeds());
+    ASSERT_THAT(mkdir(out.mounted_dir.c_str(), 0700), SyscallSucceeds());
+    if (create_plain) {
+      out.plain_file = base + "/plain_file";
+      out.plain_dir = base + "/plain_dir";
+      ASSERT_THAT(fbl::unique_fd(open(out.plain_file.c_str(), O_CREAT | O_RDWR, 0600)).get(),
+                  SyscallSucceeds());
+      ASSERT_THAT(mkdir(out.plain_dir.c_str(), 0700), SyscallSucceeds());
+    }
+    out.file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount(mount_src_file.name(), out.mounted_file, "", MS_BIND));
+    out.dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount(mount_src_dir.path(), out.mounted_dir, "", MS_BIND));
+  };
+
+  DirEntries labeled;
+  ASSERT_NO_FATAL_FAILURE(setup_entries(parent_dir.path(), /* create_plain = */ true, labeled));
+
+  DirEntries tmpfs;
+  ASSERT_NO_FATAL_FAILURE(setup_entries(tmpfs_parent.path(), /* create_plain = */ true, tmpfs));
+
+  auto ro_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("", ro_parent.path(), "tmpfs"));
+  DirEntries ro;
+  ASSERT_NO_FATAL_FAILURE(setup_entries(ro_parent.path(), /* create_plain = */ false, ro));
+  ASSERT_THAT(mount(nullptr, ro_parent.path().c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  // Parent `dir { write }` denied (has `dir { search }` only): fails with EACCES before EBUSY,
+  // entry-type mismatches, and `rmdir` trailing slash, but after `unlink` trailing slash.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_search_only_t:s0", [&]() {
+    EXPECT_THAT(unlink(labeled.mounted_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlink(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(labeled.mounted_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir((labeled.mounted_file + "/").c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlink((labeled.mounted_file + "/").c_str()), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlink((labeled.mounted_dir + "/").c_str()), SyscallFailsWithErrno(EISDIR));
+  }));
+
+  // Parent has `dir { write search }`, lacks `dir { remove_name }`: mountpoints return EBUSY
+  // (and type mismatches return EISDIR/ENOTDIR) without emitting a `remove_name` denial, while
+  // unmounted entries fail with EACCES.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_write_search_t:s0", [&]() {
+    EXPECT_THAT(unlink(labeled.mounted_file.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(rmdir(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(unlink(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EISDIR));
+    EXPECT_THAT(rmdir(labeled.mounted_file.c_str()), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlink(labeled.plain_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(labeled.plain_dir.c_str()), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Parent has `tmpfs_t:dir { search write remove_name }`, lacks `file { unlink }` and
+  // `dir { rmdir }`: mountpoints return EBUSY without invoking the unlink/rmdir LSM hooks, while
+  // unmounted entries fail with EACCES.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_rename_no_reparent_t:s0", [&]() {
+    EXPECT_THAT(unlink(tmpfs.mounted_file.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(rmdir(tmpfs.mounted_dir.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(unlink(tmpfs.plain_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(tmpfs.plain_dir.c_str()), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Read-only parent mount returns EROFS without checking parent `dir { write }`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&]() {
+    EXPECT_THAT(unlink(ro.mounted_file.c_str()), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(rmdir(ro.mounted_dir.c_str()), SyscallFailsWithErrno(EROFS));
   }));
 }
 
@@ -560,6 +686,293 @@ TEST(FsTest, UtimensatExplicitAndSingleNowRequiresSetattrNotWrite) {
   }));
 }
 
+// Verify that `fchmod()` enforces SELinux `file { setattr }` (`EACCES`) before DAC ownership and
+// capability checks (`CAP_FOWNER`, `CAP_FSETID`) for mutating, same-mode, and `S_ISGID` updates.
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, ChmodChecksSetattrBeforeDacAndCapabilities) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchmod(test_file.fd(), 0644), SyscallSucceeds());
+  ASSERT_THAT(fchown(test_file.fd(), 1, 1), SyscallSucceeds());
+
+  auto owner_unmembered_gid_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(owner_unmembered_gid_file.is_valid());
+  ASSERT_THAT(fchmod(owner_unmembered_gid_file.fd(), 0644), SyscallSucceeds());
+  ASSERT_THAT(fchown(owner_unmembered_gid_file.fd(), 0, 1), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  // Non-owner lacking `file { setattr }` gets `EACCES` without triggering `CAP_FOWNER` checks,
+  // both when held (denied by SELinux) and when dropped.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchmod(test_file.fd(), 0600), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(fchmod(test_file.fd(), 0644), SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_TRUE(RunSubprocessAsWithoutCaps(
+      "test_u:test_r:test_fs_t:s0", {CAP_FOWNER},
+      [&] { EXPECT_THAT(fchmod(test_file.fd(), 0600), SyscallFailsWithErrno(EACCES)); }));
+
+  // Owner with an unmembered group (`0:1`) lacking `file { setattr }` gets `EACCES` on `S_ISGID`
+  // without triggering `CAP_FSETID`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchmod(owner_unmembered_gid_file.fd(), S_ISGID | 0644),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Control: with `file { setattr }` permitted, non-owner fails with `EPERM` from `CAP_FOWNER`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchmod(test_file.fd(), 0600), SyscallFailsWithErrno(EPERM));
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(07777), static_cast<mode_t>(0644));
+  ASSERT_THAT(fstat(owner_unmembered_gid_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(07777), static_cast<mode_t>(0644));
+}
+
+// Control for `ChmodChecksSetattrBeforeDacAndCapabilities`: with `file { setattr }` permitted, an
+// owner setting `S_ISGID` with an unmembered group audits `CAP_FSETID` and strips `S_ISGID`.
+// Split out because Linux emits duplicate `fsetid` audit logs for `fchmod(..., S_ISGID | ...)`.
+TEST(FsTest, ChmodSgidWithSetattrAuditsFsetid) {
+  auto owner_unmembered_gid_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(owner_unmembered_gid_file.is_valid());
+  ASSERT_THAT(fchmod(owner_unmembered_gid_file.fd(), 0644), SyscallSucceeds());
+  ASSERT_THAT(fchown(owner_unmembered_gid_file.fd(), 0, 1), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchmod(owner_unmembered_gid_file.fd(), S_ISGID | 0644), SyscallSucceeds());
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(owner_unmembered_gid_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(07777), static_cast<mode_t>(0644));
+}
+
+// Verify that `fchmod()` on a `F_SEAL_EXEC`-sealed memfd checks SELinux `file { setattr }` before
+// `CAP_FOWNER` and checks both before `F_SEAL_EXEC`.
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, ChmodChecksSetattrAndDacBeforeExecSeal) {
+  fbl::unique_fd fd(test_helper::MemFdCreate("exec_seal_setattr", MFD_ALLOW_SEALING));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  ASSERT_THAT(fchmod(fd.get(), 0644), SyscallSucceeds());
+  ASSERT_THAT(
+      fsetxattr(fd.get(), "security.selinux", kFallocateFileLabel, strlen(kFallocateFileLabel), 0),
+      SyscallSucceeds());
+  ASSERT_THAT(fcntl(fd.get(), F_ADD_SEALS, F_SEAL_EXEC), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  // Owner lacking `file { setattr }` fails with `EACCES` before `F_SEAL_EXEC`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchmod(fd.get(), 0755), SyscallFailsWithErrno(EACCES));
+  }));
+  // Owner with `file { setattr }` hits `F_SEAL_EXEC` (`EPERM`, no AVC).
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchmod(fd.get(), 0755), SyscallFailsWithErrno(EPERM));
+  }));
+
+  // Make the caller a non-owner: `file { setattr }` still precedes `CAP_FOWNER`, and `CAP_FOWNER`
+  // precedes `F_SEAL_EXEC`.
+  ASSERT_THAT(fchown(fd.get(), 1, 1), SyscallSucceeds());
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchmod(fd.get(), 0755), SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchmod(fd.get(), 0755), SyscallFailsWithErrno(EPERM));
+  }));
+}
+
+// Verify that `fchown()` enforces SELinux `file { setattr }` (`EACCES`) before DAC ownership and
+// `CAP_CHOWN` checks, preserving ownership and `security.capability` on denial.
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, ChownChecksSetattrBeforeDacAndCapabilities) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchown(test_file.fd(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(test_file.name(), 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 2, -1), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(fchown(test_file.fd(), -1, 2), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(fchown(test_file.fd(), 1, 1), SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_TRUE(RunSubprocessAsWithoutCaps("test_u:test_r:test_fs_t:s0", {CAP_CHOWN}, [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 2, 2), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Control: with `file { setattr }` permitted, non-owner fails with `EPERM` from `CAP_CHOWN`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 2, -1), SyscallFailsWithErrno(EPERM));
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_uid, 1u);
+  EXPECT_EQ(st.st_gid, 1u);
+  EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
+// Verify that `fchown(fd, -1, -1)` on an `S_ISUID` regular file by a non-owner checks SELinux
+// `file { setattr }` (not `file { write }`) before `CAP_FOWNER` and preserves `S_ISUID`.
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, ChownNoOpOnSuidFileChecksSetattrBeforeCapFowner) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchown(test_file.fd(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(fchmod(test_file.fd(), S_ISUID | 0755), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  // `test_fs_t` has `file { write }` but lacks `file { setattr }`: denied with `EACCES` before
+  // `CAP_FOWNER`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallFailsWithErrno(EACCES));
+  }));
+  // `test_fs_test_setattr_only_t` has `file { setattr }` without `CAP_FOWNER`: denied with `EPERM`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallFailsWithErrno(EPERM));
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_NE(st.st_mode & S_ISUID, 0u);
+}
+
+// Verify that explicit-timestamp (and single-`UTIME_NOW`) `utimensat()` by a non-owner enforces
+// SELinux `file { setattr }` (`EACCES`) before `CAP_FOWNER` (`EPERM`).
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, UtimensatExplicitChecksSetattrBeforeCapFowner) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchown(test_file.fd(), 1, 1), SyscallSucceeds());
+
+  const struct timespec explicit_times[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 2000, .tv_nsec = 0},
+  };
+  const struct timespec single_now_times[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_NOW},
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+  };
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), single_now_times, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_TRUE(RunSubprocessAsWithoutCaps("test_u:test_r:test_fs_t:s0", {CAP_FOWNER}, [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  auto auditallow_file =
+      ScopedTempFDWithLabel("test_u:object_r:test_fs_auditallow_setattr_file_t:s0");
+  ASSERT_TRUE(auditallow_file.is_valid());
+
+  // Control: with `file { setattr }` permitted, non-owner fails with `EPERM` from `CAP_FOWNER`,
+  // and an owner update on an `auditallow` file succeeds with a single granted `setattr` AVC.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(utimensat(AT_FDCWD, auditallow_file.name().c_str(), explicit_times, 0),
+                SyscallSucceeds());
+  }));
+}
+
+// Verify non-owner `utimensat(..., nullptr, 0)` check ordering and AVC auditing across writable
+// and read-only modes, held vs. dropped capabilities, and permissive mode (no duplicate `write`
+// AVC).
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, UtimensatNowNonOwnerOrderingAndAuditing) {
+  auto writable_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(writable_file.is_valid());
+  ASSERT_THAT(fchmod(writable_file.fd(), 0666), SyscallSucceeds());
+  ASSERT_THAT(fchown(writable_file.fd(), 1, 1), SyscallSucceeds());
+
+  auto readonly_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(readonly_file.is_valid());
+  ASSERT_THAT(fchmod(readonly_file.fd(), 0444), SyscallSucceeds());
+  ASSERT_THAT(fchown(readonly_file.fd(), 1, 1), SyscallSucceeds());
+
+  {
+    auto enforcing = ScopedEnforcement::SetEnforcing();
+
+    // Writable file with `CAP_FOWNER` held (denied by SELinux): falls back to DAC write, then
+    // enforces SELinux `file { write }`.
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+      EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0), SyscallSucceeds());
+    }));
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+      EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0),
+                  SyscallFailsWithErrno(EACCES));
+    }));
+
+    // Writable file with `CAP_FOWNER` dropped: fails with `EACCES` and emits only `file { write }`.
+    EXPECT_TRUE(RunSubprocessAsWithoutCaps(
+        "test_u:test_r:test_fs_test_setattr_only_t:s0", {CAP_FOWNER}, [&] {
+          EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0),
+                      SyscallFailsWithErrno(EACCES));
+        }));
+
+    // Read-only file (`0444`): DAC fails before SELinux `file { write }` (no AVC when capabilities
+    // are dropped; `fowner` then `dac_override` without `file { write }` when held).
+    EXPECT_TRUE(RunSubprocessAsWithoutCaps(
+        "test_u:test_r:test_fs_no_write_t:s0", {CAP_FOWNER, CAP_DAC_OVERRIDE}, [&] {
+          EXPECT_THAT(utimensat(AT_FDCWD, readonly_file.name().c_str(), nullptr, 0),
+                      SyscallFailsWithErrno(EACCES));
+        }));
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&] {
+      EXPECT_THAT(utimensat(AT_FDCWD, readonly_file.name().c_str(), nullptr, 0),
+                  SyscallFailsWithErrno(EACCES));
+    }));
+  }
+
+  // Permissive mode: non-owner with `CAP_FOWNER` dropped emits a single `file { write }` AVC.
+  auto permissive = ScopedEnforcement::SetPermissive();
+  EXPECT_TRUE(
+      RunSubprocessAsWithoutCaps("test_u:test_r:test_fs_test_setattr_only_t:s0", {CAP_FOWNER}, [&] {
+        EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0),
+                    SyscallSucceeds());
+      }));
+}
+
+// Verify that read-only mounts return `EROFS` before SELinux `setattr` or capability checks for
+// `chmod()` and `chown()`.
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, SetattrReadOnlyMountReturnsErofsBeforeSelinux) {
+  test_helper::ScopedTempDir ro_dir;
+  ASSERT_THAT(mount(ro_dir.path().c_str(), ro_dir.path().c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto unmount_ro = fit::defer([&] { umount2(ro_dir.path().c_str(), MNT_DETACH); });
+
+  std::string file_path = ro_dir.path() + "/file";
+  {
+    auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kFallocateFileLabel);
+    fbl::unique_fd fd(open(file_path.c_str(), O_CREAT | O_RDWR, 0644));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(fchown(fd.get(), 1, 1), SyscallSucceeds());
+  }
+
+  ASSERT_THAT(
+      mount(nullptr, ro_dir.path().c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+      SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&] {
+    EXPECT_THAT(chmod(file_path.c_str(), 0600), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(chown(file_path.c_str(), 2, 2), SyscallFailsWithErrno(EROFS));
+  }));
+}
+
 // Verify that renaming a directory across parent directories checks `reparent` on the moving
 // directory before checking `add_name` on the target parent directory.
 TEST(FsTest, RenameChecksReparentBeforeAddName) {
@@ -574,6 +987,34 @@ TEST(FsTest, RenameChecksReparentBeforeAddName) {
 
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_rename_no_reparent_t:s0", [&]() {
     EXPECT_THAT(rename(moving_dir.c_str(), target_dir.c_str()), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that SELinux rename permission checks run before rejecting a bind-mounted source or
+// destination with EBUSY.
+TEST(FsTest, RenameChecksAccessBeforeMountpointBusy) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping test.";
+  }
+
+  test_helper::ScopedTempDir dir;
+  test_helper::ScopedTempDir mount_src;
+  std::string plain_dir = dir.path() + "/plain";
+  std::string mounted_src = dir.path() + "/mounted_src";
+  std::string mounted_dst = dir.path() + "/mounted_dst";
+  ASSERT_THAT(mkdir(plain_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(mounted_src.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(mounted_dst.c_str(), 0700), SyscallSucceeds());
+
+  auto src_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(mount_src.path(), mounted_src, "", MS_BIND));
+  auto dst_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(mount_src.path(), mounted_dst, "", MS_BIND));
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_rename_no_reparent_t:s0", [&]() {
+    EXPECT_THAT(rename(mounted_src.c_str(), plain_dir.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rename(plain_dir.c_str(), mounted_dst.c_str()), SyscallFailsWithErrno(EACCES));
   }));
 }
 

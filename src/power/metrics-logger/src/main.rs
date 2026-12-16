@@ -789,7 +789,7 @@ struct CmdArgs {
     standalone: bool,
 }
 
-#[fuchsia::main(logging_tags = ["metrics-logger"])]
+#[fuchsia::main(logging_tags = ["metrics-logger"], tracing = true)]
 async fn main() {
     // v2 components can't surface stderr yet, so we need to explicitly log errors.
     match inner_main(argh::from_env()).await {
@@ -800,9 +800,6 @@ async fn main() {
 
 async fn inner_main(args: CmdArgs) -> Result<()> {
     info!("Starting metrics logger");
-
-    // Set up tracing
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     // Required call to serve the inspect tree
     let inspector = inspect::component::inspector();

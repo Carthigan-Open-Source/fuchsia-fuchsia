@@ -155,6 +155,79 @@
       "members": [
         {
           "is_reserved": false,
+          "name": "leaf",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "leaf",
+            "start_offset": 1188,
+            "end_offset": 1192
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "a",
+            "start_offset": 1408,
+            "end_offset": 1409
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "b",
+            "start_offset": 1429,
+            "end_offset": 1430
+          },
+          "type": {
+            "kind": "string"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "inner",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "inner",
+            "start_offset": 1115,
+            "end_offset": 1120
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
           "name": "response",
           "location": {
             "is_virtual": true
@@ -238,6 +311,45 @@
             "data": "flags",
             "start_offset": 450,
             "end_offset": 455
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "val",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "val",
+            "start_offset": 1253,
+            "end_offset": 1256
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "outer",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "outer",
+            "start_offset": 1046,
+            "end_offset": 1051
           },
           "type": {
             "kind": "identifier",
@@ -386,6 +498,33 @@
       ]
     },
     {
+      "is_anonymous": false,
+      "identifier": "test.anonymous/StructWithOptionalInlineUnion",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "data": "StructWithOptionalInlineUnion",
+        "start_offset": 1327,
+        "end_offset": 1356
+      },
+      "members": [
+        {
+          "name": "opt_union",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "opt_union",
+            "start_offset": 1372,
+            "end_offset": 1381
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ]
+    },
+    {
       "is_anonymous": true,
       "identifier": "test.anonymous/TableData",
       "members": [
@@ -430,6 +569,20 @@
             "is_anonymous": true
           },
           "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "DeeplyNested",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "data": "DeeplyNested",
+            "start_offset": 1014,
+            "end_offset": 1026
+          },
+          "request_type": {
             "kind": "identifier",
             "is_anonymous": true
           }

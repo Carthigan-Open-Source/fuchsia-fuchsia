@@ -4,6 +4,8 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/rust:rustc_bindgen.bzl", "rustc_bindgen_golden")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -41,11 +43,7 @@ build_flags(
 build_flags(
     name = "no-ubsan",
     cflags = ["-fno-sanitize={}".format(sanitizer) for sanitizer in _UBSAN_SANITIZERS],
-    visibility = [
-        "//sdk/lib/ld:__subpackages__",
-        "//zircon/kernel/lib/instrumentation/ubsan:__pkg__",
-        "//zircon/kernel/phys:__pkg__",
-    ],
+    visibility = ["//sdk/lib/ld:__subpackages__"],
 )
 # LINT.ThenChange(BUILD.gn:no-ubsan)
 
@@ -84,10 +82,55 @@ fx_cc_library(
     visibility = [
         "//sdk/lib/ld:__subpackages__",
         "//src/firmware/gigaboot/cpp:__pkg__",
-        "//zircon/kernel/lib/instrumentation/ubsan:__pkg__",
-        "//zircon/kernel/phys:__pkg__",
     ],
     deps = [":types"],
+    alwayslink = True,
+)
+
+# A Rust version of the API for an embedder written in that language.
+#
+# This links in the runtime that instantiates the ubsan handlers, so it should
+# only be depended on in a toolchain that enables ubsan.
+rustc_library(
+    name = "ubsan-custom-rs",
+    srcs = [
+        "src/bindings.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "ubsan_custom",
+    edition = "2024",
+    link_deps = [":rust-runtime"],
+    validations = [":ubsan_custom_bindgen_golden"],
+    visibility = ["//zircon/kernel:__subpackages__"],
+)
+
+# Checks that src/bindings.rs matches the output of bindgen on types.h whenever
+# :ubsan-custom-rs is built.
+rustc_bindgen_golden(
+    name = "ubsan_custom_bindgen_golden",
+    additional_clang_flags = [
+        "-x",
+        "c++",
+        "-std=c++20",
+    ],
+    checked_in_source = "src/bindings.rs",
+    headers = ["//src/lib/ubsan-custom/types.h"],
+    notice_year = 2026,
+    type_allowlist = ["ubsan::SourceLocation"],
+    deps = [":types"],
+)
+
+# This is the single source file that does
+# `#include <lib/ubsan-custom/handlers.h>` on behalf of an embedder written in
+# Rust.
+# @bazel2gn:raw_attribute:if (is_kernel) { deps += [ "//zircon/kernel/lib/ktl", "//zircon/kernel/lib/libc" ] }
+fx_cc_library(
+    name = "rust-runtime",
+    srcs = ["rust-runtime.cc"],
+    build_flags = [":no-ubsan"],
+    implementation_deps = [":handlers"],
+    # Package-private, but GN (via bazel2gn) needs this spelled out.
+    visibility = [":__pkg__"],
     alwayslink = True,
 )
 

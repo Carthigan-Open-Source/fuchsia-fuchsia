@@ -235,9 +235,9 @@ pub unsafe trait LockPolicy<L: RawLock> {
 /// [`release`](LockPolicy::release) or [`release_raw`](LockPolicy::release_raw).
 pub unsafe trait ExclusiveLockPolicy<L: RawLock>: LockPolicy<L> {}
 
-/// Marker subtrait for [`ExclusiveLockPolicy`] implementations whose active acquisitions can be
-/// safely relocated across pinned slots and released in non-LIFO order on the acquiring thread
-/// (via [`Adoptable`](crate::Adoptable), [`KMutexGuard::move_from`](crate::KMutexGuard::move_from),
+/// Subtrait for [`ExclusiveLockPolicy`] implementations whose active acquisitions can be safely
+/// relocated across pinned slots and released in non-LIFO order on the acquiring thread (via
+/// [`Adoptable`](crate::Adoptable), [`KMutexGuard::move_from`](crate::KMutexGuard::move_from),
 /// [`KMutexGuard::adopt_from`](crate::KMutexGuard::adopt_from), etc.).
 ///
 /// Policies whose `GuardState` captures stack-LIFO CPU interrupt state (such as kernel spinlock
@@ -246,11 +246,52 @@ pub unsafe trait ExclusiveLockPolicy<L: RawLock>: LockPolicy<L> {}
 ///
 /// # Safety
 ///
-/// In addition to [`ExclusiveLockPolicy`], implementors must guarantee that relocating an active
-/// `GuardState` via [`LockPolicy::move_state`] and releasing multiple simultaneously held
-/// acquisitions in arbitrary (non-LIFO) order on the acquiring thread preserves all
-/// synchronization and CPU/interrupt-state safety invariants.
-pub unsafe trait AdoptableLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {}
+/// In addition to [`ExclusiveLockPolicy`], implementors must guarantee that:
+/// 1. Relocating an active `GuardState` via [`LockPolicy::move_state`] and releasing multiple
+///    simultaneously held acquisitions in arbitrary (non-LIFO) order on the acquiring thread
+///    preserves all synchronization and CPU/interrupt-state safety invariants.
+/// 2. [`handoff_state`](Self::handoff_state) preserves all active, pinned `GuardState` invariants
+///    for both `from` and `to` on the calling thread so `from` may be released immediately via
+///    [`LockPolicy::release`] or [`LockPolicy::release_raw`] while `to` remains valid for
+///    subsequent [`LockPolicy::move_state`], [`LockPolicy::reacquire`],
+///    [`LockPolicy::untrack`]/[`LockPolicy::retrack`], `handoff_state`, and release calls.
+pub unsafe trait AdoptableLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {
+    /// Transfers policy-owned guard state from an active acquisition being released (`from`) to an
+    /// active acquisition replacing it in the same guard slot (`to`).
+    ///
+    /// Called by slot-replacement operations
+    /// ([`KMutexGuard::move_from`](crate::KMutexGuard::move_from),
+    /// [`KMutexGuard::adopt_from`](crate::KMutexGuard::adopt_from),
+    /// [`Adoptable::move_from`](crate::Adoptable::move_from),
+    /// [`Adoptable::move_from_unbounded`](crate::Adoptable::move_from_unbounded),
+    /// [`Adoptable::take_from`](crate::Adoptable::take_from), and
+    /// [`Adoptable::take_from_unbounded`](crate::Adoptable::take_from_unbounded)) only when both
+    /// slots hold active acquisitions on the calling thread, immediately before releasing `from`
+    /// and relocating `to` into `from`'s slot via [`LockPolicy::move_state`]. Not called when
+    /// either slot is empty or when initializing a new guard slot.
+    ///
+    /// Policies that associate thread-scoped state with whichever acquisition entered a critical
+    /// section first (such as a kernel `CriticalMutex`'s timeslice-extension flag) should override
+    /// this method to transfer that responsibility from `from` to `to` without prematurely tearing
+    /// it down while `to` remains held. Wrapper policies (such as
+    /// [`LockdepTracked`](crate::LockdepTracked) and
+    /// [`OrderedLockPolicy`](crate::OrderedLockPolicy)) must forward this call to their inner
+    /// policy's `GuardState`.
+    ///
+    /// The default implementation is a no-op.
+    ///
+    /// # Safety
+    ///
+    /// 1. `from` and `to` must reference distinct, valid, exclusive, pinned `GuardState` slots
+    ///    holding active, currently tracked acquisitions initialized by [`LockPolicy::acquire`],
+    ///    [`TryLockPolicy::try_acquire`], [`LockPolicy::reacquire`], or [`LockPolicy::move_state`]
+    ///    for locks currently held by the calling thread.
+    /// 2. Both slots must remain pinned in place until their matching [`LockPolicy::release`] or
+    ///    [`LockPolicy::release_raw`] (or a subsequent [`LockPolicy::move_state`]) completes.
+    /// 3. Must be called immediately before releasing `from` while `to` remains held.
+    #[inline]
+    unsafe fn handoff_state(_from: &mut Self::GuardState, _to: &mut Self::GuardState) {}
+}
 
 /// Extension of [`ExclusiveLockPolicy`] for policies that support non-blocking exclusive lock
 /// acquisition (`try_lock`).

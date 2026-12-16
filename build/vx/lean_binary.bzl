@@ -9,12 +9,15 @@ load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS", "find_cc_toolc
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load(
     "//build/vx:lean_compile.bzl",
+    "DEFAULT_ALLOWED_AXIOMS",
+    "LEAN_ENV_AUDIT_DRIVER_ATTR",
     "LEAN_TOOLCHAIN_ATTR",
     "LeanInfo",
     "collect_lean_deps",
     "lean_module_name",
     "package_relative_stem",
     "run_lean_compile",
+    "run_lean_env_audit",
 )
 load("//build/vx:lean_roles.bzl", "VALID_LEAN_ROLES", "check_lean_role")
 
@@ -35,30 +38,6 @@ _LeanObjectInfo = provider(
         "objects": "Depset of compiled `.o` `File` objects in link order.",
     },
 )
-
-_LEAN_EMIT_C_SH = """
-set -euo pipefail
-lean_dir="$1"
-src="$2"
-rel="$3"
-out_c="$4"
-dep_lean_path="$5"
-shift 5
-
-lean_bin_dir="$(cd "$lean_dir/bin" && pwd)"
-export PATH="$lean_bin_dir:$PATH"
-if [ -n "$dep_lean_path" ]; then
-  export LEAN_PATH="$dep_lean_path"
-else
-  unset LEAN_PATH || true
-fi
-
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/$(dirname "$rel")"
-cp "$src" "$stage/$rel"
-"$lean_bin_dir/lean" -R "$stage" -c "$out_c" "$@" "$stage/$rel"
-"""
 
 _LEANC_COMPILE_SH = """
 set -euo pipefail
@@ -85,7 +64,20 @@ if [ -n "$sysroot" ]; then
   esac
 fi
 
-exec "$lean_dir/bin/leanc" "${sysroot_flag[@]}" -B"$clang_dir" -O2 -c "$in_c" -o "$out_o"
+# Without `LEAN_SYSROOT`, `leanc` resolves `/proc/self/exe` (following Bazel's
+# sandbox symlinks outside `$PWD`) and injects `-I <abs_lean_dir>/include`,
+# which `lean/lean.h` embeds via `__FILE__`. Exporting `LEAN_SYSROOT="$lean_dir"`
+# makes `leanc` emit `-I $lean_dir/include` directly, while `prefix_flags` keeps
+# compilation dirs and `$PWD`-relative sysroot/toolchain headers reproducible
+# across local and RBE builds without putting host paths in Bazel's action argv.
+export LEAN_SYSROOT="$lean_dir"
+prefix_flags=(
+  "-ffile-compilation-dir=."
+  "-no-canonical-prefixes"
+  "-ffile-prefix-map=$PWD/="
+)
+
+exec "$lean_dir/bin/leanc" "${sysroot_flag[@]}" -B"$clang_dir" "${prefix_flags[@]}" -O2 -c "$in_c" -o "$out_o"
 """
 
 _LEANC_LINK_SH = """
@@ -138,30 +130,9 @@ def _lean_c_object_aspect_impl(target, ctx):
     cc_toolchain = find_cc_toolchain(ctx)
     lean_dir = ctx.file._lean_toolchain
 
-    stem = target.label.name + "_leanc/" + info.stage_rel.removesuffix(".lean").replace("/", "_")
-    out_c = ctx.actions.declare_file(stem + ".c")
-    out_o = ctx.actions.declare_file(stem + ".o")
-
-    c_args = ctx.actions.args()
-    c_args.add(lean_dir.path)
-    c_args.add(info.src)
-    c_args.add(info.stage_rel)
-    c_args.add(out_c)
-    c_args.add_joined(info.dep_olean_roots, join_with = ":", omit_if_empty = False)
-    if info.warnings_as_errors:
-        c_args.add("-DwarningAsError=true")
-
-    ctx.actions.run_shell(
-        mnemonic = "LeanEmitC",
-        progress_message = "Emitting Lean C " + info.src.short_path,
-        command = _LEAN_EMIT_C_SH,
-        arguments = [c_args],
-        inputs = depset(direct = [info.src], transitive = [info.dep_oleans]),
-        tools = [lean_dir],
-        outputs = [out_c],
-    )
-
-    _run_leanc_compile_action(ctx, lean_dir, cc_toolchain, info.src.short_path, out_c, out_o)
+    in_c = info.c_src
+    out_o = ctx.actions.declare_file(in_c.basename.removesuffix(".c") + ".o", sibling = in_c)
+    _run_leanc_compile_action(ctx, lean_dir, cc_toolchain, in_c.short_path, in_c, out_o)
 
     dep_obj_sets = [
         dep[_LeanObjectInfo].objects
@@ -175,7 +146,7 @@ def _lean_c_object_aspect_impl(target, ctx):
     ]
 
 _lean_c_object_aspect = aspect(
-    doc = "On-demand aspect compiling `lean_library` targets to native `.o` files when linked into a `lean_binary`.",
+    doc = "On-demand aspect compiling each `lean_library`'s single-pass `.c` output to a native `.o` file when linked into a `lean_binary`.",
     implementation = _lean_c_object_aspect_impl,
     attr_aspects = ["deps"],
     attrs = CC_TOOLCHAIN_ATTRS | {
@@ -197,6 +168,8 @@ def _lean_binary_impl(ctx):
         warnings_as_errors = ctx.attr.warnings_as_errors,
         src_rel = src_rel,
     )
+    if role == "test" and not ctx.attr.audit_env:
+        fail("{}: `audit_env = False` is forbidden for `role = \"test\"` targets.".format(ctx.label))
 
     mod_name = lean_module_name(src)
     deps = collect_lean_deps(ctx.attr.deps)
@@ -227,6 +200,26 @@ def _lean_binary_impl(ctx):
 
     _run_leanc_compile_action(ctx, lean_dir, cc_toolchain, src.short_path, out_c, out_o)
 
+    audit_inputs = []
+    providers = []
+    if ctx.attr.audit_env:
+        audit_stamp = ctx.actions.declare_file(ctx.label.name + "_env_audit.ok")
+        all_module_roles = deps.module_roles.to_list() + [(mod_name, role, out_olean.short_path)]
+        all_oleans = depset(direct = [out_olean], transitive = [deps.oleans])
+        all_olean_roots = depset(direct = [out_olean_root], transitive = [deps.olean_roots])
+        run_lean_env_audit(
+            ctx,
+            lean_dir,
+            ctx.file._lean_env_audit_driver,
+            all_module_roles,
+            ctx.attr.allowed_axioms,
+            all_oleans,
+            all_olean_roots,
+            audit_stamp,
+        )
+        audit_inputs = [audit_stamp]
+        providers.append(OutputGroupInfo(_validation = depset([audit_stamp])))
+
     dep_obj_sets = [dep[_LeanObjectInfo].objects for dep in ctx.attr.deps]
     all_objects = depset(direct = [out_o], transitive = dep_obj_sets)
 
@@ -242,12 +235,12 @@ def _lean_binary_impl(ctx):
         progress_message = "Linking Lean binary " + out_bin.short_path,
         command = _LEANC_LINK_SH,
         arguments = [link_args],
-        inputs = depset(transitive = [all_objects, cc_toolchain.all_files]),
+        inputs = depset(direct = audit_inputs, transitive = [all_objects, cc_toolchain.all_files]),
         tools = [lean_dir],
         outputs = [out_bin],
     )
 
-    return [
+    providers.append(
         DefaultInfo(
             executable = out_bin,
             files = depset([out_bin]),
@@ -255,10 +248,11 @@ def _lean_binary_impl(ctx):
                 [d[DefaultInfo].default_runfiles for d in ctx.attr.data],
             ),
         ),
-    ]
+    )
+    return providers
 
 _lean_binary = rule(
-    doc = "Internal rule backing the `lean_binary` symbolic macro.",
+    doc = "Internal rule backing the `lean_binary` and `lean_test` symbolic macros.",
     implementation = _lean_binary_impl,
     executable = True,
     attrs = CC_TOOLCHAIN_ATTRS | {
@@ -281,11 +275,20 @@ _lean_binary = rule(
             values = [""] + list(VALID_LEAN_ROLES),
             doc = "Trust role (`trusted`, `spec`, `proof`, or `test`); inferred from the package path when empty.",
         ),
+        "audit_env": attr.bool(
+            default = True,
+            doc = "Run `//build/vx:lean_env_audit.lean` over `src` and transitive `deps` before linking (always required for `role = \"test\"`).",
+        ),
+        "allowed_axioms": attr.string_list(
+            default = list(DEFAULT_ALLOWED_AXIOMS),
+            doc = "Permitted kernel axioms when `audit_env = True` (`sorryAx` is always rejected).",
+        ),
         "warnings_as_errors": attr.bool(
             default = True,
             doc = "Treat Lean compiler warnings as errors.",
         ),
         "_lean_toolchain": LEAN_TOOLCHAIN_ATTR,
+        "_lean_env_audit_driver": LEAN_ENV_AUDIT_DRIVER_ATTR,
     },
     toolchains = use_cc_toolchain(),
 )
@@ -304,12 +307,15 @@ lean_binary = macro(
     doc = """Compiles a Lean 4 `main` module and its `lean_library` dependencies into a native host executable.
 
     Verifies strict direct imports (`lean --deps`), trust-role boundaries, and
-    kernel replay (`leanchecker`) on `src`, compiles `lean_library` dependencies
-    to C/object files on demand via an aspect (so pure proof libraries pay zero C
-    compilation overhead), and links against the Lean 4 runtime using Fuchsia's
-    hermetic host C++ toolchain. Defaults `target_compatible_with` to the current
-    host OS and CPU constraints (`build_config.host_platform_os_constraint` and
-    `build_config.host_platform_cpu_constraint`).
+    kernel replay (`leanchecker`) on `src`, audits `src` and all transitive
+    `deps` via `//build/vx:lean_env_audit.lean` by default (mandatory for
+    `role = "test"`), compiles each `lean_library`'s single-pass `.c` output
+    (from the same elaboration replayed by `leanchecker`) to `.o` via `leanc` on
+    demand through an aspect (so pure proof libraries not linked into a binary
+    skip C compilation), and links against the Lean 4 runtime using Fuchsia's
+    hermetic host C++ toolchain. Defaults `target_compatible_with` to the
+    current host OS and CPU constraints (`build_config.host_platform_os_constraint`
+    and `build_config.host_platform_cpu_constraint`).
 
     Each `.lean` source file in a package must be compiled by at most one Lean
     rule target (matching `lean_library` and `lean_proof_test`, since `.olean`
@@ -326,6 +332,7 @@ def _lean_test_impl(
         visibility,
         src,
         deps,
+        allowed_axioms,
         warnings_as_errors,
         target_compatible_with,
         **kwargs):
@@ -336,6 +343,8 @@ def _lean_test_impl(
         src = src,
         deps = deps,
         role = "test",
+        audit_env = True,
+        allowed_axioms = allowed_axioms,
         warnings_as_errors = warnings_as_errors,
         target_compatible_with = effective_target_compat,
         tags = ["manual"],
@@ -351,18 +360,28 @@ def _lean_test_impl(
     )
 
 lean_test = macro(
-    doc = """Defines a `host_test()` compiling and executing a native Lean 4 test binary.
+    doc = """Defines a `host_test()` compiling, auditing, and executing a native Lean 4 test binary.
 
     Compiles `src` and its `lean_library` `deps` via `lean_binary` with
-    `role = "test"` and executes the linked binary under `host_test()` (supporting
-    `test_args`, `data`, `env`, and `size`), defaulting `target_compatible_with`
-    to the current host OS and CPU constraints.
+    `role = "test"`, runs `//build/vx:lean_env_audit.lean` over `src` and all
+    transitive `deps` (rejecting `sorryAx`, `lcProof`, `native_decide`,
+    unapproved `axiom`s, `@[extern]`, `@[implemented_by]`, `unsafe`,
+    `initialize` / `@[init]` / `builtin_initialize` / `@[builtin_init]` hooks,
+    and role-hygiene violations in `trusted` or `spec` dependencies), and
+    executes the linked binary under `host_test()` (supporting `test_args`,
+    `data`, `env`, and `size`).
+
+    Prefer `lean_proof_test` for pure kernel-checked theorem and specification
+    tests that need no runtime `main`, CLI arguments, or `data` runfiles (skipping
+    `leanc` C compilation and linking). Use `lean_test` for executable Lean test
+    drivers (`def main`) that perform runtime `IO` or golden/runfile checks.
 
     Each `.lean` source file in a package must be compiled by at most one Lean
     rule target (matching `lean_library` and `lean_proof_test`, since `.olean`
     outputs are staged at `<package>/<stem>.olean` in `ctx.bin_dir.path`). When
     multiple `host_test` targets share a test driver binary, declare one
-    `lean_binary` target wrapped by multiple `host_test` targets.
+    `lean_binary` target (which runs `lean_env_audit` by default and requires it
+    for `role = "test"`) wrapped by multiple `host_test` targets.
     """,
     implementation = _lean_test_impl,
     inherit_attrs = host_test,
@@ -377,6 +396,10 @@ lean_test = macro(
             default = [],
             providers = [LeanInfo],
             doc = "Direct `lean_library` dependencies.",
+        ),
+        "allowed_axioms": attr.string_list(
+            default = list(DEFAULT_ALLOWED_AXIOMS),
+            doc = "Permitted kernel axioms across the test and all transitive dependencies (`sorryAx` is always rejected).",
         ),
         "warnings_as_errors": attr.bool(
             default = True,

@@ -254,7 +254,10 @@ rustc_library(
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     # Guard against bad crate variants.
     tags = assert_no_deps_tags(_ALL_CORE_CRATES, _CORE_DEPS),
-    visibility = ["//src/connectivity/network/netstack3:__pkg__"],
+    visibility = [
+        "//src/connectivity/network/netstack3:__pkg__",
+        "//src/developer/ffx/tools/tether:__pkg__",
+    ],
     deps = _COMMON_DEPS + _CORE_DEPS,
 )
 

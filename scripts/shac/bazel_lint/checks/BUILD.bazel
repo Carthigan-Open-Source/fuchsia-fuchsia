@@ -28,6 +28,7 @@ filegroup(
         "no_test_suite_rollups.py",
         "no_undiscovered_test_targets.py",
         "package_default_visibility.py",
+        "registered_repository_labels.py",
         "repository_paths.py",
         "root_package_labels.py",
         "target_visibility.py",

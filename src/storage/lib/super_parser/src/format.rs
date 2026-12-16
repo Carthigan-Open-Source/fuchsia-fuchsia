@@ -494,19 +494,31 @@ impl ValidateTable for MetadataExtent {
 }
 
 impl MetadataExtent {
-    pub fn as_byte_range(&self) -> Result<SuperDeviceRange, Error> {
-        let start = self
-            .target_data
+    /// Returns the physical byte range on the super block device covered by this extent, or `None`
+    /// for `TARGET_TYPE_ZERO` (`dm-zero`) extents which have no physical backing on disk.
+    pub fn as_byte_range(&self) -> Result<Option<SuperDeviceRange>, Error> {
+        match self.target_type {
+            TARGET_TYPE_LINEAR => {
+                let start = self
+                    .target_data
+                    .checked_mul(SECTOR_SIZE as u64)
+                    .ok_or_else(|| anyhow!("overflow occurred when calculating start range"))?;
+                let length = self.length_in_bytes()?;
+                let end = start
+                    .checked_add(length)
+                    .ok_or_else(|| anyhow!("overflow occurred when calculating end of range"))?;
+                Ok(Some(SuperDeviceRange(start..end)))
+            }
+            TARGET_TYPE_ZERO => Ok(None),
+            _ => Err(anyhow!("Extent has invalid target type.")),
+        }
+    }
+
+    /// Returns the logical length of this extent in bytes.
+    pub fn length_in_bytes(&self) -> Result<u64, Error> {
+        self.num_sectors
             .checked_mul(SECTOR_SIZE as u64)
-            .ok_or_else(|| anyhow!("overflow occured when calculating start range"))?;
-        let length = self
-            .num_sectors
-            .checked_mul(SECTOR_SIZE as u64)
-            .ok_or_else(|| anyhow!("overflow occured when calculating length of range"))?;
-        let end = start
-            .checked_add(length)
-            .ok_or_else(|| anyhow!("overflow occured when calculating end of range"))?;
-        Ok(SuperDeviceRange(start..end))
+            .ok_or_else(|| anyhow!("overflow occurred when calculating length of range"))
     }
 }
 
@@ -1043,7 +1055,7 @@ mod tests {
         let range = extent.as_byte_range().expect("failed to convert metadata extent to range");
         let start = 1 * SECTOR_SIZE as u64;
         let end = start + 3 * SECTOR_SIZE as u64;
-        assert_eq!(range, SuperDeviceRange(start..end));
+        assert_eq!(range, Some(SuperDeviceRange(start..end)));
     }
 
     #[fuchsia::test]
@@ -1055,6 +1067,36 @@ mod tests {
             target_source: 0,
         };
         extent.as_byte_range().expect_err("converting extent to range should have failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_zero_extent_as_range() {
+        let extent = MetadataExtent {
+            num_sectors: 8,
+            target_type: TARGET_TYPE_ZERO,
+            target_data: 0,
+            target_source: 0,
+        };
+        extent
+            .validate(&VALID_METADATA_HEADER_BEFORE_COMPUTING_CHECKSUM)
+            .expect("zero extent failed validation");
+        assert_eq!(extent.as_byte_range().expect("zero extent as_byte_range failed"), None);
+        assert_eq!(
+            extent.length_in_bytes().expect("zero extent length_in_bytes failed"),
+            8 * SECTOR_SIZE as u64
+        );
+
+        let overflow_zero = MetadataExtent {
+            num_sectors: u64::MAX,
+            target_type: TARGET_TYPE_ZERO,
+            target_data: 0,
+            target_source: 0,
+        };
+        overflow_zero.length_in_bytes().expect_err("overflow length_in_bytes should fail");
+
+        let invalid_type =
+            MetadataExtent { num_sectors: 8, target_type: 99, target_data: 0, target_source: 0 };
+        invalid_type.as_byte_range().expect_err("invalid target_type should fail");
     }
 
     const VALID_PARTITION_GROUP: MetadataPartitionGroup = MetadataPartitionGroup {

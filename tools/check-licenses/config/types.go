@@ -300,6 +300,24 @@ func (f *ConfigFile) IsDescriptionRequired() bool {
 	return false
 }
 
+// ValidateBugID verifies that bug is non-empty and not an unreplaced CLI
+// placeholder or TODO marker.
+func ValidateBugID(bug string) error {
+	trimmed := strings.TrimSpace(bug)
+	if trimmed == "" {
+		return fmt.Errorf("a 'bug' field is required")
+	}
+	upper := strings.ToUpper(trimmed)
+	switch upper {
+	case "BUG_ID", "<BUG_ID>", "OSRB_BUG_ID", "<OSRB_BUG_ID>":
+		return fmt.Errorf("placeholder bug %q is not allowed; provide a real bug ID", trimmed)
+	}
+	if strings.HasPrefix(upper, "TODO") {
+		return fmt.Errorf("placeholder bug %q is not allowed; provide a real bug ID", trimmed)
+	}
+	return nil
+}
+
 type SkipEntry struct {
 	Bug          string   `json:"bug,omitempty"`
 	Description  string   `json:"description,omitempty"`

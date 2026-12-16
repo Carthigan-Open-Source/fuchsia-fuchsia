@@ -28,6 +28,7 @@ fx_cc_library(
     hdrs = ["constants.h"],
     visibility = [
         "//src/media/audio/audio_core/mixer:__pkg__",
+        "//src/media/audio/audio_core/test/api:__pkg__",
         "//src/media/audio/audio_core/testing/integration:__pkg__",
     ],
     deps = ["//sdk/fidl/fuchsia.media:fuchsia.media_hlcpp"],
@@ -61,6 +62,7 @@ fx_cc_library(
     srcs = ["test_fixture.cc"],
     hdrs = ["test_fixture.h"],
     visibility = [
+        "//src/media/audio/audio_core/test/api:__pkg__",
         "//src/media/audio/audio_core/test/hardware:__pkg__",
         "//src/media/audio/audio_core/testing/integration:__pkg__",
         "//src/media/audio/drivers/tests:__pkg__",

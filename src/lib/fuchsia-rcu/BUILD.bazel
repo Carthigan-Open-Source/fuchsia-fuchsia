@@ -16,6 +16,7 @@ _COMMON_SRCS = [
     "src/lib.rs",
     "src/rcu_arc.rs",
     "src/rcu_box.rs",
+    "src/rcu_byte_slice.rs",
     "src/rcu_callback.rs",
     "src/rcu_droppable.rs",
     "src/rcu_droppable_arc.rs",
@@ -43,6 +44,12 @@ rustc_proc_macro(
     ],
 )
 
+host_rustc_test(
+    name = "fuchsia-rcu-derive_test",
+    crate = ":fuchsia-rcu-derive.actual",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
 rustc_library(
     name = "fuchsia-rcu-traits",
     srcs = ["traits/src/lib.rs"],
@@ -60,6 +67,7 @@ rustc_library(
     ],
     deps = [
         "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:flyweights",
         "//third_party/rust_crates/vendor:lock_api",
         "//third_party/rust_crates/vendor:rapidhash",
     ] + select({
@@ -81,6 +89,9 @@ rustc_library(
     srcs = _COMMON_SRCS,
     crate_features = ["rseq_backend"],
     edition = "2024",
+    proc_macro_deps = [
+        ":fuchsia-rcu-derive",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     version = "0.1.0",
     visibility = [
@@ -123,6 +134,9 @@ rustc_library(
     srcs = _COMMON_SRCS,
     crate_name = "fuchsia_rcu",
     edition = "2024",
+    proc_macro_deps = [
+        ":fuchsia-rcu-derive",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     version = "0.1.0",
     visibility = [":__subpackages__"],

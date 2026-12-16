@@ -42,9 +42,10 @@ impl DevicetreePath {
 ///
 /// Child directories and property files are instantiated on demand during VFS lookup and cached by
 /// `sysfs`'s `DirEntry` LRU cache without pinning nodes in memory.
-// TODO(https://fxbug.dev/572704645): Persist runtime `chmod`/`chown`/`security.selinux` mutations
-// across `DirEntry` LRU eviction if any container mutates devicetree node metadata at runtime
-// (static `genfscon` labels and `security-*` defaults are re-applied on every lookup).
+///
+/// Runtime `chmod`/`chown`/`security.selinux` mutations are not currently persisted across
+/// `DirEntry` LRU eviction (static `genfscon` labels and `security-*` defaults are re-applied on
+/// every lookup); persisting them is a general concern for lazy `kernfs`-style pseudo-filesystems.
 pub(super) struct DevicetreeDirectory {
     fdt: Arc<RawDevicetree>,
     ino_base: ino_t,

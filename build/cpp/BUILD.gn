@@ -97,10 +97,6 @@ config("fidl-wire-deprecated-mutable-tables") {
 
     #------------------
     #------------------
-    "//src/devices/serial/drivers/ftdi:common",
-
-    #------------------
-    #------------------
     "//src/devices/tee/drivers/optee:optee-message-test-bin",
 
     #------------------

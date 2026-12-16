@@ -12,10 +12,6 @@ use starnix_logging::log_info;
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 
-// SAFETY: `SecurityContext` contains only plain data and heap-allocated slices that are safe to
-// drop asynchronously on the RCU reclamation thread when [`SidTable`] is resized or replaced.
-unsafe impl RcuDroppable for SecurityContext {}
-
 /// Policy-independent table mapping dynamic [`SecurityId`]s to their canonical security context
 /// byte strings across policy reloads.
 ///

@@ -9,7 +9,6 @@ import("//build/bazel/bazel_test_suite.gni")
 group("tests") {
   testonly = true
   deps = [
-    "exception:tests",
     "futex-ownership:tests",
     "next-vdso:tests",
     "restricted-mode-shared:tests",

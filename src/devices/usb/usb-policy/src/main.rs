@@ -29,7 +29,8 @@ use fidl_fuchsia_hardware_usb_policy::DeviceState;
 use fuchsia_async::TimeoutExt as _;
 
 use futures::channel::mpsc as fmpsc;
-use futures::future::{Fuse, FusedFuture};
+use futures::future::{Fuse, FusedFuture, LocalBoxFuture};
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 
 use log::{debug, info, warn};
@@ -437,16 +438,20 @@ async fn fetch_serial_number() -> String {
     }
 }
 
-async fn handle_get_configuration()
--> Result<(peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>), zx::Status> {
+async fn handle_get_configuration_with_device<FConnect, FConnectFut>(
+    connect_device: FConnect,
+) -> Result<(peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>), zx::Status>
+where
+    FConnect: FnOnce() -> FConnectFut,
+    FConnectFut: futures::Future<Output = Result<peripheral::DeviceProxy, anyhow::Error>>,
+{
     let get_config_fut = async {
-        let device = get_peripheral_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
-        let (device_desc, config_descriptors) = device
+        let device = connect_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
+        device
             .get_configuration()
             .await
             .map_err(|_| zx::Status::INTERNAL)?
-            .map_err(zx::Status::err_from_raw)?;
-        Ok((device_desc, config_descriptors))
+            .map_err(zx::Status::err_from_raw)
     };
 
     get_config_fut
@@ -454,22 +459,55 @@ async fn handle_get_configuration()
         .await
 }
 
-async fn handle_set_configuration(
+async fn handle_get_configuration()
+-> Result<(peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>), zx::Status> {
+    handle_get_configuration_with_device(get_peripheral_device).await
+}
+
+async fn handle_set_configuration_with_device<FConnect, FConnectFut>(
     mut device_desc: peripheral::DeviceDescriptor,
     config_descriptors: Vec<Vec<peripheral::FunctionDescriptor>>,
     serial_number: String,
-) -> Result<(), zx::Status> {
-    let device = get_peripheral_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
+    connect_device: FConnect,
+) -> Result<(), zx::Status>
+where
+    FConnect: FnOnce() -> FConnectFut,
+    FConnectFut: futures::Future<Output = Result<peripheral::DeviceProxy, anyhow::Error>>,
+{
+    if config_descriptors.iter().any(Vec::is_empty) {
+        return Err(zx::Status::INVALID_ARGS);
+    }
+    let b_num_configurations =
+        u8::try_from(config_descriptors.len()).map_err(|_| zx::Status::INVALID_ARGS)?;
+    let device = connect_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
+    device.clear_functions().await.map_err(|_| zx::Status::INTERNAL)?;
+    if config_descriptors.is_empty() {
+        return Ok(());
+    }
     if device_desc.serial.is_empty() {
         device_desc.serial = serial_number;
     }
-    device.clear_functions().await.map_err(|_| zx::Status::INTERNAL)?;
+    device_desc.b_num_configurations = b_num_configurations;
     device
         .set_configuration(&device_desc, &config_descriptors)
         .await
         .map_err(|_| zx::Status::INTERNAL)?
         .map_err(zx::Status::err_from_raw)?;
     Ok(())
+}
+
+async fn handle_set_configuration(
+    device_desc: peripheral::DeviceDescriptor,
+    config_descriptors: Vec<Vec<peripheral::FunctionDescriptor>>,
+    serial_number: String,
+) -> Result<(), zx::Status> {
+    handle_set_configuration_with_device(
+        device_desc,
+        config_descriptors,
+        serial_number,
+        get_peripheral_device,
+    )
+    .await
 }
 
 /// Records a late `WakeAlarms` wait failure and attempts a best-effort cable reconnect.
@@ -1189,6 +1227,9 @@ async fn fetch_xhci_controllers() -> Vec<usb_policy::ControllerHealth> {
     fetch_xhci_controllers_with_archive(None).await
 }
 
+const PERIPHERAL_CONTROLLER_ID: &str = "peripheral";
+const MAX_CONCURRENT_ROLE_WATCHERS: usize = (usb_policy::MAX_PORTS as usize) * 2;
+
 fn build_ports(
     cable_status: Option<usb_policy::CableStatus>,
     data_role: Option<DataRole>,
@@ -1209,86 +1250,69 @@ fn opt_controllers(
     Some(controllers)
 }
 
-async fn build_health_report_with_deps<FXhci, FXhciFut, FGetCfg, FGetCfgFut>(
-    shared_state: &Arc<UsbPolicySharedState>,
-    fetch_xhci: FXhci,
-    get_configuration: FGetCfg,
-) -> usb_policy::HealthReport
-where
-    FXhci: FnOnce() -> FXhciFut,
-    FXhciFut: futures::Future<Output = Vec<usb_policy::ControllerHealth>>,
-    FGetCfg: FnOnce() -> FGetCfgFut,
-    FGetCfgFut: futures::Future<
-            Output = Result<
-                (peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>),
-                zx::Status,
-            >,
-        >,
-{
-    let mut active_role = shared_state.policy_inspect().active_role();
-    if active_role == Some(DataRole::Host) {
-        let xhci_controllers = fetch_xhci().await;
-        return usb_policy::HealthReport {
-            ports: build_ports(Some(usb_policy::CableStatus::Connected), active_role),
-            controllers: opt_controllers(xhci_controllers),
-            ..Default::default()
-        };
+fn correlate_port_controllers(
+    ports: &mut [usb_policy::PortHealth],
+    controllers: &[usb_policy::ControllerHealth],
+) {
+    let xhci_count = controllers
+        .iter()
+        .filter(|c| matches!(c.details.as_ref(), Some(usb_policy::ControllerDetails::Xhci(_))))
+        .count();
+    let sole_xhci_id = if xhci_count == 1 {
+        controllers
+            .iter()
+            .find(|c| matches!(c.details.as_ref(), Some(usb_policy::ControllerDetails::Xhci(_))))
+            .and_then(|c| c.id.clone())
+    } else {
+        None
+    };
+
+    let peripheral_count = controllers
+        .iter()
+        .filter(|c| {
+            matches!(c.details.as_ref(), Some(usb_policy::ControllerDetails::Peripheral(_)))
+        })
+        .count();
+    let sole_peripheral_id = if peripheral_count == 1 {
+        controllers
+            .iter()
+            .find(|c| {
+                matches!(c.details.as_ref(), Some(usb_policy::ControllerDetails::Peripheral(_)))
+            })
+            .and_then(|c| c.id.clone())
+    } else {
+        None
+    };
+
+    let host_port_count = ports.iter().filter(|p| p.data_role == Some(DataRole::Host)).count();
+    let device_port_count = ports.iter().filter(|p| p.data_role == Some(DataRole::Device)).count();
+    let non_host_port_count = ports.iter().filter(|p| p.data_role != Some(DataRole::Host)).count();
+
+    for port in ports {
+        if port.active_controller_id.is_some() {
+            continue;
+        }
+        if port.data_role == Some(DataRole::Host) && host_port_count == 1 {
+            port.active_controller_id = sole_xhci_id.clone();
+        } else if (port.data_role == Some(DataRole::Device) && device_port_count == 1)
+            || (device_port_count == 0
+                && port.data_role == Some(DataRole::None)
+                && non_host_port_count == 1)
+        {
+            port.active_controller_id = sole_peripheral_id.clone();
+        }
     }
+}
 
-    let mut controller = shared_state.get_controller();
-    if controller.is_none() && active_role == Some(DataRole::None) {
-        let xhci_controllers = fetch_xhci().await;
-        return usb_policy::HealthReport {
-            ports: build_ports(Some(usb_policy::CableStatus::Disconnected), active_role),
-            controllers: opt_controllers(xhci_controllers),
-            ..Default::default()
-        };
-    }
-
-    let (xhci_controllers, config_result) =
-        if controller.is_none() && active_role != Some(DataRole::Device) {
-            // Boards like VIM3 pair dwc2 + usb-peripheral with xhci and have no RoleService or
-            // policy.Service. Query xhci and peripheral configuration concurrently so dual-controller
-            // boards preserve peripheral functions alongside xhci, while host-only boards fall back
-            // to xhci-only if configuration is unavailable.
-            let (fetched_xhci, fetched_config) = futures::join!(fetch_xhci(), get_configuration());
-            // Re-read after awaiting so a peripheral controller or role update that arrived
-            // concurrently is reflected consistently with the returned report.
-            active_role = shared_state.policy_inspect().active_role();
-            controller = shared_state.get_controller();
-
-            if active_role == Some(DataRole::Host) {
-                return usb_policy::HealthReport {
-                    ports: build_ports(Some(usb_policy::CableStatus::Connected), active_role),
-                    controllers: opt_controllers(fetched_xhci),
-                    ..Default::default()
-                };
-            }
-            if controller.is_none() && active_role == Some(DataRole::None) {
-                return usb_policy::HealthReport {
-                    ports: build_ports(Some(usb_policy::CableStatus::Disconnected), active_role),
-                    controllers: opt_controllers(fetched_xhci),
-                    ..Default::default()
-                };
-            }
-            let xhci_controllers =
-                if active_role == Some(DataRole::Device) { Vec::new() } else { fetched_xhci };
-            if controller.is_none()
-                && !xhci_controllers.is_empty()
-                && matches!(fetched_config, Err(zx::Status::UNAVAILABLE | zx::Status::TIMED_OUT))
-            {
-                return usb_policy::HealthReport {
-                    ports: build_ports(None, active_role),
-                    controllers: opt_controllers(xhci_controllers),
-                    ..Default::default()
-                };
-            }
-            (xhci_controllers, fetched_config)
-        } else {
-            (Vec::new(), get_configuration().await)
-        };
-
-    let (dev_state, address) = if let Some(state) = &controller {
+fn build_peripheral_controller_health(
+    controller: Option<&Arc<controller::ControllerState>>,
+    config_result: Result<
+        (peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>),
+        zx::Status,
+    >,
+    id: Option<String>,
+) -> (Option<DeviceState>, usb_policy::ControllerHealth) {
+    let (dev_state, address) = if let Some(state) = controller {
         let current_state = state.get_state();
         (Some(current_state.device_state), Some(current_state.address))
     } else {
@@ -1297,14 +1321,6 @@ where
 
     let is_attached = dev_state.is_some_and(|s| s != DeviceState::NotAttached);
     let is_configured = dev_state == Some(DeviceState::Configured);
-
-    let cable_status = dev_state.map(|s| {
-        if s != DeviceState::NotAttached {
-            usb_policy::CableStatus::Connected
-        } else {
-            usb_policy::CableStatus::Disconnected
-        }
-    });
 
     let (adb, cdc_ethernet, vsock) = match config_result {
         Ok((_device_desc, config_descriptors)) => {
@@ -1332,8 +1348,8 @@ where
         }
     };
 
-    let mut controllers = Vec::with_capacity(1 + xhci_controllers.len());
-    controllers.push(usb_policy::ControllerHealth {
+    let ctrl = usb_policy::ControllerHealth {
+        id,
         details: Some(usb_policy::ControllerDetails::Peripheral(usb_policy::PeripheralHealth {
             state: dev_state,
             address,
@@ -1343,7 +1359,309 @@ where
             ..Default::default()
         })),
         ..Default::default()
+    };
+    (dev_state, ctrl)
+}
+
+fn derive_port_cable_status(
+    port: &controller::ActiveRolePort,
+    active_port_count: usize,
+    dev_state: Option<DeviceState>,
+) -> Option<usb_policy::CableStatus> {
+    match port.data_role {
+        DataRole::Host => (!port.fixed_role).then_some(usb_policy::CableStatus::Connected),
+        DataRole::Device => match dev_state {
+            Some(DeviceState::NotAttached) => Some(usb_policy::CableStatus::Disconnected),
+            Some(_) => Some(usb_policy::CableStatus::Connected),
+            None => (!port.fixed_role).then_some(usb_policy::CableStatus::Connected),
+        },
+        DataRole::None => {
+            if active_port_count == 1 && dev_state.is_some_and(|s| s != DeviceState::NotAttached) {
+                Some(usb_policy::CableStatus::Connected)
+            } else {
+                (!port.fixed_role).then_some(usb_policy::CableStatus::Disconnected)
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn build_multi_port_health_report_with_deps<FXhci, FXhciFut, FGetCfg, FGetCfgFut>(
+    shared_state: &Arc<UsbPolicySharedState>,
+    initial_ports: Vec<controller::ActiveRolePort>,
+    fetch_xhci: FXhci,
+    get_configuration: FGetCfg,
+) -> usb_policy::HealthReport
+where
+    FXhci: FnOnce() -> FXhciFut,
+    FXhciFut: futures::Future<Output = Vec<usb_policy::ControllerHealth>>,
+    FGetCfg: FnOnce() -> FGetCfgFut,
+    FGetCfgFut: futures::Future<
+            Output = Result<
+                (peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>),
+                zx::Status,
+            >,
+        >,
+{
+    let classify_ports = |ports: &[controller::ActiveRolePort]| -> (bool, bool, bool, bool) {
+        let any_host = ports.iter().any(|p| p.data_role == DataRole::Host);
+        let any_device = ports.iter().any(|p| p.data_role == DataRole::Device);
+        let any_unknown = ports
+            .iter()
+            .any(|p| !matches!(p.data_role, DataRole::Host | DataRole::Device | DataRole::None));
+        let any_non_host = ports.is_empty() || ports.iter().any(|p| p.data_role != DataRole::Host);
+        (any_host, any_device, any_unknown, any_non_host)
+    };
+
+    let (any_host, any_device, any_unknown, any_non_host) = classify_ports(&initial_ports);
+    let mut controller = shared_state.get_controller();
+    let need_xhci = any_host || any_unknown || (controller.is_none() && !any_device);
+    let need_peripheral = any_device || any_unknown || (controller.is_some() && any_non_host);
+
+    let mut fetch_xhci_opt = Some(fetch_xhci);
+    let mut get_cfg_opt = Some(get_configuration);
+
+    let (mut fetched_xhci, mut fetched_config) = match (need_xhci, need_peripheral) {
+        (true, true) => {
+            if let (Some(fx), Some(fc)) = (fetch_xhci_opt.take(), get_cfg_opt.take()) {
+                let (x, c) = futures::join!(fx(), fc());
+                (Some(x), Some(c))
+            } else {
+                (None, None)
+            }
+        }
+        (true, false) => {
+            let x = match fetch_xhci_opt.take() {
+                Some(fx) => Some(fx().await),
+                None => None,
+            };
+            (x, None)
+        }
+        (false, true) => {
+            let c = match get_cfg_opt.take() {
+                Some(fc) => Some(fc().await),
+                None => None,
+            };
+            (None, c)
+        }
+        (false, false) => (None, None),
+    };
+
+    let mut active_ports = shared_state.policy_inspect().active_ports();
+    controller = shared_state.get_controller();
+    let (mut any_host, mut any_device, mut any_unknown, mut any_non_host) =
+        classify_ports(&active_ports);
+
+    if fetched_xhci.is_none()
+        && (any_host || any_unknown || (controller.is_none() && !any_device))
+        && let Some(fx) = fetch_xhci_opt.take()
+    {
+        fetched_xhci = Some(fx().await);
+        active_ports = shared_state.policy_inspect().active_ports();
+        controller = shared_state.get_controller();
+        (any_host, any_device, any_unknown, any_non_host) = classify_ports(&active_ports);
+    }
+    if fetched_config.is_none()
+        && (any_device || any_unknown || (controller.is_some() && any_non_host))
+        && let Some(fc) = get_cfg_opt.take()
+    {
+        fetched_config = Some(fc().await);
+        active_ports = shared_state.policy_inspect().active_ports();
+        controller = shared_state.get_controller();
+        (any_host, any_device, any_unknown, any_non_host) = classify_ports(&active_ports);
+    }
+
+    let mut controllers = Vec::new();
+    let mut dev_state = None;
+    let include_peripheral = match &fetched_config {
+        Some(Ok(_)) => any_device || any_unknown || (controller.is_some() && any_non_host),
+        Some(Err(_)) => any_device || (controller.is_some() && any_non_host),
+        None => false,
+    };
+    if include_peripheral && let Some(cfg) = fetched_config {
+        let (state, peripheral_ctrl) = build_peripheral_controller_health(
+            controller.as_ref(),
+            cfg,
+            Some(PERIPHERAL_CONTROLLER_ID.to_string()),
+        );
+        dev_state = state;
+        controllers.push(peripheral_ctrl);
+    }
+
+    if (any_host || any_unknown || (!any_device && controller.is_none()))
+        && let Some(xhci) = fetched_xhci
+    {
+        controllers.extend(xhci);
+    }
+
+    let mut ports: Vec<usb_policy::PortHealth> = active_ports
+        .iter()
+        .take(usb_policy::MAX_PORTS as usize)
+        .map(|port| {
+            let cable_status = derive_port_cable_status(port, active_ports.len(), dev_state);
+            usb_policy::PortHealth {
+                id: port.port_id.clone(),
+                cable_status,
+                data_role: Some(port.data_role),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    if ports.is_empty()
+        && let Some(state) = dev_state
+    {
+        let cable_status = if state != DeviceState::NotAttached {
+            usb_policy::CableStatus::Connected
+        } else {
+            usb_policy::CableStatus::Disconnected
+        };
+        ports.push(usb_policy::PortHealth {
+            cable_status: Some(cable_status),
+            ..Default::default()
+        });
+    }
+
+    correlate_port_controllers(&mut ports, &controllers);
+
+    usb_policy::HealthReport {
+        ports: (!ports.is_empty()).then_some(ports),
+        controllers: opt_controllers(controllers),
+        ..Default::default()
+    }
+}
+
+async fn build_health_report_with_deps<FXhci, FXhciFut, FGetCfg, FGetCfgFut>(
+    shared_state: &Arc<UsbPolicySharedState>,
+    fetch_xhci: FXhci,
+    get_configuration: FGetCfg,
+) -> usb_policy::HealthReport
+where
+    FXhci: FnOnce() -> FXhciFut,
+    FXhciFut: futures::Future<Output = Vec<usb_policy::ControllerHealth>>,
+    FGetCfg: FnOnce() -> FGetCfgFut,
+    FGetCfgFut: futures::Future<
+            Output = Result<
+                (peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>),
+                zx::Status,
+            >,
+        >,
+{
+    let active_ports = shared_state.policy_inspect().active_ports();
+    if active_ports.len() > 1 || active_ports.first().and_then(|p| p.port_id.as_ref()).is_some() {
+        return build_multi_port_health_report_with_deps(
+            shared_state,
+            active_ports,
+            fetch_xhci,
+            get_configuration,
+        )
+        .await;
+    }
+
+    let active_port = active_ports.first();
+    let mut active_role = active_port.map(|p| p.data_role);
+    let mut is_fixed_role = active_port.is_some_and(|p| p.fixed_role);
+    if active_role == Some(DataRole::Host) {
+        let xhci_controllers = fetch_xhci().await;
+        let cable_status = (!is_fixed_role).then_some(usb_policy::CableStatus::Connected);
+        let mut ports = build_ports(cable_status, active_role);
+        if let Some(ports_slice) = ports.as_deref_mut() {
+            correlate_port_controllers(ports_slice, &xhci_controllers);
+        }
+        return usb_policy::HealthReport {
+            ports,
+            controllers: opt_controllers(xhci_controllers),
+            ..Default::default()
+        };
+    }
+
+    let mut controller = shared_state.get_controller();
+    if controller.is_none() && active_role == Some(DataRole::None) {
+        let xhci_controllers = fetch_xhci().await;
+        let cable_status = (!is_fixed_role).then_some(usb_policy::CableStatus::Disconnected);
+        return usb_policy::HealthReport {
+            ports: build_ports(cable_status, active_role),
+            controllers: opt_controllers(xhci_controllers),
+            ..Default::default()
+        };
+    }
+
+    let (xhci_controllers, config_result) = if controller.is_none()
+        && active_role != Some(DataRole::Device)
+    {
+        // Boards like VIM3 pair dwc2 + usb-peripheral with xhci and have no RoleService or
+        // policy.Service. Query xhci and peripheral configuration concurrently so dual-controller
+        // boards preserve peripheral functions alongside xhci, while host-only boards fall back
+        // to xhci-only if configuration is unavailable.
+        let (fetched_xhci, fetched_config) = futures::join!(fetch_xhci(), get_configuration());
+        // Re-read after awaiting so a peripheral controller or role update that arrived
+        // concurrently is reflected consistently with the returned report.
+        let latest_ports = shared_state.policy_inspect().active_ports();
+        if latest_ports.len() > 1 || latest_ports.first().and_then(|p| p.port_id.as_ref()).is_some()
+        {
+            return build_multi_port_health_report_with_deps(
+                shared_state,
+                latest_ports,
+                || async move { fetched_xhci },
+                || async move { fetched_config },
+            )
+            .await;
+        }
+        let latest_single = latest_ports.first();
+        active_role = latest_single.map(|p| p.data_role);
+        is_fixed_role = latest_single.is_some_and(|p| p.fixed_role);
+        controller = shared_state.get_controller();
+
+        if active_role == Some(DataRole::Host) {
+            let cable_status = (!is_fixed_role).then_some(usb_policy::CableStatus::Connected);
+            let mut ports = build_ports(cable_status, active_role);
+            if let Some(ports_slice) = ports.as_deref_mut() {
+                correlate_port_controllers(ports_slice, &fetched_xhci);
+            }
+            return usb_policy::HealthReport {
+                ports,
+                controllers: opt_controllers(fetched_xhci),
+                ..Default::default()
+            };
+        }
+        if controller.is_none() && active_role == Some(DataRole::None) {
+            let cable_status = (!is_fixed_role).then_some(usb_policy::CableStatus::Disconnected);
+            return usb_policy::HealthReport {
+                ports: build_ports(cable_status, active_role),
+                controllers: opt_controllers(fetched_xhci),
+                ..Default::default()
+            };
+        }
+        let xhci_controllers =
+            if active_role == Some(DataRole::Device) { Vec::new() } else { fetched_xhci };
+        if controller.is_none()
+            && !xhci_controllers.is_empty()
+            && matches!(fetched_config, Err(zx::Status::UNAVAILABLE | zx::Status::TIMED_OUT))
+        {
+            return usb_policy::HealthReport {
+                ports: build_ports(None, active_role),
+                controllers: opt_controllers(xhci_controllers),
+                ..Default::default()
+            };
+        }
+        (xhci_controllers, fetched_config)
+    } else {
+        (Vec::new(), get_configuration().await)
+    };
+
+    let (dev_state, peripheral_ctrl) =
+        build_peripheral_controller_health(controller.as_ref(), config_result, None);
+
+    let cable_status = dev_state.map(|s| {
+        if s != DeviceState::NotAttached {
+            usb_policy::CableStatus::Connected
+        } else {
+            usb_policy::CableStatus::Disconnected
+        }
     });
+
+    let mut controllers = Vec::with_capacity(1 + xhci_controllers.len());
+    controllers.push(peripheral_ctrl);
     controllers.extend(xhci_controllers);
 
     usb_policy::HealthReport {
@@ -1451,11 +1769,15 @@ fn log_discovery_restart(label: &str, outcome: DiscoveryOutcome) {
 
 struct RoleClearGuard {
     policy_inspect: controller::PolicyInspect,
+    watcher_id: u64,
+    claimed_port_id: Option<Option<String>>,
 }
 
 impl Drop for RoleClearGuard {
     fn drop(&mut self) {
-        self.policy_inspect.clear_active_role();
+        if let Some(port_id) = &self.claimed_port_id {
+            self.policy_inspect.clear_port_role(self.watcher_id, port_id);
+        }
     }
 }
 
@@ -1471,22 +1793,49 @@ async fn monitor_role_watcher(
     watcher: fpolicy::RoleWatcherProxy,
     policy_inspect: controller::PolicyInspect,
 ) -> Result<(), Error> {
-    monitor_role_watcher_inner(watcher, policy_inspect, None).await
+    monitor_role_watcher_inner(
+        watcher,
+        policy_inspect,
+        None,
+        controller::LEGACY_SINGLE_WATCHER_ID,
+        None,
+    )
+    .await
 }
 
 async fn monitor_role_watcher_inner(
     watcher: fpolicy::RoleWatcherProxy,
     policy_inspect: controller::PolicyInspect,
     observed_role: Option<&std::sync::atomic::AtomicBool>,
+    watcher_id: u64,
+    cancel: Option<(
+        futures::channel::oneshot::Sender<()>,
+        futures::channel::oneshot::Receiver<()>,
+    )>,
 ) -> Result<(), Error> {
-    let _clear_guard = RoleClearGuard { policy_inspect: policy_inspect.clone() };
+    let mut clear_guard = RoleClearGuard {
+        policy_inspect: policy_inspect.clone(),
+        watcher_id,
+        claimed_port_id: (watcher_id == controller::LEGACY_SINGLE_WATCHER_ID).then_some(None),
+    };
+    let (mut cancel_tx, mut cancel_rx) = match cancel {
+        Some((tx, rx)) => (Some(tx), rx.fuse()),
+        None => (None, Fuse::terminated()),
+    };
     let mut stream = async_utils::hanging_get::client::HangingGetStream::new_with_fn_ptr(
         watcher,
         fpolicy::RoleWatcherProxy::watch_role,
     );
     let mut last_seen: Option<DataRole> = None;
     let mut last_error: Option<RoleWatchErrorKind> = None;
-    while let Some(res) = stream.next().await {
+    loop {
+        let next = futures::select_biased! {
+            _ = cancel_rx => break,
+            res = stream.next().fuse() => res,
+        };
+        let Some(res) = next else {
+            break;
+        };
         let error_kind = match res {
             Ok(Ok(update)) => match update.data_role {
                 Some(role) if last_seen == Some(role) => {
@@ -1496,13 +1845,40 @@ async fn monitor_role_watcher_inner(
                     RoleWatchErrorKind::DuplicateRole
                 }
                 Some(role) => {
+                    let incoming_port_id =
+                        update.port_id.filter(|s| !s.is_empty()).map(|s| truncate_id_bytes(&s));
+                    let port_id = if last_seen.is_none() {
+                        clear_guard.claimed_port_id = Some(incoming_port_id.clone());
+                        incoming_port_id
+                    } else {
+                        let established = clear_guard.claimed_port_id.clone().flatten();
+                        if established != incoming_port_id {
+                            warn!(
+                                "WatchRole changed port_id mid-stream from {:?} to {:?}; keeping original port_id",
+                                established, incoming_port_id
+                            );
+                        }
+                        established
+                    };
+                    let fixed_role = update.fixed_role.unwrap_or(false);
                     last_seen = Some(role);
                     last_error = None;
+                    info!("Received active USB data role (port={:?}): {role:?}", port_id);
+                    if !policy_inspect.record_port_role(
+                        watcher_id,
+                        port_id,
+                        role,
+                        fixed_role,
+                        cancel_tx.take(),
+                    ) {
+                        info!(
+                            "RoleWatcher (watcher_id={watcher_id}) rejected or superseded; exiting watcher loop"
+                        );
+                        break;
+                    }
                     if let Some(flag) = observed_role {
                         flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    info!("Received active USB data role: {role:?}");
-                    policy_inspect.record_role_if_changed(role);
                     continue;
                 }
                 None => {
@@ -1548,7 +1924,12 @@ async fn monitor_role_watcher_inner(
             }
         };
         last_error = Some(error_kind);
-        fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(WATCH_RETRY_DELAY)).await;
+        let sleep =
+            fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(WATCH_RETRY_DELAY));
+        futures::select_biased! {
+            _ = cancel_rx => break,
+            _ = sleep.fuse() => {}
+        }
     }
     Ok(())
 }
@@ -1593,9 +1974,13 @@ async fn monitor_service_instances(
     .await
 }
 
-/// Watches optional `RoleService` instances with the same `EXISTING`/`IDLE` supersession semantics
-/// as [`monitor_service_instances`], without pruning closed pending instances before reading
-/// any buffered epitaphs (such as `ZX_ERR_NO_RESOURCES`).
+/// Watches optional `RoleService` instances concurrently across all active ports, keying each
+/// watcher by its reported `RoleUpdate.port_id` (or `None` for single-port legacy providers).
+///
+/// Newer watchers (`watcher_id`) reporting the same `port_id` supersede older ones via per-port
+/// cancellation. Instances rejected with `ZX_ERR_NO_RESOURCES` retry per instance with bounded
+/// exponential backoff while other ports remain active, or surface an error to the outer
+/// discovery loop when no active watchers remain.
 async fn monitor_role_service_instances(
     service: Service<fpolicy::RoleServiceMarker>,
     policy_inspect: &controller::PolicyInspect,
@@ -1709,6 +2094,53 @@ where
     monitor_role_instance_stream_with_signal(instance_stream, idle_rx, policy_inspect, None).await
 }
 
+const ROLE_RETRY_INITIAL_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(500);
+const ROLE_RETRY_MAX_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+
+struct RoleWatcherTaskResult {
+    instance: fpolicy::RoleServiceProxy,
+    watcher_id: u64,
+    retry_delay: zx::MonotonicDuration,
+    result: Result<(), Error>,
+}
+
+type RoleRetryFuture<'a> =
+    LocalBoxFuture<'a, (fpolicy::RoleServiceProxy, u64, zx::MonotonicDuration)>;
+
+fn spawn_role_watcher_task<'a>(
+    instance: fpolicy::RoleServiceProxy,
+    watcher_id: u64,
+    retry_delay: zx::MonotonicDuration,
+    policy_inspect: controller::PolicyInspect,
+    observed_role: Option<&'a std::sync::atomic::AtomicBool>,
+) -> LocalBoxFuture<'a, RoleWatcherTaskResult> {
+    Box::pin(async move {
+        let proxy = match instance.connect_to_watcher() {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                warn!("Failed to connect to role service instance: {e:?}");
+                return RoleWatcherTaskResult { instance, watcher_id, retry_delay, result: Ok(()) };
+            }
+        };
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
+        let attempt_observed = std::sync::atomic::AtomicBool::new(false);
+        let result = monitor_role_watcher_inner(
+            proxy,
+            policy_inspect,
+            Some(&attempt_observed),
+            watcher_id,
+            Some((cancel_tx, cancel_rx)),
+        )
+        .await;
+        let saw_role = attempt_observed.load(std::sync::atomic::Ordering::Relaxed);
+        if saw_role && let Some(flag) = observed_role {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let next_base_delay = if saw_role { ROLE_RETRY_INITIAL_DELAY } else { retry_delay };
+        RoleWatcherTaskResult { instance, watcher_id, retry_delay: next_base_delay, result }
+    })
+}
+
 async fn monitor_role_instance_stream_with_signal<S>(
     instance_stream: S,
     idle_rx: futures::channel::oneshot::Receiver<()>,
@@ -1718,15 +2150,129 @@ async fn monitor_role_instance_stream_with_signal<S>(
 where
     S: futures::Stream<Item = Result<fpolicy::RoleServiceProxy, Error>> + Unpin,
 {
-    monitor_service_stream(
-        "role",
-        false,
-        instance_stream,
-        idle_rx,
-        |instance| instance.connect_to_watcher(),
-        |proxy| monitor_role_watcher_inner(proxy, policy_inspect.clone(), observed_role),
-    )
-    .await
+    let mut instance_stream = Some(instance_stream);
+    let mut idle_rx = idle_rx.fuse();
+    let mut is_idle = false;
+    let mut active_watchers: FuturesUnordered<LocalBoxFuture<'_, RoleWatcherTaskResult>> =
+        FuturesUnordered::new();
+    let mut pending_retries: FuturesUnordered<RoleRetryFuture<'_>> = FuturesUnordered::new();
+    let mut next_watcher_id: u64 = 1;
+    let mut watcher_exit: Option<DiscoveryOutcome> = None;
+    let mut monitor_err: Option<Error> = None;
+
+    loop {
+        if active_watchers.is_empty() {
+            if (is_idle || watcher_exit.is_some())
+                && let Some(err) = monitor_err.take()
+            {
+                return DiscoveryOutcome {
+                    deferred: watcher_exit.is_some(),
+                    watched: false,
+                    result: Err(err),
+                };
+            }
+            if let Some(outcome) = watcher_exit.take() {
+                return outcome;
+            }
+        }
+
+        futures::select_biased! {
+            res = async {
+                if active_watchers.is_empty() {
+                    std::future::pending().await
+                } else {
+                    active_watchers.next().await
+                }
+            }.fuse() => {
+                if let Some(RoleWatcherTaskResult { instance, watcher_id, retry_delay, result: Err(e) }) = res {
+                    monitor_err = Some(e);
+                    let next_delay = zx::MonotonicDuration::from_nanos(
+                        retry_delay
+                            .into_nanos()
+                            .saturating_mul(2)
+                            .min(ROLE_RETRY_MAX_DELAY.into_nanos()),
+                    );
+                    pending_retries.push(Box::pin(async move {
+                        fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                            retry_delay,
+                        ))
+                        .await;
+                        (instance, watcher_id, next_delay)
+                    }));
+                }
+            }
+            retry = async {
+                if pending_retries.is_empty() {
+                    std::future::pending().await
+                } else {
+                    pending_retries.next().await
+                }
+            }.fuse() => {
+                if let Some((instance, watcher_id, next_delay)) = retry {
+                    if pending_retries.is_empty() {
+                        monitor_err = None;
+                    }
+                    active_watchers.push(spawn_role_watcher_task(
+                        instance,
+                        watcher_id,
+                        next_delay,
+                        policy_inspect.clone(),
+                        observed_role,
+                    ));
+                }
+            }
+            _ = idle_rx => {
+                is_idle = true;
+            }
+            maybe_instance = async {
+                match instance_stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
+                let result = match maybe_instance {
+                    Some(Ok(instance)) => {
+                        if active_watchers.len() + pending_retries.len()
+                            >= MAX_CONCURRENT_ROLE_WATCHERS
+                        {
+                            warn!(
+                                "Ignoring new RoleService instance: reached MAX_CONCURRENT_ROLE_WATCHERS ({MAX_CONCURRENT_ROLE_WATCHERS})"
+                            );
+                            continue;
+                        }
+                        if is_idle && pending_retries.is_empty() {
+                            monitor_err = None;
+                        }
+                        let watcher_id = next_watcher_id;
+                        next_watcher_id = next_watcher_id.saturating_add(1);
+                        active_watchers.push(spawn_role_watcher_task(
+                            instance,
+                            watcher_id,
+                            ROLE_RETRY_INITIAL_DELAY,
+                            policy_inspect.clone(),
+                            observed_role,
+                        ));
+                        continue;
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(()),
+                };
+                instance_stream = None;
+                let deferred = !active_watchers.is_empty();
+                if deferred {
+                    match &result {
+                        Err(err) => warn!(
+                            "Service directory watcher for role failed while active ({err:?}); keeping active role running"
+                        ),
+                        Ok(()) => warn!(
+                            "Service directory watcher for role ended while active; keeping active role running"
+                        ),
+                    }
+                }
+                watcher_exit = Some(DiscoveryOutcome { deferred, watched: false, result });
+            }
+        }
+    }
 }
 
 async fn monitor_service_stream<S, Inst, P, FConnect, FMonitor, Fut>(
@@ -5304,6 +5850,52 @@ mod tests {
         Ok(())
     }
 
+    fn make_role_service(
+        name: &'static str,
+    ) -> Result<
+        (
+            fpolicy::RoleServiceProxy,
+            fmpsc::UnboundedReceiver<fpolicy::RoleWatcherRequestStream>,
+            fasync::Task<()>,
+        ),
+        Error,
+    > {
+        let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
+        let (watcher_tx, watcher_rx) = fmpsc::unbounded::<fpolicy::RoleWatcherRequestStream>();
+        let mut fs = ServiceFs::new_local();
+        fs.add_fidl_service_at("watcher", move |stream: fpolicy::RoleWatcherRequestStream| {
+            let _ = watcher_tx.unbounded_send(stream);
+        });
+        fs.serve_connection(dir_server)?;
+        let task = fasync::Task::local(async move {
+            fs.collect::<()>().await;
+        });
+        let proxy = fpolicy::RoleServiceProxy::from_member_opener(Box::new(
+            fuchsia_component::client::ServiceInstanceDirectory(dir_proxy, name.to_string()),
+        ));
+        Ok((proxy, watcher_rx, task))
+    }
+
+    async fn accept_and_park_role_watcher(
+        rx: &mut fmpsc::UnboundedReceiver<fpolicy::RoleWatcherRequestStream>,
+        update: &fpolicy::RoleUpdate,
+    ) -> Result<(fpolicy::RoleWatcherRequestStream, fpolicy::RoleWatcherWatchRoleResponder), Error>
+    {
+        let mut stream =
+            rx.next().await.ok_or_else(|| format_err!("missing RoleWatcher stream"))?;
+        match stream.next().await {
+            Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => {
+                responder.send(Ok(update))?;
+            }
+            other => return Err(format_err!("unexpected WatchRole request: {other:?}")),
+        }
+        let parked = match stream.next().await {
+            Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => responder,
+            other => return Err(format_err!("unexpected parked WatchRole request: {other:?}")),
+        };
+        Ok((stream, parked))
+    }
+
     #[fuchsia::test]
     fn test_monitor_role_instance_stream_supersedes_and_recovers() -> anyhow::Result<()> {
         let mut exec = fasync::TestExecutor::new();
@@ -5313,23 +5905,6 @@ mod tests {
         let (instance_tx, instance_rx) =
             fmpsc::unbounded::<Result<fpolicy::RoleServiceProxy, Error>>();
         let (idle_tx, idle_rx) = futures::channel::oneshot::channel::<()>();
-
-        let make_role_service = |name: &'static str| -> Result<_, Error> {
-            let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
-            let (watcher_tx, watcher_rx) = fmpsc::unbounded::<fpolicy::RoleWatcherRequestStream>();
-            let mut fs = ServiceFs::new_local();
-            fs.add_fidl_service_at("watcher", move |stream: fpolicy::RoleWatcherRequestStream| {
-                let _ = watcher_tx.unbounded_send(stream);
-            });
-            fs.serve_connection(dir_server)?;
-            let task = fasync::Task::local(async move {
-                fs.collect::<()>().await;
-            });
-            let proxy = fpolicy::RoleServiceProxy::from_member_opener(Box::new(
-                fuchsia_component::client::ServiceInstanceDirectory(dir_proxy, name.to_string()),
-            ));
-            Ok((proxy, watcher_rx, task))
-        };
 
         let (svc1, mut rx1, _svc1_task) = make_role_service("inst1")?;
         let (svc2, mut rx2, _svc2_task) = make_role_service("inst2")?;
@@ -5372,15 +5947,8 @@ mod tests {
         let (stream2, parked2) = exec.run_singlethreaded(async {
             let mut stream2 =
                 rx2.next().await.ok_or_else(|| format_err!("missing inst2 watcher"))?;
-            // Before inst2 sends its first reply, inst1 has been dropped by client-side
-            // supersession while parked1 is still alive on the server side, clearing current_role.
-            assert!(stream1.next().await.is_none());
-            assert_data_tree!(inspector, root: {
-                policy_state: contains {
-                    current_role: "Unavailable",
-                }
-            });
-            drop(parked1);
+            // Once inst2 replies for the same anonymous port (`port_id: None`), it supersedes
+            // inst1 immediately (closing stream1 while parked1 is still held on the server side).
             match stream2.next().await {
                 Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => {
                     responder.send(Ok(&fpolicy::RoleUpdate {
@@ -5394,6 +5962,8 @@ mod tests {
                 Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => responder,
                 other => return Err(format_err!("unexpected parked inst2 request: {other:?}")),
             };
+            assert!(stream1.next().await.is_none());
+            drop(parked1);
             assert_data_tree!(inspector, root: {
                 policy_state: contains {
                     current_role: "Host",
@@ -6975,5 +7545,932 @@ mod tests {
         // Reconnecting with the same role restores active_role on the fast path.
         shared_state.policy_inspect().record_role_if_changed(DataRole::Device);
         assert_eq!(shared_state.policy_inspect().active_role(), Some(DataRole::Device));
+    }
+
+    fn test_device_descriptor() -> peripheral::DeviceDescriptor {
+        peripheral::DeviceDescriptor {
+            bcd_usb: 0x0200,
+            b_device_class: 0,
+            b_device_sub_class: 0,
+            b_device_protocol: 0,
+            b_max_packet_size0: 64,
+            id_vendor: 0x18d1,
+            id_product: 0xa020,
+            bcd_device: 0x0100,
+            manufacturer: "Google Inc.".to_string(),
+            product: "CDC Ethernet".to_string(),
+            serial: "SER-HW-999".to_string(),
+            b_num_configurations: 1,
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_empty_configuration_only_clears_functions() -> Result<(), anyhow::Error> {
+        let (periph_proxy, mut periph_stream) =
+            create_proxy_and_stream::<peripheral::DeviceMarker>();
+        let events: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_for_mock = events.clone();
+
+        let scope = fasync::Scope::new();
+        let _mock_periph = scope.spawn_local(async move {
+            while let Some(Ok(req)) = periph_stream.next().await {
+                match req {
+                    peripheral::DeviceRequest::ClearFunctions { responder } => {
+                        events_for_mock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("clear_functions");
+                        let _ = responder.send();
+                    }
+                    peripheral::DeviceRequest::SetConfiguration { responder, .. } => {
+                        events_for_mock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("set_configuration");
+                        let _ = responder.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        handle_set_configuration_with_device(
+            test_device_descriptor(),
+            Vec::new(),
+            "SER-BOOT".to_string(),
+            || async { Ok(periph_proxy) },
+        )
+        .await
+        .map_err(|s| format_err!("empty handle_set_configuration failed: {s}"))?;
+
+        assert_eq!(*events.lock().unwrap_or_else(|e| e.into_inner()), vec!["clear_functions"]);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_set_configuration_rejects_empty_inner_function_list() {
+        let res = handle_set_configuration_with_device(
+            test_device_descriptor(),
+            vec![Vec::new()],
+            "SER-BOOT".to_string(),
+            || async { panic!("connect_device must not be called for invalid config") },
+        )
+        .await;
+        assert_eq!(res, Err(zx::Status::INVALID_ARGS));
+    }
+
+    #[fuchsia::test]
+    async fn test_set_configuration_fills_serial_and_config_count() -> Result<(), anyhow::Error> {
+        let (periph_proxy, mut periph_stream) =
+            create_proxy_and_stream::<peripheral::DeviceMarker>();
+        let recorded: Arc<std::sync::Mutex<Option<(peripheral::DeviceDescriptor, usize)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let recorded_for_mock = recorded.clone();
+
+        let scope = fasync::Scope::new();
+        let _mock_periph = scope.spawn_local(async move {
+            while let Some(Ok(req)) = periph_stream.next().await {
+                match req {
+                    peripheral::DeviceRequest::ClearFunctions { responder } => {
+                        let _ = responder.send();
+                    }
+                    peripheral::DeviceRequest::SetConfiguration {
+                        device_desc,
+                        config_descriptors,
+                        responder,
+                    } => {
+                        *recorded_for_mock.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((device_desc, config_descriptors.len()));
+                        let _ = responder.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut req_desc = test_device_descriptor();
+        req_desc.serial.clear();
+        req_desc.b_num_configurations = 0;
+        let cdc_fn = peripheral::FunctionDescriptor {
+            interface_class: USB_CLASS_COMMUNICATIONS,
+            interface_subclass: 0x06,
+            interface_protocol: 0x00,
+        };
+        handle_set_configuration_with_device(
+            req_desc,
+            vec![vec![cdc_fn]],
+            "SER-BOOT".to_string(),
+            || async { Ok(periph_proxy) },
+        )
+        .await
+        .map_err(|s| format_err!("handle_set_configuration failed: {s}"))?;
+
+        let (sent_desc, sent_cfgs) = recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| format_err!("peripheral SetConfiguration was not called"))?;
+        assert_eq!(sent_cfgs, 1);
+        assert_eq!(sent_desc.serial, "SER-BOOT");
+        assert_eq!(sent_desc.b_num_configurations, 1);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_empty_configuration_marks_functions_disabled() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let mut unconfigured_desc = test_device_descriptor();
+        unconfigured_desc.id_product = 0;
+        unconfigured_desc.product.clear();
+        unconfigured_desc.b_num_configurations = 0;
+
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async { Vec::new() },
+            || async move { Ok((unconfigured_desc, Vec::new())) },
+        )
+        .await;
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.adb.as_ref()).and_then(|h| h.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.cdc_ethernet.as_ref()).and_then(|h| h.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.vsock.as_ref()).and_then(|h| h.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_multi_port_role_instances_concurrent() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let (instance_tx, instance_rx) =
+            fmpsc::unbounded::<Result<fpolicy::RoleServiceProxy, Error>>();
+        let (idle_tx, idle_rx) = futures::channel::oneshot::channel::<()>();
+
+        let (svc_usbc, mut rx_usbc, _task_usbc) = make_role_service("hash_usbc")?;
+        let (svc_usba, mut rx_usba, _task_usba) = make_role_service("hash_usba")?;
+
+        let inspect_clone = policy_inspect.clone();
+        let discovery_task = fasync::Task::local(async move {
+            monitor_role_instance_stream(instance_rx, idle_rx, &inspect_clone).await
+        });
+
+        instance_tx.unbounded_send(Ok(svc_usbc))?;
+        let _ = idle_tx.send(());
+        // Even arriving after IDLE, a second port ("usb-a") must run concurrently with "usb-c".
+        instance_tx.unbounded_send(Ok(svc_usba))?;
+
+        let (stream_usbc, parked_usbc, stream_usba, parked_usba) =
+            exec.run_singlethreaded(async {
+                let (stream_usbc, parked_usbc) = accept_and_park_role_watcher(
+                    &mut rx_usbc,
+                    &fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Device),
+                        port_id: Some("usb-c".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let (stream_usba, parked_usba) = accept_and_park_role_watcher(
+                    &mut rx_usba,
+                    &fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Host),
+                        port_id: Some("usb-a".to_string()),
+                        fixed_role: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+
+                assert_eq!(
+                    policy_inspect.active_ports(),
+                    vec![
+                        controller::ActiveRolePort {
+                            port_id: Some("usb-a".to_string()),
+                            data_role: DataRole::Host,
+                            fixed_role: true,
+                        },
+                        controller::ActiveRolePort {
+                            port_id: Some("usb-c".to_string()),
+                            data_role: DataRole::Device,
+                            fixed_role: false,
+                        },
+                    ]
+                );
+                assert_data_tree!(inspector, root: {
+                    policy_state: contains {
+                        current_role: "MultiPort",
+                        ports: {
+                            "usb-a": "Host",
+                            "usb-c": "Device",
+                        }
+                    }
+                });
+                Ok::<_, Error>((stream_usbc, parked_usbc, stream_usba, parked_usba))
+            })?;
+
+        drop((parked_usbc, stream_usbc, parked_usba, stream_usba, instance_tx));
+        let outcome = exec.run_singlethreaded(discovery_task);
+        assert!(outcome.result.is_ok());
+        assert!(policy_inspect.active_ports().is_empty());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_multi_port_per_port_supersession() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let (instance_tx, instance_rx) =
+            fmpsc::unbounded::<Result<fpolicy::RoleServiceProxy, Error>>();
+        let (idle_tx, idle_rx) = futures::channel::oneshot::channel::<()>();
+
+        let (svc_usbc, mut rx_usbc, _task_usbc) = make_role_service("hash_usbc")?;
+        let (svc_usba, mut rx_usba, _task_usba) = make_role_service("hash_usba")?;
+        let (svc_usbc_v2, mut rx_usbc_v2, _task_usbc_v2) = make_role_service("hash_usbc_v2")?;
+
+        let inspect_clone = policy_inspect.clone();
+        let discovery_task = fasync::Task::local(async move {
+            monitor_role_instance_stream(instance_rx, idle_rx, &inspect_clone).await
+        });
+
+        instance_tx.unbounded_send(Ok(svc_usbc))?;
+        let _ = idle_tx.send(());
+        instance_tx.unbounded_send(Ok(svc_usba))?;
+
+        let (mut stream_usbc, parked_usbc, stream_usba, parked_usba) =
+            exec.run_singlethreaded(async {
+                let (stream_usbc, parked_usbc) = accept_and_park_role_watcher(
+                    &mut rx_usbc,
+                    &fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Device),
+                        port_id: Some("usb-c".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let (stream_usba, parked_usba) = accept_and_park_role_watcher(
+                    &mut rx_usba,
+                    &fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Host),
+                        port_id: Some("usb-a".to_string()),
+                        fixed_role: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok::<_, Error>((stream_usbc, parked_usbc, stream_usba, parked_usba))
+            })?;
+
+        // Superseding "usb-c" closes old usb-c stream without disturbing "usb-a".
+        instance_tx.unbounded_send(Ok(svc_usbc_v2))?;
+        let (stream_usbc_v2, parked_usbc_v2) = exec.run_singlethreaded(async {
+            let (stream_v2, parked_v2) = accept_and_park_role_watcher(
+                &mut rx_usbc_v2,
+                &fpolicy::RoleUpdate {
+                    data_role: Some(DataRole::None),
+                    port_id: Some("usb-c".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            assert!(stream_usbc.next().await.is_none());
+            drop(parked_usbc);
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "MultiPort",
+                    ports: {
+                        "usb-a": "Host",
+                        "usb-c": "None",
+                    }
+                }
+            });
+            Ok::<_, Error>((stream_v2, parked_v2))
+        })?;
+
+        drop((parked_usbc_v2, stream_usbc_v2, parked_usba, stream_usba, instance_tx));
+        let outcome = exec.run_singlethreaded(discovery_task);
+        assert!(outcome.result.is_ok());
+        assert!(policy_inspect.active_ports().is_empty());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_multi_port_falls_back_to_single_port_on_disconnect() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let (instance_tx, instance_rx) =
+            fmpsc::unbounded::<Result<fpolicy::RoleServiceProxy, Error>>();
+        let (idle_tx, idle_rx) = futures::channel::oneshot::channel::<()>();
+
+        let (svc_usbc, mut rx_usbc, _task_usbc) = make_role_service("hash_usbc")?;
+        let (svc_usba, mut rx_usba, _task_usba) = make_role_service("hash_usba")?;
+
+        let inspect_clone = policy_inspect.clone();
+        let discovery_task = fasync::Task::local(async move {
+            monitor_role_instance_stream(instance_rx, idle_rx, &inspect_clone).await
+        });
+
+        instance_tx.unbounded_send(Ok(svc_usbc))?;
+        let _ = idle_tx.send(());
+        instance_tx.unbounded_send(Ok(svc_usba))?;
+
+        let (stream_usbc, parked_usbc, mut stream_usba, parked_usba) =
+            exec.run_singlethreaded(async {
+                let (stream_usbc, parked_usbc) = accept_and_park_role_watcher(
+                    &mut rx_usbc,
+                    &fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Device),
+                        port_id: Some("usb-c".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let (stream_usba, parked_usba) = accept_and_park_role_watcher(
+                    &mut rx_usba,
+                    &fpolicy::RoleUpdate {
+                        data_role: Some(DataRole::Host),
+                        port_id: Some("usb-a".to_string()),
+                        fixed_role: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok::<_, Error>((stream_usbc, parked_usbc, stream_usba, parked_usba))
+            })?;
+
+        // Closing usb-c leaves usb-a active and restores single-port current_role reporting.
+        drop(parked_usbc);
+        drop(stream_usbc);
+        exec.run_singlethreaded(async {
+            // Confirm usb-a is still alive by driving a role transition on it.
+            parked_usba.send(Ok(&fpolicy::RoleUpdate {
+                data_role: Some(DataRole::None),
+                port_id: Some("usb-a".to_string()),
+                ..Default::default()
+            }))?;
+            let parked_usba_2 = match stream_usba.next().await {
+                Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder })) => responder,
+                other => return Err(format_err!("expected next WatchRole on usb-a: {other:?}")),
+            };
+            assert_data_tree!(inspector, root: {
+                policy_state: contains {
+                    current_role: "None",
+                    ports: {
+                        "usb-a": "None",
+                    }
+                }
+            });
+            drop(parked_usba_2);
+            drop(stream_usba);
+            Ok::<_, Error>(())
+        })?;
+
+        drop(instance_tx);
+        let outcome = exec.run_singlethreaded(discovery_task);
+        assert!(outcome.result.is_ok());
+        assert!(policy_inspect.active_ports().is_empty());
+        Ok(())
+    }
+
+    fn test_multi_port_xhci() -> usb_policy::XhciHealth {
+        usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            hci_version: Some(0x0110),
+            max_ports: Some(3),
+            ..Default::default()
+        }
+    }
+
+    fn test_adb_configs() -> Vec<Vec<peripheral::FunctionDescriptor>> {
+        vec![vec![peripheral::FunctionDescriptor {
+            interface_class: 255,
+            interface_subclass: 0x42,
+            interface_protocol: 0x01,
+        }]]
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_multi_port_plugged_in_correlates_one_to_one() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_port_role(
+            1,
+            Some("usb-c".to_string()),
+            DataRole::Device,
+            false,
+            None,
+        );
+        shared_state.policy_inspect().record_port_role(
+            2,
+            Some("usb-a".to_string()),
+            DataRole::Host,
+            true,
+            None,
+        );
+        let (controller_proxy, _) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        shared_state.set_controller(Arc::new(controller::ControllerState::new(
+            controller_proxy,
+            DeviceState::Configured,
+            29,
+            &fuchsia_inspect::Node::default(),
+        )));
+
+        let fake_xhci = test_multi_port_xhci();
+        let xhci_clone = fake_xhci.clone();
+        let configs = test_adb_configs();
+        let report =
+            build_health_report_with_deps(
+                &shared_state,
+                || async move {
+                    vec![xhci_controller("bootstrap/boot-drivers:usb-ff500000", xhci_clone)]
+                },
+                || async move { Ok((test_peripheral_device_desc(), configs)) },
+            )
+            .await;
+
+        let Some([port_a, port_c]) = report.ports.as_deref() else {
+            panic!("expected 2 ports, got {:?}", report.ports);
+        };
+        assert_eq!(port_a.id.as_deref(), Some("usb-a"));
+        assert_eq!(port_a.data_role, Some(DataRole::Host));
+        assert_eq!(port_a.cable_status, None);
+        assert_eq!(
+            port_a.active_controller_id.as_deref(),
+            Some("bootstrap/boot-drivers:usb-ff500000")
+        );
+        assert_eq!(port_c.id.as_deref(), Some("usb-c"));
+        assert_eq!(port_c.data_role, Some(DataRole::Device));
+        assert_eq!(port_c.cable_status, Some(usb_policy::CableStatus::Connected));
+        assert_eq!(port_c.active_controller_id.as_deref(), Some(PERIPHERAL_CONTROLLER_ID));
+        assert_eq!(peripheral_health(&report).and_then(|p| p.state), Some(DeviceState::Configured));
+        assert_eq!(peripheral_health(&report).and_then(|p| p.address), Some(29));
+        assert_eq!(
+            xhci_controllers(&report),
+            vec![(Some("bootstrap/boot-drivers:usb-ff500000"), &fake_xhci)]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_multi_port_unplugged_with_controller_correlates_peripheral() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_port_role(
+            1,
+            Some("usb-c".to_string()),
+            DataRole::None,
+            false,
+            None,
+        );
+        shared_state.policy_inspect().record_port_role(
+            2,
+            Some("usb-a".to_string()),
+            DataRole::Host,
+            true,
+            None,
+        );
+        let (unplugged_proxy, _) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        shared_state.set_controller(Arc::new(controller::ControllerState::new(
+            unplugged_proxy,
+            DeviceState::NotAttached,
+            0,
+            &fuchsia_inspect::Node::default(),
+        )));
+
+        let fake_xhci = test_multi_port_xhci();
+        let xhci_clone = fake_xhci.clone();
+        let configs = test_adb_configs();
+        let report =
+            build_health_report_with_deps(
+                &shared_state,
+                || async move {
+                    vec![xhci_controller("bootstrap/boot-drivers:usb-ff500000", xhci_clone)]
+                },
+                || async move { Ok((test_peripheral_device_desc(), configs)) },
+            )
+            .await;
+
+        let Some([port_a, port_c]) = report.ports.as_deref() else {
+            panic!("expected 2 ports, got {:?}", report.ports);
+        };
+        assert_eq!(port_a.id.as_deref(), Some("usb-a"));
+        assert_eq!(
+            port_a.active_controller_id.as_deref(),
+            Some("bootstrap/boot-drivers:usb-ff500000")
+        );
+        assert_eq!(port_c.id.as_deref(), Some("usb-c"));
+        assert_eq!(port_c.data_role, Some(DataRole::None));
+        assert_eq!(port_c.cable_status, Some(usb_policy::CableStatus::Disconnected));
+        assert_eq!(port_c.active_controller_id.as_deref(), Some(PERIPHERAL_CONTROLLER_ID));
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.state),
+            Some(DeviceState::NotAttached)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_multi_port_unplugged_without_controller_omits_peripheral() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_port_role(
+            1,
+            Some("usb-c".to_string()),
+            DataRole::None,
+            false,
+            None,
+        );
+        shared_state.policy_inspect().record_port_role(
+            2,
+            Some("usb-a".to_string()),
+            DataRole::Host,
+            true,
+            None,
+        );
+
+        let fake_xhci = test_multi_port_xhci();
+        let xhci_clone = fake_xhci.clone();
+        let report =
+            build_health_report_with_deps(
+                &shared_state,
+                || async move {
+                    vec![xhci_controller("bootstrap/boot-drivers:usb-ff500000", xhci_clone)]
+                },
+                || async {
+                    panic!(
+                        "get_configuration must not be called when usb-c is None without controller"
+                    )
+                },
+            )
+            .await;
+
+        let Some([_, port_c]) = report.ports.as_deref() else {
+            panic!("expected 2 ports, got {:?}", report.ports);
+        };
+        assert_eq!(port_c.active_controller_id, None);
+        assert_eq!(peripheral_health(&report), None);
+        assert_eq!(
+            xhci_controllers(&report),
+            vec![(Some("bootstrap/boot-drivers:usb-ff500000"), &fake_xhci)]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_multi_port_ambiguous_topology_leaves_controller_unset() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_port_role(
+            1,
+            Some("usb-c".to_string()),
+            DataRole::Host,
+            false,
+            None,
+        );
+        shared_state.policy_inspect().record_port_role(
+            2,
+            Some("usb-a".to_string()),
+            DataRole::Host,
+            true,
+            None,
+        );
+
+        let fake_xhci = test_multi_port_xhci();
+        let xhci_a = fake_xhci.clone();
+        let xhci_b = fake_xhci.clone();
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async move {
+                vec![
+                    xhci_controller("bootstrap/boot-drivers:xhci-0", xhci_a),
+                    xhci_controller("bootstrap/boot-drivers:xhci-1", xhci_b),
+                ]
+            },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+
+        let Some([port_a, port_c]) = report.ports.as_deref() else {
+            panic!("expected 2 ports, got {:?}", report.ports);
+        };
+        assert_eq!(port_a.active_controller_id, None);
+        assert_eq!(port_c.active_controller_id, None);
+    }
+
+    #[fuchsia::test]
+    async fn test_stale_role_watcher_cannot_supersede_newer_watcher() -> anyhow::Result<()> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        // Newer watcher (id=2) registers "usb-c" as Device.
+        let (cancel2_tx, mut cancel2_rx) = futures::channel::oneshot::channel();
+        assert!(policy_inspect.record_port_role(
+            2,
+            Some("usb-c".to_string()),
+            DataRole::Device,
+            false,
+            Some(cancel2_tx),
+        ));
+
+        // Stale watcher (id=1) tries to report "usb-c" as Host -> must be rejected without
+        // overwriting the role or cancelling watcher 2.
+        let (cancel1_tx, _cancel1_rx) = futures::channel::oneshot::channel();
+        assert!(!policy_inspect.record_port_role(
+            1,
+            Some("usb-c".to_string()),
+            DataRole::Host,
+            false,
+            Some(cancel1_tx),
+        ));
+        assert!(cancel2_rx.try_recv()?.is_none(), "newer watcher must not be cancelled");
+        assert_eq!(
+            policy_inspect.active_ports(),
+            vec![controller::ActiveRolePort {
+                port_id: Some("usb-c".to_string()),
+                data_role: DataRole::Device,
+                fixed_role: false,
+            }]
+        );
+
+        // Even newer watcher (id=3) legitimately supersedes id=2 and cancels it.
+        assert!(policy_inspect.record_port_role(
+            3,
+            Some("usb-c".to_string()),
+            DataRole::Host,
+            false,
+            None,
+        ));
+        assert!(cancel2_rx.await.is_ok(), "superseded watcher 2 should be cancelled");
+        assert_eq!(
+            policy_inspect.active_ports(),
+            vec![controller::ActiveRolePort {
+                port_id: Some("usb-c".to_string()),
+                data_role: DataRole::Host,
+                fixed_role: false,
+            }]
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_named_single_port_host_omits_stale_peripheral_controller() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+
+        // Lingering peripheral controller while a named single "otg" port is in Host mode.
+        let (ctrl_proxy, _ctrl_server) =
+            fidl::endpoints::create_proxy::<fpolicy::ControllerMarker>();
+        shared_state.set_controller(Arc::new(controller::ControllerState::new(
+            ctrl_proxy,
+            DeviceState::Configured,
+            9,
+            &fuchsia_inspect::Node::default(),
+        )));
+        shared_state.policy_inspect().record_port_role(
+            1,
+            Some("otg".to_string()),
+            DataRole::Host,
+            false,
+            None,
+        );
+
+        let fake_xhci = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            max_ports: Some(2),
+            ..Default::default()
+        };
+        let xhci_clone = fake_xhci.clone();
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async move { vec![xhci_controller("bootstrap/boot-drivers:xhci", xhci_clone)] },
+            || async {
+                panic!("get_configuration must not be called when all named ports are Host")
+            },
+        )
+        .await;
+
+        assert_eq!(peripheral_health(&report), None);
+        assert_eq!(
+            xhci_controllers(&report),
+            vec![(Some("bootstrap/boot-drivers:xhci"), &fake_xhci)]
+        );
+        let Some([port]) = report.ports.as_deref() else {
+            panic!("expected 1 port, got {:?}", report.ports);
+        };
+        assert_eq!(port.id.as_deref(), Some("otg"));
+        assert_eq!(port.data_role, Some(DataRole::Host));
+        assert_eq!(port.active_controller_id.as_deref(), Some("bootstrap/boot-drivers:xhci"));
+    }
+
+    #[fuchsia::test]
+    fn test_multi_port_no_resources_retries_while_other_port_active() -> anyhow::Result<()> {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let policy_inspect = controller::PolicyInspect::new(inspector.root());
+
+        let (svc_a, mut rx_a, _task_a) = make_role_service("port_a")?;
+        let (svc_c, mut rx_c, _task_c) = make_role_service("port_c")?;
+
+        let (instance_tx, instance_rx) =
+            fmpsc::unbounded::<Result<fpolicy::RoleServiceProxy, Error>>();
+        let (idle_tx, idle_rx) = futures::channel::oneshot::channel::<()>();
+        instance_tx.unbounded_send(Ok(svc_a))?;
+        instance_tx.unbounded_send(Ok(svc_c))?;
+        let _ = idle_tx.send(());
+
+        let mut monitor_fut =
+            Box::pin(monitor_role_instance_stream(instance_rx, idle_rx, &policy_inspect));
+        assert!(exec.run_until_stalled(&mut monitor_fut).is_pending());
+
+        // Accept usb-a (Host) and reject first usb-c connection with ZX_ERR_NO_RESOURCES.
+        let mut stream_a = match exec.run_until_stalled(&mut rx_a.next()) {
+            Poll::Ready(Some(s)) => s,
+            _ => return Err(format_err!("expected stream_a")),
+        };
+        let stream_c1 = match exec.run_until_stalled(&mut rx_c.next()) {
+            Poll::Ready(Some(s)) => s,
+            _ => return Err(format_err!("expected stream_c1")),
+        };
+        stream_c1.control_handle().shutdown_with_epitaph(zx::Status::NO_RESOURCES);
+
+        match exec.run_until_stalled(&mut stream_a.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder.send(Ok(&fpolicy::RoleUpdate {
+                    data_role: Some(DataRole::Host),
+                    port_id: Some("usb-a".to_string()),
+                    ..Default::default()
+                }))?;
+            }
+            _ => return Err(format_err!("expected WatchRole on usb-a")),
+        }
+        assert!(exec.run_until_stalled(&mut monitor_fut).is_pending());
+        // Keep usb-a parked on its second WatchRole.
+        let _parked_a = match exec.run_until_stalled(&mut stream_a.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder
+            }
+            _ => return Err(format_err!("expected parked WatchRole on usb-a")),
+        };
+
+        assert_eq!(
+            policy_inspect.active_ports(),
+            vec![controller::ActiveRolePort {
+                port_id: Some("usb-a".to_string()),
+                data_role: DataRole::Host,
+                fixed_role: false,
+            }]
+        );
+        // No second usb-c connect attempt before backoff expires.
+        assert!(exec.run_until_stalled(&mut rx_c.next()).is_pending());
+
+        // Advance fake time past ROLE_RETRY_INITIAL_DELAY -> usb-c retries and recovers!
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(
+            ROLE_RETRY_INITIAL_DELAY.into_nanos(),
+        ));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut monitor_fut).is_pending());
+
+        let mut stream_c2 = match exec.run_until_stalled(&mut rx_c.next()) {
+            Poll::Ready(Some(s)) => s,
+            _ => return Err(format_err!("expected retry stream_c2")),
+        };
+        match exec.run_until_stalled(&mut stream_c2.next()) {
+            Poll::Ready(Some(Ok(fpolicy::RoleWatcherRequest::WatchRole { responder }))) => {
+                responder.send(Ok(&fpolicy::RoleUpdate {
+                    data_role: Some(DataRole::Device),
+                    port_id: Some("usb-c".to_string()),
+                    ..Default::default()
+                }))?;
+            }
+            _ => return Err(format_err!("expected WatchRole on usb-c retry")),
+        }
+        assert!(exec.run_until_stalled(&mut monitor_fut).is_pending());
+
+        assert_eq!(
+            policy_inspect.active_ports(),
+            vec![
+                controller::ActiveRolePort {
+                    port_id: Some("usb-a".to_string()),
+                    data_role: DataRole::Host,
+                    fixed_role: false,
+                },
+                controller::ActiveRolePort {
+                    port_id: Some("usb-c".to_string()),
+                    data_role: DataRole::Device,
+                    fixed_role: false,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_single_port_unnamed_fixed_host_omits_cable_status() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_port_role(1, None, DataRole::Host, true, None);
+        let fake_xhci = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            max_ports: Some(2),
+            ..Default::default()
+        };
+        let xhci_clone = fake_xhci.clone();
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async move { vec![xhci_controller("bootstrap/boot-drivers:xhci", xhci_clone)] },
+            || async { panic!("get_configuration must not be called for fixed Host port") },
+        )
+        .await;
+        let Some([port]) = report.ports.as_deref() else {
+            panic!("expected 1 port, got {:?}", report.ports);
+        };
+        assert_eq!(port.id, None);
+        assert_eq!(port.data_role, Some(DataRole::Host));
+        assert_eq!(port.cable_status, None);
+        assert_eq!(port.active_controller_id.as_deref(), Some("bootstrap/boot-drivers:xhci"));
+    }
+
+    #[fuchsia::test]
+    async fn test_single_port_named_fixed_device_uses_controller_cable_status() {
+        let fixed_dev_state = Arc::new(UsbPolicySharedState::new());
+        let (ctrl_proxy, _) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        fixed_dev_state.set_controller(Arc::new(controller::ControllerState::new(
+            ctrl_proxy,
+            DeviceState::Configured,
+            11,
+            &fuchsia_inspect::Node::default(),
+        )));
+        fixed_dev_state.policy_inspect().record_port_role(
+            1,
+            Some("usb-dev".to_string()),
+            DataRole::Device,
+            true,
+            None,
+        );
+        let dev_report = build_health_report_with_deps(
+            &fixed_dev_state,
+            || async { panic!("fetch_xhci must not be called for Device-only fixed port") },
+            || async { Ok((test_peripheral_device_desc(), vec![])) },
+        )
+        .await;
+        let Some([dev_port]) = dev_report.ports.as_deref() else {
+            panic!("expected 1 port, got {:?}", dev_report.ports);
+        };
+        assert_eq!(dev_port.id.as_deref(), Some("usb-dev"));
+        assert_eq!(dev_port.data_role, Some(DataRole::Device));
+        assert_eq!(dev_port.cable_status, Some(usb_policy::CableStatus::Connected));
+    }
+
+    #[fuchsia::test]
+    async fn test_startup_race_multi_port_arriving_during_join_preserves_ports() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let fake_xhci = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            max_ports: Some(3),
+            ..Default::default()
+        };
+        let xhci_clone = fake_xhci.clone();
+        let state_for_fetch = Arc::clone(&shared_state);
+
+        // Start GetReport before any role watchers have reported; register named ports mid-join.
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async move {
+                state_for_fetch.policy_inspect().record_port_role(
+                    1,
+                    Some("usb-a".to_string()),
+                    DataRole::Host,
+                    true,
+                    None,
+                );
+                state_for_fetch.policy_inspect().record_port_role(
+                    2,
+                    Some("usb-c".to_string()),
+                    DataRole::Device,
+                    false,
+                    None,
+                );
+                vec![xhci_controller("bootstrap/boot-drivers:xhci", xhci_clone)]
+            },
+            || async { Ok((test_peripheral_device_desc(), vec![])) },
+        )
+        .await;
+
+        let Some([port_a, port_c]) = report.ports.as_deref() else {
+            panic!("expected 2 ports after startup race, got {:?}", report.ports);
+        };
+        assert_eq!(port_a.id.as_deref(), Some("usb-a"));
+        assert_eq!(port_a.data_role, Some(DataRole::Host));
+        assert_eq!(port_a.cable_status, None);
+        assert_eq!(port_a.active_controller_id.as_deref(), Some("bootstrap/boot-drivers:xhci"));
+        assert_eq!(port_c.id.as_deref(), Some("usb-c"));
+        assert_eq!(port_c.data_role, Some(DataRole::Device));
+        assert_eq!(port_c.cable_status, Some(usb_policy::CableStatus::Connected));
+        assert_eq!(port_c.active_controller_id.as_deref(), Some(PERIPHERAL_CONTROLLER_ID));
     }
 }

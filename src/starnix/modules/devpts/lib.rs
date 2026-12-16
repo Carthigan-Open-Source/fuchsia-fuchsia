@@ -14,10 +14,10 @@ use starnix_core::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
-    CacheMode, DirEntry, DirectoryEntryType, FdFlags, FileHandle, FileObject, FileObjectState,
-    FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeHandle,
-    FsNodeInfo, FsNodeOps, FsStr, FsString, LookupContext, MountInfo, NamespaceNode, SpecialNode,
-    SymlinkMode,
+    CacheMode, DirEntry, DirEntryHandle, DirectoryEntryType, FdFlags, FileHandle, FileObject,
+    FileObjectState, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions,
+    FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, MountInfo, NamespaceNode,
+    SpecialNode,
 };
 use starnix_core::{fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_dir_readonly};
 use starnix_logging::track_stub;
@@ -91,8 +91,7 @@ pub fn new_pts_fs_with_state(
 
     let dev_pts_fs = DevPtsFs { state: state.clone(), uid, gid, mode, ptmxmode };
 
-    let fs = FileSystem::new(kernel, CacheMode::Uncached, dev_pts_fs, options)
-        .expect("devpts filesystem constructed with valid options");
+    let fs = FileSystem::new(kernel, CacheMode::Uncached, dev_pts_fs, options)?;
     fs.create_root(ROOT_NODE_ID, DevPtsRootDir { state });
     Ok(fs)
 }
@@ -257,6 +256,18 @@ impl FsNodeOps for DevPtsRootDir {
     }
 }
 
+/// Resolves the cached sibling `pts` mount under `parent` without following symlinks or enforcing
+/// directory search (`EXEC`) permission on `parent`, verifying that the resolved node is the root
+/// of a `devpts` filesystem.
+fn lookup_sibling_devpts(parent: &NamespaceNode) -> Result<NamespaceNode, Errno> {
+    let pts_node = parent.lookup_cached_child("pts".into()).ok_or_else(|| errno!(ENOENT))?;
+    let pts_fs = pts_node.entry.node.fs();
+    if !Arc::ptr_eq(&pts_node.entry, pts_fs.root()) || pts_fs.downcast_ops::<DevPtsFs>().is_none() {
+        return error!(ENODEV);
+    }
+    Ok(pts_node)
+}
+
 fn open_dev_pts_device(
     current_task: &CurrentTask,
     id: DeviceId,
@@ -266,25 +277,29 @@ fn open_dev_pts_device(
     match id {
         // /dev/ptmx and /dev/pts/ptmx
         DeviceId::PTMX => {
-            let fs = node.entry.node.fs();
-            let Some(devpts_fs) = fs.downcast_ops::<DevPtsFs>() else {
-                // The device is not in ptmx, let try to find something at pts/ptmx relative to
-                // the parent of the node
-                let parent = node.parent().ok_or_else(|| errno!(EINVAL))?;
-                let mut lookup_context = LookupContext::new(SymlinkMode::Follow);
-                let ptmx_node =
-                    current_task.lookup_path(&mut lookup_context, parent, "pts/ptmx".into())?;
-                return open_dev_pts_device(current_task, id, &ptmx_node, flags);
+            let fs = {
+                let node_fs = node.entry.node.fs();
+                if node_fs.downcast_ops::<DevPtsFs>().is_some() {
+                    node_fs
+                } else {
+                    // The device is not on a `devpts` filesystem; resolve the sibling `pts` mount
+                    // without escaping a single-file bind mount.
+                    let parent_entry = node.parent_within_mount().ok_or_else(|| errno!(ENOENT))?;
+                    let parent = NamespaceNode { mount: node.mount.clone(), entry: parent_entry };
+                    lookup_sibling_devpts(&parent)?.entry.node.fs()
+                }
             };
+            let devpts_fs = fs.downcast_ops::<DevPtsFs>().expect("verified DevPtsFs above");
 
             let creds = devpts_fs.pty_creds_for(current_task);
             let terminal = devpts_fs.state.get_next_terminal(fs.root().clone(), creds)?;
             let name = FsString::from(terminal.id.to_string());
             let replica_dir_entry =
                 fs.root().component_lookup(current_task, &MountInfo::detached(), name.as_ref())?;
-            let replica_node =
-                NamespaceNode { mount: node.mount.clone(), entry: replica_dir_entry };
-            Ok(Box::new(DevPtmxFile::new(terminal, Some(replica_node))))
+            Ok(Box::new(DevPtmxFile::new(
+                terminal,
+                Some(DevPtmxReplica { entry: replica_dir_entry, fs }),
+            )))
         }
         // /dev/tty
         DeviceId::TTY => {
@@ -340,20 +355,31 @@ fn open_dev_pts_device(
     }
 }
 
+/// Replica directory entry and its backing `devpts` filesystem handle.
+///
+/// `entry` is declared before `fs` so that its `DirEntry` drops while `fs` is still alive, even if
+/// the `devpts` mount has already been unmounted (`DevPtmxFile::close` runs before `Drop`).
+struct DevPtmxReplica {
+    entry: DirEntryHandle,
+    fs: FileSystemHandle,
+}
+
 struct DevPtmxFile {
     terminal: Arc<Terminal>,
 
-    /// The replica's NamespaceNode, used to implement `TIOCGPTPEER` when opened via `/dev/ptmx`.
-    /// It is `None` if opened via `/dev/tty` redirecting to the main terminal. On Linux, `/dev/tty`
-    /// always redirects to the replica PTY (even if `TIOCSCTTY` is called on the main PTY), where
-    /// `TIOCGPTPEER` is unsupported.
-    replica_node: Option<NamespaceNode>,
+    /// Replica entry in the `devpts` instance, used to implement `TIOCGPTPEER` when opened via
+    /// `/dev/ptmx` or `/dev/pts/ptmx`. `None` if opened via `/dev/tty` redirecting to the main
+    /// terminal, where `TIOCGPTPEER` is unsupported.
+    ///
+    /// Stored without an `ActiveMount` so that opening a sibling `/dev/ptmx` device node does not
+    /// pin the `/dev/pts` mount against unmounting, matching Linux.
+    replica: Option<DevPtmxReplica>,
 }
 
 impl DevPtmxFile {
-    pub fn new(terminal: Arc<Terminal>, replica_node: Option<NamespaceNode>) -> Self {
+    pub fn new(terminal: Arc<Terminal>, replica: Option<DevPtmxReplica>) -> Self {
         terminal.main_open();
-        Self { terminal, replica_node }
+        Self { terminal, replica }
     }
 }
 
@@ -390,6 +416,10 @@ impl FileOps for DevPtmxFile {
         file.blocking_op(current_task, FdEvents::POLLOUT | FdEvents::POLLHUP, None, || {
             self.terminal.main_write(data)
         })
+    }
+
+    fn supports_epoll(&self) -> bool {
+        true
     }
 
     fn wait_async(
@@ -439,14 +469,33 @@ impl FileOps for DevPtmxFile {
                 Ok(SUCCESS)
             }
             TIOCGPTPEER => {
-                let Some(replica_node) = &self.replica_node else {
+                let Some(replica) = &self.replica else {
                     return error!(ENOTTY);
                 };
 
-                if replica_node.mount.flags().contains(MountFlags::NODEV) {
+                // Reuse the parent `devpts` mount when the opened node sits directly under a
+                // matching `devpts` root (including after escaping a single-file bind mount);
+                // otherwise resolve the sibling `pts` mount at ioctl time so opening a sibling
+                // (or bind-mounted) `/dev/ptmx` node does not pin `/dev/pts` against unmounting.
+                let parent = file.name.parent().ok_or_else(|| errno!(ENOENT))?;
+                let devpts_mount = if Arc::ptr_eq(&parent.entry, replica.fs.root())
+                    && (parent.mount.is_none() || parent.mount_if_root().is_ok())
+                {
+                    parent.mount
+                } else {
+                    let pts_node = lookup_sibling_devpts(&parent)?;
+                    if !Arc::ptr_eq(&pts_node.entry, replica.fs.root()) {
+                        return error!(ENODEV);
+                    }
+                    pts_node.mount
+                };
+
+                if devpts_mount.flags().contains(MountFlags::NODEV) {
                     return error!(EACCES);
                 }
 
+                let replica_node =
+                    NamespaceNode { mount: devpts_mount, entry: Arc::clone(&replica.entry) };
                 let flags = OpenFlags::from_bits_truncate(u32::from(arg));
                 let replica_file = replica_node.open(current_task, flags)?;
 
@@ -506,6 +555,10 @@ impl FileOps for TtyFile {
         file.blocking_op(current_task, FdEvents::POLLOUT | FdEvents::POLLHUP, None, || {
             self.terminal.replica_write(data)
         })
+    }
+
+    fn supports_epoll(&self) -> bool {
+        true
     }
 
     fn wait_async(

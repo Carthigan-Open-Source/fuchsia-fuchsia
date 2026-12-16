@@ -9,10 +9,13 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use fidl_next_protocol::mpsc::Mpsc as BaseMpsc;
-use fidl_next_protocol::{NonBlockingTransport, Transport};
+use fidl_next_protocol::{self as protocol, NonBlockingTransport, Transport};
 use fuchsia_async::{CancelableJoinHandle, Scope, ScopeHandle, Task};
 
-use crate::{ClientEnd, Executor, HasExecutor, LocalExecutor, RunsTransport, ServerEnd};
+use crate::client::{ErasedIgnoreEvents, run_erased_client};
+use crate::{
+    ClientEnd, Executor, HandlerJoinHandle, HasExecutor, LocalExecutor, RunsTransport, ServerEnd,
+};
 
 /// A type representing the current fuchsia-async executor.
 pub struct FuchsiaAsync;
@@ -187,5 +190,14 @@ impl HasExecutor for Mpsc {
     /// Returns a reference to the executor for this transport.
     fn executor(&self) -> Self::Executor {
         FuchsiaAsync
+    }
+
+    fn __internal_spawn_erased_client(
+        self,
+        handler: ErasedIgnoreEvents<'static, Self>,
+    ) -> (protocol::Client<Self>, HandlerJoinHandle<Self, ()>) {
+        let dispatcher = protocol::ClientDispatcher::new(self);
+        let client = dispatcher.client();
+        (client, FuchsiaAsync.spawn(run_erased_client(dispatcher, handler)))
     }
 }

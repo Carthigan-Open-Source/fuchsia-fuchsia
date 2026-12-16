@@ -2520,6 +2520,60 @@ def inspect_gn_target_deps(
     return unmigrated_deps, declare_args_deps, gn_blocked_dep
 
 
+# Return unmigrated //third_party/... GN labels referenced by clean_body.
+def _find_unmigrated_third_party_deps(clean_body):
+    tp_mapped = {"//third_party/googletest", "//third_party/rust_crates"}
+    tp_json = os.path.join(workdir, "build/tools/bazel2gn/third_party_target_map.json")
+    if os.path.isfile(tp_json):
+        try:
+            with open(tp_json, encoding="utf-8") as tf:
+                tp_mapped.update(json.load(tf).values())
+        except Exception:
+            pass
+    root_bzl_targets = set()
+    root_bzl = os.path.join(workdir, "build/bazel/toplevel.BUILD.bazel")
+    if os.path.isfile(root_bzl):
+        try:
+            r_tree = ast.parse(open(root_bzl, encoding="utf-8").read(), filename=root_bzl)
+            for st in r_tree.body:
+                if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                    for kw in st.value.keywords:
+                        if (
+                            kw.arg == "name"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                        ):
+                            root_bzl_targets.add(kw.value.value)
+        except Exception:
+            pass
+    unmig_tp = []
+    for m in re.finditer(r'"(//third_party/([^":(\s]+)(?::([^"(\s]+))?)"', clean_body):
+        full_lbl, tp_pkg = m.group(1), "third_party/" + m.group(2).strip("/")
+        tp_target = m.group(3) or os.path.basename(tp_pkg)
+        if full_lbl in tp_mapped or f"//{tp_pkg}" in tp_mapped:
+            continue
+        if f"{tp_pkg}/{tp_target}" in root_bzl_targets or tp_pkg in root_bzl_targets:
+            continue
+        tp_gn = os.path.join(workdir, tp_pkg, "BUILD.gn")
+        tp_bz = os.path.join(workdir, tp_pkg, "BUILD.bazel")
+        tp_bld = os.path.join(workdir, tp_pkg, "BUILD")
+        has_bz = False
+        for cand in (tp_bz, tp_bld):
+            if os.path.isfile(cand):
+                try:
+                    if _bazel_pkg_has_target(
+                        open(cand, encoding="utf-8").read(), tp_target, tp_gn
+                    ):
+                        has_bz = True
+                        break
+                except Exception:
+                    has_bz = True
+                    break
+        if os.path.isfile(tp_gn) and not has_bz and full_lbl not in unmig_tp:
+            unmig_tp.append(full_lbl)
+    return unmig_tp
+
+
 # Check whether a pre-sentinel testonly library target in a dual-built BUILD.gn is
 # blocked from Bazel conversion by unmigrated first-party/third-party dependencies
 # or GN-only toolchain/test-data constructs while no Bazel target depends on it.
@@ -2546,31 +2600,7 @@ def is_blocked_testonly_gn_target_above_sentinel(
         return True
     if re.search(r'"[^"]*\(\$[^")]+\)"', clean_body):
         return True
-    tp_mapped = {"//third_party/googletest", "//third_party/rust_crates"}
-    tp_json = os.path.join(workdir, "build/tools/bazel2gn/third_party_target_map.json")
-    if os.path.isfile(tp_json):
-        try:
-            with open(tp_json, encoding="utf-8") as tf:
-                tp_mapped.update(json.load(tf).values())
-        except Exception:
-            pass
-    for m in re.finditer(r'"(//third_party/([^":(\s]+)(?::([^"(\s]+))?)"', clean_body):
-        full_lbl, tp_pkg = m.group(1), "third_party/" + m.group(2).strip("/")
-        tp_target = m.group(3) or os.path.basename(tp_pkg)
-        if full_lbl in tp_mapped or f"//{tp_pkg}" in tp_mapped:
-            continue
-        tp_gn = os.path.join(workdir, tp_pkg, "BUILD.gn")
-        tp_bz = os.path.join(workdir, tp_pkg, "BUILD.bazel")
-        if os.path.isfile(tp_gn) and not os.path.isfile(tp_bz):
-            return True
-        if os.path.isfile(tp_gn) and os.path.isfile(tp_bz):
-            try:
-                tp_bz_txt = open(tp_bz, encoding="utf-8").read()
-                if not _bazel_pkg_has_target(tp_bz_txt, tp_target, tp_gn):
-                    return True
-            except Exception:
-                pass
-    return False
+    return bool(_find_unmigrated_third_party_deps(clean_body))
 
 
 def has_skip_comment(lines, lineno):
@@ -5883,6 +5913,9 @@ for pkg_dir in sorted(candidate_dirs):
                 unmigrated_deps, declare_args_deps, gn_blocked_dep = inspect_gn_target_deps(
                     gbody, pkg_dir, gn_info["pre_targets"], bazel_names
                 )
+                unmigrated_tp_deps = _find_unmigrated_third_party_deps(
+                    re.sub(r"#[^\n]*", "", gbody)
+                )
                 if is_blocked_testonly_gn_target_above_sentinel(
                     gname,
                     gtmpl,
@@ -5892,6 +5925,19 @@ for pkg_dir in sorted(candidate_dirs):
                     bazel_names,
                     unmigrated_deps,
                     gn_blocked_dep,
+                ):
+                    continue
+                # When BUILD.bazel and the sentinel already existed at the change base,
+                # keep a pre-sentinel target blocked by an out-of-scope unmigrated
+                # third-party dep or GN-blocked construct above the sentinel while
+                # migrating unblocked targets, provided BUILD.bazel does not declare
+                # or depend on it.
+                if (
+                    base_had_sentinel
+                    and gn_info.get("post_targets")
+                    and gname not in bazel_names
+                    and not any(gname in bt.get("dep_refs", set()) for bt in bazel_targets)
+                    and (unmigrated_tp_deps or gn_blocked_dep)
                 ):
                     continue
 
@@ -5972,14 +6018,23 @@ for pkg_dir in sorted(candidate_dirs):
                     )
 
                 dep_msg = (
-                    f" Unmigrated first-party dependencies referenced by `{gname}`: "
-                    + ", ".join(unmigrated_deps)
-                    + "."
-                    if unmigrated_deps
-                    else ""
+                    (
+                        f" Unmigrated first-party dependencies referenced by `{gname}`: "
+                        + ", ".join(unmigrated_deps)
+                        + "."
+                        if unmigrated_deps
+                        else ""
+                    )
+                    + (
+                        f" Unmigrated third-party dependencies referenced by `{gname}`: "
+                        + ", ".join(unmigrated_tp_deps)
+                        + "."
+                        if unmigrated_tp_deps
+                        else ""
+                    )
                 )
                 dep_rem = ""
-                if unmigrated_deps or gn_blocked_dep:
+                if unmigrated_deps or unmigrated_tp_deps or gn_blocked_dep:
                     dep_rem = (
                         f" Do not partially migrate '{pkg_dir}' when out-of-scope external "
                         f"dependencies or GN-blocked constructs block any target in '{gn_rel}': "
@@ -5991,9 +6046,17 @@ for pkg_dir in sorted(candidate_dirs):
                             if unmigrated_deps
                             else ""
                         )
-                        + f"revert the partial migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) "
-                        f"to leave '{pkg_dir}' completely unmigrated (`modified_files: []`), or "
-                        "report unavoidable exceptions via `disputed_findings` in `CoderReport`."
+                        + (
+                            "keep any pre-existing sentinel targets and report unavoidable "
+                            "exceptions via `disputed_findings` in `CoderReport`."
+                            if base_had_sentinel
+                            else (
+                                f"revert the partial migration (`rm -f {bazel_rel} && "
+                                f"git checkout -- {gn_rel}`) to leave '{pkg_dir}' "
+                                "completely unmigrated (`modified_files: []`), or report "
+                                "unavoidable exceptions via `disputed_findings` in `CoderReport`."
+                            )
+                        )
                     )
                     if declare_args_deps:
                         dep_rem += (

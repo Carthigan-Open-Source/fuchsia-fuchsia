@@ -28,11 +28,6 @@
 	url = https://fuchsia.googlesource.com/third_party/android/platform/external/avb
 	name = third_party/android/platform/external/avb
 	ignore = all
-[submodule "third_party/android/platform/system/bt"]
-	path = third_party/android/platform/system/bt
-	url = https://fuchsia.googlesource.com/third_party/android/platform/system/bt
-	name = third_party/android/platform/system/bt
-	ignore = all
 [submodule "third_party/android/platform/system/core"]
 	path = third_party/android/platform/system/core
 	url = https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core
@@ -308,11 +303,6 @@
 	url = https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker
 	name = third_party/github.com/google/python_portpicker
 	ignore = all
-[submodule "third_party/android/device/generic/vulkan-cereal"]
-	path = third_party/android/device/generic/vulkan-cereal
-	url = https://fuchsia.googlesource.com/third_party/android/device/generic/vulkan-cereal
-	name = third_party/android/device/generic/vulkan-cereal
-	ignore = all
 [submodule "third_party/linux-syscall-support/src"]
 	path = third_party/linux-syscall-support/src
 	url = https://chromium.googlesource.com/linux-syscall-support
@@ -367,11 +357,6 @@
 	path = third_party/pyjson5/src
 	url = https://fuchsia.googlesource.com/third_party/github.com/dpranke/pyjson5
 	name = third_party/pyjson5
-	ignore = all
-[submodule "third_party/gfxstream/aemu/src"]
-	path = third_party/gfxstream/aemu/src
-	url = https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/hardware/google/aemu
-	name = third_party/android/platform/hardware/google/aemu
 	ignore = all
 [submodule "third_party/gfxstream/src"]
 	path = third_party/gfxstream/src
@@ -563,11 +548,6 @@
 	url = https://fuchsia.googlesource.com/third_party/github.com/zeux/volk
 	name = third_party/volk
 	ignore = all
-[submodule "third_party/perfetto"]
-	path = third_party/perfetto
-	url = https://fuchsia.googlesource.com/third_party/github.com/google/perfetto
-	name = third_party/perfetto
-	ignore = all
 [submodule "third_party/gflags/src"]
 	path = third_party/gflags/src
 	url = https://fuchsia.googlesource.com/third_party/gflags
@@ -627,11 +607,6 @@
 	path = third_party/protobuf/src
 	url = https://fuchsia.googlesource.com/third_party/protobuf
 	name = third_party/protobuf
-	ignore = all
-[submodule "third_party/alacritty-migrating/src"]
-	path = third_party/alacritty-migrating/src
-	url = https://fuchsia.googlesource.com/third_party/github.com/alacritty/alacritty
-	name = third_party/alacritty
 	ignore = all
 [submodule "third_party/grpc/src"]
 	path = third_party/grpc/src
@@ -732,4 +707,9 @@
 	path = third_party/github.com/ARM-software/HWCPipe/src
 	url = https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe
 	name = third_party/github.com/ARM-software/HWCPipe
+	ignore = all
+[submodule "third_party/perfetto/src"]
+	path = third_party/perfetto/src
+	url = https://fuchsia.googlesource.com/third_party/github.com/google/perfetto
+	name = third_party/perfetto
 	ignore = all

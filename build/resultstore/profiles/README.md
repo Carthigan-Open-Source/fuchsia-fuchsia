@@ -35,8 +35,8 @@ Each profile JSON file supports the following fields:
   TLS root CA certificate bundle for verifying self-signed or private-CA
   `grpcs://` ResultStore/BES endpoints. Supports absolute paths, `~` home
   expansion, and paths relative to the Fuchsia checkout root. Propagated to
-  `rsproxy` (`RS_tls_ca_cert`) and Bazel (`--tls_certificate`). Cannot be
-  combined with plaintext `grpc://` endpoints.
+  `rsproxy` (`RS_tls_ca_cert`), `besproxy` (`--tls_ca_cert`), and Bazel
+  (`--tls_certificate`). Cannot be combined with plaintext `grpc://` endpoints.
   *(Note: Bazel's `--tls_certificate` is a single global flag that replaces the
   default JVM/system trust store for all gRPC connections in the invocation; if
   combining with RBE, include all needed root CAs in one PEM bundle, since
@@ -53,5 +53,6 @@ Each profile JSON file supports the following fields:
 - `results_url` (string, required): The base web URL used to view build
   results on Sponge/ResultStore (e.g., `http://go/fxbtx`). May be `""` for
   local/headless BES servers without a web UI.
-- `auth_type` (string, required): The authentication strategy or provider
-  to use for this service (e.g., `"google"`, `"none"`, or `"api_key"`).
+- `auth_type` (string, optional, defaults to `"google"`): The authentication
+  provider to use for this service: `"google"` (Google Cloud credentials) or
+  `"none"` (unauthenticated).

@@ -5,10 +5,14 @@
 use anyhow::{Error, format_err};
 use fidl::endpoints::{Proxy, ServerEnd};
 use fidl_fuchsia_hardware_audio::*;
+use fuchsia_inspect as inspect;
+use fuchsia_inspect_derive::{AttachError, Inspect};
 
 use futures::future::{self, Either};
 use futures::{Future, FutureExt, TryFutureExt};
 use std::path::{Path, PathBuf};
+
+use crate::inspect::DigitalAudioInterfaceInspect;
 
 #[derive(Debug)]
 pub struct DigitalAudioInterface {
@@ -16,18 +20,31 @@ pub struct DigitalAudioInterface {
     path: PathBuf,
     /// The proxy to the device, if connected.
     proxy: Option<DaiProxy>,
+    /// Inspect state for this interface.
+    inspect: DigitalAudioInterfaceInspect,
 }
 
 impl DigitalAudioInterface {
     /// A new interface that will connect to the device at `path`.
     /// The interface is unconnected when created.
     pub fn new(path: &Path) -> Self {
-        Self { path: path.to_path_buf(), proxy: None }
+        Self {
+            path: path.to_path_buf(),
+            proxy: None,
+            inspect: DigitalAudioInterfaceInspect::default(),
+        }
     }
 
     /// Build a DAI from a proxy.  Path will be empty.
     pub(crate) fn from_proxy(proxy: DaiProxy) -> Self {
-        Self { path: PathBuf::new(), proxy: Some(proxy) }
+        let mut dai = Self::new(Path::new(""));
+        dai.set_proxy(proxy);
+        dai
+    }
+
+    fn set_proxy(&mut self, proxy: DaiProxy) {
+        self.inspect.set_proxy(proxy.clone());
+        self.proxy = Some(proxy);
     }
 
     /// Connect to the DigitalAudioInterface.
@@ -45,7 +62,7 @@ impl DigitalAudioInterface {
         let (ours, theirs) = fidl::endpoints::create_proxy::<DaiMarker>();
         dai_connect_proxy.connect(theirs)?;
 
-        self.proxy = Some(ours);
+        self.set_proxy(ours);
         Ok(())
     }
 
@@ -100,6 +117,18 @@ impl DigitalAudioInterface {
         proxy
             .create_ring_buffer(&dai_format, &buffer_format, ring_buffer_client)
             .map_err(Into::into)
+    }
+}
+
+impl Inspect for &DigitalAudioInterface {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect.attach(&self.path, parent, name)
+    }
+}
+
+impl Inspect for &mut DigitalAudioInterface {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        (&*self).iattach(parent, name)
     }
 }
 
@@ -257,7 +286,9 @@ mod tests {
 
     use async_utils::PollExt;
     use core::task::Poll;
+    use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
+    use fuchsia_inspect_derive::WithInspect;
     use futures::StreamExt;
     use std::pin::pin;
 
@@ -271,7 +302,7 @@ mod tests {
     fn get_properties() {
         let mut exec = fasync::TestExecutor::new();
         // Unconnected DAI
-        let dai = DigitalAudioInterface { path: PathBuf::new(), proxy: None };
+        let dai = DigitalAudioInterface::new(Path::new(""));
 
         let _ = exec
             .run_singlethreaded(&mut dai.properties())
@@ -537,5 +568,73 @@ mod tests {
         let derived = dai_format_supporting_pcm_format(&supported_formats, &pcm_format)
             .expect("should find a format");
         assert_eq!(16, derived.bits_per_slot);
+    }
+
+    #[fuchsia::test]
+    async fn inspect_tracks_connection_state_and_drops_proxy() {
+        let inspector = inspect::Inspector::default();
+        let mut dai = DigitalAudioInterface::new(Path::new("/dev/class/dai/0"));
+        dai.iattach(inspector.root(), "driver").expect("can attach inspect");
+
+        assert_data_tree!(inspector, root: {
+            driver: {
+                path: "/dev/class/dai/0",
+                connected: false,
+            }
+        });
+
+        let (proxy1, requests1) = fidl::endpoints::create_proxy_and_stream::<DaiMarker>();
+        dai.set_proxy(proxy1);
+        assert_data_tree!(inspector, root: {
+            driver: {
+                path: "/dev/class/dai/0",
+                connected: true,
+            }
+        });
+
+        drop(requests1);
+        assert_data_tree!(inspector, root: {
+            driver: {
+                path: "/dev/class/dai/0",
+                connected: false,
+            }
+        });
+
+        let (proxy2, mut requests2) = fidl::endpoints::create_proxy_and_stream::<DaiMarker>();
+        dai.set_proxy(proxy2);
+        assert_data_tree!(inspector, root: {
+            driver: {
+                path: "/dev/class/dai/0",
+                connected: true,
+            }
+        });
+
+        // Dropping the interface must drop its proxy immediately rather than keeping it alive in
+        // the lazy inspect callback.
+        drop(dai);
+        assert!(requests2.next().await.is_none());
+        assert_data_tree!(inspector, root: {});
+    }
+
+    #[fuchsia::test]
+    async fn inspect_attach_after_connect() {
+        let inspector = inspect::Inspector::default();
+        let (dai, requests) = connected_dai();
+        let _dai = dai.with_inspect(inspector.root(), "driver").expect("can attach inspect");
+
+        assert_data_tree!(inspector, root: {
+            driver: {
+                path: "",
+                connected: true,
+            }
+        });
+
+        drop(requests);
+        assert_data_tree!(inspector, root: {
+            driver: {
+                path: "",
+                connected: false,
+            }
+        });
     }
 }

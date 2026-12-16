@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "ffi",
+    srcs = [
+        "blobfs-export.cc",
+        "chunked-decompressor.cc",
+    ],
+    hdrs = [
+        "blobfs-export.h",
+        "chunked-decompressor.h",
+    ],
+    implementation_deps = [
+        "//src/lib/chunked-compression",
+        "//src/lib/digest",
+        "//src/storage/blobfs",
+        "//zircon/system/ulib/fbl",
+    ],
+    visibility = ["//src/security/lib/scrutiny/utils:__pkg__"],
+)

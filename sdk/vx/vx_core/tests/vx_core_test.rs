@@ -16,8 +16,9 @@ use vx_core::fmt::{BufOverflow, StrBuf, Write};
 use vx_core::hash::{FNV1A_OFFSET_BASIS, FnvHasher, Hasher, SipHasher13, fnv1a_hash, siphash13};
 use vx_core::num::{self, ParseFloatError, ParseIntError};
 use vx_core::slice::{
-    all_zero, ends_with, read_u16_le, read_u32_le, read_u64_le, split_at_checked, starts_with,
-    subslice, trim_ascii, trim_ascii_bounds, trim_ascii_end, trim_ascii_start,
+    all_zero, copy_into, ends_with, read_u16_le, read_u32_le, read_u64_le, split_at_checked,
+    starts_with, subslice, trim_ascii, trim_ascii_bounds, trim_ascii_end, trim_ascii_start,
+    write_u16_le, write_u32_le, write_u64_le,
 };
 use vx_core::str::{Utf8Error, from_utf8, is_valid_utf8};
 
@@ -195,6 +196,26 @@ fn slice_le_readers_and_bounds() {
     assert_eq!(read_u64_le(&data, 1), Some(0x0908_0706_0504_0302));
     assert_eq!(read_u64_le(&data, 2), None);
     assert_eq!(read_u64_le(&data, usize::MAX - 4), None);
+}
+
+#[test]
+fn slice_le_writers_and_bounds() {
+    let mut buf = [0u8; 9];
+    assert!(write_u16_le(&mut buf, 1, 0x0302));
+    assert_eq!(read_u16_le(&buf, 1), Some(0x0302));
+    assert!(!write_u16_le(&mut buf, 8, 0xFFFF));
+    assert!(!write_u16_le(&mut buf, usize::MAX, 0xFFFF));
+
+    assert!(write_u32_le(&mut buf, 4, 0x0807_0605));
+    assert_eq!(read_u32_le(&buf, 4), Some(0x0807_0605));
+    assert!(!write_u32_le(&mut buf, 6, 0xFFFF_FFFF));
+    assert!(!write_u32_le(&mut buf, usize::MAX - 2, 0xFFFF_FFFF));
+
+    assert!(write_u64_le(&mut buf, 1, 0x1817_1615_1413_1211));
+    assert_eq!(read_u64_le(&buf, 1), Some(0x1817_1615_1413_1211));
+    assert_eq!(buf[0], 0);
+    assert!(!write_u64_le(&mut buf, 2, 0));
+    assert!(!write_u64_le(&mut buf, usize::MAX - 4, 0));
 }
 
 #[test]
@@ -589,4 +610,23 @@ fn f64_from_str_grammar_and_specials() {
     {
         assert!(num::f64::from_str(bad).is_err(), "expected Err for {bad:?}");
     }
+}
+
+#[test]
+fn slice_copy_into_and_zst_helpers() {
+    let mut dst = [0xAAu8; 4];
+    assert_eq!(copy_into(b"hi", &mut dst), Some(2));
+    assert_eq!(dst, [b'h', b'i', 0xAA, 0xAA]);
+    assert_eq!(copy_into(b"toolong", &mut dst), None);
+    assert_eq!(dst, [b'h', b'i', 0xAA, 0xAA]);
+    assert_eq!(copy_into(b"", &mut dst[..0]), Some(0));
+
+    let add_one = |x: u32| x + 1;
+    fn run_zst<F: Fn(u32) -> u32 + Copy + 'static>(_witness: F, v: u32) -> u32 {
+        vx_core::assert_zst::<F>();
+        // SAFETY: `_witness` proves `F` is inhabited.
+        let f = unsafe { vx_core::instantiate_zst::<F>() };
+        f(v)
+    }
+    assert_eq!(run_zst(add_one, 41), 42);
 }

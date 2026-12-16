@@ -17,12 +17,14 @@ use crate::vfs::{
     DirEntry, FileObject, FsNodeAttrFlags, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize,
     XattrOp,
 };
+use bstr::BStr;
 use fuchsia_rcu::RcuReadScope;
+use linux_uapi::AUDIT_SELINUX_ERR;
 use selinux::policy::{AccessVector, FsUseType};
 use selinux::{
     CommonFilePermission, CommonFilePermissionSet, CommonFsNodePermission, DirPermission,
     FileClass, FileSystemLabel, FileSystemLabelingScheme, FileSystemPermission, ForClass,
-    FsNodeClass, InitialSid, PolicyCap, SecurityId, SecurityServer, TaskAttrs,
+    FsNodeClass, InitialSid, KernelClass, PolicyCap, SecurityId, SecurityServer, TaskAttrs,
 };
 use starnix_logging::{log_debug, log_warn, track_stub};
 use starnix_uapi::arc_key::WeakKey;
@@ -40,15 +42,7 @@ const SECURITY_SELINUX_XATTR_VALUE_MAX_SIZE: usize = 4096;
 /// Returns the relative path from the root of the file system containing this `DirEntry`.
 fn get_fs_relative_path(dir_entry: &DirEntry) -> FsString {
     let mut path_builder = PathBuilder::new();
-
-    let scope = RcuReadScope::new();
-    let mut parent_holder;
-    let mut current_dir = dir_entry;
-    while let Some(parent) = current_dir.parent() {
-        path_builder.prepend_element(current_dir.local_name(&scope));
-        parent_holder = parent;
-        current_dir = &parent_holder;
-    }
+    dir_entry.prepend_fs_relative_path(&mut path_builder);
     path_builder.build_absolute()
 }
 
@@ -222,13 +216,16 @@ pub(in crate::security) fn fs_node_init_with_dentry(
             }
         }
         FileSystemLabelingScheme::GenFsCon { .. } => {
+            let FsNodeClass::File(file_class) = fs_node_class else {
+                panic!("fs_node_init_with_dentry called on non-file-like class")
+            };
             let fs_type = fs.name();
             let sub_path = get_fs_relative_path(dir_entry.as_dir_entry());
             security_server
                 .genfscon_label_for_fs_and_path(
                     fs_type.into(),
                     sub_path.as_slice().into(),
-                    Some(fs_node_class.into()),
+                    file_class,
                 )
                 .map_err(|_| {
                     // Unmatched paths/classes return `InitialSid::Unlabeled`; this call only fails
@@ -428,13 +425,16 @@ pub(in crate::security) fn fs_node_init_on_create(
     // based on its file mode.
     let new_node_class = fs_node_ensure_class(new_node)?;
 
-    // By definition this is a new `FsNode` so should not have already been labeled, except by a
-    // file-system implementation that supplied the security context inline when creating the node
-    // remotely (see `dentry_init_security()`), which is only possible for xattr-labeled
-    // file-systems.
+    // A newly created `FsNode` should not already be labeled, except when:
+    // - an xattr-labeled filesystem supplied the security context inline when creating the node
+    //   remotely (see `dentry_init_security()`), or
+    // - a filesystem with externally managed node IDs (e.g., FUSE) returns an existing cached node
+    //   on creation. Returning `Ok(None)` preserves its existing SID, matching Linux's behavior
+    //   when initializing a dentry for an already-labeled inode.
     if let Some(sid) = new_node.selinux_state().sid() {
         assert!(
-            new_node.fs().security_state.state.supports_xattr(),
+            new_node.fs().security_state.state.supports_xattr()
+                || new_node.fs().uses_external_node_ids(),
             "init_on_create() for {:?} with sid {:?}",
             new_node,
             sid
@@ -479,6 +479,43 @@ pub(in crate::security) fn fs_node_init_on_create(
     set_cached_sid(new_node, sid);
 
     Ok(xattr)
+}
+
+/// Initializes the security label of `new_node` from `parent` and `creds` when `parent` has an
+/// explicit security label (set via `setxattr("security.selinux")` or inherited from an ancestor),
+/// or leaves `new_node` unlabeled so it resolves its default `genfscon` label on first lookup.
+pub(in crate::security) fn kernfs_init_security(
+    security_server: &SecurityServer,
+    creds: &Credentials,
+    new_node: NonPrivateFsNode<'_>,
+    parent: NonPrivateFsNode<'_>,
+    name: &FsStr,
+) -> Result<(), Errno> {
+    if new_node.selinux_state().is_labeled() {
+        return Ok(());
+    }
+    let Some(parent_sid) = parent.selinux_state().explicit_sid() else {
+        return Ok(());
+    };
+
+    let new_node_class = fs_node_ensure_class(new_node)?;
+    let sid = if let Some(sid) = creds.security_state.fscreate_sid {
+        sid
+    } else {
+        let local_cache = Default::default();
+        security_server
+            .as_permission_check(&local_cache)
+            .compute_create_sid(
+                creds.security_state.current_sid,
+                parent_sid,
+                new_node_class.into(),
+                name.as_ref(),
+            )
+            .map_err(|_| errno!(EPERM))?
+    };
+
+    new_node.selinux_state().set_explicit_sid(sid);
+    Ok(())
 }
 
 pub(in crate::security) fn dentry_create_files_as(
@@ -1201,6 +1238,22 @@ pub(in crate::security) fn check_fs_node_setxattr_access(
             CommonFsNodePermission::RelabelTo.for_class(fs_node_class),
             audit_context,
         )?;
+        if !security_server.validate_transition(old_sid, new_sid, task_sid, fs_node_class) {
+            let audit_logger = current_task.kernel().audit_logger();
+            audit_logger.audit_log(AUDIT_SELINUX_ERR as u16, || {
+                let old_context = security_server.sid_to_security_context(old_sid).unwrap();
+                let new_context = security_server.sid_to_security_context(new_sid).unwrap();
+                let task_context = security_server.sid_to_security_context(task_sid).unwrap();
+                let tclass = KernelClass::from(fs_node_class).name();
+                format!(
+                    "op=security_validate_transition seresult=denied oldcontext={} newcontext={} taskcontext={} tclass={tclass}",
+                    BStr::new(&old_context),
+                    BStr::new(&new_context),
+                    BStr::new(&task_context),
+                )
+            });
+            return error!(EPERM);
+        }
         check_permission(
             &permission_check,
             current_task,
@@ -1338,10 +1391,12 @@ pub(in crate::security) fn fs_node_setsecurity(
         fs_node.ops().set_xattr(&fs_node, current_task, name, value, op)?;
     }
 
-    // Finally, update the label cached on the file node.
+    // Finally, update the label cached on the file node, marking it as explicitly labeled so
+    // `kernfs_init_security` can propagate it to newly created children in `genfscon`+`seclabel`
+    // filesystems that do not persist xattrs.
     let new_sid = security_server.security_context_to_sid(value.into()).ok();
     let effective_new_sid = new_sid.unwrap_or_else(|| InitialSid::Unlabeled.into());
-    set_cached_sid(fs_node, effective_new_sid);
+    fs_node.selinux_state().set_explicit_sid(effective_new_sid);
 
     Ok(Some(()))
 }

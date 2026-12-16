@@ -6,8 +6,6 @@
 #include <lib/fit/result.h>
 #include <lib/symbolizer-markup/writer.h>
 
-#include <limits>
-
 #include <bringup/lib/restricted-machine/internal/common.h>
 #include <bringup/lib/restricted-machine/internal/loadable-blob.h>
 
@@ -156,6 +154,12 @@ zx::result<> LoadableBlob::Load(
     const std::vector<std::string_view>& symbols,
     const std::unordered_map<std::string_view, uint64_t>& global_symbols, bool export_symbols,
     std::optional<zx_vaddr_t> map_at) {
+  using Elf = elfldltl::Elf<>;
+  using Phdr = Elf::Phdr;
+  using size_type = Elf::size_type;
+  using Dyn = Elf::Dyn;
+  using LoadInfo = elfldltl::LoadInfo<Elf, elfldltl::StdContainer<std::vector>::Container>;
+
   // Map the VMO into the test harness's address space for convenience of extracting the build ID.
   elfldltl::MappedVmoFile file;
   {
@@ -174,225 +178,158 @@ zx::result<> LoadableBlob::Load(
   std::string error{};
   auto diag = elfldltl::OneStringDiagnostics(error);
 
-  // We pass an error code into the load callback to propagate relevant errors
-  // outside of the diag mechanism.
-  zx::result<> load_status = zx::ok();
-  // This lambda actually loads the ELF binary into the restricted address space.
-  auto load = [this, &load_status, &global_symbols, &name, &address_limit, &map_at, &symbols, id,
-               &file, &diag, &error, &export_symbols]<class Ehdr, class Phdr>(
-                  const Ehdr& ehdr, std::span<const Phdr> phdrs) -> bool {
-    using Elf = typename Ehdr::ElfLayout;
-    using size_type = typename Elf::size_type;
-    using Dyn = typename Elf::Dyn;
-    using LoadInfo = elfldltl::LoadInfo<Elf, elfldltl::StdContainer<std::vector>::Container>;
+  auto phdr_allocator =
+      elfldltl::ContainerArrayFromFile<elfldltl::StdContainer<std::vector>::Container<Phdr>>(
+          diag, "impossible");
+  auto headers = elfldltl::LoadHeadersFromFile<Elf>(diag, file, phdr_allocator, machine);
+  if (!headers) {
+    RM_LOG(ERROR) << "elfldltl::LoadHeadersFromFile() failed for " << name << ": " << error;
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+  const std::span<const Phdr> phdrs = headers->second;
 
-    // Perform basic header checks. Since we may be loading for an architecture that is not the
-    // same as the host architecture, we have to pass nullopt to the machine argument.
-    if (!ehdr.Loadable(diag, std::nullopt)) {
-      RM_LOG(ERROR) << name << " not loadable";
-      load_status = zx::error(ZX_ERR_IO_INVALID);
-      return false;
+  // This will collect the build ID from the file, for the symbolizer markup.
+  std::span<const std::byte> build_id;
+  auto build_id_observer = [&build_id](const auto& note) -> fit::result<fit::failed, bool> {
+    if (!note.IsBuildId()) {
+      // This is a different note, so keep looking.
+      return fit::ok(true);
     }
+    build_id = note.desc;
+    // Tell the caller not to call again for another note.
+    return fit::ok(false);
+  };
 
-    // This will collect the build ID from the file, for the symbolizer markup.
-    std::span<const std::byte> build_id;
-    auto build_id_observer = [&build_id](const auto& note) -> fit::result<fit::failed, bool> {
-      if (!note.IsBuildId()) {
-        // This is a different note, so keep looking.
-        return fit::ok(true);
-      }
-      build_id = note.desc;
-      // Tell the caller not to call again for another note.
-      return fit::ok(false);
-    };
+  // Get all the essentials from the phdrs: load info, the build ID note, and
+  // the PT_DYNAMIC phdr.
+  LoadInfo load_info;
+  std::optional<Phdr> dyn_phdr;
+  if (!elfldltl::DecodePhdrs(
+          diag, phdrs,
+          load_info.GetPhdrObserver(static_cast<size_type>(elfldltl::LocalVmarLoader::page_size())),
+          elfldltl::PhdrFileNoteObserver(Elf{}, file, elfldltl::NoArrayFromFile<std::byte>{},
+                                         build_id_observer),
+          elfldltl::PhdrDynamicObserver<Elf>(dyn_phdr))) {
+    RM_LOG(ERROR) << "Failed to decode Phdrs!";
+    return zx::error(ZX_ERR_IO_INVALID);
+  }
 
-    // Get all the essentials from the phdrs: load info, the build ID note, and
-    // the PT_DYNAMIC phdr.
-    LoadInfo load_info;
-    std::optional<Phdr> dyn_phdr;
-    if (!elfldltl::DecodePhdrs(
-            diag, phdrs, load_info.GetPhdrObserver(static_cast<size_type>(loader_.page_size())),
-            elfldltl::PhdrFileNoteObserver(Elf{}, file, elfldltl::NoArrayFromFile<std::byte>{},
-                                           build_id_observer),
-            elfldltl::PhdrDynamicObserver<Elf>(dyn_phdr))) {
-      RM_LOG(ERROR) << "Failed to decode Phdrs!";
-      load_status = zx::error(ZX_ERR_IO_INVALID);
-      return false;
+  // loader_ uses the root vmar, so we must account for the base vmar
+  // address in order to map at a specific address or enforce an address
+  // limit.
+  zx_info_vmar_t vmar_info = {};
+  if (auto status = zx::vmar::root_self()->get_info(ZX_INFO_VMAR, &vmar_info, sizeof(vmar_info),
+                                                    nullptr, nullptr);
+      status != ZX_OK) {
+    RM_LOG(ERROR) << "Failed to load root VMAR info.";
+    return zx::error(status);
+  }
+
+  // Attempt to map the blob at a specific address
+  if (map_at.has_value()) {
+    uint64_t adjusted = map_at.value();
+    if (adjusted < static_cast<uint64_t>(vmar_info.base)) {
+      RM_LOG(ERROR) << "Requested mapping address is before the thread's VMAR.";
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
-
-    // Based on the size_type, determine if there is a hard address limit.
-    static constexpr uint64_t kMaxSixtyFourValue = std::numeric_limits<uint64_t>::max();
-    uint64_t hard_address_limit = kMaxSixtyFourValue;
-    if constexpr (sizeof(size_type) < sizeof(uint64_t)) {
-      hard_address_limit = static_cast<uint64_t>(std::numeric_limits<size_type>::max());
+    if (adjusted + load_info.vaddr_size() > static_cast<uint64_t>(vmar_info.base) + vmar_info.len) {
+      RM_LOG(ERROR) << "Requested mapping address is after the thread's VMAR @0x" << std::hex
+                    << static_cast<uint64_t>(vmar_info.base) + vmar_info.len;
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
-    if (address_limit > hard_address_limit) {
-      RM_LOG(INFO) << "A hard address limit has been applied: 0x" << std::hex << hard_address_limit;
-      address_limit = hard_address_limit;
+    // Subtract the base from the absolute offset to get the relative offset
+    adjusted -= vmar_info.base;
+    // Align to the closest page boundary.
+    adjusted -= adjusted % zx_system_get_page_size();
+    // Ensure the mapping will fit.
+    if (adjusted + load_info.vaddr_size() > address_limit) {
+      RM_LOG(ERROR) << "Requested mapping exceeds the address limit.";
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
-
-    // loader_ uses the root vmar, so we must account for the base vmar
-    // address in order to map at a specific address or enforce an address
-    // limit.
-    zx_info_vmar_t vmar_info = {};
-    if (auto status = zx::vmar::root_self()->get_info(ZX_INFO_VMAR, &vmar_info, sizeof(vmar_info),
-                                                      nullptr, nullptr);
-        status != ZX_OK) {
-      RM_LOG(ERROR) << "Failed to load root VMAR info.";
-      load_status = zx::error(status);
-      return false;
+    if (!loader_.Allocate(diag, load_info, adjusted)) {
+      RM_LOG(ERROR) << "failed to allocate memory at the given address 0x" << std::hex
+                    << map_at.value() << " (" << adjusted << ") for " << name;
+      return zx::error(ZX_ERR_NO_MEMORY);
     }
-
-    // Attempt to map the blob at a specific address
-    if (map_at.has_value()) {
-      uint64_t adjusted = map_at.value();
-      if (adjusted < static_cast<uint64_t>(vmar_info.base)) {
-        RM_LOG(ERROR) << "Requested mapping address is before the thread's VMAR.";
-        load_status = zx::error(ZX_ERR_INVALID_ARGS);
-        return false;
-      }
-      if (adjusted + load_info.vaddr_size() >
-          static_cast<uint64_t>(vmar_info.base) + vmar_info.len) {
-        RM_LOG(ERROR) << "Requested mapping address is after the thread's VMAR @0x" << std::hex
-                      << static_cast<uint64_t>(vmar_info.base) + vmar_info.len;
-        load_status = zx::error(ZX_ERR_INVALID_ARGS);
-        return false;
-      }
-      // Subtract the base from the absolute offset to get the relative offset
-      adjusted -= vmar_info.base;
-      // Align to the closest page boundary.
-      adjusted -= adjusted % zx_system_get_page_size();
-      // Ensure the mapping will fit.
-      if (adjusted + load_info.vaddr_size() > address_limit) {
-        RM_LOG(ERROR) << "Requested mapping exceeds the address limit.";
-        load_status = zx::error(ZX_ERR_INVALID_ARGS);
-        return false;
-      }
-      if (!loader_.Allocate(diag, load_info, adjusted)) {
-        RM_LOG(ERROR) << "failed to allocate memory at the given address 0x" << std::hex
-                      << map_at.value() << " (" << adjusted << ") for " << name;
-        load_status = zx::error(ZX_ERR_NO_MEMORY);
-        return false;
-      }
-      // Attempt to allocate the ELF vmo below any machine-required maximum.
-    } else if (address_limit != 0) {
-      // It's worth noting that there is nothing magic about incrementing
-      // by 0x20000.  The alternative would be refactoring Allocate() to take an upper
-      // limit or using a much smaller offset to search for an available
-      // restricted_blob-sized space.
-      constexpr static size_t kMappingIncrement = 0x20000;
-      bool allocated = false;
-      for (size_t vmar_offset = 0x0;  // from vmar.base
-           vmar_info.base + vmar_offset + load_info.vaddr_size() <= address_limit;
-           vmar_offset += kMappingIncrement) {
-        RM_LOG(DEBUG) << "searching for valid ELF allocation @0x" << std::hex
-                      << vmar_info.base + vmar_offset;
-        if (loader_.Allocate(diag, load_info, vmar_offset)) {
-          allocated = true;
-          break;
-        }
-      }
-      if (!allocated) {
-        RM_LOG(ERROR) << "failed to allocate addressable memory for loadable module: " << name;
-        load_status = zx::error(ZX_ERR_NO_MEMORY);
-        return false;
+    // Attempt to allocate the ELF vmo below any machine-required maximum.
+  } else if (address_limit != 0) {
+    // It's worth noting that there is nothing magic about incrementing
+    // by 0x20000.  The alternative would be refactoring Allocate() to take an upper
+    // limit or using a much smaller offset to search for an available
+    // restricted_blob-sized space.
+    constexpr static size_t kMappingIncrement = 0x20000;
+    bool allocated = false;
+    for (size_t vmar_offset = 0x0;  // from vmar.base
+         vmar_info.base + vmar_offset + load_info.vaddr_size() <= address_limit;
+         vmar_offset += kMappingIncrement) {
+      RM_LOG(DEBUG) << "searching for valid ELF allocation @0x" << std::hex
+                    << vmar_info.base + vmar_offset;
+      if (loader_.Allocate(diag, load_info, vmar_offset)) {
+        allocated = true;
+        break;
       }
     }
-
-    if (!loader_.Load(diag, load_info, elf_vmo(name).borrow())) {
-      RM_LOG(ERROR) << "cannot load " << name;
-      load_status = zx::error(ZX_ERR_IO);
-      return false;
+    if (!allocated) {
+      RM_LOG(ERROR) << "failed to allocate addressable memory for loadable module: " << name;
+      return zx::error(ZX_ERR_NO_MEMORY);
     }
+  }
 
-    // Log symbolizer markup context for the test module to ease debugging.
-    symbolizer_markup::Writer markup_writer{Log};
-    load_info.SymbolizerContext(
-        markup_writer, id, name, build_id,
-        static_cast<size_type>(load_info.vaddr_start() + loader_.load_bias()));
+  if (!loader_.Load(diag, load_info, elf_vmo(name).borrow())) {
+    RM_LOG(ERROR) << "cannot load " << name;
+    return zx::error(ZX_ERR_IO);
+  }
 
-    // Read the PT_DYNAMIC, which leads to symbol information.
-    cpp20::span<const Dyn> dyn;
-    {
-      if (!dyn_phdr) {
-        RM_LOG(ERROR) << "no PT_DYNAMIC found in " << name;
-        load_status = zx::error(ZX_ERR_IO_INVALID);
-        return false;
-      }
-      auto read_dyn =
-          loader_.memory().ReadArray<Dyn>(dyn_phdr->vaddr, dyn_phdr->filesz / sizeof(Dyn));
-      if (read_dyn) {
-        dyn = *read_dyn;
-      } else {
-        RM_LOG(WARNING) << "PT_DYNAMIC not read for " << name;
-      }
+  // Log symbolizer markup context for the test module to ease debugging.
+  symbolizer_markup::Writer markup_writer{Log};
+  load_info.SymbolizerContext(
+      markup_writer, id, name, build_id,
+      static_cast<size_type>(load_info.vaddr_start() + loader_.load_bias()));
+
+  // Read the PT_DYNAMIC, which leads to symbol information.
+  cpp20::span<const Dyn> dyn;
+  {
+    if (!dyn_phdr) {
+      RM_LOG(ERROR) << "no PT_DYNAMIC found in " << name;
+      return zx::error(ZX_ERR_IO_INVALID);
     }
-
-    // Decode PT_DYNAMIC just enough to get the symbols and relocation info
-    elfldltl::SymbolInfo<Elf> symbol_info;
-    elfldltl::RelocationInfo<Elf> reloc_info;
-    if (!elfldltl::DecodeDynamic(diag, loader_.memory(), dyn,
-                                 elfldltl::DynamicRelocationInfoObserver(reloc_info),
-                                 elfldltl::DynamicSymbolInfoObserver(symbol_info))) {
-      RM_LOG(ERROR) << "elfldltl::DecodeDynamic failed: " << error;
-      load_status = zx::error(ZX_ERR_IO);
-      return false;
-    }
-
-    uintptr_t mem_bias =
-        reinterpret_cast<uintptr_t>(loader_.memory().image().data()) - loader_.memory().base();
-    typename Elf::size_type bias = static_cast<typename Elf::size_type>(mem_bias);
-    if (!RelocateRelative(diag, loader_.memory(), reloc_info, bias)) {
-      RM_LOG(ERROR) << "elfldltl::RelocateRelative() failed: " << error;
-      load_status = zx::error(ZX_ERR_IO);
-      return false;
-    }
-
-    // Avoid accidentally exploring compile-time validation for unsupported
-    // 32-bit configurations by guarding at compile-time here.
-    // Any additional 32-bit targets will need to be added here.
-    bool relocated = false;
-    error = "";
-    if constexpr (Elf::kClass == elfldltl::ElfClass::k64) {
-      relocated = DoSymbolicRelocation<Elf, elfldltl::ElfMachine::kNative>(
-          error, diag, symbol_info, reloc_info, global_symbols, bias);
-      // Add supported 32-bit machine targets below.
-    } else if constexpr (elfldltl::ElfMachine::kNative == elfldltl::ElfMachine::kAarch64) {
-      relocated = DoSymbolicRelocation<Elf, elfldltl::ElfMachine::kArm>(
-          error, diag, symbol_info, reloc_info, global_symbols, bias);
+    auto read_dyn =
+        loader_.memory().ReadArray<Dyn>(dyn_phdr->vaddr, dyn_phdr->filesz / sizeof(Dyn));
+    if (read_dyn) {
+      dyn = *read_dyn;
     } else {
-      RM_LOG(WARNING) << "symbolic relocation not supported for the targeted machine";
+      RM_LOG(WARNING) << "PT_DYNAMIC not read for " << name;
     }
-    if (!relocated) {
-      RM_LOG(ERROR) << "failed to perform symbolic relocation for loadable blob";
-      load_status = zx::error(ZX_ERR_NOT_FOUND);
-      return false;
-    }
+  }
 
-    // Load the symbols we need for restricted mode tests.
-    if (!loadable_blob_symbols_.Init(loader_, symbol_info, symbols, export_symbols)) {
-      load_status = zx::error(ZX_ERR_NOT_FOUND);
-      return false;
-    }
-    return true;
-  };
+  // Decode PT_DYNAMIC just enough to get the symbols and relocation info
+  elfldltl::SymbolInfo<Elf> symbol_info;
+  elfldltl::RelocationInfo<Elf> reloc_info;
+  if (!elfldltl::DecodeDynamic(diag, loader_.memory(), dyn,
+                               elfldltl::DynamicRelocationInfoObserver(reloc_info),
+                               elfldltl::DynamicSymbolInfoObserver(symbol_info))) {
+    RM_LOG(ERROR) << "elfldltl::DecodeDynamic failed: " << error;
+    return zx::error(ZX_ERR_IO);
+  }
 
-  // This reads the ELF header just enough to dispatch to an instantiation of
-  // the lambda for the specific ELF format found (accepting all four formats).
-  auto phdr_allocator = [&diag]<typename T>(size_t count) {
-    return elfldltl::ContainerArrayFromFile<elfldltl::StdContainer<std::vector>::Container<T>>(
-        diag, "impossible")(count);
-  };
+  uintptr_t mem_bias =
+      reinterpret_cast<uintptr_t>(loader_.memory().image().data()) - loader_.memory().base();
+  size_type bias = static_cast<size_type>(mem_bias);
+  if (!RelocateRelative(diag, loader_.memory(), reloc_info, bias)) {
+    RM_LOG(ERROR) << "elfldltl::RelocateRelative() failed: " << error;
+    return zx::error(ZX_ERR_IO);
+  }
 
-  if (elfldltl::WithLoadHeadersFromFile(diag, file, phdr_allocator, load, elfldltl::ElfData::k2Lsb,
-                                        machine) == false) {
-    // We propagated error via load_status. If it didn't capture the error, we
-    // default to ZX_ERR_INTERNAL and emit the diag message.
-    if (load_status.is_ok()) {
-      load_status = zx::error(ZX_ERR_INTERNAL);
-      RM_LOG(ERROR) << "elfldltl::WithLoadHeadersFromFile() failed for " << name << ": " << error;
-    }
-    return load_status;
+  error = "";
+  if (!DoSymbolicRelocation<Elf, elfldltl::ElfMachine::kNative>(error, diag, symbol_info,
+                                                                reloc_info, global_symbols, bias)) {
+    RM_LOG(ERROR) << "failed to perform symbolic relocation for loadable blob";
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+
+  // Load the symbols we need for restricted mode tests.
+  if (!loadable_blob_symbols_.Init(loader_, symbol_info, symbols, export_symbols)) {
+    return zx::error(ZX_ERR_NOT_FOUND);
   }
   return zx::ok();
 }

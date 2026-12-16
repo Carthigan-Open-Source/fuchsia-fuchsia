@@ -5,30 +5,32 @@
 #include "src/devices/usb/drivers/usb-hub/usb-hub.h"
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/hub/c/banjo.h>
-#include <fuchsia/hardware/usb/request/c/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/span.h>
-#include <lib/zx/clock.h>
-#include <lib/zx/thread.h>
+#include <lib/sync/completion.h>
+#include <lib/zx/channel.h>
 #include <lib/zx/time.h>
 #include <string.h>
 #include <unistd.h>
-#include <zircon/process.h>
-#include <zircon/rights.h>
-#include <zircon/syscalls/object.h>
 #include <zircon/time.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <thread>
 #include <variant>
+#include <vector>
 
 #include <fbl/condition_variable.h>
 #include <fbl/ref_ptr.h>
@@ -72,7 +74,13 @@ class UsbHubEnvironment : public fdf_testing::Environment {
       };
     };
     device_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(config));
-    return zx::make_result(device_server_.Serve(dispatcher, &to_driver_vfs));
+    if (zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs); status != ZX_OK) {
+      return zx::error(status);
+    }
+    if (!device_.serve_usb_service()) {
+      return zx::ok();
+    }
+    return device_.ServeUsbService(dispatcher, to_driver_vfs);
   }
 
   FakeDevice& fake_device() { return device_; }
@@ -177,18 +185,32 @@ class UsbHarness : public zxtest::Test {
     return ptr;
   }
 
+  void SyncWithDriverDispatcher() {
+    driver_test_.RunInDriverContext([](usb_hub::UsbHubDevice&) {});
+  }
+
+  void set_expected_cancel_all_count(uint32_t count) { expected_cancel_all_count_ = count; }
+
   void UnbindDevice() {
     if (unbound_) {
       return;
     }
     unbound_ = true;
     ASSERT_OK(driver_test_.StopDriver());
-    EXPECT_EQ(fake_device()->cancel_all_count(), 1u);
+    FakeDevice* fake = fake_device();
+    EXPECT_EQ(fake->cancel_all_count(), expected_cancel_all_count_);
+    EXPECT_EQ(fake->last_connected_endpoint(), 0x81u);
+    EXPECT_EQ(fake->invalid_connect_endpoint_count(), 0u);
+    EXPECT_EQ(fake->invalid_interrupt_request_count(), 0u);
+    EXPECT_EQ(fake->banjo_request_queue_count(), 0u);
+    EXPECT_EQ(fake->banjo_cancel_all_count(), 0u);
+    EXPECT_EQ(fake->banjo_get_request_size_count(), 0u);
+    EXPECT_EQ(fake->banjo_bus_request_queue_count(), 0u);
     hub_device_ = nullptr;
     // Destroy the hub first so a still-pending interrupt request completes
     // after UsbHubDevice has been destroyed.
     driver_test_.ShutdownAndDestroyDriver();
-    fake_device()->Unplug();
+    fake->Unplug();
   }
 
   void TearDown() override { UnbindDevice(); }
@@ -204,6 +226,7 @@ class UsbHarness : public zxtest::Test {
     fake_device()->GetStateChangeQueue().Join();
   }
   bool unbound_ = false;
+  uint32_t expected_cancel_all_count_ = 1u;
   usb_hub::UsbHubDevice* hub_device_ = nullptr;
   fdf_testing::BackgroundDriverTest<UsbHubTestConfig<mode>> driver_test_;
   std::atomic_bool dispatching_ = false;
@@ -223,14 +246,23 @@ class SyntheticHarness : public zxtest::Test {
     hub_device_ = std::make_unique<usb_hub::UsbHubDevice>(ddk::UsbProtocolClient(&usb_proto));
   }
 
-  void SetRequestCallback(
-      fit::function<void(usb_request_t*, usb_request_complete_callback_t)> callback) {
-    device_->SetRequestCallback(std::move(callback));
+  void SetControlInCallback(FakeDevice::ControlInCallback callback) {
+    device_->SetControlInCallback(std::move(callback));
+  }
+
+  void SetControlOutCallback(FakeDevice::ControlOutCallback callback) {
+    device_->SetControlOutCallback(std::move(callback));
   }
 
   usb_hub::UsbHubDevice* device() { return hub_device_.get(); }
 
-  void TearDown() override { hub_device_.reset(); }
+  void TearDown() override {
+    hub_device_.reset();
+    EXPECT_EQ(device_->banjo_request_queue_count(), 0u);
+    EXPECT_EQ(device_->banjo_cancel_all_count(), 0u);
+    EXPECT_EQ(device_->banjo_get_request_size_count(), 0u);
+    EXPECT_EQ(device_->banjo_bus_request_queue_count(), 0u);
+  }
 
  private:
   fdf_testing::ScopedGlobalLogger logger_;
@@ -456,13 +488,15 @@ TEST_F(SyntheticHarness, SetFeature) {
   constexpr uint8_t kRequestType = fdescriptor::EndpointDirection::kOut |
                                    fdescriptor::RequestType::kStandard |
                                    fdescriptor::RequestRecipient::kOther;
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    ASSERT_EQ(request->setup.bm_request_type, kRequestType);
-    ASSERT_EQ(request->setup.b_request,
-              fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature));
-    ASSERT_EQ(request->setup.w_index, 2);
+  SetControlOutCallback([&](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                            int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
+    EXPECT_EQ(request_type, kRequestType);
+    EXPECT_EQ(request, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature));
+    EXPECT_EQ(value, 7u);
+    EXPECT_EQ(index, 2u);
+    EXPECT_EQ(write_size, 0u);
     ran = true;
-    usb_request_complete(request, ZX_OK, 0, &completion);
+    return ZX_OK;
   });
   ASSERT_OK(dev->SetFeature(kRequestType, 7, 2));
   ASSERT_TRUE(ran);
@@ -474,13 +508,15 @@ TEST_F(SyntheticHarness, ClearFeature) {
   constexpr uint8_t kRequestType = fdescriptor::EndpointDirection::kOut |
                                    fdescriptor::RequestType::kStandard |
                                    fdescriptor::RequestRecipient::kOther;
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    ASSERT_EQ(request->setup.bm_request_type, kRequestType);
-    ASSERT_EQ(request->setup.b_request,
-              fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature));
-    ASSERT_EQ(request->setup.w_index, 2);
+  SetControlOutCallback([&](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                            int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
+    EXPECT_EQ(request_type, kRequestType);
+    EXPECT_EQ(request, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature));
+    EXPECT_EQ(value, 7u);
+    EXPECT_EQ(index, 2u);
+    EXPECT_EQ(write_size, 0u);
     ran = true;
-    usb_request_complete(request, ZX_OK, 0, &completion);
+    return ZX_OK;
   });
   ASSERT_OK(dev->ClearFeature(kRequestType, 7, 2));
   ASSERT_TRUE(ran);
@@ -492,47 +528,47 @@ TEST_F(SyntheticHarness, GetPortStatus) {
   // and ensure we set the correct bits for each one.
   for (uint16_t i = 0; i < 127; i++) {
     uint16_t features_cleared = 0;
-    SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-      switch (request->setup.bm_request_type) {
-        case kClassPortIn: {
-          usb_port_status_t* stat;
-          usb_request_mmap(request, reinterpret_cast<void**>(&stat));
-          stat->w_port_change = i;
-          usb_request_complete(request, ZX_OK, sizeof(usb_port_status_t), &completion);
-          return;
-        } break;
-        case kClassPortOut: {
-          switch (request->setup.w_value) {
-            case USB_FEATURE_C_PORT_CONNECTION:
-              features_cleared |= USB_C_PORT_CONNECTION;
-              break;
-            case USB_FEATURE_C_PORT_ENABLE:
-              features_cleared |= USB_C_PORT_ENABLE;
-              break;
-            case USB_FEATURE_C_PORT_SUSPEND:
-              features_cleared |= USB_C_PORT_SUSPEND;
-              break;
-            case USB_FEATURE_C_PORT_OVER_CURRENT:
-              features_cleared |= USB_C_PORT_OVER_CURRENT;
-              break;
-            case USB_FEATURE_C_PORT_RESET:
-              features_cleared |= USB_C_PORT_RESET;
-              break;
-            case USB_FEATURE_C_BH_PORT_RESET:
-              features_cleared |= USB_C_BH_PORT_RESET;
-              break;
-            case USB_FEATURE_C_PORT_LINK_STATE:
-              features_cleared |= USB_C_PORT_LINK_STATE;
-              break;
-            case USB_FEATURE_C_PORT_CONFIG_ERROR:
-              features_cleared |= USB_C_PORT_CONFIG_ERROR;
-              break;
-          }
-        } break;
-        default:
-          ASSERT_TRUE(false);
+    SetControlInCallback([&](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                             int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                             size_t* out_read_actual) {
+      EXPECT_EQ(request_type, kClassPortIn);
+      EXPECT_EQ(read_size, sizeof(usb_port_status_t));
+      usb_port_status_t stat{};
+      stat.w_port_change = i;
+      memcpy(out_read_buffer, &stat, sizeof(stat));
+      *out_read_actual = sizeof(stat);
+      return ZX_OK;
+    });
+    SetControlOutCallback([&](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                              int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
+      EXPECT_EQ(request_type, kClassPortOut);
+      switch (value) {
+        case USB_FEATURE_C_PORT_CONNECTION:
+          features_cleared |= USB_C_PORT_CONNECTION;
+          break;
+        case USB_FEATURE_C_PORT_ENABLE:
+          features_cleared |= USB_C_PORT_ENABLE;
+          break;
+        case USB_FEATURE_C_PORT_SUSPEND:
+          features_cleared |= USB_C_PORT_SUSPEND;
+          break;
+        case USB_FEATURE_C_PORT_OVER_CURRENT:
+          features_cleared |= USB_C_PORT_OVER_CURRENT;
+          break;
+        case USB_FEATURE_C_PORT_RESET:
+          features_cleared |= USB_C_PORT_RESET;
+          break;
+        case USB_FEATURE_C_BH_PORT_RESET:
+          features_cleared |= USB_C_BH_PORT_RESET;
+          break;
+        case USB_FEATURE_C_PORT_LINK_STATE:
+          features_cleared |= USB_C_PORT_LINK_STATE;
+          break;
+        case USB_FEATURE_C_PORT_CONFIG_ERROR:
+          features_cleared |= USB_C_PORT_CONFIG_ERROR;
+          break;
       }
-      usb_request_complete(request, ZX_OK, 0, &completion);
+      return ZX_OK;
     });
     auto result = dev->GetPortStatus(usb_hub::PortNumber(static_cast<uint8_t>(i)));
     usb_port_status_t port_status = result.value();
@@ -544,20 +580,26 @@ TEST_F(SyntheticHarness, GetPortStatus) {
 // This test checks that GetUsbHubDescriptor will fail on invalid sized descriptors
 TEST_F(SyntheticHarness, BadDescriptorTest) {
   auto dev = device();
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_device_descriptor_t* devdesc;
-    usb_request_mmap(request, reinterpret_cast<void**>(&devdesc));
-    devdesc->b_length = sizeof(usb_device_descriptor_t);
-    usb_request_complete(request, ZX_OK, sizeof(usb_descriptor_header_t), &completion);
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    usb_descriptor_header_t header{};
+    header.b_length = sizeof(usb_device_descriptor_t);
+    memcpy(out_read_buffer, &header, sizeof(header));
+    *out_read_actual = sizeof(usb_descriptor_header_t);
+    return ZX_OK;
   });
   auto result = dev->GetUsbHubDescriptor(0);
   ASSERT_EQ(result.error_value(), ZX_ERR_IO_REFUSED);
 
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_device_descriptor_t* devdesc;
-    usb_request_mmap(request, reinterpret_cast<void**>(&devdesc));
-    devdesc->b_length = sizeof(usb_device_descriptor_t);
-    usb_request_complete(request, ZX_OK, sizeof(usb_hub_descriptor_t), &completion);
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    usb_descriptor_header_t header{};
+    header.b_length = sizeof(usb_device_descriptor_t);
+    memcpy(out_read_buffer, &header, sizeof(header));
+    *out_read_actual = sizeof(usb_hub_descriptor_t);
+    return ZX_OK;
   });
   result = dev->GetUsbHubDescriptor(0);
   ASSERT_EQ(result.error_value(), ZX_ERR_BUFFER_TOO_SMALL);
@@ -565,25 +607,33 @@ TEST_F(SyntheticHarness, BadDescriptorTest) {
 
 TEST_F(SyntheticHarness, ExceedsStructCapacityTest) {
   auto dev = device();
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_hub_descriptor_t* hubdesc;
-    usb_request_mmap(request, reinterpret_cast<void**>(&hubdesc));
-    hubdesc->b_desc_length = 30;
-    hubdesc->b_nbr_ports = 128;
-    usb_request_complete(request, ZX_OK, 30, &completion);
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    usb_hub_descriptor_t hubdesc{};
+    hubdesc.b_desc_length = 30;
+    hubdesc.b_nbr_ports = 128;
+    memcpy(out_read_buffer, &hubdesc, std::min(read_size, sizeof(hubdesc)));
+    *out_read_actual = 30;
+    return ZX_OK;
   });
+  // ControlIn() rejects actual > sizeof(usb_hub_descriptor_t) with ZX_ERR_IO_OVERRUN before
+  // GetUsbHubDescriptor() inspects the descriptor length.
   auto result = dev->GetUsbHubDescriptor(0);
-  ASSERT_EQ(result.error_value(), ZX_ERR_BUFFER_TOO_SMALL);
+  ASSERT_EQ(result.error_value(), ZX_ERR_IO_OVERRUN);
 }
 
 TEST_F(SyntheticHarness, MismatchedHubDescriptorLengthTest) {
   auto dev = device();
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_hub_descriptor_t* hubdesc;
-    usb_request_mmap(request, reinterpret_cast<void**>(&hubdesc));
-    hubdesc->b_desc_length = 20;  // Claims 20 bytes, but request_size is 9 bytes
-    hubdesc->b_nbr_ports = 4;
-    usb_request_complete(request, ZX_OK, 9, &completion);
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    usb_hub_descriptor_t hubdesc{};
+    hubdesc.b_desc_length = 20;  // Claims 20 bytes, but request_size is 9 bytes
+    hubdesc.b_nbr_ports = 4;
+    memcpy(out_read_buffer, &hubdesc, 9);
+    *out_read_actual = 9;
+    return ZX_OK;
   });
   auto result = dev->GetUsbHubDescriptor(0);
   ASSERT_EQ(result.error_value(), ZX_ERR_BUFFER_TOO_SMALL);
@@ -591,22 +641,28 @@ TEST_F(SyntheticHarness, MismatchedHubDescriptorLengthTest) {
 
 TEST_F(SyntheticHarness, GoodDescriptorTest) {
   auto dev = device();
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_device_descriptor_t* devdesc;
-    usb_request_mmap(request, reinterpret_cast<void**>(&devdesc));
-    devdesc->b_length = sizeof(usb_hub_descriptor_t);
-    usb_request_complete(request, ZX_OK, sizeof(usb_hub_descriptor_t), &completion);
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    usb_hub_descriptor_t hubdesc{};
+    hubdesc.b_desc_length = sizeof(usb_hub_descriptor_t);
+    memcpy(out_read_buffer, &hubdesc, sizeof(hubdesc));
+    *out_read_actual = sizeof(usb_hub_descriptor_t);
+    return ZX_OK;
   });
   auto result =
       dev->GetUsbHubDescriptor(fidl::ToUnderlying(fdescriptor::DescriptorType::kHubSuperSpeed));
   ASSERT_OK(result);
 
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_hub_descriptor_t* hubdesc;
-    usb_request_mmap(request, reinterpret_cast<void**>(&hubdesc));
-    hubdesc->b_desc_length = 9;
-    hubdesc->b_nbr_ports = 4;
-    usb_request_complete(request, ZX_OK, 9, &completion);
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    usb_hub_descriptor_t hubdesc{};
+    hubdesc.b_desc_length = 9;
+    hubdesc.b_nbr_ports = 4;
+    memcpy(out_read_buffer, &hubdesc, 9);
+    *out_read_actual = 9;
+    return ZX_OK;
   });
   result = dev->GetUsbHubDescriptor(0);
   ASSERT_OK(result);
@@ -614,20 +670,56 @@ TEST_F(SyntheticHarness, GoodDescriptorTest) {
 
 TEST_F(SyntheticHarness, ControlInErrorPropagationTest) {
   auto dev = device();
-  SetRequestCallback([&](usb_request_t* request, usb_request_complete_callback_t completion) {
-    usb_request_complete(request, ZX_ERR_IO, 0, &completion);
-  });
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) { return ZX_ERR_IO; });
   auto result = dev->GetUsbHubDescriptor(0);
   ASSERT_TRUE(result.is_error());
   ASSERT_EQ(result.error_value(), ZX_ERR_IO);
+}
+
+TEST_F(SyntheticHarness, ControlInOverrunRejected) {
+  auto dev = device();
+  SetControlInCallback([](uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
+                          int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
+                          size_t* out_read_actual) {
+    *out_read_actual = read_size + 1;
+    return ZX_OK;
+  });
+  EXPECT_EQ(dev->GetUsbHubDescriptor(0).status_value(), ZX_ERR_IO_OVERRUN);
+  EXPECT_EQ(dev->GetPortStatus(usb_hub::PortNumber(1)).status_value(), ZX_ERR_IO_OVERRUN);
+}
+
+TEST_F(SyntheticHarness, ControlOutRejectsInDirection) {
+  auto dev = device();
+  bool called = false;
+  SetControlInCallback(
+      [&](uint8_t, uint8_t, uint16_t, uint16_t, int64_t, uint8_t*, size_t, size_t*) {
+        called = true;
+        return ZX_OK;
+      });
+  SetControlOutCallback([&](uint8_t, uint8_t, uint16_t, uint16_t, int64_t, const uint8_t*, size_t) {
+    called = true;
+    return ZX_OK;
+  });
+  EXPECT_EQ(dev->SetFeature(kClassPortIn, USB_FEATURE_PORT_POWER, 1), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(dev->ClearFeature(kClassPortIn, USB_FEATURE_C_PORT_CONNECTION, 1), ZX_ERR_INVALID_ARGS);
+  EXPECT_FALSE(called);
 }
 
 class InitErrorHarness : public zxtest::Test {
  public:
   void TearDown() override {
     driver_test_.ShutdownAndDestroyDriver();
-    ASSERT_EQ(fake_device()->cancel_all_count(), expected_cancel_all_count_);
-    fake_device()->Unplug();
+    FakeDevice* fake = fake_device();
+    ASSERT_EQ(fake->cancel_all_count(), expected_cancel_all_count_);
+    EXPECT_EQ(fake->invalid_connect_endpoint_count(), 0u);
+    EXPECT_EQ(fake->invalid_interrupt_request_count(), 0u);
+    EXPECT_EQ(fake->banjo_request_queue_count(), 0u);
+    EXPECT_EQ(fake->banjo_cancel_all_count(), 0u);
+    EXPECT_EQ(fake->banjo_get_request_size_count(), 0u);
+    EXPECT_EQ(fake->banjo_bus_request_queue_count(), 0u);
+    fake->Unplug();
   }
 
   zx::result<> StartDriver() { return driver_test_.StartDriver(); }
@@ -688,6 +780,93 @@ TEST_F(InitErrorHarness, StartFailsWhenEnableEndpointFails) {
   ASSERT_EQ(fake_device()->set_hub_interface_seq(), 0u);
   ASSERT_EQ(fake_device()->configure_hub_seq(), 0u);
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenZeroMaxPacketSize) {
+  static constexpr uint8_t kZeroMaxPacketHubDescriptor[] = {
+      9, 2, 25,   0, 1, 1, 0,  224, 50,  // Configuration descriptor (1 interface, 25 bytes)
+      9, 4, 0,    0, 1, 9, 0,  0,   0,   // Interface 0 (b_num_endpoints = 1)
+      7, 5, 0x81, 3, 0, 0, 12,           // Interrupt IN endpoint (w_max_packet_size = 0)
+  };
+  fake_device()->SetDescriptorOverride(
+      cpp20::span(kZeroMaxPacketHubDescriptor, sizeof(kZeroMaxPacketHubDescriptor)));
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO);
+  EXPECT_EQ(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 0u);
+  EXPECT_FALSE(fake_device()->interrupt_endpoint_enabled());
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenUsbServiceMissing) {
+  fake_device()->SetServeUsbService(false);
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_PEER_CLOSED);
+  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 1u);
+  EXPECT_FALSE(fake_device()->interrupt_endpoint_enabled());
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenConnectToEndpointFails) {
+  fake_device()->SetConnectToEndpointStatus(ZX_ERR_IO_REFUSED);
+
+  zx::result result = StartDriver();
+  // usb::EndpointClient::Init maps ConnectToEndpoint domain errors to ZX_ERR_INTERNAL.
+  ASSERT_EQ(result.status_value(), ZX_ERR_INTERNAL);
+  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->last_connected_endpoint(), 0x81u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 1u);
+  EXPECT_FALSE(fake_device()->interrupt_endpoint_enabled());
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenRegisterVmosReturnsEmpty) {
+  fake_device()->SetRegisterVmosMode(FakeDevice::RegisterVmosMode::kEmpty);
+  set_expected_cancel_all_count(1u);
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_NO_MEMORY);
+  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 0u);
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenRegisterVmosReturnsExtraVmos) {
+  fake_device()->SetRegisterVmosMode(FakeDevice::RegisterVmosMode::kExtraVmo);
+  set_expected_cancel_all_count(1u);
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_NO_MEMORY);
+  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 0u);
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenRegisteredVmoNotMappable) {
+  fake_device()->SetRegisterVmosMode(FakeDevice::RegisterVmosMode::kNoMapRight);
+  set_expected_cancel_all_count(1u);
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_NO_MEMORY);
+  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+  EXPECT_EQ(fake_device()->interrupt_queue_count(), 0u);
 }
 
 TEST_F(SmaysHarness, StopCompletesWhenCancelAllFails) {
@@ -998,98 +1177,95 @@ TEST_F(SmaysHarness, ShutdownWhileHandlingPortChangeLeavesNoInterruptRequestInFl
   EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
 }
 
-// InterruptCallback() holds interrupt_queue_lock_ across RequestQueue(), so a
-// concurrent Shutdown() cannot run CancelAll() until the request is queued.
+// Verifies same-channel FIFO ordering against an in-progress server
+// Endpoint::QueueRequests() dispatch: Shutdown()'s synchronous CancelAll()
+// queues behind it on the shared Endpoint channel, waits for the newly parked
+// request, and cancels it.
 TEST_F(SmaysHarness, ShutdownSerializesWithInFlightInterruptRequestQueue) {
   sync_completion_t entered_queue;
+  sync_completion_t cancel_queued;
   sync_completion_t release_queue;
-  sync_completion_t shutdown_started;
   sync_completion_t shutdown_done;
   std::atomic<bool> hooked = false;
+  std::atomic<zx_status_t> wait_status = ZX_ERR_INTERNAL;
+  std::atomic<zx_signals_t> observed_signals = 0;
   std::atomic<zx_status_t> shutdown_status = ZX_ERR_INTERNAL;
-  zx::thread shutdown_handle;
-  zx_status_t dup_status = ZX_ERR_INTERNAL;
   Port4Tracker port4(this);
+  // Cache FakeDevice* before blocking the environment dispatcher inside QueueRequests().
+  FakeDevice* fake = fake_device();
   std::thread shutdown_thread;
   auto cleanup = fit::defer([&] {
-    fake_device()->SetInterruptQueueHook(nullptr);
+    fake->SetInterruptQueueHook(nullptr);
     sync_completion_signal(&release_queue);
     if (shutdown_thread.joinable()) {
       shutdown_thread.join();
     }
   });
 
-  port4.ConnectAndWaitUntilParked();
-  fake_device()->SetInterruptQueueHook(
-      [&](usb_request_t* req, const usb_request_complete_callback_t* completion) {
+  const uint32_t parked_before = port4.ConnectAndWaitUntilParked();
+  fake->SetInterruptQueueHook(
+      [&](frequest::Request&, zx::unowned_channel channel, FakeDevice::SendCompletionFn) {
         if (hooked.exchange(true)) {
           return false;
         }
         sync_completion_signal(&entered_queue);
+        // Wait for Shutdown()'s CancelAll() message to arrive on the same Endpoint channel.
+        zx_signals_t observed = 0;
+        wait_status = channel->wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+                                        zx::time::infinite(), &observed);
+        observed_signals = observed;
+        sync_completion_signal(&cancel_queued);
         sync_completion_wait(&release_queue, ZX_TIME_INFINITE);
         return false;
       });
 
-  fake_device()->SetInterruptActual(0);
+  fake->SetInterruptActual(0);
   Interrupt();
   sync_completion_wait(&entered_queue, ZX_TIME_INFINITE);
 
   shutdown_thread = std::thread([&] {
-    dup_status = zx::thread::self()->duplicate(ZX_RIGHT_INSPECT, &shutdown_handle);
-    sync_completion_signal(&shutdown_started);
-    if (dup_status != ZX_OK) {
-      return;
-    }
     shutdown_status = device()->Shutdown();
     sync_completion_signal(&shutdown_done);
   });
-  sync_completion_wait(&shutdown_started, ZX_TIME_INFINITE);
-  ASSERT_OK(dup_status);
-  // Shutdown() must block on interrupt_queue_lock_ until RequestQueue()
-  // finishes, so CancelAll() cannot race ahead of the request being queued.
-  while (true) {
-    ASSERT_FALSE(sync_completion_signaled(&shutdown_done));
-    ASSERT_EQ(fake_device()->cancel_all_count(), 0u);
-    zx_info_thread_t info = {};
-    ASSERT_OK(shutdown_handle.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr));
-    if (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) {
-      break;
-    }
-    ASSERT_NE(info.state, ZX_THREAD_STATE_DEAD);
-    zx::nanosleep(zx::deadline_after(zx::usec(100)));
-  }
-  EXPECT_EQ(fake_device()->cancel_all_count(), 0u);
+  sync_completion_wait(&cancel_queued, ZX_TIME_INFINITE);
+  EXPECT_OK(wait_status.load());
+  EXPECT_TRUE((observed_signals.load() & ZX_CHANNEL_READABLE) != 0);
+  EXPECT_EQ(fake->cancel_all_count(), 0u);
   EXPECT_FALSE(sync_completion_signaled(&shutdown_done));
 
   sync_completion_signal(&release_queue);
   shutdown_thread.join();
   EXPECT_OK(shutdown_status.load());
-  EXPECT_EQ(fake_device()->cancel_all_count(), 1u);
+  EXPECT_EQ(fake->interrupt_park_count(), parked_before + 1);
+  EXPECT_EQ(fake->cancel_all_count(), 1u);
   port4.WaitRemoved();
-  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+  EXPECT_EQ(fake->interrupt_requests_in_flight(), 0);
 }
 
-// Synchronous inline completion inside RequestQueue() acquires
-// InterruptAttempt::lock while interrupt_queue_lock_ is held and pre-signals
-// attempt->done without deadlocking.
+// Sending OnCompletion(ZX_OK, 0) immediately inside Endpoint::QueueRequests()
+// re-queues cleanly without deadlocking.
 TEST_F(SmaysHarness, InlineInterruptCompletionDoesNotDeadlock) {
   std::atomic<bool> completed_inline = false;
   Port4Tracker port4(this);
-  auto clear_hook = fit::defer([&] { fake_device()->SetInterruptQueueHook(nullptr); });
+  FakeDevice* fake = fake_device();
+  auto clear_hook = fit::defer([&] { fake->SetInterruptQueueHook(nullptr); });
 
   const uint32_t parked_before = port4.ConnectAndWaitUntilParked();
-  fake_device()->SetInterruptQueueHook(
-      [&](usb_request_t* req, const usb_request_complete_callback_t* completion) {
-        if (completed_inline.exchange(true)) {
-          return false;
-        }
-        usb_request_complete(req, ZX_OK, 0, completion);
-        return true;
-      });
+  fake->SetInterruptQueueHook([&](frequest::Request& req, zx::unowned_channel,
+                                  FakeDevice::SendCompletionFn send_completion) {
+    if (completed_inline.exchange(true)) {
+      return false;
+    }
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(
+        std::move(fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(0)));
+    send_completion(std::move(batch));
+    return true;
+  });
 
-  fake_device()->SetInterruptActual(0);
+  fake->SetInterruptActual(0);
   Interrupt();
-  fake_device()->WaitForInterruptParked(parked_before + 1);
+  fake->WaitForInterruptParked(parked_before + 1);
   EXPECT_TRUE(completed_inline.load());
   EXPECT_OK(device()->Shutdown());
   port4.WaitRemoved();
@@ -1124,6 +1300,184 @@ TEST_F(SmaysHarness, FailedInterruptRequestRemovesDevices) {
   // Completes the parked interrupt request with ZX_ERR_IO_REFUSED.
   fake_device()->Unplug();
   port4.WaitRemoved();
+}
+
+TEST_F(SmaysHarness, ServerClosingInterruptEndpointDisconnectsPorts) {
+  Port4Tracker port4(this);
+  port4.ConnectAndWaitUntilParked();
+
+  set_expected_cancel_all_count(0u);
+  fake_device()->CloseInterruptEndpoint();
+  port4.WaitRemoved();
+  EXPECT_OK(device()->Shutdown());
+  UnbindDevice();
+  EXPECT_EQ(port4.removed_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+TEST_F(SmaysHarness, ServerClosingInterruptEndpointWithErrorEpitaphDisconnectsPorts) {
+  Port4Tracker port4(this);
+  port4.ConnectAndWaitUntilParked();
+
+  set_expected_cancel_all_count(0u);
+  fake_device()->CloseInterruptEndpoint(ZX_ERR_IO);
+  port4.WaitRemoved();
+  EXPECT_OK(device()->Shutdown());
+  UnbindDevice();
+  EXPECT_EQ(port4.removed_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+void ExpectCustomInterruptCompletionRemovesDevices(
+    SmaysHarness* harness,
+    fit::function<std::vector<fendpoint::Completion>(frequest::Request)> build) {
+  Port4Tracker port4(harness);
+  port4.ConnectAndWaitUntilParked();
+  const uint32_t queue_before = harness->fake_device()->interrupt_queue_count();
+
+  std::optional<frequest::Request> req = harness->fake_device()->TakePendingInterruptRequest();
+  ASSERT_TRUE(req.has_value());
+  harness->fake_device()->SendInterruptCompletions(build(std::move(*req)));
+
+  port4.WaitRemoved();
+  harness->UnbindDevice();
+  EXPECT_EQ(harness->fake_device()->interrupt_requests_in_flight(), 0);
+  EXPECT_EQ(harness->fake_device()->interrupt_queue_count(), queue_before);
+  EXPECT_EQ(port4.removed_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+TEST_F(SmaysHarness, InterruptCompletionNotPresentRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(std::move(fendpoint::Completion()
+                                  .request(std::move(req))
+                                  .status(ZX_ERR_IO_NOT_PRESENT)
+                                  .transfer_size(0)));
+    return batch;
+  });
+}
+
+TEST_F(SmaysHarness, InterruptCompletionCanceledRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(std::move(
+        fendpoint::Completion().request(std::move(req)).status(ZX_ERR_CANCELED).transfer_size(0)));
+    return batch;
+  });
+}
+
+TEST_F(SmaysHarness, EmptyInterruptCompletionBatchKeepsRequestInFlight) {
+  Port4Tracker port4(this);
+  const uint32_t parked_before = fake_device()->WaitForInterruptParked();
+  const uint32_t queue_before = fake_device()->interrupt_queue_count();
+
+  fake_device()->SendInterruptCompletions({});
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 1);
+  EXPECT_EQ(fake_device()->interrupt_queue_count(), queue_before);
+  EXPECT_EQ(fake_device()->interrupt_park_count(), parked_before);
+
+  // Complete the parked request with 0 bytes to verify the driver consumed the preceding empty
+  // batch without queueing an extra request, and re-queued exactly once.
+  fake_device()->SetInterruptActual(0);
+  Interrupt();
+  fake_device()->WaitForInterruptParked(parked_before + 1);
+  EXPECT_EQ(fake_device()->interrupt_queue_count(), queue_before + 1);
+
+  fake_device()->SetInterruptActual(1);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+  port4.WaitAdded();
+  EXPECT_OK(device()->Shutdown());
+  port4.WaitRemoved();
+  EXPECT_EQ(port4.added_count(), 1u);
+  EXPECT_EQ(port4.removed_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+TEST_F(SmaysHarness, MalformedInterruptCompletionMissingRequestRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request) {
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(std::move(fendpoint::Completion().status(ZX_OK).transfer_size(0)));
+    return batch;
+  });
+}
+
+TEST_F(SmaysHarness, MalformedInterruptCompletionUnknownVmoIdRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    req.data()->at(0).vmo_id(req.data()->at(0).vmo_id().value() + 1);
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(
+        std::move(fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(1)));
+    return batch;
+  });
+}
+
+TEST_F(SmaysHarness, MalformedInterruptCompletionMissingStatusRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(std::move(fendpoint::Completion().request(std::move(req)).transfer_size(1)));
+    return batch;
+  });
+}
+
+TEST_F(SmaysHarness, MalformedInterruptCompletionMissingTransferSizeRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(std::move(fendpoint::Completion().request(std::move(req)).status(ZX_OK)));
+    return batch;
+  });
+}
+
+TEST_F(SmaysHarness, MalformedInterruptCompletionDuplicateRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    frequest::Request duplicate = req;
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(
+        std::move(fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(0)));
+    batch.push_back(std::move(
+        fendpoint::Completion().request(std::move(duplicate)).status(ZX_OK).transfer_size(0)));
+    return batch;
+  });
+}
+
+// Once a malformed completion stops the interrupt loop, a subsequent valid completion batch
+// carrying the previously parked request must neither enumerate ports nor re-queue.
+TEST_F(SmaysHarness, MalformedInterruptCompletionLatchesAcrossBatches) {
+  Port4Tracker port4(this);
+  port4.ConnectAndWaitUntilParked();
+  const uint32_t queue_before = fake_device()->interrupt_queue_count();
+
+  std::optional<frequest::Request> held_req = fake_device()->TakePendingInterruptRequest();
+  ASSERT_TRUE(held_req.has_value());
+
+  std::vector<fendpoint::Completion> malformed;
+  malformed.push_back(std::move(fendpoint::Completion().status(ZX_OK).transfer_size(0)));
+  fake_device()->SendInterruptCompletions(std::move(malformed));
+  port4.WaitRemoved();
+
+  const uint32_t get_port_status_before = fake_device()->get_port_status_count();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  const uint64_t vmo_id = held_req->data()->at(0).vmo_id().value();
+  const std::array<uint8_t, 1> payload = {static_cast<uint8_t>(1u << 1)};
+  fake_device()->WriteInterruptVmo(vmo_id, 0, payload);
+  std::vector<fendpoint::Completion> follow_up;
+  follow_up.push_back(std::move(
+      fendpoint::Completion().request(std::move(*held_req)).status(ZX_OK).transfer_size(1)));
+  fake_device()->SendInterruptCompletions(std::move(follow_up));
+
+  SyncWithDriverDispatcher();
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+  EXPECT_EQ(fake_device()->interrupt_queue_count(), queue_before);
+  EXPECT_EQ(fake_device()->get_port_status_count(), get_port_status_before);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+  EXPECT_EQ(fake_device()->interrupt_queue_count(), queue_before);
+  EXPECT_EQ(fake_device()->get_port_status_count(), get_port_status_before);
+  EXPECT_EQ(port4.removed_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
 }
 
 TEST_F(SmaysHarness, GetPortStatusErrorRemovesDevicesAndLeavesNoInterruptRequestInFlight) {
@@ -1233,6 +1587,52 @@ TEST_F(WideInterruptHarness, MaxLengthInterruptDataIsAccepted) {
 // rejects them.
 TEST_F(WideInterruptHarness, OversizedInterruptDataRemovesDevices) {
   ExpectInvalidInterruptLengthRemovesDevice(this, 6);
+}
+
+TEST_F(WideInterruptHarness, NonZeroOffsetWithinBoundsIsAccepted) {
+  Port4Tracker port4(this);
+  fake_device()->WaitForInterruptParked();
+
+  ConnectDevice(3, USB_SPEED_HIGH);
+  std::optional<frequest::Request> req = fake_device()->TakePendingInterruptRequest();
+  ASSERT_TRUE(req.has_value());
+  const uint64_t vmo_id = req->data()->at(0).vmo_id().value();
+  // Leave offset 0 clear so port 4 enumerates only when reading at offset 1.
+  const std::array<uint8_t, 2> payload = {0x00, static_cast<uint8_t>(1u << 4)};
+  fake_device()->WriteInterruptVmo(vmo_id, 0, payload);
+  // Also mark defer_completion so re-queue validation confirms PrepareInterruptRequest() clears it.
+  req->defer_completion(true);
+  req->data()->at(0).offset(1);
+  std::vector<fendpoint::Completion> batch;
+  batch.push_back(
+      std::move(fendpoint::Completion().request(std::move(*req)).status(ZX_OK).transfer_size(1)));
+  fake_device()->SendInterruptCompletions(std::move(batch));
+
+  port4.WaitAdded();
+  EXPECT_OK(device()->Shutdown());
+  port4.WaitRemoved();
+}
+
+TEST_F(WideInterruptHarness, NonZeroOffsetOverflowRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    // offset 6 + transfer_size 4 exceeds the 8-byte endpoint buffer.
+    req.data()->at(0).offset(6);
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(
+        std::move(fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(4)));
+    return batch;
+  });
+}
+
+TEST_F(WideInterruptHarness, NonZeroOffsetAtEndOfBufferRemovesDevices) {
+  ExpectCustomInterruptCompletionRemovesDevices(this, [](frequest::Request req) {
+    // offset 8 lands at the end of the 8-byte endpoint buffer, so GetMappedRegion() rejects it.
+    req.data()->at(0).offset(8);
+    std::vector<fendpoint::Completion> batch;
+    batch.push_back(
+        std::move(fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(0)));
+    return batch;
+  });
 }
 
 // This hub's interrupt request holds 1 byte, so 2 bytes cannot be copied.

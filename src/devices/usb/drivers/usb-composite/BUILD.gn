@@ -90,6 +90,7 @@ fuchsia_driver_component("usb-composite") {
     "//src/connectivity/*",
     "//src/developer/*",
     "//src/devices/*",
+    "//src/media/*",
     "//src/starnix/*",
     "//src/ui/*",
     "//vendor/google/*",

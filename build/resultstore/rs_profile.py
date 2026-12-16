@@ -104,14 +104,7 @@ _PROFILES_DIR = Path("build/resultstore/profiles")
 # Path relative to fuchsia directory for the active sticky ResultStore profile JSON config.
 _CONFIG_PATH = Path(".fx/config/rs_profile.json")
 
-_JSONPrimitive = str | int | float | bool | None
-JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
-JSONObject = dict[str, JSONValue]
-
-
-def _optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
-    value = environ.get(key)
-    return value if value else None
+type JSONObject = service_profile.JSONObject
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,7 +115,7 @@ class RsProfile:
     cas_instance: str
     results_url: str
     profile_name: str
-    auth_type: str = "google"
+    auth_type: str = service_profile.ProfileAuthType.GOOGLE
     rs_service: str = DEFAULT_RS_SERVICE
     cas_service: str = DEFAULT_CAS_SERVICE
     bes_backend: str = DEFAULT_BES_BACKEND
@@ -177,7 +170,7 @@ class RsProfile:
             rs_endpoint.no_security
             or cas_endpoint.no_security
             or bes_endpoint.no_security
-        ) and self.auth_type == "google":
+        ) and self.uses_google_auth:
             raise ValueError(
                 "Plaintext 'grpc://' ResultStore/BES endpoints cannot be used "
                 "when auth_type is 'google'; use 'grpcs://' or set auth_type "
@@ -234,13 +227,19 @@ class RsProfile:
         )
 
     @property
+    def uses_google_auth(self) -> bool:
+        """Returns True if this profile authenticates with Google Cloud."""
+        return self.auth_type == service_profile.ProfileAuthType.GOOGLE
+
+    @property
+    def auth_disabled(self) -> bool:
+        """Returns True if this profile explicitly disables authentication."""
+        return self.auth_type == service_profile.ProfileAuthType.NONE
+
+    @property
     def rs_project(self) -> str:
         """Extracts the project ID from rs_instance, or empty string if not found."""
-        if self.rs_instance.startswith("projects/"):
-            parts = self.rs_instance.split("/")
-            if len(parts) >= 2:
-                return parts[1]
-        return ""
+        return service_profile.extract_gcp_project_id(self.rs_instance)
 
     @property
     def quota_project(self) -> str:
@@ -283,7 +282,9 @@ class RsProfile:
         try:
             return serialization.instance_from_dict(cls, data)
         except (KeyError, TypeError) as e:
-            raise ValueError(f"Validation failed when parsing RsProfile: {e}.")
+            raise ValueError(
+                f"Validation failed when parsing RsProfile: {e}."
+            ) from e
 
     @classmethod
     def from_env_dict(cls, environ: Mapping[str, str]) -> "RsProfile":
@@ -303,18 +304,22 @@ class RsProfile:
         rs_instance = environ[_ENV_RS_INSTANCE]
         cas_instance = environ[_ENV_CAS_INSTANCE]
         results_url = environ[_ENV_RESULTS_URL]
-        auth_type = environ.get(_ENV_AUTH_TYPE, "google")
+        auth_type = environ.get(
+            _ENV_AUTH_TYPE, service_profile.ProfileAuthType.GOOGLE
+        )
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         rs_service = environ.get(_ENV_RS_SERVICE_URI, DEFAULT_RS_SERVICE)
         cas_service = environ.get(_ENV_CAS_SERVICE_URI, DEFAULT_CAS_SERVICE)
         bes_backend = environ.get(_ENV_BES_BACKEND_URI, DEFAULT_BES_BACKEND)
-        rs_tls_server_name = _optional_nonempty(
+        rs_tls_server_name = service_profile.optional_nonempty(
             environ, _ENV_RS_TLS_SERVER_NAME
         )
-        cas_tls_server_name = _optional_nonempty(
+        cas_tls_server_name = service_profile.optional_nonempty(
             environ, _ENV_CAS_TLS_SERVER_NAME
         )
-        tls_ca_cert = _optional_nonempty(environ, _ENV_TLS_CA_CERT)
+        tls_ca_cert = service_profile.optional_nonempty(
+            environ, _ENV_TLS_CA_CERT
+        )
         google_auth_scopes = environ.get(
             _ENV_GOOGLE_AUTH_SCOPES, DEFAULT_GOOGLE_AUTH_SCOPES
         )
@@ -334,7 +339,7 @@ class RsProfile:
         )
 
 
-def _has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
+def has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
     """Returns True if `environ` carries serialized profile variables.
 
     Recognizes either any internal FX_BUILD_INTERNAL_RS_* variable or the
@@ -354,13 +359,13 @@ def load(
     name: str | None = None,
 ) -> RsProfile:
     """Loads the active ResultStore profile, prioritizing env variables over on-disk files."""
-    if _has_serialized_profile_env(environ) and name is None:
+    if has_serialized_profile_env(environ) and name is None:
         return RsProfile.from_env_dict(environ)
 
     try:
         return _MANAGER.load(fuchsia_dir, environ, name=name)
     except FileNotFoundError as e:
-        raise ValueError(f"Unknown ResultStore profile '{name}': {e}")
+        raise ValueError(f"Unknown ResultStore profile '{name}': {e}") from e
 
 
 def load_if_present(
@@ -372,7 +377,7 @@ def load_if_present(
     Still raises ValueError for malformed serialized environment variables,
     invalid profile JSON, or an unknown ENV_PROFILE_NAME override.
     """
-    if _has_serialized_profile_env(environ):
+    if has_serialized_profile_env(environ):
         return RsProfile.from_env_dict(environ)
 
     try:
@@ -436,4 +441,4 @@ main = _MANAGER.main
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:], dict(os.environ)))
+    sys.exit(main(sys.argv[1:], os.environ))

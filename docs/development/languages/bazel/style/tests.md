@@ -94,6 +94,14 @@ Don't define package or area `test_suite()` targets to get tests into
 rollup `test_suite()` does nothing. The `bazel_no_test_suite_rollups` `shac`
 check enforces this in `BUILD.bazel` files.
 
+The same goes for `stamp_group()`, `alias()`, and `filegroup()` targets named
+like `tests` or `foo_tests` that only wrap tests or other rollups. These
+often show up in `bazel2gn` packages only so that a parent `BUILD.gn` file can
+keep depending on `<package>:tests`. Delete the target and remove that
+dependency from the parent instead. The check doesn't flag a `tests` target
+that builds non-test targets, such as a library that's only built to check
+that it compiles.
+
 You can still define a `test_suite()` that groups tests for running by hand
 with `fx bazel test`, such as stress tests or benchmarks that are tagged
 `"manual"`. Tag the suite itself `"manual"` too, which tells readers that

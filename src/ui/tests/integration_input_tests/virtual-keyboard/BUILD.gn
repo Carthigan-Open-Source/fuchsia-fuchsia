@@ -28,7 +28,6 @@ cc_test_executable("virtual-keyboard-test-bin") {
     "//src/lib/json_parser",
     "//src/lib/testing/loop_fixture",
     "//src/lib/timekeeper",
-    "//src/ui/input/testing/fake_input_report_device",
     "//src/ui/testing/util:fidl_cpp_helpers",
     "//src/ui/testing/util:portable_ui_test",
     "//src/ui/testing/util:web_view_client",

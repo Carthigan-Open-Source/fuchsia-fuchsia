@@ -7,6 +7,7 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# LINT.IfChange(runtime_files)
 _FX_BUILTINS_SRCS = [
     "fx_builtins/__init__.py",
     "fx_builtins/common.py",
@@ -40,6 +41,7 @@ filegroup(
         "//tools/devshell:__subpackages__",
     ],
 )
+# LINT.ThenChange(//tools/devshell/tests/lib/fuchsia-mock.sh:fx_cli_runtime_files)
 
 fx_script_host_tool(
     name = "registry",
@@ -114,6 +116,7 @@ host_py_test(
         "metadata.py",
         "metrics.py",
         "registry.py",
+        "test_utils.py",
     ] + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",

@@ -53,8 +53,8 @@ class TestParseTestSelection(unittest.TestCase):
         self.assertEqual(parse_test_selection("0-31"), list(range(32)))
 
     def test_all_keyword(self) -> None:
-        self.assertEqual(parse_test_selection("all"), list(range(43)))
-        self.assertEqual(parse_test_selection("ALL"), list(range(43)))
+        self.assertEqual(parse_test_selection("all"), list(range(44)))
+        self.assertEqual(parse_test_selection("ALL"), list(range(44)))
 
     def test_none_keyword(self) -> None:
         self.assertEqual(parse_test_selection("none"), [])
@@ -73,8 +73,8 @@ class TestParseTestSelection(unittest.TestCase):
             "-5",
             "5-2",  # start > end
             "-1",
-            "43",  # out of range 0..42
-            "1,2,43",
+            "44",  # out of range 0..43
+            "1,2,44",
             "",
             "   ",
         ]
@@ -2055,7 +2055,7 @@ class TestIoctlBackendTestMode(unittest.TestCase):
 
 
 class TestInterruptEndpointSupport(unittest.TestCase):
-    """Tests interrupt endpoint discovery, routing, and userspace test cases 37-42."""
+    """Tests interrupt endpoint discovery, routing, and userspace test cases 37-43."""
 
     def test_usbdevfs_urb_layout_and_ioctls(self) -> None:
         if ctypes.sizeof(ctypes.c_void_p) == 8:
@@ -2162,8 +2162,8 @@ class TestInterruptEndpointSupport(unittest.TestCase):
             mode="both",
             quiet=True,
         )
-        results = runner.run([0, 1, 37, 38, 39, 40, 41, 42])
-        self.assertEqual(len(results), 9)
+        results = runner.run([0, 1, 37, 38, 39, 40, 41, 42, 43])
+        self.assertEqual(len(results), 10)
         self.assertEqual(
             config_log,
             [
@@ -2172,6 +2172,7 @@ class TestInterruptEndpointSupport(unittest.TestCase):
                 ("test", 1),
                 ("test", 41),
                 ("test", 42),
+                ("test", 43),
                 ("cfg", 2),
                 ("test", 0),
                 ("test", 37),
@@ -2267,7 +2268,7 @@ class TestInterruptEndpointSupport(unittest.TestCase):
             ),
         ):
             # A bulk-only configuration skips the interrupt tests...
-            for tid in (37, 38, 39, 40, 41, 42):
+            for tid in (37, 38, 39, 40, 41, 42, 43):
                 with self.subTest(tid=tid):
                     res = dev.run_test(tid, TestParams(iterations=1))
                     self.assertEqual(res.status, TestStatus.SKIP)
@@ -2909,8 +2910,247 @@ class TestInterruptEndpointSupport(unittest.TestCase):
             self.assertEqual(ctypes.addressof(urb), addr)
             self.assertEqual(ctypes.addressof(buf), urb.buffer)
 
+    def _run_interrupt_halt_toggle_sync_case(
+        self,
+        params: TestParams,
+        *,
+        fail_case: str | None = None,
+    ) -> tuple[TestResult, list[tuple[str, int]]]:
+        dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+        dev._fd = 123
+        dev.is_open = True
+        dev._intr_maxpacket = 512
+
+        halted: set[int] = set()
+        events: list[tuple[str, int]] = []
+        set_halt_calls = 0
+        clear_halt_calls = 0
+        bulk_calls = 0
+        mock_cdll = MagicMock()
+
+        def ioctl_side_effect(fd: int, request: int, arg_ptr: Any) -> int:
+            nonlocal set_halt_calls, clear_halt_calls, bulk_calls
+            if request in (
+                ioctl.USBDEVFS_CLAIMINTERFACE,
+                ioctl.USBDEVFS_RELEASEINTERFACE,
+                ioctl.USBDEVFS_IOCTL,
+            ):
+                return 0
+            if request == ioctl.USBDEVFS_CONTROL:
+                ctrl = arg_ptr._obj
+                if ctrl.bRequest == 0x03:  # SET_FEATURE(ENDPOINT_HALT)
+                    self.assertEqual(ctrl.bRequestType, 0x02)
+                    self.assertEqual(ctrl.wValue, 0x00)
+                    self.assertEqual(ctrl.wLength, 0)
+                    ep = int(ctrl.wIndex)
+                    self.assertIn(ep, (0x02, 0x82))
+                    set_halt_calls += 1
+                    events.append(("SET_HALT", ep))
+                    if (
+                        fail_case == "baseline_set_halt_error"
+                        and set_halt_calls == 1
+                    ):
+                        ctypes.set_errno(errno.EIO)
+                        return -1
+                    if fail_case == "set_feature_error" and set_halt_calls == 3:
+                        ctypes.set_errno(errno.EIO)
+                        return -1
+                    if (
+                        fail_case == "in_ep_set_feature_error"
+                        and set_halt_calls == 4
+                    ):
+                        ctypes.set_errno(errno.EIO)
+                        return -1
+                    halted.add(ep)
+                    return 0
+                if ctrl.bRequest == 0x00:  # GET_STATUS(ENDPOINT)
+                    self.assertEqual(ctrl.bRequestType, 0x82)
+                    self.assertEqual(ctrl.wValue, 0x00)
+                    self.assertEqual(ctrl.wLength, 2)
+                    ep = int(ctrl.wIndex)
+                    self.assertIn(ep, (0x02, 0x82))
+                    events.append(("GET_STATUS", ep))
+                    is_halted = ep in halted
+                    if is_halted and fail_case == "get_status_halted_error":
+                        ctypes.set_errno(errno.ETIMEDOUT)
+                        return -1
+                    if (
+                        not is_halted
+                        and fail_case == "get_status_cleared_error"
+                    ):
+                        ctypes.set_errno(errno.EPIPE)
+                        return -1
+                    if (
+                        not is_halted
+                        and fail_case == "get_status_cleared_short_read"
+                    ):
+                        ctypes.memmove(ctrl.data, b"\x00", 1)
+                        return 1
+                    if (
+                        is_halted
+                        and fail_case == "get_status_halted_reserved_bits"
+                    ):
+                        raw = b"\x03\x00"
+                    elif (
+                        not is_halted
+                        and fail_case == "get_status_cleared_reserved_bits"
+                    ):
+                        raw = b"\x00\x02"
+                    else:
+                        raw = b"\x01\x00" if is_halted else b"\x00\x00"
+                    ctypes.memmove(ctrl.data, raw, 2)
+                    return 2
+            if request == ioctl.USBDEVFS_CLEAR_HALT:
+                ep = int(arg_ptr._obj.value)
+                clear_halt_calls += 1
+                events.append(("CLEAR_HALT", ep))
+                if (
+                    fail_case == "baseline_clear_halt_error"
+                    and clear_halt_calls == 1
+                ):
+                    ctypes.set_errno(errno.EIO)
+                    return -1
+                if fail_case == "clear_halt_error" and clear_halt_calls == 3:
+                    ctypes.set_errno(errno.EIO)
+                    return -1
+                halted.discard(ep)
+                return 0
+            if request == ioctl.USBDEVFS_BULK:
+                bulk_calls += 1
+                xfer = arg_ptr._obj
+                ep = int(xfer.ep)
+                events.append(("BULK", ep))
+                if bulk_calls == 1 and fail_case == "pre_halt_errno":
+                    ctypes.set_errno(errno.ETIMEDOUT)
+                    return -1
+                if bulk_calls == 1 and fail_case == "pre_halt_short":
+                    return 256
+                if ep in halted:
+                    if fail_case == "halted_transfer_unexpected_success":
+                        return int(xfer.len)
+                    ctypes.set_errno(
+                        errno.EIO
+                        if fail_case == "halted_transfer_wrong_errno"
+                        else errno.EPIPE
+                    )
+                    return -1
+                if bulk_calls >= 3 and fail_case == "recovery_errno":
+                    ctypes.set_errno(errno.EIO)
+                    return -1
+                if bulk_calls >= 3 and fail_case == "recovery_short":
+                    return 256
+                return int(xfer.len)
+            return -1
+
+        mock_cdll.ioctl.side_effect = ioctl_side_effect
+        with (
+            patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+            patch.object(dev, "get_configuration", return_value=1),
+            patch.object(dev, "_find_endpoints", return_value=(0x02, 0x82, 0)),
+        ):
+            res = dev.run_test(43, params)
+        return res, events
+
+    def test_run_interrupt_halt_toggle_sync(self) -> None:
+        res, events = self._run_interrupt_halt_toggle_sync_case(
+            TestParams(iterations=2)
+        )
+        self.assertEqual(res.status, TestStatus.PASS, res.error_message)
+        self.assertEqual(res.iterations_completed, 2)
+        self.assertEqual(res.bytes_transferred, 2 * 2 * 3 * 512)
+
+        def ep_cycle(ep: int) -> list[tuple[str, int]]:
+            return [
+                ("BULK", ep),
+                ("SET_HALT", ep),
+                ("GET_STATUS", ep),
+                ("BULK", ep),
+                ("CLEAR_HALT", ep),
+                ("GET_STATUS", ep),
+                ("BULK", ep),
+                ("BULK", ep),
+            ]
+
+        self.assertEqual(
+            events,
+            [
+                ("SET_HALT", 0x02),
+                ("CLEAR_HALT", 0x02),
+                ("SET_HALT", 0x82),
+                ("CLEAR_HALT", 0x82),
+                *ep_cycle(0x02),
+                *ep_cycle(0x82),
+                *ep_cycle(0x02),
+                *ep_cycle(0x82),
+            ],
+        )
+
+    def test_run_interrupt_halt_toggle_sync_failure_paths(self) -> None:
+        cases: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("baseline_set_halt_error", ("during baseline reset",)),
+            (
+                "baseline_clear_halt_error",
+                ("USBDEVFS_CLEAR_HALT failed during baseline reset",),
+            ),
+            (
+                "pre_halt_errno",
+                ("pre-halt transfer failed", os.strerror(errno.ETIMEDOUT)),
+            ),
+            ("pre_halt_short", ("pre-halt transfer short",)),
+            (
+                "set_feature_error",
+                (
+                    "Interrupt OUT SET_FEATURE(ENDPOINT_HALT)",
+                    os.strerror(errno.EIO),
+                ),
+            ),
+            ("get_status_halted_error", (os.strerror(errno.ETIMEDOUT),)),
+            (
+                "get_status_halted_reserved_bits",
+                ("status=0x0003", "expected=0x0001"),
+            ),
+            (
+                "halted_transfer_wrong_errno",
+                ("expected EPIPE", os.strerror(errno.EIO)),
+            ),
+            ("halted_transfer_unexpected_success", ("expected EPIPE",)),
+            ("clear_halt_error", ("USBDEVFS_CLEAR_HALT failed",)),
+            ("get_status_cleared_error", (os.strerror(errno.EPIPE),)),
+            (
+                "get_status_cleared_short_read",
+                ("unexpected length", "raw='00'", "expected=0x0000"),
+            ),
+            (
+                "get_status_cleared_reserved_bits",
+                ("status=0x0200", "expected=0x0000"),
+            ),
+            (
+                "recovery_errno",
+                ("post-halt recovery packet", os.strerror(errno.EIO)),
+            ),
+            ("recovery_short", ("post-halt recovery packet",)),
+            (
+                "in_ep_set_feature_error",
+                (
+                    "Interrupt IN SET_FEATURE(ENDPOINT_HALT) failed at iteration 0",
+                ),
+            ),
+        )
+        for case_name, expected_substrs in cases:
+            with self.subTest(case=case_name):
+                res, _events = self._run_interrupt_halt_toggle_sync_case(
+                    TestParams(iterations=2), fail_case=case_name
+                )
+                self.assertEqual(res.status, TestStatus.FAIL)
+                self.assertEqual(res.iterations_completed, 0)
+                assert res.error_message is not None
+                for substr in expected_substrs:
+                    self.assertIn(substr, res.error_message)
+                if case_name == "get_status_cleared_short_read":
+                    self.assertNotIn("ff", res.error_message.lower())
+
     def test_clear_halt_runs_before_interface_release_on_failure(self) -> None:
-        for tid in (32, 37, 41, 42):
+        for tid in (32, 37, 41, 42, 43):
             with self.subTest(tid=tid):
                 dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
                 dev._fd = 123

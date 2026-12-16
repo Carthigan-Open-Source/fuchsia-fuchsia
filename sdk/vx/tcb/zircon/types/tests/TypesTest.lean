@@ -18,9 +18,9 @@ open Sdk.Vx.Tcb.Zircon.Types
 
 theorem schema_syscall_table_invariants :
     libraryName = "zx" ∧
-    syscallCount = 49 ∧
-    syscallAbis.length = 49 ∧
-    syscallNames.length = 49 ∧
+    syscallCount = 51 ∧
+    syscallAbis.length = 51 ∧
+    syscallNames.length = 51 ∧
     structAbis.any (fun s =>
       s.rustName = "ZxHandleInfo" ∧ s.size = 16 ∧ s.alignment = 4 ∧
       s.fields.length = 4 ∧ s.fields.all (fun f => f.size = 4)) = true ∧

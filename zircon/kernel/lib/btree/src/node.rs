@@ -146,8 +146,18 @@ impl<
     pub const TARGET_MIN_VALUES: u32 = Self::MAX_VALUES / 2;
     /// Calculates our maximum count given a size in bytes.
     pub const fn max_count_from_size(bytes: usize) -> u32 {
-        ((bytes - Self::HEADER_SIZE) / size_of::<Item<K, V>>()) as u32
+        (bytes as u32 - Self::HEADER_SIZE as u32) / size_of::<Item<K, V>>() as u32
     }
+    /// Whether `max_count()` can compute `(base << size_class) - hdr` directly in `u32` instead of
+    /// shifting `SMALLEST_ONE_ITEM_NODE` in `usize`, subtracting `HEADER_SIZE`, and dividing.
+    const FAST_MAX_COUNT: bool = {
+        let item = size_of::<Item<K, V>>();
+        Self::NUM_SIZE_CLASSES <= u32::BITS as usize
+            && Self::SMALLEST_ONE_ITEM_NODE.is_multiple_of(item)
+            && Self::HEADER_SIZE.is_multiple_of(item)
+            && (Self::SMALLEST_ONE_ITEM_NODE / item)
+                <= (u32::MAX as usize) >> (Self::NUM_SIZE_CLASSES - 1)
+    };
     /// The size class of a node of `bytes` bytes: 0 for `SMALLEST_ONE_ITEM_NODE`.
     ///
     /// Because node sizes are powers of two at least `SMALLEST_ONE_ITEM_NODE`, dividing and
@@ -165,6 +175,7 @@ impl<
         // The byte offsets must fit `isize`, and `MAX_VALUES` must stay strictly below `u32::MAX`
         // (reserved as `Position`'s before-begin sentinel).
         assert!(NODE_SIZE <= isize::MAX as usize);
+        assert!(NODE_SIZE <= u32::MAX as usize);
         assert!((NODE_SIZE - Self::HEADER_SIZE) / size_of::<Item<K, V>>() < u32::MAX as usize);
         // Ensure that the largest node can hold a 'decent' number of items. This ensures that a
         // tree is not accidentally built that will easily overflow the 8 depth limit.
@@ -189,6 +200,19 @@ impl<
                 && (1usize << NEXT_DATA_BITS) <= Self::SMALLEST_ONE_ITEM_NODE,
             "NEXT_DATA_BITS exceeds the smallest node's alignment"
         );
+        if Self::FAST_MAX_COUNT {
+            let item = size_of::<Item<K, V>>();
+            let base = (Self::SMALLEST_ONE_ITEM_NODE / item) as u32;
+            let hdr = (Self::HEADER_SIZE / item) as u32;
+            let mut c = 0;
+            while c < Self::NUM_SIZE_CLASSES {
+                assert!(
+                    (base << c) - hdr
+                        == Self::max_count_from_size(Self::SMALLEST_ONE_ITEM_NODE << c)
+                );
+                c += 1;
+            }
+        }
     }
 
     /// Initializes a node in `block` that holds `items` in strictly ascending key order (checked
@@ -272,12 +296,15 @@ impl<
     }
 
     /// # Safety
-    /// The handle must reference a live initialized header. No header field may be concurrently
-    /// mutated. This contract also applies to the scalar accessors below.
+    /// The handle must reference a live initialized header whose `next` field (packing `count`) is
+    /// not concurrently mutated (`aug_state` is not read). For the scalar accessors below, the
+    /// `prev` and `next` link/count fields they read must not be concurrently mutated (`aug_state`
+    /// is not read).
     #[inline]
     pub unsafe fn count(self) -> u32 {
-        // SAFETY: The caller guarantees the header is live and not concurrently mutated; only the
-        // initialized `next` field is read without borrowing the whole header or items.
+        // SAFETY: The caller guarantees the header is live and its initialized `next` field is
+        // not concurrently mutated; only `next` is read without borrowing the whole header or
+        // items.
         unsafe {
             let next = &raw const (*self.ptr.as_ptr()).next;
             (*next).data() as u32
@@ -320,9 +347,17 @@ impl<
     /// The header is live and readable.
     #[inline]
     pub unsafe fn max_count(self) -> u32 {
-        // SAFETY: `size_bytes` reads only the header's `prev` field, which the caller guarantees
+        // SAFETY: `size_class` reads only the header's `prev` field, which the caller guarantees
         // is live and readable.
-        unsafe { Self::max_count_from_size(self.size_bytes()) }
+        unsafe {
+            if Self::FAST_MAX_COUNT {
+                let base = (Self::SMALLEST_ONE_ITEM_NODE / size_of::<Item<K, V>>()) as u32;
+                let hdr = (Self::HEADER_SIZE / size_of::<Item<K, V>>()) as u32;
+                (base << self.size_class()) - hdr
+            } else {
+                Self::max_count_from_size(Self::SMALLEST_ONE_ITEM_NODE << self.size_class())
+            }
+        }
     }
     /// # Safety
     /// The header is live and readable.
@@ -341,11 +376,12 @@ impl<
         unsafe { self.count() == 0 }
     }
     /// # Safety
-    /// The header is live and readable.
+    /// The header is live and its `next` field (packing `count`) is readable (not concurrently
+    /// mutated; `aug_state` is not read).
     #[inline]
     pub unsafe fn valid_index(self, index: u32) -> bool {
         // SAFETY: `count` reads only the header's `next` field, which the caller guarantees is
-        // live and readable.
+        // live and not concurrently mutated.
         unsafe { index < self.count() }
     }
     /// # Safety
@@ -435,11 +471,14 @@ impl<
     /// # Safety
     /// `index` is below `count()`. For all of `'a`, the node stays live (its block is not
     /// deallocated) and the item at `index` is not written or mutably borrowed through any path
-    /// (see `items`).
+    /// (see `items`). When `VALIDATE` is true, the node's `next` link/count field must not be
+    /// concurrently mutated during the call (read via `valid_index`).
     #[inline]
     pub unsafe fn get<'a>(self, index: u32) -> &'a Item<K, V> {
-        // SAFETY: The caller guarantees `index < count()`, the slot is initialized, and the node
-        // stays live with no writes or mutable borrows of the item at `index` for all of `'a`.
+        // SAFETY: The caller guarantees `index < count()`, the slot is initialized, the node stays
+        // live with no writes or mutable borrows of the item at `index` for all of `'a`, and
+        // (when `VALIDATE` is true) its `next` link/count field is not concurrently mutated during
+        // the call.
         unsafe {
             btree_check!(VALIDATE, self.valid_index(index));
             &*self.items_ptr().add(index as usize)
@@ -447,14 +486,57 @@ impl<
     }
     /// # Safety
     /// The node is live and the key at `index` (below `count()`) is readable. Values in this node,
-    /// including the one at `index`, may be mutably borrowed: only the key is read.
+    /// including the one at `index`, may be mutably borrowed: only the key is read. When
+    /// `VALIDATE` is true, the node's `next` link/count field must not be concurrently mutated
+    /// during the call (read via `valid_index`).
     #[inline]
     pub unsafe fn key(self, index: u32) -> K {
-        // SAFETY: The caller guarantees the node is live and the key at `index < count()` is
-        // initialized and readable; projecting only `.key` avoids aliasing any live `&mut V`.
+        // SAFETY: The caller guarantees the node is live, the key at `index < count()` is
+        // initialized and readable, and (when `VALIDATE` is true) its `next` link/count field is
+        // not concurrently mutated during the call; projecting only `.key` avoids aliasing any
+        // live `&mut V`.
         unsafe {
             btree_check!(VALIDATE, self.valid_index(index));
             ptr::read(&raw const (*self.items_ptr().add(index as usize)).key)
+        }
+    }
+    /// Projects a read-only non-null pointer to the value at `index` without forming a reference.
+    ///
+    /// # Safety
+    /// This is a leaf and `index` is below `count()`. The node is live, and when `VALIDATE` is
+    /// true, its `prev` and `next` link/count fields must not be concurrently mutated during the
+    /// call (read via `is_leaf` and `valid_index`). Values in this node, including the one at
+    /// `index`, may be mutably borrowed or concurrently written: no reference to the value is
+    /// formed.
+    ///
+    /// # Safety-usable invariant
+    /// Returns a non-null pointer aligned to `V` pointing to the `V` in slot `index` of `self`
+    /// (initialized unless moved out via `take_value`). Because no reference is formed, the
+    /// pointer keeps the node allocation's raw provenance and survives finished in-place writes
+    /// and mutable borrows of that `V`: as long as the node stays live and the item stays at
+    /// `index` (no structural mutation or move-out), any shared read through it (for example via
+    /// `NonNull::as_ref`) is valid whenever no write or mutable borrow of that `V` overlaps the
+    /// read. It does not grant write permission (use `value_mut` for mutation).
+    #[inline]
+    pub unsafe fn value_ptr(self, index: u32) -> NonNull<V> {
+        // SAFETY: The caller guarantees a live leaf, `index < count()`, and (when `VALIDATE` is
+        // true) no concurrent mutation of the header's `prev` or `next` link/count fields,
+        // discharging `is_leaf`, `valid_index`, and `items_ptr`. Since `index < count() <=
+        // max_count()`, `items_ptr().add(index as usize)` stays in bounds of the live node block.
+        // Because the block is aligned to its power-of-two size (`>= SMALLEST_ONE_ITEM_NODE >=
+        // align_of::<Item<K, V>>()`), `HEADER_SIZE` is a positive multiple of
+        // `align_of::<Item<K, V>>()`, `Item` and `Slot` are `#[repr(C)]`, and `ManuallyDrop<V>` is
+        // `#[repr(transparent)]`, the projected pointer is aligned to `V` and non-null (it lies
+        // inside a live allocation starting at the non-null `Node` header with `HEADER_SIZE > 0`,
+        // including when `V` is a ZST). Projecting via `&raw const` forms no reference to the slot
+        // or `V`.
+        unsafe {
+            btree_check!(VALIDATE, self.is_leaf() && self.valid_index(index));
+            NonNull::new_unchecked(
+                (&raw const (*self.items_ptr().add(index as usize)).slot.value)
+                    .cast::<V>()
+                    .cast_mut(),
+            )
         }
     }
     /// # Safety
@@ -527,19 +609,36 @@ impl<
         }
     }
     /// Returns the index of the upper bound of `key`, or `count()` if `key` is beyond this node.
-    /// Due to how intermediate nodes are represented there is no equivalent lower_bound operation
-    /// as it does not have a symmetric implementation for both intermediate and leaf nodes.
+    /// Due to how intermediate nodes are represented there is no lower_bound operation on
+    /// intermediate nodes as it does not have a symmetric implementation for both intermediate and
+    /// leaf nodes; [`lower_bound`](Self::lower_bound) is leaf-only.
     ///
     /// # Safety
     /// This is a live node whose keys in `0..count()` are readable. Its values may be mutably
     /// borrowed: only keys are read.
     #[inline]
-    pub unsafe fn upper_bound(self, key: &K) -> u32 {
+    pub unsafe fn upper_bound(self, key: K) -> u32 {
         // SAFETY: `key(i)` is called only with `i < count()` and reads just that slot's key field,
         // which the caller guarantees is readable. No reference to an item or value is formed.
         unsafe {
             let count = self.count();
-            (0..count).find(|&i| *key < self.key(i)).unwrap_or(count)
+            (0..count).find(|&i| key < self.key(i)).unwrap_or(count)
+        }
+    }
+    /// Returns the index of the first item of this leaf whose key is not below `key`, or
+    /// `count()` if there is none.
+    ///
+    /// # Safety
+    /// This is a live leaf whose keys in `0..count()` are readable. Its values may be mutably
+    /// borrowed: only keys are read.
+    #[inline]
+    pub unsafe fn lower_bound(self, key: K) -> u32 {
+        // SAFETY: `key(i)` is called only with `i < count()` and reads just that slot's key field,
+        // which the caller guarantees is readable. No reference to an item or value is formed.
+        unsafe {
+            btree_check!(VALIDATE, self.is_leaf());
+            let count = self.count();
+            (0..count).find(|&i| !(self.key(i) < key)).unwrap_or(count)
         }
     }
     /// The child of this intermediate node whose subtree covers `key`: the upper bound minus one.
@@ -548,19 +647,29 @@ impl<
     /// index whatever `Ord` does, and a key below a wrong `Key::MIN` descends into child 0.
     ///
     /// # Safety
-    /// This is a live intermediate node with at least one child (`count() >= 1`; every valid
-    /// intermediate node has at least two) whose keys in `0..count()` are readable.
-    #[inline]
-    pub unsafe fn child_index(self, key: &K) -> u32 {
+    /// This is a live intermediate node with at least two children (`count() >= 2`, which every
+    /// valid intermediate node has, and which is checked only with `VALIDATE`) whose keys in
+    /// `0..count()` are readable.
+    #[inline(always)]
+    pub unsafe fn child_index(self, key: K) -> u32 {
         // SAFETY: `key(i)` is called only with `1 <= i < count()` and reads just that slot's key
         // field, which the caller guarantees is readable. No reference to an item or value is
         // formed.
         unsafe {
             let count = self.count();
             btree_check!(VALIDATE, !self.is_leaf() && count >= 2);
+            // SAFETY: The caller guarantees `count >= 2`. Telling the optimizer lets the loop below
+            // start without a `count >= 2` test at every level of a search.
+            core::hint::assert_unchecked(count >= 2);
             // The first slot whose key is above `key` is one past the covering child; with none,
-            // it is the last child.
-            (1..count).find(|&i| *key < self.key(i)).unwrap_or(count).wrapping_sub(1)
+            // it is the last child. The loop starts at 1 and `i` never decreases, so `i - 1` cannot
+            // underflow. With `count >= 2` known, the first iteration needs no `count >= 2` test,
+            // which an iterator over `1..count` would repeat at every level.
+            let mut i = 1;
+            while i < count && !(key < self.key(i)) {
+                i += 1;
+            }
+            i - 1
         }
     }
     /// Inserts an item at the specified index, which must either be a valid_index, or at the end
@@ -596,8 +705,10 @@ impl<
     #[inline]
     pub unsafe fn erase(self, index: u32, amount: u32) {
         // SAFETY: The caller guarantees exclusive access and a nonzero in-bounds range whose items
-        // have already been destroyed or moved out; shifting the suffix down and reducing the count
-        // leaves `0..count - amount` initialized.
+        // have already been destroyed or moved out. `move_down` shifts the suffix
+        // `index + amount..count` down to `index`: `index < index + amount` as `amount > 0`, the
+        // source ends at `count()`, so it is initialized and in bounds, and the slots it overwrites
+        // are the erased ones. Reducing the count then leaves `0..count - amount` initialized.
         unsafe {
             let count = self.count();
             btree_check!(VALIDATE, amount > 0 && index <= count && amount <= count - index);
@@ -646,8 +757,8 @@ impl<
     ///
     /// # Safety
     /// Both nodes are live, distinct, exclusively accessible, and of the same kind. `amount` is at
-    /// most `self.count()` and at most the free slots in `left` (`left.max_count() - left.count()`);
-    /// both are checked only with `VALIDATE`.
+    /// most `self.count()` and at most the free slots in `left`
+    /// (`left.max_count() - left.count()`); both are checked only with `VALIDATE`.
     #[inline]
     pub unsafe fn rotate_left(self, left: Self, amount: u32) {
         // SAFETY: The caller guarantees live, distinct, exclusive nodes of the same kind with
@@ -702,6 +813,25 @@ impl<
             self.set_count(count - amount);
         }
     }
+    /// As `rotate_right`, for an empty `right`: the suffix is copied straight in, with no shift of
+    /// `right`'s existing items (there are none), so no zero-length move is emitted.
+    ///
+    /// # Safety
+    /// As for `rotate_right`, and `right.count() == 0`.
+    #[inline]
+    pub unsafe fn move_suffix_to_empty(self, right: Self, amount: u32) {
+        // SAFETY: The caller guarantees live, distinct, exclusive nodes of the same kind,
+        // `amount <= self.count()`, `right` empty with at least `amount` slots; the suffix is
+        // copied into `right` before either count is set.
+        unsafe {
+            btree_check!(VALIDATE, self != right);
+            btree_check!(VALIDATE, amount <= self.count() && right.count() == 0);
+            let count = self.count();
+            right.copy(0, self, count - amount, amount);
+            right.set_count(amount);
+            self.set_count(count - amount);
+        }
+    }
     /// Mask selecting the size class stored in the `prev` link.
     const SIZE_CLASS_MASK: usize = (1 << Self::SIZE_CLASS_BITS) - 1;
     /// Mask selecting the `is_leaf` flag stored in the `prev` link.
@@ -741,11 +871,14 @@ impl<
         unsafe {
             let count = self.count();
             btree_check!(VALIDATE, index <= count && amount <= self.max_count() - count);
-            ptr::copy(
-                self.items_ptr().add(index as usize),
-                self.items_ptr().add((index + amount) as usize),
-                (count - index) as usize,
-            );
+            // An empty range (an append at the count) is not copied.
+            if index < count {
+                ptr::copy(
+                    self.items_ptr().add(index as usize),
+                    self.items_ptr().add((index + amount) as usize),
+                    (count - index) as usize,
+                );
+            }
             self.set_count(count + amount);
         }
     }
@@ -754,8 +887,9 @@ impl<
     /// items.
     ///
     /// # Safety
-    /// Node is exclusive, the source range is initialized, and ownership of overwritten slots has
-    /// been transferred out.
+    /// Node is exclusive, `dst < src`, the source range `src..src + amount` is initialized and
+    /// `src + amount <= count()` (so `dst..dst + amount` is within the initialized items too), and
+    /// ownership of overwritten slots has been transferred out.
     #[inline]
     unsafe fn move_down(self, dst: u32, src: u32, amount: u32) {
         // SAFETY: The caller guarantees exclusive access, `dst < src`, an initialized source range
@@ -766,11 +900,14 @@ impl<
                 VALIDATE,
                 dst < src && src <= self.count() && amount <= self.count() - src
             );
-            ptr::copy(
-                self.items_ptr().add(src as usize),
-                self.items_ptr().add(dst as usize),
-                amount as usize,
-            );
+            // An empty range (erasing a suffix) is not copied.
+            if amount > 0 {
+                ptr::copy(
+                    self.items_ptr().add(src as usize),
+                    self.items_ptr().add(dst as usize),
+                    amount as usize,
+                );
+            }
         }
     }
     /// # Safety
@@ -818,27 +955,44 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
     /// sentinel. A position without a node is left unchanged.
     ///
     /// # Safety
-    /// The position's node, if any, is live with a readable header.
+    /// The position's node, if any, is live and its `next` link/count field is readable (not
+    /// concurrently mutated; `aug_state` is not read).
     #[inline]
     pub unsafe fn wrap_to_next(&mut self) {
-        // SAFETY: `wrap_in` reads only the header of `node`, which the caller guarantees is live
-        // and readable.
+        // SAFETY: `wrap_in` reads only `node`'s `next` link/count field, which the caller
+        // guarantees is live and not concurrently mutated.
         unsafe {
             if let Some(node) = self.node {
                 self.wrap_in(node);
             }
         }
     }
+    /// Returns whether this position is at either sentinel: the past-end sentinel (`MAX_VALUES`)
+    /// or the before-begin sentinel (`u32::MAX`).
+    ///
+    /// # Safety-usable invariant
+    /// Returns `true` iff `self.index >= NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES` (covering
+    /// both `MAX_VALUES` and `u32::MAX`), and returns `false` only when
+    /// `self.index < NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES`.
     #[inline]
     pub fn end_sentinel(self) -> bool {
         self.index >= NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES
     }
     /// # Safety
-    /// As for `wrap_to_next`: the position's node, if any, is live with a readable header.
+    /// As for `wrap_to_next`: the position's node, if any, is live and its `next` link/count field
+    /// is readable (not concurrently mutated; `aug_state` is not read).
+    ///
+    /// # Safety-usable invariant
+    /// Leaves `self.node == None` unchanged. Otherwise, with
+    /// `next_idx = self.index.wrapping_add(1)`: if `next_idx < node.count()`, sets
+    /// `self.index = next_idx` on `node`; otherwise advances to
+    /// `Position { node: Some(next), index: 0 }` when `node.next()` is `Some(next)`, or sets
+    /// `self.index = NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES` on `node` when `node.next()` is
+    /// `None`.
     #[inline]
     pub unsafe fn move_next(&mut self) {
         // SAFETY: `node` is `self.node` and the caller guarantees it is live with a readable
-        // header, which `move_next_in` requires.
+        // `next` link/count field, which `move_next_in` requires.
         unsafe {
             if let Some(node) = self.node {
                 self.move_next_in(node);
@@ -853,7 +1007,7 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
     #[inline]
     pub unsafe fn move_next_in(&mut self, node: NodeRef<K, V, S, N, C, PB, NB>) {
         // SAFETY: `node` is this position's node and the caller guarantees it is live with a
-        // readable header, which `wrap_in` requires.
+        // readable `next` link/count field, which `wrap_in` requires.
         unsafe {
             // If this was the before-begin sentinel (`u32::MAX`), adding 1 wraps around to 0,
             // landing on the first item of the leftmost leaf.
@@ -862,16 +1016,27 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
         }
     }
     /// # Safety
-    /// The position's node, if any, is live with a readable header, and so is the node its `prev`
-    /// link points to, if any.
+    /// The position's node, if any, is live with readable `prev` and `next` link/count fields (not
+    /// concurrently mutated; `aug_state` is not read), and any node its `prev` link points to is
+    /// live with a readable `next` link/count field as well.
+    ///
+    /// # Safety-usable invariant
+    /// Leaves `self.node == None` and `self.index == u32::MAX` unchanged. Otherwise, for
+    /// `self.index == 0`, moves to `Some(prev)` at `prev.count().wrapping_sub(1)` when
+    /// `node.prev()` is `Some(prev)` or sets `self.index = u32::MAX` on `node` when `node.prev()`
+    /// is `None`; for `1 <= self.index < MAX_VALUES`, decrements `self.index` by 1 on `node`; and
+    /// for `MAX_VALUES <= self.index < u32::MAX`, sets `self.index = node.count().wrapping_sub(1)`
+    /// on `node`.
     #[inline]
     pub unsafe fn move_prev(&mut self) {
-        // SAFETY: The caller guarantees `node` and any `node.prev()` are live with readable
-        // headers; only their `prev` link and `count` fields are read.
+        // SAFETY: The caller guarantees `node` has live, readable `prev` and `next` link/count
+        // fields and any `node.prev()` has a live, readable `next` link/count field; only those
+        // fields are read (`aug_state` is not read).
         unsafe {
             if let Some(node) = self.node {
                 // The common case, an item after the first of its leaf, takes one compare.
                 if self.index.wrapping_sub(1) >= NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES - 1 {
+                    core::hint::cold_path();
                     if self.index == 0 {
                         if let Some(prev) = node.prev() {
                             self.node = Some(prev);
@@ -891,16 +1056,55 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
             }
         }
     }
+    /// `move_prev` for a position whose node is known to be `node` and that has an item before
+    /// it, as when iterating backwards over a nonempty range, so that the `None` test and the
+    /// reload of the node are not repeated per item. Returns the node holding the item moved to.
+    ///
+    /// # Safety
+    /// - `self.node == Some(node)` and `node` is live with a readable header.
+    /// - `self.index` is an item index of `node` or `MAX_VALUES`, not the before-begin sentinel
+    ///   `u32::MAX`.
+    /// - There is an item before the position: `0 < self.index && self.index < node.count()`,
+    ///   `self.index == MAX_VALUES && node.count() > 0`, or `self.index == 0` and `node.prev()`
+    ///   is `Some(prev)` where `prev` is live with a readable header and at least one item.
+    #[inline]
+    pub unsafe fn move_prev_in(
+        &mut self,
+        mut node: NodeRef<K, V, S, N, C, PB, NB>,
+    ) -> NodeRef<K, V, S, N, C, PB, NB> {
+        // SAFETY: Only the `prev` link and `count` of `node` and of its predecessor are read; the
+        // caller guarantees both are live and readable, and that the predecessor exists when the
+        // index is 0, so `unwrap_unchecked` is sound.
+        unsafe {
+            if self.index.wrapping_sub(1) >= NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES - 1 {
+                core::hint::cold_path();
+                if self.index == 0 {
+                    let prev = node.prev();
+                    btree_check!(C, prev.is_some());
+                    node = prev.unwrap_unchecked();
+                    self.node = Some(node);
+                }
+                // From index 0 this is the last item of the previous leaf; from `MAX_VALUES`, the
+                // last item of `node`.
+                self.index = node.count();
+                btree_check!(C, self.index > 0);
+            }
+            self.index = self.index.wrapping_sub(1);
+            node
+        }
+    }
     /// `wrap_to_next` for a position whose node is known to be `node`.
     ///
     /// # Safety
-    /// `node` is live with a readable header, and `self.node == Some(node)`.
+    /// `node` is live with a readable `next` link/count field (not concurrently mutated;
+    /// `aug_state` is not read), and `self.node == Some(node)`.
     #[inline]
-    unsafe fn wrap_in(&mut self, node: NodeRef<K, V, S, N, C, PB, NB>) {
-        // SAFETY: Only `node`'s header (its `count` and `next` link) is read, which the caller
-        // guarantees is live and readable.
+    pub unsafe fn wrap_in(&mut self, node: NodeRef<K, V, S, N, C, PB, NB>) {
+        // SAFETY: Only `node`'s `next` link/count field is read (via `valid_index` and `next`),
+        // which the caller guarantees is live and not concurrently mutated.
         unsafe {
             if !node.valid_index(self.index) {
+                core::hint::cold_path();
                 if let Some(next) = node.next() {
                     self.node = Some(next);
                     self.index = 0;
@@ -1212,11 +1416,11 @@ mod tests {
         // SAFETY: 64-byte blocks hold 3 items.
         unsafe {
             let leaf_node = leaf(&leaf_block, 64, &[10, 20, 30]);
-            assert_eq!(leaf_node.upper_bound(&5), 0);
-            assert_eq!(leaf_node.upper_bound(&10), 1);
-            assert_eq!(leaf_node.upper_bound(&15), 1);
-            assert_eq!(leaf_node.upper_bound(&30), 3);
-            assert_eq!(leaf_node.upper_bound(&35), 3);
+            assert_eq!(leaf_node.upper_bound(5), 0);
+            assert_eq!(leaf_node.upper_bound(10), 1);
+            assert_eq!(leaf_node.upper_bound(15), 1);
+            assert_eq!(leaf_node.upper_bound(30), 3);
+            assert_eq!(leaf_node.upper_bound(35), 3);
 
             let branch = TestNode::init(
                 branch_block.ptr,
@@ -1228,13 +1432,13 @@ mod tests {
                     Item::branch(30, NonNull::dangling()),
                 ],
             );
-            assert_eq!(branch.child_index(&5), 0);
-            assert_eq!(branch.child_index(&10), 0);
-            assert_eq!(branch.child_index(&19), 0);
-            assert_eq!(branch.child_index(&20), 1);
-            assert_eq!(branch.child_index(&29), 1);
-            assert_eq!(branch.child_index(&30), 2);
-            assert_eq!(branch.child_index(&1000), 2);
+            assert_eq!(branch.child_index(5), 0);
+            assert_eq!(branch.child_index(10), 0);
+            assert_eq!(branch.child_index(19), 0);
+            assert_eq!(branch.child_index(20), 1);
+            assert_eq!(branch.child_index(29), 1);
+            assert_eq!(branch.child_index(30), 2);
+            assert_eq!(branch.child_index(1000), 2);
         }
     }
 
@@ -1433,7 +1637,7 @@ mod tests {
             let node = leaf(&block, 64, &[10, 20, 30]);
             let value = node.value_mut(1);
             assert_eq!(node.key(1), 20);
-            assert_eq!(node.upper_bound(&20), 2);
+            assert_eq!(node.upper_bound(20), 2);
             node.update_key(0, 5);
             node.update_key(1, 25);
             *value += 1;

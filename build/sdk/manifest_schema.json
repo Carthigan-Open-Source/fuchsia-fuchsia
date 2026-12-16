@@ -89,7 +89,6 @@
                         "cc_prebuilt_library",
                         "cc_source_library",
                         "companion_host_tool",
-                        "dart_library",
                         "data",
                         "documentation",
                         "experimental_python_e2e_test",

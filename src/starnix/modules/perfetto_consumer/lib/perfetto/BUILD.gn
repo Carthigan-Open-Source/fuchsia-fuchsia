@@ -47,11 +47,11 @@ rustc_library("perfetto") {
 
 rust_proto_library("perfetto_protos") {
   sources = [
-    "//third_party/perfetto/protos/perfetto/ipc/consumer_port.proto",
-    "//third_party/perfetto/protos/perfetto/ipc/producer_port.proto",
-    "//third_party/perfetto/protos/perfetto/ipc/wire_protocol.proto",
+    "//third_party/perfetto/src/protos/perfetto/ipc/consumer_port.proto",
+    "//third_party/perfetto/src/protos/perfetto/ipc/producer_port.proto",
+    "//third_party/perfetto/src/protos/perfetto/ipc/wire_protocol.proto",
   ]
-  include_dirs = [ "//third_party/perfetto" ]
+  include_dirs = [ "//third_party/perfetto/src" ]
   packages = [ "perfetto.protos" ]
   visibility = [
     ":*",
@@ -62,19 +62,19 @@ rust_proto_library("perfetto_protos") {
 
 action("merge_perfetto_trace_extensions") {
   sources = [
-    "//third_party/perfetto/protos/perfetto/trace/perfetto_trace.proto",
-    "//third_party/perfetto/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
+    "//third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto",
+    "//third_party/perfetto/src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
   ]
   outputs = [ "$target_gen_dir/perfetto_trace_modified.proto" ]
   script = "merge_extension.py"
   args = [
     "--input-proto",
     rebase_path(
-        "//third_party/perfetto/protos/perfetto/trace/perfetto_trace.proto",
+        "//third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto",
         root_build_dir),
     "--input-extensions",
     rebase_path(
-        "//third_party/perfetto/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
+        "//third_party/perfetto/src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
         root_build_dir),
     "--output-proto",
     rebase_path(outputs[0], root_build_dir),

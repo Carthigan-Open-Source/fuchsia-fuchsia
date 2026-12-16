@@ -46,24 +46,30 @@ async fn ping() {
     .await;
 }
 
-#[test_case(client::Direction::Tx, false, 1; "tx")]
-#[test_case(client::Direction::Rx, false, 1; "rx")]
-#[cfg_attr(feature = "fdomain", test_case(client::Direction::Tx, false, 5; "tx_multi"))]
-#[cfg_attr(feature = "fdomain", test_case(client::Direction::Rx, true, 1; "rx_streaming"))]
+#[test_case(client::Direction::Tx, 10_000, fspeedtest::DEFAULT_BUFFER_SIZE, false, 1, false; "tx")]
+#[test_case(client::Direction::Rx, 10_000, fspeedtest::DEFAULT_BUFFER_SIZE, false, 1, false; "rx")]
+#[test_case(client::Direction::Rx, 10_000, 1_000, false, 1, true; "rx_multi_chunk")]
+#[cfg_attr(feature = "fdomain", test_case(client::Direction::Tx, 10_000, fspeedtest::DEFAULT_BUFFER_SIZE, false, 5, false; "tx_multi"))]
+#[cfg_attr(feature = "fdomain", test_case(client::Direction::Rx, 10_000, fspeedtest::DEFAULT_BUFFER_SIZE, true, 1, false; "rx_streaming"))]
+#[cfg_attr(feature = "fdomain", test_case(client::Direction::Rx, 1_000_000, 64_000, true, 1, true; "rx_streaming_multi_chunk"))]
 #[fuchsia::test]
 async fn socket(
     direction: client::Direction,
+    data_len: u32,
+    buffer_len: u32,
     #[cfg_attr(not(feature = "fdomain"), expect(unused))] streaming_read: bool,
     #[cfg_attr(not(feature = "fdomain"), expect(unused))] writes_in_flight: u32,
+    expect_first_chunk: bool,
 ) {
     with_client(async |client| {
-        let data_len = NonZeroU32::new(10_000).unwrap();
+        let data_len = NonZeroU32::new(data_len).unwrap();
+        let buffer_len = NonZeroU32::new(buffer_len).unwrap();
         let SocketTransferReport { direction: got_direction, client, server } = client
             .socket(SocketTransferParams {
                 direction,
                 params: client::TransferParams {
                     data_len,
-                    buffer_len: NonZeroU32::new(fspeedtest::DEFAULT_BUFFER_SIZE).unwrap(),
+                    buffer_len,
                     #[cfg(feature = "fdomain")]
                     fdomain_params: client::FDomainTransferParams {
                         streaming_read,
@@ -75,8 +81,22 @@ async fn socket(
             .expect("test failed");
 
         assert_eq!(got_direction, direction);
-        assert_eq!(client.transfer_len, data_len);
         assert_eq!(server.transfer_len, data_len);
+        assert_eq!(server.first_chunk, None);
+        match direction {
+            client::Direction::Tx => {
+                assert_eq!(client.transfer_len, data_len);
+                assert_eq!(client.first_chunk, None);
+            }
+            client::Direction::Rx => {
+                if expect_first_chunk {
+                    assert!(client.first_chunk.is_some());
+                }
+                let total =
+                    client.transfer_len.get() + client.first_chunk.map_or(0, |fc| fc.bytes.get());
+                assert_eq!(total, data_len.get());
+            }
+        }
         // We can't fake time in host tests so just ensure we're seeing nonzero
         // here.
         assert_ne!(client.duration, Duration::ZERO);

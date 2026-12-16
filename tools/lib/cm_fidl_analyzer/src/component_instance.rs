@@ -14,6 +14,7 @@ use cm_config::RuntimeConfig;
 use cm_rust::ComponentDecl;
 use cm_types::Url;
 use config_encoder::ConfigFields;
+use fuchsia_merkle::Hash;
 use fuchsia_sync::{Mutex, RwLock};
 use moniker::{BorrowedChildName, ChildName, Moniker};
 use router_error::RouterError;
@@ -30,6 +31,14 @@ use routing::resolving::{ComponentAddress, ComponentResolutionContext, ResolverE
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Identifies whether a component instance was resolved from a top-level
+/// package/manifest URL or from a content-addressed RFC-0154 subpackage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageOrigin {
+    TopLevel(Option<Hash>),
+    Subpackage(Hash),
+}
+
 /// A representation of a v2 component instance.
 #[derive(Debug)]
 pub struct ComponentInstanceForAnalyzer {
@@ -37,6 +46,7 @@ pub struct ComponentInstanceForAnalyzer {
     pub(crate) decl: ComponentDecl,
     config: Option<ConfigFields>,
     url: Url,
+    package_origin: PackageOrigin,
     parent: WeakExtendedInstanceInterface<Self>,
     pub(crate) children: RwLock<HashMap<ChildName, Arc<Self>>>,
     policy_checker: GlobalPolicyChecker,
@@ -52,11 +62,18 @@ impl ComponentInstanceForAnalyzer {
         &self.decl
     }
 
+    /// Returns whether this instance was resolved from a top-level URL or a
+    /// content-addressed subpackage.
+    pub fn package_origin(&self) -> PackageOrigin {
+        self.package_origin
+    }
+
     /// Creates a new root component instance.
     pub(crate) fn new_root(
         decl: ComponentDecl,
         config: Option<ConfigFields>,
         url: Url,
+        package_origin: PackageOrigin,
         top_instance: Arc<TopInstanceForAnalyzer>,
         runtime_config: Arc<RuntimeConfig>,
         policy: GlobalPolicyChecker,
@@ -73,6 +90,7 @@ impl ComponentInstanceForAnalyzer {
             decl,
             config,
             url,
+            package_origin,
             parent,
             policy,
             id_index,
@@ -86,6 +104,7 @@ impl ComponentInstanceForAnalyzer {
         child: &Child,
         decl: ComponentDecl,
         config: Option<ConfigFields>,
+        package_origin: PackageOrigin,
         parent: Arc<Self>,
         policy: GlobalPolicyChecker,
         id_index: Arc<component_id_index::Index>,
@@ -124,6 +143,7 @@ impl ComponentInstanceForAnalyzer {
             decl,
             config,
             url,
+            package_origin,
             parent,
             policy,
             id_index,
@@ -137,6 +157,7 @@ impl ComponentInstanceForAnalyzer {
         decl: ComponentDecl,
         config: Option<ConfigFields>,
         url: Url,
+        package_origin: PackageOrigin,
         parent: WeakExtendedInstanceInterface<ComponentInstanceForAnalyzer>,
         policy_checker: GlobalPolicyChecker,
         component_id_index: Arc<component_id_index::Index>,
@@ -148,6 +169,7 @@ impl ComponentInstanceForAnalyzer {
             decl: decl.clone(),
             config,
             url,
+            package_origin,
             parent,
             children: RwLock::new(HashMap::new()),
             policy_checker,
@@ -319,6 +341,7 @@ mod tests {
             decl,
             None,
             url.parse().unwrap(),
+            PackageOrigin::TopLevel(None),
             TopInstanceForAnalyzer::new(vec![], vec![]),
             Arc::new(RuntimeConfig::default()),
             GlobalPolicyChecker::default(),
@@ -453,6 +476,7 @@ mod tests {
                 d,
                 None,
                 url.clone(),
+                PackageOrigin::TopLevel(None),
                 Arc::clone(&top_instance),
                 Arc::clone(&runtime_config),
                 policy.clone(),

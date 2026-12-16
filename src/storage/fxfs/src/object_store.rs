@@ -36,8 +36,8 @@ pub use object_record::{
     ObjectDescriptor, PosixAttributes, Timestamp,
 };
 pub use store_object_handle::{
-    FxfsDataKey, MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode,
-    StoreObjectHandle, enable_watchdog_backtrace,
+    FxfsDataKey, MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE, MAX_XATTR_VALUE_SIZE,
+    SetExtendedAttributeMode, StoreObjectHandle, enable_watchdog_backtrace,
 };
 
 use crate::errors::FxfsError;
@@ -49,7 +49,7 @@ use crate::log::*;
 use crate::lsm_tree::cache::ObjectCache;
 use crate::lsm_tree::merge::Merger;
 use crate::lsm_tree::types::{Existence, Item, ItemRef, LayerIterator};
-use crate::lsm_tree::{LSMTree, LayerSet, Query, open_layers};
+use crate::lsm_tree::{LSMTree, LayerSet, LockedLayer, Query, open_layers};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties, ReadObjectHandle};
 use crate::object_store::allocator::Allocator;
 use crate::object_store::graveyard::Graveyard;
@@ -860,6 +860,50 @@ pub struct ObjectStore {
     // An optional callback to be invoked each time the ObjectStore flushes.  The callback is
     // invoked at the end of flush, while the write lock is still held.
     flush_callback: Mutex<Option<Box<dyn Fn(&ObjectStore) + Send + Sync + 'static>>>,
+
+    // Optional hooks invoked when this store is served remotely. Held as a `Weak` reference so
+    // the remote server can own `Arc<ObjectStore>` without a reference cycle.
+    remote_store_hooks: Mutex<Option<Weak<dyn RemoteStoreHooks>>>,
+}
+
+#[async_trait]
+pub trait RemoteStoreHooks: Send + Sync {
+    /// Prepares a remotely served store for flushing and commits `begin_flush_txn`
+    /// (`Mutation::BeginFlush`) if a persistent layer write is needed.
+    ///
+    /// Returns:
+    /// - `Ok(Some(sealed_seq))` if `begin_flush_txn` was committed and the caller should proceed
+    ///   with compaction, then call [`RemoteStoreHooks::end_flush`]`(sealed_seq)` followed by
+    ///   [`RemoteStoreHooks::reap_old_layers`].
+    /// - `Ok(None)` if no layer write is required: `begin_flush_txn` was dropped uncommitted, and
+    ///   the caller should skip compaction and does not need to call
+    ///   [`RemoteStoreHooks::end_flush`].
+    async fn begin_flush(
+        &self,
+        store: &ObjectStore,
+        reason: FlushReason,
+        begin_flush_txn: Transaction<'_>,
+    ) -> Result<Option<u32>, Error>;
+
+    /// Called after the new persistent layers for `sealed_layer_seq` (as returned by
+    /// [`RemoteStoreHooks::begin_flush`]) are installed in the tree, before
+    /// [`RemoteStoreHooks::reap_old_layers`].
+    async fn end_flush(&self, sealed_layer_seq: u32) -> Result<(), Error>;
+
+    /// Closes and tombstones superseded persistent layers. Called after
+    /// [`RemoteStoreHooks::end_flush`]; implementations may defer reaping until remote readers
+    /// are no longer using those layers.
+    async fn reap_old_layers(
+        &self,
+        parent_store: &Arc<ObjectStore>,
+        old_layers: Vec<LockedLayer<ObjectKey, ObjectValue>>,
+        txn_options: Options<'_>,
+    ) -> Result<(), Error>;
+
+    /// Returns `true` if there are pending remote transactions that need to be flushed.
+    fn has_pending_transactions(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Default)]
@@ -903,6 +947,7 @@ impl ObjectStore {
             graveyard_entries: AtomicU64::new(0),
             last_object_id: Mutex::new(last_object_id),
             flush_callback: Mutex::new(None),
+            remote_store_hooks: Mutex::new(None),
         })
     }
 
@@ -951,7 +996,22 @@ impl ObjectStore {
             graveyard_entries: AtomicU64::new(0),
             last_object_id: Mutex::new(LastObjectId::Unencrypted { id: 0 }),
             flush_callback: Mutex::new(None),
+            remote_store_hooks: Mutex::new(None),
         }
+    }
+
+    fn remote_store_hooks(&self) -> Option<Arc<dyn RemoteStoreHooks>> {
+        self.remote_store_hooks.lock().as_ref().and_then(|w| w.upgrade())
+    }
+
+    pub(crate) fn has_pending_remote_transactions(&self) -> bool {
+        self.remote_store_hooks().is_some_and(|h| h.has_pending_transactions())
+    }
+
+    /// Attaches or detaches [`RemoteStoreHooks`] for this store (set dynamically because a store
+    /// may outlive individual remote mounts).
+    pub fn set_remote_store_hooks(&self, hooks: Option<Weak<dyn RemoteStoreHooks>>) {
+        *self.remote_store_hooks.lock() = hooks;
     }
 
     /// Used to set filesystem on root_parent stores at bootstrap time after the filesystem has
@@ -1734,7 +1794,8 @@ impl ObjectStore {
                 &_guard
             }
         };
-        self.trim_or_tombstone(object_id, true, txn_options, truncate_guard).await
+        self.trim_or_tombstone(object_id, true, txn_options, truncate_guard).await?;
+        Ok(())
     }
 
     /// Trim extents beyond the end of a file for all attributes.  This will remove the entry from
@@ -3341,6 +3402,12 @@ impl ObjectStore {
         if let Some(usage_key) = attributes.project_id.map(ObjectKeyData::project_usage) {
             self.reconcile_quota(transaction, Some(usage_key.clone()), Some(usage_key), 0, delta);
         }
+        if let Some(posix) = attributes.posix_attributes {
+            let user_key = ObjectKeyData::posix_owner_usage(PosixOwner::User(posix.uid));
+            self.reconcile_quota(transaction, Some(user_key.clone()), Some(user_key), 0, delta);
+            let group_key = ObjectKeyData::posix_owner_usage(PosixOwner::Group(posix.gid));
+            self.reconcile_quota(transaction, Some(group_key.clone()), Some(group_key), 0, delta);
+        }
         Ok(())
     }
 
@@ -3575,10 +3642,10 @@ impl ObjectStore {
             .ok_or(FxfsError::Inconsistent)?
     }
 
-    /// Reconciles all quota usages (project ID, and in the future user/group) when an object's
-    /// attributes change (e.g. allocated size update, project ID update, or object tombstone
-    /// or creation).
-    pub(crate) fn update_quota_usage(
+    /// Reconciles all quota usages (project ID and POSIX user/group) when an object's attributes
+    /// change (e.g. allocated size update, project ID or owner update, or object tombstone or
+    /// creation).
+    pub fn update_quota_usage(
         &self,
         transaction: &mut Transaction<'_>,
         old: Option<(&ObjectAttributes, u64)>,
@@ -3592,16 +3659,33 @@ impl ObjectStore {
             .map(|(_, allocated_size)| i64::try_from(allocated_size))
             .transpose()
             .map_err(|_| FxfsError::TooBig)?;
+        let old_bytes = old_bytes.unwrap_or(0);
+        let new_bytes = new_bytes.unwrap_or(0);
 
         self.reconcile_quota(
             transaction,
             old.and_then(|(attributes, _)| attributes.project_id).map(ObjectKeyData::project_usage),
             new.and_then(|(attributes, _)| attributes.project_id).map(ObjectKeyData::project_usage),
-            old_bytes.unwrap_or(0),
-            new_bytes.unwrap_or(0),
+            old_bytes,
+            new_bytes,
         );
 
-        // TODO(https://fxbug.dev/562121082): Reconcile Owner (user/group) usage here.
+        let old_posix = old.and_then(|(attributes, _)| attributes.posix_attributes);
+        let new_posix = new.and_then(|(attributes, _)| attributes.posix_attributes);
+        self.reconcile_quota(
+            transaction,
+            old_posix.map(|p| ObjectKeyData::posix_owner_usage(PosixOwner::User(p.uid))),
+            new_posix.map(|p| ObjectKeyData::posix_owner_usage(PosixOwner::User(p.uid))),
+            old_bytes,
+            new_bytes,
+        );
+        self.reconcile_quota(
+            transaction,
+            old_posix.map(|p| ObjectKeyData::posix_owner_usage(PosixOwner::Group(p.gid))),
+            new_posix.map(|p| ObjectKeyData::posix_owner_usage(PosixOwner::Group(p.gid))),
+            old_bytes,
+            new_bytes,
+        );
 
         Ok(())
     }
@@ -3619,14 +3703,33 @@ impl ObjectStore {
         old_bytes: i64,
         new_bytes: i64,
     ) {
-        // TODO(https://fxbug.dev/562121082): When Owner (user/group) usage is added, extend these
-        // assertions to also accept Owner usage keys and verify that when both `old` and `new` are
-        // `Some`, they belong to the same quota domain (Project vs. User vs. Group).
         let is_usage_key = |key_data: &ObjectKeyData| {
-            matches!(key_data, ObjectKeyData::Project { property: ProjectProperty::Usage, .. })
+            matches!(
+                key_data,
+                ObjectKeyData::Project { property: ProjectProperty::Usage, .. }
+                    | ObjectKeyData::PosixOwner { .. }
+            )
         };
         debug_assert!(old.as_ref().is_none_or(is_usage_key), "Expected usage key, got {old:?}");
         debug_assert!(new.as_ref().is_none_or(is_usage_key), "Expected usage key, got {new:?}");
+        debug_assert!(
+            match (&old, &new) {
+                (Some(old_data), Some(new_data)) => matches!(
+                    (old_data, new_data),
+                    (ObjectKeyData::Project { .. }, ObjectKeyData::Project { .. })
+                        | (
+                            ObjectKeyData::PosixOwner { owner: PosixOwner::User(_) },
+                            ObjectKeyData::PosixOwner { owner: PosixOwner::User(_) },
+                        )
+                        | (
+                            ObjectKeyData::PosixOwner { owner: PosixOwner::Group(_) },
+                            ObjectKeyData::PosixOwner { owner: PosixOwner::Group(_) },
+                        )
+                ),
+                _ => true,
+            },
+            "Mismatched quota domains between {old:?} and {new:?}"
+        );
 
         let store_id = self.store_object_id();
         let root_id = self.root_directory_object_id();
@@ -3723,8 +3826,15 @@ impl ObjectStore {
         if matches!(kind, ObjectKind::Graveyard) {
             bail!(FxfsError::Inconsistent);
         }
-        let old_attributes =
-            project_id.is_some_and(|p| p != attributes.project_id).then(|| attributes.clone());
+        let quota_changed = project_id.is_some_and(|p| p != attributes.project_id)
+            || node_attributes.is_some_and(|n| {
+                n.uid.is_some_and(|uid| attributes.posix_attributes.is_none_or(|a| a.uid != uid))
+                    || n.gid
+                        .is_some_and(|gid| attributes.posix_attributes.is_none_or(|a| a.gid != gid))
+                    || ((n.mode.is_some() || n.rdev.is_some())
+                        && attributes.posix_attributes.is_none())
+            });
+        let old_attributes = quota_changed.then(|| attributes.clone());
         if let Some(time) = change_time {
             attributes.change_time = time;
         }
@@ -4580,7 +4690,8 @@ mod tests {
         AttributeKey, BytesAndNodes, DirTypeV54, EncryptionKeyV56, EncryptionKeysV56,
         ObjectAttributes, ObjectAttributesV49, ObjectDescriptor, ObjectItem, ObjectItemV56,
         ObjectKey, ObjectKeyData, ObjectKeyDataV54, ObjectKeyV54, ObjectKind, ObjectKindV54,
-        ObjectValue, ObjectValueV56, ObjectValueV65, ObjectValueV66, ObjectValueV68, Timestamp,
+        ObjectValue, ObjectValueV56, ObjectValueV65, ObjectValueV66, ObjectValueV68,
+        PosixAttributes, PosixOwner, Timestamp,
     };
     use crate::object_store::store_object_handle::{
         MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
@@ -9047,6 +9158,68 @@ mod tests {
                 ),
                 Err(e) if e.root_cause().downcast_ref::<FxfsError>() == Some(&FxfsError::TooBig)
             );
+        }
+
+        let posix_attributes = |allocated_size: u64, uid, gid| {
+            (
+                ObjectAttributes {
+                    posix_attributes: Some(PosixAttributes { uid, gid, ..Default::default() }),
+                    ..base_attr
+                },
+                allocated_size,
+            )
+        };
+        for (old_attributes, new_attributes, expected) in [
+            // Adding a node records user and group usage.
+            (
+                None,
+                Some(posix_attributes(400, 1000, 2000)),
+                &[(PosixOwner::User(1000), (400, 1)), (PosixOwner::Group(2000), (400, 1))][..],
+            ),
+            // Removing a node decrements user and group usage.
+            (
+                Some(posix_attributes(400, 1000, 2000)),
+                None,
+                &[(PosixOwner::User(1000), (-400, -1)), (PosixOwner::Group(2000), (-400, -1))],
+            ),
+            // Byte delta with unchanged owner adjusts bytes only.
+            (
+                Some(posix_attributes(400, 1000, 2000)),
+                Some(posix_attributes(650, 1000, 2000)),
+                &[(PosixOwner::User(1000), (250, 0)), (PosixOwner::Group(2000), (250, 0))],
+            ),
+            // Changing uid while keeping gid unchanged transfers user usage without mutating group.
+            (
+                Some(posix_attributes(400, 1000, 2000)),
+                Some(posix_attributes(400, 1001, 2000)),
+                &[(PosixOwner::User(1000), (-400, -1)), (PosixOwner::User(1001), (400, 1))],
+            ),
+        ] {
+            let mut transaction = store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            store
+                .update_quota_usage(
+                    &mut transaction,
+                    old_attributes.as_ref().map(|(a, s)| (a, *s)),
+                    new_attributes.as_ref().map(|(a, s)| (a, *s)),
+                )
+                .expect("update_quota_usage");
+            assert_eq!(transaction.mutations().len(), expected.len());
+            for &(owner, (bytes, nodes)) in expected {
+                assert_eq!(
+                    transaction
+                        .get_object_mutation(
+                            store_id,
+                            ObjectKey::posix_owner_usage(root_dir_id, owner),
+                        )
+                        .unwrap()
+                        .item
+                        .value,
+                    ObjectValue::BytesAndNodes(BytesAndNodes { bytes, nodes }),
+                );
+            }
         }
 
         fs.close().await.expect("close failed");

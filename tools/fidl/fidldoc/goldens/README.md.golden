@@ -49,6 +49,10 @@
     <td></td>
 </tr>
 <tr>
+    <td><a href="test.diamonddependencies/index">test.diamonddependencies</a></td>
+    <td></td>
+</tr>
+<tr>
     <td><a href="test.doccomments/index">test.doccomments</a></td>
     <td>library comment #1</td>
 </tr>
@@ -119,6 +123,14 @@
 <tr>
     <td><a href="test.inheritancewithrecursivedecl/index">test.inheritancewithrecursivedecl</a></td>
     <td></td>
+</tr>
+<tr>
+    <td><a href="test.keywords/index">test.keywords</a></td>
+    <td></td>
+</tr>
+<tr>
+    <td><a href="test.multifile/index">test.multifile</a></td>
+    <td>Multi-file library overview comment.</td>
 </tr>
 <tr>
     <td><a href="test.nonzero/index">test.nonzero</a></td>

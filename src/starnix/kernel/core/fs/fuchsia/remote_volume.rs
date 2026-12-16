@@ -1164,8 +1164,11 @@ mod test {
                                                 block_size: 0,
                                                 store_object_id: 1,
                                                 root_directory_object_id: 2,
+                                                graveyard_directory_object_id: 3,
+                                                fifo: zx::Vmo::create(0).unwrap(),
+                                                fifo_capacity_slots: 0,
                                             },
-                                            LayerSet { layers: vec![] },
+                                            LayerSet { sequence: 0, layers: vec![] },
                                             &[0u8; 16],
                                         )));
                                     }

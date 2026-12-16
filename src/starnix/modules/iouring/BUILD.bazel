@@ -31,8 +31,8 @@ rustc_library(
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = ["//src/starnix/kernel/syscall_loop:__pkg__"],
     deps = [
-        "//sdk/rust/zx",
         "//src/starnix/kernel/core",
+        "//src/starnix/lib/kernel_mapped_vmo",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_syscalls",

@@ -85,7 +85,10 @@ if (is_fuchsia) {
     deps = [
       ":diagnostics-text",
       "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+      "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
       "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/component/incoming/cpp",
       "//src/lib/debug:backtrace-request",
       "//src/lib/elf-search",
@@ -98,16 +101,21 @@ if (is_fuchsia) {
     ]
     public_deps = [
       ":pager-fault",
+      "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
       "//zircon/system/ulib/zx",
     ]
   }
 }
 
 cc_test_executable("storage-watchdog-unittests-bin") {
-  sources = [
+  sources = []
+  sources += [
     "diagnostics_text_unittest.cc",
     "pager_fault_unittest.cc",
   ]
+  if (is_fuchsia) {
+    sources += [ "wedge_dump_unittest.cc" ]
+  }
   output_name = "storage-watchdog-unittests"
   deps = []
   deps += [
@@ -117,6 +125,12 @@ cc_test_executable("storage-watchdog-unittests-bin") {
   ]
   if (is_fuchsia) {
     deps += [
+      ":storage-watchdog",
+      "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+      "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp_testing",
+      "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/fit",
       "//src/lib/fsl",
       "//zircon/system/ulib/zx",

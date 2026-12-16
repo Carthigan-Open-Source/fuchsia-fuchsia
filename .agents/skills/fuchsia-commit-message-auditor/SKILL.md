@@ -1,14 +1,19 @@
 ---
 name: fuchsia-commit-message-auditor
 description: >
-  Audits, validates, and formats Fuchsia Git commit messages against the
-  Fuchsia commit message style guide (50-char subject, imperative mood,
-  72-char wrap, Bug:, Test:, Change-Id: footers). Use when writing, editing,
-  or auditing commit messages. Do NOT use for reviewing code logic or diffs
-  (use /review instead).
+  Drafts, audits, validates, and commits Fuchsia Git commit messages following
+  the Fuchsia commit message style guide. Use when writing, editing, or
+  auditing commit messages or preparing a Git commit. Do NOT use for reviewing
+  code logic or diffs (use /review instead).
 ---
 
 # Commit message auditor and diff matcher
+
+The canonical content and formatting rules live in
+[`docs/contribute/commit-message-style-guide.md`][style-guide] (and presubmit
+options in [`docs/development/source_code/commit_message_options.md`][options]).
+Read `docs/contribute/commit-message-style-guide.md` before drafting or auditing
+a commit message.
 
 Follow this 5-step workflow to prepare, audit, and commit changes.
 
@@ -65,98 +70,108 @@ never inside the repository or a shared `/tmp/commit_msg.txt` on multi-session
 hosts) using native file tools (e.g., `write_to_file`). NEVER use shell commands
 (`echo`, `cat << 'EOF'`, heredocs, redirection) or CLI flags (`-m`, `--text`).
 
-### Commit Message Structure & Example
+### Formatting & Content Rules
+
+Follow [`docs/contribute/commit-message-style-guide.md`][style-guide] for
+subject, body, and footer style. In addition:
 
 ```none
 [component] Imperative summary line under 50 chars
 
-Explain why this change is needed and what architectural problem it solves.
-Wrap all body lines at 72 characters. Describe the net change relative to
-the parent commit; use "add" or "create" for newly introduced files.
+State the motivating context, resulting behavior, and any non-obvious
+rationale in concise, direct engineering prose. Wrap body lines at
+72 characters.
 
 Bug: 123456
 Test: fx test commit_msg_checker_test
 ```
 
-### Formatting & Content Rules
-
-- **Summary Line (Line 1)**:
-  - Format: `[component] Imperative summary`, `subsystem: Imperative summary`,
-    or `Imperative summary`.
-  - Style: Capitalize first word after prefix; use imperative mood ("Add", not
-    "Added"/"Adds").
-  - Length: <= 50 chars recommended; hard limit <= 65 chars (revert/reland
-    exempt).
-  - Constraints: No trailing period. No issue tracker tags (`Bug:`) on line 1.
-- **Blank Line (Line 2)**: Mandatory.
-- **Body**:
-  - Hard line-wrap at **72 characters** (exempt: URLs, bug IDs on `Bug:` lines,
-    indented code, quote blocks).
-  - **Engineering Rationale**: Explain *why* (architectural context), not just
-    *what* (the diff shows *what*).
-  - **Tone & Style**: Direct, professional engineering prose. Avoid robotic
-    buzzwords, nominalization bloat, or parallelism breaks. No transient
-    procedural commentary (e.g. "Ran tool X", "All files staged").
-  - **Net Atomic Change**: Narrate net state relative to parent (`<commit>^`).
-    Describe newly introduced files (`status A`) as `add`/`create`/`introduce`,
-    never "update".
-  - **Command Output & Code Blocks (4-Space Indented)**: When including sample
-    command output or verification transcripts in the body (above the footers),
-    indent lines by 4 spaces and copy the output verbatim from an actual command
-    execution rather than fabricating it.
-  - **Series**: For multi-part migrations, indicate series step in summary or
-    body: `(1/3)`.
-  - Never include "DO NOT SUBMIT".
-- **Footers (Bottom, separated by blank line)**:
-  - `Test: <actual_verification>` (Optional): Indicator for human reviewers
-    stating how the change was verified (has no effect on presubmit tests; omit
-    when no tests were run rather than writing `Test: None`). When included,
-    must describe the concrete automated test targets that actually ran (e.g.,
-    `Test: fx test //src/diagnostics/iquery:lib_test`, not a `:tests` group
-    label that matched zero tests), manual testing, or ad-hoc verification
-    genuinely performed. Diagnostics (e.g., `--list`, `git status`) and code
-    formatting are **not** tests. Never fabricate tests or use `TODO`/`TBD`.
-    Wrap at 72 chars; use multiple `Test:` lines for multiple suites.
-  - `Bug: <id>` / `Fixed: <id>` / `Fixes: <id>` (**Recommended**): One per line
-    (`Bug: None` if standalone). `Fixed:` and `Fixes:` auto-close the issue upon
-    submission.
-  - `Multiply: <test_name>` (Optional): Trigger deflake runs in infra for
-    new/modified tests.
-  - `Change-Id:` (**Gerrit Hook**):
-    - **New commit**: Omit; generated automatically by Gerrit commit hook upon
-      `git commit` (never pass `--no-verify`).
-    - **Amending existing commit**: Preserve exact `Change-Id: I...` (must be
-      the final line).
-  - Presubmit Controls (Optional): `Depends-on: <Change-Id>`, `Run-All-Tests:
-    true`, `Cq-Include-Trybots: <builder>`.
+- **Summary ceiling & specificity:** Stay within 50 characters if possible and
+  65 characters hard limit (`Revert`, `Reland`, `fixup!`, `squash!`, and
+  `amend!` prefixes are exempt). Avoid vague verbs (`Align`, `Update`,
+  `Improve`, `Refactor`, `Clean up`, bare `Fix`) unless paired with the specific
+  behavior changed. Never end line 1 with a period or include issue tags on line
+  1.
+- **Body targets & inline readability:** Keep the body proportional to the
+  change: omitted or `0 to 25` words (trivial), `~40 to 100` words in 1 to 2
+  paragraphs (standard), or longer with brief bullets for complex changes (do
+  not drop motivating context, behavioral edge cases, or testing caveats just to
+  hit a word target). Apply readability inline while drafting (no separate
+  rewrite pass): `<= 20` words per sentence, Flesch-Kincaid grade `<= 10` on
+  prose (excluding domain nouns and footers), imperative mood in the subject,
+  present tense in the body (`"Evicts stale entries"`, not `"will evict"` or
+  `"entries are now evicted"`), active voice, positive framing, and no
+  first-person pronouns (`I`, `we`, `our`).
+- **Banned filler, Markdown & code tokens:** Narrate the net change relative to
+  the parent commit (`<commit>^`), using `add`/`create` for new files (`status
+  A`). Omit procedural commentary (`"Ran fx lint"`, `"All files staged"`) and
+  never include `DO NOT SUBMIT`. Ban meta-openers (`This CL...`, `In this
+  commit...`, `Previously...`), weak hedges (`should properly`, `helps ensure`,
+  `attempts to`), vague adverbs (`properly`, `cleanly`, `appropriately`,
+  `seamlessly`, `robustly`), polite fluff, rhetorical questions, exclamation
+  marks, em or en dashes as clause connectors, raw Markdown (`#` headings,
+  `**bold**` headers, tables), boilerplate headers (`Effect:`, `before ->
+  after`, `Unchanged:`, `Follow-ups:`, `Remaining gaps:`), and external roadmap
+  phases (`Phase 1`, `Phase 2`). Cap inline code spans at `<= 2` per sentence.
+- **Writing mechanics:** Use parentheses only for acronym definitions or brief
+  references; spell out `and` (no `&`; use `+` only in numeric deltas like `+41
+  ms`); write `for example`, `that is`, and `and so on` instead of `e.g.`,
+  `i.e.`, and `etc.`; put a space between numerals and units (`5 s`, `10 MB`,
+  except `%` as in `17%`); use the serial comma, sentence case for labels,
+  `might` for possibility, and `may` only for permission.
+- **Grounding, revisions & confidentiality:** Ground motivation in the task,
+  linked bug, or code (ask rather than inventing it). On public `fuchsia`
+  changes, keep internal URLs, private repository paths, and confidential
+  codenames out of the message. Update the message when revisions change the
+  approach, keeping edits minimal on existing CLs unless a reviewer asks or code
+  changes invalidate a claim.
+- **Command output and code blocks:** Indent by 4 spaces and copy verbatim from
+  an actual command execution rather than fabricating output.
+- **Footers (follow the style guide and `AGENTS.md` for contiguous unwrapped
+  colon trailers, `NO_IFTTT=` placement, issue footers, and `Change-Id:`
+  preservation):**
+  - `Test:` (optional, human-only): Include only concrete automated tests or
+    manual verification actually executed in this session (formatting and
+    diagnostics like `--list` or `git status` are not tests). Omit `Test:`
+    completely when no verification command was executed in this session; never
+    invent or guess `Test:` commands, and never write `Test: None` or `TODO`. On
+    message-only amends (when no code changed), preserve existing `Test:` lines
+    instead of dropping them.
+  - `Multiply:` (optional): Omit unsolicited `Multiply:` footers unless
+    requested or needed to deflake a flaky test.
+  - `Change-Id:`: Omit on new commits so Gerrit's commit hook adds it (never
+    pass `--no-verify`).
 
 ## Step 3: Semantic Intent-to-Diff Audit
 
-Inspect state efficiently in a single tool call:
-
-- **For uncommitted / staged changes**: Run `git diff --staged --stat -p` to
-  inspect the touched files summary and code diff at once.
-- **For an existing commit on HEAD**: Run `git show --stat HEAD` to inspect the
-  commit message, metadata footers, touched file summary, and code diff at once.
+Inspect state in a single tool call: `git diff --staged --stat -p` (uncommitted
+or staged) or `git show --stat -p HEAD` (existing commit on `HEAD`).
 
 Cross-check the diff against your draft scratch file:
 
-1.  **Diff → Narrative (Completeness & Scope)**:
-    - Does the message account for all functional changes in the staged diff?
-    - Are touched files described with verbs matching git status (`add`/`create`
-      for `A`, `update`/`modify` for `M`)?
-    - Is the patch cleanly scoped to a single logical change without unrelated
-      refactors?
-2.  **Narrative → Diff (Factual Support & Veracity)**:
-    - Is every factual claim, bug fix, and architectural explanation backed by
-      the staged code?
-    - No ghost claims (unhandled edge cases or unadded features mentioned in
-      text).
-    - Component names match touched files in `git diff --stat` (no
-      overgeneralized subsystem claims).
-    - Any `Test:` line describes actual automated, manual, or ad-hoc
-      verification performed in this session. Diagnostic queries (like `--list`
-      or `status`) and formatting tools are not tests.
+1.  **Diff -> Narrative (Conciseness, Style & Scope)**:
+    - Satisfies [`docs/contribute/commit-message-style-guide.md`][style-guide]
+      and Step 2's formatting, content, and readability rules (concrete
+      imperative subject verb, upfront motivation and resulting behavior,
+      high-bar rationale only, no banned filler or boilerplate, prose default).
+    - Verbs match git status (`add`/`create` for `A`, `update`/`modify` for `M`)
+      and scope stays on one logical change.
+2.  **Narrative -> Diff (Factual Support, Trailers & Confidentiality)**:
+    - Every factual claim, bug fix, and behavioral explanation is backed by the
+      diff, with no ghost claims and component names matching `git diff --stat`.
+    - Follows Step 2's plain-language, inline-code, and public-host
+      confidentiality rules, and the style guide's trailer placement rules
+      (preserving `Change-Id:` last on existing or amended commits).
+    - When authoring or amending commits with code changes, every `Test:` line
+      matches a verification command actually executed in this session (omit
+      `Test:` otherwise; see Step 2). On message-only amends (when no code
+      changed), existing `Test:` lines may be preserved.
+3.  **Review Severity Calibration (`COMMIT_MSG` findings)**:
+    - Report **blocking** findings only for materially false claims, undisclosed
+      behavioral changes, diff-narration walls hiding intent, broken footer
+      parsing or a missing `Change-Id:` on existing or amended commits, or
+      public-host confidential leaks.
+    - Treat style, brevity, and wording refinements as non-blocking suggestions.
 
 ## Step 4: Mechanical Lint Check (Pre-Commit)
 
@@ -226,3 +241,6 @@ git commit -F <scratch_file> && rm -f <scratch_file>
 4.  **Completion**: Once `git commit` or `git commit --amend` succeeds, the task
     is finished. Do not re-run `fx lint`, `fx format-code`, or redundant log
     queries post-commit.
+
+[options]: /docs/development/source_code/commit_message_options.md
+[style-guide]: /docs/contribute/commit-message-style-guide.md

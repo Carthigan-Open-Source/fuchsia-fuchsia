@@ -6,32 +6,54 @@
 
 #include <endian.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/defer.h>
 #include <lib/scsi/block-device.h>
 #include <lib/scsi/controller.h>
 #include <stdio.h>
 #include <string.h>
 #include <zircon/assert.h>
+#include <zircon/syscalls.h>
 
+#include <algorithm>
+#include <limits>
 #include <mutex>
 
-#include <fbl/algorithm.h>
-#include <fbl/alloc_checker.h>
-#include <safemath/safe_conversions.h>
 #include <usb/ums.h>
 #include <usb/usb.h>
 
 namespace ums {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
+namespace fendpoint = fuchsia_hardware_usb_endpoint;
 namespace {
 
 constexpr uint8_t kPlaceholderTarget = 0;
 
-void ReqComplete(void* ctx, usb_request_t* req) {
-  if (ctx) {
-    sync_completion_signal(static_cast<sync_completion_t*>(ctx));
+bool IsExpectedShutdownStatus(zx_status_t status) {
+  return status == ZX_ERR_CANCELED || status == ZX_ERR_IO_NOT_PRESENT ||
+         status == ZX_ERR_PEER_CLOSED;
+}
+
+zx::result<usb::MappedVmo> GetMappedVmo(usb::EndpointClient<UsbMassStorageDevice>& client,
+                                        const usb::FidlRequest& req, size_t min_size) {
+  const auto& data = req.request().data();
+  if (!data.has_value() || data->empty()) {
+    return zx::error(ZX_ERR_INTERNAL);
   }
+  const auto& vmo_id = (*data)[0].vmo_id();
+  if (!vmo_id.has_value()) {
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+  zx::result<usb::MappedVmo> mapped = client.GetMapped()(*vmo_id);
+  if (mapped.is_error()) {
+    return mapped.take_error();
+  }
+  if (mapped->size < min_size) {
+    return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+  }
+  return mapped;
 }
 
 }  // namespace
@@ -75,74 +97,217 @@ void UsbMassStorageDevice::ExecuteCommandsAsync(uint8_t target, uint16_t lun,
   }
 }
 
+void UsbMassStorageDevice::CancelEndpoints() {
+  {
+    std::scoped_lock lock(bulk_in_.lock);
+    bulk_in_.stopping = true;
+  }
+  {
+    std::scoped_lock lock(bulk_out_.lock);
+    bulk_out_.stopping = true;
+  }
+
+  auto fail_active = [](EndpointState& ep, zx_status_t status) {
+    std::scoped_lock lock(ep.lock);
+    if (ep.active) {
+      ep.status = status;
+      ep.actual = 0;
+      ep.completed_req.reset();
+      ep.active = false;
+      sync_completion_signal(&ep.completion);
+    }
+  };
+
+  auto cancel = [&fail_active](EndpointState& ep, const char* name) {
+    if (!ep.client.client().is_valid()) {
+      fail_active(ep, ZX_ERR_IO_NOT_PRESENT);
+      return;
+    }
+    fidl::WireResult result = ep.client.client().wire_sync()->CancelAll();
+    if (!result.ok()) {
+      if (result.is_peer_closed() || result.is_canceled()) {
+        fdf::debug("CancelAll for {} endpoint: {}", name, result.FormatDescription());
+      } else {
+        fdf::error("Failed to cancel all for {} endpoint: {}", name, result.FormatDescription());
+      }
+      fail_active(ep, result.is_peer_closed() ? ZX_ERR_IO_NOT_PRESENT : result.status());
+    } else if (result->is_error()) {
+      if (IsExpectedShutdownStatus(result->error_value())) {
+        fdf::debug("CancelAll for {} endpoint: {}", name,
+                   zx_status_get_string(result->error_value()));
+      } else {
+        fdf::error("Failed to cancel all for {} endpoint: {}", name,
+                   zx_status_get_string(result->error_value()));
+      }
+      fail_active(ep, result->error_value());
+    }
+  };
+
+  cancel(bulk_in_, "IN");
+  cancel(bulk_out_, "OUT");
+}
+
+void UsbMassStorageDevice::CloseEndpoints() {
+  bulk_in_.client.Close();
+  bulk_out_.client.Close();
+  if (ep_dispatcher_.get()) {
+    ep_dispatcher_.ShutdownAsync();
+    ep_shutdown_completion_.Wait();
+  }
+}
+
+void UsbMassStorageDevice::ShutdownDevicesAndEndpoints() {
+  CancelEndpoints();
+
+  // Wait for worker loop to finish before closing endpoints and removing devices.
+  if (worker_dispatcher_.get()) {
+    worker_dispatcher_.ShutdownAsync();
+    worker_shutdown_completion_.Wait();
+  }
+
+  CloseEndpoints();
+
+  std::scoped_lock lock(luns_lock_);
+  for (auto& dev : block_devs_) {
+    if (dev) {
+      libsync::Completion completion;
+      dev->ShutdownAsync([&completion] { completion.Signal(); });
+      completion.Wait();
+      dev.reset();
+    }
+  }
+  block_devs_.clear();
+}
+
 void UsbMassStorageDevice::Stop(fdf::StopCompleter completer) {
   {
     std::lock_guard<std::mutex> l(queue_lock_);
     dead_ = true;
     sync_completion_signal(&txn_completion_);
   }
-  // wait for worker loop to finish before removing devices
-  if (worker_dispatcher_.get()) {
-    worker_dispatcher_.ShutdownAsync();
-    worker_shutdown_completion_.Wait();
-  }
 
-  // Wait for remaining requests to complete
-  while (pending_requests_.load()) {
-    waiter_->Wait(&txn_completion_, ZX_SEC(1));
-  }
+  // Cancel any in-flight USB transfers so WorkerLoop unblocks promptly.
+  ShutdownDevicesAndEndpoints();
 
-  if (cbw_req_) {
-    usb_request_release(cbw_req_);
-  }
-  if (data_req_) {
-    usb_request_release(data_req_);
-  }
-  if (csw_req_) {
-    usb_request_release(csw_req_);
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(luns_lock_);
-    for (auto& dev : block_devs_) {
-      if (dev) {
-        libsync::Completion completion;
-        dev->ShutdownAsync([&completion] { completion.Signal(); });
-        completion.Wait();
-        dev.reset();
-      }
-    }
-    block_devs_.clear();
-  }
-
-  if (data_transfer_req_) {
-    // release_frees is indirectly cleared by DataTransfer; set it again here so that
-    // data_transfer_req_ is freed by usb_request_release.
-    data_transfer_req_->release_frees = true;
-    usb_request_release(data_transfer_req_);
-  }
   completer(zx::ok());
 }
 
-void UsbMassStorageDevice::RequestQueue(usb_request_t* request,
-                                        const usb_request_complete_callback_t* completion) {
-  std::lock_guard<std::mutex> l(txn_lock_);
-  pending_requests_++;
-  UsbRequestContext context;
-  context.completion = *completion;
-  usb_request_complete_callback_t complete;
-  complete.callback = [](void* ctx, usb_request_t* req) {
-    UsbRequestContext context;
-    memcpy(&context,
-           reinterpret_cast<unsigned char*>(req) +
-               reinterpret_cast<UsbMassStorageDevice*>(ctx)->parent_req_size_,
-           sizeof(context));
-    reinterpret_cast<UsbMassStorageDevice*>(ctx)->pending_requests_--;
-    context.completion.callback(context.completion.ctx, req);
-  };
-  complete.ctx = this;
-  memcpy(reinterpret_cast<unsigned char*>(request) + parent_req_size_, &context, sizeof(context));
-  usb_.RequestQueue(request, &complete);
+void UsbMassStorageDevice::BulkInComplete(std::vector<fendpoint::Completion> completions) {
+  HandleEndpointComplete(bulk_in_, std::move(completions));
+}
+
+void UsbMassStorageDevice::BulkOutComplete(std::vector<fendpoint::Completion> completions) {
+  HandleEndpointComplete(bulk_out_, std::move(completions));
+}
+
+void UsbMassStorageDevice::HandleEndpointComplete(EndpointState& ep,
+                                                  std::vector<fendpoint::Completion> completions) {
+  for (auto& completion : completions) {
+    const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+    const size_t actual = completion.transfer_size().value_or(0);
+    std::optional<usb::FidlRequest> req;
+    if (auto& comp_req = completion.request(); comp_req.has_value()) {
+      req.emplace(std::move(*comp_req));
+    }
+
+    std::scoped_lock lock(ep.lock);
+    if (ep.active) {
+      ep.status = status;
+      ep.actual = actual;
+      ep.completed_req.reset();
+      if (req.has_value()) {
+        ep.completed_req.emplace(std::move(*req));
+      }
+      ep.active = false;
+      sync_completion_signal(&ep.completion);
+    } else if (req.has_value()) {
+      ep.client.PutRequest(std::move(*req));
+    }
+  }
+}
+
+void UsbMassStorageDevice::HandleEndpointUnbind(EndpointState& ep) {
+  std::scoped_lock lock(ep.lock);
+  ep.unbound = true;
+  if (ep.active) {
+    ep.status = ZX_ERR_IO_NOT_PRESENT;
+    ep.actual = 0;
+    ep.completed_req.reset();
+    ep.active = false;
+    sync_completion_signal(&ep.completion);
+  }
+}
+
+zx_status_t UsbMassStorageDevice::SyncTransfer(
+    EndpointState& ep, fit::inline_function<zx::result<>(usb::FidlRequest&), 64> prepare,
+    fit::inline_function<zx_status_t(usb::FidlRequest&, size_t), 64> on_complete) {
+  {
+    std::scoped_lock lock(ep.lock);
+    if (ep.stopping || ep.unbound) {
+      return ZX_ERR_IO_NOT_PRESENT;
+    }
+    ZX_ASSERT(!ep.active);
+  }
+
+  std::optional<usb::FidlRequest> req = ep.client.GetRequest();
+  if (!req.has_value()) {
+    fdf::error("UMS: no free USB request available");
+    return ZX_ERR_BAD_STATE;
+  }
+
+  if (zx::result<> prep_status = prepare(*req); prep_status.is_error()) {
+    ep.client.PutRequest(std::move(*req));
+    return prep_status.status_value();
+  }
+
+  {
+    std::scoped_lock lock(ep.lock);
+    if (ep.stopping || ep.unbound) {
+      ep.client.PutRequest(std::move(*req));
+      return ZX_ERR_IO_NOT_PRESENT;
+    }
+    ep.active = true;
+    ep.status = ZX_ERR_INTERNAL;
+    ep.actual = 0;
+    ep.completed_req.reset();
+    sync_completion_reset(&ep.completion);
+
+    // QueueRequest is a one-way FIDL send; holding ep.lock serializes it against
+    // ep.stopping so no request is queued after Stop() calls CancelAll().
+    fidl::OneWayStatus queue_status = ep.client.QueueRequest(std::move(*req));
+    if (!queue_status.ok()) {
+      ep.active = false;
+      return queue_status.status();
+    }
+  }
+
+  waiter_->Wait(&ep.completion, ZX_TIME_INFINITE);
+
+  zx_status_t status;
+  size_t actual;
+  std::optional<usb::FidlRequest> completed_req;
+  {
+    std::scoped_lock lock(ep.lock);
+    status = ep.status;
+    actual = ep.actual;
+    if (ep.completed_req.has_value()) {
+      completed_req.emplace(std::move(*ep.completed_req));
+      ep.completed_req.reset();
+    }
+  }
+  auto put_back = fit::defer([&] {
+    if (completed_req.has_value()) {
+      ep.client.PutRequest(std::move(*completed_req));
+    }
+  });
+
+  if (status == ZX_OK && on_complete) {
+    if (!completed_req.has_value()) {
+      return ZX_ERR_INTERNAL;
+    }
+    status = on_complete(*completed_req, actual);
+  }
+  return status;
 }
 
 // Performs the object initialization.
@@ -248,25 +413,73 @@ zx_status_t UsbMassStorageDevice::Init() {
   size_t max_in = usb.GetMaxTransferSize(bulk_in_addr);
   size_t max_out = usb.GetMaxTransferSize(bulk_out_addr);
   // SendCbw() accepts max transfer length of UINT32_MAX.
-  max_transfer_bytes_ = static_cast<uint32_t>((max_in < max_out ? max_in : max_out));
-  parent_req_size_ = usb.GetRequestSize();
-  ZX_DEBUG_ASSERT(parent_req_size_ != 0);
-  size_t usb_request_size = parent_req_size_ + sizeof(UsbRequestContext);
-  status = usb_request_alloc(&cbw_req_, sizeof(ums_cbw_t), bulk_out_addr, usb_request_size);
-  if (status != ZX_OK) {
-    return status;
-  }
-  status = usb_request_alloc(&data_req_, zx_system_get_page_size(), bulk_in_addr, usb_request_size);
-  if (status != ZX_OK) {
-    return status;
-  }
-  status = usb_request_alloc(&csw_req_, sizeof(ums_csw_t), bulk_in_addr, usb_request_size);
-  if (status != ZX_OK) {
-    return status;
+  max_transfer_bytes_ = static_cast<uint32_t>(
+      std::min<size_t>({max_in, max_out, std::numeric_limits<uint32_t>::max()}));
+  if (max_transfer_bytes_ < std::max(bulk_in_max_packet_, bulk_out_max_packet_)) {
+    fdf::error("UMS: max transfer size {} is smaller than max packet size", max_transfer_bytes_);
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
-  status = usb_request_alloc(&data_transfer_req_, 0, bulk_in_addr, usb_request_size);
-  if (status != ZX_OK) {
+  zx::result usb_fidl = incoming()->Connect<fuchsia_hardware_usb::UsbService::Device>();
+  if (usb_fidl.is_error()) {
+    fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
+    return usb_fidl.status_value();
+  }
+
+  auto ep_dispatcher = fdf::SynchronizedDispatcher::Create(
+      fdf::SynchronizedDispatcher::Options{}, "ums-ep",
+      [this](fdf_dispatcher_t*) { ep_shutdown_completion_.Signal(); });
+  if (ep_dispatcher.is_error()) {
+    fdf::error("Failed to create endpoint dispatcher: {}",
+               zx_status_get_string(ep_dispatcher.status_value()));
+    return ep_dispatcher.status_value();
+  }
+  ep_dispatcher_ = *std::move(ep_dispatcher);
+
+  auto cleanup_on_error = fit::defer([this] { ShutdownDevicesAndEndpoints(); });
+
+  bulk_buf_size_ = std::max<size_t>(kBulkBufferSize, zx_system_get_page_size());
+
+  auto init_endpoint = [&](EndpointState& ep, uint8_t ep_addr, const char* name) -> zx_status_t {
+    ep.client.SetOnUnbind([&ep](fidl::UnbindInfo) { HandleEndpointUnbind(ep); });
+    zx_status_t ep_status =
+        ep.client.Init(ep_addr, usb_fidl.value(), ep_dispatcher_.async_dispatcher());
+    if (ep_status != ZX_OK) {
+      fdf::error("Failed to init bulk {} endpoint: {}", name, zx_status_get_string(ep_status));
+      return ep_status;
+    }
+    if (ep.client.AddRequests(1, bulk_buf_size_) != 1) {
+      fdf::error("Failed to allocate bulk {} USB request", name);
+      return ZX_ERR_NO_MEMORY;
+    }
+    return ZX_OK;
+  };
+
+  if (status = init_endpoint(bulk_in_, bulk_in_addr_, "IN"); status != ZX_OK) {
+    return status;
+  }
+  // Flush and invalidate the bulk IN buffer once up front. Since the CPU never writes to
+  // bulk_in_, subsequent IN transfers only need post-DMA cache invalidation before reading.
+  {
+    std::optional<usb::FidlRequest> req = bulk_in_.client.GetRequest();
+    if (!req.has_value()) {
+      fdf::error("Failed to get bulk IN USB request for initial cache maintenance");
+      return ZX_ERR_BAD_STATE;
+    }
+    auto put_back = fit::defer([&] { bulk_in_.client.PutRequest(std::move(*req)); });
+    zx::result<usb::MappedVmo> mapped = GetMappedVmo(bulk_in_.client, *req, bulk_buf_size_);
+    if (mapped.is_error()) {
+      fdf::error("Failed to map bulk IN buffer for initial cache maintenance: {}", mapped);
+      return mapped.status_value();
+    }
+    status = zx_cache_flush(reinterpret_cast<const void*>(mapped->addr), bulk_buf_size_,
+                            ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
+    if (status != ZX_OK) {
+      fdf::error("Failed to flush/invalidate bulk IN buffer: {}", zx_status_get_string(status));
+      return status;
+    }
+  }
+  if (status = init_endpoint(bulk_out_, bulk_out_addr_, "OUT"); status != ZX_OK) {
     return status;
   }
 
@@ -299,6 +512,7 @@ zx_status_t UsbMassStorageDevice::Init() {
     fdf::error("Failed to start worker loop: {}", zx_status_get_string(status));
     return status;
   }
+  cleanup_on_error.cancel();
   return ZX_OK;
 }
 
@@ -336,72 +550,83 @@ zx_status_t UsbMassStorageDevice::Reset() {
 
 zx_status_t UsbMassStorageDevice::SendCbw(uint8_t lun, uint32_t transfer_length, uint8_t flags,
                                           uint8_t command_len, const void* command) {
-  usb_request_t* req = cbw_req_;
-
-  ums_cbw_t* cbw;
-  zx_status_t status = usb_request_mmap(req, (void**)&cbw);
-  if (status != ZX_OK) {
-    fdf::debug("UMS: usb request mmap failed: {}", zx_status_get_string(status));
-    return status;
+  ums_cbw_t cbw = {};
+  if (command_len > sizeof(cbw.CBWCB)) {
+    return ZX_ERR_INVALID_ARGS;
   }
 
-  memset(cbw, 0, sizeof(*cbw));
-  cbw->dCBWSignature = htole32(CBW_SIGNATURE);
-  cbw->dCBWTag = htole32(tag_send_++);
-  cbw->dCBWDataTransferLength = htole32(transfer_length);
-  cbw->bmCBWFlags = flags;
-  cbw->bCBWLUN = lun;
-  cbw->bCBWCBLength = command_len;
+  cbw.dCBWSignature = htole32(CBW_SIGNATURE);
+  cbw.dCBWTag = htole32(tag_send_++);
+  cbw.dCBWDataTransferLength = htole32(transfer_length);
+  cbw.bmCBWFlags = flags;
+  cbw.bCBWLUN = lun;
+  cbw.bCBWCBLength = command_len;
 
   // copy command_len bytes from the command passed in into the command_len
-  memcpy(cbw->CBWCB, command, command_len);
+  memcpy(cbw.CBWCB, command, command_len);
 
-  sync_completion_t completion;
-  usb_request_complete_callback_t complete = {
-      .callback = ReqComplete,
-      .ctx = &completion,
-  };
-  RequestQueue(req, &complete);
-  waiter_->Wait(&completion, ZX_TIME_INFINITE);
-  return req->response.status;
+  return SyncTransfer(
+      bulk_out_,
+      [&](usb::FidlRequest& req) -> zx::result<> {
+        req.clear_buffers();
+        zx::result<std::vector<size_t>> copied =
+            req.CachedCopyTo(0, &cbw, sizeof(cbw), bulk_out_.client.GetMapped());
+        if (copied.is_error()) {
+          return copied.take_error();
+        }
+        if (copied->size() != 1 || (*copied)[0] != sizeof(cbw)) {
+          return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+        }
+        return zx::ok();
+      },
+      [](usb::FidlRequest&, size_t actual) -> zx_status_t {
+        return actual == sizeof(ums_cbw_t) ? ZX_OK : ZX_ERR_IO;
+      });
 }
 
 zx_status_t UsbMassStorageDevice::ReadCsw(uint32_t* out_residue, bool retry) {
-  sync_completion_t completion;
-  usb_request_complete_callback_t complete = {
-      .callback = ReqComplete,
-      .ctx = &completion,
-  };
-
-  usb_request_t* csw_request = csw_req_;
-  RequestQueue(csw_request, &complete);
-  waiter_->Wait(&completion, ZX_TIME_INFINITE);
-  if (csw_request->response.status != ZX_OK) {
-    if (csw_request->response.status == ZX_ERR_IO_REFUSED) {
+  ums_csw_t csw = {};
+  size_t csw_actual = 0;
+  zx_status_t status = ReadSync(&csw, sizeof(csw), &csw_actual);
+  if (status != ZX_OK) {
+    if (status == ZX_ERR_IO_REFUSED) {
       if (retry) {
         Reset();
-        return csw_request->response.status;
+        return status;
       }
       // Stalled. Clear Bulk In endpoint and try to receive CSW again.
-      auto status = usb_.ResetEndpoint(bulk_in_addr_);
-      if (status != ZX_OK) {
-        fdf::error("ResetEndpoint failed {}", zx_status_get_string(status));
-        return status;
+      zx_status_t reset_status = usb_.ResetEndpoint(bulk_in_addr_);
+      if (reset_status != ZX_OK) {
+        fdf::error("ResetEndpoint failed {}", zx_status_get_string(reset_status));
+        return reset_status;
       }
       constexpr uint8_t request_type = kStandardEndpointOut;
-      status = usb_.ClearFeature(request_type, fdescriptor::FeatureSelector::kEndpointHalt,
-                                 bulk_in_addr_, ZX_TIME_INFINITE);
-      if (status != ZX_OK) {
-        fdf::error("UMS: clear endpoint halt failed: {}", zx_status_get_string(status));
-        return status;
+      reset_status = usb_.ClearFeature(request_type, fdescriptor::FeatureSelector::kEndpointHalt,
+                                       bulk_in_addr_, ZX_TIME_INFINITE);
+      if (reset_status != ZX_OK) {
+        fdf::error("UMS: clear endpoint halt failed: {}", zx_status_get_string(reset_status));
+        return reset_status;
       }
       return ReadCsw(out_residue, true);
     }
-    fdf::error("UMS: ReadCsw failed with status {}",
-               zx_status_get_string(csw_request->response.status));
-    return csw_request->response.status;
+    bool stopping = false;
+    {
+      std::scoped_lock lock(bulk_in_.lock);
+      stopping = bulk_in_.stopping;
+    }
+    if (stopping && IsExpectedShutdownStatus(status)) {
+      fdf::debug("UMS: ReadCsw aborted during shutdown: {}", zx_status_get_string(status));
+    } else {
+      fdf::error("UMS: ReadCsw failed with status {}", zx_status_get_string(status));
+    }
+    return status;
   }
-  csw_status_t csw_error = VerifyCsw(csw_request, out_residue);
+  csw_status_t csw_error = CSW_INVALID;
+  if (csw_actual != sizeof(ums_csw_t)) {
+    fdf::warn("UMS: unexpected CSW length: got {}, expected {}", csw_actual, sizeof(ums_csw_t));
+  } else {
+    csw_error = VerifyCsw(csw, out_residue);
+  }
 
   if (csw_error == CSW_SUCCESS) {
     return ZX_OK;
@@ -417,10 +642,7 @@ zx_status_t UsbMassStorageDevice::ReadCsw(uint32_t* out_residue, bool retry) {
   }
 }
 
-csw_status_t UsbMassStorageDevice::VerifyCsw(usb_request_t* csw_request, uint32_t* out_residue) {
-  ums_csw_t csw = {};
-  [[maybe_unused]] size_t result = usb_request_copy_from(csw_request, &csw, sizeof(csw), 0);
-
+csw_status_t UsbMassStorageDevice::VerifyCsw(const ums_csw_t& csw, uint32_t* out_residue) {
   // check signature is "USBS"
   if (letoh32(csw.dCSWSignature) != CSW_SIGNATURE) {
     fdf::debug("UMS: invalid CSW sig: {:08x}", letoh32(csw.dCSWSignature));
@@ -446,18 +668,41 @@ csw_status_t UsbMassStorageDevice::VerifyCsw(usb_request_t* csw_request, uint32_
   return CSW_SUCCESS;
 }
 
-zx_status_t UsbMassStorageDevice::ReadSync(size_t transfer_length) {
+zx_status_t UsbMassStorageDevice::ReadSync(void* out_data, size_t transfer_length,
+                                           size_t* out_actual) {
   // Read response code from device
-  usb_request_t* read_request = data_req_;
-  read_request->header.length = transfer_length;
-  sync_completion_t completion;
-  usb_request_complete_callback_t complete = {
-      .callback = ReqComplete,
-      .ctx = &completion,
-  };
-  RequestQueue(read_request, &complete);
-  sync_completion_wait(&completion, ZX_TIME_INFINITE);
-  return read_request->response.status;
+  return SyncTransfer(
+      bulk_in_,
+      [&](usb::FidlRequest& req) -> zx::result<> {
+        if (transfer_length > bulk_buf_size_) {
+          return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+        }
+        if (!req->data().has_value() || req->data()->empty()) {
+          return zx::error(ZX_ERR_INTERNAL);
+        }
+        req.clear_buffers();
+        (*req->data())[0].offset(0).size(transfer_length);
+        return zx::ok();
+      },
+      [&](usb::FidlRequest& req, size_t actual) -> zx_status_t {
+        if (out_actual != nullptr) {
+          *out_actual = actual;
+        }
+        memset(out_data, 0, transfer_length);
+        const size_t to_copy = std::min(actual, transfer_length);
+        if (to_copy == 0) {
+          return ZX_OK;
+        }
+        zx::result<std::vector<size_t>> copied =
+            req.CachedCopyFrom(0, out_data, to_copy, bulk_in_.client.GetMapped());
+        if (copied.is_error()) {
+          return copied.status_value();
+        }
+        if (copied->size() != 1 || (*copied)[0] != to_copy) {
+          return ZX_ERR_IO;
+        }
+        return ZX_OK;
+      });
 }
 
 zx_status_t UsbMassStorageDevice::ExecuteCommandSync(uint8_t target, uint16_t lun, iovec cdb,
@@ -475,7 +720,6 @@ zx_status_t UsbMassStorageDevice::ExecuteCommandSync(uint8_t target, uint16_t lu
   }
   const bool read_data_transfer = !is_write && data.iov_base != nullptr;
   if (read_data_transfer && data.iov_len > zx_system_get_page_size()) {
-    // data_req_ has a size of zx_system_get_page_size().
     fdf::error("Read data transfer request exceeding page size.");
     return ZX_ERR_INVALID_ARGS;
   }
@@ -491,80 +735,152 @@ zx_status_t UsbMassStorageDevice::ExecuteCommandSync(uint8_t target, uint16_t lu
                                         : fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
                                static_cast<uint8_t>(cdb.iov_len), cdb.iov_base);
   if (status != ZX_OK) {
-    fdf::warn("UMS: SendCbw failed with status {}", zx_status_get_string(status));
+    if (is_dead() && IsExpectedShutdownStatus(status)) {
+      fdf::debug("UMS: SendCbw aborted during shutdown: {}", zx_status_get_string(status));
+    } else {
+      fdf::warn("UMS: SendCbw failed with status {}", zx_status_get_string(status));
+    }
     return status;
   }
 
   if (read_data_transfer) {
     // read response
-    status = ReadSync(data.iov_len);
+    status = ReadSync(data.iov_base, data.iov_len);
     if (status != ZX_OK) {
-      fdf::warn("UMS: ReadSync failed with status {}", zx_status_get_string(status));
+      if (is_dead() && IsExpectedShutdownStatus(status)) {
+        fdf::debug("UMS: ReadSync aborted during shutdown: {}", zx_status_get_string(status));
+      } else {
+        fdf::warn("UMS: ReadSync failed with status {}", zx_status_get_string(status));
+      }
       return status;
     }
   }
 
   // wait for CSW
-  status = ReadCsw(NULL);
-  if (status == ZX_OK && read_data_transfer) {
-    memset(data.iov_base, 0, data.iov_len);
-    [[maybe_unused]] auto result = usb_request_copy_from(data_req_, data.iov_base, data.iov_len, 0);
-  }
-  return status;
+  return ReadCsw(nullptr);
 }
 
 zx_status_t UsbMassStorageDevice::DataTransfer(zx_handle_t vmo_handle, zx_off_t offset,
                                                size_t length, uint8_t ep_address) {
-  usb_request_t* req = data_transfer_req_;
-
-  zx_status_t status = usb_request_init(req, vmo_handle, offset, length, ep_address);
-  if (status != ZX_OK) {
-    return status;
+  if (length == 0) {
+    return ZX_OK;
+  }
+  zx_off_t end_offset = 0;
+  if (__builtin_add_overflow(offset, length, &end_offset)) {
+    return ZX_ERR_OUT_OF_RANGE;
   }
 
-  sync_completion_t completion;
-  usb_request_complete_callback_t complete = {
-      .callback = ReqComplete,
-      .ctx = &completion,
-  };
-  RequestQueue(req, &complete);
-  waiter_->Wait(&completion, ZX_TIME_INFINITE);
+  const bool is_in = ep_address == bulk_in_addr_;
+  ZX_DEBUG_ASSERT(is_in || ep_address == bulk_out_addr_);
+  EndpointState& ep = is_in ? bulk_in_ : bulk_out_;
+  const size_t ep_max_packet = is_in ? bulk_in_max_packet_ : bulk_out_max_packet_;
 
-  status = req->response.status;
-  if (status == ZX_OK && req->response.actual != length) {
-    status = ZX_ERR_IO;
+  size_t max_chunk = std::min<size_t>(bulk_buf_size_, max_transfer_bytes_);
+  max_chunk -= max_chunk % ep_max_packet;
+  ZX_ASSERT(max_chunk > 0);
+
+  size_t transferred = 0;
+  while (transferred < length) {
+    const size_t chunk_len = std::min(length - transferred, max_chunk);
+    zx_status_t status;
+    if (is_in) {
+      status = SyncTransfer(
+          ep,
+          [&](usb::FidlRequest& req) -> zx::result<> {
+            if (!req->data().has_value() || req->data()->empty()) {
+              return zx::error(ZX_ERR_INTERNAL);
+            }
+            req.clear_buffers();
+            (*req->data())[0].offset(0).size(chunk_len);
+            return zx::ok();
+          },
+          [&](usb::FidlRequest& req, size_t actual) -> zx_status_t {
+            if (actual != chunk_len) {
+              return ZX_ERR_IO;
+            }
+            zx::result<usb::MappedVmo> mapped = GetMappedVmo(ep.client, req, actual);
+            if (mapped.is_error()) {
+              return mapped.status_value();
+            }
+            const void* addr = reinterpret_cast<const void*>(mapped->addr);
+            zx_status_t cache_status =
+                zx_cache_flush(addr, actual, ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
+            if (cache_status != ZX_OK) {
+              return cache_status;
+            }
+            return zx_vmo_write(vmo_handle, addr, offset + transferred, actual);
+          });
+    } else {
+      status = SyncTransfer(
+          ep,
+          [&](usb::FidlRequest& req) -> zx::result<> {
+            zx::result<usb::MappedVmo> mapped = GetMappedVmo(ep.client, req, chunk_len);
+            if (mapped.is_error()) {
+              return mapped.take_error();
+            }
+            void* addr = reinterpret_cast<void*>(mapped->addr);
+            zx_status_t read_status =
+                zx_vmo_read(vmo_handle, addr, offset + transferred, chunk_len);
+            if (read_status != ZX_OK) {
+              return zx::error(read_status);
+            }
+            req.clear_buffers();
+            (*req->data())[0].offset(0).size(chunk_len);
+            return zx::make_result(zx_cache_flush(addr, chunk_len, ZX_CACHE_FLUSH_DATA));
+          },
+          [&](usb::FidlRequest&, size_t actual) -> zx_status_t {
+            return actual == chunk_len ? ZX_OK : ZX_ERR_IO;
+          });
+    }
+    if (status != ZX_OK) {
+      return status;
+    }
+    transferred += chunk_len;
   }
+  return ZX_OK;
+}
 
-  usb_request_release(req);
-  return status;
+zx_status_t UsbMassStorageDevice::DataTransferImmediate(std::span<const uint8_t> data) {
+  if (data.empty()) {
+    return ZX_OK;
+  }
+  size_t max_chunk = std::min<size_t>(bulk_buf_size_, max_transfer_bytes_);
+  max_chunk -= max_chunk % bulk_out_max_packet_;
+  ZX_ASSERT(max_chunk > 0);
+
+  size_t transferred = 0;
+  while (transferred < data.size()) {
+    const size_t chunk_len = std::min(data.size() - transferred, max_chunk);
+    zx_status_t status = SyncTransfer(
+        bulk_out_,
+        [&](usb::FidlRequest& req) -> zx::result<> {
+          req.clear_buffers();
+          zx::result<std::vector<size_t>> copied = req.CachedCopyTo(
+              0, data.data() + transferred, chunk_len, bulk_out_.client.GetMapped());
+          if (copied.is_error()) {
+            return copied.take_error();
+          }
+          if (copied->size() != 1 || (*copied)[0] != chunk_len) {
+            return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+          }
+          return zx::ok();
+        },
+        [&](usb::FidlRequest&, size_t actual) -> zx_status_t {
+          return actual == chunk_len ? ZX_OK : ZX_ERR_IO;
+        });
+    if (status != ZX_OK) {
+      return status;
+    }
+    transferred += chunk_len;
+  }
+  return ZX_OK;
 }
 
 zx_status_t UsbMassStorageDevice::DoTransaction(scsi::ScsiRequest& req, uint8_t lun,
                                                 std::string_view action) {
+  const bool has_immediate = !req.immediate_data().empty();
   const size_t num_bytes =
-      req.immediate_data().size() > 0 ? req.immediate_data().size() : req.transfer_length_bytes();
-
-  zx::vmo data_vmo;
-  fzl::VmoMapper mapper;
-  zx_handle_t vmo_handle = ZX_HANDLE_INVALID;
-  zx_off_t vmo_offset = 0;
-
-  if (num_bytes) {
-    if (req.immediate_data().size() > 0) {
-      // For requests with immediate data (e.g. UNMAP), allocate a temporary buffer before
-      // sending CBW so we don't leave the USB device waiting for data on failure.
-      if (zx::result<> result = AllocatePages(data_vmo, mapper, num_bytes); result.is_error()) {
-        fdf::error("Failed to allocate data buffer: {}", result);
-        return result.status_value();
-      }
-      memcpy(mapper.start(), req.immediate_data().data(), num_bytes);
-      vmo_handle = data_vmo.get();
-      vmo_offset = 0;
-    } else {
-      vmo_handle = req.data_vmo()->get();
-      vmo_offset = req.vmo_offset();
-    }
-  }
+      has_immediate ? req.immediate_data().size() : req.transfer_length_bytes();
 
   const uint8_t flags = req.is_write() ? fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut)
                                        : fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn);
@@ -573,12 +889,22 @@ zx_status_t UsbMassStorageDevice::DoTransaction(scsi::ScsiRequest& req, uint8_t 
   zx_status_t status = SendCbw(lun, static_cast<uint32_t>(num_bytes), flags,
                                static_cast<uint8_t>(req.cdb().size()), req.cdb().data());
   if (status != ZX_OK) {
-    fdf::warn("UMS: SendCbw during {} failed with status {}", action, zx_status_get_string(status));
+    if (is_dead() && IsExpectedShutdownStatus(status)) {
+      fdf::debug("UMS: SendCbw during {} aborted during shutdown: {}", action,
+                 zx_status_get_string(status));
+    } else {
+      fdf::warn("UMS: SendCbw during {} failed with status {}", action,
+                zx_status_get_string(status));
+    }
     return status;
   }
 
   if (num_bytes) {
-    status = DataTransfer(vmo_handle, vmo_offset, num_bytes, ep_address);
+    if (has_immediate) {
+      status = DataTransferImmediate(req.immediate_data());
+    } else {
+      status = DataTransfer(req.data_vmo()->get(), req.vmo_offset(), num_bytes, ep_address);
+    }
     if (status != ZX_OK) {
       return status;
     }
@@ -694,21 +1020,6 @@ zx_status_t UsbMassStorageDevice::CheckLunsReady() {
   return final_status;
 }
 
-zx::result<> UsbMassStorageDevice::AllocatePages(zx::vmo& vmo, fzl::VmoMapper& mapper,
-                                                 size_t size) {
-  const uint32_t data_size =
-      fbl::round_up(safemath::checked_cast<uint32_t>(size), zx_system_get_page_size());
-  if (zx_status_t status = zx::vmo::create(data_size, 0, &vmo); status != ZX_OK) {
-    return zx::error(status);
-  }
-
-  if (zx_status_t status = mapper.Map(vmo, 0, data_size); status != ZX_OK) {
-    fdf::error("Failed to map IO buffer: {}", zx_status_get_string(status));
-    return zx::error(status);
-  }
-  return zx::ok();
-}
-
 void UsbMassStorageDevice::WorkerLoop() {
   bool wait = true;
   while (1) {
@@ -782,7 +1093,9 @@ void UsbMassStorageDevice::WorkerLoop() {
     }
     zx_status_t status = DoTransaction(txn.request, txn.lun, action);
     if (status != ZX_OK) {
-      if (txn.request.transfer_length() > 0) {
+      if (is_dead() && IsExpectedShutdownStatus(status)) {
+        fdf::debug("UMS: {} aborted during shutdown: {}", action, zx_status_get_string(status));
+      } else if (txn.request.transfer_length() > 0) {
         fdf::error("UMS: {} of {} blocks @ {} failed: {}", action, txn.request.transfer_length(),
                    txn.request.device_offset(), zx_status_get_string(status));
       } else {

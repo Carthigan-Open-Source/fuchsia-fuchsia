@@ -231,3 +231,108 @@ async fn test_cc_read_errors_propagate_and_recover() {
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(tcpc.cc_status(), CcStatus::default());
 }
+
+/// Verifies that a brief `< tPDDebounce` `SNK.Open` glitch in `AttachWait.SNK` stays in
+/// `AttachWait.SNK` and restarts a fresh `tCCDebounce` when `SNK.Rp` returns (from either
+/// `DebouncingCc` or `WaitingForVbus`), while `>= tPDDebounce` exits to `Unattached` (R2.5
+/// §4.5.2.2.4.2).
+#[fuchsia::test]
+fn test_sink_open_glitch_restarts_cc_debounce() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(150);
+    const PD_DEB: zx::BootDuration = zx::BootDuration::from_millis(15);
+    const ELAPSED_BEFORE_GLITCH: zx::BootDuration = zx::BootDuration::from_millis(100);
+    const GLITCH_DURATION: zx::BootDuration = zx::BootDuration::from_millis(10);
+    const REMAINING_FROM_FIRST_WINDOW: zx::BootDuration = zx::BootDuration::from_nanos(
+        CC_DEB.into_nanos() - ELAPSED_BEFORE_GLITCH.into_nanos() - GLITCH_DURATION.into_nanos(),
+    );
+    const REMAINING_IN_FRESH_WINDOW: zx::BootDuration = zx::BootDuration::from_nanos(
+        CC_DEB.into_nanos() - REMAINING_FROM_FIRST_WINDOW.into_nanos(),
+    );
+    let new_drp =
+        || FakeTimeHarness::new(OPEN, |p| p.with_cc_debounce(CC_DEB).with_pd_debounce(PD_DEB));
+
+    // 1. Glitch shorter than `tPDDebounce` during `tCCDebounce` restarts a fresh `tCCDebounce`.
+    {
+        let mut h = new_drp();
+        h.tcpc.set_vbus_present(true);
+        h.cc_alert(SNK_CC1, None).unwrap();
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        assert!(!h.advance(ELAPSED_BEFORE_GLITCH));
+        h.cc_alert(OPEN, None).unwrap();
+        assert!(!h.advance(GLITCH_DURATION));
+        h.cc_alert(SNK_CC1, None).unwrap();
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        assert!(!h.advance(REMAINING_FROM_FIRST_WINDOW));
+        assert!(!h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        h.advance_to_expiry(REMAINING_IN_FRESH_WINDOW);
+        assert!(h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+        assert_eq!(h.tcpc.orientation(), Some(Orientation::Normal));
+        h.cancel_scope();
+    }
+
+    // 2. Returning on the opposite CC pin within `tPDDebounce` restarts a fresh `tCCDebounce`.
+    {
+        let mut h = new_drp();
+        h.tcpc.set_vbus_present(true);
+        h.cc_alert(SNK_CC1, None).unwrap();
+        assert!(!h.advance(ELAPSED_BEFORE_GLITCH));
+        h.cc_alert(OPEN, None).unwrap();
+        assert!(!h.advance(GLITCH_DURATION));
+        h.cc_alert(SNK_CC2, None).unwrap();
+        h.advance_to_expiry(CC_DEB);
+        assert!(h.tcpc.is_connected());
+        assert_eq!(h.tcpc.orientation(), Some(Orientation::Reverse));
+        h.cancel_scope();
+    }
+
+    // 3. Glitch shorter than `tPDDebounce` during `WaitingForVbus` restarts a fresh `tCCDebounce`
+    // when `SNK.Rp` returns, even if VBUS becomes present during the glitch.
+    {
+        let mut h = new_drp();
+        h.tcpc.set_vbus_present(false);
+        h.cc_alert(SNK_CC1, None).unwrap();
+        h.advance_to_expiry(CC_DEB);
+        assert!(!h.tcpc.is_connected());
+        assert!(!h.tcpc.is_busy());
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+
+        h.cc_alert(OPEN, None).unwrap();
+        assert!(!h.advance(GLITCH_DURATION));
+        h.tcpc.set_vbus_present(true);
+        h.vbus_alert(None).unwrap();
+        assert!(!h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        h.cc_alert(SNK_CC1, None).unwrap();
+        assert!(!h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        h.advance_to_expiry(CC_DEB);
+        assert!(h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+        h.cancel_scope();
+    }
+
+    // 4. Sustained `SNK.Open` for the full `tPDDebounce` exits `AttachWait.SNK` to
+    // `Unattached.SRC` (DRP) or `Unattached.SNK` (Sink).
+    {
+        let mut h = new_drp();
+        h.cc_alert(SNK_CC1, None).unwrap();
+        h.cc_alert(OPEN, None).unwrap();
+        h.advance_to_expiry(PD_DEB);
+        assert!(!h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSrc);
+        h.cancel_scope();
+    }
+    {
+        let mut h = FakeTimeHarness::new(OPEN, |p| {
+            p.with_port_type(PortType::Sink).with_cc_debounce(CC_DEB).with_pd_debounce(PD_DEB)
+        });
+        h.cc_alert(SNK_CC1, None).unwrap();
+        h.cc_alert(OPEN, None).unwrap();
+        h.advance_to_expiry(PD_DEB);
+        assert!(!h.tcpc.is_connected());
+        assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+        h.cancel_scope();
+    }
+}

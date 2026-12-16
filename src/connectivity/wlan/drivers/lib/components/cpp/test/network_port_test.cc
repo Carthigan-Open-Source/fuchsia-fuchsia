@@ -401,6 +401,12 @@ TEST_F(NetworkPortTestWithPort, PortStatus) {
   });
   // When the port goes online it should call PortStatusChanged and the flags field should now
   // indicate that the port is online.
+  zx::eventpair online_lease, online_lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &online_lease, &online_lease_peer));
+  zx_info_handle_basic_t online_lease_info{};
+  ASSERT_OK(online_lease.get_info(ZX_INFO_HANDLE_BASIC, &online_lease_info,
+                                  sizeof(online_lease_info), nullptr, nullptr));
+
   libsync::Completion port_status_changed;
   netdev_ifc_.port_status_changed_ =
       [&](fuchsia_hardware_network_driver::wire::NetworkDeviceIfcPortStatusChangedRequest* request,
@@ -408,9 +414,19 @@ TEST_F(NetworkPortTestWithPort, PortStatus) {
         EXPECT_EQ(request->id, kPortId);
         EXPECT_EQ(request->new_status.mtu(), kModifiedMtu);
         EXPECT_EQ(request->new_status.flags(), kOnline);
+        EXPECT_TRUE(request->wake_lease.is_valid());
+        if (request->wake_lease.is_valid()) {
+          zx_info_handle_basic_t received_info{};
+          zx_status_t status = request->wake_lease.get_info(
+              ZX_INFO_HANDLE_BASIC, &received_info, sizeof(received_info), nullptr, nullptr);
+          EXPECT_OK(status);
+          if (status == ZX_OK) {
+            EXPECT_EQ(received_info.koid, online_lease_info.koid);
+          }
+        }
         port_status_changed.Signal();
       };
-  port_->SetPortOnline(true);
+  port_->SetPortOnline(true, std::move(online_lease));
   port_status_changed.Wait();
   // Ensure that the interface implementation gets to modify the same status if it wants to.
   EXPECT_TRUE(port_->IsOnline());
@@ -424,19 +440,35 @@ TEST_F(NetworkPortTestWithPort, PortStatus) {
   EXPECT_TRUE(port_->IsOnline());
   ASSERT_FALSE(port_status_changed.signaled());
 
-  // Setting the port to offline should clear the flags field.
+  // Setting the port to offline should clear the flags field and forward the wake lease.
+  zx::eventpair offline_lease, offline_lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &offline_lease, &offline_lease_peer));
+  zx_info_handle_basic_t offline_lease_info{};
+  ASSERT_OK(offline_lease.get_info(ZX_INFO_HANDLE_BASIC, &offline_lease_info,
+                                   sizeof(offline_lease_info), nullptr, nullptr));
+
   netdev_ifc_.port_status_changed_ =
       [&](fuchsia_hardware_network_driver::wire::NetworkDeviceIfcPortStatusChangedRequest* request,
           fdf::Arena& arena, auto& completer) {
         EXPECT_EQ(request->id, kPortId);
         EXPECT_EQ(request->new_status.flags(), fuchsia_hardware_network::wire::StatusFlags{});
+        EXPECT_TRUE(request->wake_lease.is_valid());
+        if (request->wake_lease.is_valid()) {
+          zx_info_handle_basic_t received_info{};
+          zx_status_t status = request->wake_lease.get_info(
+              ZX_INFO_HANDLE_BASIC, &received_info, sizeof(received_info), nullptr, nullptr);
+          EXPECT_OK(status);
+          if (status == ZX_OK) {
+            EXPECT_EQ(received_info.koid, offline_lease_info.koid);
+          }
+        }
         port_status_changed.Signal();
       };
   EXPECT_CALL(port_ifc_, PortGetStatus).WillOnce([&](fuchsia_hardware_network::PortStatus* status) {
     EXPECT_EQ(status->flags(), fuchsia_hardware_network::wire::StatusFlags{});
     port_get_status_called.Signal();
   });
-  port_->SetPortOnline(false);
+  port_->SetPortOnline(false, std::move(offline_lease));
   port_status_changed.Wait();
   EXPECT_FALSE(port_->IsOnline());
 

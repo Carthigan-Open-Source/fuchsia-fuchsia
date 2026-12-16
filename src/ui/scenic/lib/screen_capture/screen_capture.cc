@@ -80,9 +80,10 @@ void ScreenCapture::Configure(
   }
 
   // Release any existing buffers and reset image_ids_ and available_buffers_
-  // TODO(https://fxbug.dev/592727814): Calling `Configure()` again while a previous `Configure()`'s
-  // import continuations are pending leaks imported images, and overlapping `Configure()` calls let
-  // stale continuations corrupt `image_ids_`, `available_buffers_`, and `configure_state_`.
+  // TODO(https://fxbug.dev/584250961): Destroying `ScreenCapture` or calling `Configure()` again
+  // while a previous `Configure()`'s import continuations are pending leaks imported images, and
+  // overlapping `Configure()` calls let stale continuations corrupt `image_ids_`,
+  // `available_buffers_`, and `configure_state_`.
   ClearImages(ConfigureState::kConfiguring);
 
   // Create the associated metadata. Note that clients are responsible for ensuring reasonable
@@ -98,10 +99,9 @@ void ScreenCapture::Configure(
   fpromise::sequencer seq;
   std::vector<fpromise::promise<>> promises;
   promises.reserve(args.buffer_count());
-  // `ImportBufferImage()` defers its renderer import until its promise is first polled, so `seq`
-  // runs each buffer's whole import (the initial render-target import, the per-collection readback
-  // reset and the fallback imports) in buffer order, and later buffers observe the first buffer's
-  // reset.
+  // The loop starts each buffer's initial render-target import eagerly, and `seq` orders the
+  // continuations (the per-collection readback reset and fallback imports) in buffer order so later
+  // buffers observe the first buffer's reset.
   for (uint32_t i = 0; i < args.buffer_count(); i++) {
     metadata.identifier = allocation::GenerateUniqueImageId();
     metadata.vmo_index = i;

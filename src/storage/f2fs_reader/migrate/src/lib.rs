@@ -7,7 +7,7 @@
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use f2fs_reader::{
     AdviseFlags, BLOCK_SIZE as F2FS_BLOCK_SIZE, F2fsReader, FileType, Flags, FsVerityDescriptor,
-    InlineFlags, Inode, NEW_ADDR, NULL_ADDR, XattrIndex,
+    InlineFlags, Inode, NEW_ADDR, NULL_ADDR, XattrEntry, XattrIndex,
 };
 use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::object_handle::{ObjectHandle, ObjectProperties};
@@ -16,11 +16,12 @@ use fxfs::object_store::journal::super_block::SuperBlockInstance;
 use fxfs::object_store::transaction::{LockKey, Mutation, Options, Transaction, lock_keys};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
-    AttributeId, AttributeKey, DataObjectHandle, DirType, Directory, ExtentValue, FSCRYPT_KEY_ID,
-    FscryptDirInfo, FscryptPolicyFlags, FsverityMetadata, HandleOptions, MAX_INLINE_SYMLINK_SIZE,
+    AttributeId, AttributeKey, DataObjectHandle, DirType, Directory, ExtendedAttributeValue,
+    ExtentValue, FSCRYPT_KEY_ID, FscryptDirInfo, FscryptPolicyFlags, FsverityMetadata,
+    HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE,
     NewChildStoreOptions, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore,
-    ObjectStoreTrait, ObjectValue, PosixAttributes, StoreObjectHandle, StoreOptions, Timestamp,
-    VOLUME_DATA_KEY_ID,
+    ObjectStoreTrait, ObjectValue, PosixAttributes, SetExtendedAttributeMode, StoreObjectHandle,
+    StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
 };
 use fxfs_crypto::{Crypt, EncryptionKey, MAX_SYMLINK_LEN};
 use std::collections::HashSet;
@@ -58,52 +59,123 @@ fn inode_to_object_attributes(inode: &Inode) -> ObjectAttributes {
     }
 }
 
-/// Helper to move xattr from `inode` to object with `object_id`, handling special cases. Returns
-/// the verity descriptor offset if present, as this will not be migrated into another xattr.
+/// Identifies an F2FS inode and its migrated Fxfs object that have one or more extended attributes
+/// larger than `MAX_INLINE_XATTR_SIZE` to be copied by [`copy_large_xattrs`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LargeXattrObject {
+    pub ino: u32,
+    pub object_id: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ClassifiedXattr {
+    Migrated(Vec<u8>),
+    Verity,
+    Ignored,
+}
+
+/// Classifies an F2FS xattr into its migrated Fxfs extended attribute name, an fs-verity
+/// descriptor xattr, or an F2FS-internal xattr ignored during migration.
+fn classify_xattr(xattr: &XattrEntry) -> Result<ClassifiedXattr, Error> {
+    match xattr.index {
+        XattrIndex::User => {
+            let name = [b"user.".as_slice(), &*xattr.name].concat();
+            ensure!(
+                name.len() <= MAX_XATTR_NAME_SIZE,
+                "xattr name too long ({} > {MAX_XATTR_NAME_SIZE})",
+                name.len()
+            );
+            Ok(ClassifiedXattr::Migrated(name))
+        }
+        XattrIndex::Encryption => {
+            // This is interpreted via inode.context. We can ignore this xattr.
+            ensure!(&*xattr.name == b"c", "unexpected encryption xattr {:?}", xattr.name);
+            Ok(ClassifiedXattr::Ignored)
+        }
+        XattrIndex::Security => {
+            ensure!(
+                &*xattr.name == b"selinux" || &*xattr.name == b"sehash",
+                "unexpected security xattr {:?}",
+                xattr.name
+            );
+            Ok(ClassifiedXattr::Migrated([b"security.".as_slice(), &*xattr.name].concat()))
+        }
+        XattrIndex::PosixAclDefault | XattrIndex::PosixAclAccess => {
+            // TODO(https://fxbug.dev/450498061): Support this.
+            Ok(ClassifiedXattr::Ignored)
+        }
+        XattrIndex::Verity => Ok(ClassifiedXattr::Verity),
+        _ => bail!("Unexpected xattr {xattr:?}"),
+    }
+}
+
+/// Inserts an object record into `store` and updates quota usage for its attributes.
+fn insert_object(
+    store: &ObjectStore,
+    transaction: &mut Transaction<'_>,
+    object_id: u64,
+    kind: ObjectKind,
+    attributes: ObjectAttributes,
+    allocated_size: u64,
+) -> Result<(), Error> {
+    store.update_quota_usage(transaction, None, Some((&attributes, allocated_size)))?;
+    transaction.add(
+        store.store_object_id(),
+        Mutation::insert_object(
+            ObjectKey::object(object_id),
+            ObjectValue::Object { kind, attributes, legacy_allocated_size: 0 },
+        ),
+    );
+    if allocated_size > 0 {
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(object_id),
+                ObjectValue::AllocatedSize(allocated_size),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Helper to move inline xattrs (`<= MAX_INLINE_XATTR_SIZE`) from `xattrs` to `object_id`,
+/// handling special cases. Objects with larger xattrs are recorded once in `xattrs_to_copy` so
+/// they can be written via [`copy_large_xattrs`] once allocations are enabled. Returns the verity
+/// descriptor range if present, as this will not be migrated into an Fxfs xattr.
 fn migrate_xattr(
-    inode: &Inode,
+    ino: u32,
+    xattrs: &[XattrEntry],
+    file_size: u64,
     object_id: u64,
     store: &ObjectStore,
     transaction: &mut Transaction<'_>,
+    xattrs_to_copy: &mut Vec<LargeXattrObject>,
 ) -> Result<Option<Range<u64>>, Error> {
-    let mut verity_decriptor_offset = None;
-    for xattr in &inode.xattr {
-        match xattr.index {
-            XattrIndex::User => {
-                let mut name: Vec<u8> = b"user.".into();
-                name.extend_from_slice(&xattr.name);
-                transaction.add(
-                    store.store_object_id(),
-                    Mutation::replace_or_insert_object(
-                        ObjectKey::extended_attribute(object_id, name),
-                        ObjectValue::inline_extended_attribute(xattr.value.to_vec()),
-                    ),
-                );
-            }
-            XattrIndex::Encryption => {
-                // This is interpreted via inode.context. We can ignore this xattr.
-                ensure!(&*xattr.name == b"c", "unexpected encryption xattr {:?}", xattr.name);
-            }
-            XattrIndex::Security => {
+    let mut verity_descriptor_range = None;
+    let mut has_large_xattrs = false;
+    let mut seen_names = HashSet::new();
+    for xattr in xattrs {
+        match classify_xattr(xattr)? {
+            ClassifiedXattr::Migrated(name) => {
                 ensure!(
-                    &*xattr.name == b"selinux" || &*xattr.name == b"sehash",
-                    "unexpected security xattr {:?}",
-                    xattr.name
+                    seen_names.insert(name.clone()),
+                    "duplicate xattr {} on ino {ino}",
+                    String::from_utf8_lossy(&name)
                 );
-                let mut name: Vec<u8> = b"security.".into();
-                name.extend_from_slice(&xattr.name);
-                transaction.add(
-                    store.store_object_id(),
-                    Mutation::replace_or_insert_object(
-                        ObjectKey::extended_attribute(object_id, name),
-                        ObjectValue::inline_extended_attribute(xattr.value.to_vec()),
-                    ),
-                );
+                if xattr.value.len() <= MAX_INLINE_XATTR_SIZE {
+                    transaction.add(
+                        store.store_object_id(),
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::extended_attribute(object_id, name),
+                            ObjectValue::inline_extended_attribute(xattr.value.to_vec()),
+                        ),
+                    );
+                } else {
+                    has_large_xattrs = true;
+                }
             }
-            XattrIndex::PosixAclDefault | XattrIndex::PosixAclAccess => {
-                // TODO(https://fxbug.dev/450498061): Support this.
-            }
-            XattrIndex::Verity => {
+            ClassifiedXattr::Verity => {
+                ensure!(verity_descriptor_range.is_none(), "duplicate verity xattr on ino {ino}");
                 ensure!(&*xattr.name == b"v", "unexpected verity xattr {:?}", xattr.name);
                 ensure!(xattr.value.len() == 16, "Verity xattr size");
                 ensure!(
@@ -114,15 +186,18 @@ fn migrate_xattr(
                 ensure!(size == 256, "Expected 256 byte descriptor size.");
                 // Offset of the descriptor. It should be past the start of the verity data.
                 let offset = u64::from_le_bytes(xattr.value[8..16].try_into().unwrap());
-                ensure!(offset >= inode.header.size, "Unexpected offset for verity descriptor");
-                verity_decriptor_offset = Some(offset..(offset + size as u64));
+                ensure!(offset >= file_size, "Unexpected offset for verity descriptor");
+                let end =
+                    offset.checked_add(size as u64).context("Verity descriptor range overflow")?;
+                verity_descriptor_range = Some(offset..end);
             }
-            _ => {
-                panic!("Unexpected xattr {xattr:?}");
-            }
+            ClassifiedXattr::Ignored => {}
         }
     }
-    Ok(verity_decriptor_offset)
+    if has_large_xattrs {
+        xattrs_to_copy.push(LargeXattrObject { ino, object_id });
+    }
+    Ok(verity_descriptor_range)
 }
 
 /// Helper to set the appropriate key type based on fscrypt context.
@@ -184,7 +259,9 @@ async fn keys_from_context(
 ///
 /// `offset` specifies where the f2fs file system starts - typically 0 but may differ
 ///   if migrating across partition boundaries.
-/// `existing_inodes` is used to handle hard links.
+/// `files_to_copy` records objects whose data must be copied by [`deep_copy_files`].
+/// `xattrs_to_copy` records objects with extended attributes larger than `MAX_INLINE_XATTR_SIZE`
+///   that must be copied by [`copy_large_xattrs`] once allocations are enabled.
 /// `f2fs_metadata_blocks` must be preserved to ensure that the resulting image is still parsable
 /// as a valid f2fs image.
 pub async fn migrate(
@@ -194,6 +271,7 @@ pub async fn migrate(
     ino: u32,
     dir: Directory<ObjectStore>,
     files_to_copy: &mut HashSet<u64>,
+    xattrs_to_copy: &mut Vec<LargeXattrObject>,
     f2fs_metadata_blocks: &mut HashSet<u32>,
     peek_inode_counts: impl Fn(usize),
 ) -> Result<(), Error> {
@@ -203,12 +281,42 @@ pub async fn migrate(
     );
     let mut existing_inodes = HashSet::new();
 
+    // Migrate xattrs on the root directory itself (child directories are handled when visited
+    // through their parent's readdir).
+    let root_inode = f2fs.read_inode(ino).await?;
+    if !root_inode.xattr.is_empty() {
+        let mut transaction = fxfs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(dir.owner().store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await?;
+        let verity_descriptor_range = migrate_xattr(
+            ino,
+            &root_inode.xattr,
+            root_inode.header.size,
+            dir.object_id(),
+            dir.store(),
+            &mut transaction,
+            xattrs_to_copy,
+        )?;
+        ensure!(verity_descriptor_range.is_none(), "Unexpected verity xattr on root directory");
+        if !transaction.is_empty() {
+            transaction.commit().await?;
+        }
+    }
+
+    let mut pending_root_inode = Some(root_inode);
     let mut stack = vec![(ino, dir)];
     let mut inode_count = 0;
     let mut last_inode_count = 0;
     while let Some((ino, dir)) = stack.pop() {
         // Any dentry blocks for this directory are f2fs metadata.
-        let inode = f2fs.read_inode(ino).await?;
+        let inode = match pending_root_inode.take() {
+            Some(inode) => inode,
+            None => f2fs.read_inode(ino).await?,
+        };
         for addr in &inode.block_addrs {
             f2fs_metadata_blocks.insert(*addr);
         }
@@ -220,6 +328,10 @@ pub async fn migrate(
 
         inode_count += 1;
         for entry in f2fs.readdir(ino).await? {
+            if entry.file_type == FileType::Socket {
+                // We just ignore sockets. They don't really make sense across reboots.
+                continue;
+            }
             let object_id = entry.ino as u64;
             let inode = f2fs.read_inode(entry.ino).await?;
 
@@ -293,23 +405,31 @@ pub async fn migrate(
                 continue;
             }
 
-            // Both directories and files can have xattr.
-            let mut verity_descriptor_range =
-                migrate_xattr(&inode, object_id, dir.store(), &mut transaction)?;
+            // Directories, files, and symlinks can all have xattrs.
+            let mut verity_descriptor_range = migrate_xattr(
+                entry.ino,
+                &inode.xattr,
+                inode.header.size,
+                object_id,
+                dir.store(),
+                &mut transaction,
+                xattrs_to_copy,
+            )?;
 
             match entry.file_type {
                 FileType::Directory => {
-                    transaction.add(
-                        dir.owner().store_object_id(),
-                        Mutation::insert_object(
-                            ObjectKey::object(object_id),
-                            ObjectValue::Object {
-                                kind: ObjectKind::Directory { sub_dirs: 0, dir_type },
-                                attributes: inode_to_object_attributes(&inode),
-                                legacy_allocated_size: 0,
-                            },
-                        ),
+                    ensure!(
+                        verity_descriptor_range.is_none(),
+                        "Unexpected verity xattr on directory"
                     );
+                    insert_object(
+                        dir.owner(),
+                        &mut transaction,
+                        object_id,
+                        ObjectKind::Directory { sub_dirs: 0, dir_type },
+                        inode_to_object_attributes(&inode),
+                        0,
+                    )?;
                     if dir.dir_type().is_encrypted() {
                         transaction.add(
                             dir.store().store_object_id(),
@@ -460,26 +580,14 @@ pub async fn migrate(
                         };
                     }
 
-                    transaction.add(
-                        dir.owner().store_object_id(),
-                        Mutation::insert_object(
-                            ObjectKey::object(object_id),
-                            ObjectValue::Object {
-                                kind: ObjectKind::File { refs: 1 },
-                                attributes: inode_to_object_attributes(&inode),
-                                legacy_allocated_size: 0,
-                            },
-                        ),
-                    );
-                    if allocated_size > 0 {
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::replace_or_insert_object(
-                                ObjectKey::allocated_size(object_id),
-                                ObjectValue::AllocatedSize(allocated_size),
-                            ),
-                        );
-                    }
+                    insert_object(
+                        dir.owner(),
+                        &mut transaction,
+                        object_id,
+                        ObjectKind::File { refs: 1 },
+                        inode_to_object_attributes(&inode),
+                        allocated_size,
+                    )?;
                     transaction.add(
                         dir.owner().store_object_id(),
                         Mutation::insert_object(
@@ -526,6 +634,10 @@ pub async fn migrate(
                     transaction.commit().await?;
                 }
                 FileType::Symlink => {
+                    ensure!(
+                        verity_descriptor_range.is_none(),
+                        "Unexpected verity xattr on symlink"
+                    );
                     inode_count += 1;
                     // Add inode block and related blocks to set of f2fs metadata blocks.
                     for addr in &inode.block_addrs {
@@ -585,38 +697,25 @@ pub async fn migrate(
                         } else {
                             ObjectKind::Symlink { refs: 1, link: filename.into_boxed_slice() }
                         };
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::insert_object(
-                                ObjectKey::object(object_id),
-                                ObjectValue::Object {
-                                    kind,
-                                    attributes: inode_to_object_attributes(&inode),
-                                    legacy_allocated_size: 0,
-                                },
-                            ),
-                        );
+                        insert_object(
+                            dir.owner(),
+                            &mut transaction,
+                            object_id,
+                            kind,
+                            inode_to_object_attributes(&inode),
+                            0,
+                        )?;
                     } else {
                         files_to_copy.insert(object_id);
                         let object_attributes = inode_to_object_attributes(&inode);
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::insert_object(
-                                ObjectKey::object(object_id),
-                                ObjectValue::Object {
-                                    kind: ObjectKind::NonInlineSymlink { refs: 1 },
-                                    attributes: object_attributes,
-                                    legacy_allocated_size: 0,
-                                },
-                            ),
-                        );
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::replace_or_insert_object(
-                                ObjectKey::allocated_size(object_id),
-                                ObjectValue::AllocatedSize(F2FS_BLOCK_SIZE as u64),
-                            ),
-                        );
+                        insert_object(
+                            dir.owner(),
+                            &mut transaction,
+                            object_id,
+                            ObjectKind::NonInlineSymlink { refs: 1 },
+                            object_attributes,
+                            F2FS_BLOCK_SIZE as u64,
+                        )?;
                         transaction.add(
                             dir.owner().store_object_id(),
                             Mutation::insert_object(
@@ -630,9 +729,6 @@ pub async fn migrate(
                         );
                     }
                     transaction.commit().await?;
-                }
-                FileType::Socket => {
-                    // We just ignore sockets. They don't really make sense across reboots.
                 }
                 _ => unimplemented!(),
             }
@@ -651,29 +747,63 @@ pub async fn migrate(
 }
 
 /// Helper to verify migrated xattrs on `object_id` match `inode`.
+/// Returns the expected Fxfs allocated bytes for out-of-line (`> MAX_INLINE_XATTR_SIZE`)
+/// migrated extended attributes on `inode`.
 async fn verify_xattrs(
     inode: &Inode,
     object_id: u64,
     store: &Arc<ObjectStore>,
     filename: &str,
-) -> Result<(), Error> {
-    if inode.xattr.is_empty() {
-        return Ok(());
-    }
+) -> Result<u64, Error> {
     let handle = StoreObjectHandle::new(store.clone(), object_id, HandleOptions::default(), false);
+    let mut expected_allocated_size = 0u64;
+    let mut expected_names = HashSet::new();
     for xattr in &inode.xattr {
-        let prefix: &[u8] = match xattr.index {
-            XattrIndex::User => b"user.",
-            XattrIndex::Security => b"security.",
-            _ => continue,
+        let ClassifiedXattr::Migrated(name) = classify_xattr(xattr)? else {
+            continue;
         };
-        let mut name = Vec::with_capacity(prefix.len() + xattr.name.len());
-        name.extend_from_slice(prefix);
-        name.extend_from_slice(&xattr.name);
-        let fxfs_xattr_value = handle.get_extended_attribute(name).await.context("xattr read")?;
-        ensure!(&fxfs_xattr_value == xattr.value.as_ref(), "xattr mismatch for {filename}");
+        let name_str = String::from_utf8_lossy(&name).into_owned();
+        ensure!(expected_names.insert(name.clone()), "duplicate xattr {name_str} for {filename}");
+        let fxfs_xattr = handle
+            .lookup_extended_attribute(name)
+            .await
+            .context("xattr lookup")?
+            .with_context(|| format!("missing xattr {name_str} for {filename}"))?;
+        let fxfs_xattr_value = match fxfs_xattr {
+            ExtendedAttributeValue::Inline(value) => {
+                ensure!(
+                    xattr.value.len() <= MAX_INLINE_XATTR_SIZE,
+                    "expected out-of-line xattr {name_str} for {filename}"
+                );
+                value
+            }
+            ExtendedAttributeValue::AttributeId(id) => {
+                ensure!(
+                    xattr.value.len() > MAX_INLINE_XATTR_SIZE,
+                    "expected inline xattr {name_str} for {filename}"
+                );
+                expected_allocated_size +=
+                    FXFS_BLOCK_SIZE.align_up(xattr.value.len() as u64).unwrap();
+                handle
+                    .read_attr(id)
+                    .await
+                    .context("xattr read")?
+                    .context("missing xattr attr")?
+                    .into_vec()
+            }
+        };
+        ensure!(
+            &fxfs_xattr_value == xattr.value.as_ref(),
+            "xattr {name_str} mismatch for {filename}"
+        );
     }
-    Ok(())
+    let actual_names: HashSet<Vec<u8>> =
+        handle.list_extended_attributes().await.context("list xattrs")?.into_iter().collect();
+    ensure!(
+        actual_names == expected_names,
+        "unexpected xattr set for {filename}: fxfs {actual_names:?}, f2fs {expected_names:?}"
+    );
+    Ok(expected_allocated_size)
 }
 
 /// Verifies that the fxfs tree rooted at `dir` matches the f2fs tree rooted at `ino`.
@@ -687,9 +817,27 @@ pub async fn verify(
     dir: Directory<ObjectStore>,
     check_file_contents: bool,
 ) -> Result<(), Error> {
+    let root_inode = f2fs.read_inode(ino).await.context("read f2fs root inode")?;
+    let root_xattr_allocated_size =
+        verify_xattrs(&root_inode, dir.object_id(), dir.owner(), "/").await?;
+    let root_allocated_size = dir
+        .store()
+        .get_allocated_size(dir.object_id(), 0)
+        .await
+        .context("read fxfs root dir allocated_size")?;
+    ensure!(
+        root_allocated_size == root_xattr_allocated_size,
+        "allocated_size mismatch for /: fxfs {root_allocated_size}, f2fs \
+         {root_xattr_allocated_size}"
+    );
+
     let mut stack = vec![(ino, dir)];
     while let Some((ino, dir)) = stack.pop() {
         for entry in f2fs.readdir(ino).await? {
+            if entry.file_type == FileType::Socket {
+                // Sockets are ignored during migration.
+                continue;
+            }
             let object_id = entry.ino as u64;
             let inode = f2fs.read_inode(entry.ino).await.context("read f2fs inode")?;
             let mut fscrypt_info = dir.fscrypt_info();
@@ -776,7 +924,8 @@ pub async fn verify(
                 }
             }
 
-            verify_xattrs(&inode, object_id, dir.owner(), &entry.filename).await?;
+            let xattr_allocated_size =
+                verify_xattrs(&inode, object_id, dir.owner(), &entry.filename).await?;
 
             match entry.file_type {
                 FileType::Directory => {
@@ -784,6 +933,8 @@ pub async fn verify(
 
                     let fxfs_properties = dir.get_properties().await.context("get_properties")?;
                     let object_attributes = inode_to_object_attributes(&inode);
+                    // `Directory::get_properties()` always reports `allocated_size: 0`, so verify
+                    // out-of-line xattr blocks separately via `get_allocated_size()`.
                     let f2fs_properties = ObjectProperties {
                         refs: 1,
                         allocated_size: 0,
@@ -802,6 +953,17 @@ pub async fn verify(
                         "properties mismatch for entry {entry:?}, inode header: {h:?}: fxfs \
                          {fxfs_properties:?}, f2fs {f2fs_properties:?}"
                     );
+                    let fxfs_allocated_size = dir
+                        .store()
+                        .get_allocated_size(object_id, 0)
+                        .await
+                        .context("read fxfs dir allocated_size")?;
+                    ensure!(
+                        fxfs_allocated_size == xattr_allocated_size,
+                        "allocated_size mismatch for {}: fxfs {fxfs_allocated_size}, f2fs \
+                         {xattr_allocated_size}",
+                        entry.filename
+                    );
 
                     stack.push((entry.ino, dir));
                 }
@@ -818,7 +980,7 @@ pub async fn verify(
                     } else {
                         inode.data_blocks().map(|extent| extent.length as u64).sum::<u64>()
                             * F2FS_BLOCK_SIZE as u64
-                    };
+                    } + xattr_allocated_size;
                     let object_attributes = inode_to_object_attributes(&inode);
                     let f2fs_properties = ObjectProperties {
                         refs: inode.header.links as u64,
@@ -913,7 +1075,8 @@ pub async fn verify(
                 FileType::Symlink => {
                     let raw_link = f2fs.read_raw_symlink(&inode).await?;
                     let is_inline = raw_link.len() <= MAX_INLINE_SYMLINK_SIZE;
-                    let f2fs_allocated_size = if is_inline { 0 } else { F2FS_BLOCK_SIZE as u64 };
+                    let f2fs_allocated_size =
+                        (if is_inline { 0 } else { F2FS_BLOCK_SIZE as u64 }) + xattr_allocated_size;
                     let expected_attributes = inode_to_object_attributes(&inode);
 
                     let fxfs_value = dir
@@ -1203,6 +1366,41 @@ pub async fn deep_copy_files(
     Ok(())
 }
 
+/// Copies extended attributes larger than `MAX_INLINE_XATTR_SIZE` that could not be stored inline
+/// during [`migrate`]. Must be called after allocations are enabled on the Fxfs filesystem.
+///
+/// Note: Writing an out-of-line xattr on an fscrypt object loads its existing key set to add
+/// `VOLUME_DATA_KEY_ID` on demand. If fscrypt wrapping keys are already loaded in `vol`'s `Crypt`
+/// service, the `Crypt` implementation must be able to unwrap/register those keys (for example,
+/// `RemoteCrypt::new_with_device` when inline encryption key tokens are returned); otherwise
+/// wrapping keys should be added only after migration completes.
+pub async fn copy_large_xattrs(
+    f2fs: &F2fsReader,
+    vol: &Arc<ObjectStore>,
+    xattrs_to_copy: &[LargeXattrObject],
+) -> Result<(), Error> {
+    for &LargeXattrObject { ino, object_id } in xattrs_to_copy {
+        let inode = f2fs.read_inode(ino).await?;
+        let handle =
+            StoreObjectHandle::new(vol.clone(), object_id, HandleOptions::default(), false);
+        for xattr in &inode.xattr {
+            let ClassifiedXattr::Migrated(name) = classify_xattr(xattr)? else {
+                continue;
+            };
+            if xattr.value.len() > MAX_INLINE_XATTR_SIZE {
+                handle
+                    .set_extended_attribute(
+                        name,
+                        xattr.value.to_vec(),
+                        SetExtendedAttributeMode::Create,
+                    )
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Creates an Fxfs filesystem inside a device containing an f2fs filesystem using
 /// free space, then rebuilds Fxfs metadata for the f2fs files such that they can be
 /// read from Fxfs without requiring two copies of the data.
@@ -1259,6 +1457,7 @@ pub async fn migrate_device(
 
         // Copy everything from f2fs to userdata, reusing existing extents.
         let mut files_to_copy = HashSet::new();
+        let mut xattrs_to_copy = Vec::new();
         let mut f2fs_metadata_blocks = HashSet::new();
         migrate(
             offset,
@@ -1267,6 +1466,7 @@ pub async fn migrate_device(
             f2fs.root_ino(),
             root_dir,
             &mut files_to_copy,
+            &mut xattrs_to_copy,
             &mut f2fs_metadata_blocks,
             |_| {},
         )
@@ -1312,7 +1512,8 @@ pub async fn migrate_device(
         // All required reserved regions should have been marked allocated so it should be safe
         // from here on to perform allocations.
         fxfs.enable_allocations();
-        deep_copy_files(offset, &f2fs, &mut fxfs, vol, files_to_copy).await?;
+        deep_copy_files(offset, &f2fs, &mut fxfs, vol.clone(), files_to_copy).await?;
+        copy_large_xattrs(&f2fs, &vol, &xattrs_to_copy).await?;
         fxfs.close().await.expect("close fxfs");
     }
     let actual_size = fxfs.allocator().maximum_offset();
@@ -1341,5 +1542,45 @@ mod tests {
             clamp_timestamp(i64::MAX, 999_999_999),
             Timestamp::from_secs_and_nanos(i64::MAX as u64, 999_999_999)
         );
+    }
+
+    #[test]
+    fn test_classify_xattr() {
+        let mk = |index, name: &[u8]| XattrEntry {
+            index,
+            name: name.to_vec().into_boxed_slice(),
+            value: Box::default(),
+        };
+
+        let max_user_suffix = vec![b'a'; MAX_XATTR_NAME_SIZE - b"user.".len()];
+        let expected_max_name = [b"user.".as_slice(), &max_user_suffix].concat();
+        assert_eq!(
+            classify_xattr(&mk(XattrIndex::User, &max_user_suffix)).unwrap(),
+            ClassifiedXattr::Migrated(expected_max_name)
+        );
+
+        let too_long_user_suffix = vec![b'a'; MAX_XATTR_NAME_SIZE - b"user.".len() + 1];
+        assert!(classify_xattr(&mk(XattrIndex::User, &too_long_user_suffix)).is_err());
+
+        assert_eq!(
+            classify_xattr(&mk(XattrIndex::Security, b"selinux")).unwrap(),
+            ClassifiedXattr::Migrated(b"security.selinux".to_vec())
+        );
+        assert_eq!(
+            classify_xattr(&mk(XattrIndex::Security, b"sehash")).unwrap(),
+            ClassifiedXattr::Migrated(b"security.sehash".to_vec())
+        );
+        assert!(classify_xattr(&mk(XattrIndex::Security, b"capability")).is_err());
+
+        assert_eq!(
+            classify_xattr(&mk(XattrIndex::Encryption, b"c")).unwrap(),
+            ClassifiedXattr::Ignored
+        );
+        assert_eq!(
+            classify_xattr(&mk(XattrIndex::PosixAclAccess, b"")).unwrap(),
+            ClassifiedXattr::Ignored
+        );
+        assert_eq!(classify_xattr(&mk(XattrIndex::Verity, b"v")).unwrap(), ClassifiedXattr::Verity);
+        assert!(classify_xattr(&mk(XattrIndex::Trusted, b"foo")).is_err());
     }
 }

@@ -6,7 +6,7 @@
 
 use assert_matches::assert_matches;
 use fidl::{persist, standalone_decode_value, standalone_encode_value, unpersist};
-use fidl_test_external::{Coordinate, FlexibleValueThing, ValueRecord};
+use fidl_test_external_common::{Coordinate, FlexibleValueThing, ValueRecord};
 
 #[test]
 fn persist_unpersist() {

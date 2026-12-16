@@ -5,9 +5,12 @@
 use std::collections::HashMap;
 
 use async_utils::hanging_get::server;
+use fidl::endpoints::Responder;
 use fidl_fuchsia_settings::{
     LightError, LightGroup as FidlLightGroup, LightRequest, LightRequestStream, LightState,
-    LightWatchLightGroupResponder, LightWatchLightGroupsResponder,
+    LightWatchLightGroupResponder, LightWatchLightGroupsResponder, LightWatcherRequest,
+    LightWatcherRequestStream, LightWatcherWatchLightGroupResponder,
+    LightWatcherWatchLightGroupsResponder,
 };
 use fuchsia_async as fasync;
 use futures::StreamExt;
@@ -19,12 +22,91 @@ use crate::light_controller::{
 };
 use crate::types::{LightGroup, LightInfo};
 use settings_common::inspect::event::{
-    HangingGetObserver, RequestType, ResponseType, UsagePublisher,
+    HangingGetObserver, RequestType, ResponseType, UsagePublisher, UsageResponsePublisher,
 };
 
+pub(crate) enum WatchLightGroupsResponder {
+    Light(LightWatchLightGroupsResponder),
+    LightWatcher(LightWatcherWatchLightGroupsResponder),
+}
+
+impl WatchLightGroupsResponder {
+    fn send_and_respond(
+        self,
+        usage_responder: UsageResponsePublisher<LightInfo>,
+        info: &LightInfo,
+    ) -> bool {
+        let groups = Vec::<FidlLightGroup>::from(info);
+        let response = format!("{info:?}");
+        let result = match self {
+            Self::Light(responder) => usage_responder.send_and_respond(
+                responder,
+                |responder| responder.send(&groups),
+                response,
+                ResponseType::OkSome,
+            ),
+            Self::LightWatcher(responder) => usage_responder.send_and_respond(
+                responder,
+                |responder| responder.send(&groups),
+                response,
+                ResponseType::OkSome,
+            ),
+        };
+        if let Err(e) = result {
+            log::warn!("Failed to respond to watch light groups request: {e:?}");
+            return false;
+        }
+        true
+    }
+}
+
+pub(crate) enum WatchLightGroupResponder {
+    Light(LightWatchLightGroupResponder),
+    LightWatcher(LightWatcherWatchLightGroupResponder),
+}
+
+impl WatchLightGroupResponder {
+    fn send_and_respond(
+        self,
+        usage_responder: UsageResponsePublisher<LightInfo>,
+        group: &LightGroup,
+    ) -> bool {
+        let fidl_group = FidlLightGroup::from(group.clone());
+        let response = format!("{group:?}");
+        let result = match self {
+            Self::Light(responder) => usage_responder.send_and_respond(
+                responder,
+                |responder| responder.send(&fidl_group),
+                response,
+                ResponseType::OkSome,
+            ),
+            Self::LightWatcher(responder) => usage_responder.send_and_respond(
+                responder,
+                |responder| responder.send(&fidl_group),
+                response,
+                ResponseType::OkSome,
+            ),
+        };
+        if let Err(e) = result {
+            log::warn!("Failed to respond to watch light group request: {e:?}");
+            return false;
+        }
+        true
+    }
+
+    fn shutdown_with_epitaph(self, status: zx::Status) {
+        match self {
+            Self::Light(responder) => responder.control_handle().shutdown_with_epitaph(status),
+            Self::LightWatcher(responder) => {
+                responder.control_handle().shutdown_with_epitaph(status)
+            }
+        }
+    }
+}
+
 pub(crate) type SubscriberObject<T> = HangingGetObserver<LightInfo, T>;
-pub(crate) type InfoSubscriberObject = SubscriberObject<LightWatchLightGroupsResponder>;
-pub(crate) type GroupSubscriberObject = SubscriberObject<LightWatchLightGroupResponder>;
+pub(crate) type InfoSubscriberObject = SubscriberObject<WatchLightGroupsResponder>;
+pub(crate) type GroupSubscriberObject = SubscriberObject<WatchLightGroupResponder>;
 
 type InfoHangingFn = Box<dyn Fn(&LightInfo, InfoSubscriberObject) -> bool>;
 pub(super) type InfoHangingGet = server::HangingGet<LightInfo, InfoSubscriberObject, InfoHangingFn>;
@@ -81,17 +163,7 @@ impl LightFidlHandler {
                         group,
                         Box::new(|group, observer| {
                             let (usage_responder, responder) = observer.into_parts();
-                            let result = usage_responder.send_and_respond(
-                                responder,
-                                |responder| responder.send(&FidlLightGroup::from(group.clone())),
-                                format!("{group:?}"),
-                                ResponseType::OkSome,
-                            );
-                            if let Err(e) = result {
-                                log::warn!("Failed to respond to watch light group request: {e:?}");
-                                return false;
-                            }
-                            true
+                            responder.send_and_respond(usage_responder, group)
                         }),
                     ),
                 )
@@ -101,43 +173,56 @@ impl LightFidlHandler {
             info,
             Box::new(|info, observer| {
                 let (usage_responder, responder) = observer.into_parts();
-                let result = usage_responder.send_and_respond(
-                    responder,
-                    |responder| responder.send(&Vec::<FidlLightGroup>::from(info)),
-                    format!("{info:?}"),
-                    ResponseType::OkSome,
-                );
-                if let Err(e) = result {
-                    log::warn!("Failed to respond to watch light groups request: {e:?}");
-                    return false;
-                }
-                true
+                responder.send_and_respond(usage_responder, info)
             }),
         );
         (info_hanging_get, group_hanging_gets)
     }
 
-    pub fn handle_stream(&mut self, mut stream: LightRequestStream) {
-        let request_handler = RequestHandler {
+    fn new_watch_handler(&mut self) -> WatchHandler {
+        WatchHandler {
             info_subscriber: self.info_hanging_get.new_subscriber(),
             group_subscribers: self
                 .group_hanging_gets
                 .iter_mut()
                 .map(|(key, hanging_get)| (key.clone(), hanging_get.new_subscriber()))
                 .collect::<HashMap<_, _>>(),
-            controller_tx: self.controller_tx.clone(),
             usage_publisher: self.usage_publisher.clone(),
+        }
+    }
+
+    pub fn handle_stream(&mut self, mut stream: LightRequestStream) {
+        let request_handler = RequestHandler {
+            watch_handler: self.new_watch_handler(),
+            controller_tx: self.controller_tx.clone(),
         };
         fasync::Task::local(async move {
             while let Some(request) = stream.next().await {
                 let request = match request {
                     Ok(request) => request,
                     Err(e) => {
-                        request_handler.usage_publisher.record_stream_error(&e);
+                        request_handler.watch_handler.usage_publisher.record_stream_error(&e);
                         break;
                     }
                 };
                 request_handler.handle_request(request).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_watcher_stream(&mut self, mut stream: LightWatcherRequestStream) {
+        let watch_handler = self.new_watch_handler();
+        fasync::Task::local(async move {
+            while let Some(request) = stream.next().await {
+                let request = match request {
+                    Ok(request) => request,
+                    Err(e) => {
+                        watch_handler.usage_publisher.record_stream_error(&e);
+                        break;
+                    }
+                };
+                watch_handler.handle_watcher_request(request);
             }
         })
         .detach();
@@ -174,47 +259,82 @@ impl From<HandlerError> for LightError {
     }
 }
 
-struct RequestHandler {
+struct WatchHandler {
     info_subscriber: InfoSubscriber,
     group_subscribers: HashMap<String, GroupSubscriber>,
-    controller_tx: UnboundedSender<Request>,
     usage_publisher: UsagePublisher<LightInfo>,
+}
+
+impl WatchHandler {
+    fn watch_light_groups(&self, responder: WatchLightGroupsResponder) {
+        let usage_res =
+            self.usage_publisher.request("WatchLightGroups".to_string(), RequestType::Get);
+        let observer = HangingGetObserver::new(usage_res, responder);
+        if let Err(observer) = self.info_subscriber.register2(observer) {
+            let e = HandlerError::AlreadySubscribed;
+            let (usage_res, responder) = observer.into_parts();
+            usage_res.respond(format!("Err({e:?})"), ResponseType::from(&e));
+            drop(responder);
+        }
+    }
+
+    fn watch_light_group(&self, name: String, responder: WatchLightGroupResponder) {
+        let usage_res = self
+            .usage_publisher
+            .request(format!("WatchLightGroup{{name:{name:?}}}"), RequestType::Get);
+        let res = if let Some(subscriber) = self.group_subscribers.get(&name) {
+            let observer = HangingGetObserver::new(usage_res, responder);
+            subscriber.register2(observer).map_err(|observer| {
+                let (usage_res, responder) = observer.into_parts();
+                (HandlerError::AlreadySubscribed, usage_res, responder)
+            })
+        } else {
+            Err((HandlerError::NotFound, usage_res, responder))
+        };
+        if let Err((e, usage_res, responder)) = res {
+            usage_res.respond(format!("Err({e:?})"), ResponseType::from(&e));
+            if matches!(e, HandlerError::NotFound) {
+                responder.shutdown_with_epitaph(zx::Status::NOT_FOUND);
+            } else {
+                drop(responder);
+            }
+        }
+    }
+
+    fn handle_watcher_request(&self, request: LightWatcherRequest) {
+        match request {
+            LightWatcherRequest::WatchLightGroups { responder } => {
+                self.watch_light_groups(WatchLightGroupsResponder::LightWatcher(responder));
+            }
+            LightWatcherRequest::WatchLightGroup { name, responder } => {
+                self.watch_light_group(name, WatchLightGroupResponder::LightWatcher(responder));
+            }
+            LightWatcherRequest::_UnknownMethod { ordinal, method_type, .. } => {
+                log::warn!(
+                    "Received unknown method on LightWatcher: ordinal={ordinal}, method_type={method_type:?}"
+                );
+            }
+        }
+    }
+}
+
+struct RequestHandler {
+    watch_handler: WatchHandler,
+    controller_tx: UnboundedSender<Request>,
 }
 
 impl RequestHandler {
     async fn handle_request(&self, request: LightRequest) {
         match request {
             LightRequest::WatchLightGroups { responder } => {
-                let usage_res =
-                    self.usage_publisher.request("WatchLightGroups".to_string(), RequestType::Get);
-                let observer = HangingGetObserver::new(usage_res, responder);
-                if let Err(observer) = self.info_subscriber.register2(observer) {
-                    let e = HandlerError::AlreadySubscribed;
-                    let (usage_res, responder) = observer.into_parts();
-                    usage_res.respond(format!("Err({e:?})"), ResponseType::from(&e));
-                    drop(responder);
-                }
+                self.watch_handler.watch_light_groups(WatchLightGroupsResponder::Light(responder));
             }
             LightRequest::WatchLightGroup { name, responder } => {
-                let usage_res = self
-                    .usage_publisher
-                    .request(format!("WatchLightGroup{{name:{name:?}}}"), RequestType::Get);
-                let res = if let Some(subscriber) = self.group_subscribers.get(&name) {
-                    let observer = HangingGetObserver::new(usage_res, responder);
-                    subscriber.register2(observer).map_err(|observer| {
-                        let (usage_res, responder) = observer.into_parts();
-                        (HandlerError::AlreadySubscribed, usage_res, responder)
-                    })
-                } else {
-                    Err((HandlerError::NotFound, usage_res, responder))
-                };
-                if let Err((e, usage_res, responder)) = res {
-                    usage_res.respond(format!("Err({e:?})"), ResponseType::from(&e));
-                    drop(responder);
-                }
+                self.watch_handler
+                    .watch_light_group(name, WatchLightGroupResponder::Light(responder));
             }
             LightRequest::SetLightGroupValues { name, state, responder } => {
-                let usage_res = self.usage_publisher.request(
+                let usage_res = self.watch_handler.usage_publisher.request(
                     format!("SetLightGroupValues{{name:{name:?},state:{state:?}}}"),
                     RequestType::Set,
                 );
@@ -278,6 +398,8 @@ mod tests {
             lights: vec![LightState { value: Some(LightValue::Simple(true)) }],
             hardware_index: vec![],
             disable_conditions: vec![],
+            min_brightness: None,
+            max_brightness: None,
         };
         let light_group_2 = LightGroup {
             name: "test2".to_string(),
@@ -286,6 +408,8 @@ mod tests {
             lights: vec![LightState { value: Some(LightValue::Brightness(0.42)) }],
             hardware_index: vec![],
             disable_conditions: vec![],
+            min_brightness: None,
+            max_brightness: None,
         };
 
         let light_groups: HashMap<_, _> = IntoIterator::into_iter([

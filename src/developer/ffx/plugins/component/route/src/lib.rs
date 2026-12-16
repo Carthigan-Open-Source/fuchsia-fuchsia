@@ -28,14 +28,13 @@ impl FfxMain for RouteTool {
 
     async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
         let realm_query = rcs::connect_to_realm_query(&self.rcs).await?;
-        let route_validator = rcs::connect_to_route_validator(&self.rcs).await?;
 
         // All errors from component_debug library are user-visible.
         if writer.is_machine() {
             let output = cli::route_cmd_serialized(
                 self.cmd.target,
                 self.cmd.filter,
-                route_validator,
+                rcs::route_validator_factory(&self.rcs),
                 realm_query,
             )
             .await
@@ -45,7 +44,7 @@ impl FfxMain for RouteTool {
             cli::route_cmd_print(
                 self.cmd.target,
                 self.cmd.filter,
-                route_validator,
+                rcs::route_validator_factory(&self.rcs),
                 realm_query,
                 writer,
             )

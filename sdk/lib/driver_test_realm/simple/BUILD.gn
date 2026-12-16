@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/test.gni")
 import("//tools/cmc/build/expect_includes.gni")
 
 group("simple") {
@@ -18,25 +17,20 @@ group("simple") {
 
 group("tests") {
   testonly = true
-  deps = [ ":simple_driver_test_realm_test" ]
+  deps = [ ":simple_driver_test_realm_test-gn" ]
 }
 
-# Stays in GN because `:simple` depends on
-# `//sdk/lib/driver_test_realm:static` and
-# `//src/devices/misc/drivers/test-parent`, which have no Bazel build yet.
-test("test") {
-  output_name = "simple_driver_test_realm_test"
-  sources = [ "test.cc" ]
-  deps = [
-    "//sdk/lib/device-watcher/cpp",
-    "//sdk/lib/driver_test_realm/simple",
-    "//src/lib/fxl/test:gtest_main",
-    "//zircon/system/ulib/fbl",
-  ]
-}
-
-fuchsia_unittest_package("simple_driver_test_realm_test") {
+fuchsia_unittest_component("simple_driver_test_realm_test_component") {
+  component_name = "simple_driver_test_realm_test"
   deps = [ ":test" ]
+}
+
+# Kept in GN because :simple propagates runtime components via GN deps while
+# the Bazel package explicitly bundles DRIVER_TEST_REALM_COMPONENTS and
+# DRIVER_TEST_REALM_RESOURCES.
+fuchsia_test_package("simple_driver_test_realm_test-gn") {
+  test_components = [ ":simple_driver_test_realm_test_component" ]
+  deps = [ ":simple" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -110,4 +104,21 @@ fuchsia_component("simple_component") {
     "//src/devices/tests/runtime-composite-test:*",
   ]
   deps = [ ":bin" ]
+}
+if (is_fuchsia) {
+  cc_test_executable("test") {
+    sources = [ "test.cc" ]
+    output_name = "simple_driver_test_realm_test"
+    deps = [
+      "//sdk/lib/device-watcher/cpp",
+      "//src/lib/fxl/test:gtest_main",
+      "//zircon/system/ulib/fbl",
+    ]
+    deps += [
+      ":simple",
+      "//sdk/lib/driver_test_realm:client_includes",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
 }

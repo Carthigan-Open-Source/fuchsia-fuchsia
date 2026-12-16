@@ -409,16 +409,18 @@ type cffOption struct {
 }
 
 var optionMapping = map[string]*cffOption{
-	"runs":                     {"runs", "count", "0"},
-	"max_total_time":           {"max_total_time", "time", "0s"},
-	"seed":                     {"seed", "int", "0"},
-	"max_len":                  {"max_input_size", "byte", "1mb"},
-	"mutate_depth":             {"mutation_depth", "int", "5"},
-	"detect_leaks":             {"detect_leaks", "bool", "false"},
-	"timeout":                  {"run_limit", "time", "1200s"},
-	"malloc_limit_mb":          {"malloc_limit", "mb", "2gb"},
-	"rss_limit_mb":             {"oom_limit", "mb", "2gb"},
-	"purge_allocator_interval": {"purge_interval", "time", "1s"},
+	"runs":            {"runs", "count", "0"},
+	"max_total_time":  {"max_total_time", "time", "0s"},
+	"seed":            {"seed", "int", "0"},
+	"max_len":         {"max_input_size", "byte", "1mb"},
+	"mutate_depth":    {"mutation_depth", "int", "5"},
+	"detect_leaks":    {"detect_leaks", "bool", "false"},
+	"timeout":         {"run_limit", "time", "1200s"},
+	"malloc_limit_mb": {"malloc_limit", "mb", "2gb"},
+	"rss_limit_mb":    {"oom_limit", "mb", "2gb"},
+	// TODO(https://fxbug.dev/597069248): Restore default to 1s once ASan ReleaseMemoryPagesToOS
+	// works on child VMARs.
+	"purge_allocator_interval": {"purge_interval", "time", "0s"},
 	"print_final_stats":        {"print_final_stats", "bool", "false"},
 	"use_value_profile":        {"use_value_profile", "bool", "false"},
 

@@ -10,5 +10,7 @@ class FuchsiaControllerError(errors.TransportError):
     """Exception for errors raised by Fuchsia Controller requests."""
 
 
-class FuchsiaControllerConnectionError(errors.TransportConnectionError):
+class FuchsiaControllerConnectionError(
+    errors.TransportConnectionError, FuchsiaControllerError
+):
     """Raised when Fuchsia-Controller transport's check_connection fails."""

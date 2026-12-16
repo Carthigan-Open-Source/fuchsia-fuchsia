@@ -101,6 +101,8 @@ pub mod natural {
             Self::from(*wire)
         }
     }
+
+    pub type MyString = ::std::string::String;
 }
 
 pub mod wire {
@@ -183,6 +185,9 @@ pub mod wire {
     impl ::fidl_next::IntoNatural for ObjType {
         type Natural = crate::natural::ObjType;
     }
+
+    /// The wire type corresponding to [`MyString`](crate::natural::MyString).
+    pub type MyString<'de> = ::fidl_next::wire::String<'de>;
 }
 
 pub mod wire_optional {}

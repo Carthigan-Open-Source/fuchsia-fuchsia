@@ -73,9 +73,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	"alias": "group",
 
 	// Go
-	"go_binary":  "go_binary",
-	"go_library": "go_library",
-	"go_test":    "go_test",
+	"go_binary":       "go_binary",
+	"go_library":      "go_library",
+	"go_test":         "go_test",
+	"golden_go_proto": "golden_go_proto",
 
 	// Python
 	"py_library":         "python_library",
@@ -119,6 +120,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_cc_shared_library_zx": "zx_library", // With `sdk="shared"` and `sdk_publishable` not specified.
 	"fx_cc_source_library_zx": "zx_library", // With `sdk="source"` and `sdk_publishable` not specified.
 	"fx_cc_static_library_zx": "zx_library", // With `sdk="static"` and `sdk_publishable` not specified.
+	"hwreg_asm_header":        "hwreg_asm_header",
 
 	// FIDL
 	"fidl_library":        "fidl",
@@ -218,6 +220,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	"resource":                            "resource",
 	"resource_group":                      "resource_group",
 	"resource_tree":                       "resource_tree",
+	sanitizerExtraOptionsRule:             "sanitizer_extra_options",
 	"stamp_group":                         "group",
 
 	// `exports_files()` is a concept specific to Bazel, so there is no need to convert it.
@@ -425,6 +428,25 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	// `additional_linker_inputs` has no GN `devicetree_visitor()` equivalent,
 	// and GN `devicetree_visitor()` only accepts `defines` (not `local_defines`).
 	"devicetree_visitor": {"additional_linker_inputs": true, "local_defines": true},
+	// GN `hwreg_asm_header()` forwards unknown parameters to `executable()`,
+	// which does not have equivalents for these Bazel-only C++ flags or linker
+	// inputs, and has no `configs` default (so `configs +=` / `configs -=` fail
+	// `gn gen`). GN `hwreg_asm_header()` also needs its host tool and
+	// default-toolchain action in every toolchain, so wrapping it in `if (...)`
+	// via `target_compatible_with` breaks `gn gen`.
+	"hwreg_asm_header": {
+		"additional_compiler_inputs": true,
+		"additional_linker_inputs":   true,
+		"build_flags":                true,
+		"conlyopts":                  true,
+		"copts":                      true,
+		"cxxopts":                    true,
+		"disable_build_flags":        true,
+		"features":                   true,
+		"linkstatic":                 true,
+		"target_compatible_with":     true,
+		"transitive_features":        true,
+	},
 	"aidl": {
 		"aidl_gen":                true,
 		"aidl_wrapper":            true,
@@ -451,6 +473,10 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 		"aidl_rust_glue":          true,
 		"persistable_bundle_aidl": true,
 		"runtime_deps":            true,
+	},
+	// GN `sanitizer_extra_options()` has no equivalent for Bazel's `features`.
+	sanitizerExtraOptionsRule: {
+		"features": true,
 	},
 }
 
@@ -529,6 +555,12 @@ var fxCcBinaryAttrMap = mustMergeMaps(mustMergeMaps(ccBinAttrMap, buildFlagsAttr
 	// set the GN `output_name`; Bazel ignores it.
 	"gn_output_name": "output_name",
 })
+
+// hwregAsmHeaderAttrMap maps from attribute names in `hwreg_asm_header()` to GN
+// parameter names. Unlike `fx_cc_binary()`, `hwreg_asm_header()` uses `output_name`
+// directly (matching GN) rather than `gn_output_name`, and does not support
+// `build_flags` / `disable_build_flags` (GN `hwreg_asm_header()` has no `configs` default).
+var hwregAsmHeaderAttrMap = ccBinAttrMap
 
 // platformDepsAttrMap maps conditional platform dependency attributes used by
 // IDK rules and `fx_cc_*_zx()` macros to GN parameters.
@@ -835,6 +867,7 @@ var attrMapsByRules = map[string]map[string]string{
 	"fx_cc_shared_library_zx": fxCcSharedLibZxAttrMap,
 	"fx_cc_source_library_zx": fxCcZxAttrMap,
 	"fx_cc_static_library_zx": fxCcZxAttrMap,
+	"hwreg_asm_header":        hwregAsmHeaderAttrMap,
 
 	// Rust
 	"fuchsia_rust_dso":    rustCommonAttrMap,
@@ -914,6 +947,9 @@ var attrMapsByRules = map[string]map[string]string{
 	},
 	"power_config": {
 		"src": "value_file",
+	},
+	sanitizerExtraOptionsRule: {
+		"variant_tags": "tags",
 	},
 }
 

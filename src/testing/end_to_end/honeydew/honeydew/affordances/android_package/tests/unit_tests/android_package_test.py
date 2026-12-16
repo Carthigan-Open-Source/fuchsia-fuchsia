@@ -49,7 +49,16 @@ class AndroidPackageTests(unittest.TestCase):
         """Verifies force_stop() runs `am force-stop`."""
         self.android_package_obj.force_stop(_PACKAGE)
         self.mock_adb.run.assert_called_once_with(
-            ["shell", "am", "force-stop", _PACKAGE]
+            ["shell", "am", "force-stop", _PACKAGE],
+            timeout=None,
+            attempts=None,
+        )
+        self.mock_adb.run.reset_mock()
+        self.android_package_obj.force_stop(_PACKAGE, timeout=15.0, attempts=1)
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "am", "force-stop", _PACKAGE],
+            timeout=15.0,
+            attempts=1,
         )
 
     def test_force_stop_wraps_adb_error(self) -> None:
@@ -62,7 +71,18 @@ class AndroidPackageTests(unittest.TestCase):
         """Verifies clear_package_data() runs `pm clear`."""
         self.android_package_obj.clear_package_data(_PACKAGE)
         self.mock_adb.run.assert_called_once_with(
-            ["shell", "pm", "clear", _PACKAGE]
+            ["shell", "pm", "clear", _PACKAGE],
+            timeout=None,
+            attempts=None,
+        )
+        self.mock_adb.run.reset_mock()
+        self.android_package_obj.clear_package_data(
+            _PACKAGE, timeout=15.0, attempts=1
+        )
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "pm", "clear", _PACKAGE],
+            timeout=15.0,
+            attempts=1,
         )
 
     def test_clear_package_data_wraps_adb_error(self) -> None:
@@ -191,7 +211,16 @@ class AndroidPackageTests(unittest.TestCase):
     def test_uninstall_package(self) -> None:
         """Verifies uninstall_package() runs `adb uninstall`."""
         self.android_package_obj.uninstall_package(_PACKAGE)
-        self.mock_adb.run.assert_called_once_with(["uninstall", _PACKAGE])
+        self.mock_adb.run.assert_called_once_with(
+            ["uninstall", _PACKAGE], timeout=None, attempts=None
+        )
+        self.mock_adb.run.reset_mock()
+        self.android_package_obj.uninstall_package(
+            _PACKAGE, timeout=15.0, attempts=1
+        )
+        self.mock_adb.run.assert_called_once_with(
+            ["uninstall", _PACKAGE], timeout=15.0, attempts=1
+        )
 
     def test_uninstall_package_is_best_effort(self) -> None:
         """Verifies uninstall failures are logged, not raised."""

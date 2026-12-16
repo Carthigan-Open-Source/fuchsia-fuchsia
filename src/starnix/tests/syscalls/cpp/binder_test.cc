@@ -1552,6 +1552,283 @@ TEST_F(BinderTest, TransactionAndReplyErrorsWithContextManager) {
   }
 }
 
+TEST_F(BinderTest, GetNodeInfoForRef) {
+  using namespace starnix_binder;
+
+  struct __attribute__((packed)) FreeBufferCmd {
+    binder_driver_command_protocol command = BC_FREE_BUFFER;
+    binder_uintptr_t buffer;
+  };
+  struct __attribute__((packed)) RefCmd {
+    binder_driver_command_protocol command;
+    uint32_t handle;
+  };
+  struct __attribute__((packed)) RefDoneCmd {
+    binder_driver_command_protocol command;
+    struct binder_ptr_cookie ptr_cookie;
+  };
+
+  auto extract_handle = [](const binder_transaction_data& tx, uint32_t* out_handle) {
+    ASSERT_EQ(tx.offsets_size, sizeof(binder_size_t));
+    ASSERT_NE(tx.data.ptr.offsets, 0u);
+    ASSERT_NE(tx.data.ptr.buffer, 0u);
+    binder_size_t obj_offset = 0;
+    memcpy(&obj_offset, reinterpret_cast<const void*>(static_cast<uintptr_t>(tx.data.ptr.offsets)),
+           sizeof(obj_offset));
+    ASSERT_GE(tx.data_size, sizeof(flat_binder_object));
+    ASSERT_LE(obj_offset, tx.data_size - sizeof(flat_binder_object));
+    flat_binder_object obj = {};
+    memcpy(
+        &obj,
+        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tx.data.ptr.buffer)) + obj_offset,
+        sizeof(obj));
+    ASSERT_EQ(obj.hdr.type, BINDER_TYPE_HANDLE);
+    *out_handle = obj.handle;
+  };
+
+  // Before any context manager is registered: NULL -> EFAULT, non-zero reserved -> EINVAL
+  // (validated before EPERM), valid input -> EPERM.
+  {
+    fbl::unique_fd pre_cm_binder = OpenBinder();
+    ASSERT_TRUE(pre_cm_binder) << strerror(errno);
+
+    EXPECT_THAT(ioctl(pre_cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, nullptr),
+                SyscallFailsWithErrno(EFAULT));
+
+    binder_node_info_for_ref bad_reserved = {.handle = 1, .reserved1 = 1};
+    EXPECT_THAT(ioctl(pre_cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &bad_reserved),
+                SyscallFailsWithErrno(EINVAL));
+
+    binder_node_info_for_ref info = {.handle = 1};
+    EXPECT_THAT(ioctl(pre_cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info),
+                SyscallFailsWithErrno(EPERM));
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
+
+  auto provider_acked = test_helper::MakeRendezvous();
+  auto cm_ready_for_client = test_helper::MakeRendezvous();
+  auto client_holds_handle = test_helper::MakeRendezvous();
+  auto cm_checked_two = test_helper::MakeRendezvous();
+  auto client_released_handle = test_helper::MakeRendezvous();
+
+  ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& cm_binder) {
+    provider_acked.poker = {};
+    cm_ready_for_client.holder = {};
+    client_holds_handle.poker = {};
+    cm_checked_two.holder = {};
+    client_released_handle.poker = {};
+
+    // Receive the provider's binder object, acquire a persistent strong reference, free the
+    // transaction buffer, and reply.
+    BinderReadResult reg = ReadUntil(cm_binder, BR_TRANSACTION);
+    ASSERT_EQ(reg.transactions.size(), 1u);
+    const binder_transaction_data& reg_tx = reg.transactions[0];
+    uint32_t handle = 0;
+    ASSERT_NO_FATAL_FAILURE(extract_handle(reg_tx, &handle));
+
+    const AcquireWriteBuffer acquire_cmd = {.command = BC_ACQUIRE, .handle = handle};
+    Write(cm_binder, &acquire_cmd, sizeof(acquire_cmd));
+    const FreeBufferCmd free_reg_buf = {.buffer = reg_tx.data.ptr.buffer};
+    Write(cm_binder, &free_reg_buf, sizeof(free_reg_buf));
+    EXPECT_THAT(SendEmptyReply(cm_binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
+
+    // Wait for the provider to acknowledge BR_ACQUIRE (and BR_INCREFS on Linux) so node
+    // local refcounts have settled before querying.
+    ASSERT_TRUE(provider_acked.holder.hold(std::chrono::seconds(10)));
+
+    // 0 external clients: only the context manager holds a strong reference.
+    binder_node_info_for_ref info = {.handle = handle};
+    ASSERT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info), SyscallSucceeds());
+    EXPECT_EQ(info.handle, handle);
+    EXPECT_EQ(info.strong_count, 1u);
+    EXPECT_EQ(info.weak_count, 0u);
+    EXPECT_EQ(info.reserved1, 0u);
+    EXPECT_EQ(info.reserved2, 0u);
+    EXPECT_EQ(info.reserved3, 0u);
+
+    // NULL pointer returns EFAULT.
+    EXPECT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, nullptr),
+                SyscallFailsWithErrno(EFAULT));
+
+    // Non-zero output or reserved fields return EINVAL.
+    const std::array<binder_node_info_for_ref, 5> bad_inputs = {{
+        {.handle = handle, .strong_count = 1},
+        {.handle = handle, .weak_count = 1},
+        {.handle = handle, .reserved1 = 1},
+        {.handle = handle, .reserved2 = 1},
+        {.handle = handle, .reserved3 = 1},
+    }};
+    for (binder_node_info_for_ref bad : bad_inputs) {
+      EXPECT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &bad),
+                  SyscallFailsWithErrno(EINVAL));
+    }
+
+    // Handle 0 (context manager) and an unknown handle return EINVAL.
+    for (uint32_t bad_handle : {0u, handle + 99u}) {
+      binder_node_info_for_ref bad = {.handle = bad_handle};
+      EXPECT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &bad),
+                  SyscallFailsWithErrno(EINVAL));
+    }
+
+    // Hand the object to a second client process and observe strong_count rise to 2, then drop
+    // back to 1 once the client releases its handle.
+    cm_ready_for_client.poker.poke();
+
+    BinderReadResult get_req = ReadUntil(cm_binder, BR_TRANSACTION);
+    ASSERT_EQ(get_req.transactions.size(), 1u);
+    const FreeBufferCmd free_get_buf = {.buffer = get_req.transactions[0].data.ptr.buffer};
+    Write(cm_binder, &free_get_buf, sizeof(free_get_buf));
+
+    const flat_binder_object reply_obj = {
+        .hdr = {.type = BINDER_TYPE_HANDLE},
+        .flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS,
+        .handle = handle,
+        .cookie = 0,
+    };
+    const binder_size_t reply_offset = 0;
+    const ReplyWriteBuffer reply = {
+        .command = BC_REPLY,
+        .data = TransactionDataWithObject(0, 0, &reply_obj, &reply_offset),
+    };
+    EXPECT_THAT(WriteRead(cm_binder, &reply, sizeof(reply)).commands,
+                testing::ElementsAre(BR_TRANSACTION_COMPLETE));
+
+    ASSERT_TRUE(client_holds_handle.holder.hold(std::chrono::seconds(10)));
+    info = {.handle = handle};
+    ASSERT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info), SyscallSucceeds());
+    EXPECT_EQ(info.strong_count, 2u);
+    EXPECT_EQ(info.weak_count, 0u);
+
+    // While the second client still holds its strong handle, remote BC_INCREFS does not increment
+    // weak_count, and releasing the context manager's strong ref leaves a weak-only handle that
+    // must be rejected with EINVAL even though the node's strong count is still 1.
+    const RefCmd increfs_cmd = {.command = BC_INCREFS, .handle = handle};
+    Write(cm_binder, &increfs_cmd, sizeof(increfs_cmd));
+    info = {.handle = handle};
+    ASSERT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info), SyscallSucceeds());
+    EXPECT_EQ(info.strong_count, 2u);
+    EXPECT_EQ(info.weak_count, 0u);
+
+    const RefCmd release_cmd = {.command = BC_RELEASE, .handle = handle};
+    Write(cm_binder, &release_cmd, sizeof(release_cmd));
+    info = {.handle = handle};
+    EXPECT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info),
+                SyscallFailsWithErrno(EINVAL));
+
+    // Re-acquire the strong reference and drop the weak reference before letting the client
+    // release its handle.
+    Write(cm_binder, &acquire_cmd, sizeof(acquire_cmd));
+    const RefCmd decrefs_cmd = {.command = BC_DECREFS, .handle = handle};
+    Write(cm_binder, &decrefs_cmd, sizeof(decrefs_cmd));
+    info = {.handle = handle};
+    ASSERT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info), SyscallSucceeds());
+    EXPECT_EQ(info.strong_count, 2u);
+    EXPECT_EQ(info.weak_count, 0u);
+
+    cm_checked_two.poker.poke();
+    ASSERT_TRUE(client_released_handle.holder.hold(std::chrono::seconds(10)));
+    info = {.handle = handle};
+    ASSERT_THAT(ioctl(cm_binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &info), SyscallSucceeds());
+    EXPECT_EQ(info.strong_count, 1u);
+    EXPECT_EQ(info.weak_count, 0u);
+
+    Write(cm_binder, &release_cmd, sizeof(release_cmd));
+  });
+  provider_acked.holder = {};
+  cm_ready_for_client.poker = {};
+  client_holds_handle.holder = {};
+  cm_checked_two.poker = {};
+  client_released_handle.holder = {};
+
+  auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+  const auto& binder = binder_and_map.fd_;
+
+  // Non-context-manager gets EPERM (even for an unknown handle), while non-zero reserved1
+  // still fails earlier with EINVAL.
+  {
+    binder_node_info_for_ref bad_reserved = {.handle = 99, .reserved1 = 1};
+    EXPECT_THAT(ioctl(binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &bad_reserved),
+                SyscallFailsWithErrno(EINVAL));
+
+    binder_node_info_for_ref non_mgr = {.handle = 99};
+    EXPECT_THAT(ioctl(binder.get(), BINDER_GET_NODE_INFO_FOR_REF, &non_mgr),
+                SyscallFailsWithErrno(EPERM));
+  }
+
+  // Register kLocalObject with the context manager and acknowledge refcount commands.
+  const flat_binder_object obj = kLocalObject;
+  const binder_size_t offset = 0;
+  const TransactionWriteBuffer reg_tx = {
+      .command = BC_TRANSACTION,
+      .data = TransactionDataWithObject(kServiceManagerHandle, 0, &obj, &offset),
+  };
+  BinderReadResult result = ReadUntil(binder, WriteRead(binder, &reg_tx, sizeof(reg_tx)), BR_REPLY);
+  ASSERT_TRUE(result.Contains(BR_REPLY));
+  if (!result.Contains(BR_ACQUIRE)) {
+    result = ReadUntil(binder, std::move(result), BR_ACQUIRE);
+  }
+  ASSERT_TRUE(result.Contains(BR_ACQUIRE));
+  if (!result.transactions.empty()) {
+    const FreeBufferCmd free_reply_buf = {.buffer = result.transactions[0].data.ptr.buffer};
+    Write(binder, &free_reply_buf, sizeof(free_reply_buf));
+  }
+  if (result.Contains(BR_INCREFS)) {
+    const RefDoneCmd increfs_done = {
+        .command = BC_INCREFS_DONE,
+        .ptr_cookie = {.ptr = kLocalObject.binder, .cookie = kLocalObject.cookie},
+    };
+    Write(binder, &increfs_done, sizeof(increfs_done));
+  }
+  const RefDoneCmd acquire_done = {
+      .command = BC_ACQUIRE_DONE,
+      .ptr_cookie = {.ptr = kLocalObject.binder, .cookie = kLocalObject.cookie},
+  };
+  Write(binder, &acquire_done, sizeof(acquire_done));
+  provider_acked.poker.poke();
+
+  ASSERT_TRUE(cm_ready_for_client.holder.hold(std::chrono::seconds(10)));
+
+  fork_helper.RunInForkedProcess([&] {
+    provider_acked.poker = {};
+    cm_ready_for_client.holder = {};
+
+    auto c_binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
+    ASSERT_TRUE(c_binder_and_map.fd_);
+    ASSERT_THAT(c_binder_and_map.mapping_, SyscallResultIsOk());
+    const auto& c_binder = c_binder_and_map.fd_;
+
+    BinderReadResult reply =
+        ReadUntil(c_binder, SendTwoWayTransaction(c_binder, kServiceManagerHandle), BR_REPLY);
+    ASSERT_TRUE(reply.Contains(BR_REPLY));
+    ASSERT_EQ(reply.transactions.size(), 1u);
+    const binder_transaction_data& reply_tx = reply.transactions[0];
+    uint32_t c_handle = 0;
+    ASSERT_NO_FATAL_FAILURE(extract_handle(reply_tx, &c_handle));
+
+    const AcquireWriteBuffer acquire_cmd = {.command = BC_ACQUIRE, .handle = c_handle};
+    Write(c_binder, &acquire_cmd, sizeof(acquire_cmd));
+    const FreeBufferCmd free_reply_buf = {.buffer = reply_tx.data.ptr.buffer};
+    Write(c_binder, &free_reply_buf, sizeof(free_reply_buf));
+
+    client_holds_handle.poker.poke();
+    ASSERT_TRUE(cm_checked_two.holder.hold(std::chrono::seconds(10)));
+
+    const RefCmd release_cmd = {.command = BC_RELEASE, .handle = c_handle};
+    Write(c_binder, &release_cmd, sizeof(release_cmd));
+    client_released_handle.poker.poke();
+  });
+  client_holds_handle.poker = {};
+  cm_checked_two.holder = {};
+  client_released_handle.poker = {};
+
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
 }  // namespace
 
 namespace starnix_binder {

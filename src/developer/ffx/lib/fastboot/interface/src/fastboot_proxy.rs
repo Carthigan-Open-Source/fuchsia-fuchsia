@@ -14,9 +14,9 @@ use fastboot::UploadError::*;
 use fastboot::command::{ClientVariable, Command};
 use fastboot::reply::Reply;
 use fastboot::{
-    BUFFER_SIZE, FastbootContext, UploadProgressListener, download, read_and_log_info_with_timeout,
-    send, send_with_listener, send_with_timeout, upload, upload_from_reader,
-    upload_with_read_timeout,
+    BUFFER_SIZE, DEFAULT_READ_TIMEOUT, FastbootContext, UploadProgressListener, download,
+    read_and_log_info_with_timeout, send, send_with_listener, send_with_timeout, upload,
+    upload_from_reader, upload_with_read_timeout,
 };
 use ffx_futures::BoxFuture;
 use futures::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -382,6 +382,7 @@ async fn upload_data<T: AsyncRead + AsyncWrite + Unpin>(
     progress_listener: &ProgressListener<'_>,
     reported_bytes: &mut u64,
     timeout: Duration,
+    max_ack_timeout: Duration,
 ) -> Result<(), FastbootError> {
     let expected = data.len().try_into().unwrap();
     let reply =
@@ -412,7 +413,11 @@ async fn upload_data<T: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    match read_and_log_info_with_timeout(interface, timeout).await {
+    // Keep the full caller timeout on `Command::Download` above (a target may drain background
+    // storage work before replying `DATA`), but cap the post-write RAM `OKAY` read so a stalled
+    // transfer fails promptly instead of waiting for a long flash-storage timeout.
+    let ack_timeout = std::cmp::min(timeout, max_ack_timeout);
+    match read_and_log_info_with_timeout(interface, ack_timeout).await {
         Ok(Reply::Okay(_)) => {
             log::trace!("fastboot: uploaded {} bytes", expected);
             Ok(())
@@ -926,6 +931,7 @@ where
                                 &progress_listener,
                                 &mut reported_bytes,
                                 timeout,
+                                DEFAULT_READ_TIMEOUT,
                             )
                             .await?;
                             handle_command(&ctx, &finishing_cmd, interface, timeout).await
@@ -977,7 +983,7 @@ mod test {
     use super::*;
     use crate::interface_factory::{InterfaceFactoryBase, InterfaceFactoryError};
     use crate::stream::NonEmptyBytes;
-    use fastboot::test_transport::TestTransport;
+    use fastboot::test_transport::{ScriptedPendingTransport, TestTransport};
     use pretty_assertions::assert_eq;
     use rand::RngExt as _;
     use rand::rngs::SmallRng;
@@ -2365,5 +2371,102 @@ mod test {
             );
             assert!(proxy.with_gbl_async_tasks_override(Some(true)).supports_gbl_async_tasks());
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_data_keeps_caller_timeout_for_download_header_and_caps_okay() -> Result<()>
+    {
+        let ctx = FastbootContext::new();
+        let data = [1u8, 2, 3, 4];
+        let caller_timeout = Duration::seconds(600);
+        let max_ack_timeout = Duration::milliseconds(50);
+
+        // 1. `DATA` arrives after `max_ack_timeout` (150ms > 50ms) while `caller_timeout` is 600s;
+        // `Command::Download` must still honor the full caller timeout.
+        let (progress_tx, _progress_rx) = mpsc::channel(4);
+        let listener = ProgressListener::new(&progress_tx);
+        let mut delayed_data = ScriptedPendingTransport::new(
+            Some(StdDuration::from_millis(150)),
+            [Reply::Data(4), Reply::Okay("".to_string())],
+        );
+        let mut reported_bytes = 0u64;
+        upload_data(
+            &ctx,
+            &data,
+            &mut delayed_data,
+            &listener,
+            &mut reported_bytes,
+            caller_timeout,
+            max_ack_timeout,
+        )
+        .await?;
+
+        // 2. `DATA` and payload writes succeed, then the post-write `OKAY` stalls; `upload_data`
+        // must time out at `max_ack_timeout` instead of waiting for `caller_timeout` (600s).
+        let mut stalled_okay = ScriptedPendingTransport::new(None, [Reply::Data(4)]);
+        let mut reported_bytes = 0u64;
+        let res = tokio::time::timeout(
+            StdDuration::from_secs(5),
+            upload_data(
+                &ctx,
+                &data,
+                &mut stalled_okay,
+                &listener,
+                &mut reported_bytes,
+                caller_timeout,
+                max_ack_timeout,
+            ),
+        )
+        .await
+        .expect("upload_data did not cap post-write OKAY timeout");
+        assert!(matches!(
+            res,
+            Err(FastbootError::Fastboot(fastboot::FastbootError::Upload(CouldNotVerifyUpload(
+                fastboot::ReadError::Timeout
+            ))))
+        ));
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_stream_upload_honors_short_and_non_positive_okay_timeout() -> Result<()> {
+        for timeout in [Duration::milliseconds(50), Duration::zero(), Duration::seconds(-5)] {
+            let transport = ScriptedPendingTransport::new(None, [Reply::Data(4)]);
+            let mut client = FastbootProxy::new(
+                "usb-serial".to_string(),
+                transport,
+                QueueTransportFactory::<ScriptedPendingTransport>::new([])
+                    .with_resets_session_on_reconnect(false),
+            );
+            let (progress_tx, _progress_rx) = mpsc::channel(4);
+            let flash_cmd = StreamCommand {
+                offset_bytes: 0,
+                op: StreamOp::Flash {
+                    data: NonEmptyBytes::new(bytes::Bytes::from_static(&[1, 2, 3, 4])).unwrap(),
+                    crc32: 0x1234,
+                },
+            };
+
+            let res = tokio::time::timeout(
+                StdDuration::from_secs(5),
+                client.stream("zircon_a", flash_cmd, &progress_tx, timeout),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("stream stalled on post-write OKAY for timeout {timeout}"));
+            assert!(
+                matches!(
+                    res,
+                    Err(FastbootError::Fastboot(fastboot::FastbootError::Upload(
+                        CouldNotVerifyUpload(fastboot::ReadError::Timeout)
+                    )))
+                ),
+                "unexpected result for stream({timeout}): {res:?}"
+            );
+            assert!(
+                client.interface.is_none(),
+                "post-write OKAY timeout must invalidate cached interface"
+            );
+        }
+        Ok(())
     }
 }

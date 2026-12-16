@@ -6,6 +6,7 @@
 
 #include <cstring>
 
+#include "src/devices/usb/drivers/usb-peripheral/config-parser.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral-test-harness.h"
 
 namespace usb_peripheral::test {
@@ -268,6 +269,79 @@ TEST_F(UsbPeripheralFunctionTest, ClearFunctionsWaitsForTeardown) {
   ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
 
   fake_events.WaitUntilCleared(this->dut().runtime());
+  fake_events.Unbind();
+}
+
+TEST_F(UsbPeripheralFunctionTest, ClearFunctionsFreesFunctionStringsAndKeepsDeviceIdentity) {
+  zx::result peripheral_client_result = ConnectPeripheral();
+  ASSERT_OK(peripheral_client_result);
+  auto peripheral_client = std::move(peripheral_client_result.value());
+
+  zx::result endpoints = fidl::CreateEndpoints<fperipheral::Events>();
+  ASSERT_OK(endpoints);
+  FakeEvents fake_events;
+  fake_events.Bind(std::move(endpoints->server));
+  auto set_listener_res = peripheral_client->SetStateChangeListener(std::move(endpoints->client));
+  ASSERT_TRUE(set_listener_res.ok()) << set_listener_res.FormatDescription();
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  zx::result fake_function_result = BindFakeFunction();
+  ASSERT_OK(fake_function_result);
+  auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
+
+  // The function allocates its own interface string on top of the 3 device strings.
+  fidl::Arena arena;
+  auto strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  strings[0] = fidl::StringView(arena, "function_string");
+  fidl::WireResult alloc_res = function_client->AllocResources(1, {}, strings);
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  this->dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_EQ(driver.allocated_strings_count_for_testing(), 4u); });
+
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = alloc_res->value()->interface_nums[0],
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 0,
+      .b_interface_class = 8,
+      .b_interface_sub_class = 6,
+      .b_interface_protocol = 80,
+      .i_interface = alloc_res->value()->string_indices[0],
+  };
+  std::vector<uint8_t> descriptors(sizeof(intf_desc));
+  memcpy(descriptors.data(), &intf_desc, sizeof(intf_desc));
+  fidl::WireResult configure_res = function_client->Configure(
+      fidl::VectorView<uint8_t>::FromExternal(descriptors.data(), descriptors.size()),
+      std::move(fake_function_endpoint));
+  ASSERT_TRUE(configure_res.ok()) << configure_res.FormatDescription();
+  ASSERT_OK(configure_res.value());
+
+  auto clear_res = peripheral_client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  fake_events.WaitUntilCleared(this->dut().runtime());
+
+  // The function string and the function-derived product string are freed; manufacturer and
+  // serial remain.
+  this->dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_EQ(driver.allocated_strings_count_for_testing(), 2u); });
+  auto get_res = peripheral_client->GetConfiguration();
+  ASSERT_TRUE(get_res.ok()) << get_res.FormatDescription();
+  ASSERT_TRUE(get_res->is_ok());
+  EXPECT_TRUE(get_res->value()->config_descriptors.empty());
+  const auto& desc = get_res->value()->device_desc;
+  EXPECT_EQ(desc.b_num_configurations, 0);
+  EXPECT_EQ(desc.id_vendor, GOOGLE_USB_VID);
+  EXPECT_EQ(desc.id_product, 0);
+  EXPECT_TRUE(desc.product.empty());
+  EXPECT_EQ(std::string_view(desc.manufacturer.data(), desc.manufacturer.size()), kManufacturer);
+  EXPECT_EQ(std::string_view(desc.serial.data(), desc.serial.size()), kSerialNumber);
+
   fake_events.Unbind();
 }
 
@@ -2768,9 +2842,9 @@ TEST_F(UsbPeripheralFunctionTest, AsyncConfigureEndpointOrderingPreservesStallAn
   ExpectEndpointHalted(ep_addr, false, "cleared across failed StopController");
 }
 
-// Test that CompleteFunctionsTeardown() cancels all allocated endpoints without
-// sweeping unallocated endpoints.
-TEST_F(UsbPeripheralFunctionTest, ClearFunctionsCancelsOnlyAllocatedEndpoints) {
+// Test that CompleteFunctionsTeardown() disconnects all allocated endpoints without
+// sweeping unallocated endpoints or calling UsbDci.CancelAll when DisconnectEndpoint succeeds.
+TEST_F(UsbPeripheralFunctionTest, ClearFunctionsDisconnectsOnlyAllocatedEndpoints) {
   zx::result function_client_result = ConnectFunction();
   ASSERT_OK(function_client_result);
   fidl::WireSyncClient<ffunction::UsbFunction> function_client =
@@ -2781,8 +2855,10 @@ TEST_F(UsbPeripheralFunctionTest, ClearFunctionsCancelsOnlyAllocatedEndpoints) {
   ASSERT_OK(configure_result);
   uint8_t ep_addr = configure_result.value();
 
-  dut().RunInEnvironmentTypeContext(
-      [](UsbPeripheralTestEnvironment& env) { env.dci().clear_cancelled_endpoints(); });
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().clear_cancelled_endpoints();
+    env.dci().clear_disconnected_endpoints();
+  });
 
   auto peripheral_client = ConnectPeripheral();
   ASSERT_OK(peripheral_client);
@@ -2795,8 +2871,83 @@ TEST_F(UsbPeripheralFunctionTest, ClearFunctionsCancelsOnlyAllocatedEndpoints) {
 
   dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
     auto cancelled = env.dci().cancelled_endpoints();
-    // Only allocated function endpoints should be canceled; EP0 is reset in StopController().
-    EXPECT_THAT(cancelled, testing::ElementsAre(ep_addr));
+    auto disconnected = env.dci().disconnected_endpoints();
+    // Only allocated function endpoints should be disconnected; EP0 is reset in StopController().
+    EXPECT_TRUE(cancelled.empty());
+    EXPECT_THAT(disconnected, testing::ElementsAre(ep_addr));
+  });
+}
+
+// Test that CompleteFunctionsTeardown() falls back to UsbDci.CancelAll when
+// UsbDci.DisconnectEndpoint returns ZX_ERR_NOT_SUPPORTED.
+TEST_F(UsbPeripheralFunctionTest, ClearFunctionsFallsBackToCancelAllWhenDisconnectUnsupported) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> configure_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(configure_result);
+  uint8_t ep_addr = configure_result.value();
+
+  auto reset_dci = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_fail_disconnect_status(ZX_OK); });
+  });
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().clear_cancelled_endpoints();
+    env.dci().clear_disconnected_endpoints();
+    env.dci().set_fail_disconnect_status(ZX_ERR_NOT_SUPPORTED);
+  });
+
+  auto peripheral_client = ConnectPeripheral();
+  ASSERT_OK(peripheral_client);
+
+  auto clear_res = peripheral_client.value()->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().cancelled_endpoints(), testing::ElementsAre(ep_addr));
+    EXPECT_TRUE(env.dci().disconnected_endpoints().empty());
+  });
+}
+
+// Test that CompleteFunctionsTeardown() does not fall back to UsbDci.CancelAll when
+// UsbDci.DisconnectEndpoint fails with an error other than ZX_ERR_NOT_SUPPORTED.
+TEST_F(UsbPeripheralFunctionTest, ClearFunctionsDoesNotFallbackToCancelAllOnDisconnectError) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> configure_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(configure_result);
+
+  auto reset_dci = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_fail_disconnect_status(ZX_OK); });
+  });
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().clear_cancelled_endpoints();
+    env.dci().clear_disconnected_endpoints();
+    env.dci().set_fail_disconnect_status(ZX_ERR_CANCELED);
+  });
+
+  auto peripheral_client = ConnectPeripheral();
+  ASSERT_OK(peripheral_client);
+
+  auto clear_res = peripheral_client.value()->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_TRUE(env.dci().cancelled_endpoints().empty());
+    EXPECT_TRUE(env.dci().disconnected_endpoints().empty());
   });
 }
 
@@ -5632,6 +5783,1101 @@ TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSiz
     ASSERT_TRUE(res->is_error());
     EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
   }
+}
+
+TEST_F(UsbPeripheralFunctionTest, ClearFunctionsDisconnectsExternalEndpointsAndAllowsRebind) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_keep_endpoints_on_stop_controller(true);
+    env.dci().set_reject_already_bound(true);
+    env.dci().clear_disconnected_endpoints();
+  });
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+
+  fidl::WireResult alloc_res =
+      function_client->AllocResources(1, endpoints, fidl::VectorView<fidl::StringView>());
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 1u);
+  const uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
+
+  auto external_ep = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fidl::WireResult connect_res =
+      function_client->ConnectToEndpoint(ep_addr, std::move(external_ep.server));
+  ASSERT_TRUE(connect_res.ok()) << connect_res.FormatDescription();
+  ASSERT_OK(connect_res.value());
+
+  zx::result peripheral_client_result = ConnectPeripheral();
+  ASSERT_OK(peripheral_client_result);
+  fidl::WireSyncClient<fperipheral::Device> peripheral_client =
+      std::move(peripheral_client_result.value());
+
+  fidl::WireResult clear_res = peripheral_client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  // ClearFunctions must have disconnected the allocated endpoint even while the external client
+  // still holds its handle.
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().disconnected_endpoints(), testing::ElementsAre(ep_addr));
+    EXPECT_FALSE(env.dci().has_endpoint(ep_addr));
+  });
+  zx_signals_t observed = 0;
+  EXPECT_OK(external_ep.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                                  &observed));
+  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+
+  // Re-configuring and binding the same physical endpoint succeeds without ZX_ERR_ALREADY_BOUND.
+  fperipheral::wire::DeviceDescriptor device_desc =
+      UsbPeripheralReadyTest::CreateTestDeviceDescriptor();
+  auto configs = UsbPeripheralReadyTest::CreateTestFunctionDescriptors(arena);
+  fidl::WireResult set_config_res = peripheral_client->SetConfiguration(device_desc, configs);
+  ASSERT_TRUE(set_config_res.ok()) << set_config_res.FormatDescription();
+  ASSERT_OK(set_config_res.value());
+
+  zx::result new_function_result = ConnectFunction();
+  ASSERT_OK(new_function_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> new_function_client =
+      std::move(new_function_result.value());
+
+  auto new_endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto rebind_ep = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  new_endpoints[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  new_endpoints[0].ep_info = BulkEpInfo(arena);
+  new_endpoints[0].max_packet_size = 512;
+  new_endpoints[0].endpoint = std::move(rebind_ep.server);
+
+  fidl::WireResult realloc_res =
+      new_function_client->AllocResources(1, new_endpoints, fidl::VectorView<fidl::StringView>());
+  ASSERT_TRUE(realloc_res.ok()) << realloc_res.FormatDescription();
+  ASSERT_OK(realloc_res.value());
+  ASSERT_EQ(realloc_res->value()->endpoint_addrs.size(), 1u);
+  EXPECT_EQ(realloc_res->value()->endpoint_addrs[0], ep_addr);
+}
+
+TEST_F(UsbPeripheralFunctionTest, DisconnectEndpointDuringClearFunctionsTeardownSucceeds) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> ep_addr_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(ep_addr_result);
+  uint8_t ep_addr = ep_addr_result.value();
+  uint8_t unallocated_ep_addr = static_cast<uint8_t>(ep_addr ^ 0x80u);
+
+  auto bg_dispatcher = dut().runtime().StartBackgroundDispatcher()->async_dispatcher();
+  fidl::WireSharedClient<ffunction::UsbFunction> shared_function_client(
+      function_client.TakeClientEnd(), bg_dispatcher);
+
+  auto disconnect_arrived = std::make_shared<libsync::Completion>();
+  auto owned_completed = std::make_shared<libsync::Completion>();
+  auto unallocated_completed = std::make_shared<libsync::Completion>();
+  auto invalid_completed = std::make_shared<libsync::Completion>();
+  auto owned_disconnected_before_reply = std::make_shared<std::atomic<bool>>(false);
+
+  std::mutex disconnect_lock;
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> held_disconnect;
+
+  auto cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_disconnect_endpoint_async(nullptr);
+    });
+    std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> to_reply;
+    {
+      std::scoped_lock lock(disconnect_lock);
+      to_reply = std::move(held_disconnect);
+      held_disconnect.reset();
+    }
+    if (to_reply.has_value()) {
+      dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+        env.dci().CompleteDisconnectEndpoint(to_reply->first, std::move(to_reply->second));
+      });
+    }
+  });
+
+  // Hold DisconnectEndpoint in CompleteFunctionsTeardown() after endpoint_map_ is cleared so we
+  // deterministically exercise the post-clear teardown waiter path.
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().clear_cancelled_endpoints();
+    env.dci().clear_disconnected_endpoints();
+    env.dci().set_on_disconnect_endpoint_async(
+        [&, disconnect_arrived](uint8_t addr,
+                                FakeDevice::DisconnectEndpointCompleterAsync completer) {
+          if (addr == ep_addr) {
+            std::scoped_lock lock(disconnect_lock);
+            held_disconnect.emplace(addr, std::move(completer));
+            disconnect_arrived->Signal();
+          } else {
+            completer.ReplySuccess();
+          }
+        });
+  });
+
+  auto peripheral_client_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_client_res);
+  fidl::WireSharedClient<fperipheral::Device> peripheral_client(
+      peripheral_client_res.value().TakeClientEnd(), bg_dispatcher);
+  auto clear_completed = std::make_shared<libsync::Completion>();
+  peripheral_client->ClearFunctions().ThenExactlyOnce(
+      [clear_completed](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed->Signal();
+      });
+
+  disconnect_arrived->Wait();
+
+  // An owned endpoint currently being torn down waits for the DCI disconnect to finish instead of
+  // returning ZX_OK prematurely, while unallocated and invalid endpoints immediately return
+  // ZX_ERR_NOT_FOUND.
+  shared_function_client->DisconnectEndpoint(ep_addr).ThenExactlyOnce(
+      [this, ep_addr, owned_completed, owned_disconnected_before_reply](
+          fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_OK(res.value());
+        }
+        bool dci_disconnected = false;
+        dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+          const auto eps = env.dci().disconnected_endpoints();
+          dci_disconnected = std::ranges::find(eps, ep_addr) != eps.end();
+        });
+        owned_disconnected_before_reply->store(dci_disconnected);
+        owned_completed->Signal();
+      });
+  shared_function_client->DisconnectEndpoint(unallocated_ep_addr)
+      .ThenExactlyOnce(
+          [unallocated_completed](
+              fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+            EXPECT_TRUE(res.ok()) << res.FormatDescription();
+            if (res.ok()) {
+              EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+            }
+            unallocated_completed->Signal();
+          });
+  shared_function_client->DisconnectEndpoint(static_cast<uint8_t>(ep_addr | 0x10u))
+      .ThenExactlyOnce(
+          [invalid_completed](
+              fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+            EXPECT_TRUE(res.ok()) << res.FormatDescription();
+            if (res.ok()) {
+              EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+            }
+            invalid_completed->Signal();
+          });
+
+  // Waiting on these subsequent calls on the same FIFO channel barriers both `dut_dispatcher_` and
+  // `bg_dispatcher`, proving the owned DisconnectEndpoint call was processed and parked.
+  unallocated_completed->Wait();
+  invalid_completed->Wait();
+  EXPECT_FALSE(owned_completed->signaled());
+
+  // Release DisconnectEndpoint so DisconnectEndpointForTeardown completes and unblocks the waiter.
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> to_reply;
+  {
+    std::scoped_lock lock(disconnect_lock);
+    to_reply = std::move(held_disconnect);
+    held_disconnect.reset();
+  }
+  ASSERT_TRUE(to_reply.has_value());
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().CompleteDisconnectEndpoint(to_reply->first, std::move(to_reply->second));
+  });
+
+  owned_completed->Wait();
+  EXPECT_TRUE(owned_disconnected_before_reply->load());
+  clear_completed->Wait();
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_TRUE(env.dci().cancelled_endpoints().empty());
+  });
+}
+
+TEST_F(UsbPeripheralFunctionTest, FunctionChannelCloseDisconnectsAllocatedEndpoints) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto external_ep = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+  endpoints[0].endpoint = std::move(external_ep.server);
+
+  fidl::WireResult alloc_res =
+      function_client->AllocResources(1, endpoints, fidl::VectorView<fidl::StringView>());
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 1u);
+  const uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
+
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_TRUE(env.dci().has_endpoint(ep_addr));
+    env.dci().clear_disconnected_endpoints();
+  });
+
+  // Closing the UsbFunction channel triggers ReleaseResources() without ClearFunctions().
+  function_client = {};
+  dut().runtime().RunUntil([&] {
+    bool disconnected = false;
+    dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+      disconnected = !env.dci().has_endpoint(ep_addr);
+    });
+    return disconnected;
+  });
+
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().disconnected_endpoints(), testing::ElementsAre(ep_addr));
+    EXPECT_FALSE(env.dci().has_endpoint(ep_addr));
+  });
+  zx_signals_t observed = 0;
+  EXPECT_OK(external_ep.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                                  &observed));
+  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+}
+
+TEST_F(UsbPeripheralAllocationTest, AllocResourcesRollbackDisconnectsPreviouslyConnectedEndpoints) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().SetHardwareInfo({}, true);
+    env.dci().set_fail_connect_addr(0x01);
+    env.dci().clear_disconnected_endpoints();
+    env.dci().clear_freed_endpoints();
+  });
+
+  StartDriverWithConfig(GetDriverConfig());
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  auto function_client = std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+
+  auto ep_endpoints1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+  endpoints[0].endpoint = std::move(ep_endpoints1.server);
+
+  auto ep_endpoints2 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[1].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints[1].ep_info = BulkEpInfo(arena);
+  endpoints[1].max_packet_size = 512;
+  endpoints[1].endpoint = std::move(ep_endpoints2.server);
+
+  fidl::WireResult res = function_client->AllocResources(1, endpoints, {});
+  ASSERT_TRUE(res.ok()) << res.FormatDescription();
+  ASSERT_TRUE(res->is_error());
+  EXPECT_EQ(res->error_value(), ZX_ERR_ALREADY_BOUND);
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().disconnected_endpoints(), testing::ElementsAre(uint8_t{0x81}));
+    EXPECT_FALSE(env.dci().has_endpoint(0x81));
+    EXPECT_THAT(env.dci().freed_endpoints(),
+                testing::UnorderedElementsAre(uint8_t{0x81}, uint8_t{0x01}));
+  });
+  zx_signals_t observed = 0;
+  EXPECT_OK(ep_endpoints1.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                                    &observed));
+  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+}
+
+TEST_F(UsbPeripheralAllocationTest,
+       ReleaseResourcesBlocksReallocAndClearFunctionsUntilTeardownCompletes) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().SetHardwareInfo({}, true);
+    env.dci().set_reject_already_bound(true);
+    env.dci().clear_disconnected_endpoints();
+    env.dci().clear_freed_endpoints();
+  });
+
+  StartDriverWithConfig(GetDriverConfig());
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  auto function_client = std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto ep1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+  endpoints[0].endpoint = std::move(ep1.server);
+
+  fidl::WireResult alloc_res = function_client->AllocResources(1, endpoints, {});
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 1u);
+  const uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
+
+  auto bg_dispatcher = dut().runtime().StartBackgroundDispatcher()->async_dispatcher();
+  std::mutex hold_lock;
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> held_disconnect;
+  auto disconnect_arrived = std::make_shared<libsync::Completion>();
+  auto cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_disconnect_endpoint_async(nullptr);
+    });
+    std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> pending;
+    {
+      std::scoped_lock lock(hold_lock);
+      pending = std::move(held_disconnect);
+      held_disconnect.reset();
+    }
+    if (pending.has_value()) {
+      dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+        env.dci().CompleteDisconnectEndpoint(pending->first, std::move(pending->second));
+      });
+    }
+  });
+
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_disconnect_endpoint_async(
+        [&](uint8_t addr, FakeDevice::DisconnectEndpointCompleterAsync completer) {
+          std::scoped_lock lock(hold_lock);
+          held_disconnect.emplace(addr, std::move(completer));
+          disconnect_arrived->Signal();
+        });
+  });
+
+  // Closing the function channel triggers ReleaseResources() -> DisconnectEndpoint -> FreeEndpoint.
+  function_client = {};
+  disconnect_arrived->Wait();
+
+  // Reconnect and immediately call AllocResources() while ReleaseResources() teardown is in flight.
+  zx::result function_client2_res = ConnectFunction();
+  ASSERT_OK(function_client2_res);
+  fidl::WireSharedClient<ffunction::UsbFunction> function_client2(
+      function_client2_res.value().TakeClientEnd(), bg_dispatcher);
+
+  auto ep2 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto endpoints2 = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  endpoints2[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints2[0].ep_info = BulkEpInfo(arena);
+  endpoints2[0].max_packet_size = 512;
+  endpoints2[0].endpoint = std::move(ep2.server);
+
+  auto realloc_completed = std::make_shared<libsync::Completion>();
+  auto realloc_ep_addr = std::make_shared<std::atomic<uint8_t>>(0);
+  function_client2->AllocResources(1, endpoints2, {})
+      .ThenExactlyOnce([realloc_completed, realloc_ep_addr](
+                           fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_OK(res.value());
+          if (res->is_ok() && !res->value()->endpoint_addrs.empty()) {
+            realloc_ep_addr->store(res->value()->endpoint_addrs[0]);
+          }
+        }
+        realloc_completed->Signal();
+      });
+
+  // Barrier against `dut_dispatcher_` and `bg_dispatcher` on the same FIFO channel. Because
+  // ReleaseResources() leaves `owner_function` unset, DisconnectEndpoint on the prior address
+  // returns ZX_ERR_NOT_FOUND immediately for the reconnecting client.
+  auto barrier_done = std::make_shared<libsync::Completion>();
+  function_client2->DisconnectEndpoint(ep_addr).ThenExactlyOnce(
+      [barrier_done](fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+        }
+        barrier_done->Signal();
+      });
+  barrier_done->Wait();
+  EXPECT_FALSE(realloc_completed->signaled());
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { EXPECT_TRUE(env.dci().freed_endpoints().empty()); });
+
+  // Release the held DisconnectEndpoint; FreeEndpoint must finish before AllocResources proceeds.
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> pending1;
+  {
+    std::scoped_lock lock(hold_lock);
+    pending1 = std::move(held_disconnect);
+    held_disconnect.reset();
+    disconnect_arrived->Reset();
+  }
+  ASSERT_TRUE(pending1.has_value());
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().CompleteDisconnectEndpoint(pending1->first, std::move(pending1->second));
+  });
+
+  realloc_completed->Wait();
+  const uint8_t ep2_addr = realloc_ep_addr->load();
+  ASSERT_NE(ep2_addr, 0u);
+  dut().RunInEnvironmentTypeContext([ep_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().freed_endpoints(), testing::ElementsAre(ep_addr));
+  });
+
+  // Now close function_client2 while ClearFunctions() runs; ClearFunctions() must wait until the
+  // in-flight ReleaseResources() DisconnectEndpoint + FreeEndpoint finishes.
+  function_client2 = {};
+  disconnect_arrived->Wait();
+
+  auto peripheral_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_res);
+  fidl::WireSharedClient<fperipheral::Device> peripheral_client(
+      peripheral_res.value().TakeClientEnd(), bg_dispatcher);
+  auto clear_completed = std::make_shared<libsync::Completion>();
+  peripheral_client->ClearFunctions().ThenExactlyOnce(
+      [clear_completed](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed->Signal();
+      });
+
+  // Wait until ClearFunctions() transitions state and reaches CompleteFunctionsTeardown() (which
+  // clears configurations_ and parks behind pending_endpoint_teardowns_), barriering both
+  // `dut_dispatcher_` and `peripheral_client`'s FIFO channel.
+  WaitUntilState(UsbPeripheral::DeviceState::kClearingFunctions);
+  dut().runtime().RunUntil([&] {
+    auto cfg_done = std::make_shared<libsync::Completion>();
+    auto cfg_cleared = std::make_shared<std::atomic<bool>>(false);
+    peripheral_client->GetConfiguration().ThenExactlyOnce(
+        [cfg_done,
+         cfg_cleared](fidl::WireUnownedResult<fperipheral::Device::GetConfiguration>& res) {
+          if (res.ok() && res->is_ok() && res->value()->config_descriptors.empty() &&
+              res->value()->device_desc.b_num_configurations == 0) {
+            cfg_cleared->store(true);
+          }
+          cfg_done->Signal();
+        });
+    cfg_done->Wait();
+    return cfg_cleared->load();
+  });
+  EXPECT_FALSE(clear_completed->signaled());
+
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> pending2;
+  {
+    std::scoped_lock lock(hold_lock);
+    pending2 = std::move(held_disconnect);
+    held_disconnect.reset();
+  }
+  ASSERT_TRUE(pending2.has_value());
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().CompleteDisconnectEndpoint(pending2->first, std::move(pending2->second));
+  });
+
+  clear_completed->Wait();
+  dut().RunInEnvironmentTypeContext([ep_addr, ep2_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().freed_endpoints(), testing::ElementsAre(ep_addr, ep2_addr));
+  });
+}
+
+TEST_F(UsbPeripheralAllocationTest, ClearFunctionsFreesEndpointsWithDynamicSizingEnabled) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().SetHardwareInfo({}, true);
+    env.dci().set_reject_already_bound(true);
+    env.dci().clear_disconnected_endpoints();
+    env.dci().clear_freed_endpoints();
+  });
+
+  StartDriverWithConfig(GetDriverConfig());
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  auto function_client = std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  auto ep_in = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+  endpoints[0].endpoint = std::move(ep_in.server);
+
+  auto ep_out = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[1].direction = fdescriptor::wire::EndpointDirection::kOut;
+  endpoints[1].ep_info = BulkEpInfo(arena);
+  endpoints[1].max_packet_size = 512;
+  endpoints[1].endpoint = std::move(ep_out.server);
+
+  fidl::WireResult alloc_res = function_client->AllocResources(1, endpoints, {});
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 2u);
+  const uint8_t in_addr = alloc_res->value()->endpoint_addrs[0];
+  const uint8_t out_addr = alloc_res->value()->endpoint_addrs[1];
+
+  zx::result peripheral_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_res);
+  fidl::WireResult clear_res = peripheral_res.value()->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  dut().RunInEnvironmentTypeContext([in_addr, out_addr](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().disconnected_endpoints(),
+                testing::UnorderedElementsAre(in_addr, out_addr));
+    EXPECT_THAT(env.dci().freed_endpoints(), testing::UnorderedElementsAre(in_addr, out_addr));
+    EXPECT_FALSE(env.dci().has_endpoint(in_addr));
+    EXPECT_FALSE(env.dci().has_endpoint(out_addr));
+  });
+  for (auto* ch : {&ep_in.client.channel(), &ep_out.client.channel()}) {
+    zx_signals_t observed = 0;
+    EXPECT_OK(ch->wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed));
+    EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+  }
+}
+
+TEST_F(UsbPeripheralDualFunctionTest,
+       SiblingFunctionDisconnectEndpointReturnsNotFoundDuringTeardown) {
+  zx::result fn0_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_res);
+  auto fn0_sync = std::move(fn0_res.value());
+
+  zx::result fn1_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_res);
+  auto fn1_sync = std::move(fn1_res.value());
+
+  fidl::Arena arena;
+  auto make_ep = [&] {
+    auto eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+    eps[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+    eps[0].ep_info = BulkEpInfo(arena);
+    eps[0].max_packet_size = 512;
+    return eps;
+  };
+  fidl::WireResult alloc0 = fn0_sync->AllocResources(1, make_ep(), {});
+  ASSERT_TRUE(alloc0.ok()) << alloc0.FormatDescription();
+  ASSERT_OK(alloc0.value());
+  const uint8_t ep0 = alloc0->value()->endpoint_addrs[0];
+
+  fidl::WireResult alloc1 = fn1_sync->AllocResources(1, make_ep(), {});
+  ASSERT_TRUE(alloc1.ok()) << alloc1.FormatDescription();
+  ASSERT_OK(alloc1.value());
+  const uint8_t ep1 = alloc1->value()->endpoint_addrs[0];
+  ASSERT_NE(ep0, ep1);
+
+  auto bg_dispatcher = dut().runtime().StartBackgroundDispatcher()->async_dispatcher();
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0(fn0_sync.TakeClientEnd(), bg_dispatcher);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn1(fn1_sync.TakeClientEnd(), bg_dispatcher);
+
+  std::mutex lock;
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> held_ep0;
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> held_ep1;
+  auto both_arrived = std::make_shared<libsync::Completion>();
+
+  auto cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_disconnect_endpoint_async(nullptr);
+    });
+    std::optional<FakeDevice::DisconnectEndpointCompleterAsync> c0, c1;
+    {
+      std::scoped_lock guard(lock);
+      c0 = std::move(held_ep0);
+      c1 = std::move(held_ep1);
+      held_ep0.reset();
+      held_ep1.reset();
+    }
+    dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+      if (c0.has_value()) {
+        env.dci().CompleteDisconnectEndpoint(ep0, std::move(*c0));
+      }
+      if (c1.has_value()) {
+        env.dci().CompleteDisconnectEndpoint(ep1, std::move(*c1));
+      }
+    });
+  });
+
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_disconnect_endpoint_async(
+        [&, both_arrived](uint8_t addr, FakeDevice::DisconnectEndpointCompleterAsync completer) {
+          std::scoped_lock guard(lock);
+          if (addr == ep0) {
+            held_ep0.emplace(std::move(completer));
+          } else if (addr == ep1) {
+            held_ep1.emplace(std::move(completer));
+          } else {
+            completer.ReplySuccess();
+            return;
+          }
+          if (held_ep0.has_value() && held_ep1.has_value()) {
+            both_arrived->Signal();
+          }
+        });
+  });
+
+  zx::result peripheral_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_res);
+  fidl::WireSharedClient<fperipheral::Device> peripheral(peripheral_res.value().TakeClientEnd(),
+                                                         bg_dispatcher);
+  auto clear_completed = std::make_shared<libsync::Completion>();
+  peripheral->ClearFunctions().ThenExactlyOnce(
+      [clear_completed](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed->Signal();
+      });
+
+  both_arrived->Wait();
+
+  // While ep0 is kDisconnecting for function-000, sibling function-001 must get ZX_ERR_NOT_FOUND.
+  auto sibling_while_disconnecting = std::make_shared<libsync::Completion>();
+  fn1->DisconnectEndpoint(ep0).ThenExactlyOnce(
+      [sibling_while_disconnecting](
+          fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+        }
+        sibling_while_disconnecting->Signal();
+      });
+  sibling_while_disconnecting->Wait();
+
+  // Release ep0 so it transitions to kDisconnected while ep1 keeps teardown open.
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> c0;
+  {
+    std::scoped_lock guard(lock);
+    c0 = std::move(held_ep0);
+    held_ep0.reset();
+  }
+  ASSERT_TRUE(c0.has_value());
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().CompleteDisconnectEndpoint(ep0, std::move(*c0));
+  });
+
+  // Owner function-000 sees idempotent ZX_OK for ep0; sibling function-001 still gets
+  // ZX_ERR_NOT_FOUND.
+  auto owner_after_disconnect = std::make_shared<libsync::Completion>();
+  fn0->DisconnectEndpoint(ep0).ThenExactlyOnce(
+      [owner_after_disconnect](
+          fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_OK(res.value());
+        }
+        owner_after_disconnect->Signal();
+      });
+  owner_after_disconnect->Wait();
+
+  auto sibling_after_disconnect = std::make_shared<libsync::Completion>();
+  fn1->DisconnectEndpoint(ep0).ThenExactlyOnce(
+      [sibling_after_disconnect](
+          fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+        }
+        sibling_after_disconnect->Signal();
+      });
+  sibling_after_disconnect->Wait();
+
+  // Release ep1 so ClearFunctions() completes.
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> c1;
+  {
+    std::scoped_lock guard(lock);
+    c1 = std::move(held_ep1);
+    held_ep1.reset();
+  }
+  ASSERT_TRUE(c1.has_value());
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().CompleteDisconnectEndpoint(ep1, std::move(*c1));
+  });
+  clear_completed->Wait();
+}
+
+TEST_F(UsbPeripheralFunctionTest, DisconnectEndpointWaiterPropagatesNotSupportedDuringTeardown) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> ep_addr_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(ep_addr_result);
+  const uint8_t ep_addr = ep_addr_result.value();
+  const uint8_t unallocated_ep_addr = static_cast<uint8_t>(ep_addr ^ 0x80u);
+
+  auto bg_dispatcher = dut().runtime().StartBackgroundDispatcher()->async_dispatcher();
+  fidl::WireSharedClient<ffunction::UsbFunction> shared_function(function_client.TakeClientEnd(),
+                                                                 bg_dispatcher);
+
+  std::mutex lock;
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> held_disconnect;
+  auto disconnect_arrived = std::make_shared<libsync::Completion>();
+  auto cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_disconnect_endpoint_async(nullptr);
+    });
+    std::optional<FakeDevice::DisconnectEndpointCompleterAsync> pending;
+    {
+      std::scoped_lock guard(lock);
+      pending = std::move(held_disconnect);
+      held_disconnect.reset();
+    }
+    if (pending.has_value()) {
+      pending->ReplyError(ZX_ERR_NOT_SUPPORTED);
+    }
+  });
+
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().clear_cancelled_endpoints();
+    env.dci().set_on_disconnect_endpoint_async(
+        [&, disconnect_arrived](uint8_t addr,
+                                FakeDevice::DisconnectEndpointCompleterAsync completer) {
+          if (addr == ep_addr) {
+            std::scoped_lock guard(lock);
+            held_disconnect.emplace(std::move(completer));
+            disconnect_arrived->Signal();
+          } else {
+            completer.ReplySuccess();
+          }
+        });
+  });
+
+  zx::result peripheral_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_res);
+  fidl::WireSharedClient<fperipheral::Device> peripheral(peripheral_res.value().TakeClientEnd(),
+                                                         bg_dispatcher);
+  auto clear_completed = std::make_shared<libsync::Completion>();
+  peripheral->ClearFunctions().ThenExactlyOnce(
+      [clear_completed](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed->Signal();
+      });
+
+  disconnect_arrived->Wait();
+
+  auto waiter_done = std::make_shared<libsync::Completion>();
+  auto cancelled_before_reply = std::make_shared<std::atomic<bool>>(false);
+  shared_function->DisconnectEndpoint(ep_addr).ThenExactlyOnce(
+      [this, ep_addr, waiter_done, cancelled_before_reply](
+          fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_STATUS(res.value(), ZX_ERR_NOT_SUPPORTED);
+        }
+        bool cancelled = false;
+        dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+          const auto eps = env.dci().cancelled_endpoints();
+          cancelled = std::ranges::find(eps, ep_addr) != eps.end();
+        });
+        cancelled_before_reply->store(cancelled);
+        waiter_done->Signal();
+      });
+
+  // FIFO channel barrier proving the waiter is parked on `dut_dispatcher_`.
+  auto barrier_done = std::make_shared<libsync::Completion>();
+  shared_function->DisconnectEndpoint(unallocated_ep_addr)
+      .ThenExactlyOnce(
+          [barrier_done](fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+            EXPECT_TRUE(res.ok()) << res.FormatDescription();
+            if (res.ok()) {
+              EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+            }
+            barrier_done->Signal();
+          });
+  barrier_done->Wait();
+  EXPECT_FALSE(waiter_done->signaled());
+
+  // Complete DisconnectEndpoint with ZX_ERR_NOT_SUPPORTED; CancelAll fallback must run before the
+  // waiter wakes with ZX_ERR_NOT_SUPPORTED.
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> pending;
+  {
+    std::scoped_lock guard(lock);
+    pending = std::move(held_disconnect);
+    held_disconnect.reset();
+  }
+  ASSERT_TRUE(pending.has_value());
+  pending->ReplyError(ZX_ERR_NOT_SUPPORTED);
+
+  waiter_done->Wait();
+  EXPECT_TRUE(cancelled_before_reply->load());
+  clear_completed->Wait();
+}
+
+TEST_F(UsbPeripheralFunctionTest, DisconnectEndpointWaiterPropagatesCanceledDuringTeardown) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> ep_addr_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(ep_addr_result);
+  const uint8_t ep_addr = ep_addr_result.value();
+  const uint8_t unallocated_ep_addr = static_cast<uint8_t>(ep_addr ^ 0x80u);
+
+  auto bg_dispatcher = dut().runtime().StartBackgroundDispatcher()->async_dispatcher();
+  fidl::WireSharedClient<ffunction::UsbFunction> shared_function(function_client.TakeClientEnd(),
+                                                                 bg_dispatcher);
+
+  std::mutex lock;
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> held_disconnect;
+  auto disconnect_arrived = std::make_shared<libsync::Completion>();
+  auto cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_disconnect_endpoint_async(nullptr);
+    });
+    std::optional<FakeDevice::DisconnectEndpointCompleterAsync> pending;
+    {
+      std::scoped_lock guard(lock);
+      pending = std::move(held_disconnect);
+      held_disconnect.reset();
+    }
+    if (pending.has_value()) {
+      pending->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().clear_cancelled_endpoints();
+    env.dci().set_on_disconnect_endpoint_async(
+        [&, disconnect_arrived](uint8_t addr,
+                                FakeDevice::DisconnectEndpointCompleterAsync completer) {
+          if (addr == ep_addr) {
+            std::scoped_lock guard(lock);
+            held_disconnect.emplace(std::move(completer));
+            disconnect_arrived->Signal();
+          } else {
+            completer.ReplySuccess();
+          }
+        });
+  });
+
+  zx::result peripheral_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_res);
+  fidl::WireSharedClient<fperipheral::Device> peripheral(peripheral_res.value().TakeClientEnd(),
+                                                         bg_dispatcher);
+  auto clear_completed = std::make_shared<libsync::Completion>();
+  peripheral->ClearFunctions().ThenExactlyOnce(
+      [clear_completed](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed->Signal();
+      });
+
+  disconnect_arrived->Wait();
+
+  auto waiter_done = std::make_shared<libsync::Completion>();
+  shared_function->DisconnectEndpoint(ep_addr).ThenExactlyOnce(
+      [waiter_done](fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_STATUS(res.value(), ZX_ERR_CANCELED);
+        }
+        waiter_done->Signal();
+      });
+
+  auto barrier_done = std::make_shared<libsync::Completion>();
+  shared_function->DisconnectEndpoint(unallocated_ep_addr)
+      .ThenExactlyOnce(
+          [barrier_done](fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+            EXPECT_TRUE(res.ok()) << res.FormatDescription();
+            if (res.ok()) {
+              EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+            }
+            barrier_done->Signal();
+          });
+  barrier_done->Wait();
+  EXPECT_FALSE(waiter_done->signaled());
+
+  std::optional<FakeDevice::DisconnectEndpointCompleterAsync> pending;
+  {
+    std::scoped_lock guard(lock);
+    pending = std::move(held_disconnect);
+    held_disconnect.reset();
+  }
+  ASSERT_TRUE(pending.has_value());
+  pending->ReplyError(ZX_ERR_CANCELED);
+
+  waiter_done->Wait();
+  clear_completed->Wait();
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_TRUE(env.dci().cancelled_endpoints().empty());
+  });
+}
+
+TEST_F(UsbPeripheralDualFunctionTest,
+       ReleaseResourcesLeavesOwnerUnsetForReconnectingClientWhileSiblingActive) {
+  zx::result fn0_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_res);
+  auto fn0 = std::move(fn0_res.value());
+
+  zx::result fn1_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_res);
+  auto fn1 = std::move(fn1_res.value());
+
+  fidl::Arena arena;
+  auto ep0_req = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto ep0_ch = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  ep0_req[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+  ep0_req[0].ep_info = BulkEpInfo(arena);
+  ep0_req[0].max_packet_size = 512;
+  ep0_req[0].endpoint = std::move(ep0_ch.server);
+
+  fidl::WireResult alloc0 = fn0->AllocResources(1, ep0_req, {});
+  ASSERT_TRUE(alloc0.ok()) << alloc0.FormatDescription();
+  ASSERT_OK(alloc0.value());
+  const uint8_t ep0 = alloc0->value()->endpoint_addrs[0];
+
+  // Closing function-000's client triggers ReleaseResources() while function-001 keeps the
+  // configuration active (so CheckAllFunctionsCleared() does not run).
+  fn0 = {};
+  dut().runtime().RunUntil([&] {
+    bool disconnected = false;
+    dut().RunInEnvironmentTypeContext(
+        [&](UsbPeripheralTestEnvironment& env) { disconnected = !env.dci().has_endpoint(ep0); });
+    return disconnected;
+  });
+
+  // A new client reconnecting to function-000 must receive ZX_ERR_NOT_FOUND for the prior address.
+  zx::result fn0_reconnected_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_reconnected_res);
+  fidl::WireResult disc_res = fn0_reconnected_res.value()->DisconnectEndpoint(ep0);
+  ASSERT_TRUE(disc_res.ok()) << disc_res.FormatDescription();
+  EXPECT_STATUS(disc_res.value(), ZX_ERR_NOT_FOUND);
+}
+
+TEST_F(UsbPeripheralAllocationTest,
+       AllocResourcesRollbackBlocksSiblingAllocUntilTeardownCompletes) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().SetHardwareInfo({}, true);
+    env.dci().set_reject_already_bound(true);
+    env.dci().set_fail_connect_addr(0x01);
+    env.dci().clear_disconnected_endpoints();
+    env.dci().clear_freed_endpoints();
+  });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test", "cdc"};
+  StartDriverWithConfig(config);
+
+  zx::result fn0_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_res);
+  zx::result fn1_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_res);
+
+  auto bg_dispatcher = dut().runtime().StartBackgroundDispatcher()->async_dispatcher();
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0(fn0_res.value().TakeClientEnd(),
+                                                     bg_dispatcher);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn1(fn1_res.value().TakeClientEnd(),
+                                                     bg_dispatcher);
+
+  std::mutex hold_lock;
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> held_disconnect;
+  auto disconnect_arrived = std::make_shared<libsync::Completion>();
+  auto cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_disconnect_endpoint_async(nullptr);
+      env.dci().set_fail_connect_addr(std::nullopt);
+    });
+    std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> pending;
+    {
+      std::scoped_lock guard(hold_lock);
+      pending = std::move(held_disconnect);
+      held_disconnect.reset();
+    }
+    if (pending.has_value()) {
+      dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+        env.dci().CompleteDisconnectEndpoint(pending->first, std::move(pending->second));
+      });
+    }
+  });
+
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_disconnect_endpoint_async(
+        [&](uint8_t addr, FakeDevice::DisconnectEndpointCompleterAsync completer) {
+          std::scoped_lock guard(hold_lock);
+          held_disconnect.emplace(addr, std::move(completer));
+          disconnect_arrived->Signal();
+        });
+  });
+
+  fidl::Arena arena;
+  auto fn0_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  auto fn0_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn0_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn0_eps[0].ep_info = BulkEpInfo(arena);
+  fn0_eps[0].max_packet_size = 512;
+  fn0_eps[0].endpoint = std::move(fn0_ep0.server);
+
+  auto fn0_ep1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn0_eps[1].direction = fdescriptor::wire::EndpointDirection::kOut;
+  fn0_eps[1].ep_info = BulkEpInfo(arena);
+  fn0_eps[1].max_packet_size = 512;
+  fn0_eps[1].endpoint = std::move(fn0_ep1.server);
+
+  auto fn0_done = std::make_shared<libsync::Completion>();
+  fn0->AllocResources(1, fn0_eps, {})
+      .ThenExactlyOnce(
+          [fn0_done](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+            EXPECT_TRUE(res.ok()) << res.FormatDescription();
+            if (res.ok()) {
+              ASSERT_TRUE(res->is_error());
+              EXPECT_EQ(res->error_value(), ZX_ERR_ALREADY_BOUND);
+            }
+            fn0_done->Signal();
+          });
+
+  // ConnectToEndpoint(0x01) fails, triggering RollbackAllocations() -> DisconnectEndpoint(0x81).
+  disconnect_arrived->Wait();
+
+  // Clear fail_connect_addr so sibling function-001 succeeds once rollback finishes.
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().set_fail_connect_addr(std::nullopt); });
+
+  auto fn1_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto fn1_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn1_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn1_eps[0].ep_info = BulkEpInfo(arena);
+  fn1_eps[0].max_packet_size = 512;
+  fn1_eps[0].endpoint = std::move(fn1_ep0.server);
+
+  auto fn1_done = std::make_shared<libsync::Completion>();
+  fn1->AllocResources(1, fn1_eps, {})
+      .ThenExactlyOnce(
+          [fn1_done](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+            EXPECT_TRUE(res.ok()) << res.FormatDescription();
+            if (res.ok()) {
+              EXPECT_OK(res.value());
+            }
+            fn1_done->Signal();
+          });
+
+  // Barrier against `dut_dispatcher_` and `bg_dispatcher` on function-001's FIFO channel.
+  auto barrier_done = std::make_shared<libsync::Completion>();
+  fn1->DisconnectEndpoint(0x81).ThenExactlyOnce(
+      [barrier_done](fidl::WireUnownedResult<ffunction::UsbFunction::DisconnectEndpoint>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_STATUS(res.value(), ZX_ERR_NOT_FOUND);
+        }
+        barrier_done->Signal();
+      });
+  barrier_done->Wait();
+  EXPECT_FALSE(fn0_done->signaled());
+  EXPECT_FALSE(fn1_done->signaled());
+
+  std::optional<std::pair<uint8_t, FakeDevice::DisconnectEndpointCompleterAsync>> pending;
+  {
+    std::scoped_lock guard(hold_lock);
+    pending = std::move(held_disconnect);
+    held_disconnect.reset();
+  }
+  ASSERT_TRUE(pending.has_value());
+  EXPECT_EQ(pending->first, 0x81u);
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().CompleteDisconnectEndpoint(pending->first, std::move(pending->second));
+  });
+
+  fn0_done->Wait();
+  fn1_done->Wait();
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().disconnected_endpoints(), testing::ElementsAre(uint8_t{0x81}));
+    EXPECT_THAT(env.dci().freed_endpoints(),
+                testing::UnorderedElementsAre(uint8_t{0x81}, uint8_t{0x01}));
+  });
 }
 
 }  // namespace

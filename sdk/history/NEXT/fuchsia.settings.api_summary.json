@@ -1124,6 +1124,59 @@
         "name": "fuchsia.settings/LightWatchLightGroupsResponse"
     },
     {
+        "kind": "protocol/member",
+        "name": "fuchsia.settings/LightWatcher.WatchLightGroup",
+        "strictness": "flexible",
+        "ordinal": "462454712293900479",
+        "direction": "two_way",
+        "request": "fuchsia.settings/LightWatcherWatchLightGroupRequest",
+        "response": "fuchsia.settings/LightWatcher_WatchLightGroup_Response"
+    },
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.settings/LightWatcher.WatchLightGroups",
+        "strictness": "flexible",
+        "ordinal": "4727588609001724810",
+        "direction": "two_way",
+        "response": "fuchsia.settings/LightWatcher_WatchLightGroups_Response"
+    },
+    {
+        "kind": "protocol",
+        "name": "fuchsia.settings/LightWatcher",
+        "openness": "open",
+        "transport": "channel"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.settings/LightWatcherWatchLightGroupRequest.name",
+        "ordinal": "1",
+        "type": "string:32"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.settings/LightWatcherWatchLightGroupRequest"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.settings/LightWatcher_WatchLightGroup_Response.group",
+        "ordinal": "1",
+        "type": "fuchsia.settings/LightGroup"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.settings/LightWatcher_WatchLightGroup_Response"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.settings/LightWatcher_WatchLightGroups_Response.groups",
+        "ordinal": "1",
+        "type": "vector<fuchsia.settings/LightGroup>"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.settings/LightWatcher_WatchLightGroups_Response"
+    },
+    {
         "kind": "enum/member",
         "name": "fuchsia.settings/LowLightMode.DISABLE",
         "value": "0"

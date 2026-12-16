@@ -5,8 +5,6 @@
 group("bin") {
   deps = [
     "devfs",
-    "driver-host",
-    "driver-index",
     "driver_debug",
     "driver_manager",
     "driver_manager_rust",

@@ -37,6 +37,10 @@ ffx_plugin("ffx_completion") {
   edition = "2024"
   sdk_category = "not-yet-specified"
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/developer/ffx/frontends/ffx:*",
+  ]
   deps = [
     "//src/developer/ffx/command:lib",
     "//src/developer/ffx/lib/fho:lib",

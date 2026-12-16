@@ -19,6 +19,7 @@ rustc_library(
     visibility = [
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/lib:__pkg__",
+        "//src/starnix/lib/starnix_sync:__pkg__",
         "//src/starnix/lib/starnix_uapi:__pkg__",
     ],
     deps = [

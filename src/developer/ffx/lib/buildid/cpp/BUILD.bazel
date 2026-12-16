@@ -5,10 +5,7 @@
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 cc_library(
     name = "buildid",
@@ -17,5 +14,6 @@ cc_library(
     ],
     hdrs = ["buildid.h"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/lib/buildid:__pkg__"],
     alwayslink = True,
 )

@@ -41,26 +41,44 @@ and Snapshots/Detect).
 
 ### Step 1: Resolve Target & Map Subsystem Architecture
 
+First, check for an optional **Vendor Overlay**: if
+`vendor/google/diagnostics/skills/fuchsia-diagnostics-auditor-vendor-overlay/SKILL.md`
+exists in the checkout, read it before resolving targets so
+product/board-specific target priorities and driver paths are applied.
+
 The user input may be an exact path or a free-form name:
 
-* **Case A: Explicit Path Provided** (e.g.,
-  `//src/devices/power/drivers/battery`,
+* **Case A: Explicit Path Provided** (e.g., `//src/power/battery-manager`,
   `//src/connectivity/wlan/drivers/wlanif`, `//src/starnix/modules/...`):
   1.  Strip leading `//` to get the relative repository path.
   2.  Verify that `BUILD.gn` (or `BUILD.bazel`) exists in the target directory
       and inspect the build targets and component manifests (`.cml`).
 
-* **Case B: Raw Name Provided** (e.g., `"battery fuel gauge"`, `"wlan driver"`,
+* **Case B: Raw Name Provided** (e.g., `"battery driver"`, `"wlan driver"`,
   `"thermal driver"`, `"starnix power module"`):
-  1.  Locate the component hermetically using `git ls-files` scoped to driver
-      and module trees (excluding `out/`):
-     ```bash
-     git ls-files 'src/devices/*BUILD.gn' 'src/starnix/*BUILD.gn'
-     ```
-     Or search for component manifests (`.cml`). If connected to a development
-     target, discover active components via `ffx driver list` or `ffx component
-     list`.
-  2.  Select the matching target driver or module directory.
+  1.  Run the resolution helper from the Fuchsia checkout root:
+
+      ```bash
+      python3 src/diagnostics/.agents/skills/fuchsia-diagnostics-auditor/scripts/resolve_component.py "<raw component name>"
+      ```
+
+      If connected to a development target, you can also inspect active
+      components via `ffx driver list` or `ffx component list`.
+
+  2.  **Mandatory Disambiguation & Platform Relevance**:
+      - If the script outputs `MULTIPLE_CANDIDATES_FOUND` or
+        `DISAMBIGUATION_REQUIRED`, **do not guess**. Present the classified
+        candidates (including DFv1 vs DFv2, `x86/acpi` vs `platform/generic`,
+        and `vendor/google` availability) and ask the user which target to
+        audit.
+      - Never silently omit a DFv1-only driver, and never default to an x86-only
+        ACPI driver (`src/devices/acpi/`, `acpi.hid`) or a DFv1 driver without
+        confirmation. If a driver only exists in DFv1 (and no DFv2
+        implementation exists yet), inform the user that it is DFv1 - along with
+        any in-flight DFv2 migration CL found on Gerrit - and ask whether they
+        want to proceed with auditing/instrumenting the DFv1 driver.
+  3.  Select the confirmed target driver, platform service, or Starnix module
+      directory.
 
 * **Target Validity & Anti-Stale Guardrails (Prevent Hallucinations)**: Before
   performing an audit on a resolved directory, verify:
@@ -73,16 +91,18 @@ The user input may be an exact path or a free-form name:
   3.  **Freshness & Deprecation Check**: Run `git log -n 3 --oneline
       <target_directory>`. Discard targets marked as deprecated or superseded.
   4.  **DFv2 vs DFv1 Architecture & Gerrit In-Flight Check**:
-     - Check whether the driver is modern DFv2 (`driver_base.h`) or legacy DFv1
-       (`ddk/device.h`). Prioritize active DFv2 implementations.
-     - **If only a legacy DFv1 implementation is present**: Query Gerrit to
-       check if any open CLs are targeting migration to DFv2 before authoring
-       code changes:
+      - Check whether the driver is modern DFv2 (`driver_base.h`) or legacy DFv1
+        (`ddk/device.h`). Prioritize active DFv2 implementations.
+      - **If only a legacy DFv1 implementation is present**: Query Gerrit to
+        check if any open CLs are targeting migration to DFv2 before authoring
+        code changes:
+
        ```bash
        curl -s "https://fuchsia-review.googlesource.com/changes/?q=status:open+project:fuchsia+<driver-name>+dfv2"
        ```
-       If an active DFv2 migration is in flight, coordinate with that migration
-       CL rather than adding diagnostics to deprecated DFv1 code.
+
+        If an active DFv2 migration is in flight, coordinate with that migration
+        CL rather than adding diagnostics to deprecated DFv1 code.
 
 * **Map the Subsystem Dependency Tree (Crucial)**: Examine `BUILD.gn` (or
   `BUILD.bazel`) in the target directory to identify:
@@ -124,60 +144,60 @@ across all five pillars:
 
 1.  Using the [gap analysis report template](references/report_template.md),
     produce a comprehensive gap analysis artifact.
-   - Save the report to a scratch or artifact directory (e.g.
-     `/tmp/{leaf_name}_diagnostics_gap_analysis.md` or the conversation artifact
-     directory) to avoid writing untracked Markdown files directly into source
-     directories.
+    - Save the report to a scratch or artifact directory (e.g.
+      `/tmp/{leaf_name}_diagnostics_gap_analysis.md` or the conversation
+      artifact directory) to avoid writing untracked Markdown files directly
+      into source directories.
 2.  **High-Value Bar (No Low-Value Fluff)**:
-   - Propose additions **only** for critical failure modes, unrecorded hardware
-     timeouts, power state desyncs, or missing rate limits.
-   - Avoid mechanical wrappers around every FIDL call or generic histograms.
+    - Propose additions **only** for critical failure modes, unrecorded hardware
+      timeouts, power state desyncs, or missing rate limits.
+    - Avoid mechanical wrappers around every FIDL call or generic histograms.
 3.  **Mandatory Omission Documentation**:
-   - For every pillar where no additions are proposed (e.g., why Tracing,
-     Snapshot/Detect, or Cobalt was omitted), provide the exact technical
-     rationale and supporting data (call frequency, non-realtime latency
-     constraints, privacy guidelines, or existing coverage).
+    - For every pillar where no additions are proposed (e.g., why Tracing,
+      Snapshot/Detect, or Cobalt was omitted), provide the exact technical
+      rationale and supporting data (call frequency, non-realtime latency
+      constraints, privacy guidelines, or existing coverage).
 
 ---
 
 ### Step 4: Implement Proposed Changes (Strictly Reuse Existing Files)
 
 1.  **Git Hygiene**:
-   - Check `git status --short` before editing to ensure a clean working copy.
-   - If working on multiple isolated changes in parallel, use an isolated
-     worktree via the `fx-worktree` skill.
+    - Check `git status --short` before editing to ensure a clean working copy.
+    - If working on multiple isolated changes in parallel, use an isolated
+      worktree via the `fx-worktree` skill.
 2.  **STRICT RULE: Integrate Into Existing Files First**:
-   - **Always add diagnostics directly into pre-existing source files** (e.g.,
-     `device.rs`, `lib.rs`, `core.cc`, `inspect.rs`, `service.rs`).
-   - **DO NOT create a new `diagnostics.rs`, `diagnostics.cc`, or
-     `diagnostics.h` file** unless the component explicitly uses a multi-file
-     modular architecture and no existing file can house the logic.
-   - **DO NOT create boilerplate wrapper classes** that wrap every method just
-     to increment counters.
+    - **Always add diagnostics directly into pre-existing source files** (e.g.,
+      `device.rs`, `lib.rs`, `core.cc`, `inspect.rs`, `service.rs`).
+    - **DO NOT create a new `diagnostics.rs`, `diagnostics.cc`, or
+      `diagnostics.h` file** unless the component explicitly uses a multi-file
+      modular architecture and no existing file can house the logic.
+    - **DO NOT create boilerplate wrapper classes** that wrap every method just
+      to increment counters.
 3.  **Inspect Pattern: Use Lazy Nodes Only When Appropriate**:
-   - **Default to static Inspect VMO properties** for fixed metadata (e.g.
-     VID/PID, firmware revisions), error counters, and lifecycle state.
-     Static properties survive driver crashes and dispatcher hangs, making
-     them readable in post-mortem crash dumps without executing driver code.
-   - **Use lazy nodes (`CreateLazyNode` / `CreateLazyValues`) only when
-     appropriate**: for expensive-to-compute or high-cardinality state
-     materialized on read, or hot paths where mutating VMO properties causes
-     lock contention. Lazy nodes require an active async dispatcher serving
-     `fuchsia.inspect.Tree` (DFv2); do not use them in legacy DFv1 drivers
-     exporting static VMOs. See the
-     [diagnostics rubric](references/diagnostics_rubric.md) for criteria.
+    - **Default to static Inspect VMO properties** for fixed metadata (e.g.
+      VID/PID, firmware revisions), error counters, and lifecycle state. Static
+      properties survive driver crashes and dispatcher hangs, making them
+      readable in post-mortem crash dumps without executing driver code.
+    - **Use lazy nodes (`CreateLazyNode` / `CreateLazyValues`) only when
+      appropriate**: for expensive-to-compute or high-cardinality state
+      materialized on read, or hot paths where mutating VMO properties causes
+      lock contention. Lazy nodes require an active async dispatcher serving
+      `fuchsia.inspect.Tree` (DFv2); do not use them in legacy DFv1 drivers
+      exporting static VMOs. See the [diagnostics
+      rubric](references/diagnostics_rubric.md) for criteria.
 4.  Update `BUILD.gn` (or `BUILD.bazel`) for dependencies (`fuchsia_inspect`,
     `fuchsia_trace`, `fuchsia.logger`) only if newly required.
 5.  Document specific bitmasks, status codes, or thresholds using inline code
     comments (or `<component>/README.md` only for complex multi-parameter
     subsystems).
 6.  **Verification Loop (Build -> Lint -> Test)**:
-   - **Build**: Run `fx build` to ensure the target compiles cleanly.
-   - **Lint**: Run `fx lint` or `fx format-code` on modified files.
-   - **Test**: Run `fx test <target-test-package>` to verify existing tests
-     pass, and add or update unit tests (e.g. using `assert_data_tree!` in Rust
-     or inspect hierarchy assertions in C++) to verify new Inspect properties
-     and diagnostics behavior.
+    - **Build**: Run `fx build` to ensure the target compiles cleanly.
+    - **Lint**: Run `fx lint` or `fx format-code` on modified files.
+    - **Test**: Run `fx test <target-test-package>` to verify existing tests
+      pass, and add or update unit tests (e.g. using `assert_data_tree!` in Rust
+      or inspect hierarchy assertions in C++) to verify new Inspect properties
+      and diagnostics behavior.
 
 ---
 
@@ -190,20 +210,21 @@ Follow the `fuchsia-commit-message-auditor` skill guidelines:
     add path/to/file1.cc path/to/file2.rs`). Avoid catch-all staging (`git add
     .`).
 3.  **Craft Commit Message**:
-   - **Subject Line**: Use the component's concise leaf tag (e.g., `[usb-bus]`,
-     `[battery]`, `[wlanif]`, not deep directory paths), imperative mood, under
-     50 characters (e.g., `[battery] Add Inspect health diagnostics and
-     tracepoints`).
-   - **Body**: Provide concise multi-pillar bullets describing only the exact
-     changes made across Inspect, Logs, or Trace.
-   - **Footer**: Include standard `Test:` and `Change-Id:` footers. Do not add
-     free-text prose in the trailer block to maintain Git/Gerrit trailer
-     key-value parsing.
+    - **Subject Line**: Use the component's concise leaf tag (e.g., `[usb-bus]`,
+      `[battery]`, `[wlanif]`, not deep directory paths), imperative mood, under
+      50 characters (e.g., `[battery] Add Inspect health diagnostics and
+      tracepoints`).
+    - **Body**: Provide concise multi-pillar bullets describing only the exact
+      changes made across Inspect, Logs, or Trace.
+    - **Footer**: Include standard `Test:` and `Change-Id:` footers. Do not add
+      free-text prose in the trailer block to maintain Git/Gerrit trailer
+      key-value parsing.
 4.  **User Confirmation Before Upload**:
-   - **Always confirm with the user before uploading** (e.g. presenting the diff
-     and commit message for review), unless the user's initial request
-     explicitly instructed you to upload the CL.
-   - Once confirmed, upload using standard Jiri:
+    - **Always confirm with the user before uploading** (e.g. presenting the
+      diff and commit message for review), unless the user's initial request
+      explicitly instructed you to upload the CL.
+    - Once confirmed, upload using standard Jiri:
+
      ```bash
      jiri upload -topic=diagnostics-audit-<leaf-component-name>
      ```

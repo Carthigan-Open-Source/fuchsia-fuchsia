@@ -658,6 +658,11 @@ pub trait SessionManager: 'static {
         async { Err(zx::Status::NOT_SUPPORTED) }
     }
 
+    /// Returns `true` if this server supports `fuchsia.storage.block.Mapper`.
+    fn supports_mapper(&self) -> bool {
+        false
+    }
+
     /// Opens a new mapper session.
     fn open_mapper_session(
         _orchestrator: Arc<Self::Orchestrator>,
@@ -772,6 +777,11 @@ impl<SM: SessionManager> BlockServer<SM> {
                         delivery_queue,
                         responder,
                     } => {
+                        let session_manager: &SM = orchestrator.as_ref().borrow();
+                        if !session_manager.supports_mapper() {
+                            responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
+                            continue;
+                        }
                         match SM::open_mapper_session(
                             orchestrator.clone(),
                             session,
@@ -877,6 +887,10 @@ impl<SM: SessionManager> BlockServer<SM> {
                 )));
             }
             fblock::BlockRequest::ConnectMapper { server_end, responder } => {
+                if !self.session_manager().supports_mapper() {
+                    let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                    return Ok(None);
+                }
                 let orchestrator = self.orchestrator.clone();
                 let block_size = self.block_size;
                 scope.spawn(async move {
@@ -1915,7 +1929,6 @@ mod tests {
     #[derive(Default)]
     struct MockInterface {
         info: Option<DeviceInfo>,
-        attached_vmos: AtomicU64,
         read_hook: Option<
             Box<
                 dyn Fn(u64, u32, &Arc<zx::Vmo>, u64) -> BoxFuture<'static, Result<(), zx::Status>>
@@ -1929,15 +1942,6 @@ mod tests {
     }
 
     impl super::async_interface::Interface for MockInterface {
-        async fn on_attach_vmo(&self, _vmo: &zx::Vmo) -> Result<(), zx::Status> {
-            self.attached_vmos.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        fn on_detach_vmo(&self, _vmo: &zx::Vmo) {
-            self.attached_vmos.fetch_sub(1, Ordering::Relaxed);
-        }
-
         fn get_info(&self) -> Cow<'_, DeviceInfo> {
             match &self.info {
                 Some(info) => Cow::Borrowed(info),
@@ -4947,67 +4951,40 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_mapper_session_detaches_vmo_on_close() {
+    async fn test_async_interface_mapper_not_supported() {
         let interface = Arc::new(MockInterface::default());
-        let block_server = BlockServer::new(BLOCK_SIZE, interface.clone());
+        let block_server = BlockServer::new(BLOCK_SIZE, interface);
 
-        let (mapper_proxy, mapper_stream) =
-            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
-        let server_fut = async move {
-            block_server.handle_mapper_requests(mapper_stream).await.unwrap();
-        };
-
-        let interface_ref = &interface;
-        let client_fut = async move {
-            let (session_proxy, session_server) =
-                fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-            let mapping_vmo = zx::Vmo::create(65536).unwrap();
-            mapper_proxy
-                .open_session(session_server, mapping_vmo, None, None)
-                .await
-                .unwrap()
-                .unwrap();
-
-            let (_key, _paged_vmo) = session_proxy
-                .create_vmo(4096, fblock::CreateVmoOptions::empty())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(interface_ref.attached_vmos.load(Ordering::Relaxed), 1);
-
-            session_proxy.close().await.unwrap().unwrap();
-        };
-
-        futures::join!(server_fut, client_fut);
-        assert_eq!(interface.attached_vmos.load(Ordering::Relaxed), 0);
-    }
-
-    #[fuchsia::test]
-    async fn test_mapper_session_detaches_vmo_on_cancel() {
-        let interface = Arc::new(MockInterface::default());
-        let block_server = BlockServer::new(BLOCK_SIZE, interface.clone());
-
+        let (block_proxy, block_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
         let (mapper_proxy, mapper_stream) =
             fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
         let scope = fasync::Scope::new();
+        let block_server = Arc::new(block_server);
+        let server_for_block = block_server.clone();
+        scope.spawn(async move {
+            let _ = server_for_block.handle_requests(block_stream).await;
+        });
         scope.spawn(async move {
             let _ = block_server.handle_mapper_requests(mapper_stream).await;
         });
 
-        let (session_proxy, session_server) =
+        let (_in_band_mapper, mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperMarker>();
+        assert_eq!(
+            block_proxy.connect_mapper(mapper_server).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+
+        let (_session_proxy, session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
         let mapping_vmo = zx::Vmo::create(65536).unwrap();
-        mapper_proxy.open_session(session_server, mapping_vmo, None, None).await.unwrap().unwrap();
-
-        let (_key, _paged_vmo) = session_proxy
-            .create_vmo(4096, fblock::CreateVmoOptions::empty())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(interface.attached_vmos.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            mapper_proxy.open_session(session_server, mapping_vmo, None, None).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
 
         scope.cancel().await;
-        assert_eq!(interface.attached_vmos.load(Ordering::Relaxed), 0);
     }
 
     #[fuchsia::test]

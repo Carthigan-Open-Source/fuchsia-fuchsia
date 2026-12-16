@@ -12,6 +12,7 @@ rustc_library("usb-function-fidl-test") {
   testonly = true
   with_unit_tests = true
   sources = [
+    "src/descriptors.rs",
     "src/endpoint.rs",
     "src/function.rs",
     "src/inspect.rs",

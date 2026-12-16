@@ -5,6 +5,7 @@
 #ifndef SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_DEVICE_H_
 #define SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_DEVICE_H_
 
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/incoming/cpp/namespace.h>
@@ -50,10 +51,10 @@ class UsbAudioDevice : public fdf::DriverBase2 {
   const fbl::Array<uint8_t>& mfr_name() const { return mfr_name_; }
   const fbl::Array<uint8_t>& prod_name() const { return prod_name_; }
   const fbl::Array<uint8_t>& serial_num() const { return serial_num_; }
-  size_t parent_req_size() const { return parent_req_size_; }
   const std::shared_ptr<fdf::Namespace>& incoming() const { return incoming_; }
   // For unit testing.
   const fbl::DoublyLinkedList<fbl::RefPtr<UsbAudioStream>>& streams() const { return streams_; }
+  const std::vector<std::unique_ptr<UsbMidiSink>>& midi_sinks() const { return midi_sinks_; }
 
  private:
   // A small struct used when searching descriptors for midi streaming
@@ -83,9 +84,10 @@ class UsbAudioDevice : public fdf::DriverBase2 {
   fbl::Array<uint8_t> serial_num_;
   fbl::RefPtr<DescriptorListMemory> desc_list_;
   fbl::DoublyLinkedList<fbl::RefPtr<UsbAudioStream>> streams_ TA_GUARDED(lock_);
+  // Declared before MIDI sub-devices so their unowned client handles stay valid until Stop().
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> midi_usb_client_;
   std::vector<std::unique_ptr<UsbMidiSink>> midi_sinks_;
   std::vector<std::unique_ptr<UsbMidiSource>> midi_sources_;
-  size_t parent_req_size_ = 0;
   std::shared_ptr<fdf::Namespace> incoming_;
 
   int midi_sink_index_ = 0;

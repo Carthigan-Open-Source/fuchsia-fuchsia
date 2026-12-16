@@ -139,6 +139,18 @@ impl<'a> SuiteReporter<'a> {
             &EntityInfo { runner: Some(runner), ..EntityInfo::default() },
         );
     }
+
+    /// Set the setup and teardown outcomes for this suite.
+    pub fn set_lifecycle_outcomes(
+        &self,
+        setup_succeeded: Option<bool>,
+        teardown_succeeded: Option<bool>,
+    ) {
+        self.reporter.set_entity_info(
+            &self.entity,
+            &EntityInfo { setup_succeeded, teardown_succeeded, ..EntityInfo::default() },
+        );
+    }
 }
 
 /// An enumeration of different known artifact types.
@@ -255,6 +267,8 @@ pub struct EntityInfo {
     pub expected_children: Option<u32>,
     pub tags: Option<Vec<TestTag>>,
     pub runner: Option<String>,
+    pub setup_succeeded: Option<bool>,
+    pub teardown_succeeded: Option<bool>,
 }
 
 /// A trait for structs that report test results.

@@ -53,8 +53,8 @@ set -euo pipefail
 #    (such as `# configs += [...]` or `# configs = [...]`) copied verbatim inside a
 #    Bazel rule call instead of using its Bazel Starlark attribute equivalent.
 #
-# 9. copts_default_include_dirs: `copts = ["-I."]` on fx_cc_* targets that is
-#    unneeded (no angled workspace-root include) or lacks an explanatory comment.
+# 9. copts_default_include_dirs: `copts = ["-I."]` is forbidden on C/C++ targets
+#    (root-prefixed angled includes are disallowed and Bazel already sets `-iquote .`).
 #    (`# @bazel2gn:raw_attribute:output_name` on fx_cc_binary / fx_cc_test_binary /
 #    fx_cc_test / rustc_test targets is reported by bazel_minimality
 #    cc_binary_raw_output_name_annotation / rustc_test_raw_output_name_annotation.)
@@ -830,6 +830,53 @@ def _build_upstream_header_remediation(inc_pkg, up_bz_rel, rel_hdr, missing_in_g
     )
 
 
+# Return True when rel_hdr appears only in exports_files() (not in any rule's attributes).
+def _is_exports_files_only_header(bz_text, rel_hdr):
+    try:
+        tree = ast.parse(bz_text)
+    except SyntaxError:
+        return False
+    var_strings = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            vals = {
+                n.value
+                for n in ast.walk(stmt.value)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            }
+            if vals:
+                var_strings[stmt.targets[0].id] = vals
+
+    def _call_has_hdr(call_node):
+        for node in list(call_node.args) + [kw.value for kw in call_node.keywords]:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Constant) and sub.value == rel_hdr:
+                    return True
+                if isinstance(sub, ast.Name) and rel_hdr in var_strings.get(sub.id, ()):
+                    return True
+        return False
+
+    in_exports = False
+    in_other_rule = False
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        fn = call.func.id if isinstance(call.func, ast.Name) else ""
+        if fn in ("load", "package", "licenses"):
+            continue
+        if fn == "exports_files":
+            if _call_has_hdr(call):
+                in_exports = True
+        elif _call_has_hdr(call):
+            in_other_rule = True
+    return in_exports and not in_other_rule
+
+
 # Check #included headers omitted from hdrs (or skipped from GN public) in upstream packages.
 def check_undeclared_upstream_cc_headers(d, rel, text):
     cc_call_re = re.compile(
@@ -900,6 +947,7 @@ def check_undeclared_upstream_cc_headers(d, rel, text):
                 not missing_in_bz
                 and has_sentinel
                 and f'"{rel_hdr}"' not in up_gn_text
+                and not _is_exports_files_only_header(up_bz_text, rel_hdr)
             )
             if not missing_in_bz and not missing_in_gn_only:
                 continue
@@ -1950,32 +1998,6 @@ def check_redundant_builtin_label_directives(d, rel, text, label_map):
         )
 
 
-# Check whether any C/C++ source or header in package `d` uses an angled
-# workspace-root-relative `#include <...>` (e.g. `#include <src/lib/...>`),
-# which Bazel's default `-iquote .` does not search and which empty
-# `//build/config:default_include_dirs` does not add to `-I`.
-def _pkg_has_angled_workspace_root_include(d):
-    pkg_abs = os.path.join(workdir, d)
-    if not os.path.isdir(pkg_abs):
-        return False
-    cc_exts = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh")
-    ang_re = re.compile(r"^\s*#\s*include\s*<([^>]+)>", re.M)
-    for root, _, files in os.walk(pkg_abs):
-        for fn in files:
-            if not fn.endswith(cc_exts):
-                continue
-            fpath = os.path.join(root, fn)
-            try:
-                with open(fpath, encoding="utf-8", errors="replace") as sf:
-                    content = sf.read()
-            except OSError:
-                continue
-            for inc in ang_re.findall(content):
-                if "/" in inc and os.path.isfile(os.path.join(workdir, inc)):
-                    return True
-    return False
-
-
 # Return `(output_name, rule_name)` when `lines[i]` is a
 # `# @bazel2gn:raw_attribute:output_name` directive on a rule for which
 # bazel_minimality requires removing it (fx_cc_binary / fx_cc_test_binary /
@@ -2048,12 +2070,10 @@ def _skip_on_bazel_test_suite(lines, i):
     return j is not None and bool(re.match(r"^\s*test_suite\(", lines[j]))
 
 
-# Check for undocumented or unskipped `copts = ["-I."]` on fx_cc_* targets.
+# Check for forbidden `copts = ["-I."]` on C/C++ targets.
 def check_fx_cc_output_name_and_default_include_dirs(d, rel, text):
-    lines = text.splitlines()
-    has_angled_ws_inc = _pkg_has_angled_workspace_root_include(d)
     fx_cc_re = re.compile(
-        r"^(fx_cc_library|fx_cc_shared_library|fx_cc_binary|fx_cc_test)\(\s*$",
+        r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*|deprecated_do_not_use_legacy_dfv1_cc_driver|host_cc_test|legacy_host_cc_test)\(\s*$",
         re.M,
     )
     for m in fx_cc_re.finditer(text):
@@ -2072,39 +2092,20 @@ def check_fx_cc_output_name_and_default_include_dirs(d, rel, text):
             else target_line_idx
         )
         line_no = copt_line_idx + 1
-        if not has_angled_ws_inc:
-            _emit(
-                findings,
-                "copts_default_include_dirs",
-                "ERROR",
-                rel,
-                line_no,
-                f'`{rule_name}(name = "{tname}")` sets `"-I."` in `copts`, but no '
-                f"source or header in `{d}` uses an angled workspace-root "
-                "`#include <...>` and Bazel already sets `-iquote .` for the "
-                "workspace root.",
-                f'Remove `"-I."` from `copts` on `{rule_name}(name = "{tname}")` '
-                f"in `{rel}`.",
-            )
-            continue
-        has_comment = documented(lines, copt_line_idx) or documented(
-            lines, target_line_idx
+        _emit(
+            findings,
+            "copts_default_include_dirs",
+            "ERROR",
+            rel,
+            line_no,
+            f'`{rule_name}(name = "{tname}")` sets `"-I."` in `copts`. '
+            "Root-prefixed angled `#include <...>` directives are forbidden "
+            "(see //docs/development/languages/c-cpp/cpp-style.md#includes), "
+            "and Bazel already sets `-iquote .` for quoted workspace-root includes.",
+            f'Remove `"-I."` from `copts` on `{rule_name}(name = "{tname}")` '
+            f"in `{rel}` (if a source still uses a root-prefixed angled "
+            "`#include <...>`, fix it to a quoted include in a precursor CL).",
         )
-        if not has_comment:
-            _emit(
-                findings,
-                "copts_default_include_dirs",
-                "WARNING",
-                rel,
-                line_no,
-                f'`{rule_name}(name = "{tname}")` sets `"-I."` in `copts` without '
-                "a comment explaining which angled workspace-root `#include <...>` "
-                "requires `-I.` (since `//build/config:default_include_dirs` is "
-                "empty in Bazel and `-iquote .` only searches quoted includes).",
-                f"Add a brief comment directly above `copts = [\"-I.\"]` on "
-                f'`{rule_name}(name = "{tname}")` in `{rel}` naming the header '
-                "with the angled workspace-root `#include <...>`.",
-            )
 
 
 BAZEL_EQUIV_SELF_REF_RE = re.compile(

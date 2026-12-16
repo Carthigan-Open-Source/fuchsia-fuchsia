@@ -1,0 +1,654 @@
+{
+  "name": "test.keywords",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+      "data": "test.keywords",
+      "start_offset": 173,
+      "end_offset": 186
+    }
+  ],
+  "using_declarations": [],
+  "dependencies": [],
+  "dependency_identifiers": [],
+  "consts": [
+    {
+      "identifier": "test.keywords/HZ_44100",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "HZ_44100",
+        "start_offset": 229,
+        "end_offset": 237
+      },
+      "value": {
+        "type": "literal"
+      }
+    },
+    {
+      "identifier": "test.keywords/MAX_IPV6_ADDRS",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "MAX_IPV6_ADDRS",
+        "start_offset": 195,
+        "end_offset": 209
+      },
+      "value": {
+        "type": "literal"
+      }
+    }
+  ],
+  "enums": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.keywords/KeywordEnum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "KeywordEnum",
+        "start_offset": 798,
+        "end_offset": 809
+      },
+      "members": [
+        {
+          "name": "DEFAULT",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "DEFAULT",
+            "start_offset": 830,
+            "end_offset": 837
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "UNION",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "UNION",
+            "start_offset": 847,
+            "end_offset": 852
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "IN",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "IN",
+            "start_offset": 862,
+            "end_offset": 864
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "FN",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "FN",
+            "start_offset": 874,
+            "end_offset": 876
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "IPV4",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "IPV4",
+            "start_offset": 886,
+            "end_offset": 890
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "IPV6",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "IPV6",
+            "start_offset": 900,
+            "end_offset": 904
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    }
+  ],
+  "unions": [],
+  "tables": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.keywords/KeywordTable",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "KeywordTable",
+        "start_offset": 699,
+        "end_offset": 711
+      },
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "reserved",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "reserved",
+            "start_offset": 729,
+            "end_offset": 737
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "default",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "default",
+            "start_offset": 753,
+            "end_offset": 760
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "type",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "type",
+            "start_offset": 776,
+            "end_offset": 780
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    }
+  ],
+  "structs": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.keywords/Ipv4Address",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "Ipv4Address",
+        "start_offset": 919,
+        "end_offset": 930
+      },
+      "members": [
+        {
+          "name": "octets",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "octets",
+            "start_offset": 946,
+            "end_offset": 952
+          },
+          "type": {
+            "kind": "array"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.keywords/KeywordFields",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "KeywordFields",
+        "start_offset": 260,
+        "end_offset": 273
+      },
+      "members": [
+        {
+          "name": "type",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "type",
+            "start_offset": 289,
+            "end_offset": 293
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "match",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "match",
+            "start_offset": 306,
+            "end_offset": 311
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "in",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "in",
+            "start_offset": 324,
+            "end_offset": 326
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "self",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "self",
+            "start_offset": 339,
+            "end_offset": 343
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "super",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "super",
+            "start_offset": 356,
+            "end_offset": 361
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "ref",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "ref",
+            "start_offset": 374,
+            "end_offset": 377
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "move",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "move",
+            "start_offset": 390,
+            "end_offset": 394
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "fn",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "fn",
+            "start_offset": 407,
+            "end_offset": 409
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "default",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "default",
+            "start_offset": 422,
+            "end_offset": 429
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "class",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "class",
+            "start_offset": 442,
+            "end_offset": 447
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "namespace",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "namespace",
+            "start_offset": 460,
+            "end_offset": 469
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "delete",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "delete",
+            "start_offset": 482,
+            "end_offset": 488
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "new",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "new",
+            "start_offset": 501,
+            "end_offset": 504
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "static",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "static",
+            "start_offset": 517,
+            "end_offset": 523
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "package",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "package",
+            "start_offset": 536,
+            "end_offset": 543
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "chan",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "chan",
+            "start_offset": 556,
+            "end_offset": 560
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "map",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "map",
+            "start_offset": 573,
+            "end_offset": 576
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "range",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "range",
+            "start_offset": 589,
+            "end_offset": 594
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "from",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "from",
+            "start_offset": 607,
+            "end_offset": 611
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "drop",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "drop",
+            "start_offset": 624,
+            "end_offset": 628
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "clone",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "clone",
+            "start_offset": 641,
+            "end_offset": 646
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "read",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "read",
+            "start_offset": 659,
+            "end_offset": 663
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "write",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "write",
+            "start_offset": 676,
+            "end_offset": 681
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.keywords/KeywordMethodsAddTileFromUrlRequest",
+      "members": [
+        {
+          "name": "url",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "url",
+            "start_offset": 1293,
+            "end_offset": 1296
+          },
+          "type": {
+            "kind": "string"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.keywords/Usb3Payload",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "Usb3Payload",
+        "start_offset": 979,
+        "end_offset": 990
+      },
+      "members": [
+        {
+          "name": "video_stream_v2",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "video_stream_v2",
+            "start_offset": 1006,
+            "end_offset": 1021
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "audio_3d_control",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "audio_3d_control",
+            "start_offset": 1034,
+            "end_offset": 1050
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    }
+  ],
+  "protocols": [
+    {
+      "identifier": "test.keywords/Boost",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "Boost",
+        "start_offset": 1185,
+        "end_offset": 1190
+      },
+      "methods": [
+        {
+          "identifier": "Boost",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "Boost",
+            "start_offset": 1204,
+            "end_offset": 1209
+          }
+        }
+      ],
+      "composed_protocols": []
+    },
+    {
+      "identifier": "test.keywords/KeywordMethods",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+        "data": "KeywordMethods",
+        "start_offset": 1233,
+        "end_offset": 1247
+      },
+      "methods": [
+        {
+          "identifier": "AddTileFromURL",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "AddTileFromURL",
+            "start_offset": 1261,
+            "end_offset": 1275
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "Delete",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/keywords.test.fidl",
+            "data": "Delete",
+            "start_offset": 1324,
+            "end_offset": 1330
+          }
+        }
+      ],
+      "composed_protocols": []
+    }
+  ]
+}

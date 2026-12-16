@@ -22,6 +22,11 @@ struct fidl::ostream::Formatter<::test_handles::Handles> {
 };
 
 template <>
+struct fidl::ostream::Formatter<::test_handles::CounterHandle> {
+  static std::ostream& Format(std::ostream& os, const ::test_handles::CounterHandle& value);
+};
+
+template <>
 struct fidl::ostream::Formatter<::test_handles::FdfHandles> {
   static std::ostream& Format(std::ostream& os, const ::test_handles::FdfHandles& value);
 };
@@ -33,6 +38,8 @@ namespace test_handles {
 #if __FIDL_SUPPORT_HANDLES
 
 std::ostream& operator<<(std::ostream& os, const ::test_handles::Handles& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_handles::CounterHandle& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_handles::FdfHandles& value);
 

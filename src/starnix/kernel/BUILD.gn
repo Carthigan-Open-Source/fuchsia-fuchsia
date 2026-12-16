@@ -17,6 +17,8 @@ group("tests") {
     ":starnix_kernel_bin-tests",
     ":starnix_kernel_lib-tests",
     "core:tests",
+    "cpu_class:tests",
+    "power_stats:tests",
     "runner:tests",
     "syscall_loop:tests",
     "trace_events:tests",

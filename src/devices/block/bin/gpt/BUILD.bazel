@@ -12,10 +12,6 @@ fx_cc_binary(
     copts = [
         # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
         "-Wno-vla-cxx-extension",
-        # `//src/storage/gpt`'s public header `include/gpt/guid.h` uses angled
-        # workspace-root `#include <src/lib/uuid/uuid.h>`; GN adds `-I.` via
-        # `default_include_dirs`.
-        "-I.",  # @bazel2gn:skip
     ],
     # Uses Fuchsia-only Zircon, component incoming, and FIDL headers/dependencies.
     target_compatible_with = ["@platforms//os:fuchsia"],

@@ -1318,7 +1318,11 @@ mod tests {
             .mount_remote_volume("foo", MountOptions::default(), remote_server_end2)
             .await
             .expect("mount_remote_volume after create_remote_volume should succeed");
-        assert_eq!(info2, info);
+        assert_eq!(info2.store_object_id, info.store_object_id);
+        assert_eq!(info2.root_directory_object_id, info.root_directory_object_id);
+        assert_eq!(info2.graveyard_directory_object_id, info.graveyard_directory_object_id);
+        assert_eq!(info2.block_size, info.block_size);
+        assert_eq!(info2.fifo_capacity_slots, info.fifo_capacity_slots);
         assert_eq!(guid2, guid);
 
         let close_res = remote_proxy2.close().await.expect("close FIDL call failed");

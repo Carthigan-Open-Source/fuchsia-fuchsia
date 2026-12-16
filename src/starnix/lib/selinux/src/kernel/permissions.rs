@@ -548,12 +548,8 @@ class_permission_enum! {
         // keep-sorted start
         /// Permission for nlmsg xperms.
         Nlmsg,
-        /// Permission to read the kernel neighbor table.
-        NlmsgGetNeigh("nlmsg_getneigh"),
         /// Permission to read the kernel routing table.
         NlmsgRead,
-        /// Permission to read privileged netlink messages.
-        NlmsgReadPriv("nlmsg_readpriv"),
         /// Permission to write to the kernel routing table.
         NlmsgWrite,
         // keep-sorted end
@@ -875,6 +871,8 @@ class_permission_enum! {
         SetCheckReqProt("setcheckreqprot"),
         /// Permission to switch the system between permissive and enforcing modes, via "enforce".
         SetEnforce("setenforce"),
+        /// Permission to validate context transitions via the "validatetrans" API.
+        ValidateTrans,
         // keep-sorted end
     }
 }

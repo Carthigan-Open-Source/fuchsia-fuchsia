@@ -62,28 +62,86 @@ Rather than scanning `.lean` text with regular expressions, the rules enforce
 soundness directly through Lean's parser, kernel replay tool, and compiled
 `.olean` `Environment`:
 
-1. **Strict direct imports (`lean --deps`):** Every `lean_library` and
-   `lean_proof_test` checks `lean --deps` against its direct `deps` `.olean`s
-   so undeclared `.olean`s on `LEAN_PATH` cannot be imported (even under
-   `--spawn_strategy=local`). `trusted` and `spec` targets are also blocked
-   from importing `Lean` or `Lake` metaprogramming/build modules.
-2. **Independent kernel replay (`leanchecker`):** Every compiled `.olean` is
-   replayed through `leanchecker`, catching any declaration that bypassed
-   kernel checking during elaboration (for example via
-   `set_option debug.skipKernelTC true`).
+1. **Strict direct imports (`lean --deps`):** Every `lean_library`,
+   `lean_binary`, `lean_test`, and `lean_proof_test` checks `lean --deps`
+   against its direct `deps` `.olean`s so undeclared `.olean`s on `LEAN_PATH`
+   cannot be imported (even under `--spawn_strategy=local`). `trusted` and
+   `spec` targets are also blocked from importing `Lean` or `Lake`
+   metaprogramming/build modules.
+2. **Independent kernel replay (`leanchecker`) and single-pass C emission:**
+   Every compiled `.olean` is replayed through `leanchecker`, catching any
+   declaration that bypassed kernel checking during elaboration (for example via
+   `set_option debug.skipKernelTC true`). `lean_library` emits its `.c` file in
+   that same single `lean` invocation (exposed via `OutputGroupInfo.c_src`), and
+   `lean_binary` compiles `.c` to `.o` via `leanc` on demand through an aspect so
+   libraries never elaborate twice and pure proof libraries not linked into a
+   binary skip C compilation.
 3. **Runtime `Lean.Environment` audit (`lean --run lean_env_audit.lean`):**
-   Each `lean_proof_test` runs `//build/vx:lean_env_audit.lean`, which imports
-   only `Lean` at parse time and loads the test and transitive repository
-   `.olean`s at runtime via `Lean.importModules (importAll := true, loadExts := false)`
+   `lean_proof_test`, `lean_test`, and `lean_binary` (enabled by default and
+   mandatory for `role = "test"`) run `//build/vx:lean_env_audit.lean`, which
+   imports only `Lean` at parse time and loads the target and transitive
+   repository `.olean`s at runtime via
+   `Lean.importModules (importAll := true, loadExts := false)`
    (so macros, `set_option`, and `initialize` hooks in audited modules cannot
-   interfere with the audit):
+   interfere with the audit; note that Lean still executes an imported module's
+   `initialize` hook inside downstream importers' compile actions, so the
+   post-compile audit fails the build afterwards rather than preventing
+   execution during importer compilation):
    * All roles reject `axiom` declarations, `@[extern]`, `@[implemented_by]`,
-     and any transitive axiom outside `allowed_axioms` (default
-     `propext`, `Classical.choice`, `Quot.sound` -- rejecting `sorryAx` and
-     `native_decide` even if a dependency set `warnings_as_errors = False` or
-     `set_option warningAsError false`).
+     `unsafe` declarations (outside compiler-generated `ctorIdx._impl`),
+     `initialize` / `@[init]` (`Lean.regularInitAttr`),
+     `builtin_initialize` / `@[builtin_init]` (`Lean.builtinInitAttr`), and any
+     transitive axiom outside `allowed_axioms` (default `propext`,
+     `Classical.choice`, `Quot.sound` -- unconditionally refusing `sorryAx` and
+     `lcProof`, and rejecting `native_decide` even if a dependency set
+     `warnings_as_errors = False` or `set_option warningAsError false`).
+     Rejecting `unsafe` across all roles closes the nullary-constant module-init
+     route (e.g. `unsafe def ... := unsafeIO (IO.Process.exit 0)` running before
+     `main`), while unconditionally refusing `lcProof` in `allowed_axioms` adds
+     belt-and-braces defense (on Lean 4.37 the kernel already refuses `lcProof`
+     in safe declarations). The `ctorIdx` / `ctorIdx._impl` exemption only
+     accepts compiler-generated pairs for multi-constructor non-`Prop`
+     inductives in the same module whose `ctorIdx` body is the exact generated
+     `casesOn` mapping each constructor `c` to `c` (and verified via
+     `Kernel.isDefEq` to reduce to literal `c` on every kernel constructor `c`,
+     blocking hand-written `casesOn` swaps), and whose `_impl` body is literally
+     `getObjTagNat`.
    * `trusted` and `spec` modules additionally reject `Lean`/`Lake` imports,
      any non-stdlib (`Init`/`Std`) import in `md.imports` whose audited role is
      not `trusted` (for `trusted`) or `trusted`/`spec` (for `spec`, acting as an
      `.olean`-level backstop behind `lean_roles.bzl` and `lean --deps`), and
-     `unsafe`, `opaque`, and `partial` declarations.
+     `opaque` and `partial` declarations.
+
+### Choosing Between `lean_proof_test` and `lean_test`
+
+Both test macros enforce `role = "test"`, `leanchecker` replay, and the full
+`lean_env_audit` check over the test source and all transitive `lean_library`
+dependencies:
+
+* **`lean_proof_test`:** Preferred for pure kernel-checked theorem and
+  specification tests with no `def main` entry point, runtime `IO`, or `data`
+  runfiles. Avoids `leanc` C compilation and native linking.
+* **`lean_test`:** Compiles and links an executable Lean 4 test binary (`def
+  main`) and runs it under `host_test()` with `test_args`, `data`, and `env`
+  support, while still auditing any theorems in the test source or transitive
+  dependencies.
+
+## VX Rust Build Macros
+
+* **`vx_rust_library` (`//build/vx:vx_rust_library.bzl`):** Wraps Fuchsia's
+  `rustc_library` with Rust 2024 edition defaults for `#![no_std]` VX SDK and
+  runtime crates.
+* **`vx_rust_binary` (`//build/vx:vx_rust_binary.bzl`):** Defines a VX
+  `#![no_std]` Rust binary. When `component_entry = True`, compiles `srcs` as a
+  library crate (allowing
+  crate-level `#![forbid(unsafe_code)]`), transitions the binary and its
+  transitive dependencies out of instrumented toolchain variants (since
+  `-nostdlib` binaries link without sanitizer/coverage runtimes), and links a
+  `PT_INTERP`-free static-PIE Fuchsia AArch64 executable (`-z stack-size=65536`,
+  `-z relro`, `-z now`) whose naked `_start` applies `DT_RELR`/`DT_REL`/`DT_RELA`
+  self-relocations (failing closed on `DT_JMPREL`/`DT_PLTRELSZ` and
+  non-`R_AARCH64_RELATIVE` entries), initializes `vx_vdso_trampolines`, seeds the runtime hash
+  seed from `zx_cprng_draw`, re-protects `PT_GNU_RELRO` read-only, maps a
+  guarded 16 KiB ShadowCallStack, and bootstraps
+  `//src/vx/visor/standalone:StandaloneRuntime` before entering
+  `<crate>::__vx_component_main()`.

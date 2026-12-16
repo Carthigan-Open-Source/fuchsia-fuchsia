@@ -64,7 +64,10 @@ rustc_library(
         "@platforms//cpu:riscv64": [":riscv64_assembly"],
     }),
     lint_config = "//src/starnix/build:kernel_library_config",
-    visibility = ["//src/starnix/kernel:__subpackages__"],
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/modules/syscalls:__pkg__",
+    ],
     deps = ["//third_party/rust_crates/vendor:static_assertions"] + select({
         "@platforms//cpu:arm64": ["//sdk/rust/zx"],
         "//conditions:default": [],

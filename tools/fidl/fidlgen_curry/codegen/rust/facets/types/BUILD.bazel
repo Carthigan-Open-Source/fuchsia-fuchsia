@@ -1,0 +1,112 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Structured Rust AST `types` codegen facet (consts, bits, enums, structs, tables, unions, markers, vec views)."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_binary.bzl", "lean_test")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Classify.lean",
+        "Codec.lean",
+        "Types.lean",
+        "TypesTest.lean",
+        "VecViews.lean",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+_SHARED_RUST_DEPS = [
+    "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+    "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+    "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
+    "//tools/fidl/fidlgen_curry/codegen/rust:names",
+    "//tools/fidl/fidlgen_curry/codegen/rust:sdk_paths",
+]
+
+lean_library(
+    name = "classify",
+    src = "Classify.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "codec",
+    src = "Codec.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        ":classify",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "vec_views",
+    src = "VecViews.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        ":classify",
+        ":codec",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_library(
+    name = "types",
+    src = "Types.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        ":classify",
+        ":codec",
+        ":vec_views",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_test(
+    name = "types_test",
+    size = "small",
+    src = "TypesTest.lean",
+    data = [
+        "//examples/components/routing/fidl:echo",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--with-echo",
+        "$(rootpath //examples/components/routing/fidl:echo)",
+    ],
+    deps = _SHARED_RUST_DEPS + [
+        ":classify",
+        ":types",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)

@@ -21,9 +21,14 @@ pub async fn exec() -> Result<()> {
     let mut writer = std::io::stdout();
     let realm_query =
         connect_to_protocol_at_path::<fsys::RealmQueryMarker>("/svc/fuchsia.sys2.RealmQuery.root")?;
-    let route_validator = connect_to_protocol_at_path::<fsys::RouteValidatorMarker>(
-        "/svc/fuchsia.sys2.RouteValidator.root",
-    )?;
+    let route_validator_factory = || {
+        async {
+            connect_to_protocol_at_path::<fsys::RouteValidatorMarker>(
+                "/svc/fuchsia.sys2.RouteValidator.root",
+            )
+        }
+        .boxed()
+    };
     let lifecycle_controller = connect_to_protocol_at_path::<fsys::LifecycleControllerMarker>(
         "/svc/fuchsia.sys2.LifecycleController.root",
     )?;
@@ -80,7 +85,7 @@ pub async fn exec() -> Result<()> {
             stop_cmd(args.query, lifecycle_controller, realm_query, writer).await.map(|_| ())
         }
         ComponentSubcommand::Doctor(args) => {
-            doctor_cmd_print(args.query, route_validator, realm_query, writer).await
+            doctor_cmd_print(args.query, route_validator_factory, realm_query, writer).await
         }
         ComponentSubcommand::Capability(args) => {
             capability_cmd(args.capability_name, realm_query, writer).await
@@ -124,7 +129,8 @@ pub async fn exec() -> Result<()> {
             copy_cmd(&realm_query, args.paths, args.verbose, writer).await
         }
         ComponentSubcommand::Route(args) => {
-            route_cmd_print(args.target, args.filter, route_validator, realm_query, writer).await
+            route_cmd_print(args.target, args.filter, route_validator_factory, realm_query, writer)
+                .await
         }
         ComponentSubcommand::Storage(args) => match args.subcommand {
             StorageSubcommand::Copy(copy_args) => {

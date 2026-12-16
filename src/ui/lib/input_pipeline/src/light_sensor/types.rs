@@ -190,7 +190,7 @@ pub struct SensorConfiguration {
 #[derive(Deserialize, Debug)]
 pub struct LedConfig {
     /// The name of this LED. It should be a value that matches the names returned in the
-    /// fuchsia.settings.Light FIDL API.
+    /// fuchsia.settings.LightWatcher FIDL API.
     name: String,
     /// Calibration data collected with only this LED on.
     rgbc: Rgbc<String>,

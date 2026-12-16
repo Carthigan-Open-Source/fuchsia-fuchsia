@@ -7,6 +7,7 @@
 #include <ftw.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
+#include <limits.h>
 #include <mntent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,15 +22,18 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <latch>
+#include <string_view>
 #include <thread>
 
 #include <fbl/unique_fd.h>
@@ -923,6 +927,204 @@ TEST_F(MountTest, ReadOnlyErrnoPrecedence) {
               SyscallFailsWithErrno(::testing::AnyOf(ENOTSUP, ENOTTY)));
 }
 
+TEST_F(MountTest, UnlinkMountpointErrnoPrecedence) {
+  constexpr uid_t kNonOwnerUid = 1000;
+  constexpr gid_t kNonOwnerGid = 1000;
+
+  ASSERT_THAT(MakeFile("bind_src_file").get(), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_file").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeFile("bind_src_root_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("bind_src_dir"), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeDir("bind_src_root_dir"), SyscallSucceeds());
+
+  // Read-only parent superblock: EROFS takes precedence over EBUSY, entry-type mismatches,
+  // trailing-slash checks, parent-write EACCES, and sticky-bit EPERM, while missing parent search
+  // still fails with EACCES.
+  auto ro_sb_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount("", TestPath("ro_sb"), "tmpfs"));
+  ASSERT_THAT(chmod(TestPath("ro_sb").c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/sticky"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("ro_sb/sticky").c_str(), S_ISVTX | 0777), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/nosearch"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("ro_sb/nosearch").c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_sb/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_sb/sticky/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/sticky/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_sb/nosearch/mounted_file").get(), SyscallSucceeds());
+  auto ro_sb_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_sb/mounted_file"), "", MS_BIND));
+  auto ro_sb_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_sb/mounted_dir"), "", MS_BIND));
+  auto ro_sb_sticky_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_sb/sticky/mounted_file"), "", MS_BIND));
+  auto ro_sb_sticky_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_sb/sticky/mounted_dir"), "", MS_BIND));
+  auto ro_sb_nosearch_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_sb/nosearch/mounted_file"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_sb", MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_file").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_sb/mounted_dir").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_file/").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_sb/mounted_file").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_sb/mounted_file/").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_dir").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_dir/").c_str()), SyscallFailsWithErrno(EROFS));
+
+  // Read-only bind mount over a writable mount also rejects unlinking a mountpoint with EROFS.
+  auto rw_base_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount("", TestPath("rw_base"), "tmpfs"));
+  ASSERT_THAT(MakeFile("rw_base/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("rw_base/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_bind"), SyscallSucceeds());
+  auto ro_bind_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(TestPath("rw_base"), TestPath("ro_bind"), "", MS_BIND));
+  auto ro_bind_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_bind/mounted_file"), "", MS_BIND));
+  auto ro_bind_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_bind/mounted_dir"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_bind", MS_BIND | MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+  EXPECT_THAT(unlink(TestPath("ro_bind/mounted_file").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_bind/mounted_dir").c_str()), SyscallFailsWithErrno(EROFS));
+
+  // Writable parent mount with a read-only child mount returns EBUSY, not EROFS.
+  ASSERT_THAT(MakeDir("ro_child_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_child_file").get(), SyscallSucceeds());
+  auto ro_child_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_child_dir"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_child_dir", MS_BIND | MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+  auto ro_child_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_child_file"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_child_file", MS_BIND | MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+  EXPECT_THAT(rmdir(TestPath("ro_child_dir").c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(unlink(TestPath("ro_child_file").c_str()), SyscallFailsWithErrno(EBUSY));
+
+  if (!test_helper::CanSwitchUids(kNonOwnerUid)) {
+    ASSERT_FALSE(test_helper::IsStarnix());
+    GTEST_SKIP() << "Cannot switch UIDs in this environment.";
+  }
+
+  // Non-writable, non-writable-sticky, and sticky directories on a writable mount.
+  ASSERT_THAT(MakeDir("nowrite"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("nowrite").c_str(), 0555), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("nowrite/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("nowrite/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(symlink("mounted_dir", TestPath("nowrite/link_to_dir").c_str()), SyscallSucceeds());
+  ASSERT_THAT(symlink("mounted_file", TestPath("nowrite/link_to_file").c_str()), SyscallSucceeds());
+  auto nw_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("nowrite/mounted_file"), "", MS_BIND));
+  auto nw_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("nowrite/mounted_dir"), "", MS_BIND));
+
+  ASSERT_THAT(MakeDir("nowrite_sticky"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("nowrite_sticky").c_str(), S_ISVTX | 0555), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("nowrite_sticky/mounted_file").get(), SyscallSucceeds());
+  auto nws_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("nowrite_sticky/mounted_file"), "", MS_BIND));
+
+  ASSERT_THAT(MakeDir("sticky_dir"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("sticky_dir").c_str(), S_ISVTX | 0777), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("sticky_dir/root_mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("sticky_dir/root_mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(symlink("root_mounted_dir", TestPath("sticky_dir/root_link_to_dir").c_str()),
+              SyscallSucceeds());
+  ASSERT_THAT(symlink("root_mounted_file", TestPath("sticky_dir/root_link_to_file").c_str()),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeFile("sticky_dir/user_mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("sticky_dir/user_mounted_file").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeDir("sticky_dir/user_mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("sticky_dir/user_mounted_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  // Mount user-owned sources on root-owned mountpoints and root-owned sources on user-owned
+  // mountpoints to confirm ownership is checked against the mountpoint node itself.
+  auto st_root_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_file"), TestPath("sticky_dir/root_mounted_file"), "", MS_BIND));
+  auto st_root_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_dir"), TestPath("sticky_dir/root_mounted_dir"), "", MS_BIND));
+  auto st_user_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("sticky_dir/user_mounted_file"), "", MS_BIND));
+  auto st_user_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("sticky_dir/user_mounted_dir"), "", MS_BIND));
+
+  fbl::unique_fd ro_sb_fd(open(TestPath("ro_sb").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_sb_fd.get(), SyscallSucceeds());
+  fbl::unique_fd ro_sticky_fd(open(TestPath("ro_sb/sticky").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_sticky_fd.get(), SyscallSucceeds());
+  fbl::unique_fd ro_nosearch_fd(open(TestPath("ro_sb/nosearch").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_nosearch_fd.get(), SyscallSucceeds());
+  fbl::unique_fd nowrite_fd(open(TestPath("nowrite").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(nowrite_fd.get(), SyscallSucceeds());
+  fbl::unique_fd nowrite_sticky_fd(
+      open(TestPath("nowrite_sticky").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(nowrite_sticky_fd.get(), SyscallSucceeds());
+  fbl::unique_fd sticky_fd(open(TestPath("sticky_dir").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(sticky_fd.get(), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kNonOwnerUid, kNonOwnerGid));
+
+    // Read-only mount beats parent-write EACCES and sticky-bit EPERM, but missing search
+    // permission on the parent directory returns EACCES first.
+    EXPECT_THAT(unlinkat(ro_sb_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_sb_fd.get(), "mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_sticky_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_sticky_fd.get(), "mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_nosearch_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EACCES));
+
+    // Non-writable parent directory on writable mount: EACCES beats EBUSY and entry-type
+    // mismatches, while a trailing slash on `unlink` (without `AT_REMOVEDIR`) returns
+    // ENOTDIR/EISDIR first and a missing entry returns ENOENT first.
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_dir", 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_dir/", 0), SyscallFailsWithErrno(EISDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "link_to_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "link_to_dir/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "link_to_dir/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "missing", 0), SyscallFailsWithErrno(ENOENT));
+
+    // Non-writable sticky directory: parent-write EACCES beats sticky-bit EPERM.
+    EXPECT_THAT(unlinkat(nowrite_sticky_fd.get(), "mounted_file", 0),
+                SyscallFailsWithErrno(EACCES));
+
+    // Sticky directory on writable mount: EPERM beats EBUSY and entry-type mismatches, while a
+    // trailing slash on `unlink` (without `AT_REMOVEDIR`) returns ENOTDIR/EISDIR first.
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file", 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_dir", 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_dir/", 0), SyscallFailsWithErrno(EISDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_link_to_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_link_to_dir/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_link_to_dir/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "user_mounted_file", 0), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "user_mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EBUSY));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 TEST_F(MountTest, ConcurrentRemountReadOnlyAndWriters) {
   ASSERT_SUCCESS(MakeDir("a"));
   ASSERT_SUCCESS(MakeDir("b"));
@@ -1080,6 +1282,467 @@ TEST_F(MountTest, BusyWithMmap) {
   ASSERT_THAT(umount(dir.c_str()), SyscallFailsWithErrno(EBUSY));
   SAFE_SYSCALL(munmap(mmap_addr, page_size));
   ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
+}
+
+TEST_F(MountTest, DevPtsUnmountWithOpenPtmx) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  auto dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  auto pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+
+  // Opening `dev/pts/ptmx` directly reuses its `devpts` mount for `TIOCGPTPEER` and pins it
+  // until closed.
+  fbl::unique_fd direct_ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(direct_ptmx.get(), SyscallSucceeds());
+  int unlock = 0;
+  ASSERT_THAT(ioctl(direct_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  fbl::unique_fd direct_peer(ioctl(direct_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(direct_peer.get(), SyscallSucceeds());
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  direct_peer.reset();
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  direct_ptmx.reset();
+
+  // Bind-mounting `dev/pts/ptmx` onto itself escapes the file bind mount and reuses the enclosing
+  // `devpts` mount at `TIOCGPTPEER` time.
+  {
+    const std::string direct_ptmx_path = pts_dir + "/ptmx";
+    ASSERT_THAT(
+        mount(direct_ptmx_path.c_str(), direct_ptmx_path.c_str(), nullptr, MS_BIND, nullptr),
+        SyscallSucceeds());
+    auto cleanup_self_bind = fit::defer([&] { umount2(direct_ptmx_path.c_str(), MNT_DETACH); });
+    fbl::unique_fd self_bind_ptmx(open(direct_ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(self_bind_ptmx.get(), SyscallSucceeds());
+    ASSERT_THAT(ioctl(self_bind_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    fbl::unique_fd self_bind_peer(ioctl(self_bind_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    ASSERT_THAT(self_bind_peer.get(), SyscallSucceeds());
+    self_bind_peer.reset();
+    self_bind_ptmx.reset();
+    ASSERT_THAT(umount2(direct_ptmx_path.c_str(), 0), SyscallSucceeds());
+    cleanup_self_bind.cancel();
+  }
+
+  // Bind-mounting `dev/pts/ptmx` onto `dev/bind_ptmx` neither pins `dev/pts` nor reuses the file
+  // bind mount at `TIOCGPTPEER` time.
+  auto bind_ptmx_path = TestPath("dev/bind_ptmx");
+  {
+    fbl::unique_fd placeholder = MakeFile("dev/bind_ptmx");
+    ASSERT_THAT(placeholder.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount((pts_dir + "/ptmx").c_str(), bind_ptmx_path.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_bind = fit::defer([&] { umount2(bind_ptmx_path.c_str(), MNT_DETACH); });
+  fbl::unique_fd bind_ptmx(open(bind_ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(bind_ptmx.get(), SyscallSucceeds());
+  ASSERT_THAT(ioctl(bind_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  fbl::unique_fd bind_peer(ioctl(bind_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(bind_peer.get(), SyscallSucceeds());
+  bind_peer.reset();
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(bind_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  bind_ptmx.reset();
+  ASSERT_THAT(umount2(bind_ptmx_path.c_str(), 0), SyscallSucceeds());
+  cleanup_bind.cancel();
+
+  // Opening a sibling `dev/ptmx` character device (major 5, minor 2) does not pin `dev/pts`,
+  // though an open peer replica FD obtained via `TIOCGPTPEER` does. Once the peer is closed,
+  // `dev/pts` unmounts cleanly and subsequent `TIOCGPTPEER` fails with `ENODEV` even if a fresh
+  // `devpts` instance is mounted at `dev/pts`.
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  auto ptmx_path = TestPath("dev/ptmx");
+  ASSERT_THAT(mknod(ptmx_path.c_str(), S_IFCHR | 0666, makedev(5, 2)), SyscallSucceeds());
+  fbl::unique_fd sibling_ptmx(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(sibling_ptmx.get(), SyscallSucceeds());
+
+  ASSERT_THAT(ioctl(sibling_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  fbl::unique_fd peer_fd(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(peer_fd.get(), SyscallSucceeds());
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+
+  peer_fd.reset();
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+
+  sibling_ptmx.reset();
+  ASSERT_THAT(umount2(dev_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_dev.cancel();
+}
+
+TEST_F(MountTest, DevPtsPeerLookupSemantics) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  auto dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  auto pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666,mode=0666"),
+              SyscallSucceeds());
+  auto ptmx_path = TestPath("dev/ptmx");
+  ASSERT_THAT(mknod(ptmx_path.c_str(), S_IFCHR | 0666, makedev(5, 2)), SyscallSucceeds());
+
+  fbl::unique_fd sibling_ptmx(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(sibling_ptmx.get(), SyscallSucceeds());
+  int unlock = 0;
+  ASSERT_THAT(ioctl(sibling_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+  // `TIOCGPTPEER` does not require search permission on the parent directory of `ptmx`.
+  {
+    fbl::unique_fd dev_fd(open(dev_dir.c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(dev_fd.get(), SyscallSucceeds());
+    ASSERT_THAT(chmod(dev_dir.c_str(), 0000), SyscallSucceeds());
+    auto restore_mode = fit::defer([&] { chmod(dev_dir.c_str(), 0755); });
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534));
+      EXPECT_THAT(faccessat(dev_fd.get(), "pts", X_OK, 0), SyscallFailsWithErrno(EACCES));
+      fbl::unique_fd peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+      ASSERT_THAT(peer.get(), SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // Opening a single-file bind mount of a non-`devpts` `/dev/ptmx` node fails with `ENOENT` even
+  // when a sibling `pts` mount exists next to the bind target.
+  {
+    ASSERT_SUCCESS(MakeDir("file_bind_target"));
+    ASSERT_SUCCESS(MakeDir("file_bind_target/pts"));
+    auto target_pts = TestPath("file_bind_target/pts");
+    ASSERT_THAT(mount(pts_dir.c_str(), target_pts.c_str(), nullptr, MS_BIND, nullptr),
+                SyscallSucceeds());
+    auto cleanup_target_pts = fit::defer([&] { umount2(target_pts.c_str(), MNT_DETACH); });
+    auto file_bind = TestPath("file_bind_target/ptmx");
+    {
+      fbl::unique_fd placeholder = MakeFile("file_bind_target/ptmx");
+      ASSERT_THAT(placeholder.get(), SyscallSucceeds());
+    }
+    ASSERT_THAT(mount(ptmx_path.c_str(), file_bind.c_str(), nullptr, MS_BIND, nullptr),
+                SyscallSucceeds());
+    auto cleanup_file_bind = fit::defer([&] { umount2(file_bind.c_str(), MNT_DETACH); });
+    fbl::unique_fd bind_ptmx_open(open(file_bind.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(bind_ptmx_open.get(), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(umount2(file_bind.c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_file_bind.cancel();
+    ASSERT_THAT(umount2(target_pts.c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_target_pts.cancel();
+  }
+
+  // Renaming a directory holding `ptmx` and `pts` outside a directory bind mount's root prevents
+  // `TIOCGPTPEER` from escaping the bind root and returns `ENOENT`.
+  {
+    ASSERT_SUCCESS(MakeDir("dev/sub"));
+    ASSERT_SUCCESS(MakeDir("dev/sub/box"));
+    ASSERT_THAT(mknod(TestPath("dev/sub/box/ptmx").c_str(), S_IFCHR | 0666, makedev(5, 2)),
+                SyscallSucceeds());
+    ASSERT_SUCCESS(MakeDir("dev/sub/box/pts"));
+    auto box_pts = TestPath("dev/sub/box/pts");
+    ASSERT_THAT(mount(pts_dir.c_str(), box_pts.c_str(), nullptr, MS_BIND, nullptr),
+                SyscallSucceeds());
+    auto cleanup_box_pts = fit::defer([&] {
+      umount2(TestPath("dev/sub/box/pts").c_str(), MNT_DETACH);
+      umount2(TestPath("dev/escaped_box/pts").c_str(), MNT_DETACH);
+    });
+    ASSERT_SUCCESS(MakeDir("dev/bind_sub"));
+    auto bind_sub = TestPath("dev/bind_sub");
+    ASSERT_THAT(
+        mount(TestPath("dev/sub").c_str(), bind_sub.c_str(), nullptr, MS_BIND | MS_REC, nullptr),
+        SyscallSucceeds());
+    auto cleanup_bind_sub = fit::defer([&] { umount2(bind_sub.c_str(), MNT_DETACH); });
+    fbl::unique_fd bound_ptmx(open((bind_sub + "/box/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(bound_ptmx.get(), SyscallSucceeds());
+    ASSERT_THAT(ioctl(bound_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    {
+      fbl::unique_fd peer(ioctl(bound_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+      ASSERT_THAT(peer.get(), SyscallSucceeds());
+    }
+    ASSERT_THAT(rename(TestPath("dev/sub/box").c_str(), TestPath("dev/escaped_box").c_str()),
+                SyscallSucceeds());
+    fbl::unique_fd unexpected_peer(ioctl(bound_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(umount2(bind_sub.c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_bind_sub.cancel();
+    ASSERT_THAT(umount2(TestPath("dev/escaped_box/pts").c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_box_pts.cancel();
+  }
+
+  // Move the same `devpts` superblock to `dev/real_pts` and remove `dev/pts`.
+  ASSERT_SUCCESS(MakeDir("dev/real_pts"));
+  auto real_pts_dir = TestPath("dev/real_pts");
+  ASSERT_THAT(mount(pts_dir.c_str(), real_pts_dir.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  ASSERT_THAT(rmdir(pts_dir.c_str()), SyscallSucceeds());
+
+  auto expect_ptmx_fails = [&](const char *label, int expected_errno) {
+    SCOPED_TRACE(label);
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(expected_errno));
+    fbl::unique_fd failed_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(failed_open.get(), SyscallFailsWithErrno(expected_errno));
+  };
+
+  // Missing sibling `pts` returns `ENOENT`.
+  expect_ptmx_fails("missing pts", ENOENT);
+
+  // Unmounted sibling directory `pts` is rejected with `ENODEV`.
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  expect_ptmx_fails("unmounted pts dir", ENODEV);
+  ASSERT_THAT(rmdir(pts_dir.c_str()), SyscallSucceeds());
+
+  // Symlink sibling `pts` pointing to the same `devpts` mount is not followed and returns `ENODEV`.
+  ASSERT_THAT(symlink("real_pts", pts_dir.c_str()), SyscallSucceeds());
+  expect_ptmx_fails("symlink pts", ENODEV);
+
+  ASSERT_THAT(unlink(pts_dir.c_str()), SyscallSucceeds());
+
+  // Non-root single-file `devpts` bind mount at `pts` is rejected with `ENODEV`.
+  {
+    fbl::unique_fd placeholder = MakeFile("dev/pts");
+    ASSERT_THAT(placeholder.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount((real_pts_dir + "/ptmx").c_str(), pts_dir.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_file_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
+  expect_ptmx_fails("non-root file bind mount at pts", ENODEV);
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_file_pts.cancel();
+  ASSERT_THAT(unlink(pts_dir.c_str()), SyscallSucceeds());
+  ASSERT_THAT(umount2(real_pts_dir.c_str(), 0), SyscallSucceeds());
+  sibling_ptmx.reset();
+  ASSERT_THAT(umount2(dev_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_dev.cancel();
+}
+
+TEST_F(MountTest, PropagatedUnmountFailsWhenPeerBusy) {
+  ASSERT_SUCCESS(MakeDir("peer_a"));
+  ASSERT_SUCCESS(MakeDir("peer_b"));
+  ASSERT_SUCCESS(MakeDir("peer_c"));
+  ASSERT_SUCCESS(MakeDir("slave_d"));
+  ASSERT_THAT(mount("tmpfs", TestPath("peer_a").c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_mounts = fit::defer([&] {
+    umount2(TestPath("slave_d").c_str(), MNT_DETACH);
+    umount2(TestPath("peer_c").c_str(), MNT_DETACH);
+    umount2(TestPath("peer_b").c_str(), MNT_DETACH);
+    umount2(TestPath("peer_a").c_str(), MNT_DETACH);
+  });
+  ASSERT_SUCCESS(Mount(nullptr, "peer_a", MS_SHARED));
+  ASSERT_SUCCESS(Mount("peer_a", "peer_b", MS_BIND));
+  ASSERT_SUCCESS(Mount("peer_a", "peer_c", MS_BIND));
+  ASSERT_SUCCESS(Mount("peer_a", "slave_d", MS_BIND));
+  ASSERT_SUCCESS(Mount(nullptr, "slave_d", MS_SLAVE));
+
+  ASSERT_SUCCESS(MakeDir("peer_a/sub"));
+  auto expect_all_mounted = [&](bool expected) {
+    for (const char *path : {"peer_a/sub", "peer_b/sub", "peer_c/sub", "slave_d/sub"}) {
+      EXPECT_EQ(test_helper::ReadMountInfoLine(TestPath(path)).has_value(), expected) << path;
+    }
+  };
+
+  ASSERT_THAT(mount("tmpfs", TestPath("peer_a/sub").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+  expect_all_mounted(true);
+
+  // Hold an open file on one peer while others stay idle, testing peers and the downstream mount
+  // in turn so rollback of already-sealed peers is exercised regardless of iteration order.
+  fbl::unique_fd peer_b_file = MakeFile("peer_b/sub/file");
+  ASSERT_THAT(peer_b_file.get(), SyscallSucceeds());
+
+  EXPECT_THAT(Unmount("peer_a/sub", 0), SyscallFailsWithErrno(EBUSY));
+  expect_all_mounted(true);
+  EXPECT_TRUE(FileExists("peer_a/sub/file"));
+  EXPECT_TRUE(FileExists("peer_b/sub/file"));
+  EXPECT_TRUE(FileExists("peer_c/sub/file"));
+  EXPECT_TRUE(FileExists("slave_d/sub/file"));
+
+  // Verify idle `peer_c/sub` was rolled back and remains accessible, then flip which peer is busy.
+  fbl::unique_fd peer_c_file(open(TestPath("peer_c/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(peer_c_file.get(), SyscallSucceeds());
+
+  peer_b_file.reset();
+  EXPECT_THAT(Unmount("peer_a/sub", 0), SyscallFailsWithErrno(EBUSY));
+  expect_all_mounted(true);
+
+  // A busy downstream mount also blocks non-lazy unmount and rolls back peers.
+  fbl::unique_fd slave_d_file(open(TestPath("slave_d/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(slave_d_file.get(), SyscallSucceeds());
+  peer_c_file.reset();
+  EXPECT_THAT(Unmount("peer_a/sub", 0), SyscallFailsWithErrno(EBUSY));
+  expect_all_mounted(true);
+
+  fbl::unique_fd reopened_b(open(TestPath("peer_b/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(reopened_b.get(), SyscallSucceeds());
+  reopened_b.reset();
+
+  slave_d_file.reset();
+  ASSERT_SUCCESS(Unmount("peer_a/sub", 0));
+  expect_all_mounted(false);
+
+  // `MNT_DETACH` detaches all peers and downstream mounts even while peer files remain open.
+  ASSERT_THAT(mount("tmpfs", TestPath("peer_a/sub").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+  fbl::unique_fd detached_peer_file = MakeFile("peer_b/sub/file");
+  ASSERT_THAT(detached_peer_file.get(), SyscallSucceeds());
+  fbl::unique_fd detached_slave_file(open(TestPath("slave_d/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(detached_slave_file.get(), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Unmount("peer_a/sub", MNT_DETACH));
+  expect_all_mounted(false);
+}
+
+TEST_F(MountTest, ConcurrentUnmountAndMountInfo) {
+  ASSERT_SUCCESS(MakeDir("mountinfo_race"));
+  auto dir = TestPath("mountinfo_race");
+  auto cleanup_dir = fit::defer([&] { umount2(dir.c_str(), MNT_DETACH); });
+
+  std::latch ready(1);
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> read_count{0};
+  std::atomic<int> read_errno{0};
+  std::thread reader([&] {
+    ready.count_down();
+    while (!stop.load(std::memory_order_relaxed)) {
+      auto read_proc_file = [](const char *path, std::string *out) -> int {
+        fbl::unique_fd fd(open(path, O_RDONLY));
+        if (!fd.is_valid()) {
+          return errno != 0 ? errno : EIO;
+        }
+        if (!files::ReadFileDescriptorToString(fd.get(), out)) {
+          return errno != 0 ? errno : EIO;
+        }
+        return out->empty() ? EIO : 0;
+      };
+      std::string mountinfo;
+      std::string mounts;
+      int err = read_proc_file("/proc/self/mountinfo", &mountinfo);
+      if (err == 0) {
+        err = read_proc_file("/proc/self/mounts", &mounts);
+      }
+      if (err != 0) {
+        read_errno.store(err, std::memory_order_relaxed);
+      }
+      read_count.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  auto join_reader = fit::defer([&] {
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+  });
+
+  ready.wait();
+
+  // Reading `/proc/self/mountinfo` or `/proc/self/mounts` must never pin mounts or cause `EBUSY`.
+  for (int i = 0; i < 50 || read_count.load(std::memory_order_relaxed) == 0; ++i) {
+    ASSERT_THAT(mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(umount2(dir.c_str(), 0), SyscallSucceeds());
+    if (i >= 50) {
+      std::this_thread::yield();
+    }
+  }
+
+  join_reader.call();
+  int err = read_errno.load(std::memory_order_relaxed);
+  EXPECT_EQ(err, 0) << "procfs read failed: " << strerror(err);
+}
+
+TEST_F(MountTest, ConcurrentUnmountAndPathOps) {
+  ASSERT_SUCCESS(MakeDir("path_race"));
+  auto dir = TestPath("path_race");
+  auto mounted_subdir = dir + "/mounted";
+  auto cleanup_dir = fit::defer([&] { umount2(dir.c_str(), MNT_DETACH); });
+
+  for (int iter = 0; iter < 15; ++iter) {
+    ASSERT_THAT(mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(mkdir(mounted_subdir.c_str(), 0755), SyscallSucceeds());
+    fbl::unique_fd seed(open((mounted_subdir + "/seed").c_str(), O_CREAT | O_RDWR, 0644));
+    ASSERT_THAT(seed.get(), SyscallSucceeds());
+    seed.reset();
+
+    std::latch ready(2);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> op_count{0};
+    std::atomic<int> unexpected_errno{0};
+    auto worker_fn = [&](int id) {
+      std::string seed_path = mounted_subdir + "/seed";
+      std::string file_path = mounted_subdir + "/f" + std::to_string(id);
+      std::string sub_path = mounted_subdir + "/d" + std::to_string(id);
+      ready.count_down();
+      while (!stop.load(std::memory_order_relaxed)) {
+        struct stat st;
+        if (stat(seed_path.c_str(), &st) != 0 && errno != ENOENT) {
+          unexpected_errno.store(errno, std::memory_order_relaxed);
+        }
+        int fd = open(file_path.c_str(), O_CREAT | O_RDWR, 0644);
+        if (fd >= 0) {
+          close(fd);
+          if (unlink(file_path.c_str()) != 0 && errno != ENOENT) {
+            unexpected_errno.store(errno, std::memory_order_relaxed);
+          }
+        } else if (errno != ENOENT) {
+          unexpected_errno.store(errno, std::memory_order_relaxed);
+        }
+        if (mkdir(sub_path.c_str(), 0755) == 0) {
+          if (rmdir(sub_path.c_str()) != 0 && errno != ENOENT) {
+            unexpected_errno.store(errno, std::memory_order_relaxed);
+          }
+        } else if (errno != ENOENT) {
+          unexpected_errno.store(errno, std::memory_order_relaxed);
+        }
+        op_count.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+
+    std::thread w0(worker_fn, 0);
+    std::thread w1(worker_fn, 1);
+    auto join_workers = fit::defer([&] {
+      stop.store(true, std::memory_order_relaxed);
+      w0.join();
+      w1.join();
+    });
+
+    ready.wait();
+    while (op_count.load(std::memory_order_relaxed) == 0) {
+      std::this_thread::yield();
+    }
+
+    // Hammer `umount2(dir, 0)` concurrently with active lookups, opens, creates, and unlinks.
+    bool unmounted = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+      int rc = umount2(dir.c_str(), 0);
+      if (rc == 0) {
+        unmounted = true;
+        break;
+      }
+      ASSERT_THAT(rc, SyscallFailsWithErrno(EBUSY));
+    }
+
+    join_workers.call();
+
+    EXPECT_EQ(unexpected_errno.load(std::memory_order_relaxed), 0)
+        << "unexpected errno: " << strerror(unexpected_errno.load(std::memory_order_relaxed));
+    if (!unmounted) {
+      ASSERT_THAT(umount2(dir.c_str(), 0), SyscallSucceeds());
+    }
+    EXPECT_THAT(access(mounted_subdir.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  }
 }
 
 TEST_F(MountTest, NoDev) {
@@ -2208,6 +2871,15 @@ TEST_F(MountTest, PivotRootErrors) {
     ASSERT_THAT(mount(nullptr, "/", nullptr, MS_SHARED | MS_REC, nullptr), SyscallSucceeds());
     EXPECT_THAT(sys_pivot_root("/dir", "/dir/old"), SyscallFailsWithErrno(EINVAL));
     ASSERT_THAT(mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr), SyscallSucceeds());
+
+    // ENOENT: put_old has been removed (leaves / and /dir mounts intact).
+    fbl::unique_fd dead_old_fd(open("/dir/old", O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(dead_old_fd.get(), SyscallSucceeds());
+    ASSERT_THAT(rmdir("/dir/old"), SyscallSucceeds());
+    ASSERT_THAT(fchdir(dead_old_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(sys_pivot_root("/dir", "."), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(chdir("/"), SyscallSucceeds());
+    EXPECT_THAT(access("/dir/file", F_OK), SyscallSucceeds());
   });
   ASSERT_TRUE(helper.WaitForChildren());
 }
@@ -2499,6 +3171,74 @@ TEST_F(DetachedMountTest, NoPropagationToDetachedMount) {
   EXPECT_THAT(mount((detached_sub_path + "/dir").c_str(), TestPath("target").c_str(), nullptr,
                     MS_BIND, nullptr),
               SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(DetachedMountTest, BindMountSubdirReadlink) {
+  ASSERT_SUCCESS(MakeDir("src"));
+  ASSERT_SUCCESS(MakeDir("src/sub"));
+  ASSERT_SUCCESS(MakeDir("src/sub/leaf"));
+  ASSERT_SUCCESS(MakeDir("bind_root"));
+  std::string bind_root = TestPath("bind_root");
+  ASSERT_THAT(mount(TestPath("src/sub").c_str(), bind_root.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(bind_root.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd root_fd(open(bind_root.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(root_fd.get(), SyscallSucceeds());
+  fbl::unique_fd leaf_fd(openat(root_fd.get(), "leaf", O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(leaf_fd.get(), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Unmount("bind_root", MNT_DETACH));
+  cleanup.cancel();
+
+  const struct {
+    int fd;
+    const char *expected;
+  } kCases[] = {
+      {.fd = root_fd.get(), .expected = "/"},
+      {.fd = leaf_fd.get(), .expected = "/leaf"},
+  };
+  for (const auto &test_case : kCases) {
+    char buf[PATH_MAX];
+    std::string proc_path = "/proc/self/fd/" + std::to_string(test_case.fd);
+    ssize_t len = readlink(proc_path.c_str(), buf, sizeof(buf));
+    ASSERT_THAT(len, SyscallSucceeds()) << proc_path;
+    EXPECT_EQ(std::string_view(buf, static_cast<size_t>(len)), test_case.expected);
+  }
+}
+
+TEST_F(DetachedMountTest, BindMountDotDotStaysAtRoot) {
+  ASSERT_SUCCESS(MakeDir("src"));
+  ASSERT_SUCCESS(MakeDir("src/sub"));
+  ASSERT_SUCCESS(MakeDir("src/sub/child"));
+  ASSERT_SUCCESS(MakeDir("src/sibling"));
+  ASSERT_SUCCESS(MakeDir("bind_root"));
+  std::string bind_root = TestPath("bind_root");
+  ASSERT_THAT(mount(TestPath("src/sub").c_str(), bind_root.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(bind_root.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd fd(open(bind_root.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fbl::unique_fd child_fd(openat(fd.get(), "child", O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(child_fd.get(), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Unmount("bind_root", MNT_DETACH));
+  cleanup.cancel();
+
+  struct stat self_stat = {};
+  struct stat dotdot_stat = {};
+  struct stat child_dotdot_stat = {};
+  ASSERT_THAT(fstat(fd.get(), &self_stat), SyscallSucceeds());
+  ASSERT_THAT(fstatat(fd.get(), "..", &dotdot_stat, 0), SyscallSucceeds());
+  EXPECT_EQ(dotdot_stat.st_dev, self_stat.st_dev);
+  EXPECT_EQ(dotdot_stat.st_ino, self_stat.st_ino);
+  ASSERT_THAT(fstatat(child_fd.get(), "../..", &child_dotdot_stat, 0), SyscallSucceeds());
+  EXPECT_EQ(child_dotdot_stat.st_dev, self_stat.st_dev);
+  EXPECT_EQ(child_dotdot_stat.st_ino, self_stat.st_ino);
+
+  EXPECT_THAT(fbl::unique_fd(openat(fd.get(), "../sibling", O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
 }
 
 TEST_F(MountTest, RemotefsNamespaceExclusiveLease) {
@@ -2848,6 +3588,228 @@ TEST_F(MountTest, ClonedDownstreamPreservesUpstreamPropagation) {
   // Unmounting the cloned downstream's submount must not propagate back upstream.
   ASSERT_THAT(Unmount("downstream_bind/sub", MNT_DETACH), SyscallSucceeds());
   EXPECT_TRUE(FileExists("shared/sub/v2"));
+}
+
+TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
+  constexpr char kBindContent[] = "bind-content";
+  ASSERT_TRUE(files::WriteFile(TestPath("src"), kBindContent));
+
+  ASSERT_TRUE(MakeFile("mounted").is_valid()) << strerror(errno);
+  ASSERT_TRUE(MakeFile("other").is_valid()) << strerror(errno);
+  ASSERT_SUCCESS(MakeDir("dir"));
+  ASSERT_SUCCESS(MakeDir("mounted_dir"));
+
+  std::string mounted = TestPath("mounted");
+  std::string mounted_link = TestPath("mounted_link");
+  std::string other = TestPath("other");
+  std::string dir = TestPath("dir");
+  std::string mounted_dir = TestPath("mounted_dir");
+  std::string missing = TestPath("missing");
+
+  // Create a hard link to the underlying file before bind-mounting over `mounted`.
+  ASSERT_THAT(link(mounted.c_str(), mounted_link.c_str()), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Mount("src", "mounted", MS_BIND));
+  ASSERT_SUCCESS(Mount("dir", "mounted_dir", MS_BIND));
+
+  // Unlinking or rmdir-ing a bind-mounted entry checks entry type before returning EBUSY.
+  EXPECT_THAT(unlink(mounted.c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(unlink((mounted + "/").c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(rmdir(mounted.c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(unlink(mounted_dir.c_str()), SyscallFailsWithErrno(EISDIR));
+
+  // Renaming or exchanging a bind-mounted regular file fails with EBUSY.
+  EXPECT_THAT(rename(other.c_str(), mounted.c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(rename(mounted.c_str(), other.c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(renameat2(AT_FDCWD, other.c_str(), AT_FDCWD, mounted.c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(renameat2(AT_FDCWD, mounted.c_str(), AT_FDCWD, other.c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EBUSY));
+
+  // Type mismatches, RENAME_NOREPLACE, missing RENAME_EXCHANGE target, and same-inode hard links
+  // all take precedence over EBUSY on both source and destination mountpoints.
+  EXPECT_THAT(rename(dir.c_str(), mounted.c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(rename(mounted_dir.c_str(), other.c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(rename(other.c_str(), mounted_dir.c_str()), SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(rename(mounted.c_str(), dir.c_str()), SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(renameat2(AT_FDCWD, mounted.c_str(), AT_FDCWD, other.c_str(), RENAME_NOREPLACE),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(renameat2(AT_FDCWD, other.c_str(), AT_FDCWD, mounted.c_str(), RENAME_NOREPLACE),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(renameat2(AT_FDCWD, mounted.c_str(), AT_FDCWD, missing.c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rename(mounted_link.c_str(), mounted.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rename(mounted.c_str(), mounted_link.c_str()), SyscallSucceeds());
+
+  // In a sticky directory, an unprivileged overwrite of a root-owned bind-mounted file fails with
+  // EPERM rather than EBUSY.
+  ASSERT_SUCCESS(MakeDir("sticky"));
+  ASSERT_THAT(chmod(TestPath("sticky").c_str(), S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeFile("sticky/mounted").get(), SyscallSucceeds());
+  ASSERT_SUCCESS(Mount("src", "sticky/mounted", MS_BIND));
+  auto unmount_sticky = fit::defer([&] { Unmount("sticky/mounted", 0); });
+  fbl::unique_fd sticky_fd(open(TestPath("sticky").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(sticky_fd.get(), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    constexpr uid_t kNonOwnerUid = 1000;
+    ASSERT_THAT(setresgid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
+    fbl::unique_fd owned_fd(openat(sticky_fd.get(), "owned", O_CREAT | O_RDWR, 0644));
+    ASSERT_THAT(owned_fd.get(), SyscallSucceeds());
+    EXPECT_THAT(renameat(sticky_fd.get(), "owned", sticky_fd.get(), "mounted"),
+                SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Verify the file bind mount is still intact.
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(mounted, &content));
+  EXPECT_EQ(content, kBindContent);
+
+  ASSERT_SUCCESS(Unmount("mounted", 0));
+  ASSERT_SUCCESS(Unmount("mounted_dir", 0));
+  EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
+}
+
+TEST_F(MountTest, ProcMountsSnapshotOnOpen) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT))) {
+    GTEST_SKIP() << "Requires CAP_SYS_ADMIN and CAP_SYS_CHROOT";
+  }
+
+  ASSERT_SUCCESS(MakeDir("proc_chroot"));
+  std::string chroot_dir = TestPath("proc_chroot");
+  ASSERT_THAT(mount("tmpfs", chroot_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_chroot = fit::defer([&] { umount2(chroot_dir.c_str(), MNT_DETACH); });
+
+  ASSERT_THAT(mkdir((chroot_dir + "/sub").c_str(), 0755), SyscallSucceeds());
+  std::string sub_dir = chroot_dir + "/sub";
+  ASSERT_THAT(mount("tmpfs", sub_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_sub = fit::defer([&] { umount2(sub_dir.c_str(), MNT_DETACH); });
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  test_helper::Rendezvous child_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous allow_mutate = test_helper::MakeRendezvous();
+  test_helper::Rendezvous child_mutated = test_helper::MakeRendezvous();
+  test_helper::Rendezvous allow_exit = test_helper::MakeRendezvous();
+
+  pid_t child_pid = helper.RunInForkedProcess(
+      [ready = std::move(child_ready.poker), allow_mutate = std::move(allow_mutate.holder),
+       mutated = std::move(child_mutated.poker), allow_exit = std::move(allow_exit.holder),
+       chroot_dir] mutable {
+        ASSERT_THAT(chroot(chroot_dir.c_str()), SyscallSucceeds());
+        ASSERT_THAT(chdir("/"), SyscallSucceeds());
+        ready.poke();
+        allow_mutate.hold();
+
+        // Mutate both mount namespace and chroot root while parent holds open `/proc` descriptors.
+        ASSERT_THAT(unshare(CLONE_NEWNS), SyscallSucceeds());
+        ASSERT_THAT(mkdir("/sub/extra", 0755), SyscallSucceeds());
+        ASSERT_THAT(mount("tmpfs", "/sub/extra", "tmpfs", 0, nullptr), SyscallSucceeds());
+        ASSERT_THAT(chroot("/sub"), SyscallSucceeds());
+        ASSERT_THAT(chdir("/"), SyscallSucceeds());
+        mutated.poke();
+        allow_exit.hold();
+      });
+
+  child_ready.holder.hold();
+
+  // Opening `/proc/<child>/mounts` and `/proc/<child>/mountinfo` snapshots and pins the target's
+  // root mount and mount namespace for the lifetime of the open file description. Also hold
+  // `O_PATH` descriptors so we can verify reopening them after the child is reaped.
+  std::string child_mounts_path = "/proc/" + std::to_string(child_pid) + "/mounts";
+  std::string child_mountinfo_path = "/proc/" + std::to_string(child_pid) + "/mountinfo";
+  fbl::unique_fd mounts_fd(open(child_mounts_path.c_str(), O_RDONLY));
+  ASSERT_THAT(mounts_fd.get(), SyscallSucceeds());
+  fbl::unique_fd mountinfo_fd(open(child_mountinfo_path.c_str(), O_RDONLY));
+  ASSERT_THAT(mountinfo_fd.get(), SyscallSucceeds());
+  fbl::unique_fd mounts_path_fd(open(child_mounts_path.c_str(), O_PATH));
+  ASSERT_THAT(mounts_path_fd.get(), SyscallSucceeds());
+  fbl::unique_fd mountinfo_path_fd(open(child_mountinfo_path.c_str(), O_PATH));
+  ASSERT_THAT(mountinfo_path_fd.get(), SyscallSucceeds());
+
+  // Have the live child switch to a new mount namespace, mount `/sub/extra`, and chroot into
+  // `/sub`. Fresh opens reflect the mutated view, while the already-open descriptors retain their
+  // open-time snapshot.
+  allow_mutate.poker.poke();
+  child_mutated.holder.hold();
+  {
+    std::string live_mounts;
+    ASSERT_TRUE(files::ReadFileToString(child_mounts_path, &live_mounts)) << strerror(errno);
+    EXPECT_THAT(live_mounts, testing::HasSubstr(" /extra "));
+    EXPECT_THAT(live_mounts, testing::Not(testing::HasSubstr(" /sub ")));
+
+    std::string snap_mounts;
+    ASSERT_TRUE(files::ReadFileDescriptorToString(mounts_fd.get(), &snap_mounts))
+        << strerror(errno);
+    EXPECT_THAT(snap_mounts, testing::HasSubstr(" /sub "));
+    EXPECT_THAT(snap_mounts, testing::Not(testing::HasSubstr(" /extra ")));
+    ASSERT_THAT(lseek(mounts_fd.get(), 0, SEEK_SET), SyscallSucceeds());
+
+    std::string snap_mountinfo;
+    ASSERT_TRUE(files::ReadFileDescriptorToString(mountinfo_fd.get(), &snap_mountinfo))
+        << strerror(errno);
+    EXPECT_THAT(snap_mountinfo, testing::HasSubstr(" /sub "));
+    EXPECT_THAT(snap_mountinfo, testing::Not(testing::HasSubstr(" /extra ")));
+    ASSERT_THAT(lseek(mountinfo_fd.get(), 0, SEEK_SET), SyscallSucceeds());
+  }
+
+  // Let the child exit into zombie state before reaping.
+  allow_exit.poker.poke();
+  siginfo_t info = {};
+  ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, child_pid, &info, WEXITED | WNOWAIT)), SyscallSucceeds());
+
+  // Opening `/proc/<zombie>/mounts` or `/proc/<zombie>/mountinfo` fails with `EINVAL`.
+  {
+    fbl::unique_fd zombie_mounts(open(child_mounts_path.c_str(), O_RDONLY));
+    EXPECT_THAT(zombie_mounts.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd zombie_mountinfo(open(child_mountinfo_path.c_str(), O_RDONLY));
+    EXPECT_THAT(zombie_mountinfo.get(), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // Reap the zombie child before verifying post-reap `O_PATH` reopens below.
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Reopening previously resolved `/proc/<reaped>/mounts` or `/proc/<reaped>/mountinfo` nodes via
+  // `/proc/self/fd/<fd>` fails with `EINVAL` rather than `ESRCH`.
+  {
+    std::string reopen_mounts = "/proc/self/fd/" + std::to_string(mounts_path_fd.get());
+    fbl::unique_fd reaped_mounts(open(reopen_mounts.c_str(), O_RDONLY));
+    EXPECT_THAT(reaped_mounts.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    std::string reopen_mountinfo = "/proc/self/fd/" + std::to_string(mountinfo_path_fd.get());
+    fbl::unique_fd reaped_mountinfo(open(reopen_mountinfo.c_str(), O_RDONLY));
+    EXPECT_THAT(reaped_mountinfo.get(), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // Already-open `/proc` descriptors remain readable with the snapshotted chroot view.
+  std::string mounts_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(mounts_fd.get(), &mounts_contents))
+      << strerror(errno);
+  EXPECT_THAT(mounts_contents, testing::HasSubstr(" /sub "));
+  std::string mountinfo_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(mountinfo_fd.get(), &mountinfo_contents))
+      << strerror(errno);
+  EXPECT_THAT(mountinfo_contents, testing::HasSubstr(" /sub "));
+
+  // Visited submounts are not pinned by the open `/proc` descriptors.
+  ASSERT_THAT(umount2(sub_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_sub.cancel();
+
+  // Both `mounts_fd` and `mountinfo_fd` independently pin `chroot_dir` until closed.
+  EXPECT_THAT(umount2(chroot_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  mounts_fd.reset();
+  EXPECT_THAT(umount2(chroot_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  mountinfo_fd.reset();
+  ASSERT_THAT(umount2(chroot_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_chroot.cancel();
 }
 
 }  // namespace

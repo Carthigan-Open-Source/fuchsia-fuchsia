@@ -159,6 +159,7 @@ mod tests {
                     merkle: [0u8; 32].into(),
                     contents: HashMap::new(),
                     meta: HashMap::new(),
+                    subpackages: HashMap::new(),
                 },
                 Package {
                     name: "foo-bar".parse().unwrap(),
@@ -166,6 +167,7 @@ mod tests {
                     merkle: [0u8; 32].into(),
                     contents: HashMap::new(),
                     meta: HashMap::new(),
+                    subpackages: HashMap::new(),
                 },
             ]))
             .unwrap();

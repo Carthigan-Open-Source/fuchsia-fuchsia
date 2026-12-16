@@ -402,7 +402,7 @@ def _load_active_rs_profile(
 
 def _uses_google_resultstore(fuchsia_dir: Path, env: Mapping[str, str]) -> bool:
     rs_prof = _load_active_rs_profile(fuchsia_dir, env)
-    return rs_prof is not None and rs_prof.auth_type == "google"
+    return rs_prof is not None and rs_prof.uses_google_auth
 
 
 def _resolve_endpoints(
@@ -451,8 +451,8 @@ def _resolve_endpoints(
                 )
             )
 
-    if prof.auth_type == "google" or (
-        rs_prof is not None and rs_prof.auth_type == "google"
+    if prof.uses_google_auth or (
+        rs_prof is not None and rs_prof.uses_google_auth
     ):
         covered_host_ports = {(ep.host, ep.port) for ep in endpoints}
         for host in _GOOGLE_BES_ENDPOINTS:
@@ -515,7 +515,7 @@ def _diagnose_credentials(
     prof = rbe_profile.load_if_present(fuchsia_dir, env)
     if (
         prof is not None
-        and prof.auth_type == "none"
+        and prof.auth_disabled
         and not _uses_google_resultstore(fuchsia_dir, env)
     ):
         print("\nChecking RBE profile authentication...")

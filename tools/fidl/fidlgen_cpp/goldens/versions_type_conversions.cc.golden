@@ -27,6 +27,10 @@ namespace internal {
     dst.x() =
         WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.x()));
   }
+  if (src.has_replaced_field()) {
+    dst.replaced_field() =
+        WireNaturalConversionTraits<uint64_t, uint64_t>::ToNatural(std::move(src.replaced_field()));
+  }
 
   return dst;
 }
@@ -36,6 +40,10 @@ namespace internal {
     builder.x(
         WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.x().value())));
   }
+  if (src.replaced_field().has_value()) {
+    builder.replaced_field(
+        WireNaturalConversionTraits<uint64_t, uint64_t>::ToWire(arena, std::move(src.replaced_field().value())));
+  }
   return builder.Build();
 }
 
@@ -44,6 +52,9 @@ namespace internal {
     case ::test_versions::wire::Union::Tag::kX:
       return ::test_versions::Union::WithX(
           WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.x())));
+    case ::test_versions::wire::Union::Tag::kRenamedY:
+      return ::test_versions::Union::WithRenamedY(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.renamed_y())));
     default:
       return ::test_versions::Union(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
   }
@@ -53,6 +64,9 @@ namespace internal {
     case ::test_versions::Union::Tag::kX:
       return ::test_versions::wire::Union::WithX(
           WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.x().value())));
+    case ::test_versions::Union::Tag::kRenamedY:
+      return ::test_versions::wire::Union::WithRenamedY(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.renamed_y().value())));
     default:
       return ::test_versions::wire::Union();
   }

@@ -5,10 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_proc_macro")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 rustc_library(
     name = "ffx_core_impl",
@@ -32,6 +29,7 @@ rustc_proc_macro(
     ],
     crate_name = "core_macros",
     edition = "2024",
+    visibility = ["//src/developer/ffx/core:__pkg__"],
     deps = [
         ":ffx_core_impl",
         "//third_party/rust_crates/vendor:syn",

@@ -455,10 +455,20 @@ impl Inner {
         }
     }
 
-    // Returns true if `object_id` has unflushed journal mutations or multiple immutable layers that
-    // can be merged by a major compaction.
-    fn can_compact(&self, object_id: u64) -> bool {
+    // Returns true if `object_id` has unflushed journal mutations or pending remote transactions
+    // that can be flushed now.
+    fn store_needs_flush(&self, object_id: u64) -> bool {
         self.journal_checkpoints.contains_key(&object_id)
+            || self
+                .stores
+                .get(&object_id)
+                .is_some_and(|s| s.can_flush_unlocked() && s.has_pending_remote_transactions())
+    }
+
+    // Returns true if `object_id` has unflushed journal mutations, pending remote transactions, or
+    // multiple immutable layers that can be merged by a major compaction.
+    fn can_compact(&self, object_id: u64) -> bool {
+        self.store_needs_flush(object_id)
             || (object_id == self.allocator_object_id
                 && self.allocator.as_ref().is_some_and(|a| a.tree().immutable_layer_count() > 1))
             || self
@@ -1078,10 +1088,10 @@ impl ObjectManager {
             .map(|checkpoints| checkpoints.earliest().clone())
     }
 
-    /// Returns true if the object identified by `object_id` is known to have updates recorded in
-    /// the journal that the object depends upon.
+    /// Returns true if the object identified by `object_id` has updates recorded in the journal
+    /// or pending remote transactions that need to be flushed.
     pub fn needs_flush(&self, object_id: u64) -> bool {
-        self.inner.read().journal_checkpoints.contains_key(&object_id)
+        self.inner.read().store_needs_flush(object_id)
     }
 
     /// Flushes changes to device with the given reason.
@@ -1101,7 +1111,7 @@ impl ObjectManager {
                 let object_reason = match reason {
                     FlushReason::Journal(ForceMajor::False) => {
                         let force_major = inner.should_force_major_compaction(object_id);
-                        if !has_checkpoint && force_major == ForceMajor::False {
+                        if !inner.store_needs_flush(object_id) && force_major == ForceMajor::False {
                             continue;
                         }
                         FlushReason::Journal(force_major)

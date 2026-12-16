@@ -17,6 +17,16 @@ pub const URL: &str = "url";
 /// Rolled out count field for log records provided by the archivist.
 pub const ROLLED_OUT: &str = "rolled_out";
 
+/// Argument name for the Android log buffer ID (`log_id_t`) in decoded raw Android log records.
+pub const ANDROID_LID: &str = "android_lid";
+/// Argument name for the Android sender UID in decoded raw Android log records.
+pub const ANDROID_UID: &str = "android_uid";
+/// Argument name for the Android wall-clock timestamp seconds in decoded raw Android log records.
+pub const ANDROID_SEC: &str = "android_sec";
+/// Argument name for the Android wall-clock timestamp nanoseconds in decoded raw Android log
+/// records.
+pub const ANDROID_NSEC: &str = "android_nsec";
+
 /// Size of the FXT header.
 pub const FXT_HEADER_SIZE: usize = 8;
 

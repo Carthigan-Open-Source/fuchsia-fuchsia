@@ -51,6 +51,7 @@ rustc_test(
     name = "wlan-fullmac-mlme_test",
     crate = ":wlan-fullmac-mlme",
     deps = [
+        "//src/connectivity/wlan/lib/power_manager:power_manager_testing",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:assert_matches",

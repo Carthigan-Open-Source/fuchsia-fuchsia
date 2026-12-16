@@ -49,9 +49,9 @@ properties, and standard library link dependencies, and are enforced by the
 * [`generate_unit_tests.bzl`](./generate_unit_tests.bzl): Generates implicit
   unit test targets for legacy `with_unit_tests` and `with_host_unit_tests`
   attributes.
-* [`rustc_bindgen.bzl`](./rustc_bindgen.bzl): Defines `rustc_bindgen_golden()`
-  and related rules/macros for running bindgen on C headers and verifying golden
-  Rust bindings.
+* [`rustc_bindgen.bzl`](./rustc_bindgen.bzl): Defines `rustc_bindgen()`,
+  `rustc_bindgen_golden()`, and related rules/macros for running bindgen on C
+  headers and verifying golden Rust bindings.
 * [`rustc_check_cfg_build_flags.bzl`](./rustc_check_cfg_build_flags.bzl): Defines
   `rustc_check_cfg_build_flags()`, a macro generating a `build_flags()` target
   with `--check-cfg` flags.

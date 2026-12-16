@@ -14,6 +14,10 @@ std::ostream& fidl::ostream::Formatter<::test_vectors::ExampleUseOfVectors>::For
   os << " = " << fidl::ostream::Formatted<::std::vector<uint8_t>>(value.vector_of_uint8()) << ", ";
   os << "vector_of_vector_of_bool";
   os << " = " << fidl::ostream::Formatted<::std::vector<::std::vector<bool>>>(value.vector_of_vector_of_bool()) << ", ";
+  os << "const_bounded_vector";
+  os << " = " << fidl::ostream::Formatted<::std::vector<uint8_t>>(value.const_bounded_vector()) << ", ";
+  os << "const_bounded_string";
+  os << " = " << fidl::ostream::Formatted<::std::string>(value.const_bounded_string()) << ", ";
   os << "}";
   return os;
 }

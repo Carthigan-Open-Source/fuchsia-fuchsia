@@ -23,6 +23,37 @@ _HONEYDEW_CONFIG: dict[str, Any] = {
 }
 
 
+_SSH_ADDRESS = api_ffx.TargetSshAddress(
+    ip=ipaddress.ip_address("::1"), port=8022
+)
+_USB_ADDRESS = api_ffx.TargetUsbAddress(target_id=42)
+
+
+def _target(
+    nodename: str,
+    serial: str | None = None,
+    ssh_address: api_ffx.TargetSshAddress | None = _SSH_ADDRESS,
+    usb_address: api_ffx.TargetUsbAddress | None = None,
+    is_default: bool = False,
+) -> api_ffx.TargetInfo:
+    """Returns a TargetInfo as parsed from `ffx target list`."""
+    return api_ffx.TargetInfo(
+        nodename=nodename,
+        serial=serial,
+        ssh_address=ssh_address,
+        usb_address=usb_address,
+        is_default=is_default,
+    )
+
+
+def _target_list(*targets: api_ffx.TargetInfo) -> api_ffx.TargetListResult:
+    """Returns a TargetListResult holding `targets`."""
+    return api_ffx.TargetListResult(
+        all_targets=list(targets),
+        default_targets=[t for t in targets if t.is_default],
+    )
+
+
 def _custom_test_name_func(
     testcase_func: Callable[..., None], _: str, param_arg: param
 ) -> str:
@@ -142,25 +173,15 @@ class LocalDriverTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
     @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
-    @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=["dut_1", "dut_2"], default_nodes=[]
-        ),
+        return_value=_target_list(_target("dut_1"), _target("dut_2")),
     )
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_generate_test_config_from_env_success(
         self,
         mock_new_tb_config: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         mock_yaml_dump: Any,
         *unused_args: Any,
     ) -> None:
@@ -200,7 +221,6 @@ class LocalDriverTest(unittest.TestCase):
         self.assertEqual(ret, "yaml_str")
 
         mock_ffx_target_list.assert_called()
-        mock_ffx_target_ssh_address.assert_called()
 
     @parameterized.expand(
         [
@@ -208,18 +228,21 @@ class LocalDriverTest(unittest.TestCase):
                 {
                     "label": "not_passed",
                     "target_address_type": None,
+                    "want": {"device_ip_port": "[::1]:8022"},
                 },
             ),
             (
                 {
                     "label": "valid_value_as_ip_address",
                     "target_address_type": "ip",
+                    "want": {"device_ip_port": "[::1]:8022"},
                 },
             ),
             (
                 {
                     "label": "valid_value_as_usb_address",
                     "target_address_type": "usb",
+                    "want": {"device_usb": "usb:cid:42"},
                 },
             ),
         ],
@@ -228,38 +251,18 @@ class LocalDriverTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
     @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
-    @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_usb_address",
-        autospec=True,
-        return_value=api_ffx.TargetUsbAddress(target_id=42),
-    )
-    @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=["dut_1"], default_nodes=[]
+        return_value=_target_list(
+            _target("dut_1", serial="1234", usb_address=_USB_ADDRESS)
         ),
-    )
-    @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_serial",
-        autospec=True,
-        return_value="1234",
     )
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_target_address_type_arg_success(
         self,
         parameterized_dict: dict[str, Any],
         mock_new_tb_config: Any,
-        mock_get_target_serial: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_usb_address: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for target_address_type argument's success case"""
@@ -272,23 +275,79 @@ class LocalDriverTest(unittest.TestCase):
 
         mock_new_tb_config.assert_called_once()
         controllers = mock_new_tb_config.call_args.kwargs["mobly_controllers"]
-        self.assertEqual(1, len(controllers))
-        self.assertEqual([c["name"] for c in controllers], ["dut_1"])
+        self.assertEqual(
+            controllers,
+            [
+                {
+                    "type": "FuchsiaDevice",
+                    "name": "dut_1",
+                    "device_serial": "1234",
+                    **parameterized_dict["want"],
+                }
+            ],
+        )
         self.assertEqual(ret, "yaml_str")
+        # Serial and addresses come from the single `ffx target list` call.
+        mock_ffx_target_list.assert_called_once()
 
-        mock_ffx_target_list.assert_called()
-        mock_get_target_serial.assert_called_once()
+    @patch("builtins.print")
+    @patch("yaml.dump", return_value="yaml_str")
+    @patch(
+        "mobly_driver.api.api_ffx.FfxClient.target_list",
+        autospec=True,
+        return_value=_target_list(
+            _target("dut_1", ssh_address=None, usb_address=_USB_ADDRESS)
+        ),
+    )
+    @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
+    def test_target_without_ip_falls_back_to_usb(
+        self,
+        mock_new_tb_config: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test case for a USB-only target when no address type is given"""
+        driver = local.LocalDriver(
+            honeydew_config=_HONEYDEW_CONFIG,
+            output_path="output/path",
+        )
+        driver.generate_test_config()
 
-        if parameterized_dict["target_address_type"] == "usb":
-            mock_ffx_target_usb_address.assert_called_once()
-            self.assertEqual(controllers[0]["device_usb"], "usb:cid:42")
-            mock_ffx_target_ssh_address.assert_not_called()
-            self.assertNotIn("device_ip_port", controllers[0])
-        else:
-            mock_ffx_target_ssh_address.assert_called_once()
-            self.assertEqual(controllers[0]["device_ip_port"], "[::1]:8022")
-            mock_ffx_target_usb_address.assert_not_called()
-            self.assertNotIn("device_usb", controllers[0])
+        controllers = mock_new_tb_config.call_args.kwargs["mobly_controllers"]
+        self.assertEqual(controllers[0]["device_usb"], "usb:cid:42")
+        self.assertNotIn("device_ip_port", controllers[0])
+        self.assertNotIn("device_serial", controllers[0])
+
+    @parameterized.expand(
+        [
+            ("ip_type_without_ip", "ip", None, _USB_ADDRESS),
+            ("usb_type_without_usb", "usb", _SSH_ADDRESS, None),
+            ("no_type_without_any_address", None, None, None),
+        ]
+    )
+    @patch("builtins.print")
+    @patch("mobly_driver.api.api_ffx.FfxClient.target_list", autospec=True)
+    def test_target_without_wanted_address_raises_exception(
+        self,
+        unused_name: str,
+        target_address_type: str | None,
+        ssh_address: api_ffx.TargetSshAddress | None,
+        usb_address: api_ffx.TargetUsbAddress | None,
+        mock_ffx_target_list: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test case for a target lacking the requested address type"""
+        mock_ffx_target_list.return_value = _target_list(
+            _target("dut_1", ssh_address=ssh_address, usb_address=usb_address)
+        )
+        driver = local.LocalDriver(
+            honeydew_config=_HONEYDEW_CONFIG,
+            output_path="output/path",
+            target_address_type=target_address_type,
+        )
+        with self.assertRaisesRegex(
+            common.DriverException, "dut_1 has no .* address"
+        ):
+            driver.generate_test_config()
 
     def test_target_address_type_arg_exception(
         self,
@@ -303,36 +362,25 @@ class LocalDriverTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            (
-                "default_nodes exist, prefer all_nodes",
-                ["dut_1"],
-            ),
-            ("default_nodes empty, prefer all_nodes", []),
+            ("default target set, test all targets", True),
+            ("no default target, test all targets", False),
         ]
     )
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
-    @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
     @patch("mobly_driver.api.api_ffx.FfxClient.target_list", autospec=True)
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_multi_device_config_generation(
         self,
         unused_name: str,
-        default_nodes: list[str],
+        first_is_default: bool,
         mock_new_tb_config: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for multi-device config generation."""
-        mock_ffx_target_list.return_value = api_ffx.TargetListResult(
-            all_nodes=["dut_1", "dut_2"], default_nodes=default_nodes
+        mock_ffx_target_list.return_value = _target_list(
+            _target("dut_1", is_default=first_is_default), _target("dut_2")
         )
 
         driver = local.LocalDriver(
@@ -348,38 +396,29 @@ class LocalDriverTest(unittest.TestCase):
         self.assertEqual(ret, "yaml_str")
 
         mock_ffx_target_list.assert_called()
-        mock_ffx_target_ssh_address.assert_called()
 
     @parameterized.expand(
         [
-            ("default_nodes exist, prefer default_nodes", ["dut_1"], ["dut_1"]),
-            ("default_nodes empty, prefer all_nodes", [], ["dut_1", "dut_2"]),
+            ("default target set, test default target", True, ["dut_1"]),
+            ("no default target, test all targets", False, ["dut_1", "dut_2"]),
         ]
     )
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
-    @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
     @patch("mobly_driver.api.api_ffx.FfxClient.target_list", autospec=True)
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_single_device_config_generation(
         self,
         unused_name: str,
-        default_nodes: list[str],
+        first_is_default: bool,
         want_nodes: list[str],
         mock_new_tb_config: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for single-device config generation."""
-        mock_ffx_target_list.return_value = api_ffx.TargetListResult(
-            all_nodes=["dut_1", "dut_2"], default_nodes=default_nodes
+        mock_ffx_target_list.return_value = _target_list(
+            _target("dut_1", is_default=first_is_default), _target("dut_2")
         )
 
         driver = local.LocalDriver(
@@ -395,16 +434,12 @@ class LocalDriverTest(unittest.TestCase):
         self.assertEqual(ret, "yaml_str")
 
         mock_ffx_target_list.assert_called()
-        mock_ffx_target_ssh_address.assert_called()
 
     @patch("builtins.print")
     @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=[],
-            default_nodes=[],
-        ),
+        return_value=_target_list(),
     )
     def test_config_generation_no_devices_raises_exception(
         self, mock_check_output: Any, *unused_args: Any
@@ -462,25 +497,15 @@ class LocalDriverTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
     @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
-    @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=["dut_1"], default_nodes=[]
-        ),
+        return_value=_target_list(_target("dut_1")),
     )
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_generate_test_config_with_ap_ip_success(
         self,
         mock_new_tb_config: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for successful config generation with AP IP"""
@@ -512,25 +537,15 @@ class LocalDriverTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
     @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
-    @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=["dut_1"], default_nodes=[]
-        ),
+        return_value=_target_list(_target("dut_1")),
     )
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_generate_test_config_with_ap_full_success(
         self,
         mock_new_tb_config: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for successful config generation with full AP args"""
@@ -559,25 +574,15 @@ class LocalDriverTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")
     @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
-    @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=["dut_1"], default_nodes=[]
-        ),
+        return_value=_target_list(_target("dut_1")),
     )
     @patch("mobly_driver.api.api_mobly.new_testbed_config", autospec=True)
     def test_generate_test_config_with_ssh_key_success(
         self,
         mock_new_tb_config: Any,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for successful config generation with Fuchsia ssh_key"""
@@ -597,23 +602,13 @@ class LocalDriverTest(unittest.TestCase):
 
     @patch("builtins.print")
     @patch(
-        "mobly_driver.api.api_ffx.FfxClient.get_target_ssh_address",
-        autospec=True,
-        return_value=api_ffx.TargetSshAddress(
-            ip=ipaddress.ip_address("::1"), port=8022
-        ),
-    )
-    @patch(
         "mobly_driver.api.api_ffx.FfxClient.target_list",
         autospec=True,
-        return_value=api_ffx.TargetListResult(
-            all_nodes=["dut_1"], default_nodes=[]
-        ),
+        return_value=_target_list(_target("dut_1")),
     )
     def test_generate_test_config_with_ap_ip_no_key_raises_exception(
         self,
         mock_ffx_target_list: Any,
-        mock_ffx_target_ssh_address: Any,
         *unused_args: Any,
     ) -> None:
         """Test case for exception when AP key is missing"""

@@ -20,6 +20,13 @@ pub type AliasedRightsHandle = fidl::Vmo;
 pub type AliasedSubtypeHandle = fidl::Vmo;
 
 #[derive(Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CounterHandle {
+    pub counter_handle: fidl::Counter,
+}
+
+impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect> for CounterHandle {}
+
+#[derive(Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Handles {
     pub plain_handle: fidl::NullableHandle,
     pub bti_handle: fidl::Bti,
@@ -51,6 +58,8 @@ pub struct Handles {
     pub vmar_handle: fidl::Vmar,
     pub vmo_handle: fidl::Vmo,
     pub rights_handle: fidl::Vmo,
+    pub rights_basic_handle: fidl::Socket,
+    pub optional_rights_handle: Option<fidl::Vmo>,
     pub aliased_plain_handle_field: fidl::NullableHandle,
     pub aliased_subtype_handle_field: fidl::Vmo,
     pub aliased_rights_handle_field: fidl::Vmo,
@@ -369,6 +378,108 @@ impl SomeProtocolControlHandle {}
 mod internal {
     use super::*;
 
+    impl fidl::encoding::ResourceTypeMarker for CounterHandle {
+        type Borrowed<'a> = &'a mut Self;
+        fn take_or_borrow<'a>(
+            value: &'a mut <Self as fidl::encoding::TypeMarker>::Owned,
+        ) -> Self::Borrowed<'a> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for CounterHandle {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            4
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            4
+        }
+    }
+
+    unsafe impl fidl::encoding::Encode<CounterHandle, fidl::encoding::DefaultFuchsiaResourceDialect>
+        for &mut CounterHandle
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<CounterHandle>(offset);
+            // Delegate to tuple encoding.
+            fidl::encoding::Encode::<CounterHandle, fidl::encoding::DefaultFuchsiaResourceDialect>::encode(
+                (
+                    <fidl::encoding::HandleType<fidl::Counter, { fidl::ObjectType::COUNTER.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.counter_handle),
+                ),
+                encoder, offset, _depth
+            )
+        }
+    }
+    unsafe impl<
+        T0: fidl::encoding::Encode<
+                fidl::encoding::HandleType<
+                    fidl::Counter,
+                    { fidl::ObjectType::COUNTER.into_raw() },
+                    2147483648,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+    > fidl::encoding::Encode<CounterHandle, fidl::encoding::DefaultFuchsiaResourceDialect>
+        for (T0,)
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<CounterHandle>(offset);
+            // Zero out padding regions. There's no need to apply masks
+            // because the unmasked parts will be overwritten by fields.
+            // Write the fields.
+            self.0.encode(encoder, offset + 0, depth)?;
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::Decode<Self, fidl::encoding::DefaultFuchsiaResourceDialect> for CounterHandle {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self {
+                counter_handle: fidl::new_empty!(fidl::encoding::HandleType<fidl::Counter, { fidl::ObjectType::COUNTER.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect),
+            }
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            // Verify that padding bytes are zero.
+            fidl::decode!(fidl::encoding::HandleType<fidl::Counter, { fidl::ObjectType::COUNTER.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.counter_handle, decoder, offset + 0, _depth)?;
+            Ok(())
+        }
+    }
+
     impl fidl::encoding::ResourceTypeMarker for Handles {
         type Borrowed<'a> = &'a mut Self;
         fn take_or_borrow<'a>(
@@ -388,7 +499,7 @@ mod internal {
 
         #[inline(always)]
         fn inline_size(_context: fidl::encoding::Context) -> usize {
-            140
+            148
         }
     }
 
@@ -439,6 +550,8 @@ mod internal {
                     <fidl::encoding::HandleType<fidl::Vmar, { fidl::ObjectType::VMAR.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.vmar_handle),
                     <fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.vmo_handle),
                     <fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 5> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.rights_handle),
+                    <fidl::encoding::HandleType<fidl::Socket, { fidl::ObjectType::SOCKET.into_raw() }, 49167> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.rights_basic_handle),
+                    <fidl::encoding::Optional<fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 32>> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.optional_rights_handle),
                     <fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.aliased_plain_handle_field),
                     <fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.aliased_subtype_handle_field),
                     <fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 1> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.aliased_rights_handle_field),
@@ -688,13 +801,27 @@ mod internal {
             >,
         T30: fidl::encoding::Encode<
                 fidl::encoding::HandleType<
+                    fidl::Socket,
+                    { fidl::ObjectType::SOCKET.into_raw() },
+                    49167,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+        T31: fidl::encoding::Encode<
+                fidl::encoding::Optional<
+                    fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 32>,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+        T32: fidl::encoding::Encode<
+                fidl::encoding::HandleType<
                     fidl::NullableHandle,
                     { fidl::ObjectType::NONE.into_raw() },
                     2147483648,
                 >,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >,
-        T31: fidl::encoding::Encode<
+        T33: fidl::encoding::Encode<
                 fidl::encoding::HandleType<
                     fidl::Vmo,
                     { fidl::ObjectType::VMO.into_raw() },
@@ -702,15 +829,15 @@ mod internal {
                 >,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >,
-        T32: fidl::encoding::Encode<
+        T34: fidl::encoding::Encode<
                 fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 1>,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >,
-        T33: fidl::encoding::Encode<
+        T35: fidl::encoding::Encode<
                 fidl::encoding::Endpoint<fidl::endpoints::ClientEnd<SomeProtocolMarker>>,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >,
-        T34: fidl::encoding::Encode<
+        T36: fidl::encoding::Encode<
                 fidl::encoding::Endpoint<fidl::endpoints::ServerEnd<SomeProtocolMarker>>,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >,
@@ -751,6 +878,8 @@ mod internal {
             T32,
             T33,
             T34,
+            T35,
+            T36,
         )
     {
         #[inline]
@@ -802,6 +931,8 @@ mod internal {
             self.32.encode(encoder, offset + 128, depth)?;
             self.33.encode(encoder, offset + 132, depth)?;
             self.34.encode(encoder, offset + 136, depth)?;
+            self.35.encode(encoder, offset + 140, depth)?;
+            self.36.encode(encoder, offset + 144, depth)?;
             Ok(())
         }
     }
@@ -840,6 +971,17 @@ mod internal {
                 vmar_handle: fidl::new_empty!(fidl::encoding::HandleType<fidl::Vmar, { fidl::ObjectType::VMAR.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect),
                 vmo_handle: fidl::new_empty!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect),
                 rights_handle: fidl::new_empty!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 5>, fidl::encoding::DefaultFuchsiaResourceDialect),
+                rights_basic_handle: fidl::new_empty!(fidl::encoding::HandleType<fidl::Socket, { fidl::ObjectType::SOCKET.into_raw() }, 49167>, fidl::encoding::DefaultFuchsiaResourceDialect),
+                optional_rights_handle: fidl::new_empty!(
+                    fidl::encoding::Optional<
+                        fidl::encoding::HandleType<
+                            fidl::Vmo,
+                            { fidl::ObjectType::VMO.into_raw() },
+                            32,
+                        >,
+                    >,
+                    fidl::encoding::DefaultFuchsiaResourceDialect
+                ),
                 aliased_plain_handle_field: fidl::new_empty!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect),
                 aliased_subtype_handle_field: fidl::new_empty!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect),
                 aliased_rights_handle_field: fidl::new_empty!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 1>, fidl::encoding::DefaultFuchsiaResourceDialect),
@@ -896,15 +1038,26 @@ mod internal {
             fidl::decode!(fidl::encoding::HandleType<fidl::Vmar, { fidl::ObjectType::VMAR.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.vmar_handle, decoder, offset + 108, _depth)?;
             fidl::decode!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.vmo_handle, decoder, offset + 112, _depth)?;
             fidl::decode!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 5>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.rights_handle, decoder, offset + 116, _depth)?;
-            fidl::decode!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.aliased_plain_handle_field, decoder, offset + 120, _depth)?;
-            fidl::decode!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.aliased_subtype_handle_field, decoder, offset + 124, _depth)?;
-            fidl::decode!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 1>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.aliased_rights_handle_field, decoder, offset + 128, _depth)?;
+            fidl::decode!(fidl::encoding::HandleType<fidl::Socket, { fidl::ObjectType::SOCKET.into_raw() }, 49167>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.rights_basic_handle, decoder, offset + 120, _depth)?;
+            fidl::decode!(
+                fidl::encoding::Optional<
+                    fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 32>,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                &mut self.optional_rights_handle,
+                decoder,
+                offset + 124,
+                _depth
+            )?;
+            fidl::decode!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.aliased_plain_handle_field, decoder, offset + 128, _depth)?;
+            fidl::decode!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.aliased_subtype_handle_field, decoder, offset + 132, _depth)?;
+            fidl::decode!(fidl::encoding::HandleType<fidl::Vmo, { fidl::ObjectType::VMO.into_raw() }, 1>, fidl::encoding::DefaultFuchsiaResourceDialect, &mut self.aliased_rights_handle_field, decoder, offset + 136, _depth)?;
             fidl::decode!(
                 fidl::encoding::Endpoint<fidl::endpoints::ClientEnd<SomeProtocolMarker>>,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
                 &mut self.some_protocol,
                 decoder,
-                offset + 132,
+                offset + 140,
                 _depth
             )?;
             fidl::decode!(
@@ -912,7 +1065,7 @@ mod internal {
                 fidl::encoding::DefaultFuchsiaResourceDialect,
                 &mut self.request_some_protocol,
                 decoder,
-                offset + 136,
+                offset + 144,
                 _depth
             )?;
             Ok(())

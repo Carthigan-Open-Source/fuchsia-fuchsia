@@ -17,6 +17,7 @@ fx_cc_library(
     public_configs = [":includes"],
     visibility = [
         "//sdk/lib/devicetree:__subpackages__",
+        "//src/firmware/phys:__subpackages__",
         "//zircon/kernel/phys:__subpackages__",
     ],
     deps = ["//sdk/lib/devicetree"],

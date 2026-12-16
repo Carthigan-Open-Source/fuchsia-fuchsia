@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::fs::tmpfs::TmpFs;
-use crate::mm::memory::MemoryObject;
+use crate::mm::memory::{MemoryObject, ShmemRegistry};
 use crate::mm::{MlockShadowProcess, PAGE_SIZE, ProtectionFlags, VMEX_RESOURCE};
 use crate::security;
 use crate::signals::{SignalInfo, send_standard_signal};
@@ -57,10 +57,10 @@ pub struct MemoryRegularNode {
 
 impl MemoryRegularNode {
     /// Create a new writable file node based on a blank VMO.
-    pub fn new() -> Result<Self, Errno> {
+    pub fn new(kernel: &Kernel) -> Result<Self, Errno> {
         let vmo =
             zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, 0).map_err(|_| errno!(ENOMEM))?;
-        Ok(Self::from_vmo(vmo, None))
+        Ok(Self::from_vmo(kernel, vmo, None))
     }
 
     /// Create a new writable file node whose backing VMO is pinned in the kernel's
@@ -77,12 +77,16 @@ impl MemoryRegularNode {
         // 0-length resizable VMO without eagerly committing a page, a single 1-page mapping at
         // node creation suffices without resizing the shadow mapping as the file grows.
         let pin = shadow_process.pin_pages(&vmo, 0, *PAGE_SIZE as usize)?;
-        Ok(Self::from_vmo(vmo, Some(pin)))
+        Ok(Self::from_vmo(kernel, vmo, Some(pin)))
     }
 
-    fn from_vmo(vmo: zx::Vmo, pin: Option<Arc<PinnedMapping>>) -> Self {
-        let mut node =
-            Self::from_memory(Arc::new(MemoryObject::from(vmo).with_zx_name(b"starnix:vfs")));
+    fn from_vmo(kernel: &Kernel, vmo: zx::Vmo, pin: Option<Arc<PinnedMapping>>) -> Self {
+        // tmpfs and memfd contents are shared memory in Linux's accounting.
+        let memory = kernel
+            .expando
+            .get::<ShmemRegistry>()
+            .register_memory(MemoryObject::from(vmo).with_zx_name(b"starnix:vfs"));
+        let mut node = Self::from_memory(Arc::new(memory));
         node._pin = pin;
         node
     }
@@ -2138,7 +2142,7 @@ mod test {
             assert!(!fs.supports_posix_acl());
 
             let node = fs.create_node_and_allocate_node_id(
-                MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                MemoryRegularNode::new(current_task.kernel()).expect("MemoryRegularNode::new"),
                 FsNodeInfo::new(mode!(IFREG, 0o644), current_task.current_fscred()),
             );
             let mount = MountInfo::detached();

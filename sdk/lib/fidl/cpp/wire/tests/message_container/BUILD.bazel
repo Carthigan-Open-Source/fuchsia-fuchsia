@@ -52,10 +52,13 @@ fx_cc_test_binary(
     deps = [
         ":fidl.cpp.wire.empty.test_cpp",
         ":fidl.cpp.wire.linearized.test_cpp",
+        "//sdk/lib/fdio",
         "//sdk/lib/fidl/cpp/wire/tests:types_test_utils",
+        "//sdk/lib/fit",
         "//sdk/testing/fidl:fidl_test_cpp",
         "//sdk/testing/fidl/types_tests:test.types_cpp",
         "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",
     ],
 )

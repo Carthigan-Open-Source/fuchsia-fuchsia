@@ -44,7 +44,15 @@ class StructWithNullableStruct;
 
 class StructWithNullableUnion;
 
+class StructWithNullableBoundedString;
+
+class StructWithNullableBoundedVector;
+
+class RecursiveNode;
+
 class SimpleUnion;
+
+class RecursiveUnion;
 
 class StructWithNullableString {
  private:
@@ -591,6 +599,247 @@ class StructWithNullableUnion {
   static constexpr auto kPadding = std::make_tuple();
 };
 
+class StructWithNullableBoundedString {
+ private:
+  struct Storage_;
+
+ public:
+  StructWithNullableBoundedString(Storage_ storage) noexcept;
+  StructWithNullableBoundedString(::std::optional<::std::string> bounded, ::std::optional<::std::string> max_bounded) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |StructWithNullableBoundedString| only if all of its members are default constructible.
+  StructWithNullableBoundedString() = default;
+#pragma clang diagnostic pop
+
+  StructWithNullableBoundedString(StructWithNullableBoundedString&&) noexcept = default;
+  StructWithNullableBoundedString& operator=(StructWithNullableBoundedString&&) noexcept = default;
+  StructWithNullableBoundedString(const StructWithNullableBoundedString& other) noexcept;
+  StructWithNullableBoundedString& operator=(const StructWithNullableBoundedString& other) noexcept;
+
+  bool operator==(const StructWithNullableBoundedString& other) const noexcept;
+  bool operator!=(const StructWithNullableBoundedString& other) const noexcept;
+
+  const ::std::optional<::std::string>&
+  bounded() const;
+
+  ::std::optional<::std::string>& bounded();
+
+  // Setter for bounded.
+  //
+
+  StructWithNullableBoundedString& bounded(::std::optional<::std::string> value);
+
+  const ::std::optional<::std::string>&
+  max_bounded() const;
+
+  ::std::optional<::std::string>& max_bounded();
+
+  // Setter for max_bounded.
+  //
+
+  StructWithNullableBoundedString& max_bounded(::std::optional<::std::string> value);
+
+  StructWithNullableBoundedString(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::std::optional<::std::string> bounded;
+    ::std::optional<::std::string> max_bounded;
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_nullable::StructWithNullableBoundedString, 32>;
+  friend struct ::fidl::internal::MemberVisitor<::test_nullable::StructWithNullableBoundedString>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::string>, fidl::internal::NaturalCodingConstraintString<16>>{
+                                                       &Storage_::bounded, 0},
+                                                   ::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::string>, fidl::internal::NaturalCodingConstraintString<>>{&Storage_::max_bounded, 16});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class StructWithNullableBoundedVector {
+ private:
+  struct Storage_;
+
+ public:
+  StructWithNullableBoundedVector(Storage_ storage) noexcept;
+  StructWithNullableBoundedVector(::std::optional<::std::vector<int32_t>> bounded, ::std::optional<::std::vector<int32_t>> max_bounded) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |StructWithNullableBoundedVector| only if all of its members are default constructible.
+  StructWithNullableBoundedVector() = default;
+#pragma clang diagnostic pop
+
+  StructWithNullableBoundedVector(StructWithNullableBoundedVector&&) noexcept = default;
+  StructWithNullableBoundedVector& operator=(StructWithNullableBoundedVector&&) noexcept = default;
+  StructWithNullableBoundedVector(const StructWithNullableBoundedVector& other) noexcept;
+  StructWithNullableBoundedVector& operator=(const StructWithNullableBoundedVector& other) noexcept;
+
+  bool operator==(const StructWithNullableBoundedVector& other) const noexcept;
+  bool operator!=(const StructWithNullableBoundedVector& other) const noexcept;
+
+  const ::std::optional<::std::vector<int32_t>>&
+  bounded() const;
+
+  ::std::optional<::std::vector<int32_t>>& bounded();
+
+  // Setter for bounded.
+  //
+
+  StructWithNullableBoundedVector& bounded(::std::optional<::std::vector<int32_t>> value);
+
+  const ::std::optional<::std::vector<int32_t>>&
+  max_bounded() const;
+
+  ::std::optional<::std::vector<int32_t>>& max_bounded();
+
+  // Setter for max_bounded.
+  //
+
+  StructWithNullableBoundedVector& max_bounded(::std::optional<::std::vector<int32_t>> value);
+
+  StructWithNullableBoundedVector(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::std::optional<::std::vector<int32_t>> bounded;
+    ::std::optional<::std::vector<int32_t>> max_bounded;
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_nullable::StructWithNullableBoundedVector, 32>;
+  friend struct ::fidl::internal::MemberVisitor<::test_nullable::StructWithNullableBoundedVector>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::vector<int32_t>>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty, 16>>{
+                                                       &Storage_::bounded, 0},
+                                                   ::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::vector<int32_t>>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty>>{&Storage_::max_bounded, 16});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class RecursiveNode {
+ private:
+  struct Storage_;
+
+ public:
+  RecursiveNode(Storage_ storage) noexcept;
+  RecursiveNode(int32_t value, ::fidl::Box<::test_nullable::RecursiveNode> next) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |RecursiveNode| only if all of its members are default constructible.
+  RecursiveNode() = default;
+#pragma clang diagnostic pop
+
+  RecursiveNode(RecursiveNode&&) noexcept = default;
+  RecursiveNode& operator=(RecursiveNode&&) noexcept = default;
+  RecursiveNode(const RecursiveNode& other) noexcept;
+  RecursiveNode& operator=(const RecursiveNode& other) noexcept;
+
+  bool operator==(const RecursiveNode& other) const noexcept;
+  bool operator!=(const RecursiveNode& other) const noexcept;
+
+  int32_t
+  value() const;
+
+  int32_t& value();
+
+  // Setter for value.
+  //
+
+  RecursiveNode& value(int32_t value);
+
+  const ::fidl::Box<::test_nullable::RecursiveNode>&
+  next() const;
+
+  ::fidl::Box<::test_nullable::RecursiveNode>& next();
+
+  // Setter for next.
+  //
+
+  RecursiveNode& next(::fidl::Box<::test_nullable::RecursiveNode> value);
+
+  RecursiveNode(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    int32_t value = {};
+    ::fidl::Box<::test_nullable::RecursiveNode> next;
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_nullable::RecursiveNode, 16>;
+  friend struct ::fidl::internal::MemberVisitor<::test_nullable::RecursiveNode>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, int32_t, fidl::internal::NaturalCodingConstraintEmpty>{
+                                                       &Storage_::value, 0},
+                                                   ::fidl::internal::NaturalStructMember<Storage_, ::fidl::Box<::test_nullable::RecursiveNode>, fidl::internal::NaturalCodingConstraintEmpty>{&Storage_::next, 8});
+  static constexpr auto kPadding = std::make_tuple(::fidl::internal::NaturalStructPadding<uint64_t>{
+      .offset = 0,
+      .mask = 0xffffffff00000000,
+  });
+};
+
+class RecursiveUnion {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, int32_t, ::std::vector<::fidl::Box<::test_nullable::RecursiveUnion>>>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kValue = 1,     // 0x1
+    kChildren = 2,  // 0x2
+    _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  RecursiveUnion(RecursiveUnion&& other) noexcept;
+  RecursiveUnion& operator=(RecursiveUnion&& other) noexcept;
+  RecursiveUnion(const RecursiveUnion& other) noexcept;
+  RecursiveUnion& operator=(const RecursiveUnion& other) noexcept;
+  bool operator==(const RecursiveUnion& other) const noexcept;
+  bool operator!=(const RecursiveUnion& other) const noexcept;
+  bool IsUnknown() const;
+
+  ::test_nullable::RecursiveUnion::Tag Which() const;
+  static RecursiveUnion WithValue(int32_t val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> value() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> value();
+
+  // Sets the union to hold the value member.
+  //
+
+  RecursiveUnion& value(int32_t value);
+  static RecursiveUnion WithChildren(::std::vector<::fidl::Box<::test_nullable::RecursiveUnion>> val);
+  const ::fidl::internal::UnionMemberView<2, Storage_> children() const;
+  ::fidl::internal::UnionMemberView<2, Storage_> children();
+
+  // Sets the union to hold the children member.
+  //
+
+  RecursiveUnion& children(::std::vector<::fidl::Box<::test_nullable::RecursiveUnion>> value);
+
+  RecursiveUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_nullable::RecursiveUnion>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty>>());
+
+  explicit RecursiveUnion(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_nullable::RecursiveUnion::Tag tag);
+  static std::optional<::test_nullable::RecursiveUnion::Tag> IndexToTag(size_t index);
+};
+
 }  // namespace test_nullable
 namespace fidl {
 
@@ -791,6 +1040,60 @@ struct IsStruct<::test_nullable::StructWithNullableUnion> : public std::true_typ
 template <>
 struct internal::NaturalCodingTraits<::test_nullable::StructWithNullableUnion, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalStructCodingTraits<::test_nullable::StructWithNullableUnion, 16> {};
+template <>
+struct IsFidlType<::test_nullable::StructWithNullableBoundedString> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_nullable::StructWithNullableBoundedString> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 32;
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsStruct<::test_nullable::StructWithNullableBoundedString> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_nullable::StructWithNullableBoundedString, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_nullable::StructWithNullableBoundedString, 32> {};
+template <>
+struct IsFidlType<::test_nullable::StructWithNullableBoundedVector> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_nullable::StructWithNullableBoundedVector> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 32;
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsStruct<::test_nullable::StructWithNullableBoundedVector> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_nullable::StructWithNullableBoundedVector, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_nullable::StructWithNullableBoundedVector, 32> {};
+template <>
+struct IsFidlType<::test_nullable::RecursiveNode> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_nullable::RecursiveNode> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 4294967295;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsStruct<::test_nullable::RecursiveNode> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_nullable::RecursiveNode, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_nullable::RecursiveNode, 16> {};
 
 template <>
 struct IsFidlType<::test_nullable::SimpleUnion> : public std::true_type {};
@@ -810,6 +1113,24 @@ struct IsUnion<::test_nullable::SimpleUnion> : public std::true_type {};
 template <>
 struct internal::NaturalCodingTraits<::test_nullable::SimpleUnion, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalUnionCodingTraits<::test_nullable::SimpleUnion> {};
+template <>
+struct IsFidlType<::test_nullable::RecursiveUnion> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_nullable::RecursiveUnion> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 4294967295;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_nullable::RecursiveUnion> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_nullable::RecursiveUnion, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_nullable::RecursiveUnion> {};
 
 #pragma clang diagnostic pop
 

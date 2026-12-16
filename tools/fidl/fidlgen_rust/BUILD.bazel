@@ -45,13 +45,9 @@ filegroup(
             ]
         ],
         "//conditions:default": [
-            target
+            "%s_rust_common" % info["target"]
             for info in fidl_testdata_info
             if "fidlgen_rust" not in info["host_build_denylist"]
-            for target in [
-                "%s_rust" % info["target"],
-                "%s_rust_common" % info["target"],
-            ]
         ],
     }),
     visibility = [

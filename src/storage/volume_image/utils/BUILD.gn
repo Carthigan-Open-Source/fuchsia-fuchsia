@@ -226,7 +226,7 @@ source_set("block-utils") {
     "//src/storage/volume_image/ftl:*",
     "//src/storage/volume_image/fvm:*",
   ]
-  public_deps = [ "//zircon/system/ulib/fbl" ]
+  public_deps = [ "//zircon/third_party/ulib/safemath" ]
 }
 
 source_set("block-utils-test") {

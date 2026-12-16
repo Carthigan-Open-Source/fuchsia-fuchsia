@@ -8,15 +8,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+sapphire-async = { path = "../sapphire-async" }
 sapphire-collections = { path = "../sapphire-collections" }
+thiserror = { version = "2.0.18", default-features = false }
 
 [features]
 default = []
 alloc = []
 std = [
   "alloc",
+  "sapphire-async/std",
   "sapphire-collections/std",
 ]
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+sapphire-async = { path = "../sapphire-async", features = ["testing"] }
+sapphire-sync = { path = "../sapphire-sync", features = ["std"] }

@@ -2,27 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/test.gni")
+import("//build/testing/host_test.gni")
+
+if (is_host) {
+  host_test("fuzz_input_unittests_host_test") {
+    binary_path = "$root_out_dir/fuzz_input_unittests"
+    target = get_label_info(":fuzz_input_unittests", "label_with_toolchain")
+    deps = [ ":fuzz_input_unittests" ]
+  }
+}
 
 group("tests") {
   testonly = true
   deps = [
-    ":fuzz_input_unittests(${host_toolchain})",
+    ":fuzz_input_unittests_host_test(${host_toolchain})",
     ":fuzzing_traits_tests",
   ]
 }
-
-# LINT.IfChange(fuzz_input_unittests)
-test("fuzz_input_unittests") {
-  sources = [ "fuzz_input_unittest.cc" ]
-
-  deps = [
-    ":cpp",
-    "//src/lib/fxl/test:gtest_main",
-  ]
-}
-
-# LINT.ThenChange(BUILD.bazel:fuzz_input_unittests)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -82,4 +78,14 @@ fuchsia_unittest_package("fuzzing_traits_tests") {
   package_name = "fuzzing_traits_tests-gn"
   component_name = "fuzzing_traits_tests"
   deps = [ ":fuzzing_traits_unittests" ]
+}
+
+cc_test_executable("fuzz_input_unittests") {
+  sources = [ "fuzz_input_unittest.cc" ]
+  deps = [
+    ":cpp",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+  testonly = true
+  emit_tool_path = false
 }

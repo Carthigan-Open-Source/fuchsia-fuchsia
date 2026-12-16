@@ -6,6 +6,7 @@
 // Clippy lints on the license comment above.
 #![allow(clippy::literal_string_with_formatting_args)]
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -16,10 +17,12 @@ use fidl_fuchsia_io::DirectoryProxy;
 use fidl_fuchsia_settings::{
     AccessibilityRequestStream, AudioRequestStream, DisplayRequestStream,
     DoNotDisturbRequestStream, FactoryResetRequestStream, InputRequestStream, IntlRequestStream,
-    KeyboardRequestStream, LightRequestStream, NightModeRequestStream, PrivacyRequestStream,
-    SetupRequestStream,
+    KeyboardRequestStream, LightRequestStream, LightWatcherRequestStream, NightModeRequestStream,
+    PrivacyRequestStream, SetupRequestStream,
 };
 use fidl_fuchsia_stash::StoreProxy;
+use fidl_fuchsia_update_verify as fupdate;
+use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
 #[cfg(test)]
 use fuchsia_component::server::ProtocolConnector;
@@ -55,7 +58,6 @@ use settings_setup::setup_controller::SetupController;
 use settings_storage::device_storage::DeviceStorage;
 use settings_storage::fidl_storage::FidlStorage;
 use settings_storage::storage_factory::{FidlStorageFactory, StorageFactory};
-use {fidl_fuchsia_update_verify as fupdate, fuchsia_async as fasync};
 
 pub use settings_display::display_configuration::DisplayConfiguration;
 pub use settings_input::input_device_configuration::InputConfiguration;
@@ -761,15 +763,21 @@ impl<T: StorageFactory<Storage = DeviceStorage> + 'static> EnvironmentBuilder<T>
             .await
             {
                 Ok(settings_light::SetupResult {
-                    mut light_fidl_handler,
+                    light_fidl_handler,
                     media_buttons_event_tx,
                     task,
                 }) => {
                     media_buttons_event_txs.push(media_buttons_event_tx);
                     tasks.push(task);
+                    let light_fidl_handler = Rc::new(RefCell::new(light_fidl_handler));
+                    let light_handler = Rc::clone(&light_fidl_handler);
                     let _ = service_dir.add_fidl_service(move |stream: LightRequestStream| {
-                        light_fidl_handler.handle_stream(stream)
+                        light_handler.borrow_mut().handle_stream(stream)
                     });
+                    let _ =
+                        service_dir.add_fidl_service(move |stream: LightWatcherRequestStream| {
+                            light_fidl_handler.borrow_mut().handle_watcher_stream(stream)
+                        });
                 }
                 Err(e) => {
                     log::error!("Failed to setup light api: {e:?}");
@@ -969,7 +977,7 @@ async fn run_agents(agent_result: AgentResult, service_context: Rc<ServiceContex
     }
 
     if let Some(media_buttons_agent) = agent_result.media_buttons_agent
-        && let Err(e) = media_buttons_agent.spawn(&service_context).await
+        && let Err(e) = media_buttons_agent.spawn(service_context).await
     {
         log::error!("Failed to spawn media buttons agent: {e:?}");
     }

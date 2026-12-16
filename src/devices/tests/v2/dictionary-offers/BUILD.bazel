@@ -1,0 +1,150 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.dictionaryoffers.test",
+    testonly = True,
+    srcs = ["dictionary_offers.test.fidl"],
+    deps = ["//sdk/fidl/fuchsia.driver.framework"],
+)
+
+dml_outputs(
+    name = "child-dml",
+    dml = "meta/child.dml",
+    driver_name = "child",
+)
+
+dml_outputs(
+    name = "root-dml",
+    disable_autobind = True,
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "root_bind",
+    bind_output = "dictionary_offers_root.bindbc",
+    disable_autobind = True,
+)
+
+cc_driver(
+    name = "root_driver",
+    testonly = True,
+    srcs = ["root_driver.cc"],
+    output_name = "dictionary_offers_root",
+    deps = [
+        ":fuchsia.dictionaryoffers.test_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/tests/v2/node_group:fuchsia.nodegroupbind.test_cpp",
+    ],
+)
+
+driver_component(
+    name = "root",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":root_bind",
+        ":root_driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "child_bind",
+    testonly = True,
+    bind_output = "dictionary_offers_child.bindbc",
+    dml = ":child-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+dml_outputs(
+    name = "composite-child-dml",
+    component_name = "composite_child",
+    dml = "meta/composite-child.dml",
+    driver_name = "composite-child",
+)
+
+driver_bind_bytecode(
+    name = "composite_child_bind",
+    testonly = True,
+    bind_output = "dictionary_offers_composite_child.bindbc",
+    dml = ":composite-child-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/tests/v2/node_group:fuchsia.nodegroupbind.test",
+    ],
+)
+
+cc_driver(
+    name = "child_driver",
+    testonly = True,
+    srcs = ["child_driver.cc"],
+    output_name = "dictionary_offers_child",
+    deps = [
+        ":fuchsia.dictionaryoffers.test_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "child",
+    testonly = True,
+    dml = ":child-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":child_bind",
+        ":child_driver",
+    ],
+)
+
+driver_component(
+    name = "composite_child",
+    testonly = True,
+    dml = ":composite-child-dml",
+    deps = [
+        ":child_driver",
+        ":composite_child_bind",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    testonly = True,
+    srcs = ["test.rs"],
+    crate_name = "dictionary_offers_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.dictionaryoffers.test_rust",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/devices/tests/v2/node_group:fuchsia.nodegroupbind.test_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)

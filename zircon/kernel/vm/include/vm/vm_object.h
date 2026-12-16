@@ -67,7 +67,6 @@ namespace internal {
 struct ChildListTag {};
 }  // namespace internal
 
-extern "C" void* cpp_vm_object_child_list_lock();
 extern "C" {
 using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
 zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
@@ -109,7 +108,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns a null-terminated name, or the empty string if set_name() has not
   // been called.
   void get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_EXCL(lock());
-  void get_name_locked(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_REQ(lock());
 
   // Returns a user ID associated with this VMO, or zero.
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
@@ -117,15 +115,6 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // Returns the maximum possible size of a VMO.
   static size_t max_size() { return MAX_SIZE; }
-
-  // Returns the number of lookup steps that might be done by operations on this VMO. This would
-  // typically be the depth of a parent chain and represent how many parents might need to be
-  // traversed to find a page.
-  // What this returns is imprecise and not well defined, and so is for debug / diagnostic usage
-  // only.
-  uint32_t DebugLookupDepth() const;
-
-  arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock());
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
@@ -137,14 +126,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns true if this VMO is mapped into any VmAspace whose is_user()
   // returns true.
   bool IsMappedByUser() const;
-
-  // Returns an estimate of the number of unique VmAspaces that this object
-  // is mapped into.
-  uint32_t share_count() const;
-
-  // Adds a child to this VMO and returns true if the dispatcher which matches
-  // user_id should be notified about the first child being added.
-  bool AddChildLocked(VmObject* child) TA_REQ(ChildListLock::Get());
 
   uint32_t num_children() const;
 
@@ -226,20 +207,11 @@ class VmObject : public fbl::ContainableBaseClasses<
   // every `RefPtr<VmObject>` release site.
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
-  friend void* ::cpp_vm_object_child_list_lock();
   friend class VmObjectPaged;
   // The Rust `VmObject` mirrors this layout (see vm_object_layout.h).
   friend struct VmObjectLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObject);
-
-  // Adds this VMO to the Rust-owned global VMO list (`AllVmosList`). Acquires
-  // `AllVmosList::lock` (ordered before `lock()`, `ChildListLock`, and `ChildObserverLock`) and
-  // must be called in blockable thread context without holding any of those locks.
-  void AddToGlobalList();
-
-  // Copies `src`'s name into this VMO while both object locks are held.
-  void CopyNameLocked(const VmObject* src) TA_REQ(lock()) TA_REQ(src->lock());
 
   // magic value
   // LINT.IfChange(VmObjectLayout)
@@ -256,14 +228,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   // list of every mapping
   MappingTree mapping_list_;
 
-  // list of every child. Usage of this lock happens on VmObject creation/deletion in situations
-  // where we are also either manipulating the heap and/or the AllVmosList lock. As such this lock
-  // does not end up receiving any contention, due to both being an infrequent operation and already
-  // effectively serialized by the aforementioned other global locks.
-  // This lock is expected to be acquired after the VMO lock.
-  DECLARE_SINGLETON_CRITICAL_MUTEX(ChildListLock);
-  fbl::TaggedDoublyLinkedList<VmObject*, internal::ChildListTag> children_list_
-      TA_GUARDED(ChildListLock::Get());
+  // List of every child. Guarded by the Rust-owned singleton `VmObject::ChildListLock`.
+  fbl::TaggedDoublyLinkedList<VmObject*, internal::ChildListTag> children_list_;
 
   // The user_id_ is semi-const in that it is set once, before the VMO becomes publicly visible, by
   // the dispatcher layer. While the dispatcher setting the ID and querying it is trivially
@@ -273,7 +239,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   RelaxedAtomic<uint64_t> user_id_ = 0;
 
   uint32_t mapping_list_len_ TA_GUARDED(lock()) = 0;
-  uint32_t children_list_len_ TA_GUARDED(ChildListLock::Get()) = 0;
+  // Guarded by the Rust-owned singleton `VmObject::ChildListLock`.
+  uint32_t children_list_len_ = 0;
 
   // The user-friendly VMO name (null-terminated, zero-padded). For debug purposes only. That
   // is, there is no mechanism to get access to a VMO via this name. Rust's VmObject mirrors this

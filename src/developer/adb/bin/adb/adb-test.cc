@@ -4,6 +4,7 @@
 
 #include "adb.h"
 
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
@@ -17,18 +18,23 @@
 #include <lib/zx/clock.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
 #include <gtest/gtest.h>
 
+#include "fake-endpoint-server.h"
 #include "src/developer/adb/bin/adb/state-controller.h"
 #include "src/developer/adb/third_party/adb/socket.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
@@ -41,61 +47,42 @@ class FakeAdbDriver {
  public:
   explicit FakeAdbDriver() : impl_(this), device_(this) {}
 
-  bool expectations_empty() {
-    fbl::AutoLock _(&impl_.lock_);
-    return device_.expect_start_ == 0 && impl_.expect_queue_tx_.empty() &&
-           impl_.expect_receive_.empty();
+  bool expectations_empty() const {
+    return device_.expect_start_.load() == 0 && impl_.bulk_in_.expectations_empty() &&
+           impl_.bulk_out_.expectations_empty();
   }
 
-  void WaitForExpectations(zx::duration timeout = zx::sec(5)) {
-    const zx::time deadline = zx::deadline_after(timeout);
-    while (true) {
-      expectations_changed_.Reset();
-      if (expectations_empty() || testing::Test::HasFailure()) {
-        return;
-      }
-      const zx::duration remaining = deadline - zx::clock::get_monotonic();
-      if (remaining <= zx::duration(0)) {
-        ADD_FAILURE() << "Timed out waiting for FakeAdbDriver expectations";
-        return;
-      }
-      const zx_status_t status = expectations_changed_.Wait(std::min(remaining, zx::msec(10)));
-      if (status != ZX_OK && status != ZX_ERR_TIMED_OUT) {
-        ADD_FAILURE() << "Unexpected Wait status: " << status;
-        return;
-      }
+  template <typename Pred>
+  void WaitUntil(Pred pred) {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    state_cv_.wait(lock, pred);
+  }
+
+  void WaitForExpectations() {
+    WaitUntil([this]() { return expectations_empty(); });
+  }
+
+  void NotifyStateChanged() {
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
     }
+    state_cv_.notify_all();
   }
 
   // Helper functions to test ADB Protocol
-  void ExpectStart() { device_.expect_start_++; }
+  void ExpectStart() {
+    device_.expect_start_++;
+    NotifyStateChanged();
+  }
 
   void ExpectQueueTx(uint32_t options, std::vector<uint8_t> buffer) {
-    fbl::AutoLock _(&impl_.lock_);
-    impl_.expect_queue_tx_.push(std::move(buffer));
+    impl_.bulk_in_.ExpectTx(std::move(buffer));
   }
   void ExpectQueueTx(uint32_t options, apacket packet) {
     ExpectQueueTx(options, std::vector<uint8_t>(reinterpret_cast<uint8_t*>(&packet),
                                                 reinterpret_cast<uint8_t*>(&packet) +
                                                     sizeof(packet.msg) + packet.payload.size()));
   }
-  void ExpectDelayedAckOkay(uint32_t local_id, uint32_t remote_id, uint32_t ack_bytes) {
-    ExpectQueueTx(0, {
-                         .msg = {
-                             .command = A_OKAY,
-                             .arg0 = local_id,
-                             .arg1 = remote_id,
-                             .data_length = sizeof(ack_bytes),
-                             .data_check = 0,
-                             .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
-                         },
-                         .payload = {},
-                     });
-    std::vector<uint8_t> payload(sizeof(ack_bytes));
-    memcpy(payload.data(), &ack_bytes, sizeof(ack_bytes));
-    ExpectQueueTx(0, std::move(payload));
-  }
-
   void SendConnect(bool delayed_ack = false) {
     apacket packet{
         .msg = {
@@ -157,20 +144,20 @@ class FakeAdbDriver {
     impl_.Close();
     impl_.loop_.Shutdown();
 
-    EXPECT_EQ(device_.expect_start_, 0UL);
-    fbl::AutoLock _(&impl_.lock_);
-    EXPECT_TRUE(impl_.expect_queue_tx_.empty());
-    EXPECT_TRUE(impl_.expect_receive_.empty());
+    EXPECT_EQ(device_.expect_start_.load(), 0UL);
+    EXPECT_TRUE(impl_.bulk_in_.expectations_empty());
+    EXPECT_TRUE(impl_.bulk_out_.expectations_empty());
   }
 
-  //  private:
   friend class DeviceServer;
   friend class UsbAdbImplServer;
 
   class UsbAdbImplServer : public fidl::Server<fuchsia_hardware_adb::UsbAdbImpl> {
    public:
     explicit UsbAdbImplServer(FakeAdbDriver* driver)
-        : driver_(driver), loop_(&kAsyncLoopConfigNeverAttachToThread) {
+        : bulk_out_([driver]() { driver->NotifyStateChanged(); }),
+          bulk_in_([driver]() { driver->NotifyStateChanged(); }),
+          loop_(&kAsyncLoopConfigNeverAttachToThread) {
       EXPECT_EQ(loop_.StartThread("adb-test-impl-thread"), ZX_OK);
     }
 
@@ -180,30 +167,30 @@ class FakeAdbDriver {
       loop_.Shutdown();
     }
 
-    void Bind(fidl::ServerEnd<fuchsia_hardware_adb::UsbAdbImpl> server) {
+    void Bind(fidl::ServerEnd<fuchsia_hardware_adb::UsbAdbImpl> server,
+              fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out,
+              fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in) {
       Close();
+      bulk_out_.Bind(loop_.dispatcher(), std::move(bulk_out));
+      bulk_in_.Bind(loop_.dispatcher(), std::move(bulk_in));
       auto unbound = std::make_shared<libsync::Completion>();
       fbl::AutoLock _(&lock_);
       unbound_ = unbound;
-      binding_.emplace(
-          fidl::BindServer(loop_.dispatcher(), std::move(server), this,
-                           [unbound](UsbAdbImplServer* self, fidl::UnbindInfo,
-                                     fidl::ServerEnd<fuchsia_hardware_adb::UsbAdbImpl>) {
-                             {
-                               fbl::AutoLock _(&self->lock_);
-                               self->receive_completer_.reset();
-                               self->receive_armed_.Reset();
-                             }
-                             unbound->Signal();
-                           }));
+      binding_.emplace(fidl::BindServer(
+          loop_.dispatcher(), std::move(server), this,
+          [unbound](UsbAdbImplServer*, fidl::UnbindInfo,
+                    fidl::ServerEnd<fuchsia_hardware_adb::UsbAdbImpl>) { unbound->Signal(); }));
+      fidl::Status status = fidl::WireSendEvent(*binding_)->OnStatusChanged(
+          fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+      EXPECT_TRUE(status.ok());
     }
 
     void Close() {
+      bulk_out_.Close();
+      bulk_in_.Close();
       std::shared_ptr<libsync::Completion> unbound;
       {
         fbl::AutoLock _(&lock_);
-        receive_completer_.reset();
-        receive_armed_.Reset();
         if (binding_.has_value()) {
           binding_->Unbind();
           binding_.reset();
@@ -211,74 +198,26 @@ class FakeAdbDriver {
         unbound = std::move(unbound_);
       }
       if (unbound) {
-        EXPECT_EQ(unbound->Wait(zx::sec(5)), ZX_OK);
+        unbound->Wait();
       }
     }
 
-    // fuchsia_hardware_adb::UsbAdbImpl functions
-    void QueueTx(QueueTxRequest& request, QueueTxCompleter::Sync& completer) override {
-      if (zx_status_t err = queue_tx_error_.exchange(ZX_OK); err != ZX_OK) {
-        completer.Reply(fit::error(err));
-        queue_tx_failed_.Signal();
-        return;
-      }
-      if (ignore_okay_queue_tx_ && request.data().size() == sizeof(amessage)) {
-        amessage msg;
-        memcpy(&msg, request.data().data(), sizeof(amessage));
-        if (msg.command == A_OKAY) {
-          completer.Reply(fit::success());
-          return;
-        }
-      }
-      std::vector<uint8_t> expect;
-      {
-        fbl::AutoLock _(&lock_);
-        if (expect_queue_tx_.empty()) {
-          ADD_FAILURE() << "Unexpected QueueTx of " << request.data().size() << " bytes";
-          completer.Reply(fit::error(ZX_ERR_BAD_STATE));
-          driver_->expectations_changed_.Signal();
-          return;
-        }
-        expect = expect_queue_tx_.front();
-      }
-      EXPECT_EQ(request.data().size(), expect.size());
-      EXPECT_TRUE(
-          std::equal(request.data().begin(), request.data().end(), expect.begin(), expect.end()));
-      completer.Reply(fit::success());
-      {
-        fbl::AutoLock _(&lock_);
-        if (!expect_queue_tx_.empty()) {
-          expect_queue_tx_.pop();
-        }
-      }
-      driver_->expectations_changed_.Signal();
-    }
-
-    // Neither Receive nor ExpectReceive should block the thread. If either blocks the thread,
-    // execution will not be able to proceed.
-    void Receive(ReceiveCompleter::Sync& completer) override {
-      {
-        fbl::AutoLock _(&lock_);
-        if (expect_receive_.empty()) {
-          receive_completer_.emplace(completer.ToAsync());
-          receive_armed_.Signal();
-          return;
-        }
-        completer.Reply(fit::ok(std::move(expect_receive_.front())));
-        expect_receive_.pop();
-      }
-      driver_->expectations_changed_.Signal();
-    }
-    void ExpectReceive(std::vector<uint8_t> vec) {
+    void SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags flags) {
       fbl::AutoLock _(&lock_);
-      if (receive_completer_.has_value()) {
-        receive_completer_->Reply(fit::ok(std::move(vec)));
-        receive_completer_.reset();
-        receive_armed_.Reset();
-        return;
-      }
-      expect_receive_.push(std::move(vec));
+      ASSERT_TRUE(binding_.has_value());
+      EXPECT_TRUE(fidl::WireSendEvent(*binding_)->OnStatusChanged(flags).ok());
     }
+
+    void QueueTx(QueueTxRequest&, QueueTxCompleter::Sync& completer) override {
+      completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+    }
+
+    void Receive(ReceiveCompleter::Sync& completer) override {
+      completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+    }
+
+    void ExpectReceive(std::vector<uint8_t> vec) { bulk_out_.ExpectReceive(std::move(vec)); }
+
     void ExpectReceive(apacket packet) {
       std::vector<uint8_t> vec;
       std::copy(reinterpret_cast<uint8_t*>(&packet.msg),
@@ -288,37 +227,23 @@ class FakeAdbDriver {
                 std::back_inserter(vec));
       ExpectReceive(std::move(vec));
     }
-    void FailPendingReceive(zx_status_t status) {
-      fbl::AutoLock _(&lock_);
-      ASSERT_TRUE(receive_completer_.has_value());
-      receive_completer_->Reply(fit::error(status));
-      receive_completer_.reset();
-      receive_armed_.Reset();
-    }
-    void SendStatusChanged(fuchsia_hardware_adb::StatusFlags status) {
-      fbl::AutoLock _(&lock_);
-      ASSERT_TRUE(binding_.has_value());
-      EXPECT_TRUE(fidl::SendEvent(*binding_)->OnStatusChanged({status}).is_ok());
-    }
 
-    //  private:
+    void ExpectReceiveError(zx_status_t status) { bulk_out_.ExpectReceiveError(status); }
+
+    void WaitForRxArmed() { bulk_out_.WaitForArmed(); }
+
+    FakeRxEndpointServer bulk_out_;
+    FakeTxEndpointServer bulk_in_;
+    async::Loop loop_;
+
+   private:
     friend class FakeAdbDriver;
+    friend class AdbTest;
 
-    FakeAdbDriver* driver_;
     fbl::Mutex lock_;
-    // When set, QueueTx() accepts A_OKAY headers without checking |expect_queue_tx_|.
-    std::atomic_bool ignore_okay_queue_tx_ = false;
-    // When not ZX_OK, the next QueueTx() replies with this error and signals |queue_tx_failed_|.
-    std::atomic<zx_status_t> queue_tx_error_ = ZX_OK;
-    libsync::Completion queue_tx_failed_;
-    libsync::Completion receive_armed_;
     std::shared_ptr<libsync::Completion> unbound_ __TA_GUARDED(lock_);
     std::optional<fidl::ServerBindingRef<fuchsia_hardware_adb::UsbAdbImpl>> binding_
         __TA_GUARDED(lock_);
-    std::queue<std::vector<uint8_t>> expect_queue_tx_ __TA_GUARDED(lock_);
-    std::queue<std::vector<uint8_t>> expect_receive_ __TA_GUARDED(lock_);
-    std::optional<ReceiveCompleter::Async> receive_completer_ __TA_GUARDED(lock_);
-    async::Loop loop_;
   } impl_;
 
   class DeviceServer : public fidl::Server<fuchsia_hardware_adb::Device> {
@@ -361,15 +286,18 @@ class FakeAdbDriver {
     }
 
     void StartAdb(StartAdbRequest& request, StartAdbCompleter::Sync& completer) override {
-      if (expect_start_ == 0) {
+      if (expect_start_.load() == 0) {
         ADD_FAILURE() << "Unexpected StartAdb call";
         completer.Reply(fit::error(ZX_ERR_BAD_STATE));
-        driver_->expectations_changed_.Signal();
+        driver_->NotifyStateChanged();
         return;
       }
+      ASSERT_TRUE(request.bulk_out().is_valid());
+      ASSERT_TRUE(request.bulk_in().is_valid());
+      impl_->Bind(std::move(request.interface()), std::move(request.bulk_out()),
+                  std::move(request.bulk_in()));
       expect_start_--;
-      driver_->expectations_changed_.Signal();
-      impl_->Bind(std::move(request.interface()));
+      driver_->NotifyStateChanged();
 
       completer.Reply(fit::success());
     }
@@ -379,6 +307,7 @@ class FakeAdbDriver {
       if (on_stop_) {
         on_stop_();
       }
+      driver_->NotifyStateChanged();
       completer.Reply(fit::success());
     }
 
@@ -398,7 +327,9 @@ class FakeAdbDriver {
     async::Loop loop_;
   } device_;
 
-  libsync::Completion expectations_changed_;
+ private:
+  std::mutex state_mutex_;
+  std::condition_variable state_cv_;
 };
 
 class FakeAdb : public Adb, public component_testing::LocalComponentImpl {
@@ -466,6 +397,7 @@ class AdbTest : public testing::Test {
     fake_driver_.ExpectStart();
     EXPECT_EQ(dev_->Init(std::move(client)), ZX_OK);
   }
+
   void TearDown() override {
     fake_driver_.WaitForExpectations();
     dev_.reset();
@@ -474,18 +406,24 @@ class AdbTest : public testing::Test {
     set_system_type(kCsDevice);
   }
 
- private:
  protected:
   void WaitForImplTeardown() {
     std::shared_ptr<libsync::Completion> teardown;
     {
-      std::lock_guard lock(dev_->impl_lock_);
+      std::lock_guard lock(dev_->session_mutex_);
       teardown = dev_->impl_teardown_;
     }
     if (teardown) {
-      EXPECT_EQ(teardown->Wait(zx::sec(5)), ZX_OK);
+      teardown->Wait();
     }
   }
+
+  void SyncFidlLoop() {
+    libsync::Completion done;
+    ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&]() { done.Signal(); }), ZX_OK);
+    done.Wait();
+  }
+
   void QueueTransportPacket(apacket* packet) { send_packet(packet, &dev_->transport_); }
   bool is_transport_online() const { return dev_->transport_.online.load(); }
   static zx_status_t InitWatcher(Adb* adb, fidl::ClientEnd<fuchsia_io::Directory> svc_dir) {
@@ -512,6 +450,7 @@ class AdbTest : public testing::Test {
                           std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
     driver->SendConnect(delayed_ack);
     driver->WaitForExpectations();
+    SyncFidlLoop();
   }
 
   void SendConnect(std::string_view system_type = "device", bool delayed_ack = false) {
@@ -609,7 +548,7 @@ TEST_F(AdbTest, InvalidMagicHeaderRejectedTest) {
         .BuildAndInitialize();
   });
 
-  // Split header with invalid magic, also exercising pending_packet_ and copied_len_ reset.
+  // Split header with invalid magic, also exercising partial RX packet reset.
   amessage bad_msg{
       .command = A_CNXN,
       .arg0 = A_VERSION,
@@ -638,17 +577,15 @@ TEST_F(AdbTest, ResetTest) {
   fake_driver_.ExpectStart();
   EXPECT_EQ(dev_->Reset(), ZX_OK);
   EXPECT_EQ(fake_driver_.device_.stop_called_.load(), 1UL);
-  EXPECT_TRUE(fake_driver_.expectations_empty());
+  fake_driver_.WaitForExpectations();
 }
 
 TEST_F(AdbTest, ResetClearsIncompletePacketTest) {
-  // Deliver a partial ADB header so |pending_packet_| and |copied_len_| hold incomplete state.
-  ASSERT_EQ(fake_driver_.impl_.receive_armed_.Wait(zx::sec(5)), ZX_OK);
+  // Deliver a partial ADB header so UsbSession holds incomplete RX state.
+  fake_driver_.impl_.WaitForRxArmed();
   fake_driver_.impl_.ExpectReceive(std::vector<uint8_t>(10, 0xff));
-  ASSERT_EQ(fake_driver_.impl_.receive_armed_.Wait(zx::sec(5)), ZX_OK);
-  libsync::Completion callback_done;
-  ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&]() { callback_done.Signal(); }), ZX_OK);
-  ASSERT_EQ(callback_done.Wait(zx::sec(5)), ZX_OK);
+  fake_driver_.impl_.WaitForRxArmed();
+  SyncFidlLoop();
 
   fake_driver_.ExpectStart();
   EXPECT_EQ(dev_->Reset(), ZX_OK);
@@ -675,42 +612,37 @@ TEST_F(AdbTest, UsbStatusOfflineAndOnlineReconnectsTest) {
 
   // Deliver a partial ADB header before unplugging so reconnect verifies stale fragments are
   // cleared.
-  fake_driver_.impl_.receive_armed_.Wait();
+  fake_driver_.impl_.WaitForRxArmed();
   fake_driver_.impl_.ExpectReceive(std::vector<uint8_t>(10, 0xff));
-  fake_driver_.impl_.receive_armed_.Wait();
-  libsync::Completion fragment_processed;
-  ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&]() { fragment_processed.Signal(); }),
-            ZX_OK);
-  fragment_processed.Wait();
+  fake_driver_.impl_.WaitForRxArmed();
+  SyncFidlLoop();
 
-  // Simulate outgoing packets racing with passive USB disconnect: the in-flight QueueTx is canceled
-  // and subsequent stale writes must be dropped rather than buffered across replug. Wait for the
-  // write thread to observe the failed QueueTx and drop the second packet before proceeding.
+  // Simulate outgoing packets racing with passive USB disconnect: the in-flight bulk IN transfer is
+  // canceled and subsequent stale writes must be dropped locally. Wait for the write thread to
+  // observe the failed transfer and drop the second packet before proceeding.
   dev_->ExpectFailedSends(2);
-  fake_driver_.impl_.queue_tx_error_ = ZX_ERR_CANCELED;
+  libsync::Completion tx_failed;
+  fake_driver_.impl_.bulk_in_.set_next_tx_error(ZX_ERR_CANCELED, [&]() { tx_failed.Signal(); });
   for (int i = 0; i < 2; ++i) {
     apacket* p = get_apacket();
     p->msg.command = A_OKAY;
     QueueTransportPacket(p);
   }
-  fake_driver_.impl_.queue_tx_failed_.Wait();
+  tx_failed.Wait();
   dev_->WaitForFailedSends();
 
-  fake_driver_.impl_.FailPendingReceive(ZX_ERR_BAD_STATE);
-  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::StatusFlags{0});
-  for (int i = 0; i < 2; ++i) {
-    libsync::Completion step_done;
-    ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&]() { step_done.Signal(); }), ZX_OK);
-    step_done.Wait();
-  }
+  fake_driver_.impl_.ExpectReceiveError(ZX_ERR_BAD_STATE);
+  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags{0});
+  SyncFidlLoop();
+  SyncFidlLoop();
   EXPECT_FALSE(is_transport_online());
-  EXPECT_EQ(fake_driver_.impl_.receive_armed_.Wait(zx::time::infinite_past()), ZX_ERR_TIMED_OUT);
+  EXPECT_FALSE(fake_driver_.impl_.bulk_out_.is_armed());
 
   uint8_t offline_byte = 0x55;
   EXPECT_FALSE(dev_->SendUsbPacket(&offline_byte, sizeof(offline_byte)));
 
-  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::StatusFlags::kOnline);
-  fake_driver_.impl_.receive_armed_.Wait();
+  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+  fake_driver_.impl_.WaitForRxArmed();
   SendConnect();
 }
 
@@ -720,7 +652,7 @@ TEST_F(AdbTest, ImplPeerClosedReconnectsTest) {
   fake_driver_.ExpectStart();
   fake_driver_.impl_.Close();
   fake_driver_.WaitForExpectations();
-  fake_driver_.impl_.receive_armed_.Wait();
+  fake_driver_.impl_.WaitForRxArmed();
 
   SendConnect();
 }
@@ -776,7 +708,7 @@ TEST_F(AdbTest, WatcherRebindsAfterDeviceClosureTest) {
   auto watched_adb = std::make_unique<FakeAdb>(fidl_loop_.dispatcher());
   ASSERT_EQ(InitWatcher(watched_adb.get(), std::move(svc_dir.value())), ZX_OK);
   watched_driver.WaitForExpectations();
-  watched_driver.impl_.receive_armed_.Wait();
+  watched_driver.impl_.WaitForRxArmed();
   SendConnect(&watched_driver);
 
   // Simulate peripheral driver unbind: remove the old service instance before closing Device and
@@ -791,11 +723,156 @@ TEST_F(AdbTest, WatcherRebindsAfterDeviceClosureTest) {
   run_on_svc([&] { publish_instance("001"); });
 
   watched_driver.WaitForExpectations();
-  watched_driver.impl_.receive_armed_.Wait();
+  watched_driver.impl_.WaitForRxArmed();
   SendConnect(&watched_driver);
 
   watched_adb.reset();
   watched_driver.TearDown();
+}
+
+TEST_F(AdbTest, StaleDisconnectCompletionDoesNotHaltNewOnlineEpochTest) {
+  fake_driver_.impl_.WaitForRxArmed();
+
+  // Transition offline and back online while the initial bulk OUT request is still in flight.
+  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags(0));
+  SyncFidlLoop();
+  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+  SyncFidlLoop();
+
+  // Complete the stale request from the prior online epoch with ZX_ERR_IO_NOT_PRESENT; Adb must
+  // ignore the stale error and keep RX armed for the active online epoch.
+  fake_driver_.impl_.ExpectReceiveError(ZX_ERR_IO_NOT_PRESENT);
+  fake_driver_.impl_.WaitForRxArmed();
+
+  SendConnect();
+}
+
+TEST_F(AdbTest, IdleMidSessionCnxnResetsInPlaceTest) {
+  SendConnect();
+  fake_driver_.impl_.WaitForRxArmed();
+  EXPECT_EQ(fake_driver_.device_.stop_called_.load(), 0UL);
+
+  // Deliver a new host CNXN header at a clean packet boundary while both directions are idle.
+  fake_driver_.impl_.ExpectReceive({
+      .msg = {
+          .command = A_CNXN,
+          .arg0 = A_VERSION,
+          .arg1 = MAX_PAYLOAD,
+          .data_length = 234,
+          .data_check = 0x5b44,
+          .magic = A_CNXN ^ 0xffffffff,
+      },
+      .payload = {},
+  });
+  fake_driver_.impl_.WaitForRxArmed();
+  SyncFidlLoop();
+
+  // Queue a stale packet from the previous session ahead of handle_new_connection()'s reply.
+  // UsbSession::SendPacket() must drop it and return false while
+  // BlockingConnectionAdapter::write_thread_ stays alive across write errors and transmits the new
+  // CNXN response without calling StopAdb().
+  dev_->ExpectFailedSends(1);
+  apacket* stale = get_apacket();
+  stale->msg.command = A_OKAY;
+  stale->msg.magic = A_OKAY ^ 0xffffffff;
+  QueueTransportPacket(stale);
+  dev_->WaitForFailedSends();
+
+  std::string connection_string =
+      "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
+  fake_driver_.ExpectQueueTx(0,
+                             {
+                                 .msg = {
+                                     .command = A_CNXN,
+                                     .arg0 = A_VERSION,
+                                     .arg1 = MAX_PAYLOAD,
+                                     .data_length = static_cast<uint32_t>(connection_string.size()),
+                                     .data_check = 0,
+                                     .magic = A_CNXN ^ 0xffffffff,
+                                 },
+                                 .payload = {},
+                             });
+  fake_driver_.ExpectQueueTx(
+      0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
+
+  std::string host_banner = "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_pu";
+  std::vector<uint8_t> banner(host_banner.begin(), host_banner.end());
+  banner.resize(234);
+  fake_driver_.impl_.ExpectReceive(std::move(banner));
+  fake_driver_.WaitForExpectations();
+  SyncFidlLoop();
+  EXPECT_EQ(fake_driver_.device_.stop_called_.load(), 0UL);
+
+  // Verify the transport write thread remains active for subsequent packets in the new session.
+  apacket* follow_up = get_apacket();
+  follow_up->msg.command = A_OKAY;
+  follow_up->msg.arg0 = 7;
+  follow_up->msg.arg1 = 8;
+  follow_up->msg.magic = A_OKAY ^ 0xffffffff;
+  fake_driver_.ExpectQueueTx(0, apacket{.msg = follow_up->msg, .payload = {}});
+  QueueTransportPacket(follow_up);
+  fake_driver_.WaitForExpectations();
+  EXPECT_EQ(fake_driver_.device_.stop_called_.load(), 0UL);
+}
+
+TEST_F(AdbTest, MidSessionCnxnResetsConnectionTest) {
+  SendConnect();
+  fake_driver_.impl_.WaitForRxArmed();
+
+  fake_driver_.ExpectStart();
+
+  // Simulate an interrupted host transfer (one 512-byte full USB packet) followed by a new host
+  // CNXN header short packet on the active session.
+  amessage cnxn{
+      .command = A_CNXN,
+      .arg0 = A_VERSION,
+      .arg1 = MAX_PAYLOAD,
+      .data_length = 234,
+      .data_check = 0x5b44,
+      .magic = A_CNXN ^ 0xffffffff,
+  };
+  std::vector<uint8_t> interrupted_plus_cnxn(512 + sizeof(amessage), 0xaa);
+  memcpy(interrupted_plus_cnxn.data() + 512, &cnxn, sizeof(amessage));
+  fake_driver_.impl_.ExpectReceive(std::move(interrupted_plus_cnxn));
+
+  fake_driver_.WaitUntil([this]() {
+    return fake_driver_.device_.stop_called_.load() >= 1u && fake_driver_.expectations_empty();
+  });
+
+  SendConnect();
+}
+
+TEST_F(AdbTest, BusyTxMidSessionCnxnResetsConnectionTest) {
+  SendConnect();
+  fake_driver_.impl_.WaitForRxArmed();
+
+  // Hold bulk IN so the write thread has a packet in flight when a new host CNXN arrives.
+  fake_driver_.impl_.bulk_in_.set_hold_tx(true);
+  apacket* pending = get_apacket();
+  pending->msg.command = A_OKAY;
+  pending->msg.magic = A_OKAY ^ 0xffffffff;
+  QueueTransportPacket(pending);
+  fake_driver_.impl_.bulk_in_.WaitForHeldTxCount(1);
+
+  fake_driver_.ExpectStart();
+  fake_driver_.impl_.ExpectReceive({
+      .msg = {
+          .command = A_CNXN,
+          .arg0 = A_VERSION,
+          .arg1 = MAX_PAYLOAD,
+          .data_length = 234,
+          .data_check = 0x5b44,
+          .magic = A_CNXN ^ 0xffffffff,
+      },
+      .payload = {},
+  });
+
+  fake_driver_.WaitUntil([this]() {
+    return fake_driver_.device_.stop_called_.load() >= 1u && fake_driver_.expectations_empty();
+  });
+
+  fake_driver_.impl_.bulk_in_.set_hold_tx(false);
+  SendConnect();
 }
 
 TEST(StateControllerTest, SetSystemTypeHandlesResetError) {
@@ -841,11 +918,12 @@ TEST(StateControllerTest, SetSystemTypeHandlesResetError) {
 }
 
 TEST_F(AdbTest, WriteFailureDoesNotStopTransportTest) {
-  fake_driver_.impl_.queue_tx_error_ = ZX_ERR_CANCELED;
+  libsync::Completion tx_failed;
+  fake_driver_.impl_.bulk_in_.set_next_tx_error(ZX_ERR_CANCELED, [&]() { tx_failed.Signal(); });
   apacket* p = get_apacket();
   p->msg.command = A_OKAY;
   QueueTransportPacket(p);
-  ASSERT_EQ(fake_driver_.impl_.queue_tx_failed_.Wait(zx::sec(5)), ZX_OK);
+  tx_failed.Wait();
 
   SendConnect();
 }
@@ -855,7 +933,14 @@ TEST_F(AdbTest, ResetWhileSendingTest) {
   // and Reset() replacing the client and connection. Sends during the switch may fail or land on a
   // stopped connection, and the replacement connection must still transmit A_CNXN afterwards.
   fake_driver_.device_.on_stop_ = [this]() { fake_driver_.impl_.Close(); };
-  fake_driver_.impl_.ignore_okay_queue_tx_ = true;
+  fake_driver_.impl_.bulk_in_.set_ignore_tx_predicate([](const std::vector<uint8_t>& pkt) {
+    if (pkt.size() != sizeof(amessage)) {
+      return false;
+    }
+    amessage msg{};
+    memcpy(&msg, pkt.data(), sizeof(amessage));
+    return msg.command == A_OKAY;
+  });
   std::atomic_bool stop = false;
   libsync::Completion sender_started;
   std::thread sender([this, &stop, &sender_started]() {
@@ -1026,6 +1111,8 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
                                 });
   service_provider_ptr_->socket().reset();
   fake_driver_.WaitForExpectations();
+  SyncFidlLoop();
+
   SendConnect();
 }
 
@@ -1352,7 +1439,10 @@ TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
   SendConnect();
 }
 
-TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
+// Newer host adb releases advertise delayed_ack. adbd's banner does not, so the host keeps
+// delayed acks off and sends A_OPEN with arg1 == 0. adbd must accept that A_OPEN instead of
+// expecting a delayed-ack send buffer and closing the stream.
+TEST_F(AdbRealmTest, HostDelayedAckFeatureNotNegotiatedTest) {
   SendConnect("device", /*delayed_ack=*/true);
 
   ASSERT_TRUE(realm_.has_value());
@@ -1362,9 +1452,105 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  // Expect a legacy A_OKAY without an ack payload, not A_CLSE.
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
+  fake_driver_.WaitForExpectations();
+
+  // Expect A_CLSE
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  service_provider_ptr_->socket().reset();
+  fake_driver_.WaitForExpectations();
+}
+
+// In legacy mode, adbd must reject an A_OPEN whose arg1 carries a delayed-ack send buffer by
+// replying A_CLSE(0, remote-id) without opening a stream.
+TEST_F(AdbRealmTest, OpenWithSendBufferRejectedInLegacyModeTest) {
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
+  RunLoop();
+  // Give adb a valid service socket so that wrongly accepting the A_OPEN would show up as
+  // A_OKAY instead of the A_CLSE adb sends when it can't get a service socket.
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  // adbd logs an error when it rejects the A_OPEN. Silence it so the test does not fail on it.
+  fuchsia_logging::LogSettingsBuilder()
+      .WithMinLogSeverity(fuchsia_logging::LogSeverity::Fatal)
+      .BuildAndInitialize();
+  auto restore_logs = fit::defer([this] {
+    fake_driver_.WaitForExpectations();
+    fuchsia_logging::LogSettingsBuilder()
+        .WithMinLogSeverity(fuchsia_logging::kDefaultLogLevel)
+        .BuildAndInitialize();
+  });
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 0,  // no local socket was created
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'},
+                        /*arg1=*/static_cast<uint32_t>(INITIAL_DELAYED_ACK_BYTES));
+  fake_driver_.WaitForExpectations();
+}
+
+// In legacy mode, a remote A_CLSE that arrives while part of an A_WRTE is still queued must not
+// drop the queued bytes: local_socket_close() keeps adb's socket on |local_socket_closing_list|
+// until the tail is flushed to the service, and only then closes it.
+TEST_F(AdbRealmTest, RemoteCloseDrainsQueuedIncomingBytesTest) {
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
   zx_info_socket_t info{};
   ASSERT_EQ(client.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr), ZX_OK);
-  ASSERT_GT(info.tx_buf_max, 20u);
+  ASSERT_GT(info.tx_buf_max, 4u);
+  ASSERT_EQ(
+      server.set_property(ZX_PROP_SOCKET_RX_THRESHOLD, &info.tx_buf_max, sizeof(info.tx_buf_max)),
+      ZX_OK);
 
   // Leave 4 bytes of free space in |client| so a 16-byte A_WRTE flushes 4 bytes immediately and
   // leaves 12 bytes queued behind |incoming_wait|.
@@ -1380,41 +1566,31 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
 
-  constexpr uint32_t kInitialAck = static_cast<uint32_t>(INITIAL_DELAYED_ACK_BYTES);
-  fake_driver_.ExpectDelayedAckOkay(1, 1, kInitialAck);
-  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'}, kInitialAck);
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'});
   fake_driver_.WaitForExpectations();
 
-  const std::vector<uint8_t> first_write = {
-      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  const std::vector<uint8_t> second_write = {
-      'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
-  };
-  std::vector<uint8_t> received(prefill.size() + first_write.size() + second_write.size());
+  // In legacy mode adb sends no A_OKAY until the whole A_WRTE is flushed, so wait for the socket
+  // to fill instead.
+  const std::vector<uint8_t> write_data = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                           '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+  fake_driver_.SendWrite(write_data);
+  zx_signals_t signals = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READ_THRESHOLD, zx::time::infinite(),
+                                                     &signals),
+            ZX_OK);
 
-  // With delayed_ack enabled, flushing the first 4 bytes immediately emits A_OKAY(4) while the
-  // remaining 12 bytes stay queued.
-  fake_driver_.ExpectDelayedAckOkay(1, 1, 4);
-  fake_driver_.SendWrite(first_write);
-  fake_driver_.WaitForExpectations();
-
-  // Draining 16 prefill bytes frees room for the 12 queued bytes, emitting A_OKAY(12) and leaving
-  // 4 bytes of free space in the socket buffer again.
-  fake_driver_.ExpectDelayedAckOkay(1, 1, 12);
-  size_t total_read = 0;
-  size_t chunk_read = 0;
-  ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data(), 16, &chunk_read), ZX_OK);
-  ASSERT_EQ(chunk_read, 16u);
-  total_read += chunk_read;
-  fake_driver_.WaitForExpectations();
-
-  // Fill the 4 remaining bytes with a second 16-byte A_WRTE (leaving 12 bytes queued), then send
-  // A_CLSE before the service drains the socket.
-  fake_driver_.ExpectDelayedAckOkay(1, 1, 4);
-  fake_driver_.SendWrite(second_write);
-  fake_driver_.WaitForExpectations();
-
+  // The host closes the stream before the service drains the socket.
   fake_driver_.ExpectQueueTx(0, {
                                     .msg = {
                                         .command = A_CLSE,
@@ -1422,16 +1598,18 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
                                         .arg1 = 1,
                                         .data_length = 0,
                                         .data_check = 0,
-                                        .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
+                                        .magic = A_CLSE ^ 0xffffffff,
                                     },
                                     .payload = {},
                                 });
   fake_driver_.SendClose();
   fake_driver_.WaitForExpectations();
 
-  libsync::Completion close_processed;
-  ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&] { close_processed.Signal(); }), ZX_OK);
-  ASSERT_EQ(close_processed.Wait(zx::sec(5)), ZX_OK);
+  auto close_processed = std::make_shared<libsync::Completion>();
+  ASSERT_EQ(
+      async::PostTask(fidl_loop_.dispatcher(), [close_processed] { close_processed->Signal(); }),
+      ZX_OK);
+  close_processed->Wait();
 
   // local_socket_close() must keep adb's socket open on |local_socket_closing_list| until the
   // queued tail finishes flushing.
@@ -1440,25 +1618,24 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
                                                      zx::time::infinite_past(), &observed),
             ZX_ERR_TIMED_OUT);
 
+  std::vector<uint8_t> received(prefill.size() + write_data.size());
+  size_t total_read = 0;
   while (total_read < received.size()) {
-    zx_signals_t signals = 0;
+    signals = 0;
     ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
-                                                       zx::deadline_after(zx::sec(5)), &signals),
+                                                       zx::time::infinite(), &signals),
               ZX_OK);
     ASSERT_NE(signals & ZX_SOCKET_READABLE, 0u);
-    chunk_read = 0;
+    size_t chunk_read = 0;
     ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data() + total_read,
                                                    received.size() - total_read, &chunk_read),
               ZX_OK);
     total_read += chunk_read;
   }
 
-  EXPECT_TRUE(
-      std::equal(first_write.begin(), first_write.end(), received.begin() + prefill.size()));
-  EXPECT_TRUE(std::equal(second_write.begin(), second_write.end(),
-                         received.begin() + prefill.size() + first_write.size()));
-  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED,
-                                                     zx::deadline_after(zx::sec(5)), &observed),
+  EXPECT_TRUE(std::equal(write_data.begin(), write_data.end(), received.begin() + prefill.size()));
+  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite(),
+                                                     &observed),
             ZX_OK);
 }
 

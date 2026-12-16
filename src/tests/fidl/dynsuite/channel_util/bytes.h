@@ -81,6 +81,9 @@ const zx_txid_t kTxidNotKnown = 0;
 // An arbitrary nonzero txid to use for two-way methods in tests.
 const zx_txid_t kTwoWayTxid = 0x174d3b6a;
 
+// A valid nonzero txid with the MSB set (sync-style txid).
+const zx_txid_t kHighBitTwoWayTxid = 0x80000001;
+
 // The dynamic flag indicating a method is flexible, not strict.
 const uint8_t kDynamicFlagsFlexible = 0x80;
 
@@ -143,6 +146,10 @@ inline Bytes out_of_line_envelope(uint32_t num_bytes, uint8_t num_handles = 0) {
 inline Bytes inline_envelope(const Bytes& value, bool has_handles = false) {
   ZX_ASSERT_MSG(value.size() <= 4, "inline envelope values must be <= 4 bytes");
   return {value, padding(4 - value.size()), uint16(has_handles), uint16(1)};
+}
+
+inline Bytes epitaph_message(zx_status_t status) {
+  return {Header{.txid = 0, .ordinal = kFidlOrdinalEpitaph}, int32(status), padding(4)};
 }
 
 }  // namespace channel_util

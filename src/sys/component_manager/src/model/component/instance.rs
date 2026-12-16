@@ -415,8 +415,10 @@ pub struct ResolvedInstanceState {
     /// there's a capability requested event stream configured.
     ///
     /// This field holds the hook implementor that watches for those capability requested events,
-    /// and the mpsc channel that buffers them. When the component starts and connects to its event
-    /// stream, the mpsc receiver is taken and drained.
+    /// and the mpsc channel that buffers them. When the component connects to its event stream,
+    /// the connection locks the mpsc receiver and takes events from it as the component asks for
+    /// them. The receiver stays locked until the connection is closed, for example because the
+    /// component stopped, and then the next connection can lock it and take the remaining events.
     ///
     /// The keys here are the capability names the hook observer is watching for, and are derived
     /// from the `filter` field in `UseEventStreamDecl`.

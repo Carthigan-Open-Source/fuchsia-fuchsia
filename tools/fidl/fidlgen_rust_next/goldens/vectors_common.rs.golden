@@ -9,6 +9,10 @@ pub mod natural {
         pub vector_of_uint8: ::std::vec::Vec<u8>,
 
         pub vector_of_vector_of_bool: ::std::vec::Vec<::std::vec::Vec<bool>>,
+
+        pub const_bounded_vector: ::std::vec::Vec<u8>,
+
+        pub const_bounded_string: ::std::string::String,
     }
 
     unsafe impl<___E> ::fidl_next::Encode<crate::wire::ExampleUseOfVectors<'static>, ___E>
@@ -28,6 +32,8 @@ pub mod natural {
                 let crate::wire::ExampleUseOfVectors {
                     vector_of_uint8,
                     vector_of_vector_of_bool,
+                    const_bounded_vector,
+                    const_bounded_string,
 
                 } = out_;
             }
@@ -54,6 +60,28 @@ pub mod natural {
                 unsafe { ::fidl_next::Slot::new_unchecked(vector_of_vector_of_bool.as_mut_ptr()) };
             ::fidl_next::Constrained::validate(_field, (4294967295, (4294967295, ())))?;
 
+            ::fidl_next::Encode::encode(
+                self.const_bounded_vector,
+                encoder_,
+                const_bounded_vector,
+                (16, ()),
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(const_bounded_vector.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (16, ()))?;
+
+            ::fidl_next::Encode::encode(
+                self.const_bounded_string,
+                encoder_,
+                const_bounded_string,
+                16,
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(const_bounded_string.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 16)?;
+
             Ok(())
         }
     }
@@ -75,6 +103,8 @@ pub mod natural {
                 let crate::wire::ExampleUseOfVectors {
                     vector_of_uint8,
                     vector_of_vector_of_bool,
+                    const_bounded_vector,
+                    const_bounded_string,
 
                 } = out_;
             }
@@ -100,6 +130,28 @@ pub mod natural {
             let mut _field =
                 unsafe { ::fidl_next::Slot::new_unchecked(vector_of_vector_of_bool.as_mut_ptr()) };
             ::fidl_next::Constrained::validate(_field, (4294967295, (4294967295, ())))?;
+
+            ::fidl_next::Encode::encode(
+                &self.const_bounded_vector,
+                encoder_,
+                const_bounded_vector,
+                (16, ()),
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(const_bounded_vector.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (16, ()))?;
+
+            ::fidl_next::Encode::encode(
+                &self.const_bounded_string,
+                encoder_,
+                const_bounded_string,
+                16,
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(const_bounded_string.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 16)?;
 
             Ok(())
         }
@@ -173,6 +225,10 @@ pub mod natural {
                 vector_of_vector_of_bool: ::fidl_next::FromWire::from_wire(
                     wire.vector_of_vector_of_bool,
                 ),
+
+                const_bounded_vector: ::fidl_next::FromWire::from_wire(wire.const_bounded_vector),
+
+                const_bounded_string: ::fidl_next::FromWire::from_wire(wire.const_bounded_string),
             }
         }
     }
@@ -188,6 +244,10 @@ pub mod natural {
                 vector_of_vector_of_bool: ::fidl_next::FromWire::from_wire(
                     &wire.vector_of_vector_of_bool,
                 ),
+
+                const_bounded_vector: ::fidl_next::FromWire::from_wire(&wire.const_bounded_vector),
+
+                const_bounded_string: ::fidl_next::FromWire::from_wire(&wire.const_bounded_string),
             }
         }
     }
@@ -203,9 +263,13 @@ pub mod wire {
 
         pub vector_of_vector_of_bool:
             ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Vector<'de, bool>>,
+
+        pub const_bounded_vector: ::fidl_next::wire::Vector<'de, u8>,
+
+        pub const_bounded_string: ::fidl_next::wire::String<'de>,
     }
 
-    static_assertions::const_assert_eq!(std::mem::size_of::<ExampleUseOfVectors<'_>>(), 32);
+    static_assertions::const_assert_eq!(std::mem::size_of::<ExampleUseOfVectors<'_>>(), 64);
     static_assertions::const_assert_eq!(std::mem::align_of::<ExampleUseOfVectors<'_>>(), 8);
 
     static_assertions::const_assert_eq!(
@@ -216,6 +280,16 @@ pub mod wire {
     static_assertions::const_assert_eq!(
         std::mem::offset_of!(ExampleUseOfVectors<'_>, vector_of_vector_of_bool),
         16
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(ExampleUseOfVectors<'_>, const_bounded_vector),
+        32
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(ExampleUseOfVectors<'_>, const_bounded_string),
+        48
     );
 
     impl ::fidl_next::Constrained for ExampleUseOfVectors<'_> {
@@ -238,6 +312,8 @@ pub mod wire {
                 let Self {
                     vector_of_uint8,
                     vector_of_vector_of_bool,
+                    const_bounded_vector,
+                    const_bounded_string,
 
                 } = &mut *out_;
             }
@@ -245,6 +321,10 @@ pub mod wire {
             ::fidl_next::Wire::zero_padding(vector_of_uint8);
 
             ::fidl_next::Wire::zero_padding(vector_of_vector_of_bool);
+
+            ::fidl_next::Wire::zero_padding(const_bounded_vector);
+
+            ::fidl_next::Wire::zero_padding(const_bounded_string);
         }
     }
 
@@ -262,6 +342,8 @@ pub mod wire {
                 let Self {
                     mut vector_of_uint8,
                     mut vector_of_vector_of_bool,
+                    mut const_bounded_vector,
+                    mut const_bounded_string,
 
                 } = slot_;
             }
@@ -278,6 +360,14 @@ pub mod wire {
                 (4294967295, (4294967295, ())),
             )?;
 
+            let _field = const_bounded_vector.as_mut();
+            ::fidl_next::Constrained::validate(_field, (16, ()))?;
+            ::fidl_next::Decode::decode(const_bounded_vector, decoder_, (16, ()))?;
+
+            let _field = const_bounded_string.as_mut();
+            ::fidl_next::Constrained::validate(_field, 16)?;
+            ::fidl_next::Decode::decode(const_bounded_string, decoder_, 16)?;
+
             Ok(())
         }
     }
@@ -292,14 +382,19 @@ pub mod wire_optional {}
 pub mod generic {
 
     /// The generic type corresponding to [`ExampleUseOfVectors`].
-    pub struct ExampleUseOfVectors<T0, T1> {
+    pub struct ExampleUseOfVectors<T0, T1, T2, T3> {
         pub vector_of_uint8: T0,
 
         pub vector_of_vector_of_bool: T1,
+
+        pub const_bounded_vector: T2,
+
+        pub const_bounded_string: T3,
     }
 
-    unsafe impl<___E, T0, T1> ::fidl_next::Encode<crate::wire::ExampleUseOfVectors<'static>, ___E>
-        for ExampleUseOfVectors<T0, T1>
+    unsafe impl<___E, T0, T1, T2, T3>
+        ::fidl_next::Encode<crate::wire::ExampleUseOfVectors<'static>, ___E>
+        for ExampleUseOfVectors<T0, T1, T2, T3>
     where
         ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
         ___E: ::fidl_next::Encoder,
@@ -308,6 +403,8 @@ pub mod generic {
                 ::fidl_next::wire::Vector<'static, ::fidl_next::wire::Vector<'static, bool>>,
                 ___E,
             >,
+        T2: ::fidl_next::Encode<::fidl_next::wire::Vector<'static, u8>, ___E>,
+        T3: ::fidl_next::Encode<::fidl_next::wire::String<'static>, ___E>,
     {
         #[inline]
         fn encode(
@@ -320,6 +417,8 @@ pub mod generic {
                 let crate::wire::ExampleUseOfVectors {
                     vector_of_uint8,
                     vector_of_vector_of_bool,
+                    const_bounded_vector,
+                    const_bounded_string,
 
                 } = out_;
             }
@@ -338,13 +437,27 @@ pub mod generic {
                 (4294967295, (4294967295, ())),
             )?;
 
+            ::fidl_next::Encode::encode(
+                self.const_bounded_vector,
+                encoder_,
+                const_bounded_vector,
+                (16, ()),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                self.const_bounded_string,
+                encoder_,
+                const_bounded_string,
+                16,
+            )?;
+
             Ok(())
         }
     }
 
-    unsafe impl<'a, ___E, T0, T1>
+    unsafe impl<'a, ___E, T0, T1, T2, T3>
         ::fidl_next::Encode<crate::wire::ExampleUseOfVectors<'static>, ___E>
-        for &'a ExampleUseOfVectors<T0, T1>
+        for &'a ExampleUseOfVectors<T0, T1, T2, T3>
     where
         ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
         ___E: ::fidl_next::Encoder,
@@ -353,6 +466,8 @@ pub mod generic {
                 ::fidl_next::wire::Vector<'static, ::fidl_next::wire::Vector<'static, bool>>,
                 ___E,
             >,
+        &'a T2: ::fidl_next::Encode<::fidl_next::wire::Vector<'static, u8>, ___E>,
+        &'a T3: ::fidl_next::Encode<::fidl_next::wire::String<'static>, ___E>,
     {
         #[inline]
         fn encode(
@@ -365,6 +480,8 @@ pub mod generic {
                 let crate::wire::ExampleUseOfVectors {
                     vector_of_uint8,
                     vector_of_vector_of_bool,
+                    const_bounded_vector,
+                    const_bounded_string,
 
                 } = out_;
             }
@@ -383,9 +500,25 @@ pub mod generic {
                 (4294967295, (4294967295, ())),
             )?;
 
+            ::fidl_next::Encode::encode(
+                &self.const_bounded_vector,
+                encoder_,
+                const_bounded_vector,
+                (16, ()),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                &self.const_bounded_string,
+                encoder_,
+                const_bounded_string,
+                16,
+            )?;
+
             Ok(())
         }
     }
 }
 
 pub use self::natural::*;
+
+pub const MAX_LEN: u32 = 16 as u32;

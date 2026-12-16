@@ -153,9 +153,6 @@
                 // TODO(https://fxbug.dev/436921256): I believe the test is wrong.
                 "ProcMountsTest.MountAdded",
 
-                // TODO(https://fxbug.dev/436979594)
-                "ProcTaskDirTest.SelfEnvironIsNotEmpty",
-
                 // TODO(https://fxbug.dev/478981256): These expectations don't match the Machina system.
                 "SysfsPowerTest.PowerDirectoryContainsExpectedContents",
                 "SysfsPowerTest.LastResumeReasonFileContainsExpectedContents",

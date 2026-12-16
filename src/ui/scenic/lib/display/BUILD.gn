@@ -2,79 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/allocation:allocation, //src/ui/scenic/lib/display/coordinator_proxy:coordinator_proxy, //src/ui/scenic/lib/scheduling:vsync_timing, //src/ui/scenic/lib/utils:utils migrate
-source_set("display") {
-  sources = [
-    "color_converter.cc",
-    "color_converter.h",
-    "display.cc",
-    "display.h",
-    "display_coordinator_listener.cc",
-    "display_coordinator_listener.h",
-    "display_manager.cc",
-    "display_manager.h",
-    "display_power_manager.cc",
-    "display_power_manager.h",
-    "util.cc",
-    "util.h",
-    "vsync_source.cc",
-    "vsync_source.h",
-    "vsync_source_manager.cc",
-    "vsync_source_manager.h",
-  ]
-
-  public_deps = [
-    ":types",
-    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//sdk/fidl/fuchsia.ui.display.color:fuchsia.ui.display.color_cpp",
-    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/fit",
-    "//sdk/lib/sys/cpp",
-    "//src/lib/fsl",
-    "//src/lib/fxl",
-    "//src/ui/scenic/lib/display/coordinator_proxy",
-    "//src/ui/scenic/lib/utils",
-    "//third_party/glm",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/inspect",
-    "//zircon/system/ulib/zx",
-  ]
-  deps = [
-    # TODO(https://fxbug.dev/42097798): Remove this when we externalize Displays.
-    "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
-    "//src/ui/scenic/lib/allocation",
-    "//src/ui/scenic/lib/scheduling:vsync_timing",
-    "//zircon/system/public",
-    "//zircon/system/ulib/fzl",
-    "//zircon/system/ulib/trace",
-  ]
-
-  # TODO(https://fxbug.dev/446717362): Scenic also has a display:: namespace.
-  assert_no_deps = [ "//src/graphics/display/lib/*" ]
-}
-
-# Temporary: put into its own source_set so that it is easy to remove all
-# dependencies at the same time.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/allocation:allocation, //src/ui/scenic/lib/display/coordinator_proxy:coordinator_proxy, //src/ui/scenic/lib/scheduling:vsync_timing, //src/ui/scenic/lib/utils:utils migrate
-source_set("singleton_display_service") {
-  sources = [
-    "singleton_display_service.cc",
-    "singleton_display_service.h",
-  ]
-
-  public_deps = [
-    ":display",
-    "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
-    "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
-    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
-    "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
-    "//sdk/lib/sys/cpp",
-    "//src/lib/fsl",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -99,6 +26,81 @@ source_set("singleton_display_service") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("display") {
+  sources = [
+    "color_converter.cc",
+    "display.cc",
+    "display_coordinator_listener.cc",
+    "display_manager.cc",
+    "display_power_manager.cc",
+    "util.cc",
+    "vsync_source.cc",
+    "vsync_source_manager.cc",
+  ]
+  public = [
+    "color_converter.h",
+    "display.h",
+    "display_coordinator_listener.h",
+    "display_manager.h",
+    "display_power_manager.h",
+    "util.h",
+    "vsync_source.h",
+    "vsync_source_manager.h",
+  ]
+  deps = [
+    "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/trace",
+  ]
+  assert_no_deps = [ "//src/graphics/display/lib/*" ]
+  visibility = [
+    ":*",
+    "//src/ui/scenic/bin:*",
+    "//src/ui/scenic/lib/display/tests:*",
+    "//src/ui/scenic/lib/flatland/*",
+  ]
+  public_deps = [
+    ":types",
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//sdk/fidl/fuchsia.ui.display.color:fuchsia.ui.display.color_cpp",
+    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit",
+    "//sdk/lib/sys/cpp",
+    "//src/lib/fsl",
+    "//src/lib/fxl",
+    "//src/ui/scenic/lib/allocation",
+    "//src/ui/scenic/lib/display/coordinator_proxy",
+    "//src/ui/scenic/lib/scheduling:vsync_timing",
+    "//src/ui/scenic/lib/utils",
+    "//third_party/glm",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("singleton_display_service") {
+  sources = [ "singleton_display_service.cc" ]
+  public = [ "singleton_display_service.h" ]
+  visibility = [
+    ":*",
+    "//src/ui/scenic/bin:*",
+    "//src/ui/scenic/lib/display/tests:*",
+  ]
+  public_deps = [
+    ":display",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+    "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+    "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
+    "//sdk/lib/sys/cpp",
+    "//src/lib/fsl",
+  ]
+}
 
 source_set("types") {
   public = [

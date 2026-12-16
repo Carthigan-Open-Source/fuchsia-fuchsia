@@ -18,7 +18,7 @@ use fidl_fuchsia_lightsensor::{
     LightSensorData as FidlLightSensorData, Rgbc as FidlRgbc, SensorRequest, SensorRequestStream,
     SensorWatchResponder,
 };
-use fidl_fuchsia_settings::LightProxy;
+use fidl_fuchsia_settings::LightWatcherProxy;
 use fidl_fuchsia_ui_brightness::ControlProxy as BrightnessControlProxy;
 use fidl_next_fuchsia_input_report::{FeatureReport, SensorFeatureReport};
 use fuchsia_inspect::NumericProperty;
@@ -268,7 +268,7 @@ enum ActiveSettingState {
 
 pub type CalibratedLightSensorHandler = LightSensorHandler<Calibrator<LedWatcherHandle>>;
 pub async fn make_light_sensor_handler_and_spawn_led_watcher(
-    light_proxy: LightProxy,
+    light_proxy: LightWatcherProxy,
     brightness_proxy: BrightnessControlProxy,
     calibration: Option<Calibration>,
     configuration: SensorConfiguration,

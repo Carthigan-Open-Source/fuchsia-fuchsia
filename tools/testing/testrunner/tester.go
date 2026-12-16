@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -132,8 +133,10 @@ func BaseTestResultFromTest(test testsharder.Test) *runtests.TestDetails {
 }
 
 type subprocessTestRun struct {
-	profileRelDir   string
-	needsPowerCycle bool
+	profileRelDir         string
+	needsPowerCycle       bool
+	populateBareLifecycle bool
+	bareRunErr            error
 }
 
 // SubprocessTester executes tests in local subprocesses.
@@ -142,6 +145,7 @@ type SubprocessTester struct {
 	dir               string
 	localOutputDir    string
 	sProps            *sandboxingProps
+	testRunsMu        sync.Mutex
 	testRuns          map[string]subprocessTestRun
 	target            targets.FuchsiaTarget
 	ffx               FFXInstance
@@ -217,14 +221,39 @@ func (t *SubprocessTester) SetupTest(ctx context.Context, test testsharder.Test)
 }
 
 func (t *SubprocessTester) setTestRun(test testsharder.Test, run subprocessTestRun) {
+	t.testRunsMu.Lock()
+	defer t.testRunsMu.Unlock()
+	if t.testRuns == nil {
+		t.testRuns = make(map[string]subprocessTestRun)
+	}
 	t.testRuns[test.Path] = run
 }
 
 func (t *SubprocessTester) getTestRun(test testsharder.Test) subprocessTestRun {
+	t.testRunsMu.Lock()
+	defer t.testRunsMu.Unlock()
 	return t.testRuns[test.Path]
 }
 
+// populateBareLifecycle derives SetupSucceeded, TeardownSucceeded, and ExitCode
+// for tests run directly by SubprocessTester without writing
+// TEST_OUTPUT_SUMMARY_PATH (for example, bare C++ gtest/zxtest host tests),
+// once testparser.Parse has populated result.Cases. Tests with no parsed cases
+// are left untouched because resultdb reports them directly under the "single"
+// scheme and setting SetupSucceeded=false would exclude normal single-case host
+// test failures from flake exoneration.
+func (t *SubprocessTester) populateBareLifecycle(test testsharder.Test, result *runtests.TestDetails) {
+	run := t.getTestRun(test)
+	if !run.populateBareLifecycle || len(result.Cases) == 0 || result.Status == runtests.TestSkipped {
+		return
+	}
+	// Bare C++ host tests use exit code 1 (GoogleTest) or 255 (-1 in zxtest)
+	// for normal test case failures.
+	result.SetLifecycleFromRunError(run.bareRunErr, 1, 255)
+}
+
 func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdout io.Writer, stderr io.Writer, outDir string) (*runtests.TestDetails, error) {
+	t.setTestRun(test, subprocessTestRun{})
 	testResult := BaseTestResultFromTest(test)
 	if test.Path == "" {
 		testResult.FailureReason = runtests.FailureReasonFromMessage(fmt.Sprintf("test %q has no `path` set", test.Name))
@@ -529,10 +558,6 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 	// execute the power cycle in ProcessResult so it runs outside the per-test
 	// timeout and grace period budget.
 	needsPowerCycle := againstDevice() && os.Getenv(constants.DMCPathEnvKey) != "" && errors.As(err, &exitErr) && exitErr.ExitCode() == 40
-	t.setTestRun(test, subprocessTestRun{
-		profileRelDir:   profileRelDir,
-		needsPowerCycle: needsPowerCycle,
-	})
 	if err == nil {
 		testResult.Status = runtests.TestSuccess
 	} else if errors.Is(err, context.DeadlineExceeded) {
@@ -544,22 +569,36 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 		testResult.FailureReason = runtests.FailureReasonFromMessage(err.Error())
 	}
 
-	if bytes, err := os.ReadFile(testOutputSummaryPath); !os.IsNotExist(err) {
-		if err != nil {
-			return testResult, fmt.Errorf("failed to read test case summary: %s", err)
-		} else {
-			var resultDetails runtests.TestResult
-			if err := json.Unmarshal(bytes, &resultDetails); err != nil {
-				return testResult, fmt.Errorf("failed to unmarshal case results: %s", err)
-			} else {
-				if resultDetails.FailureReason == nil {
-					resultDetails.FailureReason = testResult.FailureReason
-				}
-				testResult.TestResult = resultDetails
-			}
-		}
+	testRun := subprocessTestRun{
+		profileRelDir:   profileRelDir,
+		needsPowerCycle: needsPowerCycle,
 	}
-
+	bytes, readErr := os.ReadFile(testOutputSummaryPath)
+	if os.IsNotExist(readErr) {
+		testRun.populateBareLifecycle = testResult.Status != runtests.TestSkipped
+		testRun.bareRunErr = err
+		t.setTestRun(test, testRun)
+		return testResult, nil
+	}
+	t.setTestRun(test, testRun)
+	if readErr != nil {
+		return testResult, fmt.Errorf("failed to read test case summary: %s", readErr)
+	}
+	var resultDetails runtests.TestResult
+	if unmarshalErr := json.Unmarshal(bytes, &resultDetails); unmarshalErr != nil {
+		return testResult, fmt.Errorf("failed to unmarshal case results: %s", unmarshalErr)
+	}
+	if resultDetails.FailureReason == nil {
+		resultDetails.FailureReason = testResult.FailureReason
+	}
+	if testResult.Status == runtests.TestSkipped {
+		// A test parser does not know about SkippedTestExitCode and
+		// reports a non-zero exit as a setup/teardown failure. Clear
+		// those outcomes so resultdb does not synthesize a FAILED
+		// *fixture for a skipped test.
+		resultDetails.SetLifecycle(runtests.LifecycleUnobserved)
+	}
+	testResult.TestResult = resultDetails
 	return testResult, nil
 }
 
@@ -929,8 +968,23 @@ func reconnect(t *FFXTester, ctx context.Context) error {
 }
 
 func (t *FFXTester) Reconnect(ctx context.Context) error {
-	if err := ffxTesterReconnect(t, ctx); err == nil || againstDevice() {
+	err := ffxTesterReconnect(t, ctx)
+	if againstDevice() {
 		return err
+	}
+	if registryTarget := t.registryTarget(); registryTarget != "" {
+		if err != nil {
+			return err
+		}
+		// Botanist keeps the registry entry of a target addressed as
+		// `id:<serial>` current with `ffx target registry watch`, so ffx can
+		// reach the target even though its address changed. Tests read the
+		// address from the environment and the testbed config, so keep those
+		// in sync with the registry.
+		return t.syncAddressWithRegistry(ctx, registryTarget)
+	}
+	if err == nil {
+		return nil
 	}
 	if err := t.target.ResolveIP(); err != nil {
 		return fmt.Errorf("failed to resolve IP: %w", err)
@@ -947,7 +1001,73 @@ func (t *FFXTester) Reconnect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to get device addr: %w", err)
 	}
+	if err := t.setAddress(ctx, addr, ipv4, ipv6); err != nil {
+		return err
+	}
+	// Botanist runs testrunner in-process, so also point the target's own
+	// FFXInstance at the new address; later ffx calls made through it would
+	// otherwise still use the stale one.
+	if targetFFX := t.target.GetFFX(); targetFFX != nil {
+		targetFFX.SetTarget(addr.String())
+	}
+	t.ffx.SetTarget(addr.String())
+	return ffxTesterReconnect(t, ctx)
+}
 
+// registryTarget returns the target's `id:<serial>` address if, with
+// use_serial_target_id, ffx finds the target through the registry, or "".
+func (t *FFXTester) registryTarget() string {
+	targetFFX := t.target.GetFFX()
+	if targetFFX == nil || !targetFFX.Experiments.Contains(botanist.UseSerialTargetID) {
+		return ""
+	}
+	if spec := targetFFX.GetTarget(); strings.HasPrefix(spec, "id:") {
+		return spec
+	}
+	return ""
+}
+
+// syncAddressWithRegistry updates the address in the environment and the
+// testbed config to the target's IP address in the registry, if it changed.
+func (t *FFXTester) syncAddressWithRegistry(ctx context.Context, registryTarget string) error {
+	entries, err := t.target.GetFFX().LoadRegisteredTargets()
+	if err != nil {
+		return fmt.Errorf("failed to load registered targets: %w", err)
+	}
+	serial := strings.TrimPrefix(registryTarget, "id:")
+	for _, entry := range entries {
+		if entry.ID != serial {
+			continue
+		}
+		ip, ok := parseRegisteredIP(entry.Address)
+		if !ok || ip.String() == os.Getenv(botanistconstants.DeviceAddrEnvKey) {
+			return nil
+		}
+		logger.Infof(ctx, "registered address of %s changed to %s", registryTarget, ip.String())
+		// Emulators, the only targets whose address changes, are reached only
+		// over IPv6.
+		return t.setAddress(ctx, *ip, nil, ip)
+	}
+	return nil
+}
+
+// parseRegisteredIP parses a registry entry's address, which ffx writes as
+// `<ip>` or `[<ip>]:<port>`, into an IP address. It returns false for other
+// addresses, such as `usb:cid:<n>`.
+func parseRegisteredIP(address string) (*net.IPAddr, bool) {
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		address = host
+	}
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return nil, false
+	}
+	return &net.IPAddr{IP: net.IP(ip.WithZone("").AsSlice()), Zone: ip.Zone()}, true
+}
+
+// setAddress points the environment and the testbed config at the target's
+// new address.
+func (t *FFXTester) setAddress(ctx context.Context, addr net.IPAddr, ipv4 net.IP, ipv6 *net.IPAddr) error {
 	env := map[string]string{
 		botanistconstants.DeviceAddrEnvKey: addr.String(),
 		botanistconstants.IPv4AddrEnvKey:   ipv4.String(),
@@ -987,26 +1107,7 @@ func (t *FFXTester) Reconnect(ctx context.Context) error {
 			break
 		}
 	}
-	// Botanist runs testrunner in-process, so also point the target's own
-	// FFXInstance at the new address; later ffx calls made through it would
-	// otherwise still use the stale one. With use_serial_target_id, update the
-	// target's registry entry instead for a target addressed as `id:<serial>`,
-	// since ffx finds its new address there. t.ffx is a copy of the target's
-	// FFXInstance, so it is addressed the same way.
-	if targetFFX := t.target.GetFFX(); targetFFX != nil {
-		if targetFFX.Experiments.Contains(botanist.UseSerialTargetID) {
-			if err := targets.RegisterTargetAddress(t.target, addr.String()); err != nil {
-				return fmt.Errorf("updating registered target: %w", err)
-			}
-			if strings.HasPrefix(targetFFX.GetTarget(), "id:") {
-				logger.Infof(ctx, "updated the registered address of %s to %s", targetFFX.GetTarget(), addr.String())
-				return ffxTesterReconnect(t, ctx)
-			}
-		}
-		targetFFX.SetTarget(addr.String())
-	}
-	t.ffx.SetTarget(addr.String())
-	return ffxTesterReconnect(t, ctx)
+	return nil
 }
 
 // testWithFile runs `ffx test` with -test-file and returns the test result.
@@ -1146,6 +1247,8 @@ func processTestResult(runResult *ffxutil.TestRunResult, test testsharder.Test, 
 		testResult.Status = runtests.TestFailure
 	}
 	testResult.FailureReason = failureReason(testResult.Status, test.Timeout)
+	testResult.SetupSucceeded = suiteResult.SetupSucceeded
+	testResult.TeardownSucceeded = suiteResult.TeardownSucceeded
 	testResult.Tags = append(testResult.Tags, build.TestTag{Key: "test_outcome", Value: suiteResult.Outcome})
 	testResult.Runner = suiteResult.Runner
 

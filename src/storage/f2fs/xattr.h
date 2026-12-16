@@ -48,9 +48,9 @@ enum class XattrOption {
 };
 
 struct XattrHeader {
-  uint32_t magic = 0;
-  uint32_t refcount = 0;
-  uint32_t reserved[4];
+  Le32 magic = 0;
+  Le32 refcount = 0;
+  Le32 reserved[4];
 } __PACKED;
 
 constexpr size_t kXattrHeaderSlots = XattrSlots(sizeof(XattrHeader));
@@ -59,7 +59,7 @@ static_assert(kMaxXattrSlots >= kXattrHeaderSlots);
 struct XattrEntryInfo {
   uint8_t name_index;
   uint8_t name_len;
-  uint16_t value_size;
+  Le16 value_size;
 
   bool IsLast() const { return name_index == 0 && name_len == 0 && value_size == 0; }
   uint32_t Slots() const {

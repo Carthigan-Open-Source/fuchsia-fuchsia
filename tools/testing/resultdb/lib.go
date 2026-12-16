@@ -39,6 +39,8 @@ const (
 	// maxStructuredLevelLength is ResultDB's 300-byte limit for module_name,
 	// coarse_name, and fine_name in structured test identifiers.
 	maxStructuredLevelLength = 300
+	// maxArtifactIDLength is ResultDB's 256-byte limit for artifact_id.
+	maxArtifactIDLength = 256
 	// Failure reason is limited to 1024 bytes.
 	// https://source.chromium.org/chromium/infra/infra_superproject/+/main:infra/go/src/go.chromium.org/luci/resultdb/pbutil/test_result.go;l=44;drc=bfb50731e1b97d7ca771fb2d31dc7338c3db40f5
 	MaxFailureReasonLength = 1024
@@ -218,7 +220,7 @@ func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, r
 	// PRECLUDED.
 	// This must run after the test case and top-level results are collected so
 	// that the *fixture is not reported twice under the same fine_name.
-	r, ts = appendFixtureResult(r, ts, test)
+	r, exonerations, ts = appendFixtureResult(r, exonerations, ts, test)
 	return r, exonerations, ts
 }
 
@@ -297,6 +299,226 @@ func DetermineSubInvocationTarget(test *runtests.TestDetails) SubInvocationTarge
 	}
 }
 
+// SubInvocationBatch pairs a ResultDB sub-invocation target with the NDJSON temp
+// file containing all serialized UploadRequest batches for it. When
+// Target.ModuleName is empty (SubInvocationTarget{}), the file holds legacy
+// bulk-skipped batches to upload directly to the parent invocation.
+type SubInvocationBatch struct {
+	Target   SubInvocationTarget
+	FilePath string
+}
+
+// isBulkSkipped reports whether test is a caseless skipped test that should be
+// bulk-uploaded directly to the root (parent) invocation without structured
+// test IDs.
+func isBulkSkipped(test *runtests.TestDetails) bool {
+	return test.Status == runtests.TestSkipped && len(test.Cases) == 0
+}
+
+type summaryPartitioner struct {
+	tags                  []*resultpb.StringPair
+	rootPath              string
+	batchFiles            map[SubInvocationTarget]*os.File
+	parentArtifactsNeeded map[SubInvocationTarget]bool
+	suiteRunCount         map[string]int
+	bulkResults           []*sinkpb.TestResult
+	hasOversizedTestIds   bool
+}
+
+func newSummaryPartitioner(tags []*resultpb.StringPair, rootPath string) *summaryPartitioner {
+	return &summaryPartitioner{
+		tags:                  tags,
+		rootPath:              rootPath,
+		batchFiles:            make(map[SubInvocationTarget]*os.File),
+		parentArtifactsNeeded: make(map[SubInvocationTarget]bool),
+		suiteRunCount:         make(map[string]int),
+	}
+}
+
+func (p *summaryPartitioner) cleanup(priorErr error) error {
+	retErr := priorErr
+	for _, f := range p.batchFiles {
+		if err := f.Close(); err != nil && retErr == nil {
+			retErr = fmt.Errorf("failed to close batch file %s: %w", f.Name(), err)
+		}
+	}
+	if retErr != nil {
+		for _, f := range p.batchFiles {
+			_ = os.Remove(f.Name())
+		}
+	}
+	return retErr
+}
+
+func (p *summaryPartitioner) writeRequests(target SubInvocationTarget, reqs ...UploadRequest) error {
+	f, exists := p.batchFiles[target]
+	if !exists {
+		var err error
+		f, err = os.CreateTemp("", "resultdb-subinv-*.ndjson")
+		if err != nil {
+			return fmt.Errorf("failed to create batch temp file for target %v: %w", target, err)
+		}
+		p.batchFiles[target] = f
+	}
+	enc := json.NewEncoder(f)
+	for _, req := range reqs {
+		if err := enc.Encode(req); err != nil {
+			return fmt.Errorf("failed to encode upload request for target %v: %w", target, err)
+		}
+	}
+	return nil
+}
+
+func (p *summaryPartitioner) flushBulkResults() error {
+	if len(p.bulkResults) == 0 {
+		return nil
+	}
+	req, err := newUploadRequest("ReportTestResults", &sinkpb.ReportTestResultsRequest{
+		TestResults: p.bulkResults,
+	})
+	if err != nil {
+		return err
+	}
+	clear(p.bulkResults)
+	p.bulkResults = p.bulkResults[:0]
+	return p.writeRequests(SubInvocationTarget{}, req)
+}
+
+func (p *summaryPartitioner) partitionTest(test *runtests.TestDetails) error {
+	// Caseless skipped tests (e.g., unaffected tests in skipped shards on
+	// tryjobs) never executed and have no cases or artifacts needing a
+	// sub-invocation. Uploading them in bulk avoids sending them through
+	// separate rdb stream subprocesses.
+	if isBulkSkipped(test) {
+		testResult, _, testSkipped, err := testDetailsToResultSink(p.tags, test, p.rootPath)
+		if err != nil {
+			if testSkipped != "" {
+				p.hasOversizedTestIds = true
+			}
+			return nil
+		}
+		if p.bulkResults == nil {
+			p.bulkResults = make([]*sinkpb.TestResult, 0, MaxBatchSize)
+		}
+		p.bulkResults = append(p.bulkResults, testResult)
+		if len(p.bulkResults) >= MaxBatchSize {
+			return p.flushBulkResults()
+		}
+		return nil
+	}
+
+	target := DetermineSubInvocationTarget(test)
+	suiteKey := suiteArtifactPrefix(test.Name)
+	uploadReqs, testsSkipped, err := testToUploadRequests(test, p.tags, p.rootPath, p.suiteRunCount[suiteKey])
+	if err != nil {
+		return err
+	}
+	if len(testsSkipped) > 0 {
+		p.hasOversizedTestIds = true
+	}
+	if len(uploadReqs) == 0 {
+		return nil
+	}
+	if test.Status != runtests.TestSuccess && test.Status != runtests.TestSkipped {
+		p.parentArtifactsNeeded[target] = true
+	}
+	if len(test.Cases) > 0 {
+		p.suiteRunCount[suiteKey]++
+	}
+	return p.writeRequests(target, uploadReqs...)
+}
+
+func (p *summaryPartitioner) writeParentArtifacts(parentArtifacts map[string]*sinkpb.Artifact) error {
+	if len(parentArtifacts) == 0 || len(p.parentArtifactsNeeded) == 0 {
+		return nil
+	}
+	prefixed := make(map[string]*sinkpb.Artifact, len(parentArtifacts))
+	for k, v := range parentArtifacts {
+		prefixed[path.Join("parent", k)] = v
+	}
+	parentReq, err := newUploadRequest("ReportInvocationLevelArtifacts", &sinkpb.ReportInvocationLevelArtifactsRequest{
+		Artifacts: prefixed,
+	})
+	if err != nil {
+		return err
+	}
+	for target := range p.parentArtifactsNeeded {
+		if err := p.writeRequests(target, parentReq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *summaryPartitioner) batches() []SubInvocationBatch {
+	batches := make([]SubInvocationBatch, 0, len(p.batchFiles))
+	for target, f := range p.batchFiles {
+		batches = append(batches, SubInvocationBatch{
+			Target:   target,
+			FilePath: f.Name(),
+		})
+	}
+	slices.SortFunc(batches, func(a, b SubInvocationBatch) int {
+		return cmp.Or(
+			cmp.Compare(a.Target.ModuleName, b.Target.ModuleName),
+			cmp.Compare(a.Target.ModuleScheme, b.Target.ModuleScheme),
+		)
+	})
+	return batches
+}
+
+// PartitionSummarySubInvocations streams the "tests" arrays of summary.json
+// files (`summaries`) and partitions executed tests into one NDJSON temp file
+// per unique SubInvocationTarget, keeping those files open across the scan
+// until all batches are written and closed. On success, callers are responsible
+// for removing each returned batch FilePath; on error, any created temp files
+// are closed and removed.
+//
+// Caseless skipped tests are batched into legacy flat-ID ReportTestResults
+// payloads under the empty SubInvocationTarget{} for upload to the parent
+// invocation. When `parentArtifacts` is non-empty, each failing (non-passing,
+// non-skipped) target's batch file receives a trailing
+// ReportInvocationLevelArtifacts entry whose keys are prefixed with "parent/",
+// and per-suite output artifact IDs are namespaced by suite name and repeat run
+// index within ResultDB's 256-byte artifact_id limit.
+//
+// The boolean return value (`hasOversizedTestIds`) reports whether any test
+// (caseless skipped or executed) was omitted because its test ID exceeded
+// MaxTestIDLength; each omitted test is logged via log.Printf.
+func PartitionSummarySubInvocations(
+	summaries []string,
+	tags []*resultpb.StringPair,
+	artifactRoot string,
+	parentArtifacts map[string]*sinkpb.Artifact,
+) (batches []SubInvocationBatch, hasOversizedTestIds bool, retErr error) {
+	rootPath, err := filepath.Abs(artifactRoot)
+	if err != nil {
+		return nil, false, err
+	}
+
+	p := newSummaryPartitioner(tags, rootPath)
+	defer func() {
+		retErr = p.cleanup(retErr)
+		if retErr != nil {
+			batches = nil
+			hasOversizedTestIds = false
+		}
+	}()
+
+	for _, filePath := range summaries {
+		if err := forEachSummaryTest(filePath, p.partitionTest); err != nil {
+			return nil, false, fmt.Errorf("failed processing summary %s: %w", filePath, err)
+		}
+	}
+	if err := p.flushBulkResults(); err != nil {
+		return nil, false, err
+	}
+	if err := p.writeParentArtifacts(parentArtifacts); err != nil {
+		return nil, false, err
+	}
+	return p.batches(), p.hasOversizedTestIds, nil
+}
+
 // DetermineScheme inspects a test's test cases to determine the appropriate
 // ResultDB module scheme (e.g. "rust", "go", "mobly", "gtest", "flat", or "single").
 // Returns "single" if the test has no cases (indicating a standalone script/binary test).
@@ -334,32 +556,35 @@ func DetermineScheme(test *runtests.TestDetails) string {
 	}
 }
 
-// parentInvocationLevelArtifacts creates resultdb artifacts for parent invocation-level files
-// with the "parent/" key prefix to be sent to ResultDB sub-invocations.
-func parentInvocationLevelArtifacts(outputRoot string, invocationArtifacts []string) map[string]*sinkpb.Artifact {
-	artifacts := InvocationLevelArtifacts(outputRoot, invocationArtifacts)
-	parentArtifacts := make(map[string]*sinkpb.Artifact, len(artifacts))
-	for k, v := range artifacts {
-		parentArtifacts[path.Join("parent", k)] = v
+func newUploadRequest(endpoint string, msg proto.Message) (UploadRequest, error) {
+	data, err := protojson.Marshal(msg)
+	if err != nil {
+		return UploadRequest{}, fmt.Errorf("failed to marshal %s request: %w", endpoint, err)
 	}
-	return parentArtifacts
+	return UploadRequest{
+		Endpoint: endpoint,
+		Data:     data,
+	}, nil
 }
 
-// TestToUploadRequests converts a single runtests.TestDetails into serialized UploadRequests
-// suitable for sending to ResultSink endpoints.
-func TestToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPair, outputRoot string, parentArtifacts []string) ([]UploadRequest, []string, error) {
-	if len(outputRoot) == 0 {
-		outputRoot, _ = os.Getwd()
-	}
-	rootPath, _ := filepath.Abs(outputRoot)
+func testToUploadRequests(
+	test *runtests.TestDetails,
+	tags []*resultpb.StringPair,
+	rootPath string,
+	suiteRunIdx int,
+) ([]UploadRequest, []string, error) {
 	testResults, exonerations, testsSkipped := testToResultSink(test, tags, rootPath)
+	if len(testResults) == 0 && len(exonerations) == 0 {
+		return nil, testsSkipped, nil
+	}
 
-	artifacts := parentInvocationLevelArtifacts(rootPath, parentArtifacts)
-	if len(test.Cases) > 0 {
+	var artifacts map[string]*sinkpb.Artifact
+	if len(test.Cases) > 0 && len(test.OutputFiles) > 0 {
+		artifacts = make(map[string]*sinkpb.Artifact, len(test.OutputFiles))
 		for _, of := range test.OutputFiles {
 			outputFile := filepath.Join(rootPath, test.OutputDir, of)
 			if isReadable(outputFile) {
-				artifacts[artifactName(of)] = &sinkpb.Artifact{
+				artifacts[suiteArtifactName(test.Name, suiteRunIdx, of)] = &sinkpb.Artifact{
 					Body: &sinkpb.Artifact_FilePath{FilePath: outputFile},
 				}
 			} else {
@@ -369,46 +594,33 @@ func TestToUploadRequests(test *runtests.TestDetails, tags []*resultpb.StringPai
 	}
 
 	var uploadRequests []UploadRequest
-	for i := 0; i < len(testResults); i += MaxBatchSize {
-		end := min(i+MaxBatchSize, len(testResults))
-		data, err := protojson.Marshal(&sinkpb.ReportTestResultsRequest{
-			TestResults: testResults[i:end],
+	for chunk := range slices.Chunk(testResults, MaxBatchSize) {
+		req, err := newUploadRequest("ReportTestResults", &sinkpb.ReportTestResultsRequest{
+			TestResults: chunk,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal ReportTestResultsRequest: %w", err)
+			return nil, nil, err
 		}
-		uploadRequests = append(uploadRequests, UploadRequest{
-			Endpoint: "ReportTestResults",
-			Data:     data,
-		})
+		uploadRequests = append(uploadRequests, req)
 	}
-	for i := 0; i < len(exonerations); i += MaxBatchSize {
-		end := min(i+MaxBatchSize, len(exonerations))
-		data, err := protojson.Marshal(&sinkpb.ReportTestExonerationsRequest{
-			TestExonerations: exonerations[i:end],
+	for chunk := range slices.Chunk(exonerations, MaxBatchSize) {
+		req, err := newUploadRequest("ReportTestExonerations", &sinkpb.ReportTestExonerationsRequest{
+			TestExonerations: chunk,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal ReportTestExonerationsRequest: %w", err)
+			return nil, nil, err
 		}
-		uploadRequests = append(uploadRequests, UploadRequest{
-			Endpoint: "ReportTestExonerations",
-			Data:     data,
-		})
+		uploadRequests = append(uploadRequests, req)
 	}
-
 	if len(artifacts) > 0 {
-		data, err := protojson.Marshal(&sinkpb.ReportInvocationLevelArtifactsRequest{
+		req, err := newUploadRequest("ReportInvocationLevelArtifacts", &sinkpb.ReportInvocationLevelArtifactsRequest{
 			Artifacts: artifacts,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal ReportInvocationLevelArtifactsRequest: %w", err)
+			return nil, nil, err
 		}
-		uploadRequests = append(uploadRequests, UploadRequest{
-			Endpoint: "ReportInvocationLevelArtifacts",
-			Data:     data,
-		})
+		uploadRequests = append(uploadRequests, req)
 	}
-
 	return uploadRequests, testsSkipped, nil
 }
 
@@ -447,6 +659,30 @@ var invalidArtifactNameChars = regexp.MustCompile(`[^a-zA-Z0-9-_.\/]`)
 // will be uploaded as a resultDB artifact.
 func artifactName(file string) string {
 	return invalidArtifactNameChars.ReplaceAllString(file, "_")
+}
+
+func suiteArtifactPrefix(testName string) string {
+	return cmp.Or(strings.Trim(artifactName(strings.TrimPrefix(testName, "fuchsia-pkg://")), "/-."), "suite")
+}
+
+// suiteArtifactName builds a ResultDB-valid invocation artifact_id for a test
+// suite's OutputFiles, prefixing by suite name (and a leading run_<runIdx>
+// segment on repeats) and hash-truncating keys exceeding ResultDB's 256-byte
+// artifact_id limit.
+func suiteArtifactName(testName string, runIdx int, outputFile string) string {
+	filePart := cmp.Or(strings.TrimLeft(artifactName(outputFile), "/"), "artifact")
+	key := path.Join(suiteArtifactPrefix(testName), filePart)
+	if runIdx > 0 {
+		key = path.Join(fmt.Sprintf("run_%d", runIdx), key)
+	}
+	if len(key) > maxArtifactIDLength {
+		sum := sha256.Sum256([]byte(key))
+		hashSuffix := hex.EncodeToString(sum[:4])
+		// artifactName has already replaced all non-ASCII/multi-byte characters
+		// with '_', so byte-slicing key is UTF-8-safe.
+		key = key[:maxArtifactIDLength-len(hashSuffix)-1] + "_" + hashSuffix
+	}
+	return key
 }
 
 // testMetadataFields holds the BugComponent and Location shared across all
@@ -974,7 +1210,7 @@ func LegacyTestCaseIDForCase(testDetail *runtests.TestDetails, testCase *runtest
 
 // testDetailsToResultSink converts TestDetail defined in /tools/testing/runtests/runtests.go
 // to ResultSink's TestResult. Returns an error if a test result cannot be mapped to
-// result_sink.Status
+// result_sink.Status.
 func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.TestDetails, outputRoot string) (*sinkpb.TestResult, *sinkpb.TestExoneration, string, error) {
 	if len(testDetail.Name) > MaxTestIDLength {
 		log.Printf("[ERROR] Skip uploading to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testDetail.Name)
@@ -983,7 +1219,7 @@ func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.T
 
 	properties, testTags := testDetailProperties(testDetail, tags)
 	var testIDStructured *sinkpb.TestIdentifier
-	if len(testDetail.Cases) == 0 {
+	if len(testDetail.Cases) == 0 && !isBulkSkipped(testDetail) {
 		fineName, caseName := StructuredDetailIdentifier(DetermineScheme(testDetail))
 		testIDStructured = &sinkpb.TestIdentifier{
 			FineName:           fineName,

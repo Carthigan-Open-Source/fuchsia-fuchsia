@@ -22,10 +22,8 @@ group("tests") {
     "driver-runtime:tests",
     "driver-transport:tests",
     "fidl-service:tests",
-    "generic-board:tests",
     "hang-on-stop:tests",
     "isolateddevmgr:tests",
-    "multibind-composite-test:tests",
     "nonbindable:tests",
     "v2:tests",
   ]

@@ -429,6 +429,14 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if err := validateCopyFile(expr); err != nil {
 			return nil, err
 		}
+	case sanitizerExtraOptionsRule:
+		if err := validateSanitizerExtraOptions(expr); err != nil {
+			return nil, err
+		}
+	case "hwreg_asm_header":
+		if err := validateHwregAsmHeader(expr, rawAttrs); err != nil {
+			return nil, err
+		}
 	case "resource", "fuchsia_package_resource", "icu_resource", "resource_group", "fuchsia_package_resource_group", "resource_tree", "fuchsia_package_resource_collection":
 		if err := prepareResourceCall(expr, &gnTemplateName, pkgPath, hasPkgPath); err != nil {
 			return nil, err
@@ -774,6 +782,75 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		ret = append(ret, "}")
 	}
 	return ret, nil
+}
+
+const sanitizerExtraOptionsRule = "sanitizer_extra_options"
+
+// validateSanitizerExtraOptions validates a Bazel `sanitizer_extra_options()`
+// call before conversion to GN `sanitizer_extra_options()`.
+//
+// In Bazel, omitting `variant_tags` (or setting `variant_tags = []`) compiles
+// and links the options unconditionally, whereas GN `sanitizer_extra_options()`
+// requires non-empty `tags` to gate the target on active toolchain variants.
+// Require a non-empty `variant_tags` list literal so bazel2gn never silently
+// changes semantics or emits an invalid GN target.
+func validateSanitizerExtraOptions(call *syntax.CallExpr) error {
+	name, _ := callStringAttr(call, "name")
+	var hasVariantTags bool
+	for _, arg := range call.Args {
+		binaryExpr, ok := arg.(*syntax.BinaryExpr)
+		if !ok || binaryExpr.Op != syntax.EQ {
+			return fmt.Errorf("%s only accepts keyword arguments, got %T", sanitizerExtraOptionsRule, arg)
+		}
+		shouldSkip, err := hasSkipAnnotation(binaryExpr)
+		if err != nil {
+			return fmt.Errorf("failed to check skip annotation: %v", err)
+		}
+		if shouldSkip {
+			continue
+		}
+		ident, ok := binaryExpr.X.(*syntax.Ident)
+		if !ok {
+			return fmt.Errorf("expected identifier for argument name, got %T", binaryExpr.X)
+		}
+		if ident.Name != "variant_tags" {
+			continue
+		}
+		hasVariantTags = true
+		if _, hasRaw := overwrittenRaw(binaryExpr); hasRaw {
+			continue
+		}
+		listExpr, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.ListExpr)
+		if !ok {
+			return fmt.Errorf(
+				"%s(%q): `variant_tags` must be a non-empty list literal, got %T; use %s and write the GN copy by hand",
+				sanitizerExtraOptionsRule, name, binaryExpr.Y, skipAnnotation,
+			)
+		}
+		nonSkipped := 0
+		for _, elem := range listExpr.List {
+			skipElem, err := hasSkipAnnotation(elem)
+			if err != nil {
+				return fmt.Errorf("failed to check skip annotation: %v", err)
+			}
+			if !skipElem {
+				nonSkipped++
+			}
+		}
+		if nonSkipped == 0 {
+			return fmt.Errorf(
+				"%s(%q): `variant_tags` must be non-empty (GN sanitizer_extra_options() requires non-empty `tags`); use %s and write the GN copy by hand",
+				sanitizerExtraOptionsRule, name, skipAnnotation,
+			)
+		}
+	}
+	if !hasVariantTags {
+		return fmt.Errorf(
+			"%s(%q): missing `variant_tags` (Bazel omits `variant_tags` for unconditional options, while GN sanitizer_extra_options() requires non-empty `tags`); use %s and write the GN copy by hand",
+			sanitizerExtraOptionsRule, name, skipAnnotation,
+		)
+	}
+	return nil
 }
 
 // validateCmlShard enforces the `cml_shard` naming convention required for
@@ -1225,9 +1302,11 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		return genruleCmdToGN(expr.Y)
 	}
 
-	// Intercept tags attribute to sync assert_no_deps and
-	// exclude_toolchain_tags.
-	if attrName == "tags" {
+	// Intercept Bazel `tags` attribute to sync `assert_no_deps` and
+	// `exclude_toolchain_tags`. Check `lhs.Name` rather than `attrName` so
+	// other Bazel attributes mapped to GN `tags` (such as `variant_tags` on
+	// `sanitizer_extra_options()`) pass through as GN `tags`.
+	if lhs.Name == "tags" {
 		return tagsToGN(expr.Y, bazelRule, hasWithUnitTests)
 	}
 

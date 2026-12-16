@@ -440,13 +440,16 @@ impl DriverPager for DriverPagerImpl {
 #[cfg(any(test, feature = "testing"))]
 mod test_pager {
     use super::*;
+    use fuchsia_sync::Mutex;
     use fxfs_crypto::FxfsCipher;
+    use std::collections::BTreeMap;
 
     struct TestLayerObject {
         device: Arc<dyn Device>,
         object_id: u64,
         block_size: BlockSize,
         mapped: MappedVmo,
+        closed: Arc<AtomicBool>,
     }
 
     impl ObjectHandle for TestLayerObject {
@@ -499,15 +502,28 @@ mod test_pager {
         fn prefetch(&self, range: std::ops::Range<u64>) {
             self.mapped.prefetch(range)
         }
+
+        async fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+        }
     }
 
     /// Test-only `DriverPager` backed by copied `zx::Vmo`s for unit tests on non-mapper
     /// `FakeDevice`s.
-    pub struct TestVmoDriverPager;
+    pub struct TestVmoDriverPager {
+        closed_flags: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    }
 
     impl TestVmoDriverPager {
         pub fn new() -> Arc<Self> {
-            Arc::new(Self)
+            Arc::new(Self { closed_flags: Mutex::new(BTreeMap::new()) })
+        }
+
+        pub fn is_closed(&self, object_id: u64) -> bool {
+            self.closed_flags
+                .lock()
+                .get(&object_id)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
         }
     }
 
@@ -550,11 +566,14 @@ mod test_pager {
             // its contents while mapped.
             let mapped = unsafe { MappedVmo::new(vmo, size as usize) }
                 .context("Failed to map test layer VMO")?;
+            let closed = Arc::new(AtomicBool::new(false));
+            self.closed_flags.lock().insert(handle.object_id(), closed.clone());
             Ok(Some(Arc::new(TestLayerObject {
                 device: handle.store().device().clone(),
                 object_id: handle.object_id(),
                 block_size: handle.block_size(),
                 mapped,
+                closed,
             }) as Arc<dyn LayerObject>))
         }
     }

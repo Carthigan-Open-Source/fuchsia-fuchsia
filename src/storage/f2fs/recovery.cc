@@ -138,13 +138,13 @@ zx::result<F2fs::FsyncInodeList> F2fs::FindFsyncDnodes() {
       if (zx_status_t err = entry_ptr->GetVnode().RecoverInode(*inode_page); err != ZX_OK) {
         return zx::error(err);
       }
-      entry_ptr->SetSize(LeToCpu(inode_page->GetAddress<Node>()->i.i_size));
+      entry_ptr->SetSize(inode_page->GetAddress<Node>()->i.i_size);
     } else if (new_entry) {
       LockedPage ipage;
       if (zx_status_t err = GetNodeVnode().GrabLockedPage(ino, &ipage); err != ZX_OK) {
         return zx::error(err);
       }
-      entry_ptr->SetSize(LeToCpu(ipage->GetAddress<Node>()->i.i_size));
+      entry_ptr->SetSize(ipage->GetAddress<Node>()->i.i_size);
     }
 
     // Get the next block addr
@@ -197,7 +197,7 @@ zx::result<> F2fs::CheckIndexInPrevNodes(block_t blkaddr) {
 
   // Get the node page
   LockedPage node_page;
-  if (zx_status_t err = GetNodeManager().GetNodePage(LeToCpu(sum.nid), &node_page); err != ZX_OK) {
+  if (zx_status_t err = GetNodeManager().GetNodePage(sum.nid, &node_page); err != ZX_OK) {
     FX_LOGS(ERROR) << "F2fs::CheckIndexInPrevNodes, GetNodePage Error: "
                    << zx_status_get_string(err);
     return zx::error(err);
@@ -208,8 +208,8 @@ zx::result<> F2fs::CheckIndexInPrevNodes(block_t blkaddr) {
     FX_LOGS(ERROR) << "F2fs::CheckIndexInPrevNodes, GetVnode error: " << vnode.status_string();
     return vnode.take_error();
   }
-  size_t bidx = node_page.GetPage<NodePage>().StartBidxOfNode(vnode->GetAddrsPerInode()) +
-                LeToCpu(sum.ofs_in_node);
+  size_t bidx =
+      node_page.GetPage<NodePage>().StartBidxOfNode(vnode->GetAddrsPerInode()) + sum.ofs_in_node;
 
   node_page.reset();
   // Deallocate previous index in the node page

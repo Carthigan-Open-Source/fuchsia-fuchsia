@@ -11,10 +11,11 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from build.resultstore import related_invocations as rel_inv
+from build.resultstore import rs_profile, rsclient
+
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _FUCHSIA_DIR = _SCRIPT_DIR.parent.parent
-
-from build.resultstore import related_invocations as rel_inv
 
 
 def resolve_results_url(
@@ -24,16 +25,27 @@ def resolve_results_url(
 
     Note: RS_results_url directly influences rsproxy and sub-builds to format
     links to uploaded build events.
-    """
-    if "RS_results_url" in environ:
-        return environ["RS_results_url"]
-    try:
-        from build.resultstore import rs_profile
 
-        profile = rs_profile.load(fuchsia_dir, environ)
-        return profile.results_url
-    except Exception:
-        return None
+    Args:
+        fuchsia_dir: Root path of the Fuchsia checkout used to load the active
+            `RsProfile` when `RS_results_url` is absent from `environ`.
+        environ: Environment mapping to inspect for `RS_results_url` and profile
+            overrides.
+
+    Returns:
+        The resolved ResultStore base web URL string (possibly empty for
+        headless profiles), or `None` if `RS_results_url` is unset and no
+        active `RsProfile` exists on disk.
+
+    Raises:
+        ValueError: If an active profile or `FX_BUILD_RS_PROFILE` override is
+            invalid or malformed.
+        OSError: If an active profile file cannot be read.
+    """
+    if rel_inv.ENV_RESULTS_URL in environ:
+        return environ[rel_inv.ENV_RESULTS_URL]
+    profile = rs_profile.load_if_present(fuchsia_dir, environ)
+    return profile.results_url if profile is not None else None
 
 
 def prepare_ninja_invocation(
@@ -61,20 +73,23 @@ def prepare_ninja_invocation(
               linkages and NINJA_BUILD_ID for sub-build propagation.
     """
     # RS_results_url directly influences rsproxy and sub-builds to link related invocations.
-    effective_env = dict(environ)
+    child_env = dict(environ)
     results_url = (
         resolve_results_url(fuchsia_dir, environ) if fuchsia_dir else None
     )
     if results_url is not None:
-        effective_env["RS_results_url"] = results_url
-    elif "RSPROXY_FIFO" in environ and "RS_results_url" not in effective_env:
+        child_env[rel_inv.ENV_RESULTS_URL] = results_url
+    elif (
+        rsclient.ENV_RSPROXY_FIFO in environ
+        and rel_inv.ENV_RESULTS_URL not in child_env
+    ):
         raise RuntimeError(
-            "Unable to determine ResultStore URL from environment (RS_results_url) "
-            "or active profile while RSPROXY_FIFO is active."
+            "Unable to determine ResultStore URL from environment "
+            f"({rel_inv.ENV_RESULTS_URL}) or active profile while "
+            f"{rsclient.ENV_RSPROXY_FIFO} is active."
         )
 
-    linkage = rel_inv.resolve(effective_env)
-    child_env = dict(effective_env)
+    linkage = rel_inv.resolve(child_env)
     child_env.update(linkage.child_env)
     child_env["NINJA_BUILD_ID"] = linkage.invocation_id
 
@@ -115,7 +130,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             environ=env,
             fuchsia_dir=_FUCHSIA_DIR,
         )
-    except RuntimeError as e:
+    except (RuntimeError, ValueError, OSError) as e:
         sys.stderr.write(f"Error: {e}\n")
         return 1
 

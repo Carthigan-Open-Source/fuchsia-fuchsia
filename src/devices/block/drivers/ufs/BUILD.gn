@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/bazel/bazel_test_suite.gni")
 import("//build/drivers.gni")
 
@@ -33,12 +34,17 @@ fuchsia_driver_package("ufs-pdev-package") {
   export_to_bazel = true
 }
 
-fuchsia_driver_package("ufs-rust-pci-package") {
+bazel_fuchsia_package("ufs-rust-pci-package") {
+  bazel_config = "fuchsia_platform"
   package_name = "ufs-rust-pci"
-  driver_components = [ ":ufs-rust-pci" ]
-  export_to_bazel = true
+  visibility = [ ":*" ]
 }
 
+# Keep as a GN fuchsia_driver_package until downstream board input bundles
+# consume //src/devices/block/drivers/ufs:ufs-rust-pdev-package directly via
+# board_input_bundle_from_fuchsia_platform(); wrapping bazel_fuchsia_package
+# with export_fuchsia_package_to_bazel drops third-party Rust crate SPDX
+# licenses on non-stub builds (generate_licenses_spdx_stubs = false).
 fuchsia_driver_package("ufs-rust-pdev-package") {
   package_name = "ufs-rust-pdev"
   driver_components = [ ":ufs-rust-pdev" ]
@@ -406,6 +412,7 @@ fuchsia_rust_driver("ufs_rust") {
     "src/descriptors.rs",
     "src/device_manager.rs",
     "src/dma_buffer.rs",
+    "src/inline_crypto.rs",
     "src/inspect.rs",
     "src/lib.rs",
     "src/power.rs",
@@ -432,6 +439,7 @@ fuchsia_rust_driver("ufs_rust") {
     "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
     "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
+    "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
     "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -441,6 +449,7 @@ fuchsia_rust_driver("ufs_rust") {
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_rust",
     "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_rust",
     "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
@@ -477,6 +486,7 @@ if (is_fuchsia) {
       "src/descriptors.rs",
       "src/device_manager.rs",
       "src/dma_buffer.rs",
+      "src/inline_crypto.rs",
       "src/inspect.rs",
       "src/lib.rs",
       "src/power.rs",
@@ -503,6 +513,7 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
              "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
              "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
+             "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
              "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
              "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
              "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -512,6 +523,7 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_rust",
              "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_rust",
              "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
              "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
              "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
              "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
@@ -539,7 +551,6 @@ if (is_fuchsia) {
            ] + [
              "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
              "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
-             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
              "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
              "//sdk/lib/driver/fake-bti/rust",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",

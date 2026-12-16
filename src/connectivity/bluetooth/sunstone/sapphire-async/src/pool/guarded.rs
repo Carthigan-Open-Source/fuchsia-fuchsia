@@ -68,13 +68,19 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut, Drop};
 
 use sapphire_collections::AllocError;
-use sapphire_collections::vec::Vec;
+use sapphire_collections::storage::{ArrayStorage, DefaultStorageFamily};
 
-use crate::pool::{PoolCfg, PoolSlot, UnsafePool};
+use crate::pool::{PoolCfg, UnsafePool};
 
 /// An object pool providing RAII-guarded exclusive access to slots.
 pub struct Pool<T, Cfg: PoolCfg> {
     inner: UnsafePool<T, Cfg>,
+}
+
+impl<T: Default, const N: usize, Cfg: PoolCfg<Storage = ArrayStorage<N>>> Default for Pool<T, Cfg> {
+    fn default() -> Self {
+        Self::new(N).expect("ArrayStorage<N> allocates N slots")
+    }
 }
 
 impl<T, Cfg: PoolCfg> Pool<T, Cfg> {
@@ -85,10 +91,44 @@ impl<T, Cfg: PoolCfg> Pool<T, Cfg> {
     /// Returns [`AllocError`] if the backing storage fails to allocate the requested capacity.
     pub fn new(count: usize) -> Result<Self, AllocError>
     where
-        Vec<PoolSlot<T>, Cfg::Storage>: Default,
+        Cfg::Storage: DefaultStorageFamily,
         T: Default,
     {
-        Ok(Self { inner: UnsafePool::new(count)? })
+        Self::new_with(count, T::default)
+    }
+
+    /// Creates a guarded pool with capacity for `count` elements initialized by `init`.
+    ///
+    /// Calls `init` once per slot, supporting element types such as `[u8; 64]` that do not
+    /// implement [`Default`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AllocError`] if the backing storage cannot allocate `count` slots.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sapphire_async::pool::guarded::Pool;
+    /// # use sapphire_async::pool::PoolCfg;
+    /// # use sapphire_collections::storage::ArrayStorage;
+    /// # use sapphire_sync::mutex::raw::SingleThreadMutex;
+    /// # struct Cfg;
+    /// # impl PoolCfg for Cfg {
+    /// #     type Storage = ArrayStorage<2>;
+    /// #     type Mutex = SingleThreadMutex;
+    /// # }
+    ///
+    /// let pool = Pool::<[u8; 64], Cfg>::new_with(2, || [0u8; 64]).unwrap();
+    /// let mut buf = pool.try_claim().unwrap();
+    /// buf[0] = 0xAB;
+    /// assert_eq!(buf[0], 0xAB);
+    /// ```
+    pub fn new_with(count: usize, init: impl FnMut() -> T) -> Result<Self, AllocError>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        Ok(Self { inner: UnsafePool::new_with(count, init)? })
     }
 
     /// Attempts to claim an available slot from the pool synchronously, returning an [`ObjectGuard`].
@@ -202,6 +242,7 @@ mod tests {
         type Mutex = StdMutex;
     }
 
+    /// Verifies that a zero-capacity guarded pool has length 0, reports empty, and rejects claims.
     #[test]
     fn test_zero_capacity() {
         let pool = Pool::<i32, TestCfg>::new(0).expect("zero-capacity pool creation succeeds");
@@ -210,6 +251,7 @@ mod tests {
         assert!(pool.is_empty());
     }
 
+    /// Verifies basic claiming, mutation, slot indices, and reuse across guard drops.
     #[test]
     fn test_basic_lifecycle() {
         let pool = Pool::<i32, TestCfg>::new(3).expect("pool creation succeeds");
@@ -250,6 +292,7 @@ mod tests {
         assert!(pool.try_claim().is_none());
     }
 
+    /// Verifies claiming and reclaiming zero-sized element types in a guarded pool.
     #[test]
     fn test_zst() {
         let pool = Pool::<(), TestCfg>::new(5).expect("zst pool creation succeeds");
@@ -262,6 +305,7 @@ mod tests {
         assert!(pool.try_claim().is_some(), "zst slot available after drop");
     }
 
+    /// Verifies concurrent claiming and releasing across multiple threads without leaking slots.
     #[test]
     fn test_multithreaded_concurrency() {
         const CAPACITY: usize = 8;
@@ -293,6 +337,7 @@ mod tests {
         assert!(pool.try_claim().is_none(), "pool fully saturated");
     }
 
+    /// Verifies that async `claim` resolves immediately when guarded slots are available.
     #[test]
     fn test_async_guarded_claim_immediate() {
         let pool = Pool::<i32, TestCfg>::new(2).expect("pool creation succeeds");
@@ -310,6 +355,7 @@ mod tests {
         assert!(pool.try_claim().is_some());
     }
 
+    /// Verifies that async `claim` stalls when exhausted and wakes once a guard is dropped.
     #[test]
     fn test_async_guarded_claim_blocks_until_drop() {
         let pool = Pool::<i32, TestCfg>::new(1).expect("pool creation succeeds");
@@ -335,6 +381,7 @@ mod tests {
         });
     }
 
+    /// Verifies that multiple async `claim` waiters wake as guards are dropped.
     #[test]
     fn test_async_guarded_multiple_waiters() {
         let pool = Pool::<usize, TestCfg>::new(1).expect("pool creation succeeds");
@@ -365,6 +412,7 @@ mod tests {
         assert!(pool.try_claim().is_some());
     }
 
+    /// Verifies that cancelling a pending async `claim` hands the freed slot to the next waiter.
     #[test]
     fn test_async_guarded_cancellation() {
         use futures::future::FutureExt;
@@ -403,6 +451,49 @@ mod tests {
             assert!(h2.is_finished());
             assert_eq!(h2.get(), Some(0));
         });
+    }
+
+    fn build_generic_pool<T: Default, Cfg: PoolCfg>(count: usize) -> Pool<T, Cfg>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        Pool::new(count).expect("generic pool allocation succeeds")
+    }
+
+    /// Verifies `ArrayStorage<N>` `Default`, generic `DefaultStorageFamily` bounds, and `new_with`.
+    #[test]
+    fn test_default_array_storage_and_generic_bounds() {
+        struct ArrayCfg;
+        impl PoolCfg for ArrayCfg {
+            type Storage = ArrayStorage<3>;
+            type Mutex = SingleThreadMutex;
+        }
+
+        let default_pool = Pool::<u64, ArrayCfg>::default();
+        assert_eq!(default_pool.len(), 3);
+        let d0 = default_pool.try_claim().expect("slot 0 claims");
+        let d1 = default_pool.try_claim().expect("slot 1 claims");
+        let d2 = default_pool.try_claim().expect("slot 2 claims");
+        assert!(default_pool.try_claim().is_none());
+        drop((d0, d1, d2));
+
+        let pool = build_generic_pool::<u64, TestCfg>(2);
+        let mut guard = pool.try_claim().expect("claim succeeds");
+        *guard = 0x1234;
+        assert_eq!(*guard, 0x1234);
+
+        let mut next_id = 10u32;
+        let custom = Pool::<(u32, [u8; 64]), TestCfg>::new_with(3, || {
+            let id = next_id;
+            next_id += 1;
+            (id, [0xEE; 64])
+        })
+        .expect("new_with succeeds");
+        // Free list hands out slots from highest index down to 0.
+        let c0 = custom.try_claim().unwrap();
+        let c1 = custom.try_claim().unwrap();
+        let c2 = custom.try_claim().unwrap();
+        assert_eq!((c0.0, c1.0, c2.0), (12, 11, 10));
     }
 
     #[derive(Debug, Clone, Copy)]

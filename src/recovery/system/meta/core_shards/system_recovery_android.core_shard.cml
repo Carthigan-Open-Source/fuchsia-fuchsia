@@ -98,5 +98,16 @@
             from: "parent",
             to: "#system_recovery",
         },
+        {
+            // Optional product/board sibling that needs exclusive access to storage before
+            // system_recovery reads `/block/misc` or runs factory reset. Must be a lazy,
+            // run-to-exit component exposing `fuchsia.component.Binder` from `framework`.
+            protocol: "fuchsia.component.Binder",
+            from: "#pre_recovery",
+            as: "fuchsia.component.Binder.pre_recovery",
+            to: "#system_recovery",
+            availability: "optional",
+            source_availability: "unknown",
+        },
     ],
 }

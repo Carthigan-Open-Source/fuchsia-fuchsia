@@ -6,7 +6,7 @@ use component_debug::cli::{doctor_cmd_print, doctor_cmd_serialized};
 use component_debug::doctor::RouteReport;
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
-use ffx_component::rcs::{connect_to_realm_query, connect_to_route_validator};
+use ffx_component::rcs::{connect_to_realm_query, route_validator_factory};
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
@@ -28,18 +28,26 @@ impl FfxMain for DoctorTool {
 
     async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
         let realm_query = connect_to_realm_query(&self.rcs).await?;
-        let route_validator = connect_to_route_validator(&self.rcs).await?;
 
         // All errors from component_debug library are user-visible.
         if writer.is_machine() {
-            let output = doctor_cmd_serialized(self.cmd.query, route_validator, realm_query)
-                .await
-                .map_err(|e| ffx_error!(e))?;
+            let output = doctor_cmd_serialized(
+                self.cmd.query,
+                route_validator_factory(&self.rcs),
+                realm_query,
+            )
+            .await
+            .map_err(|e| ffx_error!(e))?;
             writer.machine(&output)?;
         } else {
-            doctor_cmd_print(self.cmd.query, route_validator, realm_query, writer)
-                .await
-                .map_err(|e| ffx_error!(e))?;
+            doctor_cmd_print(
+                self.cmd.query,
+                route_validator_factory(&self.rcs),
+                realm_query,
+                writer,
+            )
+            .await
+            .map_err(|e| ffx_error!(e))?;
         }
         Ok(())
     }

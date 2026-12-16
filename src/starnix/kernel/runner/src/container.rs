@@ -33,6 +33,7 @@ use fuchsia_inspect as inspect;
 use fuchsia_runtime as fruntime;
 use futures::channel::oneshot;
 use futures::{FutureExt, StreamExt, TryStreamExt};
+use role_overrides::{RoleOverrides, StringFilter};
 use serde::Deserialize;
 use serde::de::Error as _;
 use starnix_container_structured_config::Config as ContainerStructuredConfig;
@@ -44,8 +45,8 @@ use starnix_core::fs::tmpfs::TmpFs;
 use starnix_core::security;
 use starnix_core::task::container_namespace::ContainerNamespace;
 use starnix_core::task::{
-    CurrentTask, ExitStatus, Kernel, OomWatermarksMb, RoleOverrides, SCHED_CAPACITY_SCALE,
-    SchedulerManager, StringFilter, parse_cmdline,
+    CurrentTask, ExitStatus, Kernel, OomWatermarksMb, SCHED_CAPACITY_SCALE, SchedulerManager,
+    parse_cmdline,
 };
 use starnix_core::vfs::{FileSystemOptions, LookupContext, Namespace, WhatToMount};
 use starnix_logging::{
@@ -457,8 +458,8 @@ impl<'de> Deserialize<'de> for UclampRange {
 /// Specifies a role override for a class of tasks whose process, thread, cgroup, or scheduler
 /// state attributes match provided filters.
 ///
-/// Rules are sorted at container startup by [`RoleOverridesBuilder::build`] into a 4-layer
-/// `(process, thread)` identity waterfall:
+/// Rules are sorted at container startup by [`role_overrides::RoleOverridesBuilder::build`] into a
+/// 4-layer `(process, thread)` identity waterfall:
 /// 1. both process and thread filters specified (`ProcessAndThread`)
 /// 2. thread filter only (`Thread`)
 /// 3. process filter only (`Process`)

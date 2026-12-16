@@ -25,7 +25,10 @@ rustc_library(
         "misc.rs",
         "mm.rs",
         "reboot.rs",
+        "sched.rs",
         "signals.rs",
+        "task.rs",
+        "time.rs",
     ],
     crate_name = "starnix_modules_syscalls",
     crate_root = "lib.rs",
@@ -48,6 +51,7 @@ rustc_library(
         "//src/starnix/lib/starnix_types",
         "//src/starnix/lib/starnix_uapi",
         "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
@@ -64,8 +68,18 @@ rustc_test(
     ],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
-    ],
+        "//src/lib/fuchsia-async",
+        "//src/lib/test_util",
+        "//src/starnix/lib/role_overrides",
+        "//src/starnix/lib/starnix_task_command",
+        "//third_party/rust_crates/vendor:futures",
+    ] + select({
+        "@platforms//cpu:arm64": ["//src/starnix/lib/extended_pstate:lib"],
+        "//conditions:default": [],
+    }),
 )
 
 fx_packaged_binary(

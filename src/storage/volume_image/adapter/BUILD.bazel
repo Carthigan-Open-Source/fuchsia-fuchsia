@@ -1,0 +1,276 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Keep in sync with GN config("test-image-path").
+# build_flags() definitions are hand-ported rather than synced by bazel2gn.
+# LINT.IfChange(test-image-path)
+# @bazel2gn:skip
+build_flags(
+    name = "test-image-path",
+    testonly = True,
+    defines = select({
+        "@platforms//os:fuchsia": [
+            'STORAGE_VOLUME_IMAGE_ADAPTER_TEST_IMAGE_PATH="pkg/data/test_images/"',
+        ],
+        "//conditions:default": [
+            'STORAGE_VOLUME_IMAGE_ADAPTER_TEST_IMAGE_PATH="adapter_test_images/"',
+        ],
+    }),
+)
+# LINT.ThenChange(//src/storage/volume_image/adapter/BUILD.gn:test-image-path)
+
+fx_cc_library(
+    name = "options",
+    hdrs = ["adapter_options.h"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "blobfs-partition",
+    srcs = ["blobfs_partition.cc"],
+    hdrs = ["blobfs_partition.h"],
+    implementation_deps = [
+        "//src/storage/blobfs",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/utils:block-utils",
+    ],
+    deps = [
+        ":options",
+        "//sdk/lib/fit",
+        "//src/storage/volume_image:partition",
+        "//src/storage/volume_image/fvm:options",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "minfs-partition",
+    srcs = ["minfs_partition.cc"],
+    hdrs = ["minfs_partition.h"],
+    implementation_deps = [
+        "//src/storage/fvm",
+        "//src/storage/minfs",
+        "//src/storage/volume_image/utils:block-utils",
+    ],
+    deps = [
+        ":options",
+        "//sdk/lib/fit",
+        "//src/storage/volume_image:partition",
+        "//src/storage/volume_image/fvm:options",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "empty-partition",
+    srcs = ["empty_partition.cc"],
+    hdrs = ["empty_partition.h"],
+    implementation_deps = ["//src/storage/fvm"],
+    deps = [
+        ":options",
+        "//sdk/lib/fit",
+        "//src/storage/volume_image:partition",
+        "//src/storage/volume_image/fvm:options",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "commands",
+    srcs = [
+        "commands/arguments.cc",
+        "commands/create.cc",
+        "commands/extend.cc",
+        "commands/pave.cc",
+        "commands/size.cc",
+    ],
+    hdrs = ["commands.h"],
+    implementation_deps = [
+        ":blobfs-partition",
+        ":empty-partition",
+        ":minfs-partition",
+        "//src/storage/fvm",
+        "//src/storage/minfs",
+        "//src/storage/volume_image/fvm:fvm-descriptor",
+        "//src/storage/volume_image/fvm:fvm-image-extend",
+        "//src/storage/volume_image/fvm:fvm-sparse-image",
+        "//src/storage/volume_image/utils:block-io",
+        "//src/storage/volume_image/utils:fd-io",
+        "//src/storage/volume_image/utils:lz4-compression",
+    ],
+    visibility = ["//src/storage/bin/fvm:__pkg__"],
+    deps = [
+        ":options",
+        "//sdk/lib/fit",
+        "//src/storage/volume_image/fvm:options",
+    ],
+    alwayslink = True,
+)
+
+host_test_data_files(
+    name = "host-test-images",
+    testonly = True,
+    srcs = [
+        ":test-blobfs-image-gen",
+        ":test-fvm-sparse-image-gen",
+        ":test-fvm-sparse-small-image-gen",
+        ":test-minfs-image-gen",
+    ],
+    dest_dir = "adapter_test_images",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Kept as hand-written compiled_action/generated_file targets above the
+# sentinel in BUILD.gn.
+# @bazel2gn:skip
+genrule(
+    name = "test-blobfs-image-gen",
+    testonly = True,
+    srcs = [
+        "test_data/file1.ext1",
+        "test_data/file2.ext2",
+        "test_data/file3.ext3",
+    ],
+    outs = ["test_blobfs.blk"],
+    cmd = "$(execpath //src/storage/blobfs/tools:blobfs) $@ create --blob $(execpath test_data/file1.ext1) --blob $(execpath test_data/file2.ext2) --blob $(execpath test_data/file3.ext3)",
+    tools = ["//src/storage/blobfs/tools:blobfs"],
+)
+
+# @bazel2gn:skip
+genrule(
+    name = "test-minfs-image-manifest",
+    testonly = True,
+    srcs = [
+        "test_data/file1.ext1",
+        "test_data/file2.ext2",
+        "test_data/file3.ext3",
+    ],
+    outs = ["test_minfs.manifest"],
+    cmd = "printf 'test_data/file1.ext1=file1.ext1\\ntest_data/file2.ext2=file2.ext2\\ntest_data/file3.ext3=file3.ext3\\n' > $@",
+)
+
+# @bazel2gn:skip
+genrule(
+    name = "test-minfs-image-gen",
+    testonly = True,
+    srcs = [
+        "test_data/file1.ext1",
+        "test_data/file2.ext2",
+        "test_data/file3.ext3",
+        ":test-minfs-image-manifest",
+    ],
+    outs = ["test_minfs.blk"],
+    cmd = "cp $(execpath test_data/file1.ext1) $(execpath test_data/file2.ext2) $(execpath test_data/file3.ext3) $(@D)/ && $(execpath //src/storage/minfs/tools:minfs) $@ create --manifest $(execpath :test-minfs-image-manifest)",
+    tools = ["//src/storage/minfs/tools:minfs"],
+)
+
+# @bazel2gn:skip
+genrule(
+    name = "test-fvm-sparse-image-gen",
+    testonly = True,
+    srcs = [
+        ":test-blobfs-image-gen",
+        ":test-minfs-image-gen",
+    ],
+    outs = ["test_fvm.sparse.blk"],
+    cmd = "$(execpath @gn_targets//toolchain_host_x64/src/storage/bin/fvm:fvm) $@ sparse --compress lz4 --slice 8388608 --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --minimum-inodes 600000 --minimum-data-bytes 10M --maximum-bytes 218103808 --reserve-slices 4",
+    tools = ["@gn_targets//toolchain_host_x64/src/storage/bin/fvm"],
+)
+
+# @bazel2gn:skip
+genrule(
+    name = "test-fvm-sparse-small-image-gen",
+    testonly = True,
+    srcs = [
+        ":test-blobfs-image-gen",
+        ":test-minfs-image-gen",
+    ],
+    outs = ["test_fvm_small.sparse.blk"],
+    cmd = "$(execpath @gn_targets//toolchain_host_x64/src/storage/bin/fvm:fvm) $@ sparse --compress lz4 --slice 32k --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --reserve-slices 4",
+    tools = ["@gn_targets//toolchain_host_x64/src/storage/bin/fvm"],
+)
+
+fx_cc_library(
+    name = "adapter-tests",
+    testonly = True,
+    srcs = [
+        "blobfs_partition_test.cc",
+        "commands/arguments_test.cc",
+        "commands/create_test.cc",
+        "commands/extend_test.cc",
+        "commands/file_client.cc",
+        "commands/file_client.h",
+        "commands/pave_test.cc",
+        "commands/size_test.cc",
+        "empty_partition_test.cc",
+        "minfs_partition_test.cc",
+    ],
+    build_flags = [":test-image-path"],
+    data = select({
+        "//build/bazel/platforms:is_host_os": [":host-test-images"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        ":blobfs-partition",
+        ":commands",
+        ":empty-partition",
+        ":minfs-partition",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/blobfs",
+        "//src/storage/fvm",
+        "//src/storage/gpt",
+        "//src/storage/minfs",
+        "//src/storage/volume_image/fvm:fvm-image-extend",
+        "//src/storage/volume_image/fvm:fvm-sparse-image",
+        "//src/storage/volume_image/utils:block-utils",
+        "//src/storage/volume_image/utils:fd-io",
+        "//src/storage/volume_image/utils:fd-test-helper",
+        "//src/storage/volume_image/utils:lz4-compression",
+        "@com_google_googletest//:gtest",
+    ],
+    # Needs reviewer attention (target_compatible_with): commands/file_client.h
+    # and commands/create_test.cc unconditionally include Fuchsia-only
+    # FIDL/fdio headers (<fidl/fuchsia.io/cpp/wire.h>, <lib/fdio/directory.h>),
+    # and the GN consumer (storage-volume-image-adapter-test) is Fuchsia-only.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/storage/volume_image:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "adapter-integration-test",
+    srcs = ["adapter_integration_test.cc"],
+    build_flags = [":test-image-path"],
+    # Uses Fuchsia-only FIDL, fdio-caller, and storage_driver_test_support deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":blobfs-partition",
+        ":empty-partition",
+        ":minfs-partition",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/blobfs",
+        "//src/storage/fvm",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/fs_management/cpp:fs-management",
+        "//src/storage/testing:storage_driver_test_support",
+        "//src/storage/volume_image/fvm:fvm-descriptor",
+        "//src/storage/volume_image/fvm:fvm-sparse-image",
+        "//src/storage/volume_image/utils:block-utils",
+        "//src/storage/volume_image/utils:fd-io",
+        "@com_google_googletest//:gtest",
+    ],
+)

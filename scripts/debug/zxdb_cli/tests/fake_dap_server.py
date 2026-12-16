@@ -336,7 +336,7 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
         port = portpicker.pick_unused_port()
         proc: subprocess.Popen[Any] | None = None
         read_fd: int | None = None
-        write_fd: int | None = None
+        ready_dir: tempfile.TemporaryDirectory[str] | None = None
         stdout_file: Any = None
         stderr_file: Any = None
 
@@ -344,8 +344,10 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
         self.fake_dap_server = await self.start_fake_dap_server(port)
 
         try:
-            read_fd, write_fd = os.pipe()
-            os.set_inheritable(write_fd, True)
+            ready_dir = tempfile.TemporaryDirectory(prefix="zxdb-ready-")
+            ready_fifo = os.path.join(ready_dir.name, "ready.fifo")
+            os.mkfifo(ready_fifo, 0o600)
+            read_fd = os.open(ready_fifo, os.O_RDWR | os.O_NONBLOCK)
 
             # Start Daemon manually
             # Tests are run as a .pyz file, so sys.path[0] is the .pyz archive.
@@ -355,7 +357,7 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
                 daemon_path,
                 "--port",
                 str(port),
-                f"--ready-fd={write_fd}",
+                f"--ready-fifo={ready_fifo}",
             ]
 
             # zxdb-daemon expects to be executed from the context of fuchsia-vendored-python, which is
@@ -370,16 +372,11 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
                 stdout=stdout_file,
                 stderr=stderr_file,
                 start_new_session=True,
-                pass_fds=[write_fd],
             )
             setattr(proc, "stdout_file", stdout_file)
             setattr(proc, "stderr_file", stderr_file)
 
-            # Close write end in parent
-            os.close(write_fd)
-            write_fd = None
-
-            # Wait for signal on the pipe
+            # Wait for signal on the readiness FIFO
             loop = asyncio.get_running_loop()
             future = loop.create_future()
 
@@ -403,6 +400,8 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
                 loop.remove_reader(read_fd)
             os.close(read_fd)
             read_fd = None
+            ready_dir.cleanup()
+            ready_dir = None
 
             # Perform handshake to ensure daemon is connected to DAP server
             reader, writer = await asyncio.open_unix_connection(UDS_PATH)
@@ -454,9 +453,9 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
                     os.close(read_fd)
                 except OSError:
                     pass
-            if write_fd is not None:
+            if ready_dir is not None:
                 try:
-                    os.close(write_fd)
+                    ready_dir.cleanup()
                 except OSError:
                     pass
             if stdout_file and not stdout_file.closed:

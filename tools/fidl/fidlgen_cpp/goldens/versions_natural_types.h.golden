@@ -31,7 +31,11 @@ class Union;
 
 using Alias = ::std::string;
 
+using ReplacedWithAlias = ::test_versions::ReplacementEnum;
+
 constexpr uint32_t kConst = 0u;
+
+constexpr uint64_t kReplacedConst = 20u;
 
 constexpr bool kAddedAtNext = true;
 
@@ -102,11 +106,20 @@ class Table {
 
   Table& x(std::optional<uint32_t> value);
 
+  const std::optional<uint64_t>& replaced_field() const;
+  ::std::optional<uint64_t>& replaced_field();
+
+  // Setter for replaced_field.
+  //
+
+  Table& replaced_field(std::optional<uint64_t> value);
+
   Table(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
 
  private:
   struct Storage_ final {
     ::std::optional<uint32_t> x;
+    ::std::optional<uint64_t> replaced_field;
   };
 
   // TODO(https://fxbug.dev/42172795): Box the storage.
@@ -114,19 +127,21 @@ class Table {
   friend struct ::fidl::internal::NaturalTableCodingTraits<::test_versions::Table>;
   friend struct ::fidl::internal::MemberVisitor<::test_versions::Table>;
   static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalTableMember<Storage_, uint32_t, fidl::internal::NaturalCodingConstraintEmpty>{
-      1, &Storage_::x});
+                                                       1, &Storage_::x},
+                                                   ::fidl::internal::NaturalTableMember<Storage_, uint64_t, fidl::internal::NaturalCodingConstraintEmpty>{3, &Storage_::replaced_field});
 };
 
 class Union {
  private:
   using Storage_ =
       std::variant<
-          std::monostate, uint32_t>;
+          std::monostate, uint32_t, uint32_t>;
 
  public:
   // TODO: share union tag types between wire & natural.
   enum class Tag : fidl_union_tag_t {
-    kX = 1,  // 0x1
+    kX = 1,         // 0x1
+    kRenamedY = 2,  // 0x2
     _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
   };
 
@@ -143,6 +158,14 @@ class Union {
   //
 
   Union& x(uint32_t value);
+  static Union WithRenamedY(uint32_t val);
+  const ::fidl::internal::UnionMemberView<2, Storage_> renamed_y() const;
+  ::fidl::internal::UnionMemberView<2, Storage_> renamed_y();
+
+  // Sets the union to hold the renamed_y member.
+  //
+
+  Union& renamed_y(uint32_t value);
 
   Union(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
 
@@ -150,7 +173,7 @@ class Union {
   std::shared_ptr<Storage_> storage_;
   friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_versions::Union>;
   static constexpr auto kMembers = std::make_tuple(
-      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
 
   explicit Union(std::shared_ptr<Storage_> storage);
 
@@ -196,7 +219,7 @@ struct TypeTraits<::test_versions::Table> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 2;
   static constexpr uint32_t kPrimarySize = 16;
-  static constexpr uint32_t kMaxOutOfLine = 8;
+  static constexpr uint32_t kMaxOutOfLine = 32;
   static constexpr bool kHasPointer = true;
 };
 
@@ -238,6 +261,14 @@ struct internal::NaturalCodingTraits<::test_versions::Bits, ::fidl::internal::Na
   static void Decode(internal::NaturalDecoder* decoder, ::test_versions::Bits* value, size_t offset, size_t recursion_depth);
 };
 
+template <>
+struct internal::NaturalCodingTraits<::test_versions::ReplacementEnum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint32_t);
+  static constexpr bool kIsMemcpyCompatible = true;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_versions::ReplacementEnum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_versions::ReplacementEnum* value, size_t offset, size_t recursion_depth);
+};
 template <>
 struct internal::NaturalCodingTraits<::test_versions::Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
   static constexpr size_t kInlineSize = sizeof(uint32_t);

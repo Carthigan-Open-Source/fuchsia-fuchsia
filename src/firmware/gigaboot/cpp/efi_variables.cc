@@ -47,7 +47,9 @@ fit::result<efi_status, EfiVariables::EfiVariableInfo> EfiVariables::EfiQueryVar
 }
 
 fit::result<efi_status> EfiVariables::EfiGetNextVariableName(efi::VariableId& variable_id) const {
-  auto [name_utf8, name_ucs2] = variable_id.name.TakeData();
+  // Copy the current name into a UCS-2 buffer for UEFI to update. |variable_id| is only modified
+  // on success.
+  fbl::Vector<char16_t> name_ucs2 = std::get<1>(efi::String(variable_id.name).TakeData());
   for (size_t i = 0; i < 2; i++) {
     // Get next variable name
     size_t variable_name_size = name_ucs2.size() * sizeof(name_ucs2[0]);
@@ -58,7 +60,6 @@ fit::result<efi_status> EfiVariables::EfiGetNextVariableName(efi::VariableId& va
       continue;
     }
     if (EFI_ERROR(status)) {
-      variable_id.name = efi::String(std::move(name_utf8));
       return fit::error(status);
     }
 
@@ -67,7 +68,6 @@ fit::result<efi_status> EfiVariables::EfiGetNextVariableName(efi::VariableId& va
     return fit::ok();
   }
 
-  variable_id.name = efi::String(std::move(name_utf8));
   return fit::error(EFI_ABORTED);
 }
 

@@ -6,7 +6,6 @@
     <localimport file="goldfish-opengl"/>
     <localimport file="icu"/>
     <localimport file="pylibs/pylibs"/>
-    <localimport file="vulkan-cereal"/>
     <localimport file="gfxstream"/>
   </imports>
   <projects>
@@ -25,11 +24,6 @@
              remote="https://fuchsia.googlesource.com/third_party/acpica"
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="55eeacd4e0d697172b558e77ef469e7f8cb0e559"/>
-    <project name="third_party/alacritty"
-             path="third_party/alacritty-migrating/src"
-             remote="https://fuchsia.googlesource.com/third_party/github.com/alacritty/alacritty"
-             gerrithost="https://fuchsia-review.googlesource.com"
-             revision="a334c65a5b362d6ea5f1d2fc55243ab1e4e36e70"/>
     <project name="third_party/android/platform/external/aac"
              path="third_party/android/platform/external/aac/src"
              remote="https://fuchsia.googlesource.com/third_party/android/platform/external/aac"
@@ -78,10 +72,6 @@
              path="third_party/android/platform/system/core"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core"
              revision="a3b721a32242006b59cb12bd62c9133632af3a2d"/>
-    <project name="third_party/android/platform/system/bt"
-             path="third_party/android/platform/system/bt"
-             remote="https://fuchsia.googlesource.com/third_party/android/platform/system/bt"
-             revision="15415cb58f78e37dbf4c4007c11c160aa9f63278"/>
     <project name="third_party/android.googlesource.com/platform/system/libbase"
              path="third_party/android/platform/system/libbase"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/libbase"
@@ -108,12 +98,12 @@
     <project name="third_party/crashpad"
              path="third_party/crashpad/src"
              remote="https://fuchsia.googlesource.com/third_party/crashpad"
-             revision="fb7e175a5eeb105d241dc5d73f3c9575be200c22"
+             revision="77decf73f3bbeb75386b281a746902c862461c7a"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="chromium/mini_chromium"
              path="third_party/mini_chromium/src"
              remote="https://chromium.googlesource.com/chromium/mini_chromium"
-             revision="97b2155adfa2af55d403454a3da24cf1991ed879"
+             revision="c0f34f0f19e90353bf684b5f180934aedcf9a59f"
              gerrithost="https://chromium-review.googlesource.com"/>
     <project name="third_party/google/double-conversion"
              path="third_party/double-conversion/src"
@@ -174,7 +164,7 @@
              path="third_party/shac-project/generic-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/generic-checks"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="e0b5f7c18286739809636e0fbb74bbadcc49d1de"/>
+             revision="e34de3c9a773fbf084d1703d8cd6fc5a029468e9"/>
     <project name="third_party/shac-project/fuchsia-checks"
              path="third_party/shac-project/fuchsia-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/fuchsia-checks"
@@ -292,11 +282,11 @@
     <project name="linux-syscall-support"
              path="third_party/linux-syscall-support/src"
              remote="https://chromium.googlesource.com/linux-syscall-support"
-             revision="b4205548fe543c342787e15901f3bc7fad83bbb2"/>
+             revision="01f58c4b1e77c60273e42d13237fae00734b24f6"/>
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="6759b443a56bf668ecd7338ca3eee363e8476320"/>
+             revision="35b543420708b86a96f4cb24edeb3d5e9095db63"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -408,15 +398,15 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="de6301a419ef87cf30964f4b72c73d6d5b37a740"/>
     <project name="third_party/perfetto"
-             path="third_party/perfetto"
+             path="third_party/perfetto/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="9f8ad07b47360da22d4d41a6d78c0e5263382710" />
+             revision="da7bcee7771095dfd6c74ccbbee26fac96c7d6a2" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="33d735794671e427fdb7aca620519180009cb0a9"/>
+             revision="2338e0f3e6737847c87597b9a8ac3475e3e39970"/>
     <project name="third_party/github.com/google/python_portpicker"
              path="third_party/python_portpicker/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker"

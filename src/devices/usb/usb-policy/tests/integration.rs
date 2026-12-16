@@ -544,3 +544,187 @@ async fn test_usb_policy_watches_role_service() -> Result<(), Error> {
     assert_eq!(peripheral.address, Some(42));
     Ok(())
 }
+
+#[fuchsia::test]
+async fn test_multi_port_role_service_discovery_and_health_report() -> Result<(), Error> {
+    let builder = RealmBuilder::new().await?;
+    let policy =
+        builder.add_child("policy", "#meta/usb-policy.cm", ChildOptions::new().eager()).await?;
+
+    let (ready_tx, mut ready_rx) = fmpsc::unbounded::<&'static str>();
+    let mock_service = builder
+        .add_local_child(
+            "mock_multi_port_service",
+            move |handles: LocalComponentHandles| {
+                let ready_tx = ready_tx.clone();
+                Box::pin(async move {
+                    enum MultiReq {
+                        Controller(fpolicy::ControllerRequestStream),
+                        Role(
+                            &'static str,
+                            fconnector::DataRole,
+                            bool,
+                            fpolicy::RoleWatcherRequestStream,
+                        ),
+                    }
+                    let mut multi_fs = ServiceFs::new();
+                    let mut multi_svc = multi_fs.dir("svc");
+                    multi_svc.add_fidl_service_instance(
+                        "default",
+                        |req: fpolicy::ServiceRequest| match req {
+                            fpolicy::ServiceRequest::Controller(stream) => {
+                                MultiReq::Controller(stream)
+                            }
+                        },
+                    );
+                    multi_svc.add_fidl_service_instance(
+                        "port_usbc",
+                        |req: fpolicy::RoleServiceRequest| match req {
+                            fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                MultiReq::Role("usb-c", fconnector::DataRole::Device, false, stream)
+                            }
+                        },
+                    );
+                    multi_svc.add_fidl_service_instance(
+                        "port_usba",
+                        |req: fpolicy::RoleServiceRequest| match req {
+                            fpolicy::RoleServiceRequest::Watcher(stream) => {
+                                MultiReq::Role("usb-a", fconnector::DataRole::Host, true, stream)
+                            }
+                        },
+                    );
+                    multi_fs.serve_connection(handles.outgoing_dir)?;
+                    multi_fs
+                        .for_each_concurrent(None, |req| {
+                            let ready_tx = ready_tx.clone();
+                            async move {
+                                match req {
+                                    MultiReq::Controller(stream) => {
+                                        let _ =
+                                            handle_controller_stream_generic(stream, None).await;
+                                    }
+                                    MultiReq::Role(port_id, role, fixed_role, mut stream) => {
+                                        let mut sent = false;
+                                        while let Some(Ok(
+                                            fpolicy::RoleWatcherRequest::WatchRole { responder },
+                                        )) = stream.next().await
+                                        {
+                                            if !sent {
+                                                let _ = responder.send(Ok(&fpolicy::RoleUpdate {
+                                                    data_role: Some(role),
+                                                    port_id: Some(port_id.to_string()),
+                                                    fixed_role: Some(fixed_role),
+                                                    ..Default::default()
+                                                }));
+                                                sent = true;
+                                            } else {
+                                                // Second WatchRole confirms usb-policy processed
+                                                // the initial update and parked its next get.
+                                                let _ = ready_tx.unbounded_send(port_id);
+                                                let _parked = responder;
+                                                let () = std::future::pending().await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    Ok(())
+                })
+            },
+            ChildOptions::new(),
+        )
+        .await?;
+
+    builder
+        .add_route(
+            Route::new()
+                .capability(Capability::service_by_name("fuchsia.hardware.usb.policy.Service"))
+                .capability(Capability::service_by_name("fuchsia.hardware.usb.policy.RoleService"))
+                .from(&mock_service)
+                .to(&policy),
+        )
+        .await?;
+    builder
+        .add_route(
+            Route::new()
+                .capability(Capability::protocol_by_name("fuchsia.logger.LogSink"))
+                .capability(Capability::dictionary("diagnostics"))
+                .from(Ref::parent())
+                .to(&policy),
+        )
+        .await?;
+    builder
+        .add_route(
+            Route::new()
+                .capability(Capability::protocol_by_name("fuchsia.usb.policy.Health"))
+                .capability(Capability::protocol_by_name("fuchsia.usb.policy.PolicyProvider"))
+                .from(&policy)
+                .to(Ref::parent()),
+        )
+        .await?;
+
+    let instance = builder.build().await?;
+    let child_name = instance.root.child_name();
+
+    // Wait deterministically until both RoleWatchers have observed their initial updates and
+    // issued their follow-up hanging get.
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.len() < 2 {
+        let port = ready_rx
+            .next()
+            .await
+            .ok_or_else(|| format_err!("mock multi-port RoleService closed early"))?;
+        seen.insert(port);
+    }
+
+    // Also wait until controller Configured(42) is observed by usb-policy.
+    let (provider_proxy, server_end) = create_proxy::<usb_policy::PolicyProviderMarker>();
+    instance.root.connect_request_to_named_protocol_at_exposed_dir(
+        "fuchsia.usb.policy.PolicyProvider",
+        server_end.into_channel(),
+    )?;
+    let mut update =
+        provider_proxy.watch_device_state().await?.expect("Failed to watch device state");
+    while update.state != Some(fpolicy::DeviceState::Configured) {
+        update = provider_proxy.watch_device_state().await?.expect("Failed to watch device state");
+    }
+
+    let data = read_policy_inspect(child_name).await?;
+    assert_data_tree!(data, root: contains {
+        policy_state: contains {
+            current_role: "MultiPort",
+            ports: {
+                "usb-a": "Host",
+                "usb-c": "Device",
+            },
+        },
+    });
+
+    let health_proxy: usb_policy::HealthProxy =
+        instance.root.connect_to_protocol_at_exposed_dir()?;
+    let report = health_proxy
+        .get_report()
+        .await?
+        .map_err(|status| anyhow::anyhow!("get_report failed: {status}"))?;
+    let ports = report.ports.as_deref().ok_or_else(|| format_err!("expected ports"))?;
+    assert_eq!(ports.len(), 2);
+    assert_eq!(ports[0].id.as_deref(), Some("usb-a"));
+    assert_eq!(ports[0].data_role, Some(fconnector::DataRole::Host));
+    assert_eq!(ports[0].cable_status, None);
+    assert_eq!(ports[1].id.as_deref(), Some("usb-c"));
+    assert_eq!(ports[1].data_role, Some(fconnector::DataRole::Device));
+    assert_eq!(ports[1].cable_status, Some(usb_policy::CableStatus::Connected));
+    assert_eq!(ports[1].active_controller_id.as_deref(), Some("peripheral"));
+    let controllers = report.controllers.as_deref().unwrap_or(&[]);
+    assert_eq!(controllers.len(), 1);
+    assert_eq!(controllers[0].id.as_deref(), Some("peripheral"));
+    let peripheral = match controllers[0].details.as_ref() {
+        Some(usb_policy::ControllerDetails::Peripheral(p)) => p,
+        other => return Err(format_err!("expected peripheral controller, got {other:?}")),
+    };
+    assert_eq!(peripheral.state, Some(fpolicy::DeviceState::Configured));
+    assert_eq!(peripheral.address, Some(42));
+    Ok(())
+}

@@ -293,8 +293,8 @@ zx::result<> CreateFvmData(const MountOptions& options, Superblock* info,
 // structures of the filesystem.
 zx::result<> VerifySlicesSize(const Superblock& info, const TransactionLimits& limits,
                               size_t blocks_per_slice) {
-  size_t ibm_blocks_needed = (info.inode_count + kMinfsBlockBits - 1) / kMinfsBlockBits;
-  size_t ibm_blocks_allocated = info.ibm_slices * blocks_per_slice;
+  uint64_t ibm_blocks_needed = BlocksRequiredForBits(info.inode_count);
+  uint64_t ibm_blocks_allocated = uint64_t{info.ibm_slices} * blocks_per_slice;
   if (ibm_blocks_needed > ibm_blocks_allocated) {
     FX_LOGS(ERROR) << "Not enough slices for inode bitmap";
     return zx::error(ZX_ERR_INVALID_ARGS);
@@ -304,8 +304,8 @@ zx::result<> VerifySlicesSize(const Superblock& info, const TransactionLimits& l
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  size_t abm_blocks_needed = (info.block_count + kMinfsBlockBits - 1) / kMinfsBlockBits;
-  size_t abm_blocks_allocated = info.abm_slices * blocks_per_slice;
+  uint64_t abm_blocks_needed = BlocksRequiredForBits(info.block_count);
+  uint64_t abm_blocks_allocated = uint64_t{info.abm_slices} * blocks_per_slice;
   if (abm_blocks_needed > abm_blocks_allocated) {
     FX_LOGS(ERROR) << "Not enough slices for block bitmap";
     return zx::error(ZX_ERR_INVALID_ARGS);
@@ -315,8 +315,8 @@ zx::result<> VerifySlicesSize(const Superblock& info, const TransactionLimits& l
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  size_t ino_blocks_needed = (info.inode_count + kMinfsInodesPerBlock - 1) / kMinfsInodesPerBlock;
-  size_t ino_blocks_allocated = info.ino_slices * blocks_per_slice;
+  uint64_t ino_blocks_needed = BlocksRequiredForInode(info.inode_count);
+  uint64_t ino_blocks_allocated = uint64_t{info.ino_slices} * blocks_per_slice;
   if (ino_blocks_needed > ino_blocks_allocated) {
     FX_LOGS(ERROR) << "Not enough slices for inode table";
     return zx::error(ZX_ERR_INVALID_ARGS);
@@ -528,12 +528,18 @@ zx::result<> CheckSuperblock(const Superblock& info, uint32_t max_blocks) {
       return zx::error(ZX_ERR_BAD_STATE);
     }
   } else {
+    if (info.slice_size == 0 || info.slice_size % info.BlockSize() != 0) {
+      FX_LOGS(ERROR) << "invalid slice size: " << info.slice_size;
+      return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
+    }
     const size_t kBlocksPerSlice = info.slice_size / info.BlockSize();
     zx::result<> status;
 #ifdef __Fuchsia__
-    status = CheckSlices(info, kBlocksPerSlice, device, /*repair_slices=*/false);
-    if (status.is_error()) {
-      return status.take_error();
+    if (device != nullptr) {
+      status = CheckSlices(info, kBlocksPerSlice, device, /*repair_slices=*/false);
+      if (status.is_error()) {
+        return status.take_error();
+      }
     }
 #endif
     status = VerifySlicesSize(info, limits, kBlocksPerSlice);
@@ -543,6 +549,12 @@ zx::result<> CheckSuperblock(const Superblock& info, uint32_t max_blocks) {
   }
   return zx::ok();
 }
+
+#ifdef __Fuchsia__
+zx::result<> CheckSuperblock(const Superblock& info, uint32_t max_blocks) {
+  return CheckSuperblock(info, nullptr, max_blocks);
+}
+#endif
 
 #ifndef __Fuchsia__
 BlockOffsets::BlockOffsets(const Bcache& bc, const SuperblockManager& sb) {
@@ -745,12 +757,11 @@ void Minfs::CommitTransaction(std::unique_ptr<Transaction> transaction) {
        // data until the transaction is complete (and we could end up doing that if the vnode
        // gets destroyed and then quickly recreated).
        .complete_callback = [pinned_vnodes = transaction->RemovePinnedVnodes()] {},
-       .error_callback =
-           [this](zx_status_t status) {
-             if (GetMutableBcache()->die_on_mutation_failure()) {
-               ZX_PANIC("Minfs asynchronous commit failed: %s", zx_status_get_string(status));
-             }
-           }});
+       .error_callback = [this](zx_status_t status) {
+         if (GetMutableBcache()->die_on_mutation_failure()) {
+           ZX_PANIC("Minfs asynchronous commit failed: %s", zx_status_get_string(status));
+         }
+       }});
   if (status != ZX_OK && GetMutableBcache()->die_on_mutation_failure()) {
     ZX_PANIC("Minfs synchronous commit failed: %s", zx_status_get_string(status));
   }

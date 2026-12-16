@@ -163,8 +163,6 @@ library_headers("ddk-metadata-headers") {
     "//src/devices/gpio/drivers/gpio:*",
     "//src/devices/i2c/drivers/intel-i2c:*",
     "//src/devices/power/drivers/power:*",
-    "//src/devices/serial/drivers/ftdi:*",
-    "//src/devices/serial/drivers/ftdi/test:*",
     "//src/devices/testing/driver-integration-test-shim:*",
     "//src/devices/usb/drivers/usb-peripheral:*",
     "//src/devices/usb/lib/usb:*",

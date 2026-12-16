@@ -10,7 +10,9 @@ use crate::vfs::with_iovec_segments;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use starnix_sync::{InflightVmsplicedPayloadsLock, LockDepMutex, VmspliceSegmentsLock};
+use starnix_sync::{
+    InflightVmsplicedPayloadsLock, LockDepGuard, LockDepMutex, LockGuarded, VmspliceSegmentsLock,
+};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::range_ext::RangeExt as _;
 use starnix_uapi::user_address::UserAddress;
@@ -98,7 +100,7 @@ pub struct VmsplicePayload {
     /// Tracks whether this payload is still registered in `inflight_payloads` so
     /// already-snapshotted and non-private payloads skip `InflightVmsplicedPayloadsLock`
     /// on `Drop` and reads.
-    registered: AtomicBool,
+    registered: LockGuarded<AtomicBool, InflightPayloadsMap>,
     segments: LockDepMutex<SmallVec<[VmsplicePayloadSegment; 1]>, VmspliceSegmentsLock>,
 }
 
@@ -140,13 +142,13 @@ impl VmsplicePayload {
     fn new_with_locked_payloads(
         inflight_payloads: Weak<InflightVmsplicedPayloads>,
         segments: SmallVec<[VmsplicePayloadSegment; 1]>,
-        payloads: Option<&mut FxHashMap<usize, Weak<Self>>>,
+        payloads: Option<&mut LockDepGuard<'_, InflightPayloadsMap>>,
     ) -> Arc<Self> {
         let payloads = payloads.filter(|_| segments.iter().any(|s| s.should_snapshot_on_unmap));
         let registered = payloads.is_some();
         let payload = Arc::new(Self {
             inflight_payloads: if registered { inflight_payloads } else { Weak::new() },
-            registered: AtomicBool::new(registered),
+            registered: LockGuarded::new(AtomicBool::new(registered)),
             segments: segments.into(),
         });
         if let Some(payloads) = payloads {
@@ -255,9 +257,29 @@ impl MessageData for Arc<VmsplicePayload> {
             Some(VmsplicePayload::new_with_locked_payloads(
                 self.inflight_payloads.clone(),
                 new_segments,
-                payloads.as_deref_mut(),
+                payloads.as_mut(),
             ))
         }
+    }
+
+    fn consume(&mut self, mut count: usize) -> bool {
+        let mut segments = self.segments.lock();
+        let mut drop_count = 0;
+        for segment in segments.iter_mut() {
+            if count >= segment.length {
+                count -= segment.length;
+                drop_count += 1;
+            } else {
+                if count != 0 {
+                    *segment = segment
+                        .split_off(count)
+                        .expect("count < segment.length cannot overflow UserAddress");
+                }
+                break;
+            }
+        }
+        segments.drain(..drop_count);
+        !segments.is_empty()
     }
 
     fn truncate(&mut self, mut limit: usize) {
@@ -302,7 +324,7 @@ impl MessageData for Arc<VmsplicePayload> {
         VmsplicePayload::new_with_locked_payloads(
             self.inflight_payloads.clone(),
             new_segments,
-            payloads.as_deref_mut(),
+            payloads.as_mut(),
         )
     }
 
@@ -370,6 +392,9 @@ impl MessageData for Arc<VmsplicePayload> {
 /// Maximum bucket capacity retained in [`InflightVmsplicedPayloads::payloads`] when idle.
 const MAX_IDLE_PAYLOADS_CAPACITY: usize = 64;
 
+/// Map of active in-flight vmsplice payloads, keyed by `Arc::as_ptr(&payload) as usize`.
+type InflightPayloadsMap = FxHashMap<usize, Weak<VmsplicePayload>>;
+
 /// Keeps track of inflight vmsplice-ed payloads.
 ///
 /// This is needed so that when a mapping is unmapped, inflight vmspliced payloads
@@ -384,11 +409,11 @@ pub struct InflightVmsplicedPayloads {
     /// pipe to be performed without taking the memory manager's lock exclusively,
     /// this is protected by its own `Mutex` instead of relying on the memory
     /// manager's `RwLock`.
-    payloads: LockDepMutex<FxHashMap<usize, Weak<VmsplicePayload>>, InflightVmsplicedPayloadsLock>,
+    payloads: LockDepMutex<InflightPayloadsMap, InflightVmsplicedPayloadsLock>,
 }
 
 impl InflightVmsplicedPayloads {
-    fn shrink_if_idle(payloads: &mut FxHashMap<usize, Weak<VmsplicePayload>>) {
+    fn shrink_if_idle(payloads: &mut InflightPayloadsMap) {
         if payloads.is_empty() && payloads.capacity() > MAX_IDLE_PAYLOADS_CAPACITY {
             payloads.shrink_to_fit();
         }
@@ -402,7 +427,7 @@ impl InflightVmsplicedPayloads {
     /// caller must declare before acquiring `self.payloads.lock()` so `VmsplicePayload::drop`
     /// never runs while `InflightVmsplicedPayloadsLock` is held.
     fn update_segments_in_range(
-        payloads: &mut FxHashMap<usize, Weak<VmsplicePayload>>,
+        payloads: &mut LockDepGuard<'_, InflightPayloadsMap>,
         deferred_drops: &mut Vec<Arc<VmsplicePayload>>,
         target_memory: &Arc<MemoryObject>,
         range: &Range<UserAddress>,
@@ -422,7 +447,7 @@ impl InflightVmsplicedPayloads {
             let mut segments = payload.segments.lock();
             if !segments.iter().any(|s| s.should_snapshot_on_unmap) {
                 std::mem::drop(segments);
-                payload.registered.store(false, Ordering::Release);
+                payload.registered.write(&*payloads).store(false, Ordering::Release);
                 to_remove.push(key);
                 continue;
             }
@@ -480,7 +505,7 @@ impl InflightVmsplicedPayloads {
             std::mem::drop(segments);
 
             if !has_unsnapshotted {
-                payload.registered.store(false, Ordering::Release);
+                payload.registered.write(&*payloads).store(false, Ordering::Release);
                 to_remove.push(key);
             }
         }
@@ -1033,6 +1058,148 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, errno!(ENOMEM));
             assert!(!zero_called);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn consume_updates_segments_in_place_without_reregistering() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(*PAGE_SIZE).unwrap()));
+            let data: Vec<u8> = (0u8..32).collect();
+            memory.write(&data, 0).unwrap();
+
+            let mut payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: data.len(),
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+
+            // `consume(0)` is a no-op on non-empty payloads.
+            assert!(payload.consume(0));
+            assert_eq!(payload.len(), data.len());
+
+            assert!(payload.consume(10));
+            assert_eq!(payload.len(), 22);
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+            let mut got = VecOutputBuffer::new(22);
+            payload.copy_to_user(&mut got).unwrap();
+            assert_eq!(got.data(), &data[10..]);
+
+            // Over-length consumption empties the payload cleanly.
+            assert!(!payload.consume(100));
+            assert_eq!(payload.len(), 0);
+            assert!(!payload.consume(0));
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn consume_multi_segment_and_subsequent_unmap_and_remap_align() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let page_len = page_size as usize;
+            let mm = current_task.mm().unwrap();
+
+            // Part 1: Partial unmap splits a 3-page payload into multiple segments; consuming across
+            // the first segment boundary drops the leading segment while keeping the tail aligned
+            // for a subsequent `handle_unmapping`.
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(3 * page_size).unwrap()));
+            let page0 = vec![0x11u8; page_len];
+            let page1 = vec![0x22u8; page_len];
+            let page2: Vec<u8> = (0..page_len).map(|i| (i % 251) as u8).collect();
+            memory.write(&page0, 0).unwrap();
+            memory.write(&page1, page_size).unwrap();
+            memory.write(&page2, 2 * page_size).unwrap();
+
+            let mut payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: 3 * page_len,
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            // Unmap the middle page to split into 3 segments: [page0, snapshotted page1, page2].
+            mm.inflight_vmspliced_payloads
+                .handle_unmapping(
+                    &memory,
+                    &(UserAddress::from(page_size)..UserAddress::from(2 * page_size)),
+                )
+                .unwrap();
+            assert_eq!(payload.segments.lock().len(), 3);
+
+            // Consume all of page0 + page1 + 64 bytes of page2 (drop_count = 2, 1 segment remains).
+            assert!(payload.consume(2 * page_len + 64));
+            assert_eq!(payload.segments.lock().len(), 1);
+            assert_eq!(payload.len(), page_len - 64);
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+
+            // Unmap page2 and overwrite the original VMO; the remaining tail must snapshot page2's
+            // bytes at the updated offset.
+            mm.inflight_vmspliced_payloads
+                .handle_unmapping(
+                    &memory,
+                    &(UserAddress::from(2 * page_size)..UserAddress::from(3 * page_size)),
+                )
+                .unwrap();
+            memory.write(&vec![0xFFu8; page_len], 2 * page_size).unwrap();
+
+            let mut got = VecOutputBuffer::new(page_len - 64);
+            payload.copy_to_user(&mut got).unwrap();
+            assert_eq!(got.data(), &page2[64..]);
+            drop(payload);
+            assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
+
+            // Part 2: Partial consume followed by `handle_remapping` keeps `addr_offset` and
+            // `memory_offset` aligned when moving pages to a new virtual address.
+            let private_anon = PrivateAnonymousMemoryManager::new(2 * page_size);
+            let mut remap_data = vec![0u8; 2 * page_len];
+            for (i, b) in remap_data.iter_mut().enumerate() {
+                *b = ((i * 7) % 251) as u8;
+            }
+            private_anon.write_memory(UserAddress::NULL, &remap_data).unwrap();
+
+            let mut remap_payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: 2 * page_len,
+                    memory: Arc::clone(&private_anon.backing),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            assert!(remap_payload.consume(page_len + 128));
+            assert_eq!(remap_payload.len(), page_len - 128);
+
+            // Remap the second page from [page_size, 2*page_size) to [0, page_size).
+            mm.inflight_vmspliced_payloads
+                .handle_remapping(
+                    &private_anon,
+                    &(UserAddress::from(page_size)..UserAddress::from(2 * page_size)),
+                    UserAddress::NULL,
+                )
+                .unwrap();
+            {
+                let segments = remap_payload.segments.lock();
+                assert_eq!(segments.len(), 1);
+                assert_eq!(segments[0].addr_offset, UserAddress::from(128));
+                assert_eq!(segments[0].memory_offset, 128);
+            }
+            let mut remapped_got = VecOutputBuffer::new(page_len - 128);
+            remap_payload.copy_to_user(&mut remapped_got).unwrap();
+            assert_eq!(remapped_got.data(), &remap_data[page_len + 128..]);
         })
         .await;
     }

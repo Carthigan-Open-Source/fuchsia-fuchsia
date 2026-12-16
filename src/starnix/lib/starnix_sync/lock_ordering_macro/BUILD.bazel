@@ -4,10 +4,7 @@
 
 load("//build/bazel/rules/rust:defs.bzl", "rustc_proc_macro")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 rustc_proc_macro(
     name = "lock_ordering_macro",
@@ -15,6 +12,7 @@ rustc_proc_macro(
     crate_name = "lock_ordering_macro",
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/lib/starnix_sync:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:proc-macro2",
         "//third_party/rust_crates/vendor:quote",

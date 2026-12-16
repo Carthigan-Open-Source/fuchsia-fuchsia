@@ -14,15 +14,23 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate self as fuchsia_rcu_traits;
 
-pub use fuchsia_rcu_derive::RcuDroppable;
+pub use __private::RcuDroppable;
+pub use fuchsia_rcu_derive::RcuDroppableFromTraits as RcuDroppable;
 
-/// Marker trait for types that are safe to be dropped on the RCU worker / drop execution path.
-///
-/// # Safety
-/// Types implementing this trait MUST NOT have `Drop` side-effects that block or be time or
-/// thread-sensitive.
-pub unsafe trait RcuDroppable: Send + 'static {}
+// Isolates the trait from the derive macro re-export above so `fuchsia_rcu` can re-export the
+// trait without colliding with its own `RcuDroppable` derive macro in the macro namespace.
+#[doc(hidden)]
+pub mod __private {
+    /// Marker trait for types that are safe to be dropped on the RCU worker / drop execution path.
+    ///
+    /// # Safety
+    /// Types implementing this trait MUST NOT have `Drop` side-effects that block or be time or
+    /// thread-sensitive.
+    pub unsafe trait RcuDroppable: Send + 'static {}
+}
 
 macro_rules! impl_rcu_droppable {
     ($($t:ty),* $(,)?) => {
@@ -131,18 +139,29 @@ unsafe impl<T: 'static> RcuDroppable for core::sync::atomic::AtomicPtr<T> {}
 // SAFETY: OnceLock<T> drops its inner value T when dropped.
 #[cfg(feature = "std")]
 unsafe impl<T: RcuDroppable + Sync> RcuDroppable for std::sync::OnceLock<T> {}
-// SAFETY: std::sync::mpsc::Sender closes the channel on drop without blocking.
+// SAFETY: Dropping `std::sync::mpsc::Sender` closes the channel without blocking, and if the
+// receiver was already dropped, drops any buffered `T` values (which are `RcuDroppable`).
+// Note that if the last sender is dropped via RCU, receivers observe channel disconnection
+// asynchronously after the RCU grace period.
 #[cfg(feature = "std")]
-unsafe impl<T: Send + 'static> RcuDroppable for std::sync::mpsc::Sender<T> {}
-// SAFETY: std::sync::mpsc::SyncSender closes the channel on drop without blocking.
+unsafe impl<T: RcuDroppable> RcuDroppable for std::sync::mpsc::Sender<T> {}
+// SAFETY: Dropping `std::sync::mpsc::SyncSender` closes the channel without blocking, and if the
+// receiver was already dropped, drops any buffered `T` values (which are `RcuDroppable`).
+// Note that if the last sender is dropped via RCU, receivers observe channel disconnection
+// asynchronously after the RCU grace period.
 #[cfg(feature = "std")]
-unsafe impl<T: Send + 'static> RcuDroppable for std::sync::mpsc::SyncSender<T> {}
+unsafe impl<T: RcuDroppable> RcuDroppable for std::sync::mpsc::SyncSender<T> {}
 // SAFETY: HashMap deallocates table memory and drops keys, values, and hasher, all of which are RcuDroppable.
 #[cfg(feature = "std")]
 unsafe impl<K: RcuDroppable, V: RcuDroppable, S: RcuDroppable> RcuDroppable
     for std::collections::HashMap<K, V, S>
 {
 }
+// SAFETY: Dropping the last reference to a heap-allocated `FlyByteStr` (> 7 bytes) acquires a
+// short, leaf global interner mutex to remove the entry from the string cache without running user
+// callbacks, I/O, or acquiring locks that can cycle with RCU readers.
+#[cfg(feature = "std")]
+unsafe impl RcuDroppable for flyweights::FlyByteStr {}
 
 // Range types
 // SAFETY: Range only drops its start and end fields of type T, which are RcuDroppable.
@@ -187,6 +206,14 @@ unsafe impl<R: RcuDroppable + lock_api::RawRwLock, T: ?Sized + RcuDroppable> Rcu
 #[cfg(target_os = "fuchsia")]
 impl_rcu_droppable!(zx::BootTimeline, zx::Koid, zx::MonotonicTimeline, zx::Rights);
 
+// SAFETY: Dropping `zx::Event` closes the underlying Zircon kernel handle, which is non-blocking
+// and has no thread affinity. `zx::Event` is non-peered (unlike `zx::EventPair`, `zx::Channel`,
+// `zx::Socket`, or `zx::Fifo`, which must not implement `RcuDroppable` because deferring close
+// delays `PEER_CLOSED` signals). Note that handle-count observers (`ZX_INFO_HANDLE_COUNT`) observe
+// the close asynchronously after the RCU grace period.
+#[cfg(target_os = "fuchsia")]
+unsafe impl RcuDroppable for zx::Event {}
+
 // SAFETY: Dropping `zx::Vmo` closes the underlying Zircon kernel handle, which is non-blocking
 // and has no thread affinity.
 #[cfg(target_os = "fuchsia")]
@@ -216,17 +243,101 @@ unsafe impl<T: Send + 'static, U: Send + 'static> RcuDroppable for zx::Duration<
 #[cfg(test)]
 mod tests {
     use crate::RcuDroppable;
+    use alloc::sync::Weak;
+    use core::marker::PhantomData;
 
     fn assert_rcu_droppable<T: RcuDroppable>() {}
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct ForeignCopy(u32);
+
+    struct NotRcuDroppable;
 
     #[derive(RcuDroppable)]
     struct UnitStruct;
 
+    #[derive(RcuDroppable)]
+    struct PhantomGeneric<T, S> {
+        _value: T,
+        _state: PhantomData<fn(&mut S)>,
+    }
+
+    #[derive(RcuDroppable)]
+    struct WeakGeneric<T> {
+        _weak: Weak<T>,
+    }
+
+    trait AssocTrait {
+        type Assoc;
+    }
+
+    struct NotRcuWithAssoc;
+    impl AssocTrait for NotRcuWithAssoc {
+        type Assoc = u32;
+    }
+
+    #[derive(RcuDroppable)]
+    struct AssocGeneric<T: AssocTrait> {
+        _assoc: T::Assoc,
+    }
+
+    #[derive(RcuDroppable)]
+    struct UnsizedTail<T: ?Sized> {
+        _head: u32,
+        _tail: T,
+    }
+
+    #[derive(Copy, Clone, RcuDroppable)]
+    #[rcu_droppable(copy)]
+    struct CopyStruct {
+        _raw: ForeignCopy,
+    }
+
+    #[derive(RcuDroppable)]
+    #[rcu_droppable(copy)]
+    struct GenericCopyHolder<T> {
+        _raw: ForeignCopy,
+        _marker: PhantomData<fn(T)>,
+    }
+    impl<T> Clone for GenericCopyHolder<T> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<T> Copy for GenericCopyHolder<T> {}
+
+    mod qualified_path_test {
+        // Verify deriving via the fully qualified macro path works without `RcuDroppable` in scope.
+        #[derive(fuchsia_rcu_traits::RcuDroppable)]
+        pub struct QualifiedStruct {
+            _field: u32,
+        }
+    }
+
     #[test]
     fn test_rcu_droppable_trait() {
+        #[derive(RcuDroppable)]
+        struct LocalStruct {
+            _field: u32,
+        }
+
         assert_rcu_droppable::<UnitStruct>();
+        assert_rcu_droppable::<LocalStruct>();
         assert_rcu_droppable::<bstr::BString>();
         assert_rcu_droppable::<rapidhash::fast::GlobalState>();
         assert_rcu_droppable::<rapidhash::fast::RandomState>();
+        assert_rcu_droppable::<PhantomGeneric<u32, NotRcuDroppable>>();
+        assert_rcu_droppable::<WeakGeneric<NotRcuDroppable>>();
+        assert_rcu_droppable::<AssocGeneric<NotRcuWithAssoc>>();
+        assert_rcu_droppable::<alloc::boxed::Box<UnsizedTail<[u8]>>>();
+        assert_rcu_droppable::<CopyStruct>();
+        assert_rcu_droppable::<GenericCopyHolder<NotRcuDroppable>>();
+        assert_rcu_droppable::<qualified_path_test::QualifiedStruct>();
+        #[cfg(feature = "std")]
+        assert_rcu_droppable::<std::sync::mpsc::Sender<u32>>();
+        #[cfg(feature = "std")]
+        assert_rcu_droppable::<std::sync::mpsc::SyncSender<u32>>();
+        #[cfg(feature = "std")]
+        assert_rcu_droppable::<flyweights::FlyByteStr>();
     }
 }

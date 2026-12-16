@@ -43,9 +43,9 @@ impl BlockDeviceFactory for RamdiskFactory {
 
 /// A ramdisk backed block device.
 pub struct Ramdisk {
-    _ramdisk: RamdiskClient,
-    _fvm: ServingMultiVolumeFilesystem,
-    volume_dir: fio::DirectoryProxy,
+    ramdisk: RamdiskClient,
+    _fvm: Option<ServingMultiVolumeFilesystem>,
+    volume_dir: Option<fio::DirectoryProxy>,
     _crypt_task: Option<fasync::Task<()>>,
 }
 
@@ -55,6 +55,18 @@ impl Ramdisk {
             .build()
             .await
             .expect("Failed to create RamdiskClient");
+
+        if !config.requires_fvm {
+            assert!(!config.use_zxcrypt, "zxcrypt is only supported with FVM");
+            if let Some(volume_size) = config.volume_size {
+                assert!(
+                    volume_size <= block_size * block_count,
+                    "volume_size ({volume_size}) exceeds ramdisk size ({})",
+                    block_size * block_count,
+                );
+            }
+            return Self { ramdisk, _fvm: None, volume_dir: None, _crypt_task: None };
+        }
 
         let mut fs = fs_management::filesystem::Filesystem::from_boxed_config(
             ramdisk.connector().unwrap(),
@@ -69,16 +81,20 @@ impl Ramdisk {
         let (volume_dir, crypt_task) =
             create_fvm_volume(&volumes, create_random_guid(), config).await;
 
-        Self { _ramdisk: ramdisk, _fvm: fvm, volume_dir, _crypt_task: crypt_task }
+        Self { ramdisk, _fvm: Some(fvm), volume_dir: Some(volume_dir), _crypt_task: crypt_task }
     }
 }
 
 impl BlockDevice for Ramdisk {
     fn connector(&self) -> Box<dyn BlockConnector> {
-        let volume_dir = fuchsia_fs::directory::clone(&self.volume_dir).unwrap();
-        Box::new(DirBasedBlockConnector::new(
-            volume_dir,
-            format!("svc/{}", BlockMarker::PROTOCOL_NAME),
-        ))
+        if let Some(volume_dir) = &self.volume_dir {
+            let volume_dir = fuchsia_fs::directory::clone(volume_dir).unwrap();
+            Box::new(DirBasedBlockConnector::new(
+                volume_dir,
+                format!("svc/{}", BlockMarker::PROTOCOL_NAME),
+            ))
+        } else {
+            self.ramdisk.connector().unwrap()
+        }
     }
 }

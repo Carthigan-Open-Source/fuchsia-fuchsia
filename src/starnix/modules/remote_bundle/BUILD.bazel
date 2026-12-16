@@ -1,0 +1,114 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "remote_bundle",
+    srcs = ["lib.rs"],
+    crate_name = "starnix_modules_remote_bundle",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/modules:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/fs_args",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_types",
+        "//src/starnix/lib/starnix_uapi",
+        "//src/storage/ext4/lib/metadata",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+# The test binary and package are only built with Bazel because
+# //src/storage/ext4/tests:test_img is Bazel-only.
+# @bazel2gn:skip
+rustc_test(
+    name = "remote_bundle_test",
+    crate = ":remote_bundle",
+    crate_name = "starnix_modules_remote_bundle_lib_test",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+# @bazel2gn:skip
+fx_packaged_binary(
+    name = "remote_bundle_test_packaged_bin",
+    testonly = True,
+    binary = ":remote_bundle_test",
+    binary_name = "starnix_modules_remote_bundle_lib_test",
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "starnix-remote-bundle-tests-manifest",
+    testonly = True,
+    component_name = "starnix-remote-bundle-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_remote_bundle_tests.cml",
+)
+
+# @bazel2gn:skip
+fx_test_component(
+    name = "starnix-remote-bundle-tests-component",
+    compiled_manifest = ":starnix-remote-bundle-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":remote_bundle_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+        "//src/storage/ext4/tests:test_img",
+    ],
+)
+
+# @bazel2gn:skip
+fx_package(
+    name = "starnix-remote-bundle-tests-package",
+    package_name = "starnix-remote-bundle-tests",
+    test_components = [":starnix-remote-bundle-tests-component"],
+)
+
+# @bazel2gn:skip
+fx_test(
+    name = "starnix-remote-bundle-tests",
+    # Tests exercise failure cases, so ERROR logs are expected.
+    max_log_severity = "ERROR",
+    package = ":starnix-remote-bundle-tests-package",
+    test_type = "starnix",
+)

@@ -164,7 +164,7 @@ impl TestInputEnvironmentBuilder {
         }
 
         if let Some(media_buttons_agent) = media_buttons_agent {
-            media_buttons_agent.spawn(&service_context).await.expect("media buttons agent");
+            media_buttons_agent.spawn(service_context).await.expect("media buttons agent");
         }
 
         let mut fs = ServiceFs::new_local();

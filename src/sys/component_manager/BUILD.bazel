@@ -158,6 +158,7 @@ _COMPONENT_MANAGER_DEPS = [
     ":dispatcher_config",
     ":measure_tape_for_events",
     ":measure_tape_for_instance",
+    ":measure_tape_for_route_report",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
     "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
@@ -463,6 +464,58 @@ fx_bootfs_files_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Bazel-only: only consumed by :bootfs_with_tracing_and_heapdump.
+# @bazel2gn:skip
+rustc_binary(
+    name = "bin_with_tracing_and_heapdump",
+    srcs = _COMPONENT_MANAGER_SRCS,
+    build_flags = [
+        "//build/config/rust:bootfs",
+        ":optimize-for-size",
+    ],
+    compile_data = [
+        ":dispatcher_cm",
+        ":elf_runner_cm",
+    ],
+    crate_features = [
+        "heapdump",
+        "tracing",
+    ],
+    crate_name = "component_manager_with_tracing_and_heapdump",
+    edition = "2024",
+    exclude_toolchain_tags = [
+        "heapdump",
+    ],
+    exec_properties = RBE_USE_LARGE_WORKER,
+    proc_macro_deps = _COMPONENT_MANAGER_PROC_MACRO_DEPS,
+    rustc_env = {
+        "DISPATCHER_CM_PATH": "$(execpath :dispatcher_cm)",
+        "ELF_RUNNER_CM_PATH": "$(execpath :elf_runner_cm)",
+    },
+    tags = [
+        "assert_no_deps=//third_party/rust_crates/vendor:regex",
+        "assert_no_deps=//third_party/rust_crates/vendor:serde_json5",
+    ],
+    deps = _COMPONENT_MANAGER_DEPS + [
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/memory/heapdump/instrumentation:rust",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_with_tracing_and_heapdump_bootfs_packaged",
+    binary = ":bin_with_tracing_and_heapdump",
+    binary_name = "component_manager",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs_with_tracing_and_heapdump",
+    package_name = "component_manager_with_tracing_and_heapdump.bootfs_files_package",
+    resources = [":bin_with_tracing_and_heapdump_bootfs_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # @bazel2gn:skip
 component_config(
     name = "component_manager_realm_builder_config",
@@ -569,4 +622,14 @@ measure_tape(
     fidls = ["//sdk/fidl/fuchsia.sys2"],
     target_binding = "rust",
     target_types = ["fuchsia.sys2/Instance"],
+)
+
+measure_tape(
+    name = "measure_tape_for_route_report",
+    fidls = [
+        "//sdk/fidl/fuchsia.sys2",
+        "//sdk/fidl/fuchsia.component.decl",
+    ],
+    target_binding = "rust",
+    target_types = ["fuchsia.sys2/RouteReport"],
 )

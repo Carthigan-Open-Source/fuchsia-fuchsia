@@ -18,6 +18,7 @@ inline fidl_serversuite::TeardownReason GetTeardownReason(const fidl::UnbindInfo
       return fidl_serversuite::TeardownReason::kPeerClosed;
     case fidl::Reason::kUnbind:
     case fidl::Reason::kClose:
+    case fidl::Reason::kAbandonedAsyncReply:
       return fidl_serversuite::TeardownReason::kVoluntaryShutdown;
     case fidl::Reason::kUnexpectedMessage:
       if (info.status() == ZX_ERR_PROTOCOL_NOT_SUPPORTED ||
@@ -25,7 +26,8 @@ inline fidl_serversuite::TeardownReason GetTeardownReason(const fidl::UnbindInfo
         return fidl_serversuite::TeardownReason::kIncompatibleFormat;
       }
       if (info.lossy_description() == fidl::internal::kErrorInvalidHeader) {
-        return fidl_serversuite::TeardownReason::kDecodeFailure;
+        return fidl_serversuite::TeardownReason::kDecodeFailure |
+               fidl_serversuite::TeardownReason::kUnexpectedMessage;
       }
       return fidl_serversuite::TeardownReason::kUnexpectedMessage;
     case fidl::Reason::kEncodeError:

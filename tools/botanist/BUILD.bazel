@@ -19,7 +19,9 @@ go_library(
     srcs = [
         "common.go",
         "phase.go",
+        "pipeline.go",
         "pkg.go",
+        "session.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/botanist",
     target_compatible_with = HOST_OS_CONSTRAINTS,
@@ -164,10 +166,13 @@ host_go_test(
     srcs = [
         "common_test.go",
         "phase_test.go",
+        "pipeline_test.go",
         "pkg_test.go",
+        "session_test.go",
     ],
     embed = [":botanist_lib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//tools/lib/color"],
 )
 
 host_go_test(

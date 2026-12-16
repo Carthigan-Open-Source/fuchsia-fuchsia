@@ -849,8 +849,14 @@ group("tests") {
 group("experimental-libc-opt-in-tests") {
   testonly = true
   deps = [
+    "//src/cobalt/bin:cobalt_tests",
+    "//src/connectivity/network/mdns/service:mdns-netemul-tests",
+    "//src/connectivity/network/mdns/service:mdns-tests",
+    "//src/developer/remote-control:remote-control-bin-tests",
+    "//src/developer/remote-control:remote-control-lib-tests",
     "//src/lib/ffl:ffl-rust-test-pkg",
     "//src/lib/trivial-allocator:stub-delete-tests",
+    "//src/media/sounds/soundplayer:soundplayer-tests",
     "//src/memory/attribution/monitor:memory-monitor2-tests",
     "//src/memory/attribution/monitor:memory-monitor2-trace-test-pkg",
     "//src/starnix/kernel:starnix_kernel_bin-tests",

@@ -34,7 +34,7 @@ use starnix_logging::{log_error, log_trace, log_warn, track_stub};
 use starnix_sync::{
     AtomicMonotonicInstant, DynamicLockDepRwLock, FuseConnectionStateLock, FuseConnectionsLock,
     FuseNodeStateLock, LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepWriteGuard,
-    LockGuarded, WriteProofToken,
+    LockGuarded, WriteProof, WriteProofToken,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
@@ -165,6 +165,10 @@ impl FileOps for DevFuse {
         self.connection.write(current_task, data)
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -238,7 +242,7 @@ pub fn new_fuse_fs(
     let fd = fs_args::parse::<FdNumber>(
         options.params.get(b"fd").ok_or_else(|| errno!(EINVAL))?.as_ref(),
     )?;
-    let default_permissions = options.params.get(b"default_permissions").is_some().into();
+    let default_permissions = options.params.get(b"default_permissions").is_some();
     let connection = current_task
         .files()
         .get(fd)?
@@ -250,7 +254,7 @@ pub fn new_fuse_fs(
     let fs = FileSystem::new(
         current_task.kernel(),
         CacheMode::Cached(current_task.kernel().fs_cache_config()),
-        FuseFs { connection: connection.clone(), default_permissions },
+        FuseFs { connection: connection.clone() },
         options,
     )?;
     let fuse_node = FuseNode::new(connection.clone(), FUSE_ROOT_ID_U64, 0, FileMode::IFDIR);
@@ -260,11 +264,11 @@ pub fn new_fuse_fs(
 
     {
         let mut state = connection.lock();
-        state.connect(Arc::downgrade(&fs));
+        state.connect(Arc::downgrade(&fs), default_permissions);
         state.execute_operation(
             current_task,
             FuseNode::from_node(&fs.root().node),
-            FuseOperation::Init { fs: Arc::downgrade(&fs) },
+            FuseOperation::Init,
         )?;
     }
     Ok(fs)
@@ -293,18 +297,6 @@ pub fn new_fusectl_fs(
 #[derive(Debug)]
 struct FuseFs {
     connection: Arc<FuseConnection>,
-    default_permissions: AtomicBool,
-}
-
-impl FuseFs {
-    /// Downcasts this `fs` to a [`FuseFs`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `fs` is not a `FuseFs`.
-    fn from_fs(fs: &FileSystem) -> &FuseFs {
-        fs.downcast_ops::<FuseFs>().expect("FUSE should only handle `FuseFs`s")
-    }
 }
 
 impl FileSystemOps for FuseFs {
@@ -383,6 +375,7 @@ impl FuseConnections {
         let connection = Arc::new(FuseConnection {
             id: self.next_identifier.next(),
             creds: current_task.current_fscred(),
+            default_permissions: LockGuarded::new(AtomicBool::new(false)),
             state: Default::default(),
         });
         self.connections.lock().push(Arc::downgrade(&connection));
@@ -646,13 +639,12 @@ impl FuseNode {
         info: &DynamicLockDepRwLock<FsNodeInfo>,
         audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
-        let info = self.refresh_expired_node_attributes(node, current_task, info)?;
+        let info = self.refresh_expired_node_attributes(current_task, info)?;
         node.default_check_access_impl(current_task, permission_flags, reason, info, audit_context)
     }
 
     fn refresh_expired_node_attributes<'a>(
         &self,
-        node: &FsNode,
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
@@ -681,12 +673,11 @@ impl FuseNode {
         }
 
         // Force a refresh of cached attributes.
-        self.fetch_and_refresh_info_impl(node, current_task, info)
+        self.fetch_and_refresh_info_impl(current_task, info)
     }
 
     fn fetch_and_refresh_info_impl<'a>(
         &self,
-        node: &FsNode,
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
@@ -704,7 +695,6 @@ impl FuseNode {
             attr,
             attr_valid_to_duration(attr_valid, attr_valid_nsec),
         )?;
-        node.sync_cached_mode(info.mode);
         Ok(LockDepWriteGuard::downgrade(info))
     }
 
@@ -1619,7 +1609,7 @@ impl DirEntryOps for FuseDirEntry {
     }
 }
 
-// `FuseFs.default_permissions` is not used to synchronize anything.
+// `FuseConnection::default_permissions` is not used to synchronize anything.
 const DEFAULT_PERMISSIONS_ATOMIC_ORDERING: Ordering = Ordering::Relaxed;
 
 impl FsNodeOps for FuseNode {
@@ -1638,8 +1628,7 @@ impl FsNodeOps for FuseNode {
 
         // Perform access checks regardless of the reason when userspace configured
         // the kernel to perform its default access checks on behalf of the FUSE fs.
-        if FuseFs::from_fs(&node.fs()).default_permissions.load(DEFAULT_PERMISSIONS_ATOMIC_ORDERING)
-        {
+        if self.connection.default_permissions.load(DEFAULT_PERMISSIONS_ATOMIC_ORDERING) {
             return self.default_check_access_with_valid_node_attributes(
                 node,
                 current_task,
@@ -1680,21 +1669,19 @@ impl FsNodeOps for FuseNode {
                 );
             }
             CheckAccessReason::ChangeTimestamps { now } => {
-                // Without `default_permissions`, discretionary ownership checks for explicit
-                // timestamp updates (`!now`) are delegated to the FUSE daemon after
-                // `FsNode::update_attributes` enforces `setattr`. When setting both
-                // timestamps to the current time (`now`), match
-                // `FsNode::default_check_access_impl`: skip the write access check here when the
-                // caller is the owner or holds `CAP_FOWNER` (`FsNode::update_attributes`
-                // subsequently enforces `write` via `security::check_fs_node_setattr_access`), and
-                // enforce `write` MAC permission otherwise.
-                if !now || security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
-                    return Ok(());
+                // Without `default_permissions`, discretionary ownership/write checks for
+                // timestamp updates are delegated to the FUSE daemon, while SELinux `setattr` (for
+                // `!now`) or `write` (for `now`) is enforced by `FsNode::update_attributes`. For
+                // current-time updates (`now`), still check ownership and audited `CAP_FOWNER`
+                // after refreshing expired node attributes to match Linux's capability audit
+                // behavior.
+                if now {
+                    let node_uid = self.refresh_expired_node_attributes(current_task, info)?.uid;
+                    if current_task.current_creds().fsuid != node_uid {
+                        let _ = security::check_task_capable(current_task, CAP_FOWNER);
+                    }
                 }
-                let node_uid = self.refresh_expired_node_attributes(node, current_task, info)?.uid;
-                if current_task.current_creds().fsuid == node_uid {
-                    return Ok(());
-                }
+                return Ok(());
             }
             CheckAccessReason::InternalPermissionChecks => {
                 // Per FUSE's mount options, the kernel does not perform discretionary file access
@@ -2013,7 +2000,7 @@ impl FsNodeOps for FuseNode {
 
     fn fetch_and_refresh_info<'a>(
         &self,
-        node: &FsNode,
+        _node: &FsNode,
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
@@ -2031,7 +2018,7 @@ impl FsNodeOps for FuseNode {
         // NOTE: Do not be tempted to always refresh information here; sadly, there are CTS tests
         // that rely on this only updating attributes if they have expired, and this matches what
         // Linux appears to do.
-        self.refresh_expired_node_attributes(node, current_task, info)
+        self.refresh_expired_node_attributes(current_task, info)
     }
 
     fn update_attributes(
@@ -2243,6 +2230,9 @@ struct FuseConnection {
     /// Credentials of the task that opened the connection.
     creds: FsCred,
 
+    /// Whether the kernel performs default access checks on behalf of the FUSE fs.
+    default_permissions: LockGuarded<AtomicBool, FuseMutableState>,
+
     /// Mutable state of the connection.
     state: LockDepMutex<FuseMutableState, FuseConnectionStateLock>,
 }
@@ -2259,6 +2249,14 @@ impl<'a> Deref for FuseMutableStateGuard<'a> {
 impl<'a> DerefMut for FuseMutableStateGuard<'a> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+impl WriteProof<FuseMutableState> for FuseMutableStateGuard<'_> {
+    #[inline(always)]
+    #[track_caller]
+    fn assert_owns(&self, field_ptr: *const ()) {
+        self.0.assert_owns(field_ptr);
     }
 }
 
@@ -2452,7 +2450,7 @@ impl<'a> FuseMutableStateGuard<'a> {
         if node.is_bad()
             && !matches!(
                 operation,
-                FuseOperation::Init { .. }
+                FuseOperation::Init
                     | FuseOperation::Forget(_)
                     | FuseOperation::Release(..)
                     | FuseOperation::ReleaseDir(..)
@@ -2478,7 +2476,7 @@ impl<'a> FuseMutableStateGuard<'a> {
         // implementation has initialized, indicated by its response to the
         // `FUSE_INIT` request. Obviously, we skip this check for the `FUSE_INIT`
         // request itself.
-        if !matches!(operation, FuseOperation::Init { .. }) {
+        if !matches!(operation, FuseOperation::Init) {
             self.wait_for_configuration_ready(current_task)?;
         }
 
@@ -2520,6 +2518,101 @@ impl<'a> FuseMutableStateGuard<'a> {
             }
         }
     }
+
+    fn connect(&mut self, fs: Weak<FileSystem>, default_permissions: bool) {
+        debug_assert!(matches!(self.state, FuseConnectionState::Waiting));
+        self.state = FuseConnectionState::Connected(fs);
+        self.base
+            .default_permissions
+            .write(self)
+            .store(default_permissions, DEFAULT_PERMISSIONS_ATOMIC_ORDERING);
+    }
+
+    fn write_reply(
+        &mut self,
+        header: uapi::fuse_out_header,
+        payload_size: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        if header.error <= -1000 || header.error > 0 {
+            return error!(EINVAL);
+        }
+        let state: &mut FuseMutableState = &mut *self;
+        let mut running_operation = match state.operations.entry(header.unique) {
+            Entry::Occupied(e) => e,
+            Entry::Vacant(_) => return error!(EINVAL),
+        };
+        let operation = &running_operation.get().operation;
+        let is_async = operation.is_async();
+        if header.error < 0 {
+            if payload_size != 0 {
+                return error!(EINVAL);
+            }
+            log_trace!("Fuse: {operation:?} -> {header:?}");
+            let code = header
+                .error
+                .checked_neg()
+                .and_then(|e| i16::try_from(e).ok())
+                .unwrap_or_else(|| EINVAL.error_code() as i16);
+            let errno = errno_from_code!(code);
+            let response = operation.handle_error(&mut state.operations_state, errno);
+            if is_async {
+                let operation = running_operation.remove();
+                if let Ok(response) = response {
+                    self.handle_async(operation, response)?;
+                }
+            } else {
+                running_operation.get_mut().response = Some(response);
+            }
+        } else {
+            let buffer = data.read_to_vec_limited(payload_size)?;
+            if buffer.len() != payload_size {
+                return error!(EINVAL);
+            }
+            let response = operation.parse_response(buffer)?;
+            log_trace!("Fuse: {operation:?} -> {response:?}");
+            if is_async {
+                let operation = running_operation.remove();
+                self.handle_async(operation, response)?;
+            } else {
+                running_operation.get_mut().response = Some(Ok(response));
+            }
+        }
+        if !is_async {
+            self.waiters.notify_value(header.unique);
+        }
+        Ok(data.bytes_read())
+    }
+
+    fn handle_async(
+        &mut self,
+        operation: RunningOperation,
+        response: FuseResponse,
+    ) -> Result<(), Errno> {
+        match (operation.operation, response) {
+            (RunningOperationKind::Init, FuseResponse::Init(init_out)) => {
+                let configuration = FuseConfiguration::try_from(init_out)?;
+                if configuration.flags.contains(FuseInitFlags::POSIX_ACL) {
+                    // Per libfuse's documentation on `FUSE_CAP_POSIX_ACL`,
+                    // the POSIX_ACL flag implicitly enables the
+                    // `default_permissions` mount option.
+                    self.base
+                        .default_permissions
+                        .write(self)
+                        .store(true, DEFAULT_PERMISSIONS_ATOMIC_ORDERING);
+                }
+                self.set_configuration(configuration);
+                Ok(())
+            }
+            (RunningOperationKind::Release { .. }, FuseResponse::None) => {
+                self.clear_released_passthrough_fds();
+                Ok(())
+            }
+            operation => {
+                panic!("Incompatible operation={operation:?}");
+            }
+        }
+    }
 }
 
 impl FuseMutableState {
@@ -2541,11 +2634,6 @@ impl FuseMutableState {
         log_trace!("Fuse configuration: {configuration:?}");
         self.configuration = Some(configuration);
         self.waiters.notify_value(CONFIGURATION_AVAILABLE_EVENT);
-    }
-
-    fn connect(&mut self, fs: Weak<FileSystem>) {
-        debug_assert!(matches!(self.state, FuseConnectionState::Waiting));
-        self.state = FuseConnectionState::Connected(fs);
     }
 
     /// Disconnect the mount. Happens on unmount. Every filesystem operation will fail with
@@ -2670,95 +2758,6 @@ impl FuseMutableState {
         }
         let message = self.message_queue.pop_front().expect("checked non-empty above");
         message.serialize(data)
-    }
-
-    fn write_reply(
-        &mut self,
-        header: uapi::fuse_out_header,
-        payload_size: usize,
-        data: &mut dyn InputBuffer,
-    ) -> Result<usize, Errno> {
-        if header.error <= -1000 || header.error > 0 {
-            return error!(EINVAL);
-        }
-        let mut running_operation = match self.operations.entry(header.unique) {
-            Entry::Occupied(e) => e,
-            Entry::Vacant(_) => return error!(EINVAL),
-        };
-        let operation = &running_operation.get().operation;
-        let is_async = operation.is_async();
-        if header.error < 0 {
-            if payload_size != 0 {
-                return error!(EINVAL);
-            }
-            log_trace!("Fuse: {operation:?} -> {header:?}");
-            let code = header
-                .error
-                .checked_neg()
-                .and_then(|e| i16::try_from(e).ok())
-                .unwrap_or_else(|| EINVAL.error_code() as i16);
-            let errno = errno_from_code!(code);
-            let response = operation.handle_error(&mut self.operations_state, errno);
-            if is_async {
-                let operation = running_operation.remove();
-                if let Ok(response) = response {
-                    self.handle_async(operation, response)?;
-                }
-            } else {
-                running_operation.get_mut().response = Some(response);
-            }
-        } else {
-            let buffer = data.read_to_vec_limited(payload_size)?;
-            if buffer.len() != payload_size {
-                return error!(EINVAL);
-            }
-            let response = operation.parse_response(buffer)?;
-            log_trace!("Fuse: {operation:?} -> {response:?}");
-            if is_async {
-                let operation = running_operation.remove();
-                self.handle_async(operation, response)?;
-            } else {
-                running_operation.get_mut().response = Some(Ok(response));
-            }
-        }
-        if !is_async {
-            self.waiters.notify_value(header.unique);
-        }
-        Ok(data.bytes_read())
-    }
-
-    fn handle_async(
-        &mut self,
-        operation: RunningOperation,
-        response: FuseResponse,
-    ) -> Result<(), Errno> {
-        match (operation.operation, response) {
-            (RunningOperationKind::Init { fs }, FuseResponse::Init(init_out)) => {
-                let configuration = FuseConfiguration::try_from(init_out)?;
-                if configuration.flags.contains(FuseInitFlags::POSIX_ACL) {
-                    // Per libfuse's documentation on `FUSE_CAP_POSIX_ACL`,
-                    // the POSIX_ACL flag implicitly enables the
-                    // `default_permissions` mount option.
-                    if let Some(fs) = fs.upgrade() {
-                        FuseFs::from_fs(&fs)
-                            .default_permissions
-                            .store(true, DEFAULT_PERMISSIONS_ATOMIC_ORDERING)
-                    } else {
-                        log_warn!("failed to upgrade FuseFs when handling FUSE_INIT response");
-                        return error!(ENOTCONN);
-                    }
-                }
-                self.set_configuration(configuration);
-                Ok(())
-            }
-            (RunningOperationKind::Release { .. }, FuseResponse::None) => {
-                self.clear_released_passthrough_fds();
-                Ok(())
-            }
-            operation => {
-                panic!("Incompatible operation={operation:?}");
-            }
-        }
     }
 
     fn clear_released_passthrough_fds(&mut self) {
@@ -2941,41 +2940,22 @@ enum RunningOperationKind {
     Fallocate,
     Flush,
     Forget,
-    Fsync {
-        dir: bool,
-    },
+    Fsync { dir: bool },
     GetAttr,
-    Init {
-        /// The FUSE fs that triggered this operation.
-        ///
-        /// `Weak` because the `FuseFs` holds an `Arc<FuseConnection>` which
-        /// may hold this operation.
-        fs: Weak<FileSystem>,
-    },
+    Init,
     Interrupt,
-    GetXAttr {
-        size: u32,
-    },
-    ListXAttr {
-        size: u32,
-    },
+    GetXAttr { size: u32 },
+    ListXAttr { size: u32 },
     Lookup,
     Mkdir,
     Mknod,
     Link,
-    Open {
-        dir: bool,
-    },
+    Open { dir: bool },
     Poll,
     Read,
-    Readdir {
-        use_readdirplus: bool,
-    },
+    Readdir { use_readdirplus: bool },
     Readlink,
-    Release {
-        dir: bool,
-        _node: Option<FsNodeHandle>,
-    },
+    Release { dir: bool, _node: Option<FsNodeHandle> },
     RemoveXAttr,
     Rename,
     Rmdir,
@@ -2990,7 +2970,7 @@ enum RunningOperationKind {
 
 impl RunningOperationKind {
     fn is_async(&self) -> bool {
-        matches!(self, Self::Init { .. } | Self::Release { .. })
+        matches!(self, Self::Init | Self::Release { .. })
     }
 
     fn opcode(&self) -> u32 {
@@ -3009,7 +2989,7 @@ impl RunningOperationKind {
             }
             Self::GetAttr => uapi::fuse_opcode_FUSE_GETATTR,
             Self::GetXAttr { .. } => uapi::fuse_opcode_FUSE_GETXATTR,
-            Self::Init { .. } => uapi::fuse_opcode_FUSE_INIT,
+            Self::Init => uapi::fuse_opcode_FUSE_INIT,
             Self::Interrupt => uapi::fuse_opcode_FUSE_INTERRUPT,
             Self::ListXAttr { .. } => uapi::fuse_opcode_FUSE_LISTXATTR,
             Self::Lookup => uapi::fuse_opcode_FUSE_LOOKUP,
@@ -3080,9 +3060,7 @@ impl RunningOperationKind {
                     Ok(FuseResponse::GetXAttr(buffer.into_boxed_slice().into()))
                 }
             }
-            Self::Init { .. } => {
-                Ok(FuseResponse::Init(Self::to_response::<uapi::fuse_init_out>(&buffer)))
-            }
+            Self::Init => Ok(FuseResponse::Init(Self::to_response::<uapi::fuse_init_out>(&buffer))),
             Self::Lookup | Self::Mkdir | Self::Mknod | Self::Link | Self::Symlink => {
                 Ok(FuseResponse::Entry(Self::to_response::<uapi::fuse_entry_out>(&buffer)))
             }
@@ -3219,13 +3197,7 @@ enum FuseOperation {
         datasync: bool,
     },
     GetAttr,
-    Init {
-        /// The FUSE fs that triggered this operation.
-        ///
-        /// `Weak` because the `FuseFs` holds an `Arc<FuseConnection>` which
-        /// may hold this operation.
-        fs: Weak<FileSystem>,
-    },
+    Init,
     Interrupt {
         /// Identifier of the operation to interrupt
         unique_id: u64,
@@ -3378,7 +3350,7 @@ impl FuseOperation {
                 len += Self::write_null_terminated(data, name)?;
                 Ok(len)
             }
-            Self::Init { .. } => {
+            Self::Init => {
                 let (flags, flags2) = FuseInitFlags::all().get_u32_components();
                 let message = uapi::fuse_init_in {
                     major: uapi::FUSE_KERNEL_VERSION,
@@ -3493,7 +3465,7 @@ impl FuseOperation {
             }
             Self::GetAttr => uapi::fuse_opcode_FUSE_GETATTR,
             Self::GetXAttr { .. } => uapi::fuse_opcode_FUSE_GETXATTR,
-            Self::Init { .. } => uapi::fuse_opcode_FUSE_INIT,
+            Self::Init => uapi::fuse_opcode_FUSE_INIT,
             Self::Interrupt { .. } => uapi::fuse_opcode_FUSE_INTERRUPT,
             Self::ListXAttr(_) => uapi::fuse_opcode_FUSE_LISTXATTR,
             Self::Lookup { .. } => uapi::fuse_opcode_FUSE_LOOKUP,
@@ -3544,7 +3516,7 @@ impl FuseOperation {
             Self::GetXAttr { getxattr_in, .. } => {
                 RunningOperationKind::GetXAttr { size: getxattr_in.size }
             }
-            Self::Init { fs } => RunningOperationKind::Init { fs: fs.clone() },
+            Self::Init => RunningOperationKind::Init,
             Self::Interrupt { .. } => RunningOperationKind::Interrupt,
             Self::ListXAttr(getxattr_in) => {
                 RunningOperationKind::ListXAttr { size: getxattr_in.size }
@@ -3640,6 +3612,6 @@ impl FuseOperation {
     }
 
     fn is_async(&self) -> bool {
-        matches!(self, Self::Init { .. } | Self::Release(..) | Self::ReleaseDir(..))
+        matches!(self, Self::Init | Self::Release(..) | Self::ReleaseDir(..))
     }
 }

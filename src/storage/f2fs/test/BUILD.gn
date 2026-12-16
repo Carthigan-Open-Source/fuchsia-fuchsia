@@ -30,7 +30,6 @@ test_deps = [
   "//src/storage/lib/buffer",
   "//src/storage/lib/fs_management",
   "//src/storage/lib/operation",
-  "//src/storage/volume_image/utils:lz4-decompress-reader",
   "//third_party/googletest:gmock",
   "//third_party/googletest:gtest",
   "//third_party/zstd",
@@ -44,6 +43,7 @@ test("f2fs_unit") {
     "unit/bcache.cc",
     "unit/bitmap.cc",
     "unit/checkpoint.cc",
+    "unit/common.cc",
     "unit/dir.cc",
     "unit/dir_entry_cache.cc",
     "unit/extent_cache.cc",
@@ -52,6 +52,7 @@ test("f2fs_unit") {
     "unit/file_cache.cc",
     "unit/fsck.cc",
     "unit/inline.cc",
+    "unit/layout.cc",
     "unit/memory_pressure.cc",
     "unit/mkfs.cc",
     "unit/mmap.cc",
@@ -221,7 +222,8 @@ fs_test_suite("f2fs") {
     ":f2fs-compatibility-test",
   ]
 
-  # TODO(b/297201368): These tests timeout on RISC-V builders currently.
+  # Excluded from the regular suite on riscv64 due to timeouts under emulation
+  # (https://fxbug.dev/297201368).
   if (current_cpu == "riscv64") {
     extra_components -= [
       ":f2fs-unittest",
@@ -238,8 +240,8 @@ slow_fs_test_suite("f2fs") {
     "//src/storage/f2fs/bin:f2fs-component",
   ]
 
-  # TODO(b/297201368): These tests are disabled in the regular test suite above
-  # due to timeouts.
+  # Run in the slow suite on riscv64 because they time out in the regular suite
+  # above under emulation.
   if (current_cpu == "riscv64") {
     extra_components = [
       ":f2fs-unittest",

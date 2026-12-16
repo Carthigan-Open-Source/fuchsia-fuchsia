@@ -26,7 +26,8 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    EIO, SYNC_IOC_MAGIC, c_char, error, pid_t, sync_fence_info, sync_file_info, sync_merge_data,
+    EIO, SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE, c_char, error, pid_t, sync_fence_info, sync_file_info,
+    sync_merge_data,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -46,8 +47,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 // TODO(b/305781995) - use events instead of VMOs.
 //
 
-const SYNC_IOC_MERGE: u8 = 3;
-const SYNC_IOC_FILE_INFO: u8 = 4;
 const TRACE_CATEGORY: &'static str = "gfx";
 
 /// Fence status values returned by `SYNC_IOC_FILE_INFO` (matching Linux `sync_file`/fence UAPI
@@ -482,6 +481,11 @@ impl SyncFile {
         SyncFile { name, fence, binder_aggregate: OnceCell::new() }
     }
 
+    /// Returns whether `request` is a sync_file ioctl handled by [`SyncFile::ioctl`].
+    pub(crate) fn supports_ioctl(request: u32) -> bool {
+        matches!(request, SYNC_IOC_MERGE | SYNC_IOC_FILE_INFO)
+    }
+
     fn combine_fence_status(current: i32, next: i32) -> i32 {
         if current == STATUS_ACTIVE || next == STATUS_ACTIVE {
             STATUS_ACTIVE
@@ -564,15 +568,8 @@ impl FileOps for SyncFile {
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
         let user_addr = UserAddress::from(arg);
-        let ioctl_type = (request >> 8) as u8;
-        let ioctl_number = request as u8;
 
-        if ioctl_type != SYNC_IOC_MAGIC {
-            log_warn!("Unexpected type {:?}", ioctl_type);
-            return error!(EINVAL);
-        }
-
-        match ioctl_number {
+        match request {
             SYNC_IOC_MERGE => {
                 fuchsia_trace::duration!(TRACE_CATEGORY, "SyncFileMerge");
                 let user_ref = UserRef::new(user_addr);
@@ -707,10 +704,12 @@ impl FileOps for SyncFile {
                 current_task.write_object(user_ref, &info)?;
                 Ok(SUCCESS)
             }
-            _ => {
-                error!(EINVAL)
-            }
+            _ => error!(ENOTTY),
         }
+    }
+
+    fn supports_epoll(&self) -> bool {
+        true
     }
 
     fn wait_async(
@@ -722,7 +721,7 @@ impl FileOps for SyncFile {
         event_handler: EventHandler,
     ) -> Option<WaitCanceler> {
         if !events.contains(FdEvents::POLLIN) {
-            return None;
+            return Some(WaitCanceler::new_noop());
         }
 
         let count = Arc::<AtomicCounter<usize>>::new(0.into());
@@ -750,7 +749,8 @@ impl FileOps for SyncFile {
                 Ok(o) => o,
                 Err(e) => {
                     log_warn!("Error returned from wake_on_zircon_signals: {:?}", e);
-                    return None;
+                    canceler.cancel();
+                    return Some(WaitCanceler::new_noop());
                 }
             };
 
@@ -822,8 +822,17 @@ mod test {
     use crate::vfs::{FdFlags, FdNumber};
     use starnix_uapi::user_address::UserRef;
     use starnix_uapi::{
-        ECANCELED, ETIMEDOUT, errno, sync_fence_info, sync_file_info, sync_merge_data,
+        _IOC_DIRSHIFT, _IOC_NONE, _IOC_NRSHIFT, _IOC_READ, _IOC_SIZESHIFT, _IOC_TYPESHIFT,
+        _IOC_WRITE, ECANCELED, ETIMEDOUT, SYNC_IOC_MAGIC, TCGETS, errno, sync_fence_info,
+        sync_file_info, sync_merge_data,
     };
+
+    fn make_ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
+        (dir << _IOC_DIRSHIFT)
+            | ((size as u32) << _IOC_SIZESHIFT)
+            | ((ty as u32) << _IOC_TYPESHIFT)
+            | ((nr as u32) << _IOC_NRSHIFT)
+    }
 
     fn signal_counter(counter: &zx::Counter, timestamp_ns: i64) {
         counter.write(timestamp_ns).expect("counter write");
@@ -845,9 +854,8 @@ mod test {
         };
         current_task.write_object(UserRef::new(user_addr), &info).unwrap();
 
-        let request = ((SYNC_IOC_MAGIC as u32) << 8) | (SYNC_IOC_FILE_INFO as u32);
-        let sync_file = file.downcast_file::<SyncFile>().unwrap();
-        let res = sync_file.ioctl(file, current_task, request, user_addr.into()).unwrap();
+        let res =
+            file.ops().ioctl(file, current_task, SYNC_IOC_FILE_INFO, user_addr.into()).unwrap();
         assert_eq!(res, SUCCESS);
 
         let out_info: sync_file_info = current_task.read_object(UserRef::new(user_addr)).unwrap();
@@ -871,8 +879,7 @@ mod test {
         let user_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
         current_task.write_object(UserRef::new(user_addr), &merge_data).unwrap();
 
-        let request = ((SYNC_IOC_MAGIC as u32) << 8) | (SYNC_IOC_MERGE as u32);
-        let res = file1.ops().ioctl(file1, current_task, request, user_addr.into()).unwrap();
+        let res = file1.ops().ioctl(file1, current_task, SYNC_IOC_MERGE, user_addr.into()).unwrap();
         assert_eq!(res, SUCCESS);
 
         let updated_merge_data: sync_merge_data =
@@ -911,10 +918,9 @@ mod test {
             let user_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_object(UserRef::new(user_addr), &merge_data).unwrap();
 
-            let request = ((SYNC_IOC_MAGIC as u32) << 8) | (SYNC_IOC_MERGE as u32);
-
             let sync_file1 = file1.downcast_file::<SyncFile>().unwrap();
-            let res = sync_file1.ioctl(&file1, &current_task, request, user_addr.into()).unwrap();
+            let res =
+                sync_file1.ioctl(&file1, &current_task, SYNC_IOC_MERGE, user_addr.into()).unwrap();
             assert_eq!(res, SUCCESS);
 
             let updated_merge_data: sync_merge_data =
@@ -946,10 +952,9 @@ mod test {
             let user_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_object(UserRef::new(user_addr), &merge_data).unwrap();
 
-            let request = ((SYNC_IOC_MAGIC as u32) << 8) | (SYNC_IOC_MERGE as u32);
             let err = file1
                 .ops()
-                .ioctl(&file1, &current_task, request, user_addr.into())
+                .ioctl(&file1, &current_task, SYNC_IOC_MERGE, user_addr.into())
                 .expect_err("merging a non-sync file should return EINVAL");
             assert_eq!(err, errno!(EINVAL));
 
@@ -957,6 +962,55 @@ mod test {
             // `koid()` was never lazily populated).
             let sync_file1 = file1.downcast_file::<SyncFile>().unwrap();
             assert!(sync_file1.fence.sync_points[0].koid.get().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_info_out_of_range_num_fences_returns_einval() {
+        spawn_kernel_and_run(async |current_task| {
+            let sync_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: vec![SyncPoint::new(Timeline::Magma, zx::Counter::create())],
+                },
+            )
+            .unwrap();
+            let empty_sync_file =
+                SyncFile::new_file(&current_task, [0; 32], SyncFence { sync_points: vec![] })
+                    .unwrap();
+            let remote_file = crate::fs::fuchsia::new_remote_file(
+                &current_task,
+                zx::Counter::create().into(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+
+            let user_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let fence_info_addr = (user_addr + std::mem::size_of::<sync_file_info>() as u64)
+                .expect("fence info addr");
+
+            for (label, file, num_fences) in [
+                ("SyncFile(1 sync point, num_fences=2)", &sync_file, 2u32),
+                ("SyncFile(0 sync points, num_fences=1)", &empty_sync_file, 1u32),
+                ("RemoteCounter(1 sync point, num_fences=2)", &remote_file, 2u32),
+            ] {
+                let info = sync_file_info {
+                    num_fences,
+                    sync_fence_info: fence_info_addr.ptr() as u64,
+                    ..sync_file_info::default()
+                };
+                current_task.write_object(UserRef::new(user_addr), &info).unwrap();
+
+                let err = file
+                    .ops()
+                    .ioctl(file, &current_task, SYNC_IOC_FILE_INFO, user_addr.into())
+                    .expect_err(&format!("{label} should return EINVAL"));
+                assert_eq!(err, errno!(EINVAL), "{label}");
+            }
+
+            assert!(!remote_file.downcast_file::<RemoteCounter>().unwrap().has_cached_koid());
         })
         .await;
     }
@@ -1395,10 +1449,9 @@ mod test {
             };
             current_task.write_object(UserRef::new(user_addr), &info).unwrap();
 
-            let request = ((SYNC_IOC_MAGIC as u32) << 8) | (SYNC_IOC_FILE_INFO as u32);
             let sync_file = file.downcast_file::<SyncFile>().unwrap();
             let err = sync_file
-                .ioctl(&file, &current_task, request, user_addr.into())
+                .ioctl(&file, &current_task, SYNC_IOC_FILE_INFO, user_addr.into())
                 .expect_err("overflowing fence_info address should return EFAULT");
             assert_eq!(err, errno!(EFAULT));
         })
@@ -2105,6 +2158,295 @@ mod test {
                 assert_eq!(state.total, 0);
                 assert!(state.per_tgid.is_empty());
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_remote_counter_ioctl_file_info_and_merge() {
+        spawn_kernel_and_run(async |current_task| {
+            let counter1 = zx::Counter::create();
+            let remote_file1 = crate::fs::fuchsia::new_remote_file(
+                &current_task,
+                counter1.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            let remote_counter1 = remote_file1.downcast_file::<RemoteCounter>().unwrap();
+
+            // `SYNC_IOC_FILE_INFO` on an unsignaled RemoteCounter reports STATUS_ACTIVE and
+            // does not fetch `koid()`.
+            let (info_zero, _) = ioctl_file_info(&current_task, &remote_file1, 0);
+            assert_eq!(info_zero.num_fences, 1);
+            assert_eq!(info_zero.status, STATUS_ACTIVE);
+            let name_bytes: Vec<u8> = info_zero.name.iter().map(|&c| c as u8).collect();
+            assert!(name_bytes.starts_with(b"remote counter\0"));
+            assert!(!remote_counter1.has_cached_koid());
+
+            // After signaling, `SYNC_IOC_FILE_INFO` reports STATUS_SIGNALED with timestamp and
+            // driver name while still avoiding `koid()`.
+            signal_counter(&counter1, 42_000);
+            let (info, fences) = ioctl_file_info(&current_task, &remote_file1, 1);
+            assert_eq!(info.status, STATUS_SIGNALED);
+            assert_eq!(fences.len(), 1);
+            assert_eq!(fences[0].status, STATUS_SIGNALED);
+            assert_eq!(fences[0].timestamp_ns, 42_000);
+            let driver_bytes: Vec<u8> = fences[0].driver_name.iter().map(|&c| c as u8).collect();
+            assert!(driver_bytes.starts_with(b"Hwc\0"));
+            assert!(!remote_counter1.has_cached_koid());
+
+            // `SYNC_IOC_MERGE` on an unsignaled RemoteCounter merges with another SyncFile and
+            // caches `koid()`.
+            let active_counter = zx::Counter::create();
+            let active_koid = active_counter.koid().unwrap();
+            let active_remote = crate::fs::fuchsia::new_remote_file(
+                &current_task,
+                active_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            let sp2 = SyncPoint::new(Timeline::Magma, zx::Counter::create());
+            let file2 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![sp2.clone()] },
+            )
+            .unwrap();
+
+            let merged = ioctl_merge(&current_task, &active_remote, file2);
+            assert!(active_remote.downcast_file::<RemoteCounter>().unwrap().has_cached_koid());
+            let merged_sf = merged.downcast_file::<SyncFile>().unwrap();
+            assert_eq!(merged_sf.fence.sync_points.len(), 2);
+            assert_eq!(merged_sf.fence.sync_points[0].koid(), active_koid);
+            assert_eq!(merged_sf.fence.sync_points[1].koid(), sp2.koid());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_and_remote_counter_invalid_ioctl_returns_enotty() {
+        const IOC_RW: u32 = _IOC_READ | _IOC_WRITE;
+        const MERGE_SIZE: usize = std::mem::size_of::<sync_merge_data>();
+        const INFO_SIZE: usize = std::mem::size_of::<sync_file_info>();
+
+        // Verify UAPI constants match the standard Linux _IOWR encoding from <linux/sync_file.h>.
+        assert_eq!(make_ioc(IOC_RW, SYNC_IOC_MAGIC, 3, MERGE_SIZE), SYNC_IOC_MERGE);
+        assert_eq!(make_ioc(IOC_RW, SYNC_IOC_MAGIC, 4, INFO_SIZE), SYNC_IOC_FILE_INFO);
+        assert!(SyncFile::supports_ioctl(SYNC_IOC_MERGE));
+        assert!(SyncFile::supports_ioctl(SYNC_IOC_FILE_INFO));
+
+        spawn_kernel_and_run(async |current_task| {
+            let sync_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: vec![SyncPoint::new(Timeline::Hwc, zx::Counter::create())],
+                },
+            )
+            .unwrap();
+
+            let remote_counter_handle = zx::Counter::create();
+            let remote_file = crate::fs::fuchsia::new_remote_file(
+                &current_task,
+                remote_counter_handle.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+
+            // Strip ZX_RIGHT_DUPLICATE to ensure RemoteCounter::ioctl rejects invalid requests
+            // before calling `duplicate_handle()`.
+            let no_dup_rights =
+                remote_counter_handle.basic_info().unwrap().rights & !zx::Rights::DUPLICATE;
+            let remote_no_dup_file = crate::fs::fuchsia::new_remote_file(
+                &current_task,
+                remote_counter_handle.duplicate_handle(no_dup_rights).unwrap().into(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+
+            // Prepare valid userspace buffers for both sync_merge_data and sync_file_info so an
+            // accidental dispatch cannot hide behind EFAULT/EINVAL.
+            let peer_sync_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: vec![SyncPoint::new(Timeline::Hwc, zx::Counter::create())],
+                },
+            )
+            .unwrap();
+            let peer_fd = current_task.add_file(peer_sync_file, FdFlags::empty()).unwrap();
+
+            let page_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let merge_addr = page_addr;
+            let info_addr = (page_addr + 256u64).unwrap();
+            current_task
+                .write_object(
+                    UserRef::new(merge_addr),
+                    &sync_merge_data {
+                        name: [0; 32],
+                        fd2: peer_fd.raw(),
+                        fence: 0,
+                        flags: 0,
+                        pad: 0,
+                    },
+                )
+                .unwrap();
+            current_task.write_object(UserRef::new(info_addr), &sync_file_info::default()).unwrap();
+
+            let invalid_requests: &[(&str, u32, UserAddress)] = &[
+                // Wrong _IOC_DIR for SYNC_IOC_MERGE (valid magic, nr=3, size=sizeof(sync_merge_data)).
+                ("merge _IOC_NONE", make_ioc(_IOC_NONE, SYNC_IOC_MAGIC, 3, MERGE_SIZE), merge_addr),
+                ("merge _IOC_READ", make_ioc(_IOC_READ, SYNC_IOC_MAGIC, 3, MERGE_SIZE), merge_addr),
+                (
+                    "merge _IOC_WRITE",
+                    make_ioc(_IOC_WRITE, SYNC_IOC_MAGIC, 3, MERGE_SIZE),
+                    merge_addr,
+                ),
+                // Wrong _IOC_DIR for SYNC_IOC_FILE_INFO (valid magic, nr=4, size=sizeof(sync_file_info)).
+                (
+                    "file_info _IOC_NONE",
+                    make_ioc(_IOC_NONE, SYNC_IOC_MAGIC, 4, INFO_SIZE),
+                    info_addr,
+                ),
+                (
+                    "file_info _IOC_READ",
+                    make_ioc(_IOC_READ, SYNC_IOC_MAGIC, 4, INFO_SIZE),
+                    info_addr,
+                ),
+                (
+                    "file_info _IOC_WRITE",
+                    make_ioc(_IOC_WRITE, SYNC_IOC_MAGIC, 4, INFO_SIZE),
+                    info_addr,
+                ),
+                // Wrong _IOC_SIZE for SYNC_IOC_MERGE.
+                ("merge size=0", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 3, 0), merge_addr),
+                ("merge size-1", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 3, MERGE_SIZE - 1), merge_addr),
+                ("merge size+1", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 3, MERGE_SIZE + 1), merge_addr),
+                ("merge info_size", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 3, INFO_SIZE), merge_addr),
+                // Wrong _IOC_SIZE for SYNC_IOC_FILE_INFO.
+                ("file_info size=0", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 4, 0), info_addr),
+                ("file_info size-1", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 4, INFO_SIZE - 1), info_addr),
+                ("file_info size+1", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 4, INFO_SIZE + 1), info_addr),
+                (
+                    "file_info merge_size",
+                    make_ioc(IOC_RW, SYNC_IOC_MAGIC, 4, MERGE_SIZE),
+                    info_addr,
+                ),
+                // Unsupported command numbers under SYNC_IOC_MAGIC (skip nr=5, which is
+                // `SYNC_IOC_SET_DEADLINE` in `<linux/sync_file.h>`, so future support for it
+                // won't break this test).
+                ("magic nr=0 none", make_ioc(_IOC_NONE, SYNC_IOC_MAGIC, 0, 0), info_addr),
+                (
+                    "magic nr=0 merge_size",
+                    make_ioc(IOC_RW, SYNC_IOC_MAGIC, 0, MERGE_SIZE),
+                    merge_addr,
+                ),
+                ("magic nr=6 _IOW(16)", make_ioc(_IOC_WRITE, SYNC_IOC_MAGIC, 6, 16), info_addr),
+                ("magic nr=6 _IOWR(16)", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 6, 16), info_addr),
+                ("magic nr=0xff", make_ioc(IOC_RW, SYNC_IOC_MAGIC, 0xff, INFO_SIZE), info_addr),
+                // Legacy truncated low-16-bit encodings.
+                ("truncated merge", ((SYNC_IOC_MAGIC as u32) << 8) | 3, merge_addr),
+                ("truncated file_info", ((SYNC_IOC_MAGIC as u32) << 8) | 4, info_addr),
+                // Non-sync ioctls.
+                ("TCGETS", TCGETS, info_addr),
+                ("zero", 0, info_addr),
+                ("u32::MAX", u32::MAX, info_addr),
+            ];
+
+            let targets: &[(&str, &FileHandle)] = &[
+                ("SyncFile", &sync_file),
+                ("RemoteCounter", &remote_file),
+                ("RemoteCounter(no ZX_RIGHT_DUPLICATE)", &remote_no_dup_file),
+            ];
+
+            for &(case_name, request, _) in invalid_requests {
+                assert!(
+                    !SyncFile::supports_ioctl(request),
+                    "SyncFile::supports_ioctl should reject {case_name} ({request:#x})"
+                );
+            }
+
+            for (target_name, file) in targets {
+                for &(case_name, request, arg_addr) in invalid_requests {
+                    let ops_err = file
+                        .ops()
+                        .ioctl(file, &current_task, request, arg_addr.into())
+                        .expect_err(&format!(
+                            "{target_name} ops().ioctl should reject {case_name} ({request:#x})"
+                        ));
+                    assert_eq!(
+                        ops_err,
+                        errno!(ENOTTY),
+                        "{target_name} ops().ioctl for {case_name} ({request:#x})"
+                    );
+
+                    let file_err =
+                        file.ioctl(&current_task, request, arg_addr.into()).expect_err(&format!(
+                            "{target_name} file.ioctl should reject {case_name} ({request:#x})"
+                        ));
+                    assert_eq!(
+                        file_err,
+                        errno!(ENOTTY),
+                        "{target_name} file.ioctl for {case_name} ({request:#x})"
+                    );
+                }
+            }
+
+            assert!(!remote_file.downcast_file::<RemoteCounter>().unwrap().has_cached_koid());
+            assert!(
+                !remote_no_dup_file.downcast_file::<RemoteCounter>().unwrap().has_cached_koid()
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_supports_epoll_without_pollin() {
+        spawn_kernel_and_run(async |current_task| {
+            let sync_file =
+                SyncFile::new_file(current_task, [0u8; 32], SyncFence { sync_points: vec![] })
+                    .expect("create sync file");
+            assert!(sync_file.supports_epoll());
+            let waiter = Waiter::new();
+            sync_file
+                .wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None)
+                .expect("wait_async should return Some")
+                .cancel();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_wait_async_error_cancels_earlier_waits_and_returns_some() {
+        spawn_kernel_and_run(async |current_task| {
+            let valid_counter = zx::Counter::create();
+            let valid_sp = SyncPoint::new(
+                Timeline::Hwc,
+                valid_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            );
+            let no_wait_counter = zx::Counter::create()
+                .duplicate_handle(zx::Rights::TRANSFER | zx::Rights::DUPLICATE)
+                .expect("duplicate counter without ZX_RIGHT_WAIT");
+            let bad_sp = SyncPoint::new(Timeline::Magma, no_wait_counter);
+            let sync_file = SyncFile::new_file(
+                current_task,
+                [0u8; 32],
+                SyncFence { sync_points: vec![valid_sp, bad_sp] },
+            )
+            .expect("create sync file");
+
+            let waiter = Waiter::new();
+            sync_file
+                .wait_async(current_task, &waiter, FdEvents::POLLIN, EventHandler::None)
+                .expect("wait_async should return Some")
+                .cancel();
+
+            // Signaling the first counter must not wake the waiter since its wait was canceled.
+            signal_counter(&valid_counter, 1);
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
         })
         .await;
     }

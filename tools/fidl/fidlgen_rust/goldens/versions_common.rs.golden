@@ -12,11 +12,15 @@ use zx_status;
 
 pub type Alias = String;
 
+pub type ReplacedWithAlias = ReplacementEnum;
+
 pub const ADDED_AT_HEAD: bool = true;
 
 pub const ADDED_AT_NEXT: bool = true;
 
 pub const CONST: u32 = 0;
+
+pub const REPLACED_CONST: u64 = 20;
 
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,6 +49,7 @@ impl Bits {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Enum {
     A,
+    RenamedB,
     #[doc(hidden)]
     __SourceBreaking {
         unknown_ordinal: u32,
@@ -60,6 +65,65 @@ macro_rules! EnumUnknown {
 }
 
 impl Enum {
+    #[inline]
+    pub fn from_primitive(prim: u32) -> Option<Self> {
+        match prim {
+            1 => Some(Self::A),
+            3 => Some(Self::RenamedB),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_primitive_allow_unknown(prim: u32) -> Self {
+        match prim {
+            1 => Self::A,
+            3 => Self::RenamedB,
+            unknown_ordinal => Self::__SourceBreaking { unknown_ordinal },
+        }
+    }
+
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0xffffffff }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u32 {
+        match self {
+            Self::A => 1,
+            Self::RenamedB => 3,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal: _ } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ReplacementEnum {
+    A,
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: u32,
+    },
+}
+
+/// Pattern that matches an unknown `ReplacementEnum` member.
+#[macro_export]
+macro_rules! ReplacementEnumUnknown {
+    () => {
+        _
+    };
+}
+
+impl ReplacementEnum {
     #[inline]
     pub fn from_primitive(prim: u32) -> Option<Self> {
         match prim {
@@ -102,6 +166,7 @@ pub mod other_protocol_ordinals {}
 
 pub mod protocol_ordinals {
     pub const FOO: u64 = 0x567a8096af6e6139;
+    pub const RENAMED_BAR: u64 = 0x19475621af8d305c;
 }
 
 mod internal {
@@ -208,6 +273,74 @@ mod internal {
     }
 
     impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::unknown()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u32>(offset);
+
+            *self = Self::from_primitive_allow_unknown(prim);
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for ReplacementEnum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            false
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for ReplacementEnum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for ReplacementEnum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for ReplacementEnum {
         #[inline(always)]
         fn new_empty() -> Self {
             Self::unknown()

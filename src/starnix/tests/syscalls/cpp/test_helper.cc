@@ -642,8 +642,15 @@ std::optional<MemoryMapping> parse_mapping_entry(std::string_view line) {
 
   std::string pathname;
   if (parts.size() > 5) {
-    // The pathname always starts at pos 73.
-    pathname = line.substr(73);
+    // Padded headers place the pathname at column 73 (preserving any leading spaces in the
+    // filename); unpadded short headers start at the first pathname character; wide headers whose
+    // inode runs past column 73 start one space after the inode.
+    constexpr size_t kPaddedPathColumn = 73;
+    const size_t after_inode =
+        static_cast<size_t>(parts[4].data() - line.data()) + parts[4].size() + 1;
+    const size_t first_path_char = static_cast<size_t>(parts[5].data() - line.data());
+    pathname =
+        std::string(line.substr(std::clamp(kPaddedPathColumn, after_inode, first_path_char)));
   }
 
   return MemoryMapping{
@@ -670,7 +677,69 @@ std::optional<size_t> parse_field_in_kb(std::string_view value) {
   }
   return result;
 }
+
+std::optional<std::pair<std::string_view, std::string_view>> split_proc_field(
+    std::string_view line) {
+  std::vector<std::string_view> fields =
+      fxl::SplitString(line, ":", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
+  if (fields.size() != 2) {
+    return std::nullopt;
+  }
+  return std::pair{fields[0], fields[1]};
+}
+
+bool parse_smaps_entry_line(std::string_view line, MemoryMappingExt *active_mapping) {
+  if (line.starts_with("VmFlags:")) {
+    active_mapping->vm_flags =
+        fxl::SplitStringCopy(line.substr(std::string_view("VmFlags:").size()), " ",
+                             fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
+    return true;
+  }
+  std::optional<std::pair<std::string_view, std::string_view>> field = split_proc_field(line);
+  if (!field || field->first.find_first_of(" \t") != std::string_view::npos) {
+    return false;
+  }
+  static constexpr std::pair<std::string_view, size_t MemoryMappingExt::*> kKbFields[] = {
+      {"Size", &MemoryMappingExt::size},
+      {"Rss", &MemoryMappingExt::rss},
+      {"Pss", &MemoryMappingExt::pss},
+      {"Pss_Dirty", &MemoryMappingExt::pss_dirty},
+      {"Shared_Clean", &MemoryMappingExt::shared_clean},
+      {"Shared_Dirty", &MemoryMappingExt::shared_dirty},
+      {"Private_Clean", &MemoryMappingExt::private_clean},
+      {"Private_Dirty", &MemoryMappingExt::private_dirty},
+      {"Referenced", &MemoryMappingExt::referenced},
+      {"Anonymous", &MemoryMappingExt::anonymous},
+      {"Swap", &MemoryMappingExt::swap},
+      {"SwapPss", &MemoryMappingExt::swap_pss},
+      {"Locked", &MemoryMappingExt::locked},
+  };
+  for (const auto &[name, member] : kKbFields) {
+    if (field->first == name) {
+      std::optional<size_t> parsed = parse_field_in_kb(field->second);
+      if (!parsed) {
+        return false;
+      }
+      active_mapping->*member = *parsed;
+      return true;
+    }
+  }
+  return true;
+}
 }  // namespace
+
+std::map<std::string, size_t> ParseFieldsInKb(std::string_view contents) {
+  std::map<std::string, size_t> out;
+  for (const auto &line :
+       fxl::SplitString(contents, "\n", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty)) {
+    if (auto field = split_proc_field(line)) {
+      if (std::optional<size_t> val = parse_field_in_kb(field->second)) {
+        out.emplace(std::string(field->first), *val);
+      }
+    }
+  }
+  return out;
+}
 
 std::optional<size_t> GetStatusFieldInKb(const std::string &status_path,
                                          std::string_view field_name) {
@@ -681,13 +750,8 @@ std::optional<size_t> GetStatusFieldInKb(const std::string &status_path,
 
   for (const auto &line :
        fxl::SplitString(status, "\n", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty)) {
-    std::vector<std::string_view> fields =
-        fxl::SplitString(line, ":", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
-    if (!fields.empty() && fields[0] == field_name) {
-      if (fields.size() != 2) {
-        return std::nullopt;
-      }
-      return parse_field_in_kb(fields[1]);
+    if (auto field = split_proc_field(line); field && field->first == field_name) {
+      return parse_field_in_kb(field->second);
     }
   }
   return std::nullopt;
@@ -716,54 +780,32 @@ std::optional<MemoryMapping> find_memory_mapping(uintptr_t addr, std::string_vie
       maps);
 }
 
-std::optional<MemoryMappingExt> find_memory_mapping_ext(
-    fit::function<bool(const MemoryMappingExt &)> match, std::string_view maps) {
+std::optional<std::vector<MemoryMappingExt>> parse_memory_mappings_ext(std::string_view maps) {
   std::vector<std::string_view> lines =
       fxl::SplitString(maps, "\n", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
-  std::optional<MemoryMappingExt> current_mapping;
+  std::vector<MemoryMappingExt> out;
   for (auto line : lines) {
-    std::optional<MemoryMapping> maybe_new_mapping = parse_mapping_entry(line);
-    if (maybe_new_mapping) {
-      if (current_mapping && match(*current_mapping)) {
-        return current_mapping;
-      }
-
-      current_mapping = MemoryMappingExt(*maybe_new_mapping);
+    if (std::optional<MemoryMapping> maybe_new_mapping = parse_mapping_entry(line)) {
+      out.emplace_back(*maybe_new_mapping);
       continue;
     }
-    std::vector<std::string_view> fields =
-        fxl::SplitString(line, ":", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
-    if (fields.size() != 2) {
+    if (out.empty() || !parse_smaps_entry_line(line, &out.back())) {
       return std::nullopt;
     }
-    if (fields[0] == "Rss") {
-      if (std::optional<size_t> rss = parse_field_in_kb(fields[1])) {
-        current_mapping->rss = *rss;
-      } else {
-        return std::nullopt;
-      }
-    }
-    if (fields[0] == "Pss") {
-      if (std::optional<size_t> pss = parse_field_in_kb(fields[1])) {
-        current_mapping->pss = *pss;
-      } else {
-        return std::nullopt;
-      }
-    }
-    if (fields[0] == "Locked") {
-      if (std::optional<size_t> locked = parse_field_in_kb(fields[1])) {
-        current_mapping->locked = *locked;
-      } else {
-        return std::nullopt;
-      }
-    }
-    if (fields[0] == "VmFlags") {
-      current_mapping->vm_flags =
-          fxl::SplitStringCopy(fields[1], " ", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
-    }
   }
-  if (current_mapping && match(*current_mapping)) {
-    return current_mapping;
+  return out;
+}
+
+std::optional<MemoryMappingExt> find_memory_mapping_ext(
+    fit::function<bool(const MemoryMappingExt &)> match, std::string_view maps) {
+  std::optional<std::vector<MemoryMappingExt>> mappings = parse_memory_mappings_ext(maps);
+  if (!mappings) {
+    return std::nullopt;
+  }
+  for (auto &mapping : *mappings) {
+    if (match(mapping)) {
+      return std::move(mapping);
+    }
   }
   return std::nullopt;
 }
@@ -780,12 +822,22 @@ std::ostream &operator<<(std::ostream &os, const MemoryMappingExt &mapping) {
   os << "\tstart:\t0x" << std::hex << mapping.start << "\n";
   os << "\tend:\t0x" << std::hex << mapping.end << "\n";
   os << "\tperms:\t" << mapping.perms << "\n";
-  os << "\toffset:\t0x" << mapping.offset << "\n";
+  os << "\toffset:\t0x" << mapping.offset << std::dec << "\n";
   os << "\tdevice:\t" << mapping.device << "\n";
   os << "\tinode:\t" << mapping.inode << "\n";
   os << "\tpath:\t" << mapping.pathname << "\n";
+  os << "\tsize:\t" << mapping.size << "\n";
   os << "\trss:\t" << mapping.rss << "\n";
   os << "\tpss:\t" << mapping.pss << "\n";
+  os << "\tpss_dirty:\t" << mapping.pss_dirty << "\n";
+  os << "\tshared_clean:\t" << mapping.shared_clean << "\n";
+  os << "\tshared_dirty:\t" << mapping.shared_dirty << "\n";
+  os << "\tprivate_clean:\t" << mapping.private_clean << "\n";
+  os << "\tprivate_dirty:\t" << mapping.private_dirty << "\n";
+  os << "\treferenced:\t" << mapping.referenced << "\n";
+  os << "\tanonymous:\t" << mapping.anonymous << "\n";
+  os << "\tswap:\t" << mapping.swap << "\n";
+  os << "\tswap_pss:\t" << mapping.swap_pss << "\n";
   os << "\tlocked:\t" << mapping.locked << "\n";
   os << "\tflags:\t";
   for (auto &vm_flag : mapping.vm_flags) {
@@ -812,6 +864,31 @@ bool IsStarnix() {
   struct utsname buf;
   return uname(&buf) == 0 && strstr(buf.release, "starnix") != nullptr;
 }
+
+bool IsPrivilegedTestEnvironment() {
+  const char *val = getenv("TEST_REQUIRE_PRIVILEGES");
+  return val != nullptr && std::string_view(val) == "1";
+}
+
+namespace internal {
+
+// NOLINTNEXTLINE(misc-unconventional-assign-operator)
+void SkipOrFail::operator=(const ::testing::Message &extra_msg) const {
+  const std::string extra = extra_msg.GetString();
+  std::string msg(prefix_);
+  if (!extra.empty()) {
+    msg.append(": ");
+    msg.append(extra);
+  }
+  if (IsPrivilegedTestEnvironment()) {
+    msg.append(" (privileged test runner requires precondition)");
+    GTEST_MESSAGE_AT_(file_, line_, msg.c_str(), ::testing::TestPartResult::kFatalFailure);
+  } else {
+    GTEST_MESSAGE_AT_(file_, line_, msg.c_str(), ::testing::TestPartResult::kSkip);
+  }
+}
+
+}  // namespace internal
 
 bool IsKernelVersionAtLeast(int min_major, int min_minor) {
   struct utsname buf;

@@ -31,6 +31,18 @@ template <>
 struct NaturalToHLCPPTraits<::test_bits::EmptyBits> : public NaturalToHLCPPTraitsBits<::test_bits::EmptyBits, ::test::bits::EmptyBits, uint32_t> {};
 template <>
 struct HLCPPToNaturalTraits<::test::bits::EmptyBits> : public HLCPPToNaturalTraitsBits<::test::bits::EmptyBits, ::test_bits::EmptyBits, uint32_t> {};
+template <>
+struct NaturalToHLCPPTraits<::test_bits::StrictUint8Bits> : public NaturalToHLCPPTraitsBits<::test_bits::StrictUint8Bits, ::test::bits::StrictUint8Bits, uint8_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::bits::StrictUint8Bits> : public HLCPPToNaturalTraitsBits<::test::bits::StrictUint8Bits, ::test_bits::StrictUint8Bits, uint8_t> {};
+template <>
+struct NaturalToHLCPPTraits<::test_bits::FlexibleUint8Bits> : public NaturalToHLCPPTraitsBits<::test_bits::FlexibleUint8Bits, ::test::bits::FlexibleUint8Bits, uint8_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::bits::FlexibleUint8Bits> : public HLCPPToNaturalTraitsBits<::test::bits::FlexibleUint8Bits, ::test_bits::FlexibleUint8Bits, uint8_t> {};
+template <>
+struct NaturalToHLCPPTraits<::test_bits::StrictUint16Bits> : public NaturalToHLCPPTraitsBits<::test_bits::StrictUint16Bits, ::test::bits::StrictUint16Bits, uint16_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::bits::StrictUint16Bits> : public HLCPPToNaturalTraitsBits<::test::bits::StrictUint16Bits, ::test_bits::StrictUint16Bits, uint16_t> {};
 
 #pragma clang diagnostic pop
 

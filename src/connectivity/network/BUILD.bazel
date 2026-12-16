@@ -41,6 +41,7 @@ cml_shard(
     visibility = [
         "//src/developer/adb/bin/adb-sideload:__pkg__",
         "//src/lib/http-sse:__pkg__",
+        "//src/sys/pkg/tests/omaha-client:__pkg__",
     ],
 )
 

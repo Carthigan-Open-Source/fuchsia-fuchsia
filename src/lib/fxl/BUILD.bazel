@@ -98,6 +98,7 @@ fx_cc_library(
         ":__pkg__",
         "//src/lib/files:__pkg__",
         "//src/lib/uuid:__pkg__",
+        "//src/media/audio/audio_core/test/api:__pkg__",
         "//src/media/audio/audio_core/testing/integration:__pkg__",
     ],
     deps = [":common"],

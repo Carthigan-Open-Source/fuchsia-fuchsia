@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Non-panicking slice utilities and little-endian integer readers (`vx_core::slice`).
+//! Non-panicking slice utilities and little-endian integer readers/writers (`vx_core::slice`).
 #![forbid(unsafe_code)]
 
 pub use ::core::slice::{from_mut, from_raw_parts, from_raw_parts_mut, from_ref};
@@ -36,6 +36,42 @@ pub fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(*chunk))
 }
 
+/// Write an unaligned little-endian `u16` at byte offset `off` in `bytes`.
+///
+/// Returns `false` if `off + 2` overflows or exceeds `bytes.len()`.
+#[inline(always)]
+pub fn write_u16_le(bytes: &mut [u8], off: usize, val: u16) -> bool {
+    let Some(dst) = bytes.get_mut(off..).and_then(<[u8]>::first_chunk_mut::<2>) else {
+        return false;
+    };
+    *dst = val.to_le_bytes();
+    true
+}
+
+/// Write an unaligned little-endian `u32` at byte offset `off` in `bytes`.
+///
+/// Returns `false` if `off + 4` overflows or exceeds `bytes.len()`.
+#[inline(always)]
+pub fn write_u32_le(bytes: &mut [u8], off: usize, val: u32) -> bool {
+    let Some(dst) = bytes.get_mut(off..).and_then(<[u8]>::first_chunk_mut::<4>) else {
+        return false;
+    };
+    *dst = val.to_le_bytes();
+    true
+}
+
+/// Write an unaligned little-endian `u64` at byte offset `off` in `bytes`.
+///
+/// Returns `false` if `off + 8` overflows or exceeds `bytes.len()`.
+#[inline(always)]
+pub fn write_u64_le(bytes: &mut [u8], off: usize, val: u64) -> bool {
+    let Some(dst) = bytes.get_mut(off..).and_then(<[u8]>::first_chunk_mut::<8>) else {
+        return false;
+    };
+    *dst = val.to_le_bytes();
+    true
+}
+
 /// Return the subslice `bytes[start..start + len]` without panicking, or
 /// `None` if `start + len` overflows or exceeds `bytes.len()`.
 #[curry::verified]
@@ -50,6 +86,16 @@ pub fn split_at_checked(bytes: &[u8], mid: usize) -> Option<(&[u8], &[u8])> {
     let head = bytes.get(..mid)?;
     let tail = bytes.get(mid..)?;
     Some((head, tail))
+}
+
+/// Copy `src` into `dst[..src.len()]`, returning `Some(src.len())` on fit or
+/// `None` if `src.len() > dst.len()`.
+#[curry::verified]
+pub fn copy_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let n = src.len();
+    let target = dst.get_mut(..n)?;
+    target.copy_from_slice(src);
+    Some(n)
 }
 
 /// Return `true` iff `bytes` begins with `prefix` (zero panics, zero `bcmp`).

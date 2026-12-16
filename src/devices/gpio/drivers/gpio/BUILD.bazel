@@ -117,10 +117,6 @@ fx_package(
 fx_cc_test_binary(
     name = "gpio-test-bin",
     srcs = ["gpio-test.cc"],
-    # gpio-test.cc includes <sdk/lib/driver/testing/cpp/driver_runtime.h> and
-    # <src/lib/testing/predicates/status.h> relative to the workspace root.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "gpio-test",
     tags = ["manual"],
     deps = [

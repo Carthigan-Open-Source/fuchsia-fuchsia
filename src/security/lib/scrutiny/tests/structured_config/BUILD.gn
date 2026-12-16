@@ -12,7 +12,6 @@ import("//build/testing/host_test.gni")
 import("//src/developer/ffx/config.gni")
 import("//src/storage/fshost/generated_fshost_config.gni")
 import("//tools/configc/build/config.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 if (is_fuchsia) {
   # Generate the packaged `.cvf` in GN and export it via `bazel_input_file`

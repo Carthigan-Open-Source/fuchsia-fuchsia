@@ -22,6 +22,8 @@ use fshost_test_fixture::{
 };
 use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_named_protocol_at_dir_root;
+use fuchsia_fs::directory::{WatchEvent, Watcher};
+use futures::StreamExt as _;
 
 pub mod config;
 
@@ -247,6 +249,90 @@ async fn expose_unmanaged_block_devices() {
     let metadata =
         volume.get_metadata().await.expect("FIDL error").expect("Failed to get metadata");
     assert_eq!(metadata.num_blocks, Some(8192 / TEST_DISK_BLOCK_SIZE as u64));
+
+    fixture.tear_down().await;
+}
+
+async fn next_watch_event(watcher: &mut Watcher, expected_event: WatchEvent) -> String {
+    loop {
+        let message = watcher.next().await.expect("watcher closed").expect("watcher error");
+        if message.event == expected_event {
+            return message.filename.to_str().unwrap().to_owned();
+        }
+    }
+}
+
+#[fuchsia::test]
+async fn unpublish_removed_block_device() {
+    let mut builder = new_builder();
+    builder.with_disk().format_volumes(volumes_spec()).with_gpt().format_data(data_fs_spec());
+    let mut fixture = builder.build().await;
+
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+
+    let block_dir = fixture.dir("block", fio::PERM_READABLE);
+    let debug_block_dir = fixture.dir("debug_block", fio::PERM_READABLE);
+
+    assert!(fuchsia_fs::directory::readdir(&block_dir).await.unwrap().is_empty());
+    let initial_debug_count = fuchsia_fs::directory::readdir(&debug_block_dir).await.unwrap().len();
+
+    let watch_mask = fio::WatchMask::ADDED | fio::WatchMask::REMOVED;
+    let mut block_watcher = Watcher::new_with_mask(&block_dir, watch_mask).await.unwrap();
+    let mut debug_block_watcher =
+        Watcher::new_with_mask(&debug_block_dir, watch_mask).await.unwrap();
+
+    let mut extra_disk = DiskBuilder::new();
+    extra_disk.set_uninitialized().size(8192);
+    fixture.add_disk(Disk::Builder(extra_disk)).await;
+
+    let block_name = next_watch_event(&mut block_watcher, WatchEvent::ADD_FILE).await;
+    let debug_name = next_watch_event(&mut debug_block_watcher, WatchEvent::ADD_FILE).await;
+
+    let volume = connect_to_named_protocol_at_dir_root::<BlockMarker>(
+        &block_dir,
+        &format!("{block_name}/{}", BlockMarker::PROTOCOL_NAME),
+    )
+    .unwrap();
+    let metadata =
+        volume.get_metadata().await.expect("FIDL error").expect("Failed to get metadata");
+    assert_eq!(metadata.num_blocks, Some(8192 / TEST_DISK_BLOCK_SIZE as u64));
+    drop(volume);
+
+    // Destroying the ramdisk removes its volume service instance, which should cause fshost to
+    // unpublish it from both /block and /debug_block.
+    drop(fixture.ramdisks.pop().unwrap());
+
+    assert_eq!(next_watch_event(&mut block_watcher, WatchEvent::REMOVE_FILE).await, block_name);
+    assert_eq!(
+        next_watch_event(&mut debug_block_watcher, WatchEvent::REMOVE_FILE).await,
+        debug_name
+    );
+
+    assert!(fuchsia_fs::directory::readdir(&block_dir).await.unwrap().is_empty());
+    assert_eq!(
+        fuchsia_fs::directory::readdir(&debug_block_dir).await.unwrap().len(),
+        initial_debug_count
+    );
+
+    // Adding another unmanaged disk after removal should only expose the new device.
+    let mut second_disk = DiskBuilder::new();
+    second_disk.set_uninitialized().size(16384);
+    fixture.add_disk(Disk::Builder(second_disk)).await;
+
+    let second_block_name = next_watch_event(&mut block_watcher, WatchEvent::ADD_FILE).await;
+    let dirents = fuchsia_fs::directory::readdir(&block_dir).await.unwrap();
+    assert_eq!(dirents.len(), 1);
+    assert_eq!(dirents[0].name, second_block_name);
+
+    let volume = connect_to_named_protocol_at_dir_root::<BlockMarker>(
+        &block_dir,
+        &format!("{second_block_name}/{}", BlockMarker::PROTOCOL_NAME),
+    )
+    .unwrap();
+    let metadata =
+        volume.get_metadata().await.expect("FIDL error").expect("Failed to get metadata");
+    assert_eq!(metadata.num_blocks, Some(16384 / TEST_DISK_BLOCK_SIZE as u64));
 
     fixture.tear_down().await;
 }

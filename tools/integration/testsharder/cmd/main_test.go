@@ -1345,38 +1345,54 @@ func TestGCEStaticBootloaderDeps(t *testing.T) {
 	}
 }
 
+func randomPartitioningTestCase(seed uint64, jitterPercent int) testCase {
+	return testCase{
+		flags: testsharderFlags{
+			randomShardPartitioningSeed:          seed,
+			randomShardPartitioningJitterPercent: jitterPercent,
+		},
+		params: &proto.Params{
+			TargetDuration: &durationpb.Duration{Seconds: 60},
+		},
+		testSpecs: []build.TestSpec{
+			fuchsiaTestSpec("test0"),
+			fuchsiaTestSpec("test1"),
+			fuchsiaTestSpec("test2"),
+			fuchsiaTestSpec("test3"),
+			fuchsiaTestSpec("test4"),
+			fuchsiaTestSpec("test5"),
+			fuchsiaTestSpec("test6"),
+			fuchsiaTestSpec("test7"),
+		},
+		testDurations: []build.TestDuration{
+			{Name: packageURL("test0"), MedianDuration: 30 * time.Second},
+			{Name: packageURL("test1"), MedianDuration: 28 * time.Second},
+			{Name: packageURL("test2"), MedianDuration: 26 * time.Second},
+			{Name: packageURL("test3"), MedianDuration: 24 * time.Second},
+			{Name: packageURL("test4"), MedianDuration: 22 * time.Second},
+			{Name: packageURL("test5"), MedianDuration: 20 * time.Second},
+			{Name: packageURL("test6"), MedianDuration: 18 * time.Second},
+			{Name: packageURL("test7"), MedianDuration: 16 * time.Second},
+		},
+	}
+}
+
 func TestRandomShardPartitioning(t *testing.T) {
-	runWithSeed := func(seed uint64, jitterPercent int) [][]string {
-		tc := testCase{
-			flags: testsharderFlags{
-				randomShardPartitioningSeed:          seed,
-				randomShardPartitioningJitterPercent: jitterPercent,
-			},
-			params: &proto.Params{
-				TargetDuration: &durationpb.Duration{Seconds: 60},
-			},
-			testSpecs: []build.TestSpec{
-				fuchsiaTestSpec("test0"),
-				fuchsiaTestSpec("test1"),
-				fuchsiaTestSpec("test2"),
-				fuchsiaTestSpec("test3"),
-				fuchsiaTestSpec("test4"),
-				fuchsiaTestSpec("test5"),
-				fuchsiaTestSpec("test6"),
-				fuchsiaTestSpec("test7"),
-			},
-			testDurations: []build.TestDuration{
-				{Name: packageURL("test0"), MedianDuration: 30 * time.Second},
-				{Name: packageURL("test1"), MedianDuration: 28 * time.Second},
-				{Name: packageURL("test2"), MedianDuration: 26 * time.Second},
-				{Name: packageURL("test3"), MedianDuration: 24 * time.Second},
-				{Name: packageURL("test4"), MedianDuration: 22 * time.Second},
-				{Name: packageURL("test5"), MedianDuration: 20 * time.Second},
-				{Name: packageURL("test6"), MedianDuration: 18 * time.Second},
-				{Name: packageURL("test7"), MedianDuration: 16 * time.Second},
-			},
-		}
+	runStatsTest := func(t *testing.T, tc testCase) ([]testsharder.Shard, map[string]any) {
+		t.Helper()
+		statsPath := filepath.Join(t.TempDir(), "stats.json")
+		tc.flags.statsOutputFile = statsPath
 		shards, _ := runTestsharder(t, tc)
+		var stats map[string]any
+		if err := jsonutil.ReadFromFile(statsPath, &stats); err != nil {
+			t.Fatal(err)
+		}
+		return shards, stats
+	}
+
+	runWithSeed := func(t *testing.T, seed uint64, jitterPercent int) ([][]string, map[string]any) {
+		t.Helper()
+		shards, stats := runStatsTest(t, randomPartitioningTestCase(seed, jitterPercent))
 		var shardTestNames [][]string
 		for _, s := range shards {
 			var names []string
@@ -1389,7 +1405,7 @@ func TestRandomShardPartitioning(t *testing.T) {
 		sort.Slice(shardTestNames, func(i, j int) bool {
 			return shardTestNames[i][0] < shardTestNames[j][0]
 		})
-		return shardTestNames
+		return shardTestNames, stats
 	}
 
 	const seed1 = 12345
@@ -1407,24 +1423,34 @@ func TestRandomShardPartitioning(t *testing.T) {
 		seed          uint64
 		jitterPercent int
 		want          [][]string
+		wantStats     map[string]any
 	}{
 		{
 			name:          "seed 0 and jitter 0 is unrandomized",
 			seed:          0,
 			jitterPercent: 0,
 			want:          expectedUnrandomized,
+			wantStats:     map[string]any{"longest_shard_duration_secs": float64(46)},
 		},
 		{
 			name:          "seed 0 ignores non-zero jitter",
 			seed:          0,
 			jitterPercent: 20,
 			want:          expectedUnrandomized,
+			wantStats:     map[string]any{"longest_shard_duration_secs": float64(46)},
 		},
 		{
+			// Partitioning is unchanged (46s), but the unrandomized baseline
+			// field is still included because seed != 0.
 			name:          "jitter 0 ignores non-zero seed",
 			seed:          seed2,
 			jitterPercent: 0,
 			want:          expectedUnrandomized,
+			wantStats: map[string]any{
+				"longest_shard_duration_secs":              float64(46),
+				"longest_shard_duration_unrandomized_secs": float64(46),
+				"random_shard_partitioning_jitter_percent": float64(0),
+			},
 		},
 		{
 			// Smaller jitter only partly perturbs the partitioning: two shards
@@ -1438,6 +1464,11 @@ func TestRandomShardPartitioning(t *testing.T) {
 				{packageURL("test2"), packageURL("test4")},
 				{packageURL("test3"), packageURL("test5")},
 			},
+			wantStats: map[string]any{
+				"longest_shard_duration_secs":              float64(48),
+				"longest_shard_duration_unrandomized_secs": float64(46),
+				"random_shard_partitioning_jitter_percent": float64(10),
+			},
 		},
 		{
 			// Increasing jitter to 20% moves more tests across shards.
@@ -1449,6 +1480,11 @@ func TestRandomShardPartitioning(t *testing.T) {
 				{packageURL("test1"), packageURL("test4")},
 				{packageURL("test2"), packageURL("test6")},
 				{packageURL("test3"), packageURL("test5")},
+			},
+			wantStats: map[string]any{
+				"longest_shard_duration_secs":              float64(50),
+				"longest_shard_duration_unrandomized_secs": float64(46),
+				"random_shard_partitioning_jitter_percent": float64(20),
 			},
 		},
 		{
@@ -1462,6 +1498,11 @@ func TestRandomShardPartitioning(t *testing.T) {
 				{packageURL("test3"), packageURL("test6")},
 				{packageURL("test5"), packageURL("test7")},
 			},
+			wantStats: map[string]any{
+				"longest_shard_duration_secs":              float64(54),
+				"longest_shard_duration_unrandomized_secs": float64(46),
+				"random_shard_partitioning_jitter_percent": float64(50),
+			},
 		},
 		{
 			name:          "seed1 with 20% jitter",
@@ -1473,14 +1514,22 @@ func TestRandomShardPartitioning(t *testing.T) {
 				{packageURL("test3"), packageURL("test6")},
 				{packageURL("test4"), packageURL("test5")},
 			},
+			wantStats: map[string]any{
+				"longest_shard_duration_secs":              float64(54),
+				"longest_shard_duration_unrandomized_secs": float64(46),
+				"random_shard_partitioning_jitter_percent": float64(20),
+			},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runWithSeed(tc.seed, tc.jitterPercent)
+			got, gotStats := runWithSeed(t, tc.seed, tc.jitterPercent)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("partitioning mismatch for seed=%d jitter=%d (-want +got):\n%s", tc.seed, tc.jitterPercent, diff)
+			}
+			if diff := cmp.Diff(tc.wantStats, gotStats); diff != "" {
+				t.Errorf("stats mismatch for seed=%d jitter=%d (-want +got):\n%s", tc.seed, tc.jitterPercent, diff)
 			}
 		})
 	}
@@ -1508,6 +1557,76 @@ func TestRandomShardPartitioning(t *testing.T) {
 				t.Errorf("unexpected error for jitterPercent=%d: %v", jitterPercent, err)
 			}
 		}
+	})
+
+	t.Run("stats output file", func(t *testing.T) {
+		// Verify that use of omitempty for fields works as expected.
+		t.Run("zero duration keeps baseline field when randomization enabled", func(t *testing.T) {
+			tc := testCase{
+				flags: testsharderFlags{
+					randomShardPartitioningSeed:          12345,
+					randomShardPartitioningJitterPercent: 20,
+				},
+			}
+			_, got := runStatsTest(t, tc)
+			want := map[string]any{
+				"longest_shard_duration_secs":              float64(0),
+				"longest_shard_duration_unrandomized_secs": float64(0),
+				"random_shard_partitioning_jitter_percent": float64(20),
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("stats mismatch (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("excludes skipped shards", func(t *testing.T) {
+			tc := testCase{
+				flags: testsharderFlags{
+					skipUnaffected: true,
+				},
+				testSpecs: []build.TestSpec{
+					fuchsiaTestSpec("affected_test"),
+					fuchsiaTestSpec("skipped_test"),
+				},
+				testList: []build.TestListEntry{
+					testListEntry("affected_test", true),
+					testListEntry("skipped_test", true),
+				},
+				testDurations: []build.TestDuration{
+					{Name: packageURL("affected_test"), MedianDuration: 10 * time.Second},
+					{Name: packageURL("skipped_test"), MedianDuration: 2 * time.Minute},
+				},
+				affectedTests: []string{packageURL("affected_test")},
+			}
+			_, got := runStatsTest(t, tc)
+			want := map[string]any{"longest_shard_duration_secs": float64(10)}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("stats mismatch (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("includes multiplied shards", func(t *testing.T) {
+			// Add a multiplied test whose shard takes 48s (between the 46s
+			// unrandomized and 50s randomized non-multiplied shard maxes).
+			tc := randomPartitioningTestCase(54321, 20)
+			tc.testSpecs = append(tc.testSpecs, fuchsiaTestSpec("mult_test"))
+			tc.testDurations = append(tc.testDurations, build.TestDuration{
+				Name:           packageURL("mult_test"),
+				MedianDuration: 12 * time.Second,
+			})
+			tc.modifiers = []testsharder.TestModifier{
+				{Name: packageURL("mult_test"), TotalRuns: 4},
+			}
+			_, got := runStatsTest(t, tc)
+			want := map[string]any{
+				"longest_shard_duration_secs":              float64(50),
+				"longest_shard_duration_unrandomized_secs": float64(48),
+				"random_shard_partitioning_jitter_percent": float64(20),
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("stats mismatch (-want +got):\n%s", diff)
+			}
+		})
 	})
 }
 

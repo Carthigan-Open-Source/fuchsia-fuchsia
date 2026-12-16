@@ -9,7 +9,8 @@ import os
 import stat
 import subprocess
 
-from pkg_with_data import data
+# `data` is a py_data_package() subpackage, which Pyrefly doesn't see.
+from pkg_with_data import data  # pyrefly: ignore[missing-module-attribute]
 
 
 def read_greeting() -> str:

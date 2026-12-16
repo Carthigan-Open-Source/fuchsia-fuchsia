@@ -55,6 +55,7 @@ are summarized below:
 | **Directory** | `honeydew/affordances/<name>/` | `honeydew/transports/<name>/` | `honeydew/auxiliary_devices/<name>/` |
 | **Base class** | [Affordance](../honeydew/affordances/affordance.py) (plus `AsyncLazyReady` as a mixin when async setup or lazy `@ensure_ready` FIDL proxy lifecycle is needed) | [Transport](../honeydew/transports/transport.py) | `abc.ABC` (when `<Name>` ABC exists) or standalone class |
 | **`verify_supported()`** | Required (called in `__init__()`) | Required (called in `__init__()`) | Not applicable (external lab hardware) |
+| **Runtime availability** | Not applicable | Inherited from [Transport](../honeydew/transports/transport.py) (`is_available`, `set_available()`); `Transport.__init_subclass__` automatically wraps every public sync/async instance method and property with `@transport.ensure_available` (raising `errors.NotEnabledError` when unavailable). Use `@transport.allow_when_unavailable` only for explicit opt-outs | Not applicable |
 | **How `FuchsiaDevice` exposes it** | `@properties.Affordance` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@properties.Transport` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@property def <name>` and `set_<name>()` on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) (or [USB](../honeydew/affordances/usb/usb.py) for `UsbPowerHub`), initialized automatically via `<Name>.from_config()` (`set_<name>()` is only needed for runtime overrides or dynamic fallback injection) |
 | **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Strictly config-driven via `<Name>.from_config(device_config)` reading `config["auxiliary_devices"]["<name>"]` (populated by [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when `DMC_PATH` is set in infra, or forwarded from Mobly testbed `auxiliary_devices.<name>` by [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)) |
 | **1-impl examples** | [hello_world](../honeydew/affordances/hello_world/), [rtc](../honeydew/affordances/rtc/), [tracing](../honeydew/affordances/tracing/) | [serial](../honeydew/transports/serial/), [adb](../honeydew/transports/adb/) | Single-implementation lab hardware module `<name>.py` |
@@ -210,7 +211,11 @@ examples):
    * `errors.py` (for example,
      [hello_world/errors.py](../honeydew/affordances/hello_world/errors.py) or
      [serial/errors.py](../honeydew/transports/serial/errors.py)) to define
-     domain-specific exceptions inheriting from `errors.HoneydewError`.
+     domain-specific exceptions inheriting from `errors.HoneydewError`. A
+     transport defines one base error, `<Name>Error(errors.TransportError)`,
+     and every other error of that transport inherits it (connection errors
+     also inherit `errors.TransportConnectionError`, and timeout errors also
+     inherit `errors.HoneydewTimeoutError`); `architecture_test.py` checks this.
    * `types.py` (for example,
      [hello_fuchsia/types.py](../honeydew/affordances/hello_fuchsia/types.py) or
      [fastboot/types.py](../honeydew/transports/fastboot/types.py)) to define
@@ -236,6 +241,32 @@ examples):
      support and raise `errors.NotSupportedError` when unsupported.
    * If all Fuchsia devices support it, provide an empty implementation with a
      short comment noting universal support.
+   * For **transports**, [Transport](../honeydew/transports/transport.py)
+     automatically wraps every public sync/async instance method and property
+     (including `properties.PersistentProperty` and `functools.cached_property`)
+     with `@transport.ensure_available` via `__init_subclass__`, raising
+     `errors.NotEnabledError` whenever `is_available` is `False`. Because this
+     wrapping is automatic, there is no need to explicitly decorate normal
+     public transport methods with `@transport.ensure_available` or add manual
+     `is_available` checks inside them.
+     * Decorate a method or property with `@transport.allow_when_unavailable`
+       only when it must remain callable while unavailable (for example,
+       `is_available`, `set_available()`, teardown hooks such as `Adb.close()`,
+       or reboot callbacks such as `Adb.on_device_boot()` that reset local state
+       and skip target checks). Opt-outs declared on a base class or ABC are
+       inherited automatically by overriding subclasses.
+     * If the transport caches connection or context state across availability
+       toggles, override `set_available()` to handle `False -> True` re-enable
+       transitions (see
+       [FuchsiaController.set_available()](../honeydew/transports/fuchsia_controller/fuchsia_controller.py)).
+     * If the transport must always remain available at runtime (such as
+       [Serial](../honeydew/transports/serial/serial.py), which is used to
+       enable or disable other transports on the target), override
+       `is_available` to always return `True` and `set_available()` to raise
+       `errors.NotSupportedError`.
+     * Add unit test coverage verifying unavailable public methods and
+       properties raise `errors.NotEnabledError` (or `errors.NotSupportedError`
+       for always-available transports).
    * *(Auxiliary devices skip this step because they represent host-side lab
      hardware rather than target device capabilities.)*
 
@@ -342,3 +373,44 @@ You can also refer to:
 * [hello_fuchsia](../honeydew/affordances/hello_fuchsia/) as a complete
   end-to-end reference example for a **multi-implementation** module (`ABC` +
   multiple implementations selected via config) and its tests.
+
+## Guidelines for Runtime Transport Availability (`is_available` / `set_available`)
+
+Transports expose runtime availability (`transport.is_available` and
+`transport.set_available(bool)`) for tests that intentionally put a target into
+a temporary state where specific transports do not exist (such as USB
+configuration switches). Follow these rules when calling `is_available` or
+`set_available()` from Honeydew methods or tests:
+
+* **Never turn a single-transport Honeydew method into a silent no-op:** If a
+  method's contract requires a specific transport (for example,
+  `FuchsiaDevice.wait_for_offline()`, `FuchsiaDevice.wait_for_online()`,
+  `reboot()`, or an affordance backed solely by FFX or Fuchsia-Controller), do
+  **not** check `is_available` and return early. Let the transport's automatic
+  `@transport.ensure_available` guard raise `errors.NotEnabledError` so callers
+  do not observe a false-positive success (such as `reboot()` returning without
+  confirming the device actually rebooted).
+* **Only branch on `is_available` in multi-transport aggregators or optional
+  reconnect/lifecycle hooks:** Checking `transport.is_available` to skip a
+  transport leg is appropriate only when a method coordinates multiple
+  independent transports (such as `FuchsiaDevice._check_connections()` and
+  `AndroidDevice._check_connections()`), handles an optional secondary transport
+  alongside a required primary one (such as `AndroidDevice.wait_for_offline()`
+  and `wait_for_online()` skipping ADB while still requiring `super()`), or
+  runs reconnect/boot hooks where a transport may intentionally be absent (such
+  as `USB.before_disconnect()`, `USB.after_connect()`, `Adb.on_device_boot()`,
+  and `_on_device_address_change()`).
+* **Do not skip lazy transport initialization via `"<name>" in self.__dict__`:**
+  During `FuchsiaDevice.__init__()`, `health_check()` is responsible for
+  initializing lazy `@properties.Transport` properties for the first time.
+  Access the transport property directly inside normal timing/error handling
+  (such as `_health_check_leg()`) rather than gating availability checks on
+  `"<name>" in self.__dict__`.
+* **Pair `set_available()` with actual target-side transport changes and always
+  restore:** `set_available()` only updates Honeydew's runtime tracking; it does
+  not enable or disable the transport on the target device. Callers (typically
+  E2E tests, not unrelated Honeydew library methods) must actually disable the
+  transport on the target (for example, via `usb-cli ...` over serial) when
+  calling `set_available(False)`, re-enable it on the target before calling
+  `set_available(True)`, and restore `set_available(True)` in `try ... finally`
+  or `teardown_test()`.

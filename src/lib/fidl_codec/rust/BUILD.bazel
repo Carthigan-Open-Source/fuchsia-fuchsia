@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -34,6 +33,7 @@ rustc_library(
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:serde_derive",
     ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src:__subpackages__"],
     with_unit_tests = True,
     deps = [
@@ -135,6 +135,7 @@ rustc_test(
     rustc_env = {
         "CONFORMANCE_JSON_PATH": "$(execpath %s)" % CONFORMANCE_SUITE_FIDL_TARGET,
     },
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":fidl_codec",
         "//sdk/rust/zx-status",
@@ -154,15 +155,4 @@ fx_unittest_package(
         ":fidl_codec_pure_test",
         ":fidl_codec_test",
     ],
-)
-
-# We can't run tests in threads because they assert that handles are closed,
-# which is racy when other threads are creating handles. See the comment on
-# get_handle_info_valid in ./gidl_util/src/lib.rs for more details. We only
-# need this on host because the test runner framework uses processes.
-# @bazel2gn:skip
-wrap_host_rust_test(
-    name = "fidl_codec_rust_conformance_tests_bin",
-    binary_name = "fidl_codec_rust_conformance_tests_unwrapped_bin",
-    test_args = ["--test-threads=1"],
 )

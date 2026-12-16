@@ -57,17 +57,10 @@ pid_t ForkUsingClone3(const clone_args* cl_args, size_t size) {
 }
 
 // Our Linux sysroot doesn't seem to have pidfd_open() and gettid().
-fbl::unique_fd DoPidFdOpen(pid_t pid) {
-  return fbl::unique_fd(static_cast<int>(syscall(SYS_pidfd_open, pid, 0u)));
+fbl::unique_fd DoPidFdOpen(pid_t pid, unsigned int flags = 0u) {
+  return fbl::unique_fd(test_helper::PidFdOpen(pid, flags));
 }
 pid_t DoGetTid() { return static_cast<pid_t>(syscall(SYS_gettid)); }
-
-// Returns (readable_end, writable_end).
-std::pair<fbl::unique_fd, fbl::unique_fd> CreatePipe() {
-  int pipe_fds[2];
-  SAFE_SYSCALL(pipe(pipe_fds));
-  return {fbl::unique_fd(pipe_fds[0]), fbl::unique_fd(pipe_fds[1])};
-}
 
 TEST(PidFdTest, ProcessCanBeOpened) {
   auto pid_fd = DoPidFdOpen(getpid());
@@ -87,21 +80,13 @@ TEST(PidFdTest, ThreadCannotBeOpened) {
 }
 
 TEST(PidFdTest, CanPollProcessExit) {
-  // Create a pipe that will be used to ask the child process to exit.
-  auto [r_fd, w_fd] = CreatePipe();
+  test_helper::Rendezvous exit_gate = test_helper::MakeRendezvous();
 
   test_helper::ForkHelper helper;
-  pid_t pid = helper.RunInForkedProcess([&r_fd, &w_fd] {
-    w_fd.reset();
-
-    // Wait for the readable end to signal the end of the stream.
-    char buf;
-    read(r_fd.get(), &buf, 1);
-
-    _exit(0);
-  });
-
-  r_fd.reset();
+  helper.KillChildrenOnDestroy();
+  pid_t pid = helper.RunInForkedProcess(
+      [holder = std::move(exit_gate.holder)]() mutable { holder.hold(); });
+  ASSERT_GT(pid, 0);
 
   auto pid_fd = DoPidFdOpen(pid);
   ASSERT_TRUE(pid_fd.is_valid()) << strerror(errno);
@@ -115,9 +100,8 @@ TEST(PidFdTest, CanPollProcessExit) {
     // Do not let SIGCHLD interrupt our poll() call.
     test_helper::SignalMaskHelper signal_mask_helper;
     signal_mask_helper.blockSignal(SIGCHLD);
-    auto restorer = fit::defer([&]() { signal_mask_helper.restoreSigmask(); });
 
-    w_fd.reset();
+    exit_gate.poker.poke();
     ASSERT_EQ(poll(&pfd, 1, -1), 1);
     EXPECT_EQ(pfd.revents, POLLIN);
   }
@@ -131,24 +115,17 @@ TEST(PidFdTest, CanPollProcessExit) {
 }
 
 TEST(PidFdTest, PollWaitsForSecondaryThreadsToo) {
-  // Create a pipe that will be used to ask the child process to exit.
-  auto [r_fd, w_fd] = CreatePipe();
+  test_helper::Rendezvous exit_gate = test_helper::MakeRendezvous();
 
   test_helper::ForkHelper helper;
-  pid_t pid = helper.RunInForkedProcess([&r_fd, &w_fd] {
-    w_fd.reset();
-
-    std::thread([&r_fd] {
-      // Wait for the readable end to signal the end of the stream.
-      char buf;
-      read(r_fd.get(), &buf, 1);
-    }).detach();
+  helper.KillChildrenOnDestroy();
+  pid_t pid = helper.RunInForkedProcess([holder = std::move(exit_gate.holder)]() mutable {
+    std::thread([holder = std::move(holder)]() mutable { holder.hold(); }).detach();
 
     // Immediately exit the main thread, leaving the secondary thread running.
     syscall(SYS_exit, 0);
   });
-
-  r_fd.reset();
+  ASSERT_GT(pid, 0);
 
   // Wait for the main thread to exit.
   ASSERT_TRUE(test_helper::WaitUntilZombie(pid));
@@ -163,7 +140,7 @@ TEST(PidFdTest, PollWaitsForSecondaryThreadsToo) {
   ASSERT_EQ(poll(&pfd, 1, 500), 0);
 
   // Verify that poll returns POLLIN when the secondary thread stops running.
-  w_fd.reset();
+  exit_gate.poker.poke();
   ASSERT_EQ(HANDLE_EINTR(poll(&pfd, 1, -1)), 1);
   EXPECT_EQ(pfd.revents, POLLIN);
 
@@ -172,9 +149,7 @@ TEST(PidFdTest, PollWaitsForSecondaryThreadsToo) {
 }
 
 TEST(PidFdTest, PidFdOpenAfterZombification) {
-  struct clone_args ca;
-  bzero(&ca, sizeof(ca));
-
+  struct clone_args ca = {};
   ca.flags = CLONE_PIDFD;
   ca.exit_signal = SIGCHLD;  // Needed in order to wait on the child.
 
@@ -183,63 +158,56 @@ TEST(PidFdTest, PidFdOpenAfterZombification) {
   ca.pidfd = reinterpret_cast<uint64_t>(pid_fd.reset_and_get_address());
 
   auto child_pid = ForkUsingClone3(&ca, sizeof(ca));
-  ASSERT_NE(child_pid, -1);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
   if (child_pid == 0) {
-    exit(0);
-  } else {
-    ASSERT_TRUE(pid_fd.is_valid());
-
-    // Use the `pid_fd` to wait for the child to exit, becoming a zombie.
-    pollfd pfd{.fd = pid_fd.get(), .events = POLLIN};
-    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, -1)), SyscallSucceedsWithValue(1));
-
-    // Connect a new PID-FD, which should be immediately in the signalled state.
-    auto new_pid_fd = DoPidFdOpen(child_pid);
-    ASSERT_TRUE(new_pid_fd.is_valid()) << strerror(errno);
-    pfd = {.fd = new_pid_fd.get(), .events = POLLIN};
-    EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(1));
-
-    // Verify that the zombie child can be queried with waitid using the new PID-FD.
-    siginfo_t info = {};
-    ASSERT_THAT(HANDLE_EINTR(waitid(P_PIDFD, new_pid_fd.get(), &info, WEXITED | WNOWAIT)),
-                SyscallSucceeds());
-    EXPECT_EQ(info.si_pid, child_pid);
-
-    // Now reap the zombie child process.
-    int wait_status = 0;
-    pid_t wait_result = HANDLE_EINTR(waitpid(child_pid, &wait_status, 0));
-    EXPECT_THAT(wait_result, SyscallSucceedsWithValue(child_pid));
+    _exit(0);
   }
+  auto reap_child = fit::defer([child_pid] {
+    int wait_status = 0;
+    EXPECT_THAT(HANDLE_EINTR(waitpid(child_pid, &wait_status, 0)),
+                SyscallSucceedsWithValue(child_pid));
+  });
+
+  ASSERT_TRUE(pid_fd.is_valid());
+
+  // Use the `pid_fd` to wait for the child to exit, becoming a zombie.
+  pollfd pfd{.fd = pid_fd.get(), .events = POLLIN};
+  ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, -1)), SyscallSucceedsWithValue(1));
+
+  // Connect a new PID-FD, which should be immediately in the signalled state.
+  auto new_pid_fd = DoPidFdOpen(child_pid);
+  ASSERT_TRUE(new_pid_fd.is_valid()) << strerror(errno);
+  pfd = {.fd = new_pid_fd.get(), .events = POLLIN};
+  EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(1));
+
+  // Verify that the zombie child can be queried with waitid using the new PID-FD.
+  siginfo_t info = {};
+  ASSERT_THAT(HANDLE_EINTR(waitid(P_PIDFD, new_pid_fd.get(), &info, WEXITED | WNOWAIT)),
+              SyscallSucceeds());
+  EXPECT_EQ(info.si_pid, child_pid);
 }
 
 TEST(PidFdTest, PidFdSendSignal) {
   fbl::unique_fd pid_fd(DoPidFdOpen(getpid()));
   ASSERT_TRUE(pid_fd.is_valid()) << strerror(errno);
 
-  sigset_t mask;
-  sigemptyset(&mask);
-  sigaddset(&mask, SIGTERM);
-  ASSERT_EQ(sigprocmask(SIG_BLOCK, &mask, nullptr), 0);
+  test_helper::SignalMaskHelper signal_mask_helper;
+  signal_mask_helper.blockSignal(SIGTERM);
 
   ASSERT_THAT(syscall(SYS_pidfd_send_signal, pid_fd.get(), SIGTERM, nullptr, 0), SyscallSucceeds());
 
-  siginfo_t info;
-  int sig = sigwaitinfo(&mask, &info);
-  ASSERT_EQ(sig, SIGTERM);
-  ASSERT_EQ(info.si_signo, SIGTERM);
-  ASSERT_EQ(info.si_code, SI_USER);
-
-  sigprocmask(SIG_UNBLOCK, &mask, nullptr);
+  siginfo_t info = {};
+  ASSERT_EQ(signal_mask_helper.timedWaitForSignal(SIGTERM, 5000, &info), SIGTERM);
+  EXPECT_EQ(info.si_signo, SIGTERM);
+  EXPECT_EQ(info.si_code, SI_USER);
 }
 
 TEST(PidFdTest, PidFdSendSiginfo) {
   fbl::unique_fd pid_fd(DoPidFdOpen(getpid()));
   ASSERT_TRUE(pid_fd.is_valid()) << strerror(errno);
 
-  sigset_t mask;
-  sigemptyset(&mask);
-  sigaddset(&mask, SIGTERM);
-  ASSERT_EQ(sigprocmask(SIG_BLOCK, &mask, nullptr), 0);
+  test_helper::SignalMaskHelper signal_mask_helper;
+  signal_mask_helper.blockSignal(SIGTERM);
 
   siginfo_t info_send = {};
   info_send.si_signo = SIGTERM;
@@ -247,13 +215,10 @@ TEST(PidFdTest, PidFdSendSiginfo) {
   ASSERT_THAT(syscall(SYS_pidfd_send_signal, pid_fd.get(), SIGTERM, &info_send, 0),
               SyscallSucceeds());
 
-  siginfo_t info_recv;
-  int sig = sigwaitinfo(&mask, &info_recv);
-  ASSERT_EQ(sig, SIGTERM);
-  ASSERT_EQ(info_recv.si_signo, SIGTERM);
-  ASSERT_EQ(info_recv.si_code, SI_USER);
-
-  sigprocmask(SIG_UNBLOCK, &mask, nullptr);
+  siginfo_t info_recv = {};
+  ASSERT_EQ(signal_mask_helper.timedWaitForSignal(SIGTERM, 5000, &info_recv), SIGTERM);
+  EXPECT_EQ(info_recv.si_signo, SIGTERM);
+  EXPECT_EQ(info_recv.si_code, SI_USER);
 }
 
 TEST(PidFdTest, PidFdSendSiginfoMismatchedSignoFails) {
@@ -435,7 +400,7 @@ TEST(PidFdTest, WaitidWNOHANGZeroesSiginfo) {
   EXPECT_EQ(info.si_signo, 0);
 
   // Also test with a non-blocking pidfd.
-  fbl::unique_fd nonblock_pid_fd(static_cast<int>(syscall(SYS_pidfd_open, pid, PIDFD_NONBLOCK)));
+  fbl::unique_fd nonblock_pid_fd = DoPidFdOpen(pid, PIDFD_NONBLOCK);
   if (nonblock_pid_fd.is_valid()) {
     memset(&info, 0xFF, sizeof(info));
     ASSERT_THAT(HANDLE_EINTR(waitid(P_PIDFD, nonblock_pid_fd.get(), &info, WEXITED | WNOHANG)),
@@ -529,6 +494,10 @@ TEST(PidFdTest, ConcurrentExitAndPidFdOpenRace) {
       sched_yield();
       _exit(0);
     }
+    auto reap_child = fit::defer([&latest_pid, pid] {
+      latest_pid.store(0, std::memory_order_relaxed);
+      EXPECT_THAT(HANDLE_EINTR(waitpid(pid, nullptr, 0)), SyscallSucceedsWithValue(pid));
+    });
 
     // Taken while the child was still alive, so it is not subject to the race.
     fbl::unique_fd pidfd(clone_pidfd);
@@ -541,10 +510,8 @@ TEST(PidFdTest, ConcurrentExitAndPidFdOpenRace) {
     fbl::unique_fd racing_pidfd_1 = DoPidFdOpen(pid);
     fbl::unique_fd racing_pidfd_2 = DoPidFdOpen(pid);
 
-    // Clear latest_pid before reaping the child so readers do not race on an already-reaped PID.
-    latest_pid.store(0, std::memory_order_relaxed);
-
-    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, nullptr, 0)), SyscallSucceedsWithValue(pid));
+    // Clear latest_pid and reap the child so readers do not race on an already-reaped PID.
+    reap_child.call();
 
     // A pidfd left unsignalled here means the monitor missed the teardown it
     // was waiting for.

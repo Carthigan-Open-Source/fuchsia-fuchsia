@@ -211,3 +211,31 @@ Roller-URL: https://ci.chromium.org/b/12345
     ]
     res = testing.run(_commit_msg_footers, commits = commits)
     asserts.eq(res.findings, ())
+
+def test_no_test_exoneration_footer():
+    valid_msg = """\
+Revert "Foo"
+
+No-Test-Exoneration: true
+Change-Id: I0123456789abcdef0123456789abcdef01234567
+"""
+    valid_commit = testing.commit(hash = "0" * 40, message = valid_msg)
+    asserts.eq(testing.run(_commit_msg_footers, commits = [valid_commit]).findings, ())
+
+    misplaced_msg = """\
+Revert "Foo"
+
+No-Test-Exoneration: true
+
+Change-Id: I0123456789abcdef0123456789abcdef01234567
+"""
+    misplaced_commit = testing.commit(hash = "1" * 40, message = misplaced_msg)
+    res = testing.run(_commit_msg_footers, commits = [misplaced_commit])
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = 'Footer "No-Test-Exoneration" must be in the last paragraph of the commit message to take effect.',
+            commit_hash = "1" * 40,
+            line = 3,
+        ),
+    ))

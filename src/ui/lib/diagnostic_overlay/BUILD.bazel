@@ -2,12 +2,32 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+# Matches `current_cpu == "x64" && !is_fuchsia_coverage` in
+# //src/lib/vulkan/vulkan.gni (`vulkan_lavapipe_envs`).
+selects.config_setting_group(
+    name = "x64_non_coverage",
+    match_all = [
+        "@platforms//cpu:x86_64",
+        "//build/bazel/config/select/is_coverage:false",
+    ],
+)
 
 cml_shard(
     name = "meta/client.shard",
@@ -65,16 +85,19 @@ rustc_library(
     ],
 )
 
-# The diagnostic_overlay_tests and diagnostic_overlay_vulkan_tests packages are
-# defined in BUILD.gn until //src/lib/vulkan has a Ninja dependency edge for
-# fuchsia_platform Bazel builds.
 rustc_test(
     name = "diagnostic_overlay_test",
     aspect_hints = [":diagnostic_overlay_includes"],
     crate = ":diagnostic_overlay",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "diagnostic_overlay_tests",
+    unit_tests = [":diagnostic_overlay_test"],
 )
 
 rustc_test(
@@ -91,6 +114,7 @@ rustc_test(
     edition = "2024",
     link_deps = ["//src/lib/vulkan"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
@@ -106,4 +130,58 @@ rustc_test(
         "//third_party/rust_crates/vendor:ash",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "diagnostic_overlay_vulkan_test_packaged",
+    testonly = True,
+    binary = ":diagnostic_overlay_vulkan_test",
+    binary_name = "diagnostic_overlay_vulkan_test",
+)
+
+fx_component_manifest(
+    name = "diagnostic_overlay_vulkan_tests_manifest",
+    testonly = True,
+    component_name = "diagnostic_overlay_vulkan_tests",
+    includes = [
+        ":meta/client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/diagnostic_overlay_vulkan_tests.cml",
+)
+
+fx_test_component(
+    name = "diagnostic_overlay_vulkan_tests_component",
+    compiled_manifest = ":diagnostic_overlay_vulkan_tests_manifest",
+    test_type = "vulkan",
+    deps = [
+        ":diagnostic_overlay_vulkan_test_packaged",
+        "//src/lib/vulkan:vulkan_validation_layers",
+    ],
+)
+
+fx_package(
+    name = "diagnostic_overlay_vulkan_tests.package",
+    package_name = "diagnostic_overlay_vulkan_tests",
+    testonly = True,
+    test_components = [":diagnostic_overlay_vulkan_tests_component"],
+)
+
+fx_test(
+    name = "diagnostic_overlay_vulkan_tests",
+    # Mirrors `vulkan_envs` in //src/lib/vulkan/vulkan.gni.
+    environments = [
+        "//build/testing/environments:aemu_env",
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:vim3_env",
+    ] + select({
+        ":x64_non_coverage": ["//build/testing/environments:qemu_env"],
+        "//conditions:default": [],
+    }),
+    package = ":diagnostic_overlay_vulkan_tests.package",
 )

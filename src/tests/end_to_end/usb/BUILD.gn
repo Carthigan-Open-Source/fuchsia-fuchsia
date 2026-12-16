@@ -17,6 +17,11 @@ group("usb_enumeration_test") {
   public_deps = [ "functional:usb_enumeration_test($host_toolchain)" ]
 }
 
+group("usb_host_mode_test") {
+  testonly = true
+  public_deps = [ "functional:usb_host_mode_test($host_toolchain)" ]
+}
+
 group("usb_virtual_disconnect_test") {
   testonly = true
   public_deps = [ "stress:usb_virtual_disconnect_test($host_toolchain)" ]

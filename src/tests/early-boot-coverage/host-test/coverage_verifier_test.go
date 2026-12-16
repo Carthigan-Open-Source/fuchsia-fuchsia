@@ -236,13 +236,24 @@ func GetMergedProfiles(t *testing.T, config *Config, profRaws []string, outDir s
 	return mergeOutput
 }
 
+// supportsExclusionMarkersFlag reports whether llvm-cov supports
+// -respect-coverage-exclusion-markers. Newer llvm-cov enables LCOV exclusion
+// markers by default and fails if any mapped source file is absent on disk.
+func supportsExclusionMarkersFlag(tool string) bool {
+	out, err := exec.Command(tool, "export", "--help").CombinedOutput()
+	return err == nil && strings.Contains(string(out), "respect-coverage-exclusion-markers")
+}
+
 func ConvertMergedProfilesToJson(t *testing.T, mergedOutput string, config *Config, outDir string) llvm.Export {
 	exportCmds := []string{
 		"export",
 		"-format=text",
 		"-instr-profile", mergedOutput,
-		config.Test.Path,
 	}
+	if supportsExclusionMarkersFlag(config.Bin.LlvmCov) {
+		exportCmds = append(exportCmds, "-respect-coverage-exclusion-markers=false")
+	}
+	exportCmds = append(exportCmds, config.Test.Path)
 
 	// Append sources to filter output only touching the files we care about.
 	exportCmds = append(exportCmds, "-sources")

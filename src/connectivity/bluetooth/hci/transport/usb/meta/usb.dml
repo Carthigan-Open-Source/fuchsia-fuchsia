@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 {
     name: "bt-transport-usb",
-    include: [ "driver/dml/usb.constants.dml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
-        compat: "driver/bt-transport-usb.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {

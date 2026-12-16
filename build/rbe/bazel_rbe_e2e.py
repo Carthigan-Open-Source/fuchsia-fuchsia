@@ -169,13 +169,10 @@ def _should_disable_resultstore(
     # Disable ResultStore when RBE auth is "none" so end-to-end verification
     # does not fail on Google-specific BES uploads when testing local or
     # third-party RBE endpoints without Google credentials.
-    if no_resultstore or profile.auth_type == auth_env.AuthType.NONE.value:
+    if no_resultstore or profile.auth_disabled:
         return True
     rs_prof = rs_profile.load_if_present(fuchsia_dir, env)
-    return (
-        rs_prof is not None
-        and rs_prof.auth_type == auth_env.AuthType.NONE.value
-    )
+    return rs_prof is not None and rs_prof.auth_disabled
 
 
 def _run_single_bazel_attempt(
@@ -186,39 +183,20 @@ def _run_single_bazel_attempt(
     no_resultstore: bool,
     gcloud_args: Sequence[str],
 ) -> bool:
-    if profile.auth_type == auth_env.AuthType.NONE.value:
+    if profile.auth_disabled:
         resolved_auth = auth_env.AuthType.NONE
         active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
     else:
         try:
-            resolved_auth = auth_env.resolve_and_cache_auth_type(
-                fuchsia_dir, env=active_env
-            )
-            out_dir = fuchsia_dir / "out"
-            auth_env.ensure_credentials(
-                resolved_auth,
-                out_dir=out_dir,
+            resolved_auth = auth_env.refresh_rbe_credentials_env(
+                fuchsia_dir,
+                active_env,
                 quota_project=profile.quota_project,
                 gcloud_args=gcloud_args,
-                env=active_env,
-            )
-            creds_path = auth_env.resolve_credentials_file(
-                resolved_auth,
-                auth_env.AuthType.NONE,
-                out_dir=out_dir.resolve(),
-                rbe_quota_project=profile.quota_project,
-                env=active_env,
             )
         except (RuntimeError, ValueError) as err:
             print(str(err), file=sys.stderr)
             return False
-
-        if creds_path is not None:
-            active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS] = str(
-                creds_path
-            )
-        else:
-            active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
 
     bazel_test_dir = fuchsia_dir / _BAZEL_TEST_SUBDIR
     if not _setup_bazel_workspace(fuchsia_dir, bazel_test_dir, active_env):
@@ -298,7 +276,7 @@ def run_bazel_rbe_e2e(
     profile = rbe_profile.load(fuchsia_dir, env)
     active_env = dict(env)
 
-    if profile.auth_type == auth_env.AuthType.NONE.value:
+    if profile.auth_disabled:
         print("Testing a small remote-enabled bazel build end-to-end.")
         if _run_single_bazel_attempt(
             fuchsia_dir,

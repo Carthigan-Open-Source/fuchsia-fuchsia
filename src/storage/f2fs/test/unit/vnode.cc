@@ -175,7 +175,7 @@ TEST_F(VnodeTest, InconsistentInlineLayout) {
   // start into entries the array needs, or past it entirely.
   auto beyond_extra_attrs = [](Node *node) {
     node->i.i_inline |= kExtraAttr;
-    node->i.i_extra_isize = CpuToLe(uint16_t{kMaxExtraAttrSize + sizeof(uint32_t)});
+    node->i.i_extra_isize = uint16_t{kMaxExtraAttrSize + sizeof(uint32_t)};
   };
   VgetFaultInjetionAndTest(env_, "extra_isize_too_large", beyond_extra_attrs,
                            ZX_ERR_IO_DATA_INTEGRITY);
@@ -193,7 +193,7 @@ TEST_F(VnodeTest, InconsistentInlineLayout) {
   // not describe a boundary the array can start at.
   auto misaligned = [](Node *node) {
     node->i.i_inline |= kExtraAttr;
-    node->i.i_extra_isize = CpuToLe(uint16_t{kMinExtraAttrSize + 1});
+    node->i.i_extra_isize = uint16_t{kMinExtraAttrSize + 1};
   };
   VgetFaultInjetionAndTest(env_, "extra_isize_misaligned", misaligned, ZX_ERR_IO_DATA_INTEGRITY);
 
@@ -201,8 +201,8 @@ TEST_F(VnodeTest, InconsistentInlineLayout) {
   // image that records a different size describes a layout it cannot honor.
   auto foreign_inline_xattr_size = [](Node *node) {
     node->i.i_inline |= kExtraAttr | kInlineXattr;
-    node->i.i_extra_isize = CpuToLe(uint16_t{kMaxExtraAttrSize});
-    node->i.i_inline_xattr_size = CpuToLe(uint16_t{kInlineXattrAddrs + 1});
+    node->i.i_extra_isize = uint16_t{kMaxExtraAttrSize};
+    node->i.i_inline_xattr_size = uint16_t{kInlineXattrAddrs + 1};
   };
   VgetFaultInjetionAndTest(env_, "inline_xattr_size_foreign", foreign_inline_xattr_size,
                            ZX_ERR_IO_DATA_INTEGRITY);
@@ -210,7 +210,7 @@ TEST_F(VnodeTest, InconsistentInlineLayout) {
   // A layout that stays within the extra attribute fields remains loadable.
   auto valid = [](Node *node) {
     node->i.i_inline |= kExtraAttr;
-    node->i.i_extra_isize = CpuToLe(uint16_t{kMaxExtraAttrSize});
+    node->i.i_extra_isize = uint16_t{kMaxExtraAttrSize};
   };
   VgetFaultInjetionAndTest(env_, "extra_isize_valid", valid, ZX_OK);
 }

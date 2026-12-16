@@ -31,6 +31,8 @@ class ExampleOfUseOfAliases;
 
 using u32 = uint32_t;
 
+using my_string = ::std::string;
+
 using vec_of_strings = ::std::vector<::std::string>;
 
 using vec_of_strings_at_most_5 = ::std::vector<::std::string>;
@@ -66,6 +68,12 @@ class ExampleOfUseOfAliases final {
   ::zx::channel field_of_client_end;
 
   ::zx::channel field_of_nullable_client_end;
+
+  ::fidl::StringPtr field_of_nullable_string;
+
+  ::fidl::VectorPtr<::std::string> field_of_nullable_vec;
+
+  ::fidl::VectorPtr<::std::string> field_of_nullable_bounded_vec;
 
   static ::std::unique_ptr<ExampleOfUseOfAliases> New();
 
@@ -119,14 +127,14 @@ struct Equality<::test::aliases::obj_type> {
 
 template <>
 struct CodingTraits<::test::aliases::ExampleOfUseOfAliases>
-    : public EncodableCodingTraits<::test::aliases::ExampleOfUseOfAliases, 88> {};
+    : public EncodableCodingTraits<::test::aliases::ExampleOfUseOfAliases, 136> {};
 
 template <>
 struct HasPadding<::test::aliases::ExampleOfUseOfAliases> : public std::true_type {};
 
 template <>
 struct IsMemcpyCompatible<::test::aliases::ExampleOfUseOfAliases> : public internal::BoolConstant<
-                                                                        !HasPadding<::test::aliases::ExampleOfUseOfAliases>::value && IsMemcpyCompatible<uint32_t>::value && IsMemcpyCompatible<::std::vector<::std::string>>::value && IsMemcpyCompatible<::std::vector<::test::someotherlibrary::ReferenceMe>>::value && IsMemcpyCompatible<::zx::channel>::value> {};
+                                                                        !HasPadding<::test::aliases::ExampleOfUseOfAliases>::value && IsMemcpyCompatible<uint32_t>::value && IsMemcpyCompatible<::std::vector<::std::string>>::value && IsMemcpyCompatible<::std::vector<::test::someotherlibrary::ReferenceMe>>::value && IsMemcpyCompatible<::zx::channel>::value && IsMemcpyCompatible<::fidl::StringPtr>::value && IsMemcpyCompatible<::fidl::VectorPtr<::std::string>>::value> {};
 
 inline zx_status_t Clone(const ::test::aliases::ExampleOfUseOfAliases& value,
                          ::test::aliases::ExampleOfUseOfAliases* result) {
@@ -158,6 +166,15 @@ struct Equality<::test::aliases::ExampleOfUseOfAliases> {
       return false;
     }
     if (!::fidl::Equals(_lhs.field_of_nullable_client_end, _rhs.field_of_nullable_client_end)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.field_of_nullable_string, _rhs.field_of_nullable_string)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.field_of_nullable_vec, _rhs.field_of_nullable_vec)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.field_of_nullable_bounded_vec, _rhs.field_of_nullable_bounded_vec)) {
       return false;
     }
     return true;

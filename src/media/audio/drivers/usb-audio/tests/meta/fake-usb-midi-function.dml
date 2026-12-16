@@ -1,0 +1,29 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake-usb-midi-function",
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        colocate: "true",
+
+        // Required for synchronous UsbFunction FIDL setup/teardown calls
+        // (`fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunction>`) and
+        // `ep.client().wire_sync()->CancelAll()` in fake-usb-midi-function.cc.
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.AUDIO",
+                subclass: "usb.AUDIO_SUBCLASS.AUDIO_CONTROL",
+                protocol: 0,
+            },
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+}

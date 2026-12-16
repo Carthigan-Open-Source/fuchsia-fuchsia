@@ -10,7 +10,6 @@ import("//build/testing/host_test.gni")
 import("//build/testing/host_test_data.gni")
 import("//src/developer/ffx/config.gni")
 import("//src/storage/fshost/generated_fshost_config.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 if (is_fuchsia) {
   bazel_product_bundle("product_bundle") {
@@ -87,6 +86,8 @@ if (is_host) {
       "fuchsia.foo.bar",
       "--fail-moniker",
       "core/session-manager/session:session/component_with_broken_use",
+      "--fail-subpackage-moniker",
+      "core/session-manager/session:session/subpackaged_component_with_broken_use",
       "--fail-dynamic-moniker",
       "core/session-manager/session:session/component_with_collection/coll:component_with_broken_use",
       "--success-protocol",

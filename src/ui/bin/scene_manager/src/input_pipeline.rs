@@ -33,7 +33,7 @@ use fidl_fuchsia_ui_input as fuiinput;
 use fidl_fuchsia_ui_pointerinjector_configuration::SetupProxy;
 use fidl_fuchsia_ui_policy::{DeviceListenerRegistryRequest, DeviceListenerRegistryRequestStream};
 use focus_chain_provider::FocusChainProviderPublisher;
-use fsettings::LightProxy;
+use fsettings::LightWatcherProxy;
 use fuchsia_async as fasync;
 use fuchsia_inspect as inspect;
 use futures::stream::FuturesUnordered;
@@ -114,8 +114,8 @@ pub async fn handle_input(
     {
         if supported_input_devices.contains(&input_device::InputDeviceType::LightSensor) {
             let light_proxy = incoming
-                .connect_protocol::<LightProxy>()
-                .context("unable to connnect to light proxy for light sensor")?;
+                .connect_protocol::<LightWatcherProxy>()
+                .context("unable to connect to light watcher proxy for light sensor")?;
             let brightness_proxy = incoming
                 .connect_protocol::<BrightnessControlProxy>()
                 .context("unable to connnect to brightness control proxy for light sensor")?;

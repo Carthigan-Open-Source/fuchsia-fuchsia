@@ -8,7 +8,7 @@ use crate::frame::FrameParseError;
 
 /// The maximum size (in bytes) of a Test Command pattern.
 /// This is an arbitrarily chosen constant, and is not defined in the RFCOMM/GSM specs.
-/// Chosen to match the default L2CAP MTU (Bluetooth Core Spec Vol. 3, Part A §5.1).
+/// Chosen to match the default L2CAP MTU (Core Spec v7.0, Vol 3, Part A, Section 5.1).
 const TEST_COMMAND_MAX_PATTERN_LENGTH: usize = 672;
 
 /// The Test Command is used to test the connection between two entities in a Session.

@@ -4,6 +4,8 @@
 
 use fidl_fuchsia_media as media;
 use fuchsia_bluetooth::types::PeerId;
+use fuchsia_inspect as inspect;
+use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +28,12 @@ pub struct PartialOffloadControl {
     inband: InbandControl,
     /// The set of started peers. Value is true if the audio encoding is handled by the controller.
     started: HashMap<PeerId, bool>,
+}
+
+impl Inspect for &mut PartialOffloadControl {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.offload.attach_inspect(parent, name.as_ref())
+    }
 }
 
 impl PartialOffloadControl {
@@ -101,5 +109,49 @@ impl Control for PartialOffloadControl {
         // We only support requests from the controller Control (inband does not make
         // requests).
         self.offload.failed_request(request, error);
+    }
+
+    fn attach_inspect(&mut self, parent: &inspect::Node, name: &str) -> Result<(), AttachError> {
+        self.iattach(parent, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use diagnostics_assertions::assert_data_tree;
+    use fuchsia_audio_dai as dai;
+
+    #[fuchsia::test]
+    async fn attach_inspect_forwards_to_offload_control() {
+        let inspector = inspect::Inspector::default();
+        let (proxy, _requests) =
+            fidl::endpoints::create_proxy_and_stream::<media::AudioDeviceEnumeratorMarker>();
+        let (input, _input_handle) = dai::test::test_digital_audio_interface(true);
+        let (output, _output_handle) = dai::test::test_digital_audio_interface(false);
+        let dai = DaiControl::setup(vec![input, output], proxy.clone()).await.unwrap();
+        let inband = InbandControl::create(proxy).unwrap();
+        let mut control: Box<dyn Control> = Box::new(PartialOffloadControl {
+            offload_codecids: HashSet::from([CodecId::CVSD]),
+            offload: Box::new(dai),
+            inband,
+            started: HashMap::new(),
+        });
+
+        control.attach_inspect(inspector.root(), "audio_controller").expect("can attach inspect");
+
+        assert_data_tree!(inspector, root: {
+            audio_controller: {
+                input: contains {
+                    is_input: true,
+                    started: 0i64,
+                },
+                output: contains {
+                    is_input: false,
+                    started: 0i64,
+                },
+            }
+        });
     }
 }

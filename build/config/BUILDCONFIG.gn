@@ -690,9 +690,10 @@ declare_args() {
             _zircon_cpu = current_cpu
           }
           dir = [
+            "//src/firmware/phys/bin/linux-$_zircon_cpu-boot-shim",
+            "//src/firmware/phys/tests",
             "//zircon/kernel/bin",
             "//zircon/kernel/phys",
-            "//zircon/kernel/phys/bin/linux-$_zircon_cpu-boot-shim",
             "//zircon/kernel/phys/test",
           ]
         },
@@ -4530,14 +4531,30 @@ template("rust_library") {
     }
   }
 
-  if (defined(invoker.output_prefix_override) &&
-      invoker.output_prefix_override) {
+  _output_name = invoker.output_name
+  _output_prefix_override =
+      defined(invoker.output_prefix_override) && invoker.output_prefix_override
+
+  # rustc finds a crate's rlib transitively (i.e., when it is a dependency of
+  # a direct dependency) only by a file name starting with "lib${crate_name}",
+  # so the file must be "lib${output_name}.rlib" even when $output_name itself
+  # starts with "lib" (e.g., "liblibc.rlib").  The rust_rlib tools use GN's
+  # `output_prefix = "lib"`, which elides the prefix in exactly that case.  So
+  # spell the whole file name out and tell GN not to apply the prefix at all.
+  if (!_output_prefix_override &&
+      string_replace("//${_output_name}", "//lib", "", 1) !=
+      "//${_output_name}") {
+    _output_name = "lib${_output_name}"
+    _output_prefix_override = true
+  }
+
+  if (_output_prefix_override) {
     _output_prefix = ""
   } else {
     _output_prefix = "lib"
   }
-  _rlib_path = "${_searchdir_path}/$_output_prefix${invoker.output_name}.rlib"
-  _rmeta_path = "${_searchdir_path}/$_output_prefix${invoker.output_name}.rmeta"
+  _rlib_path = "${_searchdir_path}/$_output_prefix${_output_name}.rlib"
+  _rmeta_path = "${_searchdir_path}/$_output_prefix${_output_name}.rmeta"
 
   _rust_generated_files(target_name) {
     forward_variables_from(invoker,
@@ -4581,6 +4598,8 @@ template("rust_library") {
     inputs += restat_rust_wrapper_inputs
 
     output_dir = _searchdir_path
+    output_name = _output_name
+    output_prefix_override = _output_prefix_override
 
     _rlib_path = rebase_path(_rlib_path, root_build_dir)
     _rmeta_path = rebase_path(_rmeta_path, root_build_dir)

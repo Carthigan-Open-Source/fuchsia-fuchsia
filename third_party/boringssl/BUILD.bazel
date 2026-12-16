@@ -342,9 +342,16 @@ alias(
 # LINT.ThenChange(BUILD.gn:lib_aliases)
 
 # LINT.IfChange(boringssl_groups)
+# Only the specifically allowlisted targets below need direct access to these
+# umbrella targets; everything else should go through the `:crypto` or `:ssl`
+# aliases so targets that only need crypto do not transitively pull `libssl.so`
+# into BootFS or packages.
 cc_library(
     name = "boringssl-static",
-    visibility = ["//:__subpackages__"],
+    visibility = [
+        "//third_party/boringssl/rust:__pkg__",
+        "//vendor:__subpackages__",
+    ],
     deps = [
         ":crypto-static",
         ":ssl-static",
@@ -353,7 +360,10 @@ cc_library(
 
 cc_library(
     name = "boringssl-shared",
-    visibility = ["//:__subpackages__"],
+    visibility = [
+        "//third_party/boringssl/rust:__pkg__",
+        "//vendor:__subpackages__",
+    ],
     deps = [
         ":crypto-shared",
         ":ssl-shared",
@@ -362,7 +372,25 @@ cc_library(
 
 cc_library(
     name = "boringssl",
-    visibility = ["//:__subpackages__"],
+    # Only these specific targets need direct access to the umbrella target;
+    # everything else should go through the `:crypto` or `:ssl` aliases so
+    # targets that only need crypto do not transitively pull `libssl.so` into
+    # BootFS or packages.
+    visibility = [
+        "//src/sys/fuzzing/libfuzzer:__pkg__",
+        "//third_party/cobalt/src/algorithms/random:__pkg__",
+        "//third_party/cobalt/src/lib/crypto_util:__pkg__",
+        "//third_party/cobalt/src/pb:__pkg__",
+        "//third_party/crashpad:__pkg__",
+        "//third_party/crashpad/src/util:__pkg__",
+        "//third_party/curl:__pkg__",
+        "//third_party/grpc:__pkg__",
+        "//third_party/openssl-ecjpake:__pkg__",
+        "//third_party/openssl-ecjpake/src:__pkg__",
+        "//third_party/openweave-core/src/include:__pkg__",
+        "//tools/fidl/fidlc/tests:__pkg__",
+        "//vendor:__subpackages__",
+    ],
     deps = [
         ":crypto",
         ":ssl",

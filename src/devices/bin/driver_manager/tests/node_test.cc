@@ -4141,7 +4141,7 @@ TEST_F(Dfv2NodeTest, StaleStartCallbacksDoNotCorruptOrQuarantineRestartedDriver)
 
     node_manager->RunPendingPowerElementCallbacks();
     RunLoopUntilIdle();
-    tracker->NotifyStartComplete(moniker);
+    tracker->NotifyStartComplete(moniker, node);
     EXPECT_TRUE(tracker->CheckBootupDone());
     node_manager->set_bind_to_url_handler(nullptr);
   }

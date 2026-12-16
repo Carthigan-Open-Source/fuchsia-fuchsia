@@ -9,10 +9,14 @@ include <test/vectors/c/fidl.h>
 test_vectors_ExampleUseOfVectorsInLine {
     vector_of_uint8InLine fidl_vector
     vector_of_vector_of_boolInLine fidl_vector
+    const_bounded_vectorInLine fidl_vector
+    const_bounded_stringInLine fidl_string
 } [packed]
 test_vectors_ExampleUseOfVectorsOutOfLine {
     vector_of_uint8OutOfLine array[int8]
     vector_of_vector_of_boolOutOfLine parallel_array[fidl_vector, array[int8]]
+    const_bounded_vectorOutOfLine array[int8]
+    const_bounded_stringOutOfLine fidl_aligned[stringnoz]
 } [packed]
 test_vectors_ExampleUseOfVectorsHandles {
     void void

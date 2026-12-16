@@ -1,0 +1,269 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The test suite consists of:
+# fakes: Test fakes (FakeRootServer, FakeEcam) used by pci-unit-test and downstream
+#        adapter tests.
+# pci-unit-test: C++ unit tests (in unit/) testing allocation, bus, config,
+#                device, and MSI-X against fakes.
+# pci-driver-test: Rust integration test (driver/driver_tests.rs) running in
+#                  DriverTestRealm to test all PCI protocol operations.
+# fake-bus-pci (target: pci_fake): A fake bus driver loaded in DriverTestRealm
+# to configure a fake device and serve fuchsia.hardware.pci.Service.
+
+fx_cc_library(
+    name = "fakes",
+    testonly = True,
+    hdrs = [
+        "fakes/fake_ecam.h",
+        "fakes/fake_root_service.h",
+    ],
+    visibility = ["//src/devices/pci/drivers/pciroot-banjo-adapter:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp_testing",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-resource",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Internal fake headers that depend on //src/devices/pci/drivers/pci:user_pci
+# and are shared between pci-unit and pci_fake-driver.
+fx_cc_library_headers(
+    name = "pci_fakes_headers",
+    testonly = True,
+    hdrs = [
+        "fakes/fake_allocator.h",
+        "fakes/fake_bus.h",
+        "fakes/fake_config.h",
+        "fakes/fake_upstream_node.h",
+        "fakes/test_device.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":fakes",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//src/devices/pci/drivers/pci:user_pci",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/devices/testing/fake-resource",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "pci-unit",
+    srcs = [
+        "unit/allocation_tests.cc",
+        "unit/bus_tests.cc",
+        "unit/config_tests.cc",
+        "unit/device_tests.cc",
+        "unit/msix_tests.cc",
+    ],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    gn_output_name = "pci-unit-test",
+    deps = [
+        ":fakes",
+        ":pci_fakes_headers",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fit",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
+        "//src/devices/pci/drivers/pci:user_pci",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-msi",
+        "//src/devices/testing/fake-resource",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+# Component manifest and bind rules for the fake bus driver (fake-bus-pci).
+dml_outputs(
+    name = "pci_fake-dml",
+    component_name = "fake-bus-pci",
+    dml = "meta/pci_fake.dml",
+    driver_name = "pci_fake",
+)
+
+driver_bind_bytecode(
+    name = "fake_pci_bus_driver_bind",
+    dml = ":pci_fake-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "pci_fake-driver",
+    testonly = True,
+    srcs = [
+        "driver/driver_tests.h",
+        "driver/fake_bus_driver.cc",
+        "driver/fake_bus_driver.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "fake-bus-pci",
+    deps = [
+        ":pci_fakes_headers",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/pci/drivers/pci:user_pci",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-msi",
+        "//src/devices/testing/fake-resource",
+        "//zircon/system/ulib/pretty",
+    ],
+)
+
+driver_component(
+    name = "pci_fake",
+    testonly = True,
+    component_name = "fake-bus-pci",
+    dml = ":pci_fake-dml",
+    visibility = ["//src/devices/pci:__pkg__"],
+    deps = [
+        ":fake_pci_bus_driver_bind",
+        ":pci_fake-driver",
+    ],
+)
+
+fx_unittest_package(
+    name = "pci-unit-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":pci-unit"],
+)
+
+rustc_test(
+    name = "pci-driver",
+    srcs = ["driver/driver_tests.rs"],
+    crate_name = "pci_driver_test",
+    crate_root = "driver/driver_tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    # Packaged device test using Zircon and Fuchsia-only driver test realm deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-runtime",
+    ],
+)
+
+fx_packaged_binary(
+    name = "pci-driver-bin",
+    testonly = True,
+    binary = ":pci-driver",
+    binary_name = "pci_driver_test",
+)
+
+fx_component_manifest(
+    name = "pci-driver-test_manifest",
+    testonly = True,
+    component_name = "pci-driver-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/pci-driver-test.cml",
+)
+
+fx_test_component(
+    name = "pci-driver-test_component",
+    compiled_manifest = ":pci-driver-test_manifest",
+    test_type = "system",
+    deps = [":pci-driver-bin"],
+)
+
+fx_package(
+    name = "pci_driver_test",
+    package_name = "pci-driver-test",
+    testonly = True,
+    components = [
+        ":pci_fake",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/bus/drivers/platform",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":pci-driver-test_component"],
+)
+
+fx_test(
+    name = "pci-driver-test",
+    max_log_severity = "ERROR",
+    package = ":pci_driver_test",
+)

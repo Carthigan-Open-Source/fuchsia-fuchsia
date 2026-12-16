@@ -48,6 +48,7 @@ if (is_fuchsia) {
       ":*",
       "//src/connectivity/ethernet/drivers/rndis-function:*",
       "//src/connectivity/ethernet/drivers/usb-cdc-function:*",
+      "//src/developer/adb/bin/adb:*",
       "//src/developer/adb/drivers/usb-adb-function:*",
       "//src/developer/remote-control/usb/vsock-usb:*",
       "//src/devices/usb/drivers/usb-peripheral:*",

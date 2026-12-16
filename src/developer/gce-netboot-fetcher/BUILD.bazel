@@ -23,6 +23,11 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/gce_netboot_fetcher.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_library(
     name = "lib",
     srcs = [

@@ -8,7 +8,7 @@
 //! 0 instead. `UTRLCLR` clears a slot when a 0 is written and is declared write-only so that a
 //! read-modify-write cannot compile; clear slot `n` with `!(1 << n)`.
 
-use crate::constants::MCQ_QUEUE_CONFIG_PTR_UNIT;
+use crate::constants::{CRYPTO_CFG_PTR_UNIT, MCQ_QUEUE_CONFIG_PTR_UNIT};
 use mmio::register;
 
 register! {
@@ -240,6 +240,41 @@ register! {
         pub value, set_value: 31, 0;
     }
 
+    #[register(offset = 0x100, mode = RO)]
+    /// UFSHCI 3.0 section 5.7.1 / 4.0 section 5.8.1: CCAP - Crypto Capability.
+    pub struct CryptoCapabilityReg(u32) {
+        /// `CFGPTR` (bits 31:24): base offset of `CRYPTOCFG[0]` in units of `0x100` bytes.
+        pub config_array_pointer, _: 31, 24;
+        /// `CFGC` (bits 15:8): 0-based number of `CRYPTOCFG` entries (`CFGC + 1`).
+        pub config_count_minus_one, _: 15, 8;
+        /// `CC` (bits 7:0 in UFSHCI 3.0; bits 6:0 in UFSHCI 4.0): number of `CRYPTOCAP` entries.
+        pub num_crypto_cap, _: 7, 0;
+    }
+
+    #[register(offset = 0x00, mode = RO)]
+    /// UFSHCI 3.0 section 5.7.2 / 4.0 section 5.8.2: `CRYPTOCAP[j]` - Crypto Capability Entry
+    /// (`0x104 + 4 * j`).
+    pub struct CryptoCapEntryReg(u32) {
+        /// `KS` (bits 23:16): Key Size (`3` = 256-bit key).
+        pub key_size, _: 23, 16;
+        /// `SDUSB` (bits 15:8): Supported Data Unit Size Bitmask (bit `k` -> `512 << k` bytes).
+        pub supported_data_unit_size_mask, _: 15, 8;
+        /// `ALGID` (bits 7:0): Algorithm ID (`0` = AES-XTS).
+        pub algorithm_id, _: 7, 0;
+    }
+
+    #[register(offset = 0x40, mode = RW)]
+    /// UFSHCI 3.0 section 5.7.3 / 4.0 section 5.8.3: `CRYPTOCFG[i]` DW16 (`0x40` within a 128-byte
+    /// `CRYPTOCFG[i]`).
+    pub struct CryptoConfigDword16Reg(u32) {
+        /// `CFGE` (bit 31): Configuration Enable.
+        pub config_enable, set_config_enable: 31;
+        /// `CAPIDX` (bits 15:8): 0-based index into `CRYPTOCAP`.
+        pub capability_index, set_capability_index: 15, 8;
+        /// `DUSIZE` (bits 7:0): one-hot Data Unit Size bitmask (`1 << log2(du_bytes / 512)`).
+        pub data_unit_size, set_data_unit_size: 7, 0;
+    }
+
     #[register(offset = 0x300, mode = RW)]
     /// UFSHCI 4.0 section 5.9.1: CONFIG - Global Configuration.
     pub struct GlobalConfigReg(u32) {
@@ -266,6 +301,24 @@ impl McqCapabilityReg {
     /// Returns the byte offset of the queue configuration array, 0 if not implemented.
     pub fn queue_config_offset(&self) -> usize {
         self.queue_config_pointer() as usize * MCQ_QUEUE_CONFIG_PTR_UNIT
+    }
+}
+
+impl CryptoCapabilityReg {
+    /// Returns the MMIO byte offset of `CRYPTOCFG[0]`, or `0` if `CFGPTR` is zero.
+    pub fn config_array_offset(&self) -> usize {
+        self.config_array_pointer() as usize * CRYPTO_CFG_PTR_UNIT
+    }
+
+    /// Returns the number of `CRYPTOCFG` entries (`CFGC + 1`), or `0` if the entire `CCAP`
+    /// register reads as `0`.
+    pub fn config_count(&self) -> usize {
+        if self.0 == 0 { 0 } else { self.config_count_minus_one() as usize + 1 }
+    }
+
+    /// Returns the number of `CRYPTOCAP` entries reported by `CC` (`0` if none).
+    pub fn capability_count(&self) -> usize {
+        self.num_crypto_cap() as usize
     }
 }
 
@@ -368,5 +421,35 @@ mod tests {
         assert_eq!(caps.task_management_request_slots(), 2);
         assert_eq!(caps.mcq_transfer_request_slots(), 32);
         assert_eq!(caps.number_of_outstanding_rtt_requests_supported(), 7);
+    }
+
+    #[fuchsia::test]
+    fn test_crypto_capability_reg_decode() {
+        let zero = CryptoCapabilityReg::from_raw(0);
+        assert_eq!(zero.config_array_offset(), 0);
+        assert_eq!(zero.config_count(), 0);
+        assert_eq!(zero.capability_count(), 0);
+
+        // DWC UFSHCI `CCAP = 0x0500_3F02` (`83902210`): `CFGPTR = 0x05` -> `0x500`,
+        // `CFGC = 0x3F` -> 64 slots (0-based), `CC = 0x02` -> 2 capabilities (1-based).
+        let ccap = CryptoCapabilityReg::from_raw(0x0500_3F02);
+        assert_eq!(ccap.config_array_offset(), 0x500);
+        assert_eq!(ccap.config_count(), 64);
+        assert_eq!(ccap.capability_count(), 2);
+
+        // `CFGPTR = 0x10` -> `0x1000`, `CFGC = 0x07` -> 8 slots, `CC = 0x01` -> 1 capability.
+        let single_cap = CryptoCapabilityReg::from_raw(0x1000_0701);
+        assert_eq!(single_cap.config_array_offset(), 0x1000);
+        assert_eq!(single_cap.config_count(), 8);
+        assert_eq!(single_cap.capability_count(), 1);
+
+        let mut dw16 = CryptoConfigDword16Reg::from_raw(0);
+        dw16.set_config_enable(true);
+        dw16.set_capability_index(2);
+        dw16.set_data_unit_size(1 << 3);
+        assert_eq!(dw16.0, 0x8000_0208);
+        assert!(dw16.config_enable());
+        assert_eq!(dw16.capability_index(), 2);
+        assert_eq!(dw16.data_unit_size(), 8);
     }
 }

@@ -38,60 +38,10 @@ pub mod fuchsia_handles {
 /// Non-Fuchsia implementation of handles
 #[cfg(not(target_os = "fuchsia"))]
 pub mod non_fuchsia_handles {
-    pub use fuchsia_emulated_handle::channel::Channel as AsyncChannel;
-    pub use fuchsia_emulated_handle::on_signals::OnSignalsRef;
-    pub use fuchsia_emulated_handle::socket::Socket as AsyncSocket;
-    pub use fuchsia_emulated_handle::{
-        AsHandleRef, EmulatedHandleRef, Handle, Handle as NullableHandle, HandleDisposition,
-        HandleInfo, HandleOp, HandleRef, Koid, MessageBufEtc, ObjectType, Peered, Rights, Signals,
-        SocketOpts,
-    };
-    pub use zx_status::Status;
-
-    pub use fuchsia_emulated_handle::invoke_for_handle_types;
-
-    macro_rules! declare_unsupported_fidl_handle {
-        ($name:ident) => {
-            /// An unimplemented Zircon-like $name
-            #[derive(PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
-            pub struct $name;
-
-            impl From<$crate::handle::NullableHandle> for $name {
-                fn from(_: $crate::handle::NullableHandle) -> $name {
-                    $name
-                }
-            }
-            impl From<$name> for NullableHandle {
-                fn from(_: $name) -> $crate::handle::NullableHandle {
-                    $crate::handle::NullableHandle::invalid()
-                }
-            }
-            impl AsHandleRef for $name {
-                fn as_handle_ref(&self) -> HandleRef<'_> {
-                    HandleRef::invalid()
-                }
-            }
-        };
-    }
-
-    macro_rules! declare_fidl_handle {
-        ($name:ident) => {
-            pub use fuchsia_emulated_handle::$name;
-        };
-    }
-
-    macro_rules! host_handle {
-        ($x:tt, $docname:expr, $name:ident, $zx_name:ident, Everywhere) => {
-            declare_fidl_handle! {$x}
-        };
-        ($x:tt, $docname:expr, $name:ident, $zx_name:ident, $availability:ident) => {
-            declare_unsupported_fidl_handle! {$x}
-        };
-    }
-
-    invoke_for_handle_types!(host_handle);
+    pub use zx::{Koid, ObjectType, Rights, Signals, Status};
 }
 
+#[cfg(target_os = "fuchsia")]
 #[allow(clippy::too_long_first_doc_paragraph)]
 /// Converts a vector of `HandleDisposition` (handles bundled with their
 /// intended object type and rights) to a vector of `HandleInfo` (handles

@@ -56,25 +56,7 @@ pub fn dispatch_syscall(
 ) -> Result<SyscallResult, Errno> {
     use starnix_core::bpf::syscalls::sys_bpf;
     use starnix_core::signals::signal_handling::sys_restart_syscall;
-    use starnix_core::signals::syscalls::sys_signalfd4;
-    use starnix_core::syscalls::time::{
-        sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
-        sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
-        sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_times,
-    };
-    use starnix_core::task::syscalls::{
-        sys_capget, sys_capset, sys_clone3, sys_execve, sys_execveat, sys_exit, sys_exit_group,
-        sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpid,
-        sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage,
-        sys_getsid, sys_gettid, sys_getuid, sys_ioprio_set, sys_kcmp, sys_prctl, sys_prlimit64,
-        sys_ptrace, sys_quotactl, sys_sched_get_priority_max, sys_sched_get_priority_min,
-        sys_sched_getaffinity, sys_sched_getattr, sys_sched_getparam, sys_sched_getscheduler,
-        sys_sched_setaffinity, sys_sched_setattr, sys_sched_setparam, sys_sched_setscheduler,
-        sys_seccomp, sys_set_tid_address, sys_setfsgid, sys_setfsuid, sys_setgid, sys_setgroups,
-        sys_setns, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid,
-        sys_setreuid, sys_setrlimit, sys_setsid, sys_setuid, sys_swapoff, sys_swapon, sys_syslog,
-        sys_unshare, sys_vhangup,
-    };
+    use starnix_core::task::syscalls::sys_syslog;
     use starnix_core::vfs::socket::syscalls::{
         sys_accept, sys_accept4, sys_bind, sys_connect, sys_getpeername, sys_getsockname,
         sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmmsg, sys_recvmsg, sys_sendmmsg,
@@ -94,9 +76,8 @@ pub fn dispatch_syscall(
         sys_pread64, sys_preadv, sys_preadv2, sys_pselect6, sys_pwrite64, sys_pwritev,
         sys_pwritev2, sys_read, sys_readahead, sys_readlinkat, sys_readv, sys_removexattr,
         sys_renameat2, sys_sendfile, sys_setxattr, sys_splice, sys_statfs, sys_statx,
-        sys_symlinkat, sys_sync, sys_sync_file_range, sys_syncfs, sys_tee, sys_timerfd_create,
-        sys_timerfd_gettime, sys_timerfd_settime, sys_truncate, sys_umask, sys_umount2,
-        sys_unlinkat, sys_utimensat, sys_vmsplice, sys_write, sys_writev,
+        sys_symlinkat, sys_sync, sys_sync_file_range, sys_syncfs, sys_tee, sys_truncate, sys_umask,
+        sys_umount2, sys_unlinkat, sys_utimensat, sys_vmsplice, sys_write, sys_writev,
     };
     use starnix_modules_inotify::syscalls::{
         sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch,
@@ -105,6 +86,7 @@ pub fn dispatch_syscall(
         sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup,
     };
     use starnix_modules_perf::sys_perf_event_open;
+    use starnix_modules_signalfd::syscalls::sys_signalfd4;
     use starnix_modules_syscalls::misc::{
         sys_delete_module, sys_getrandom, sys_personality, sys_sched_yield, sys_setdomainname,
         sys_sethostname, sys_sysinfo, sys_uname, sys_unknown,
@@ -116,10 +98,34 @@ pub fn dispatch_syscall(
         sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
     };
     use starnix_modules_syscalls::reboot::sys_reboot;
+    use starnix_modules_syscalls::sched::{
+        sys_getpriority, sys_sched_get_priority_max, sys_sched_get_priority_min,
+        sys_sched_getaffinity, sys_sched_getattr, sys_sched_getparam, sys_sched_getscheduler,
+        sys_sched_setaffinity, sys_sched_setattr, sys_sched_setparam, sys_sched_setscheduler,
+        sys_setpriority,
+    };
     use starnix_modules_syscalls::signals::{
         sys_kill, sys_pidfd_send_signal, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
         sys_rt_sigqueueinfo, sys_rt_sigreturn, sys_rt_sigsuspend, sys_rt_sigtimedwait,
         sys_rt_tgsigqueueinfo, sys_sigaltstack, sys_tgkill, sys_tkill, sys_wait4, sys_waitid,
+    };
+    use starnix_modules_syscalls::task::{
+        sys_capget, sys_capset, sys_clone3, sys_execve, sys_execveat, sys_exit, sys_exit_group,
+        sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpid,
+        sys_getppid, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid,
+        sys_gettid, sys_getuid, sys_ioprio_set, sys_kcmp, sys_prctl, sys_prlimit64, sys_ptrace,
+        sys_quotactl, sys_seccomp, sys_set_tid_address, sys_setfsgid, sys_setfsuid, sys_setgid,
+        sys_setgroups, sys_setns, sys_setpgid, sys_setregid, sys_setresgid, sys_setresuid,
+        sys_setreuid, sys_setrlimit, sys_setsid, sys_setuid, sys_swapoff, sys_swapon, sys_unshare,
+        sys_vhangup,
+    };
+    use starnix_modules_syscalls::time::{
+        sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
+        sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
+        sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_times,
+    };
+    use starnix_modules_timerfd::syscalls::{
+        sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime,
     };
     use starnix_modules_userfaultfd::syscalls::sys_userfaultfd;
 
@@ -132,11 +138,12 @@ pub fn dispatch_syscall(
             sys_access, sys_alarm, sys_arch_prctl, sys_chmod, sys_chown, sys_creat, sys_dup2,
             sys_epoll_create, sys_epoll_wait, sys_eventfd, sys_fork, sys_getdents, sys_getpgrp,
             sys_lchown, sys_link, sys_lstat, sys_mkdir, sys_mknod, sys_open, sys_pipe, sys_poll,
-            sys_readlink, sys_rename, sys_renameat, sys_rmdir, sys_signalfd, sys_stat, sys_symlink,
-            sys_time, sys_unlink, sys_vfork,
+            sys_readlink, sys_rename, sys_renameat, sys_rmdir, sys_stat, sys_symlink, sys_time,
+            sys_unlink, sys_vfork,
         };
         pub use starnix_core::vfs::syscalls::sys_select;
         pub use starnix_modules_inotify::syscalls::sys_inotify_init;
+        pub use starnix_modules_signalfd::syscalls::sys_signalfd;
         pub use starnix_modules_syscalls::signals::sys_pause;
     }
     #[cfg(target_arch = "x86_64")]
@@ -299,7 +306,7 @@ pub fn dispatch_syscall(
         mremap[5],
         msync[3],
         munlock[2],
-        munlockall[1],
+        munlockall[0],
         munmap[2],
         nanosleep[2],
         newfstatat[4],

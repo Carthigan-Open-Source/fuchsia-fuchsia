@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.thermal/cpp/wire.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/zx/interrupt.h>
+#include <lib/zx/port.h>
 #include <threads.h>
 
 #include <atomic>
@@ -50,7 +51,7 @@ class AmlTSensor {
   zx::interrupt tsensor_irq_;
   std::optional<thrd_t> irq_thread_;
   std::atomic<bool> running_;
-  zx_handle_t port_;
+  zx::port port_;
   fuchsia_hardware_thermal::wire::ThermalDeviceInfo thermal_config_;
   uint32_t current_trip_idx_ = 0;
 };

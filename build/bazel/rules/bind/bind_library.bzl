@@ -6,6 +6,7 @@
 
 load("@fuchsia_rules_common//bind:bindc.bzl", "bindc_generate")
 load("@fuchsia_rules_common//bind:providers.bzl", "FuchsiaBindLibraryInfo")
+load("//build/bazel/rules:golden_files.bzl", "verify_golden_files")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
@@ -19,16 +20,19 @@ visibility([
 ])
 
 def _bind_library_rule_impl(ctx):
-    return [
+    providers = [
         DefaultInfo(files = depset([ctx.file.src])),
         FuchsiaBindLibraryInfo(
-            name = ctx.label.name,
+            name = ctx.attr.library_name or ctx.label.name,
             transitive_sources = depset(
                 [ctx.file.src],
                 transitive = [dep[FuchsiaBindLibraryInfo].transitive_sources for dep in ctx.attr.deps],
             ),
         ),
     ]
+    if ctx.attr.golden_validations:
+        providers.append(OutputGroupInfo(_validation = depset(ctx.files.golden_validations)))
+    return providers
 
 _bind_library_rule = rule(
     doc = "Provides the sources of a bind library and of the libraries it includes.",
@@ -39,9 +43,33 @@ _bind_library_rule = rule(
             mandatory = True,
             allow_single_file = [".bind"],
         ),
+        "library_name": attr.string(
+            doc = "Name of the bind library, e.g. `fuchsia.example`. Defaults to the target name.",
+        ),
         "deps": attr.label_list(
             doc = "Other bind libraries that the library includes.",
             providers = [FuchsiaBindLibraryInfo],
+        ),
+        "golden_validations": attr.label_list(
+            doc = "Golden file verification targets to run as validations when this target is built.",
+            allow_files = True,
+        ),
+    },
+)
+
+def _golden_validation_impl(ctx):
+    return [
+        DefaultInfo(files = depset()),
+        OutputGroupInfo(_validation = ctx.attr.golden_check[DefaultInfo].files),
+    ]
+
+_golden_validation = rule(
+    doc = "Exposes a `verify_golden_files()` stamp only in `_validation` so dependents add no compile inputs or runfiles.",
+    implementation = _golden_validation_impl,
+    attrs = {
+        "golden_check": attr.label(
+            doc = "The `verify_golden_files()` target.",
+            mandatory = True,
         ),
     },
 )
@@ -87,6 +115,9 @@ def _bind_library_impl(
         name,
         src,
         deps,
+        library_name,
+        cpp_golden_file,
+        rust_golden_file,
         # TODO(https://fxbug.dev/507577175): Define an `idk_atom()` when `category` is set.
         category,
         api_area,
@@ -114,27 +145,42 @@ def _bind_library_impl(
         fail("Specify `api_area`, not both `api_area` and `sdk_area`.")
     _resolved_api_area = api_area or sdk_area  # buildifier: disable=unused-variable
 
+    resolved_library_name = library_name or name
+
     # Keep the target names, include path and crate name in sync with
     # `_bind_library_cpp()` and `_bind_library_rust()` in
     # //build/bind/bind.gni, so that labels resolve to the same targets in both
     # build systems.
-    _bind_library_rule(
-        name = name,
-        src = resolved_src,
-        deps = resolved_deps,
-        testonly = testonly,
-        visibility = visibility,
-    )
-
     cpp_gen_name = name + "_cpp_header_gen"
     _bindc_generate(
         name = cpp_gen_name,
         src = resolved_src,
-        library_name = name,
+        library_name = resolved_library_name,
         language = "cpp",
         testonly = testonly,
         visibility = ["//visibility:private"],
     )
+
+    golden_validations = []
+    cpp_data = []
+    if cpp_golden_file != None:
+        cpp_golden_name = name + "_cpp_golden"
+        verify_golden_files(
+            name = cpp_golden_name,
+            candidate_files = [":" + cpp_gen_name],
+            golden_file = cpp_golden_file,
+            testonly = testonly,
+            visibility = visibility,
+        )
+        cpp_validation_name = cpp_golden_name + ".validation"
+        _golden_validation(
+            name = cpp_validation_name,
+            golden_check = ":" + cpp_golden_name,
+            testonly = testonly,
+            visibility = ["//visibility:private"],
+        )
+        cpp_data.append(":" + cpp_validation_name)
+        golden_validations.append(":" + cpp_golden_name)
 
     # The header is included as `<bind/{library/name/with/slashes}/cpp/bind.h>`.
     fx_cc_library(
@@ -142,6 +188,7 @@ def _bind_library_impl(
         hdrs = [":" + cpp_gen_name],
         strip_include_prefix = cpp_gen_name,
         deps = [dep.same_package_label(dep.name + "_cpp") for dep in resolved_deps],
+        data = cpp_data,
         testonly = testonly,
         visibility = visibility,
     )
@@ -150,21 +197,52 @@ def _bind_library_impl(
     _bindc_generate(
         name = rust_gen_name,
         src = resolved_src,
-        library_name = name,
+        library_name = resolved_library_name,
         language = "rust",
         testonly = testonly,
         visibility = ["//visibility:private"],
     )
 
+    rust_validations = []
+    if rust_golden_file != None:
+        rust_golden_name = name + "_rust_golden"
+        verify_golden_files(
+            name = rust_golden_name,
+            candidate_files = [":" + rust_gen_name],
+            golden_file = rust_golden_file,
+            testonly = testonly,
+            visibility = visibility,
+        )
+        rust_validation_name = rust_golden_name + ".validation"
+        _golden_validation(
+            name = rust_validation_name,
+            golden_check = ":" + rust_golden_name,
+            testonly = testonly,
+            visibility = ["//visibility:private"],
+        )
+        rust_validations.append(":" + rust_validation_name)
+        golden_validations.append(":" + rust_golden_name)
+
     rustc_library(
         name = name + "_rust",
-        crate_name = "bind_" + name.replace(".", "_"),
+        crate_name = "bind_" + resolved_library_name.replace(".", "_"),
         srcs = [":" + rust_gen_name],
         deps = [dep.same_package_label(dep.name + "_rust") for dep in resolved_deps],
+        validations = rust_validations,
         edition = "2024",
         build_flags = ["//build/config/rust/lints:deny_unused_results"],
         # The code is generated.
         disable_clippy = True,
+        testonly = testonly,
+        visibility = visibility,
+    )
+
+    _bind_library_rule(
+        name = name,
+        src = resolved_src,
+        library_name = resolved_library_name,
+        deps = resolved_deps,
+        golden_validations = golden_validations,
         testonly = testonly,
         visibility = visibility,
     )
@@ -197,6 +275,26 @@ GN equivalent: `source`""",
             doc = """Other `bind_library()` targets that the library includes.
 GN equivalent: `public_deps`""",
             default = [],
+            configurable = False,
+        ),
+        "library_name": attr.string(
+            doc = """Name of the bind library, e.g. `fuchsia.example`. Defaults to `name`.
+GN equivalent: `name`""",
+            default = "",
+            configurable = False,
+        ),
+        "cpp_golden_file": attr.label(
+            doc = """Golden file for the generated C++ header.
+GN equivalent: `cpp_golden_file`""",
+            allow_single_file = True,
+            mandatory = False,
+            configurable = False,
+        ),
+        "rust_golden_file": attr.label(
+            doc = """Golden file for the generated Rust file.
+GN equivalent: `rust_golden_file`""",
+            allow_single_file = True,
+            mandatory = False,
             configurable = False,
         ),
         "category": attr.string(

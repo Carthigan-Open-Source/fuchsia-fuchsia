@@ -370,6 +370,9 @@ impl From<bool> for Value<'static> {
 /// The maximum value acceptable for `size_words` below.
 pub const MAX_SIZE_WORDS: u16 = 4095;
 
+/// The maximum value acceptable for `android_pad_len` below (3-bit alignment padding, `0..=7`).
+pub const MAX_ANDROID_PAD_LEN: u8 = 7;
+
 /// The bit in the tag that indicates the record is a control message, rather than a FXT record
 /// produced by a component.
 pub const LOG_CONTROL_BIT: u32 = 1 << 31;
@@ -406,6 +409,13 @@ bitfield! {
     /// Tag for the record, if any.
     pub u32, tag, set_tag: 47, 16;
 
+    /// True if this record contains a raw Android log datagram prefixed by `(pid, uid)`.
+    pub bool, is_android_raw, set_android_raw: 48;
+
+    /// Number of trailing alignment padding bytes (`0..=7`) for raw Android log records.
+    pub u8, android_pad_len, _: 51, 49;
+    u8, _, set_android_pad_len_raw: 51, 49;
+
     /// Severity of the record, if any.
     pub u8, severity, set_severity: 63, 56;
 }
@@ -440,6 +450,19 @@ impl Header {
         }
         self.set_size_words(size_words as u16);
         Ok(())
+    }
+
+    /// Sets the number of trailing alignment padding bytes (`0..=7`) for a raw Android log record.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pad_len` exceeds [`MAX_ANDROID_PAD_LEN`].
+    pub fn set_android_pad_len(&mut self, pad_len: u8) {
+        assert!(
+            pad_len <= MAX_ANDROID_PAD_LEN,
+            "android_pad_len {pad_len} exceeds maximum {MAX_ANDROID_PAD_LEN}"
+        );
+        self.set_android_pad_len_raw(pad_len);
     }
 }
 
@@ -704,5 +727,96 @@ mod tests {
     fn header_set_size_words_overflow_panics() {
         let mut header = Header(0);
         header.set_size_words(MAX_SIZE_WORDS + 1);
+    }
+
+    #[fuchsia::test]
+    fn android_raw_record_roundtrip() {
+        let mut datagram = Vec::new();
+        datagram.push(0u8); // lid = MAIN (0)
+        datagram.extend_from_slice(&1234u16.to_le_bytes()); // tid = 1234
+        datagram.extend_from_slice(&100u32.to_le_bytes()); // realtime_sec
+        datagram.extend_from_slice(&500u32.to_le_bytes()); // realtime_nsec
+        datagram.push(4u8); // prio = INFO (4)
+        // Trailing NULs and bytes after the message's first NUL terminator are discarded.
+        datagram.extend_from_slice(b"MyTag\0Hello Android Raw!\0\0trailing");
+
+        let unpadded_len = 24 + datagram.len();
+        let total_len = (unpadded_len + 7) & !7;
+        let pad_len = total_len - unpadded_len;
+
+        let mut header = Header(0);
+        header.set_type(TRACING_FORMAT_LOG_RECORD_TYPE);
+        header.set_size_words((total_len / 8) as u16);
+        header.set_android_raw(true);
+        header.set_android_pad_len(pad_len as u8);
+        header.set_severity(Severity::Info.into_primitive());
+
+        let timestamp = zx::BootInstant::from_nanos(987654321);
+        let pid = 5678u32;
+        let uid = 1000u32;
+
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(&header.0.to_le_bytes());
+        buf.extend_from_slice(&timestamp.into_nanos().to_le_bytes());
+        buf.extend_from_slice(&pid.to_le_bytes());
+        buf.extend_from_slice(&uid.to_le_bytes());
+        buf.extend_from_slice(&datagram);
+        buf.resize(total_len, 0);
+
+        let (record, rem) = crate::parse::parse_record(&buf).expect("parse raw android record");
+        assert!(rem.is_empty());
+        assert_eq!(record.timestamp, timestamp);
+        assert_eq!(record.severity, Severity::Info.into_primitive());
+        assert_eq!(
+            record.arguments,
+            vec![
+                Argument::pid(zx::Koid::from_raw(5678)),
+                Argument::tid(zx::Koid::from_raw(1234)),
+                Argument::other(ANDROID_LID, 0u64),
+                Argument::other(ANDROID_UID, 1000u64),
+                Argument::other(ANDROID_SEC, 100u64),
+                Argument::other(ANDROID_NSEC, 500u64),
+                Argument::tag("MyTag"),
+                Argument::message("Hello Android Raw!"),
+            ]
+        );
+
+        // Raw Android records do not use FXT arguments, so add_dropped_count returns false.
+        let mut raw_copy = buf.clone();
+        assert!(!crate::encode::add_dropped_count(&mut raw_copy, 5));
+        assert_eq!(raw_copy, buf);
+    }
+
+    #[fuchsia::test]
+    fn android_raw_record_truncated_rejected() {
+        let mut header = Header(0);
+        header.set_type(TRACING_FORMAT_LOG_RECORD_TYPE);
+        header.set_size_words(4); // 32 bytes total -> 16 bytes arguments_buffer (< 20 min)
+        header.set_android_raw(true);
+        header.set_android_pad_len(0);
+
+        let mut buf = vec![0u8; 32];
+        buf[0..8].copy_from_slice(&header.0.to_le_bytes());
+        assert!(matches!(
+            crate::parse::parse_record(&buf),
+            Err(crate::parse::ParseError::ValueOutOfValidRange)
+        ));
+
+        // 24-byte arguments_buffer minus 5-byte pad_len leaves 19 bytes (< 20-byte header).
+        header.set_size_words(5);
+        header.set_android_pad_len(5);
+        let mut padded_buf = vec![0u8; 40];
+        padded_buf[0..8].copy_from_slice(&header.0.to_le_bytes());
+        assert!(matches!(
+            crate::parse::parse_record(&padded_buf),
+            Err(crate::parse::ParseError::ValueOutOfValidRange)
+        ));
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "android_pad_len")]
+    fn set_android_pad_len_panics_on_overflow() {
+        let mut header = Header(0);
+        header.set_android_pad_len(MAX_ANDROID_PAD_LEN + 1);
     }
 }

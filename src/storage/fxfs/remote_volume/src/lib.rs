@@ -316,7 +316,12 @@ impl RemoteObjectStore {
             // SAFETY: Fxfs hands out read-only handles to immutable persistent layer files whose
             // contents are never mutated while mapped.
             let vmo_object = Arc::new(unsafe {
-                VmoLayerObject::new(layer_file.vmo, layer_file.object_id, block_size)?
+                VmoLayerObject::new(
+                    layer_file.vmo,
+                    layer_file.lease,
+                    layer_file.object_id,
+                    block_size,
+                )?
             });
             let layer = SyncPersistentLayer::<ObjectKey, ObjectValue>::open(vmo_object)?;
             layers.push(layer);
@@ -3773,8 +3778,22 @@ mod tests {
     fn volume_new_closes_synchronously_on_invalid_block_size() {
         let (parent, child) = make_valid_layer_vmo(storage_units::BlockSize::SIZE_4KIB);
         assert_volume_new_closes_synchronously_on_error(
-            ffxfs::VolumeInfo { store_object_id: 1, root_directory_object_id: 2, block_size: 0 },
-            ffxfs::LayerSet { layers: vec![ffxfs::LayerFile { object_id: 10, vmo: child }] },
+            ffxfs::VolumeInfo {
+                store_object_id: 1,
+                root_directory_object_id: 2,
+                graveyard_directory_object_id: 3,
+                block_size: 0,
+                fifo: zx::Vmo::create(0).unwrap(),
+                fifo_capacity_slots: 0,
+            },
+            ffxfs::LayerSet {
+                sequence: 0,
+                layers: vec![ffxfs::LayerFile {
+                    object_id: 10,
+                    vmo: child,
+                    lease: zx::EventPair::create().0,
+                }],
+            },
             vec![parent],
         );
     }
@@ -3793,12 +3812,24 @@ mod tests {
             ffxfs::VolumeInfo {
                 store_object_id: 1,
                 root_directory_object_id: 2,
+                graveyard_directory_object_id: 3,
                 block_size: block_size.get(),
+                fifo: zx::Vmo::create(0).unwrap(),
+                fifo_capacity_slots: 0,
             },
             ffxfs::LayerSet {
+                sequence: 0,
                 layers: vec![
-                    ffxfs::LayerFile { object_id: 10, vmo: valid_child },
-                    ffxfs::LayerFile { object_id: 11, vmo: invalid_child },
+                    ffxfs::LayerFile {
+                        object_id: 10,
+                        vmo: valid_child,
+                        lease: zx::EventPair::create().0,
+                    },
+                    ffxfs::LayerFile {
+                        object_id: 11,
+                        vmo: invalid_child,
+                        lease: zx::EventPair::create().0,
+                    },
                 ],
             },
             vec![valid_parent, invalid_parent],
@@ -3813,9 +3844,19 @@ mod tests {
             ffxfs::VolumeInfo {
                 store_object_id: 1,
                 root_directory_object_id: u64::MAX,
+                graveyard_directory_object_id: 3,
                 block_size: block_size.get(),
+                fifo: zx::Vmo::create(0).unwrap(),
+                fifo_capacity_slots: 0,
             },
-            ffxfs::LayerSet { layers: vec![ffxfs::LayerFile { object_id: 10, vmo: child }] },
+            ffxfs::LayerSet {
+                sequence: 0,
+                layers: vec![ffxfs::LayerFile {
+                    object_id: 10,
+                    vmo: child,
+                    lease: zx::EventPair::create().0,
+                }],
+            },
             vec![parent],
         );
     }

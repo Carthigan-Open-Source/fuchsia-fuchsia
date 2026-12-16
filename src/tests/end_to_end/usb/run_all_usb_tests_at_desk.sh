@@ -108,6 +108,11 @@ REMOTE_USB_TESTS=(
   "${FUNCTIONAL_TESTS[@]}"
   "${USB_STRESS_TESTS[@]}"
   "${PHYSICAL_TESTS[@]}"
+  # Requires `core/battery_manager`; filtered by builder tests.json in
+  # --test-remote (kept out of local PHYSICAL_TESTS so batteryless and
+  # minimal.* desk runs are unaffected; opt-in at desk via
+  # --test usb_disconnect_battery_test).
+  usb_disconnect_battery_test
   functional_tests/fastboot_test.sh
   functional_tests/fastboot_using_serial_test.sh
   functional_tests/usb_test.sh

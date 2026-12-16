@@ -75,6 +75,30 @@ unsafe extern "C" {
         dstCapacity: c_int,
     ) -> c_int;
 
+    /// `LZ4_decompress_safe_partial()`: decompresses up to `targetOutputSize` bytes from a
+    /// compressed block of `srcSize` bytes in `src` into `dst` (capacity `dstCapacity`), stopping
+    /// once `targetOutputSize` bytes have been produced even if trailing padding follows the
+    /// compressed stream. Returns the number of bytes written to `dst` (`<= targetOutputSize`), or
+    /// a negative value if `src` is malformed.
+    ///
+    /// This never reads outside of `src` or writes outside of `dst`, even if `src` is malformed.
+    ///
+    /// # Safety
+    ///
+    /// - `src` and `dst` must be valid, non-dangling pointers for `srcSize` reads and
+    ///   `dstCapacity` writes respectively (note that empty-slice dangling pointers such as `0x1`
+    ///   can trigger pointer-subtraction UB inside LZ4).
+    /// - `0 <= targetOutputSize <= dstCapacity` and `0 <= srcSize`.
+    /// - When `srcSize` exceeds the compressed block size (trailing padding), `targetOutputSize`
+    ///   must be `<=` the block's actual decompressed size to prevent silent corruption.
+    pub fn LZ4_decompress_safe_partial(
+        src: *const c_char,
+        dst: *mut c_char,
+        srcSize: c_int,
+        targetOutputSize: c_int,
+        dstCapacity: c_int,
+    ) -> c_int;
+
     /// `LZ4_compressBound()`: returns the maximum size of the output of compressing `inputSize`
     /// bytes, or 0 if `inputSize` is larger than [`LZ4_MAX_INPUT_SIZE`].
     pub fn LZ4_compressBound(inputSize: c_int) -> c_int;

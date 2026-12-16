@@ -16,10 +16,7 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     [
@@ -55,6 +52,7 @@ rustc_library(
     crate_root = "core/src/lib.rs",
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
+    # Keep explicit private visibility so bazel2gn preserves `visibility = [ ":*" ]` in BUILD.gn.
     visibility = ["//visibility:private"],
 )
 
@@ -77,15 +75,9 @@ rustc_library(
         "@platforms//os:fuchsia": ["src/jit/fuchsia.rs"],
         "//conditions:default": [],
     }) + select({
-        "@platforms//cpu:x86_64": [
-            "src/jit/x86_64.rs",
-            "src/memio/x64.rs",
-        ],
-        "@platforms//cpu:arm64": [
-            "src/jit/arm64.rs",
-            "src/memio/arm64.rs",
-        ],
-        "@platforms//cpu:riscv64": ["src/memio/riscv64.rs"],
+        "@platforms//cpu:x86_64": ["src/jit/x86_64.rs"],
+        "@platforms//cpu:arm64": ["src/jit/arm64.rs"],
+        "//conditions:default": [],
     }),
     crate_name = "ebpf",
     edition = "2024",
@@ -93,9 +85,16 @@ rustc_library(
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:derivative",
     ],
+    visibility = [
+        "//src/connectivity/network/lib/pcap:__pkg__",
+        "//src/connectivity/network/netstack3:__pkg__",
+        "//src/connectivity/network/testing/ebpf_test_util:__pkg__",
+        "//src/starnix:__subpackages__",
+    ],
     deps = [
         ":ebpf_core",
         "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/raw_memio",
         "//third_party/rust_crates/vendor:smallvec",
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:thiserror",
@@ -381,6 +380,7 @@ rustc_test(
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:pest_derive",
     ],
+    # Keep explicit private visibility so bazel2gn preserves `visibility = [ ":*" ]` in BUILD.gn.
     visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
@@ -427,5 +427,4 @@ fx_package(
 fx_test(
     name = "starnix-ebpf-tests",
     package = ":starnix-ebpf-tests-package",
-    visibility = ["//visibility:private"],
 )

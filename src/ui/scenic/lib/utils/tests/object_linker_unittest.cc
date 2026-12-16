@@ -11,8 +11,13 @@
 #include <lib/fit/function.h>
 #include <lib/zx/eventpair.h>
 #include <lib/zx/thread.h>
+#include <lib/zx/time.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
+#include <atomic>
+#include <future>
+#include <optional>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -97,31 +102,12 @@ TEST_F(ObjectLinkerTest, CannotExportInvalidToken) {
   EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
 }
 
-TEST_F(ObjectLinkerTest, CannotExportWithDeadExportToken) {
-  zx::eventpair export_token, import_token;
-  {
-    zx::eventpair export_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token2, &import_token));
-    export_token = zx::eventpair{export_token2.get()};
-    // |export_token2| dies now, |export_token| is an invalid copy.
-  }
-
-  TestExportObj export_obj(kExportValue);
-  TestObjectLinker::ExportLink export_link = object_linker_->CreateExport(
-      std::move(export_obj), std::move(export_token), error_reporter());
-  EXPECT_SCENIC_SESSION_ERROR_COUNT(1);  // CreateExport throws an error.
-  EXPECT_FALSE(export_link.valid());
-  EXPECT_EQ(0u, object_linker_->ExportCount());
-  EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
-}
-
 TEST_F(ObjectLinkerTest, CanExportWithDeadImportToken) {
-  zx::eventpair export_token, import_token;
+  zx::eventpair export_token;
   {
-    zx::eventpair import_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token2));
-    import_token = zx::eventpair{import_token2.get()};
-    // |import_token2| dies now, |import_token| is an invalid copy.
+    zx::eventpair import_token;
+    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+    // |import_token| dies now.
   }
 
   TestExportObj export_obj(kExportValue);
@@ -200,31 +186,12 @@ TEST_F(ObjectLinkerTest, CannotImportInvalidToken) {
   EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
 }
 
-TEST_F(ObjectLinkerTest, CannotImportWithDeadImportToken) {
-  zx::eventpair export_token, import_token;
-  {
-    zx::eventpair import_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token2));
-    import_token = zx::eventpair{import_token2.get()};
-    // |import_token2| dies now, |import_token| is an invalid copy.
-  }
-
-  TestImportObj import_obj(kImportValue);
-  TestObjectLinker::ImportLink import_link = object_linker_->CreateImport(
-      std::move(import_obj), std::move(import_token), error_reporter());
-  EXPECT_SCENIC_SESSION_ERROR_COUNT(1);  // CreateImport throws an error.
-  EXPECT_FALSE(import_link.valid());
-  EXPECT_EQ(0u, object_linker_->ImportCount());
-  EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
-}
-
 TEST_F(ObjectLinkerTest, CanImportWithDeadExportToken) {
-  zx::eventpair export_token, import_token;
+  zx::eventpair import_token;
   {
-    zx::eventpair export_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token2, &import_token));
-    export_token = zx::eventpair{export_token2.get()};
-    // |export_token2| dies now, |export_token| is an invalid copy.
+    zx::eventpair export_token;
+    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+    // |export_token| dies now.
   }
 
   TestImportObj import_obj(kImportValue);
@@ -926,10 +893,11 @@ TEST_F(ObjectLinkerTest, LinkOnTwoThreads) {
   uint64_t import_linked = 0;
   uint64_t export_linked = 0;
 
-  // Start a new thread that initializes import link.
-  TestObjectLinker::ImportLink import_link;
+  // Start a new thread that initializes import link. Declare `import_loop_holder` before
+  // `import_link` so the link is destroyed before its dispatcher loop shuts down.
   auto import_loop_holder =
       std::make_shared<utils::LoopDispatcherHolder>(&kAsyncLoopConfigNoAttachToCurrentThread);
+  TestObjectLinker::ImportLink import_link;
   auto& import_loop = import_loop_holder->loop();
   auto status = import_loop.StartThread();
   EXPECT_EQ(status, ZX_OK);
@@ -949,9 +917,9 @@ TEST_F(ObjectLinkerTest, LinkOnTwoThreads) {
   EXPECT_EQ(status, ZX_OK);
 
   // Start a new thread that initializes export link.
-  TestObjectLinker::ExportLink export_link;
   auto export_loop_holder =
       std::make_shared<utils::LoopDispatcherHolder>(&kAsyncLoopConfigNoAttachToCurrentThread);
+  TestObjectLinker::ExportLink export_link;
   auto& export_loop = export_loop_holder->loop();
   status = export_loop.StartThread();
   EXPECT_EQ(status, ZX_OK);
@@ -986,10 +954,11 @@ TEST_F(ObjectLinkerTest, LinkAndThenDisconnectOnTwoThreads) {
   uint64_t import_disconnected = 0;
   uint64_t export_disconnected = 0;
 
-  // Start a new thread that initializes import link.
-  TestObjectLinker::ImportLink import_link;
+  // Start a new thread that initializes import link. Declare loop holders before links so each
+  // link is destroyed before its dispatcher loop shuts down.
   auto import_loop_holder =
       std::make_shared<utils::LoopDispatcherHolder>(&kAsyncLoopConfigNoAttachToCurrentThread);
+  TestObjectLinker::ImportLink import_link;
   auto& import_loop = import_loop_holder->loop();
   auto status = import_loop.StartThread();
   EXPECT_EQ(status, ZX_OK);
@@ -1016,9 +985,9 @@ TEST_F(ObjectLinkerTest, LinkAndThenDisconnectOnTwoThreads) {
   EXPECT_EQ(status, ZX_OK);
 
   // Start a new thread that initializes export link.
-  TestObjectLinker::ExportLink export_link;
   auto export_loop_holder =
       std::make_shared<utils::LoopDispatcherHolder>(&kAsyncLoopConfigNoAttachToCurrentThread);
+  TestObjectLinker::ExportLink export_link;
   auto& export_loop = export_loop_holder->loop();
   status = export_loop.StartThread();
   EXPECT_EQ(status, ZX_OK);
@@ -1460,6 +1429,451 @@ TEST_F(ObjectLinkerTest, ReleaseExportTokenAfterLinkResolution) {
   EXPECT_EQ(object_linker_->ImportCount(), 1u);
   EXPECT_EQ(object_linker_->UnresolvedExportCount(), 0u);
   EXPECT_EQ(object_linker_->ExportCount(), 1u);
+}
+
+namespace {
+
+void RunOnLoop(async::Loop& loop, fit::closure task) {
+  std::promise<void> done;
+  ASSERT_EQ(ZX_OK, async::PostTask(loop.dispatcher(), [task = std::move(task), &done]() mutable {
+              task();
+              done.set_value();
+            }));
+  done.get_future().wait();
+}
+
+}  // namespace
+
+TEST_F(ObjectLinkerTest, CrossThreadDestroyCancelsUninitializedPeerWaiter) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  async::Loop import_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, import_loop.StartThread("import-thread"));
+
+  int export_disconnected = 0;
+  bool export_on_destruction = true;
+  {
+    // Create `export_link` on the fixture's `TestLoop` so `RunLoopUntilIdle()` observes whether
+    // any spurious `PEER_CLOSED` wait was dispatched.
+    TestObjectLinker::ExportLink export_link = object_linker_->CreateExport(
+        TestExportObj(kExportValue), std::move(export_token), error_reporter());
+    EXPECT_TRUE(export_link.valid());
+    EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+    // Create, initialize, and destroy `import_link` on `import_loop` while `export_link` is still
+    // uninitialized, cancelling `export_link`'s waiter cross-thread before closing `import_link`'s
+    // token.
+    RunOnLoop(import_loop, [this, token = std::move(import_token)]() mutable {
+      TestObjectLinker::ImportLink import_link = object_linker_->CreateImport(
+          TestImportObj(kImportValue), std::move(token), error_reporter());
+      EXPECT_TRUE(import_link.valid());
+      import_link.Initialize(ERROR_IF_CALLED("import.link_resolved"),
+                             [](bool on_destruction) { EXPECT_TRUE(on_destruction); });
+    });
+
+    // Verify no spurious `PEER_CLOSED` wait fires on `TestLoop`, then verify a belated
+    // `Initialize()` immediately invalidates `export_link`.
+    EXPECT_FALSE(RunLoopUntilIdle());
+    EXPECT_TRUE(export_link.valid());
+    EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+    export_link.Initialize(
+        ERROR_IF_CALLED("export.link_resolved"),
+        [&export_disconnected, &export_on_destruction](bool on_link_destruction) {
+          export_on_destruction = on_link_destruction;
+          ++export_disconnected;
+        });
+
+    EXPECT_EQ(1, export_disconnected);
+    EXPECT_FALSE(export_on_destruction);
+    EXPECT_FALSE(export_link.valid());
+    EXPECT_EQ(0u, object_linker_->ExportCount());
+    EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+  }
+
+  import_loop.Shutdown();
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadReleaseTokenRearmsPeerDeathWaiter) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  async::Loop export_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  async::Loop import_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, export_loop.StartThread("export-thread"));
+  ASSERT_EQ(ZX_OK, import_loop.StartThread("import-thread"));
+
+  std::atomic<int> import_disconnected{0};
+  std::atomic<async_dispatcher_t*> peer_death_dispatcher{nullptr};
+  std::promise<void> peer_death_done;
+  {
+    TestObjectLinker::ImportLink import_link;
+    TestObjectLinker::ExportLink export_link;
+
+    RunOnLoop(import_loop, [this, &import_link, &import_disconnected, &peer_death_dispatcher,
+                            &peer_death_done, token = std::move(import_token)]() mutable {
+      import_link = object_linker_->CreateImport(TestImportObj(kImportValue), std::move(token),
+                                                 error_reporter());
+      import_link.Initialize(
+          [](TestExportObj) {},
+          [&import_disconnected, &peer_death_dispatcher, &peer_death_done](bool on_destruction) {
+            EXPECT_FALSE(on_destruction);
+            if (import_disconnected.fetch_add(1) + 1 == 2) {
+              peer_death_dispatcher.store(async_get_default_dispatcher());
+              peer_death_done.set_value();
+            }
+          });
+    });
+    RunOnLoop(export_loop, [this, &export_link, token = std::move(export_token)]() mutable {
+      export_link = object_linker_->CreateExport(TestExportObj(kExportValue), std::move(token),
+                                                 error_reporter());
+      export_link.Initialize([](TestImportObj) {}, [](bool) {});
+    });
+    EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
+
+    RunOnLoop(export_loop, [this, &export_link] {
+      std::optional<zx::handle> released = export_link.ReleaseToken();
+      EXPECT_TRUE(released.has_value());
+      EXPECT_EQ(1u, object_linker_->UnresolvedImportCount());
+    });
+    peer_death_done.get_future().wait();
+
+    RunOnLoop(import_loop, [&import_link] { import_link = TestObjectLinker::ImportLink(); });
+    EXPECT_EQ(2, import_disconnected.load());
+    EXPECT_EQ(import_loop.dispatcher(), peer_death_dispatcher.load());
+    EXPECT_EQ(0u, object_linker_->ImportCount());
+    EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
+  }
+
+  export_loop.Shutdown();
+  import_loop.Shutdown();
+}
+
+TEST_F(ObjectLinkerTest, TokenWithoutWaitRightHandledSafelyAcrossThreads) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+  zx::eventpair no_wait_export_token;
+  ASSERT_EQ(ZX_OK, export_token.replace(ZX_DEFAULT_EVENTPAIR_RIGHTS & ~ZX_RIGHT_WAIT,
+                                        &no_wait_export_token));
+
+  async::Loop export_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  async::Loop import_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, export_loop.StartThread("export-thread"));
+  ASSERT_EQ(ZX_OK, import_loop.StartThread("import-thread"));
+
+  {
+    std::optional<TestObjectLinker::ExportLink> export_link;
+    RunOnLoop(export_loop, [this, &export_link, token = std::move(no_wait_export_token)]() mutable {
+      export_link.emplace(object_linker_->CreateExport(TestExportObj(kExportValue),
+                                                       std::move(token), error_reporter()));
+      ASSERT_TRUE(export_link->valid());
+      export_link->Initialize([](TestImportObj) {}, [](bool) {});
+    });
+    EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+    RunOnLoop(import_loop, [this, token = std::move(import_token)]() mutable {
+      TestObjectLinker::ImportLink import_link = object_linker_->CreateImport(
+          TestImportObj(kImportValue), std::move(token), error_reporter());
+      import_link.Initialize([](TestExportObj) {}, [](bool) {});
+      EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+      EXPECT_TRUE(import_link.ReleaseToken().has_value());
+    });
+    EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+    // Cross-thread destruction with null `peer_death_waiter` must not abort.
+    export_link.reset();
+    EXPECT_EQ(0u, object_linker_->ExportCount());
+    EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+  }
+
+  export_loop.Shutdown();
+  import_loop.Shutdown();
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadDestroyUninitializedLinkFromThirdThread) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  async::Loop export_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  async::Loop import_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, export_loop.StartThread("export-thread"));
+  ASSERT_EQ(ZX_OK, import_loop.StartThread("import-thread"));
+
+  std::atomic<int> export_disconnected{0};
+  std::atomic<bool> export_on_destruction{true};
+  {
+    TestObjectLinker::ExportLink export_link;
+    std::optional<TestObjectLinker::ImportLink> import_link;
+
+    RunOnLoop(export_loop, [this, &export_link, &import_loop, &export_disconnected,
+                            &export_on_destruction, token = std::move(export_token)]() mutable {
+      export_link = object_linker_->CreateExport(TestExportObj(kExportValue), std::move(token),
+                                                 error_reporter());
+      export_link.Initialize(
+          ERROR_IF_CALLED("export.link_resolved"),
+          [&import_loop, &export_disconnected, &export_on_destruction](bool on_link_destruction) {
+            // Drain `import_loop` while `export_token` is closed and `ObjectLinkerBase::mutex_` is
+            // held. If `import_link`'s waiter was not cancelled before `export_link` was
+            // invalidated, `import_loop`'s `PEER_CLOSED` handler blocks on the mutex and hangs.
+            RunOnLoop(import_loop, [] {});
+            export_on_destruction.store(on_link_destruction);
+            export_disconnected.fetch_add(1);
+          });
+    });
+    RunOnLoop(import_loop, [this, &import_link, token = std::move(import_token)]() mutable {
+      import_link.emplace(object_linker_->CreateImport(TestImportObj(kImportValue),
+                                                       std::move(token), error_reporter()));
+    });
+
+    // Destroying `import_link` from a third thread must cancel `import_link`'s own waiter before
+    // `export_link.Invalidate()` closes `export_link`'s token.
+    import_link.reset();
+    EXPECT_EQ(1, export_disconnected.load());
+    EXPECT_FALSE(export_on_destruction.load());
+    EXPECT_FALSE(export_link.valid());
+    EXPECT_EQ(0u, object_linker_->ExportCount());
+    EXPECT_EQ(0u, object_linker_->ImportCount());
+  }
+
+  export_loop.Shutdown();
+  import_loop.Shutdown();
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadDestroyUninitializedLinkAfterPeerDeath) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  std::promise<void> created, peer_closed, drained, done;
+  std::optional<TestObjectLinker::ExportLink> export_link;
+  std::thread export_thread([&] {
+    async::Loop export_loop(&kAsyncLoopConfigAttachToCurrentThread);
+    export_link.emplace(object_linker_->CreateExport(TestExportObj(kExportValue),
+                                                     std::move(export_token), error_reporter()));
+    EXPECT_TRUE(export_link->valid());
+    created.set_value();
+
+    peer_closed.get_future().wait();
+    // Deterministically dispatch `PEER_CLOSED`, exercising `peer_death_waiter.reset()` for an
+    // uninitialized endpoint.
+    export_loop.RunUntilIdle();
+    drained.set_value();
+
+    done.get_future().wait();
+  });
+
+  created.get_future().wait();
+  import_token.reset();
+  peer_closed.set_value();
+  drained.get_future().wait();
+
+  EXPECT_EQ(1u, object_linker_->ExportCount());
+  EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+  // Destroying `export_link` cross-thread after its waiter already completed must not abort.
+  export_link.reset();
+  EXPECT_EQ(0u, object_linker_->ExportCount());
+  EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+
+  done.set_value();
+  export_thread.join();
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadDestroyAfterDispatcherShutdown) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  async::Loop export_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, export_loop.StartThread("export-thread"));
+
+  std::optional<TestObjectLinker::ExportLink> export_link;
+  RunOnLoop(export_loop, [this, &export_link, token = std::move(export_token)]() mutable {
+    export_link.emplace(object_linker_->CreateExport(TestExportObj(kExportValue), std::move(token),
+                                                     error_reporter()));
+  });
+
+  // Runs the peer death waiter's handler with `ZX_ERR_CANCELED` on `export_loop`'s thread.
+  // `import_token` stays open, so the endpoint remains unresolved.
+  export_loop.Shutdown();
+  EXPECT_EQ(1u, object_linker_->ExportCount());
+  EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+  // Destroying `export_link` cross-thread after its dispatcher retired the wait must not abort.
+  export_link.reset();
+  EXPECT_EQ(0u, object_linker_->ExportCount());
+  EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadLinkAfterPeerDispatcherShutdown) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  async::Loop export_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, export_loop.StartThread("export-thread"));
+
+  // Only this thread runs the link callbacks: `export_link`'s `Initialize()` finds no peer, and
+  // `export_link` is destroyed here.
+  uint64_t import_linked = 0;
+  uint64_t export_linked = 0;
+  uint64_t export_disconnected = 0;
+  std::optional<TestObjectLinker::ExportLink> export_link;
+  RunOnLoop(export_loop, [this, &export_link, &import_linked, &export_disconnected,
+                          token = std::move(export_token)]() mutable {
+    export_link.emplace(object_linker_->CreateExport(TestExportObj(kExportValue), std::move(token),
+                                                     error_reporter()));
+    export_link->Initialize([&import_linked](TestImportObj obj) { ++import_linked; },
+                            [&export_disconnected](bool on_link_destruction) {
+                              EXPECT_TRUE(on_link_destruction);
+                              ++export_disconnected;
+                            });
+  });
+
+  // Runs the peer death waiter's handler with `ZX_ERR_CANCELED` on `export_loop`'s thread.
+  export_loop.Shutdown();
+  EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+
+  {
+    // Resolving the link cancels `export_link`'s waiter from this thread, which must not abort.
+    TestObjectLinker::ImportLink import_link = object_linker_->CreateImport(
+        TestImportObj(kImportValue), std::move(import_token), error_reporter());
+    import_link.Initialize([&export_linked](TestExportObj obj) { ++export_linked; },
+                           [](bool on_link_destruction) {});
+    EXPECT_EQ(1u, import_linked);
+    EXPECT_EQ(1u, export_linked);
+    EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+    EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
+
+    export_link.reset();
+    EXPECT_EQ(1u, export_disconnected);
+    EXPECT_FALSE(import_link.valid());
+  }
+  EXPECT_EQ(0u, object_linker_->ExportCount());
+  EXPECT_EQ(0u, object_linker_->ImportCount());
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadReleaseTokenCancelsLivePeerDeathWaiter) {
+  zx::eventpair export_token, import_token;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+
+  async::Loop export_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  async::Loop import_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_EQ(ZX_OK, export_loop.StartThread("export-thread"));
+  ASSERT_EQ(ZX_OK, import_loop.StartThread("import-thread"));
+
+  std::atomic<int> export_disconnected{0};
+  std::atomic<async_dispatcher_t*> peer_death_dispatcher{nullptr};
+  std::promise<void> peer_death_done;
+  {
+    TestObjectLinker::ExportLink export_link;
+    RunOnLoop(export_loop, [this, &export_link, &export_disconnected, &peer_death_dispatcher,
+                            &peer_death_done, token = std::move(export_token)]() mutable {
+      export_link = object_linker_->CreateExport(TestExportObj(kExportValue), std::move(token),
+                                                 error_reporter());
+      export_link.Initialize(
+          ERROR_IF_CALLED("export.link_resolved"),
+          [&export_disconnected, &peer_death_dispatcher, &peer_death_done](bool on_destruction) {
+            EXPECT_FALSE(on_destruction);
+            if (export_disconnected.fetch_add(1) + 1 == 2) {
+              peer_death_dispatcher.store(async_get_default_dispatcher());
+              peer_death_done.set_value();
+            }
+          });
+    });
+
+    // Leave `import_link` uninitialized so `export_link` keeps its live `peer_death_waiter`, then
+    // call `ReleaseToken()` on `import_loop` to cancel and re-arm `export_link`'s waiter
+    // cross-thread.
+    RunOnLoop(import_loop, [this, token = std::move(import_token)]() mutable {
+      TestObjectLinker::ImportLink import_link = object_linker_->CreateImport(
+          TestImportObj(kImportValue), std::move(token), error_reporter());
+      std::optional<zx::handle> released = import_link.ReleaseToken();
+      EXPECT_TRUE(released.has_value());
+      EXPECT_EQ(1u, object_linker_->UnresolvedExportCount());
+    });
+    peer_death_done.get_future().wait();
+
+    RunOnLoop(export_loop, [&export_link] { export_link = TestObjectLinker::ExportLink(); });
+    EXPECT_EQ(2, export_disconnected.load());
+    EXPECT_EQ(export_loop.dispatcher(), peer_death_dispatcher.load());
+    EXPECT_EQ(0u, object_linker_->ExportCount());
+    EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
+  }
+
+  export_loop.Shutdown();
+  import_loop.Shutdown();
+}
+
+TEST_F(ObjectLinkerTest, CrossThreadCancelAbortsWhenWaitHandlerIsRunning) {
+  auto trigger_abort = [this] {
+    zx::eventpair target_export_token, target_import_token;
+    ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &target_export_token, &target_import_token));
+    zx::eventpair blocker_export_token, blocker_import_token;
+    ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &blocker_export_token, &blocker_import_token));
+
+    std::promise<void> target_created;
+    std::promise<zx::thread> target_thread_handle_promise;
+    std::promise<void> close_peer_done;
+    std::atomic<bool> about_to_dispatch{false};
+    std::optional<TestObjectLinker::ExportLink> target_export_link;
+
+    std::thread target_thread([&] {
+      async::Loop target_loop(&kAsyncLoopConfigAttachToCurrentThread);
+      zx::thread dup;
+      ASSERT_EQ(ZX_OK, zx::thread::self()->duplicate(ZX_RIGHT_INSPECT, &dup));
+      target_thread_handle_promise.set_value(std::move(dup));
+
+      target_export_link.emplace(object_linker_->CreateExport(
+          TestExportObj(kExportValue), std::move(target_export_token), error_reporter()));
+      target_created.set_value();
+
+      close_peer_done.get_future().wait();
+      // Dequeue `PEER_CLOSED` and block on `ObjectLinkerBase::mutex_` while the main thread
+      // holds it inside `blocker_export_link`'s resolution callback.
+      about_to_dispatch.store(true, std::memory_order_release);
+      target_loop.RunUntilIdle();
+    });
+
+    zx::thread target_thread_handle = target_thread_handle_promise.get_future().get();
+    target_created.get_future().wait();
+
+    TestObjectLinker::ExportLink blocker_export_link = object_linker_->CreateExport(
+        TestExportObj(kExportValue), std::move(blocker_export_token), error_reporter());
+    TestObjectLinker::ImportLink blocker_import_link = object_linker_->CreateImport(
+        TestImportObj(kImportValue), std::move(blocker_import_token), error_reporter());
+
+    blocker_export_link.Initialize(
+        [&](TestImportObj) {
+          // Close the peer token while holding `ObjectLinkerBase::mutex_`, then wait until
+          // `target_thread` has dequeued the wait and blocked on the mutex.
+          target_import_token.reset();
+          close_peer_done.set_value();
+
+          while (!about_to_dispatch.load(std::memory_order_acquire)) {
+            zx::nanosleep(zx::deadline_after(zx::msec(1)));
+          }
+          while (true) {
+            zx_info_thread_t info{};
+            ASSERT_EQ(ZX_OK, target_thread_handle.get_info(ZX_INFO_THREAD, &info, sizeof(info),
+                                                           nullptr, nullptr));
+            if (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX || info.state == ZX_THREAD_STATE_DEAD) {
+              break;
+            }
+            zx::nanosleep(zx::deadline_after(zx::msec(1)));
+          }
+
+          // Re-entering `ObjectLinkerBase::mutex_` to destroy `target_export_link` from this
+          // thread attempts cross-thread cancellation while `target_thread` is dispatching the
+          // wait, which must abort.
+          target_export_link.reset();
+        },
+        [](bool) {});
+
+    blocker_import_link.Initialize([](TestExportObj) {}, [](bool) {});
+    target_thread.join();
+  };
+
+  EXPECT_DEATH_IF_SUPPORTED(trigger_abort(),
+                            "Failed to cancel peer_death_waiter from another thread");
 }
 
 }  // namespace utils::test

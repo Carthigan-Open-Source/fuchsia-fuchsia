@@ -43,6 +43,8 @@ cc_driver(
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
         "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
         "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
@@ -52,12 +54,11 @@ cc_driver(
         "//src/devices/lib/driver:driver_runtime",
         "//src/devices/usb/lib/usb:ums",
         "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
         "//zircon/system/ulib/fbl",
-        "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zircon-internal",
-        "//zircon/third_party/ulib/safemath",
     ],
 )
 
@@ -90,6 +91,8 @@ fx_cc_test_binary(
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
         "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
         "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
@@ -101,6 +104,7 @@ fx_cc_test_binary(
         "//src/devices/block/lib/scsi",
         "//src/devices/usb/lib/usb:ums",
         "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
         "//src/storage/lib/block_client/cpp",
@@ -109,7 +113,6 @@ fx_cc_test_binary(
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zircon-internal",
-        "//zircon/third_party/ulib/safemath",
     ],
 )
 

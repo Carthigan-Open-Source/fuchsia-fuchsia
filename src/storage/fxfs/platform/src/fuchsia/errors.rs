@@ -6,6 +6,7 @@ use delivery_blob::DeliveryBlobError;
 use delivery_blob::compression::ChunkedArchiveError;
 use fxfs::errors::FxfsError;
 use fxfs::log::*;
+use transaction_fifo::FifoError;
 use zx::Status;
 
 pub fn map_to_status(error: anyhow::Error) -> Status {
@@ -13,6 +14,18 @@ pub fn map_to_status(error: anyhow::Error) -> Status {
         status.clone()
     } else if let Some(fxfs_error) = error.root_cause().downcast_ref::<FxfsError>() {
         fxfs_error.clone().into()
+    } else if let Some(fifo_error) = error.root_cause().downcast_ref::<FifoError>() {
+        match fifo_error {
+            FifoError::Vmo(status) => *status,
+            FifoError::Full => Status::SHOULD_WAIT,
+            FifoError::InvalidConfiguration | FifoError::InvalidState => Status::IO_DATA_INTEGRITY,
+            FifoError::NoSpace => Status::NO_SPACE,
+            FifoError::BadState => Status::BAD_STATE,
+            FifoError::InvalidBatchState => {
+                warn!(error:?; "Internal FIFO batch state error");
+                Status::INTERNAL
+            }
+        }
     } else if let Some(delivery_blob_error) = error.root_cause().downcast_ref::<DeliveryBlobError>()
     {
         delivery_blob_error.clone().into()

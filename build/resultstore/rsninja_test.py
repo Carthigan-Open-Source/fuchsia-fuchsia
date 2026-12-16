@@ -5,6 +5,8 @@
 
 """Unit tests for rsninja.py."""
 
+import contextlib
+import io
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -96,11 +98,11 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
         child_lineage = rel_inv.ParentLineage.from_environ(child_env)
         self.assertIsNone(child_lineage.parent_action_id)
 
-    @mock.patch.object(rs_profile, "load")
+    @mock.patch.object(rs_profile, "load_if_present", autospec=True)
     def test_fallback_to_rs_profile_when_results_url_missing(
         self, mock_load: mock.MagicMock
     ) -> None:
-        mock_load.return_value = mock.MagicMock(
+        mock_load.return_value = rs_profile.fake(
             results_url="http://go/profile-rs"
         )
         environ = {
@@ -116,7 +118,7 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
         linkage = rel_inv.resolve(environ, results_url="http://go/profile-rs")
         self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
-    @mock.patch.object(rs_profile, "load", autospec=True)
+    @mock.patch.object(rs_profile, "load_if_present", autospec=True)
     def test_empty_results_url_from_headless_profile_succeeds(
         self, mock_load: mock.MagicMock
     ) -> None:
@@ -140,11 +142,11 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
         self.assertIn("--bes_metadata=FX_BUILD_UUID=fake-fx-uuid-3", cmd)
         self.assertFalse(any("SIBLING_BUILDS_LINK" in arg for arg in cmd))
 
-    @mock.patch.object(rs_profile, "load")
+    @mock.patch.object(rs_profile, "load_if_present", autospec=True)
     def test_missing_results_url_with_rsproxy_fifo_raises(
         self, mock_load: mock.MagicMock
     ) -> None:
-        mock_load.side_effect = Exception("profile load failed")
+        mock_load.return_value = None
         environ = {
             "RSPROXY_FIFO": "/tmp/fake-fifo",
             "FX_BUILD_UUID": "fake-fx-uuid-2",
@@ -158,6 +160,43 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
                 fuchsia_dir=Path("/fake/fuchsia"),
             )
         self.assertIn("Unable to determine ResultStore URL", str(cm.exception))
+
+    @mock.patch.object(rs_profile, "load_if_present", autospec=True)
+    def test_malformed_profile_error_propagates(
+        self, mock_load: mock.MagicMock
+    ) -> None:
+        mock_load.side_effect = ValueError("Unknown ResultStore profile 'typo'")
+        environ = {
+            "RSPROXY_FIFO": "/tmp/fake-fifo",
+            "FX_BUILD_UUID": "fake-fx-uuid-2",
+        }
+        with self.assertRaisesRegex(
+            ValueError, "Unknown ResultStore profile 'typo'"
+        ):
+            rsninja.prepare_ninja_invocation(
+                wrapper="/path/to/rs-ninja.sh",
+                ninja_bin="/path/to/ninja",
+                ninja_args=["target"],
+                environ=environ,
+                fuchsia_dir=Path("/fake/fuchsia"),
+            )
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = rsninja.main(
+                [
+                    "--wrapper=/path/to/rs-ninja.sh",
+                    "--ninja-bin=/path/to/ninja",
+                    "--",
+                    "target",
+                ],
+                environ,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn(
+            "Unknown ResultStore profile 'typo'",
+            stderr_buf.getvalue(),
+        )
 
 
 class MainTest(unittest.TestCase):

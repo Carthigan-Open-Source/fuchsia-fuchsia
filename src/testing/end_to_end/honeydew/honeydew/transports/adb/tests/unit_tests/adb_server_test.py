@@ -1003,7 +1003,7 @@ class AdbServerTests(unittest.TestCase):
     def test_run_server_retries_until_max_restarts(
         self, mock_getppid: mock.Mock
     ) -> None:
-        """Test _run_server retries _run_one_server up to _MAX_SERVER_RESTARTS then raises RuntimeError."""
+        """Test _run_server retries _run_one_server up to _MAX_SERVER_RESTARTS then raises AdbServerError."""
         # getppid() != 1 ensures _run_server does not exit early as an orphaned process
         mock_getppid.return_value = 1234
 
@@ -1016,7 +1016,7 @@ class AdbServerTests(unittest.TestCase):
             ) as mock_wait,
         ):
             with self.assertRaisesRegex(
-                RuntimeError,
+                adb_errors.AdbServerError,
                 "ADB server failed to start multiple times. Giving up.",
             ):
                 self.server._run_server()

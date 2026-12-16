@@ -179,7 +179,7 @@ fx_cc_library(
         "//src/storage/volume_image/ftl:__pkg__",
         "//src/storage/volume_image/fvm:__pkg__",
     ],
-    deps = ["//zircon/system/ulib/fbl"],
+    deps = ["//zircon/third_party/ulib/safemath"],
     alwayslink = True,
 )
 

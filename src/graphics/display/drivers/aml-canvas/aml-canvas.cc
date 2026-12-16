@@ -7,21 +7,25 @@
 #include <lib/driver/compat/cpp/logging.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
+#include <lib/fzl/pinned-vmo.h>
 #include <lib/inspect/cpp/inspector.h>
 #include <lib/zx/bti.h>
-#include <safemath/checked_math.h>
 #include <zircon/assert.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 
 #include <bit>
+#include <cinttypes>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 #include <fbl/algorithm.h>
+#include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
+#include <safemath/checked_math.h>
 
 #include "src/graphics/display/drivers/aml-canvas/dmc-regs.h"
 
@@ -37,21 +41,134 @@ constexpr bool IsAligned(T address_or_size, T alignment) {
   return (address_or_size & alignment_mask) == 0;
 }
 
+constexpr uint32_t kPlaceholderCanvasWidthBytes = 32;
+constexpr uint32_t kPlaceholderCanvasHeightRows = 1;
+
 }  // namespace
 
-AmlCanvas::AmlCanvas(fdf::MmioBuffer mmio, zx::bti bti, inspect::Inspector inspector)
-    : inspector_(std::move(inspector)), dmc_regs_(std::move(mmio)), bti_(std::move(bti)) {
-  inspect_root_ = inspector_.GetRoot().CreateChild("aml-canvas");
+AmlCanvas::ClientConnection::ClientConnection(
+    AmlCanvas* canvas, ClientId client_id, async_dispatcher_t* dispatcher,
+    fidl::ServerEnd<fuchsia_hardware_amlogiccanvas::Device> server_end)
+    : canvas_(*canvas),
+      client_id_(client_id),
+      binding_(dispatcher, std::move(server_end), this,
+               [canvas, client_id](fidl::UnbindInfo) { canvas->OnClientClosed(client_id); }) {}
+
+// static
+zx::result<std::unique_ptr<AmlCanvas>> AmlCanvas::Create(fdf::MmioBuffer mmio, zx::bti bti,
+                                                         inspect::Inspector inspector) {
+  const uint32_t page_size = zx_system_get_page_size();
+  zx::vmo placeholder_vmo;
+  zx_status_t status =
+      zx::vmo::create_contiguous(bti, page_size, /*alignment_log2=*/0, &placeholder_vmo);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "Failed to allocate placeholder canvas VMO: %s", zx_status_get_string(status));
+    return zx::error(status);
+  }
+  status = placeholder_vmo.op_range(ZX_VMO_OP_CACHE_CLEAN, 0, page_size, nullptr, 0);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "Failed to clean placeholder canvas VMO cache: %s", zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  fzl::PinnedVmo placeholder_pinned_vmo;
+  status = placeholder_pinned_vmo.Pin(placeholder_vmo, bti,
+                                      ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE | ZX_BTI_CONTIGUOUS);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "Failed to pin placeholder canvas VMO: %s", zx_status_get_string(status));
+    return zx::error(status);
+  }
+  if (placeholder_pinned_vmo.region_count() != 1) {
+    zxlogf(ERROR, "Expected 1 contiguous region for placeholder canvas VMO, got %u",
+           placeholder_pinned_vmo.region_count());
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+  const zx_paddr_t placeholder_paddr = placeholder_pinned_vmo.region(0).phys_addr;
+  if (!IsAligned(placeholder_paddr, zx_paddr_t{32}) ||
+      placeholder_paddr > std::numeric_limits<uint32_t>::max()) {
+    zxlogf(ERROR,
+           "Placeholder canvas physical address 0x%" PRIx64 " is unaligned or exceeds 32-bit range",
+           placeholder_paddr);
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  fbl::AllocChecker alloc_checker;
+  auto canvas = fbl::make_unique_checked<AmlCanvas>(
+      &alloc_checker, std::move(mmio), std::move(bti), std::move(inspector),
+      std::move(placeholder_vmo), std::move(placeholder_pinned_vmo));
+  if (!alloc_checker.check()) {
+    zxlogf(ERROR, "Failed to allocate AmlCanvas");
+    return zx::error(ZX_ERR_NO_MEMORY);
+  }
+  return zx::ok(std::move(canvas));
 }
 
-AmlCanvas::~AmlCanvas() {
+AmlCanvas::AmlCanvas(fdf::MmioBuffer mmio, zx::bti bti, inspect::Inspector inspector,
+                     zx::vmo placeholder_vmo, fzl::PinnedVmo placeholder_pinned_vmo)
+    : inspector_(std::move(inspector)),
+      dmc_regs_(std::move(mmio)),
+      bti_(std::move(bti)),
+      placeholder_vmo_(std::move(placeholder_vmo)),
+      placeholder_pinned_vmo_(std::move(placeholder_pinned_vmo)) {
+  inspect_root_ = inspector_.GetRoot().CreateChild("aml-canvas");
+
+  // Clear all hardware DMC LUT entries on initialization except the bootloader
+  // splash slot (0x40), which is preserved until the display driver takes over
+  // and frees it via `Free(kBootloaderSplashCanvasIndex)`.
   fbl::AutoLock lock(&lock_);
   for (uint32_t index = 0; index < kNumCanvasEntries; index++) {
-    entries_[index] = CanvasEntry();
+    if (index == kBootloaderSplashCanvasIndex) {
+      continue;
+    }
+    ClearLutEntry(index);
   }
 }
 
-void AmlCanvas::Config(ConfigRequestView request, ConfigCompleter::Sync& completer) {
+AmlCanvas::~AmlCanvas() {
+  clients_.clear();
+
+  fbl::AutoLock lock(&lock_);
+  for (uint32_t index = 0; index < kNumCanvasEntries; index++) {
+    if (entries_[index].pmt.is_valid()) {
+      ClearLutEntry(index);
+      entries_[index] = CanvasEntry();
+    }
+  }
+}
+
+void AmlCanvas::ClearLutEntry(uint32_t index) {
+  ZX_DEBUG_ASSERT(index < kNumCanvasEntries);
+  ZX_DEBUG_ASSERT(placeholder_pinned_vmo_.region_count() == 1);
+  const zx_paddr_t placeholder_paddr = placeholder_pinned_vmo_.region(0).phys_addr;
+  ZX_DEBUG_ASSERT(IsAligned(placeholder_paddr, zx_paddr_t{32}));
+
+  auto data_low = CanvasLutDataLow::Get().FromValue(0);
+  data_low.SetDmcCavWidth(kPlaceholderCanvasWidthBytes >> 3u);
+  data_low.set_dmc_cav_addr(static_cast<unsigned int>(placeholder_paddr >> 3u));
+  data_low.WriteTo(&dmc_regs_);
+
+  auto data_high = CanvasLutDataHigh::Get().FromValue(0);
+  data_high.SetDmcCavWidth(kPlaceholderCanvasWidthBytes >> 3u);
+  data_high.set_dmc_cav_height(kPlaceholderCanvasHeightRows);
+  data_high.set_dmc_cav_blkmode(
+      static_cast<uint32_t>(fuchsia_hardware_amlogiccanvas::CanvasBlockMode::kLinear));
+  data_high.set_dmc_cav_xwrap(1);
+  data_high.set_dmc_cav_ywrap(1);
+  data_high.set_dmc_cav_endianness(0);
+  data_high.WriteTo(&dmc_regs_);
+
+  auto lut_addr = CanvasLutAddr::Get().FromValue(0);
+  lut_addr.set_dmc_cav_addr_index(index);
+  lut_addr.set_dmc_cav_addr_wr(1);
+  lut_addr.WriteTo(&dmc_regs_);
+
+  // Perform a MMIO read posted to the DMC's configuration bus. When it
+  // completes, the writes above were certainly flushed.
+  CanvasLutDataHigh::Get().ReadFrom(&dmc_regs_);
+}
+
+void AmlCanvas::ConfigForClient(ClientId client_id, DeviceServer::ConfigRequestView request,
+                                DeviceServer::ConfigCompleter::Sync& completer) {
   fuchsia_hardware_amlogiccanvas::wire::CanvasInfo* info = &(request->info);
   zx::vmo vmo = std::move(request->vmo);
   uint64_t offset = request->offset;
@@ -65,20 +182,17 @@ void AmlCanvas::Config(ConfigRequestView request, ConfigCompleter::Sync& complet
   // the hardware is programmed with the original dimensions, allowing the DMA
   // engine to read or write physical memory beyond the pinned region.
   uint32_t image_size_bytes;
-  if (!safemath::CheckMul(info->stride_bytes, info->height)
-           .AssignIfValid(&image_size_bytes)) {
-    zxlogf(ERROR, "Canvas size overflow: %u * %u bytes",
-           info->stride_bytes, info->height);
+  if (!safemath::CheckMul(info->stride_bytes, info->height).AssignIfValid(&image_size_bytes)) {
+    zxlogf(ERROR, "Canvas size overflow: %u * %u bytes", info->stride_bytes, info->height);
     completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;
   }
 
   uint32_t buffer_size_bytes;
-  if (!safemath::CheckAdd(image_size_bytes,
-                static_cast<uint32_t>(offset % page_size))
+  if (!safemath::CheckAdd(image_size_bytes, static_cast<uint32_t>(offset % page_size))
            .AssignIfValid(&buffer_size_bytes)) {
-    zxlogf(ERROR, "Canvas size overflow adding offset: %u + %lu",
-           image_size_bytes, offset % page_size);
+    zxlogf(ERROR, "Canvas size overflow adding offset: %u + %lu", image_size_bytes,
+           offset % page_size);
     completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;
   }
@@ -104,6 +218,9 @@ void AmlCanvas::Config(ConfigRequestView request, ConfigCompleter::Sync& complet
   // find an unused canvas index
   fbl::AutoLock al(&lock_);
   for (index = 0; index < kNumCanvasEntries; index++) {
+    if (bootloader_splash_reserved_ && index == kBootloaderSplashCanvasIndex) {
+      continue;
+    }
     if (!entries_[index].pmt.is_valid()) {
       break;
     }
@@ -146,6 +263,7 @@ void AmlCanvas::Config(ConfigRequestView request, ConfigCompleter::Sync& complet
   entry.node.RecordUint("width", width);
   entry.node.RecordUint("height", height);
   entry.node.RecordUint("pin_flags", pin_flags);
+  entry.client_id = client_id;
 
   entries_[index] = std::move(entry);
 
@@ -180,23 +298,72 @@ void AmlCanvas::Config(ConfigRequestView request, ConfigCompleter::Sync& complet
   completer.ReplySuccess(static_cast<uint8_t>(index));
 }
 
-void AmlCanvas::Free(FreeRequestView request, FreeCompleter::Sync& completer) {
+void AmlCanvas::FreeForClient(ClientId client_id, DeviceServer::FreeRequestView request,
+                              DeviceServer::FreeCompleter::Sync& completer) {
   fbl::AutoLock al(&lock_);
-  auto& entry = entries_[request->canvas_idx];
+  const uint8_t index = request->canvas_idx;
+
+  if (index == kBootloaderSplashCanvasIndex && bootloader_splash_reserved_) {
+    ClearLutEntry(kBootloaderSplashCanvasIndex);
+    bootloader_splash_reserved_ = false;
+    completer.ReplySuccess();
+    return;
+  }
+
+  CanvasEntry& entry = entries_[index];
 
   if (!entry.pmt.is_valid()) {
-    zxlogf(ERROR, "Refusing to free invalid canvas index: %d", int{request->canvas_idx});
+    zxlogf(ERROR, "Refusing to free invalid canvas index: %u", index);
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
     return;
   }
 
+  if (entry.client_id != client_id) {
+    zxlogf(ERROR, "Client %" PRIu64 " attempted to free canvas index %u owned by client %" PRIu64,
+           client_id.value(), index, entry.client_id.value());
+    completer.ReplyError(ZX_ERR_ACCESS_DENIED);
+    return;
+  }
+
+  // Clear and flush the hardware LUT entry before unpinning the PMT so DMA
+  // engines cannot access physical pages after they are returned to the kernel.
+  ClearLutEntry(index);
   entry = CanvasEntry();
   completer.ReplySuccess();
 }
 
+void AmlCanvas::BindClient(fidl::ServerEnd<fuchsia_hardware_amlogiccanvas::Device> server_end) {
+  ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->async_dispatcher() == dispatcher_);
+  const ClientId client_id = next_client_id_++;
+  fbl::AllocChecker alloc_checker;
+  auto connection = fbl::make_unique_checked<ClientConnection>(&alloc_checker, this, client_id,
+                                                               dispatcher_, std::move(server_end));
+  if (!alloc_checker.check()) {
+    zxlogf(ERROR, "Failed to allocate ClientConnection");
+    return;
+  }
+  clients_.emplace(client_id, std::move(connection));
+}
+
+void AmlCanvas::OnClientClosed(ClientId client_id) {
+  ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->async_dispatcher() == dispatcher_);
+  {
+    fbl::AutoLock lock(&lock_);
+    for (uint32_t index = 0; index < kNumCanvasEntries; index++) {
+      if (entries_[index].pmt.is_valid() && entries_[index].client_id == client_id) {
+        ClearLutEntry(index);
+        entries_[index] = CanvasEntry();
+      }
+    }
+  }
+  clients_.erase(client_id);
+}
+
 zx_status_t AmlCanvas::ServeOutgoing(std::shared_ptr<fdf::OutgoingDirectory>& outgoing) {
   fuchsia_hardware_amlogiccanvas::Service::InstanceHandler handler({
-      .device = bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure),
+      .device = [this](fidl::ServerEnd<fuchsia_hardware_amlogiccanvas::Device> server_end) {
+        BindClient(std::move(server_end));
+      },
   });
   auto result = outgoing->AddService<fuchsia_hardware_amlogiccanvas::Service>(std::move(handler));
   if (result.is_error()) {

@@ -847,6 +847,10 @@ mod tests {
             unreachable!();
         }
 
+        fn unpublish_device(&mut self, _device_source: &str) {
+            unreachable!();
+        }
+
         fn registered_devices(&self) -> &Arc<RegisteredDevices> {
             &self.registered_devices
         }

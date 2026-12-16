@@ -174,7 +174,7 @@ func doTest(ctx context.Context) error {
 	}
 
 	ch := make(chan *sl4f.Configuration, 1)
-	if err := util.RunWithTimeout(ctx, c.paveTimeout, func() error {
+	if err := util.RunWithTimeout(ctx, c.paveTimeout, func(ctx context.Context) error {
 		currentBootSlot, err := initializeDevice(
 			ctx,
 			deviceClient,
@@ -218,7 +218,7 @@ func testOTAs(
 		logger.Infof(ctx, "OTA Attempt Cycle %d. Time out in %s", i, c.cycleTimeout)
 		startTime := time.Now()
 
-		if err := util.RunWithTimeout(ctx, c.cycleTimeout, func() error {
+		if err := util.RunWithTimeout(ctx, c.cycleTimeout, func(ctx context.Context) error {
 			for i := 1; i < len(otas); i++ {
 				srcOta := otas[i-1]
 				dstOta := otas[i]

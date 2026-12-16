@@ -197,6 +197,9 @@ fn test_sigterm_terminates_untrapped_child_and_writes_partial_summary() {
     );
 
     let summary = read_summary(&summary_path);
+    assert_eq!(summary.setup_succeeded, Some(true));
+    assert_eq!(summary.teardown_succeeded, None);
+    assert_eq!(summary.exit_code, None);
     assert_eq!(summary.cases.len(), 2, "unexpected parsed cases: {summary:?}");
     assert_eq!(summary.cases[0].display_name, "DefaultSuite.Pass");
     assert_eq!(summary.cases[0].status, TestStatus::Pass);
@@ -305,6 +308,9 @@ fn test_sigterm_forwarded_while_waiting_after_stdout_closed() {
     );
 
     let summary = read_summary(&summary_path);
+    assert_eq!(summary.setup_succeeded, Some(true));
+    assert_eq!(summary.teardown_succeeded, None);
+    assert_eq!(summary.exit_code, Some(1));
     assert_eq!(summary.cases.len(), 2, "unexpected parsed cases: {summary:?}");
     assert_eq!(summary.cases[0].display_name, "ClosedStdoutSuite.Pass");
     assert_eq!(summary.cases[0].status, TestStatus::Pass);
@@ -328,6 +334,9 @@ fn test_normal_execution_preserves_exit_code_and_writes_summary() {
     let pass_output = pass_child.wait_with_output().expect("wait for passing parser");
     assert!(pass_output.status.success());
     let pass_summary = read_summary(&pass_summary_path);
+    assert_eq!(pass_summary.setup_succeeded, Some(true));
+    assert_eq!(pass_summary.teardown_succeeded, Some(true));
+    assert_eq!(pass_summary.exit_code, Some(0));
     assert_eq!(pass_summary.cases.len(), 1);
     assert_eq!(pass_summary.cases[0].status, TestStatus::Pass);
 
@@ -343,6 +352,37 @@ fn test_normal_execution_preserves_exit_code_and_writes_summary() {
     let fail_output = fail_child.wait_with_output().expect("wait for failing parser");
     assert_eq!(fail_output.status.code(), Some(40));
     let fail_summary = read_summary(&fail_summary_path);
+    assert_eq!(fail_summary.setup_succeeded, Some(true));
+    assert_eq!(fail_summary.teardown_succeeded, Some(false));
+    assert_eq!(fail_summary.exit_code, Some(40));
     assert_eq!(fail_summary.cases.len(), 1);
     assert_eq!(fail_summary.cases[0].status, TestStatus::Fail);
+}
+
+#[test]
+fn test_spawn_failure_writes_setup_failed_summary() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let summary_path = summary_path_in(&temp_dir);
+    let missing_binary = temp_dir.path().join("nonexistent-test-binary");
+
+    let output = Command::new(PARSER_BINARY_PATH)
+        .env(TEST_OUTPUT_SUMMARY_PATH_ENV_KEY, &summary_path)
+        .arg(&missing_binary)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn gtest_test_parser");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit when child fails to spawn; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let summary = read_summary(&summary_path);
+    assert_eq!(summary.setup_succeeded, Some(false));
+    assert_eq!(summary.teardown_succeeded, None);
+    assert_eq!(summary.exit_code, None);
+    assert!(summary.cases.is_empty(), "expected no cases, got: {:?}", summary.cases);
 }

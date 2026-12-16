@@ -9,5 +9,5 @@
   "pkg/fidl_base/include/lib/fidl/internal_callable_traits.h": "a18e97bafa2f7e388422a7e721d6421d",
   "pkg/fidl_base/include/lib/fidl/txn_header.h": "93ee43628aa6d571620a3615ed5b109a",
   "pkg/fidl_base/include/lib/fidl/visitor.h": "21ca63c5182f0ec9a59228bb3fcf0fdf",
-  "pkg/fidl_base/include/lib/fidl/walker.h": "65e3c2244646d8559441c84aeffd93a2"
+  "pkg/fidl_base/include/lib/fidl/walker.h": "6dd8dc86950ecdcb24aa639943831bd5"
 }

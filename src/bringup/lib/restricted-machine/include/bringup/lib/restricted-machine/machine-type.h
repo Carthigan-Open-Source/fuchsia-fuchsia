@@ -22,33 +22,28 @@ class MachineType {
   enum Types : uint32_t {
     kNone,
     k386,
-    kArm,
     kX86_64,
     kAarch64,
     kRiscv,
     kRiscv64,
 
     // The architecture of the compilation target.
-    kNative =
-        []() {
+    kNative = [] {
 #ifdef __aarch64__
-          return kAarch64;
-#elif defined(__arm__)
-          return kArm;
+      return kAarch64;
 #elif defined(__i386__)
-          return k386;
+      return k386;
 #elif defined(__x86_64__)
-          return kX86_64;
+      return kX86_64;
 #elif defined(__riscv)
-          if constexpr (sizeof(uintptr_t) == sizeof(uint64_t)) {
-            return kRiscv64;
-          } else if constexpr (sizeof(uintptr_t) == sizeof(uint32_t)) {
-            return kRiscv;
-          }
+      if constexpr (sizeof(uintptr_t) == sizeof(uint64_t)) {
+        return kRiscv64;
+      } else if constexpr (sizeof(uintptr_t) == sizeof(uint32_t)) {
+        return kRiscv;
+      }
 #endif
-          return kNone;
-        }()
-
+      return kNone;
+    }(),
   };
   constexpr MachineType() : t(kNone) {}
   constexpr MachineType(Types t) : t(t) {}
@@ -63,8 +58,6 @@ class MachineType {
         return "none";
       case k386:
         return "x86";
-      case kArm:
-        return "arm";
       case kX86_64:
         return "x64";
       case kAarch64:
@@ -83,8 +76,6 @@ class MachineType {
         return elfldltl::ElfMachine::kNone;
       case k386:
         return elfldltl::ElfMachine::k386;
-      case kArm:
-        return elfldltl::ElfMachine::kArm;
       case kX86_64:
         return elfldltl::ElfMachine::kX86_64;
       case kAarch64:
@@ -104,16 +95,9 @@ class MachineType {
 //
 // kNative will always map to the appropriate primary architecture. If a
 // sub-architecture is supported, it will be included as well.
-#if defined(__ARM_ACLE)
-constexpr static std::array<MachineType, 2> kSupportedMachines{
-    MachineType::kNative,
-    MachineType::kArm,
-};
-#else
 constexpr static std::array<MachineType, 1> kSupportedMachines{
     MachineType::kNative,
 };
-#endif
 
 }  // namespace restricted_machine
 

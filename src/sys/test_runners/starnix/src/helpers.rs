@@ -13,12 +13,15 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_process as fprocess;
 use fidl_fuchsia_test::{self as ftest};
 use fidl_fuchsia_virtualization::{BlockFormat, BlockMode, BlockSpec};
+use fidl_fuchsia_virtualization_guest_interaction::EnvironmentVariable;
 use frunner::ComponentNamespaceEntry;
 use ftest::CaseListenerProxy;
 use fuchsia_fs::{directory, file};
 use fuchsia_runtime as fruntime;
 use fuchsiaperf::FuchsiaPerfBenchmarkResult;
 use futures::StreamExt;
+#[cfg(test)]
+use futures::TryStreamExt as _;
 use gtest_runner_lib::parser::read_file;
 use log::debug;
 use namespace::Namespace;
@@ -476,6 +479,27 @@ pub fn get_guest_syscall_test_output_path(guest_output_filename: &str) -> PathBu
     Path::new(GUEST_TEST_ROOT).join(guest_output_filename)
 }
 
+/// Parses `program.environ` from `test_start_info` into guest `EnvironmentVariable` entries.
+pub fn guest_syscall_test_env_vars(
+    test_start_info: &frunner::ComponentStartInfo,
+) -> Result<Vec<EnvironmentVariable>, Error> {
+    let Some(program) = test_start_info.program.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = runner::get_environ(program)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            entry.split_once('=').map(|(key, value)| EnvironmentVariable {
+                key: key.to_string(),
+                value: value.to_string(),
+            })
+        })
+        .collect())
+}
+
 /// Prepares `debian_guest` to execute a syscall test binary by ensuring test dependencies are
 /// mounted, and the test binary has been pushed to the guest.
 pub async fn prepare_guest_syscall_test(
@@ -667,6 +691,45 @@ impl Drop for TestPackageDir {
 }
 
 #[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub struct RunListenerResults {
+    pub cases: Vec<(Option<String>, Option<ftest::Status>)>,
+    pub on_finished: bool,
+}
+
+/// Drains the run listener stream until closure and returns each started case's
+/// `(invocation.name, finished_status)` alongside whether `OnFinished` was observed.
+#[cfg(test)]
+pub async fn listen_to_test_results(
+    mut run_listener_stream: ftest::RunListenerRequestStream,
+) -> RunListenerResults {
+    let mut cases = Vec::new();
+    let mut on_finished = false;
+    while let Some(request) = run_listener_stream.try_next().await.expect("run_listener stream") {
+        match request {
+            ftest::RunListenerRequest::OnTestCaseStarted { invocation, listener, .. } => {
+                assert!(!on_finished, "OnTestCaseStarted received after OnFinished");
+                let status = match listener
+                    .into_stream()
+                    .try_next()
+                    .await
+                    .expect("Failed to get case listener stream request")
+                {
+                    Some(ftest::CaseListenerRequest::Finished { result, .. }) => result.status,
+                    None => None,
+                };
+                cases.push((invocation.name, status));
+            }
+            ftest::RunListenerRequest::OnFinished { .. } => {
+                assert!(!on_finished, "RunListener::OnFinished sent more than once");
+                on_finished = true;
+            }
+        }
+    }
+    RunListenerResults { cases, on_finished }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::debian_guest::test_helpers::MockDebianGuest;
@@ -805,5 +868,46 @@ mod tests {
         assert_eq!(mock.put_file_count(), 5);
 
         mock.finish().await;
+    }
+
+    #[test]
+    fn test_guest_syscall_test_env_vars() {
+        let empty = frunner::ComponentStartInfo::default();
+        assert_eq!(guest_syscall_test_env_vars(&empty).expect("empty start info"), vec![]);
+
+        let start_info_with_env = |values: Vec<&str>| frunner::ComponentStartInfo {
+            program: Some(fdata::Dictionary {
+                entries: Some(vec![fdata::DictionaryEntry {
+                    key: "environ".to_string(),
+                    value: Some(Box::new(fdata::DictionaryValue::StrVec(
+                        values.into_iter().map(String::from).collect(),
+                    ))),
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            guest_syscall_test_env_vars(&start_info_with_env(vec![])).expect("empty"),
+            vec![]
+        );
+        assert_eq!(
+            guest_syscall_test_env_vars(&start_info_with_env(vec![
+                "TEST_REQUIRE_PRIVILEGES=1",
+                "EMPTY=",
+                "WITH_EQ=a=b",
+            ]))
+            .expect("valid environ"),
+            vec![
+                EnvironmentVariable {
+                    key: "TEST_REQUIRE_PRIVILEGES".to_string(),
+                    value: "1".to_string(),
+                },
+                EnvironmentVariable { key: "EMPTY".to_string(), value: String::new() },
+                EnvironmentVariable { key: "WITH_EQ".to_string(), value: "a=b".to_string() },
+            ]
+        );
+        assert!(guest_syscall_test_env_vars(&start_info_with_env(vec!["MISSING_EQUALS"])).is_err());
     }
 }

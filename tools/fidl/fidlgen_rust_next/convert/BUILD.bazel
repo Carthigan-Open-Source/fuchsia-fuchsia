@@ -49,18 +49,14 @@ fidlgen_rust_next_convert_golden_tests(
 filegroup(
     name = "goldens",
     testonly = True,
-    srcs = select({
-        "@platforms//os:fuchsia": [
-            "%s_rust_next_convert" % info["target"]
-            for info in fidl_testdata_info
-            if "fidlgen_rust_next" not in info["device_build_denylist"]
-        ],
-        "//conditions:default": [
-            "%s_rust_next_convert" % info["target"]
-            for info in fidl_testdata_info
-            if "fidlgen_rust_next" not in info["host_build_denylist"]
-        ],
-    }),
+    srcs = [
+        "%s_rust_next_convert" % info["target"]
+        for info in fidl_testdata_info
+        if "fidlgen_rust_next" not in info["device_build_denylist"]
+    ],
+    # `*_rust_next_convert` bindings depend on classic `*_rust` FIDL bindings,
+    # which are only supported on Fuchsia.
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//build/bazel/rules/tests:__pkg__",
         "//tools/fidl:__subpackages__",

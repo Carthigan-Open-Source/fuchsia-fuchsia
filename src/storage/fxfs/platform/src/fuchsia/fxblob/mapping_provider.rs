@@ -15,9 +15,7 @@ use futures::future::join_all;
 use futures::lock::Mutex as AsyncMutex;
 use fxfs::errors::FxfsError;
 use log::{error, warn};
-use mapping::{
-    Extents, MAPPING_VMO_SIZE, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand,
-};
+use mapping::{MAPPING_VMO_SIZE, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use vmo_fifo::{Alignment, AsyncSender};
@@ -157,18 +155,18 @@ impl BlobMappingSession {
         if info.uncompressed_size == 0 {
             return Ok((0, None));
         }
-        let data_extents = Extents::try_new(&info.data, 0)?;
-        let merkle_extents = Extents::try_new(&info.merkle, 0)?;
-        let extent_count = data_extents.len() as u32;
-        let metadata_count = merkle_extents.len() as u32;
+        let extent_count = info.data.len() as u32;
+        let metadata_count = info.merkle.len() as u32;
         let allocation_size = (extent_count + metadata_count) as usize * std::mem::size_of::<u64>();
 
         let mut payload = sender.reserve_payload(allocation_size).await?;
         let offset_in_vmo = payload.offset();
 
-        for (mut chunk, val_res) in payload.data().chunks_mut(std::mem::size_of::<u64>()).zip(
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&merkle_extents)),
-        ) {
+        for (mut chunk, val_res) in payload
+            .data()
+            .chunks_mut(std::mem::size_of::<u64>())
+            .zip(info.data.encode().chain(info.merkle.encode()))
+        {
             chunk.copy_from_slice(&val_res.to_le_bytes());
         }
 
@@ -377,6 +375,7 @@ mod tests {
     use fxfs::object_store::{
         AttributeId, ExtentValue, HandleOptions, ObjectKey, ObjectStore, ObjectValue,
     };
+    use mapping::Extents;
     use std::pin::pin;
     use vmo_fifo::Receiver;
 
@@ -428,8 +427,8 @@ mod tests {
             let cmd1_raw = receiver.peek().expect("peek failed");
             let cmd1 = MappingCommand::try_from(*cmd1_raw).expect("try_from failed");
 
-            let data_extents_container = Extents::try_new(&data_extents, 0).unwrap();
-            let merkle_extents_container = Extents::try_new(&merkle_extents, 0).unwrap();
+            let data_extents_container = data_extents.build();
+            let merkle_extents_container = merkle_extents.build();
 
             let (cmd1_offset, cmd1_extent_count, cmd1_metadata_count) = match cmd1 {
                 MappingCommand::Mappings {
@@ -864,8 +863,7 @@ mod tests {
                 .get_mapping_info(hash)
                 .await
                 .expect("get_mapping_info 3 failed");
-            let extents = Extents::try_new(&info.data, 0).expect("Extents::try_new failed");
-            Extents::encode_extents(&extents).next().expect("missing encoded extent")
+            info.data.encode().next().expect("missing encoded extent")
         };
 
         let drain_fut = fasync::unblock(move || {
@@ -1486,12 +1484,18 @@ mod tests {
         let original_info =
             node.get_mapping_info(hash).await.expect("Failed to retrieve mapping info");
         assert_eq!(original_info.data.len(), 1);
-        let start_dev = original_info.data[0].device_offset().unwrap();
+        let start_dev = original_info
+            .data
+            .iter()
+            .next()
+            .expect("expected data extent")
+            .device_offset()
+            .expect("expected non-sparse device offset");
         drop(node);
 
         // Replace the blob's single 8 KiB data extent in the in-memory LSM tree with a single
-        // extent larger than MAX_REGULAR_EXTENT_BLOCKS (0x3fff_ffff blocks) so Extents::try_new
-        // splits it into 2 encoded entries.
+        // extent larger than MAX_REGULAR_EXTENT_BLOCKS (0x3fff_ffff blocks) so
+        // `ExtentsBuilder::push` splits it into 2 encoded entries.
         let large_len = (0x3fff_ffffu64 + 5) * mapping::BLOCK_SIZE;
         let key = ObjectKey::extent(object_id, AttributeId::DATA, 0..large_len);
         let lower_bound = key.key_for_merge_into();
@@ -1542,11 +1546,11 @@ mod tests {
             let buffer = cmd1_raw.payload_slice(cmd1_offset, total_extents * 8).to_vec();
 
             let expected_data_extents =
-                Extents::try_new([mapping::Extent::new(0..large_len, Some(start_dev))], 0).unwrap();
-            let expected_merkle_extents = Extents::try_new(&merkle_extents, 0).unwrap();
+                Extents::try_new([mapping::Extent::new(0..large_len, Some(start_dev))], 0)
+                    .expect("Extents::try_new failed");
             let mut expected_payload = Vec::new();
-            for val in Extents::encode_extents(&expected_data_extents)
-                .chain(Extents::encode_extents(&expected_merkle_extents))
+            for val in
+                Extents::encode_extents(&expected_data_extents).chain(merkle_extents.encode())
             {
                 expected_payload.extend_from_slice(&val.to_le_bytes());
             }

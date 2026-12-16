@@ -17,7 +17,10 @@ fx_cc_library(
     # without `public = [...]` because `//src/firmware/gigaboot/cpp:lib`
     # includes `xefi.h` without depending on `:shared`.
     # @bazel2gn:skip
-    hdrs = ["//src/firmware/gigaboot/include:shared/xefi.h"],
+    hdrs = [
+        "//src/firmware/gigaboot/include:shared/log.h",
+        "//src/firmware/gigaboot/include:shared/xefi.h",
+    ],
     # TODO(https://fxbug.dev/570694755): bazel2gn maps copts to GN
     # configs += [...]; cflags is emitted via raw_attribute above.
     # @bazel2gn:skip

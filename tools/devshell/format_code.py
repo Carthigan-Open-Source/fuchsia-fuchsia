@@ -33,7 +33,11 @@ def _parse_args(
     parser.add_argument(
         "--emit",
         action="store_true",
-        help="Emit formatted output to stdout instead of modifying files.",
+        help=(
+            "Emit formatted output for a single file to stdout instead of"
+            " modifying files (reads the file from disk when stdin is a TTY;"
+            " otherwise reads stdin)."
+        ),
     )
     parser.add_argument(
         "--all",

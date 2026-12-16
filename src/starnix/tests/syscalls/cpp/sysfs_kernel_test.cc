@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -16,6 +17,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -471,6 +473,11 @@ class TracefsTest : public ::testing::Test {
     }
   }
 
+  static constexpr struct timespec kBackdatedTimes[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 3000, .tv_nsec = 0},
+  };
+
  private:
   test_helper::ScopedTempDir temp_dir_;
   test_helper::ScopedMount mount_;
@@ -638,4 +645,189 @@ TEST_F(TracefsTest, TracingOnTogglePreservesUnreadEvents) {
   ASSERT_EQ(found_markers.size(), 2u);
   EXPECT_TRUE(found_markers[0]) << "event written before pause should survive tracing_on 0 -> 1";
   EXPECT_TRUE(found_markers[1]) << "event written after resume should also be present";
+}
+
+TEST_F(TracefsTest, AttributeUpdatesAdvanceCtime) {
+  // Attribute updates (`chmod`, `chown`, and `utimensat` on regular files) advance `st_ctim`.
+  for (const std::string_view relative_path : {"trace_marker", "events"}) {
+    SCOPED_TRACE(std::string(relative_path));
+    std::string full_path = Path(relative_path);
+
+    struct stat orig{};
+    ASSERT_THAT(stat(full_path.c_str(), &orig), SyscallSucceeds());
+    const bool is_dir = S_ISDIR(orig.st_mode);
+    constexpr mode_t kModeMask = 07777;
+    const mode_t orig_mode = orig.st_mode & kModeMask;
+    const struct timespec orig_times[2] = {orig.st_atim, orig.st_mtim};
+    auto restore = fit::defer([full_path, orig, orig_mode, orig_times, is_dir] {
+      EXPECT_THAT(chown(full_path.c_str(), orig.st_uid, orig.st_gid), SyscallSucceeds());
+      EXPECT_THAT(chmod(full_path.c_str(), orig_mode), SyscallSucceeds());
+      if (!is_dir) {
+        EXPECT_THAT(utimensat(AT_FDCWD, full_path.c_str(), orig_times, 0), SyscallSucceeds());
+      }
+    });
+
+    struct stat prev = orig;
+    auto expect_ctime_advances = [&](auto&& op) {
+      ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
+      struct timespec before_op{};
+      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &before_op), SyscallSucceeds());
+      ASSERT_THAT(op(), SyscallSucceeds());
+      struct stat after{};
+      ASSERT_THAT(stat(full_path.c_str(), &after), SyscallSucceeds());
+      EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+      EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(before_op.tv_sec, before_op.tv_nsec));
+      prev = after;
+    };
+
+    const mode_t new_mode = orig_mode ^ static_cast<mode_t>(S_IROTH);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_ctime_advances([&] { return chmod(full_path.c_str(), new_mode); }));
+
+    const uid_t new_uid = orig.st_uid == 1000 ? 1001 : 1000;
+    const gid_t new_gid = orig.st_gid == 1000 ? 1001 : 1000;
+    ASSERT_NO_FATAL_FAILURE(
+        expect_ctime_advances([&] { return chown(full_path.c_str(), new_uid, new_gid); }));
+
+    if (!is_dir) {
+      ASSERT_NO_FATAL_FAILURE(expect_ctime_advances(
+          [&] { return utimensat(AT_FDCWD, full_path.c_str(), kBackdatedTimes, 0); }));
+      EXPECT_EQ(prev.st_atim.tv_sec, kBackdatedTimes[0].tv_sec);
+      EXPECT_EQ(prev.st_mtim.tv_sec, kBackdatedTimes[1].tv_sec);
+    }
+  }
+}
+
+TEST_F(TracefsTest, WritesDoNotUpdateTimestamps) {
+  // Writes on writable tracefs files (`trace_marker`, `tracing_on`) do not advance `st_mtim` or
+  // `st_ctim`.
+  auto restore_tracing_on = test_helper::ScopedSysctl::Create(Path("tracing_on"), "1\n");
+  ASSERT_THAT(restore_tracing_on, SyscallResultIsOk());
+
+  struct WriteCase {
+    std::string_view relative_path;
+    std::string_view payload;
+  };
+  constexpr WriteCase kCases[] = {
+      {.relative_path = "trace_marker", .payload = "tracefs_timestamp_marker\n"},
+      {.relative_path = "tracing_on", .payload = "0\n"},
+  };
+
+  for (const WriteCase& test_case : kCases) {
+    SCOPED_TRACE(std::string(test_case.relative_path));
+    std::string full_path = Path(test_case.relative_path);
+
+    struct stat before{};
+    ASSERT_THAT(stat(full_path.c_str(), &before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_mtim));
+
+    fbl::unique_fd fd(open(full_path.c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(write(fd.get(), test_case.payload.data(), test_case.payload.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(test_case.payload.size())));
+
+    struct stat after{};
+    ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+    EXPECT_EQ(std::tie(after.st_mtim.tv_sec, after.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+    EXPECT_EQ(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+  }
+}
+
+TEST_F(TracefsTest, OpenTruncUpdatesTimestamps) {
+  // `open(..., O_WRONLY | O_TRUNC)` advances `st_mtim` and `st_ctim` on tracefs files even when
+  // their size is already 0.
+  for (const std::string_view relative_path : {"trace_marker", "tracing_on"}) {
+    SCOPED_TRACE(std::string(relative_path));
+    std::string full_path = Path(relative_path);
+
+    struct stat before{};
+    ASSERT_THAT(stat(full_path.c_str(), &before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_mtim));
+
+    fbl::unique_fd fd(open(full_path.c_str(), O_WRONLY | O_TRUNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    struct stat after{};
+    ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+    EXPECT_GT(std::tie(after.st_mtim.tv_sec, after.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+  }
+}
+
+TEST_F(TracefsTest, ZeroSizeTruncateDoesNotUpdateTimestamps) {
+  // On Linux, `truncate(path, 0)` on already-0-byte tracefs files leaves `st_mtim` and `st_ctim`
+  // unchanged because the size does not change.
+  for (const std::string_view relative_path : {"trace_marker", "tracing_on"}) {
+    SCOPED_TRACE(std::string(relative_path));
+    std::string full_path = Path(relative_path);
+
+    struct stat before{};
+    ASSERT_THAT(stat(full_path.c_str(), &before), SyscallSucceeds());
+    ASSERT_EQ(before.st_size, 0);
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_mtim));
+
+    ASSERT_THAT(truncate(full_path.c_str(), 0), SyscallSucceeds());
+    struct stat after{};
+    ASSERT_THAT(stat(full_path.c_str(), &after), SyscallSucceeds());
+    EXPECT_EQ(std::tie(after.st_mtim.tv_sec, after.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+    EXPECT_EQ(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+  }
+}
+
+TEST_F(TracefsTest, DisabledTraceMarkerWriteReturnsEbadf) {
+  // On Linux, writing to `trace_marker` while `tracing_on` is `0` fails with `EBADF` without
+  // advancing `st_mtim` or `st_ctim`.
+  auto restore_tracing_on = test_helper::ScopedSysctl::Create(Path("tracing_on"), "0\n");
+  ASSERT_THAT(restore_tracing_on, SyscallResultIsOk());
+
+  std::string full_path = Path("trace_marker");
+  struct stat before{};
+  ASSERT_THAT(stat(full_path.c_str(), &before), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_mtim));
+
+  fbl::unique_fd fd(open(full_path.c_str(), O_WRONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  constexpr std::string_view kPayload = "tracefs_timestamp_marker\n";
+  ASSERT_THAT(write(fd.get(), kPayload.data(), kPayload.size()), SyscallFailsWithErrno(EBADF));
+
+  struct stat after{};
+  ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(std::tie(after.st_mtim.tv_sec, after.st_mtim.tv_nsec),
+            std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+  EXPECT_EQ(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+}
+
+TEST_F(TracefsTest, DirectoryUtimensatUpdatesCtime) {
+  std::string events_path = Path("events");
+  struct stat orig{};
+  ASSERT_THAT(stat(events_path.c_str(), &orig), SyscallSucceeds());
+  const struct timespec orig_times[2] = {orig.st_atim, orig.st_mtim};
+
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(orig.st_ctim));
+  struct timespec before_op{};
+  ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &before_op), SyscallSucceeds());
+  ASSERT_THAT(utimensat(AT_FDCWD, events_path.c_str(), kBackdatedTimes, 0), SyscallSucceeds());
+  auto restore = fit::defer([events_path, orig_times] {
+    EXPECT_THAT(utimensat(AT_FDCWD, events_path.c_str(), orig_times, 0), SyscallSucceeds());
+  });
+  struct stat after{};
+  ASSERT_THAT(stat(events_path.c_str(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_atim.tv_sec, kBackdatedTimes[0].tv_sec);
+  EXPECT_EQ(after.st_mtim.tv_sec, kBackdatedTimes[1].tv_sec);
+  EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(orig.st_ctim.tv_sec, orig.st_ctim.tv_nsec));
+  EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(before_op.tv_sec, before_op.tv_nsec));
 }

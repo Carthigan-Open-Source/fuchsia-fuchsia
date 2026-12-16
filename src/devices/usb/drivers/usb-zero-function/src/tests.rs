@@ -800,6 +800,7 @@ async fn test_standard_endpoint_halt() {
         TEST_INTERFACE_NUM, // interface_num
         TestMode::SourceSink,
     );
+    dev.is_configured = true;
 
     // EP0 (Control Endpoint) stall management is handled by hardware / driver stack
     // and cannot be stalled via this vendor request. Return INVALID_ARGS for EP0.

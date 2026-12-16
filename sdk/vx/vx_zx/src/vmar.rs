@@ -17,7 +17,7 @@ use vx_sys::{
     ZX_VM_OFFSET_IS_UPPER_LIMIT, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ,
     ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED, ZX_VM_PERM_WRITE, ZX_VM_REQUIRE_NON_RESIZABLE,
     ZX_VM_SPECIFIC, ZX_VM_SPECIFIC_OVERWRITE, ZxHandle, ZxVaddr, ZxVmOption, zx_vm_align,
-    zx_vmar_allocate, zx_vmar_destroy, zx_vmar_map, zx_vmar_unmap,
+    zx_vmar_allocate, zx_vmar_destroy, zx_vmar_map, zx_vmar_protect, zx_vmar_unmap,
 };
 
 use crate::bitflags::impl_bitflags;
@@ -283,6 +283,21 @@ impl Vmar {
         // SAFETY: `self` is a valid VMAR handle and the caller guarantees `[addr, addr + len)`
         // contains no live references, active code, or active stack frames.
         let st = unsafe { zx_vmar_unmap(self.raw_handle(), addr as ZxVaddr, len) };
+        Status::ok(st)
+    }
+
+    /// Alter page access protections for `[addr, addr + len)` inside this VMAR
+    /// via `zx_vmar_protect`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no live references or executing code rely on
+    /// permissions being revoked from `[addr, addr + len)`.
+    #[inline(always)]
+    pub unsafe fn protect(&self, addr: usize, len: usize, flags: VmarFlags) -> Result<(), Status> {
+        // SAFETY: `self` is a valid VMAR handle and the caller guarantees reducing
+        // permissions on `[addr, addr + len)` does not violate live references.
+        let st = unsafe { zx_vmar_protect(self.raw_handle(), flags.bits(), addr as ZxVaddr, len) };
         Status::ok(st)
     }
 

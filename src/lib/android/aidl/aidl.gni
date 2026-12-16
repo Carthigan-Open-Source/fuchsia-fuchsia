@@ -16,6 +16,12 @@ import("//build/rust/rustc_library.gni")
 #   bases (base or bases is required)
 #     Base paths for the library
 #
+#   include_bases (optional)
+#     Additional AIDL import search paths (-I) that do not contain this
+#     library's own sources. Unlike base/bases, no .hash file is required when
+#     version is set and no outputs are generated from them. Propagated to
+#     dependent AIDL targets.
+#
 #   outputs (required)
 #     Outputs of the generator
 #
@@ -117,13 +123,19 @@ template("_aidl_gen") {
     }
   }
 
-  # This is the base directory for android/os/PersistableBundle.aidl.
-  persistable_bundle_dir =
-      "//third_party/android/platform/frameworks/native/aidl/binder"
-  action_args += [
-    "--base",
-    rebase_path(persistable_bundle_dir, root_build_dir),
+  include_bases = [
+    # This is the base directory for android/os/PersistableBundle.aidl.
+    "//third_party/android/platform/frameworks/native/aidl/binder",
   ]
+  if (defined(invoker.include_bases)) {
+    include_bases += invoker.include_bases
+  }
+  foreach(base, include_bases) {
+    action_args += [
+      "--include-base",
+      rebase_path(base, root_build_dir),
+    ]
+  }
 
   action_deps = [ aidl_gen_target ]
   if (defined(invoker.deps)) {
@@ -181,6 +193,12 @@ template("_aidl_gen") {
 #     Base paths for the library.
 #     The last path component usually ends in a number, representing the
 #     version of the AIDL library.
+#
+#   include_bases (optional)
+#     Additional AIDL import search paths (-I) that do not contain this
+#     library's own sources. No .hash file is required when version is set,
+#     and no outputs are generated from them. Propagated to dependent AIDL
+#     targets.
 #
 #   parcelables (optional)
 #     List of the sources of the parcelables defined by the library.
@@ -251,6 +269,7 @@ template("aidl_ndk") {
                            [
                              "base",
                              "bases",
+                             "include_bases",
                              "parcelables",
                              "interfaces",
                              "deps",
@@ -298,6 +317,12 @@ template("aidl_ndk") {
 #     Base paths for the library.
 #     The last path component usually ends in a number, representing the
 #     version of the AIDL library.
+#
+#   include_bases (optional)
+#     Additional AIDL import search paths (-I) that do not contain this
+#     library's own sources. No .hash file is required when version is set,
+#     and no outputs are generated from them. Propagated to dependent AIDL
+#     targets.
 #
 #   parcelables (optional)
 #     List of the sources of the parcelables defined by the library
@@ -373,6 +398,7 @@ template("aidl_cpp") {
                            [
                              "base",
                              "bases",
+                             "include_bases",
                              "parcelables",
                              "interfaces",
                              "deps",
@@ -426,6 +452,12 @@ template("aidl_cpp") {
 #     The last path component usually ends in a number, representing the
 #     version of the AIDL library.
 #
+#   include_bases (optional)
+#     Additional AIDL import search paths (-I) that do not contain this
+#     library's own sources. No .hash file is required when version is set,
+#     and no outputs are generated from them. Propagated to dependent AIDL
+#     targets.
+#
 #   parcelables (optional)
 #     List of the sources of the parcelables defined by the library.
 #     Their directory relative to the base path should correspond to the
@@ -438,6 +470,11 @@ template("aidl_cpp") {
 #
 #   deps (optional)
 #     AIDL dependencies
+#
+#   extra_rust_deps (optional)
+#     Non-AIDL Rust crate dependencies added to the generated rustc_library
+#     (e.g., crates implementing custom rust_type parcelables). Not propagated
+#     to dependent AIDL targets.
 #
 #   stability (optional)
 #     The stability requirement of this interface.
@@ -520,6 +557,7 @@ template("aidl_rust") {
                            [
                              "base",
                              "bases",
+                             "include_bases",
                              "parcelables",
                              "interfaces",
                              "deps",
@@ -564,6 +602,9 @@ template("aidl_rust") {
     if (defined(invoker.deps)) {
       deps += invoker.deps
     }
+    if (defined(invoker.extra_rust_deps)) {
+      deps += invoker.extra_rust_deps
+    }
     source_root = root_rust_file
     configs += [ "//src/lib/android:android_aidl_rust_config" ]
     disable_clippy = true
@@ -584,6 +625,12 @@ template("aidl_rust") {
 #     The last path component usually ends in a number, representing the
 #     version of the AIDL library.
 #
+#   include_bases (optional)
+#     Additional AIDL import search paths (-I) that do not contain this
+#     library's own sources. No .hash file is required when version is set,
+#     and no outputs are generated from them. Propagated to dependent AIDL
+#     targets.
+#
 #   parcelables (optional)
 #     List of the sources of the parcelables defined by the library.
 #     Their directory relative to the base path should correspond to the
@@ -596,6 +643,11 @@ template("aidl_rust") {
 #
 #   deps (optional)
 #     AIDL dependencies
+#
+#   extra_rust_deps (optional)
+#     Non-AIDL Rust crate dependencies added to the generated rustc_library
+#     (e.g., crates implementing custom rust_type parcelables). Not propagated
+#     to dependent AIDL targets. Only relevant for the "rust" backend.
 #
 #   backends (optional)
 #     List of backends to generate bindings for. If not present, all backends are generated.
@@ -632,6 +684,7 @@ template("aidl") {
                              [
                                "backends",
                                "deps",
+                               "extra_rust_deps",
                                "rust_crate_name",
                              ])
       deps = []
@@ -643,8 +696,12 @@ template("aidl") {
         }
       }
 
-      if (backend == "rust" && defined(invoker.rust_crate_name)) {
-        rust_crate_name = invoker.rust_crate_name
+      if (backend == "rust") {
+        forward_variables_from(invoker,
+                               [
+                                 "extra_rust_deps",
+                                 "rust_crate_name",
+                               ])
       }
     }
   }

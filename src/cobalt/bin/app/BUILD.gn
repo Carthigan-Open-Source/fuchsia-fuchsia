@@ -5,6 +5,7 @@
 import("//build/assembly/config_data_for_assembly.gni")
 import("//build/components.gni")
 import("//build/testing/cc_test_executable.gni")
+import("//sdk/lib/c/experimental.gni")
 import("//third_party/cobalt/metrics_registry.gni")
 
 declare_args() {
@@ -131,6 +132,9 @@ executable("app") {
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/trace-provider",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }
 
 fuchsia_component("component-v2") {
@@ -199,6 +203,9 @@ fuchsia_package("cobalt") {
   if (cobalt_environment != false) {
     deps += [ ":cobalt_environment" ]
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 metrics_registry("testapp_metrics_registry") {
@@ -248,4 +255,7 @@ cc_test_executable("cobalt_app_unittests") {
     "//third_party/googletest:gmock",
     "//zircon/system/ulib/fbl",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }

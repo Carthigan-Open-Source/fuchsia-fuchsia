@@ -39,5 +39,6 @@ fidl("echo") {
     "//sdk/lib/driver/async-helpers/cpp:*",
     "//src/lib/fuchsia-component-test/tests/*",
     "//src/sys/*",
+    "//tools/fidl/fidlgen_curry/*",
   ]
 }

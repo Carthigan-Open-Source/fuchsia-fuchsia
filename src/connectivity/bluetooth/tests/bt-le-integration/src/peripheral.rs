@@ -4,12 +4,14 @@
 use anyhow::{Error, format_err};
 use bt_test_harness::emulator;
 use bt_test_harness::low_energy_peripheral::PeripheralHarness;
-use fidl::endpoints::{Proxy, ServerEnd, create_endpoints};
+use fidl::client::QueryResponseFut;
+use fidl::endpoints::{Proxy, create_endpoints, create_request_stream};
 use fidl_fuchsia_bluetooth::{ConnectionRole, Uuid};
 use fidl_fuchsia_bluetooth_le::{
-    AdvertisingData as LEAdvertisingData, AdvertisingHandleMarker, AdvertisingModeHint,
-    AdvertisingParameters, ConnectionOptions,
-    PeripheralStartAdvertisingResult as AdvertisingResult,
+    AdvertisedPeripheralMarker, AdvertisedPeripheralOnConnectedResponder,
+    AdvertisedPeripheralRequest, AdvertisedPeripheralRequestStream,
+    AdvertisingData as LEAdvertisingData, AdvertisingModeHint, AdvertisingParameters,
+    ConnectionOptions, ConnectionProxy, PeripheralAdvertiseResult as AdvertiseResult,
 };
 use fidl_fuchsia_hardware_bluetooth::{
     AdvertisingData, ConnectionState, EmulatorProxy, LegacyAdvertisingType, PeerParameters,
@@ -17,24 +19,10 @@ use fidl_fuchsia_hardware_bluetooth::{
 };
 use fuchsia_async::{self as fasync, DurationExt, TimeoutExt};
 use fuchsia_bluetooth::constants::INTEGRATION_TIMEOUT;
-use fuchsia_bluetooth::expectation::asynchronous::{
-    ExpectableExt, ExpectableState, ExpectableStateExt,
-};
+use fuchsia_bluetooth::expectation::asynchronous::{ExpectableExt, ExpectableStateExt};
 use fuchsia_bluetooth::types::Address;
-use futures::TryFutureExt;
+use futures::{FutureExt, StreamExt, TryFutureExt};
 use std::ops::Deref;
-
-mod expectation {
-    use bt_test_harness::low_energy_peripheral::PeripheralState;
-    use fuchsia_bluetooth::expectation::Predicate;
-
-    pub fn peripheral_received_connection() -> Predicate<PeripheralState> {
-        Predicate::predicate(
-            move |state: &PeripheralState| -> bool { !state.connections.is_empty() },
-            "le.Peripheral notified a connection",
-        )
-    }
-}
 
 fn empty_advertising_data() -> LEAdvertisingData {
     LEAdvertisingData {
@@ -49,18 +37,50 @@ fn empty_advertising_data() -> LEAdvertisingData {
     }
 }
 
-async fn start_advertising(
+/// Requests to advertise with `params`. Advertising lasts until the returned stream is dropped, at
+/// which point the returned future resolves.
+fn advertise(
     harness: &PeripheralHarness,
     params: AdvertisingParameters,
-    handle: ServerEnd<AdvertisingHandleMarker>,
-) -> Result<AdvertisingResult, Error> {
-    let fut = harness
-        .aux()
-        .peripheral
-        .start_advertising(&params, handle)
-        .map_err(|e| e.into())
-        .on_timeout(INTEGRATION_TIMEOUT.after_now(), move || Err(format_err!("timed out")));
-    fut.await.map_err(|e| e.context("Could not start advertising").into())
+) -> (AdvertisedPeripheralRequestStream, QueryResponseFut<AdvertiseResult>) {
+    let (client, stream) = create_request_stream::<AdvertisedPeripheralMarker>();
+    let fut = harness.aux().peripheral.advertise(&params, client);
+    (stream, fut)
+}
+
+async fn advertise_result(fut: QueryResponseFut<AdvertiseResult>) -> AdvertiseResult {
+    fut.map_err(Error::from)
+        .on_timeout(INTEGRATION_TIMEOUT.after_now(), move || Err(format_err!("timed out")))
+        .await
+        .expect("Advertise did not complete")
+}
+
+/// Closes `advertised_peripheral` and waits for the controller to stop advertising.
+async fn stop_advertising(
+    harness: &PeripheralHarness,
+    advertised_peripheral: AdvertisedPeripheralRequestStream,
+    mut fut: QueryResponseFut<AdvertiseResult>,
+) {
+    assert!((&mut fut).now_or_never().is_none());
+    drop(advertised_peripheral);
+    advertise_result(fut).await.expect("advertising failed");
+    let _ = harness
+        .when_satisfied(emulator::expectation::advertising_is_enabled(false), INTEGRATION_TIMEOUT)
+        .await
+        .unwrap();
+}
+
+async fn expect_connection(
+    advertised_peripheral: &mut AdvertisedPeripheralRequestStream,
+) -> (ConnectionProxy, AdvertisedPeripheralOnConnectedResponder) {
+    let request = advertised_peripheral
+        .next()
+        .on_timeout(INTEGRATION_TIMEOUT.after_now(), || panic!("timed out waiting for connection"))
+        .await
+        .expect("AdvertisedPeripheral stream closed unexpectedly")
+        .unwrap();
+    let AdvertisedPeripheralRequest::OnConnected { connection, responder, .. } = request;
+    (connection.into_proxy(), responder)
 }
 
 fn default_parameters() -> AdvertisingParameters {
@@ -94,9 +114,7 @@ async fn add_fake_peer(proxy: &EmulatorProxy, address: &Address) -> Result<PeerP
 
 #[test_harness::run_singlethreaded_test]
 async fn test_enable_advertising(harness: PeripheralHarness) {
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, default_parameters(), handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, default_parameters());
 
     let _ = harness
         .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
@@ -106,30 +124,24 @@ async fn test_enable_advertising(harness: PeripheralHarness) {
 
 #[test_harness::run_singlethreaded_test]
 async fn test_enable_and_disable_advertising(harness: PeripheralHarness) {
-    let (handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, default_parameters(), handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (adv, adv_fut) = advertise(&harness, default_parameters());
     let _ = harness
         .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
         .await
         .unwrap();
 
-    // Closing the advertising handle should stop advertising.
-    drop(handle);
-    let _ = harness
-        .when_satisfied(emulator::expectation::advertising_is_enabled(false), INTEGRATION_TIMEOUT)
-        .await
-        .unwrap();
+    // Closing AdvertisedPeripheral should stop advertising.
+    stop_advertising(&harness, adv, adv_fut).await;
 }
 
 #[test_harness::run_singlethreaded_test]
-async fn test_advertising_handle_closed_while_pending(harness: PeripheralHarness) {
-    let (handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
+async fn test_advertised_peripheral_closed_while_pending(harness: PeripheralHarness) {
+    let (client, server) = create_endpoints::<AdvertisedPeripheralMarker>();
 
-    // Drop the handle before getting a response to abort the procedure.
-    drop(handle);
-    let result = start_advertising(&harness, default_parameters(), handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    // Close AdvertisedPeripheral before advertising starts to abort the procedure.
+    drop(server);
+    let fut = harness.aux().peripheral.advertise(&default_parameters(), client);
+    advertise_result(fut).await.expect("advertising failed");
 
     // Advertising should become disabled after getting enabled once.
     let _ = harness
@@ -144,9 +156,7 @@ async fn test_advertising_handle_closed_while_pending(harness: PeripheralHarness
 
 #[test_harness::run_singlethreaded_test]
 async fn test_update_advertising(harness: PeripheralHarness) {
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, default_parameters(), handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (adv, adv_fut) = advertise(&harness, default_parameters());
     let _ = harness
         .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
         .await
@@ -158,27 +168,18 @@ async fn test_update_advertising(harness: PeripheralHarness) {
         )
         .await
         .unwrap();
-    harness.write_state().reset();
 
-    // Call `start_advertising` again with new parameters.
+    // Stop advertising and advertise again with new parameters.
+    stop_advertising(&harness, adv, adv_fut).await;
     let mut params = default_parameters();
     params.connection_options = Some(ConnectionOptions::default());
-    let (_handle2, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
 
-    // Advertising should stop and start with the new parameters.
+    // Advertising should start with the new parameters.
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_was_enabled(false)
-                .and(emulator::expectation::advertising_is_enabled(true)),
-            INTEGRATION_TIMEOUT,
-        )
-        .await
-        .unwrap();
-    let _ = harness
-        .when_satisfied(
-            emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvInd),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvInd)),
             INTEGRATION_TIMEOUT,
         )
         .await
@@ -188,13 +189,13 @@ async fn test_update_advertising(harness: PeripheralHarness) {
 #[test_harness::run_singlethreaded_test]
 async fn test_advertising_type_adv_nonconn_ind(harness: PeripheralHarness) {
     // Non-connectable
-    let params = AdvertisingParameters { connection_options: None, ..default_parameters() };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let params = default_parameters();
+    let (_adv, _adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvNonconnInd),
+            emulator::expectation::advertising_is_enabled(true).and(
+                emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvNonconnInd),
+            ),
             INTEGRATION_TIMEOUT,
         )
         .await
@@ -208,12 +209,11 @@ async fn test_advertising_type_adv_ind_connectable(harness: PeripheralHarness) {
         connection_options: Some(ConnectionOptions::default()),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvInd),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvInd)),
             INTEGRATION_TIMEOUT,
         )
         .await
@@ -224,19 +224,17 @@ async fn test_advertising_type_adv_ind_connectable(harness: PeripheralHarness) {
 async fn test_advertising_type_adv_scan_ind(harness: PeripheralHarness) {
     // Scannable
     let params = AdvertisingParameters {
-        connection_options: None,
         scan_response: Some(LEAdvertisingData {
             name: Some("hello".to_string()),
             ..empty_advertising_data()
         }),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvScanInd),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvScanInd)),
             INTEGRATION_TIMEOUT,
         )
         .await
@@ -254,12 +252,11 @@ async fn test_advertising_type_adv_ind_connectable_scannable(harness: Peripheral
         }),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvInd),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_type_is(LegacyAdvertisingType::AdvInd)),
             INTEGRATION_TIMEOUT,
         )
         .await
@@ -274,13 +271,16 @@ async fn test_advertising_modes(harness: PeripheralHarness) {
         mode_hint: Some(AdvertisingModeHint::VeryFast),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (adv, adv_fut) = advertise(&harness, params);
     let _ = harness
-        .when_satisfied(emulator::expectation::advertising_max_interval_is(60), INTEGRATION_TIMEOUT)
+        .when_satisfied(
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_max_interval_is(60)),
+            INTEGRATION_TIMEOUT,
+        )
         .await
         .unwrap();
+    stop_advertising(&harness, adv, adv_fut).await;
 
     // Very fast advertising interval (<= 60 ms) falls back to "fast" parameters for non-connectable
     // advertising.
@@ -288,44 +288,43 @@ async fn test_advertising_modes(harness: PeripheralHarness) {
         mode_hint: Some(AdvertisingModeHint::VeryFast),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (adv, adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_max_interval_is(150),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_max_interval_is(150)),
             INTEGRATION_TIMEOUT,
         )
         .await
         .unwrap();
+    stop_advertising(&harness, adv, adv_fut).await;
 
     // Fast advertising interval (<= 150 ms)
     let params = AdvertisingParameters {
         mode_hint: Some(AdvertisingModeHint::Fast),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (adv, adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_max_interval_is(150),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_max_interval_is(150)),
             INTEGRATION_TIMEOUT,
         )
         .await
         .unwrap();
+    stop_advertising(&harness, adv, adv_fut).await;
 
     // Slow advertising interval (<= 1.2 s)
     let params = AdvertisingParameters {
         mode_hint: Some(AdvertisingModeHint::Slow),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(
-            emulator::expectation::advertising_max_interval_is(1200),
+            emulator::expectation::advertising_is_enabled(true)
+                .and(emulator::expectation::advertising_max_interval_is(1200)),
             INTEGRATION_TIMEOUT,
         )
         .await
@@ -342,9 +341,7 @@ async fn test_advertising_data(harness: PeripheralHarness) {
         }),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
 
     let data: AdvertisingData = AdvertisingData {
         data: Some(vec![
@@ -393,9 +390,7 @@ async fn test_scan_response(harness: PeripheralHarness) {
         }),
         ..default_parameters()
     };
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (_adv, _adv_fut) = advertise(&harness, params);
 
     let data: AdvertisingData = AdvertisingData {
         data: Some(vec![
@@ -434,34 +429,34 @@ async fn test_receive_connection(harness: PeripheralHarness) {
     let emulator = harness.aux().as_ref().clone();
     let address = default_address();
     let peer = add_fake_peer(&emulator, &address).await.unwrap();
-    let (handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     let mut params = default_parameters();
     params.connection_options = Some(ConnectionOptions::default());
 
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (mut adv, adv_fut) = advertise(&harness, params);
     let _ = harness
         .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
         .await
         .unwrap();
 
     peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
-    let _ = harness
-        .when_satisfied(expectation::peripheral_received_connection(), INTEGRATION_TIMEOUT)
-        .await
-        .unwrap();
+    let (_conn, responder) = expect_connection(&mut adv).await;
 
-    // Receiving a connection is expected to stop advertising. Verify that the emulator no longer
-    // advertises.
+    // Advertising is paused until the connection is acknowledged. Verify that the emulator no
+    // longer advertises.
     let _ = harness
         .when_satisfied(emulator::expectation::advertising_is_enabled(false), INTEGRATION_TIMEOUT)
         .await
         .unwrap();
 
-    // Similarly our AdvertisingHandle should be closed by the system.
-    let handle = handle.into_proxy();
-    let _ = handle.on_closed().await.unwrap();
+    // Acknowledging the connection should resume advertising.
+    responder.send().unwrap();
+    let _ = harness
+        .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
+        .await
+        .unwrap();
+
+    stop_advertising(&harness, adv, adv_fut).await;
 }
 
 #[test_harness::run_singlethreaded_test]
@@ -469,11 +464,9 @@ async fn test_connection_dropped_when_not_connectable(harness: PeripheralHarness
     let emulator = harness.aux().as_ref().clone();
     let address = default_address();
     let peer = add_fake_peer(&emulator, &address).await.unwrap();
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     // `default_parameters()` are configured as non-connectable.
-    let result = start_advertising(&harness, default_parameters(), handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (mut adv, _adv_fut) = advertise(&harness, default_parameters());
     let _ = harness
         .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
         .await
@@ -502,8 +495,8 @@ async fn test_connection_dropped_when_not_connectable(harness: PeripheralHarness
         .await
         .unwrap();
 
-    // Make sure that we haven't received any connection events over the Peripheral protocol.
-    assert!(harness.read().connections.is_empty());
+    // Make sure that we haven't received any OnConnected requests.
+    assert!(adv.next().now_or_never().is_none());
 }
 
 #[test_harness::run_singlethreaded_test]
@@ -511,13 +504,15 @@ async fn test_drop_connection(harness: PeripheralHarness) {
     let emulator = harness.aux().as_ref().clone();
     let address = default_address();
     let peer = add_fake_peer(&emulator, &address).await.unwrap();
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     let mut params = default_parameters();
     params.connection_options = Some(ConnectionOptions::default());
 
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (mut adv, _adv_fut) = advertise(&harness, params);
+    let _ = harness
+        .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
+        .await
+        .unwrap();
 
     peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
     fasync::Task::spawn(
@@ -526,13 +521,8 @@ async fn test_drop_connection(harness: PeripheralHarness) {
     )
     .detach();
 
-    let _ = harness
-        .when_satisfied(expectation::peripheral_received_connection(), INTEGRATION_TIMEOUT)
-        .await
-        .unwrap();
-
-    assert!(harness.read().connections.len() == 1);
-    let (_, conn) = harness.write_state().connections.remove(0);
+    let (conn, responder) = expect_connection(&mut adv).await;
+    responder.send().unwrap();
 
     // Explicitly drop the connection handle. This should tell the emulator to disconnect the peer.
     drop(conn);
@@ -554,13 +544,15 @@ async fn test_connection_handle_closes_on_disconnect(harness: PeripheralHarness)
     let emulator = harness.aux().as_ref().clone();
     let address = default_address();
     let peer = add_fake_peer(&emulator, &address).await.unwrap();
-    let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     let mut params = default_parameters();
     params.connection_options = Some(ConnectionOptions::default());
 
-    let result = start_advertising(&harness, params, handle_remote).await.unwrap();
-    result.expect("failed to start advertising");
+    let (mut adv, _adv_fut) = advertise(&harness, params);
+    let _ = harness
+        .when_satisfied(emulator::expectation::advertising_is_enabled(true), INTEGRATION_TIMEOUT)
+        .await
+        .unwrap();
 
     peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
     fasync::Task::spawn(
@@ -569,13 +561,8 @@ async fn test_connection_handle_closes_on_disconnect(harness: PeripheralHarness)
     )
     .detach();
 
-    let _ = harness
-        .when_satisfied(expectation::peripheral_received_connection(), INTEGRATION_TIMEOUT)
-        .await
-        .unwrap();
-
-    assert!(harness.read().connections.len() == 1);
-    let (_, conn) = harness.write_state().connections.remove(0);
+    let (conn, responder) = expect_connection(&mut adv).await;
+    responder.send().unwrap();
 
     // Tell the controller to disconnect the link. The harness should get notified of this.
     peer.emulate_disconnection_complete().unwrap();

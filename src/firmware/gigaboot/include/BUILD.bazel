@@ -8,6 +8,7 @@ exports_files(
     [
         "arpa/inet.h",
         "shared/bootbyte.h",
+        "shared/log.h",
         "shared/xefi.h",
     ],
     visibility = ["//src/firmware/gigaboot/lib:__pkg__"],

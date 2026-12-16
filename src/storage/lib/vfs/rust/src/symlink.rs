@@ -49,8 +49,9 @@ impl<T: Symlink> Connection<T> {
         protocols: impl ProtocolsExt,
         object_request: ObjectRequestRef<'_>,
     ) -> Result<(), Status> {
+        let symlink = OpenNode::new(symlink);
         let options = protocols.to_symlink_options()?;
-        let connection = Self { scope: scope.clone(), symlink: OpenNode::new(symlink), options };
+        let connection = Self { scope: scope.clone(), symlink, options };
         if let Ok(requests) = object_request.take().into_request_stream(&connection).await {
             scope.spawn(RequestListener::new(requests, connection));
         }
@@ -442,6 +443,7 @@ mod tests {
     use futures::StreamExt;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use zx_status::Status;
 
     fn test_scope() -> ExecutionScope {
@@ -457,11 +459,12 @@ mod tests {
 
     struct TestSymlink {
         xattrs: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        close_count: AtomicUsize,
     }
 
     impl TestSymlink {
         fn new() -> Self {
-            TestSymlink { xattrs: Mutex::new(HashMap::new()) }
+            TestSymlink { xattrs: Mutex::new(HashMap::new()), close_count: AtomicUsize::new(0) }
         }
     }
 
@@ -510,6 +513,9 @@ mod tests {
             let mut map = self.xattrs.lock();
             map.remove(&name);
             Ok(())
+        }
+        fn close(self: Arc<Self>) {
+            self.close_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -748,5 +754,33 @@ mod tests {
 
         assert_matches!(error, fidl::Error::ClientChannelClosed { epitaph, .. }
             if epitaph == Status::NOT_DIR);
+    }
+
+    #[fuchsia::test]
+    async fn test_close_called_on_invalid_flags() {
+        let scope = test_scope();
+        let symlink = Arc::new(TestSymlink::new());
+
+        for (flags, expected_status) in [
+            (fio::Flags::PROTOCOL_SYMLINK, Status::INVALID_ARGS),
+            (fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE, Status::WRONG_TYPE),
+        ] {
+            let (client_end, server_end) = scope.domain().create_proxy::<fio::SymlinkMarker>();
+            let flags = flags | fio::Flags::FLAG_SEND_REPRESENTATION;
+            flags.to_object_request(server_end).create_connection_sync::<Connection<_>, _>(
+                scope.clone(),
+                symlink.clone(),
+                flags,
+            );
+            assert_matches!(
+                client_end.take_event_stream().next().await.expect("no event"),
+                Err(fidl::Error::ClientChannelClosed { epitaph, .. })
+                    if epitaph == expected_status,
+                "{flags:?}"
+            );
+        }
+
+        scope.wait().await;
+        assert_eq!(symlink.close_count.load(Ordering::Relaxed), 2);
     }
 }

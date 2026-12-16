@@ -373,11 +373,15 @@ type PresentArgs = resource table {
 alias FuturePresentationInfos = vector<fuchsia.scenic.scheduling.PresentationInfo>:8;
 
 /// Fields that a client needs in order to produce its next frame, returned in
-/// [`OnNextFrameBegin`]. Each field is guaranteed to be  set and contain valid information.
+/// [`OnNextFrameBegin`]. Unless otherwise noted below, each field is guaranteed to be set and
+/// contain valid information.
 type OnNextFrameBeginValues = table {
     /// The number of *additional* [`Present`] calls allowed to the client so that they
     /// can call [`Present`] further times. This is a delta in the present
     /// credit budget, not the absolute number of present credits.
+    ///
+    /// Omitted when the session skips present credits
+    /// ([`TrustedFlatlandConfig.skips_present_credits`]).
     1: additional_present_credits uint32;
     /// Information about future presentation and latch times that a client may aim for
     /// precise scheduling behavior.

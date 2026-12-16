@@ -43,7 +43,6 @@ rustc_binary(
     build_flags = ["//build/config/rust:bootfs"],
     crate_name = "process_resolver",
     edition = "2024",
-    tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_rust",
@@ -93,6 +92,7 @@ rustc_test(
     name = "process_resolver_bin_test",
     build_flags = ["//build/config/rust:bootfs"],
     crate = ":bin",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 

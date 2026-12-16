@@ -21,41 +21,41 @@ rustc_binary(
     ],
 )
 
-_GOLDEN_TEST_DEFS = [
-    {
-        "fxt": "//src/performance/trace2json/test_data:simple_trace.fxt",
-        "golden": "simple_trace.golden.txt",
-        "name": "simple_trace",
-    },
-    {
-        "fxt": "//src/performance/trace2json/test_data:example_benchmark.fxt",
-        "golden": "example_benchmark.golden.txt",
-        "name": "example_benchmark",
-    },
-    {
-        "fxt": "data/perfetto_golden.fxt",
-        "golden": "perfetto_golden.golden.txt",
-        "name": "perfetto_golden",
-    },
-]
+genrule(
+    name = "convert_simple_trace_to_txt",
+    testonly = True,
+    srcs = ["//src/performance/trace2json/test_data:simple_trace.fxt"],
+    outs = ["simple_trace.txt"],
+    cmd = "$(execpath :fxt_pretty_printer) --input $(execpath //src/performance/trace2json/test_data:simple_trace.fxt) --output $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":fxt_pretty_printer"],
+)
 
-[
-    genrule(
-        name = "convert_%s_to_txt" % t["name"],
-        testonly = True,
-        srcs = [t["fxt"]],
-        outs = ["%s.txt" % t["name"]],
-        cmd = "$(location :fxt_pretty_printer) --input $(location %s) --output $@" % t["fxt"],
-        target_compatible_with = HOST_OS_CONSTRAINTS,
-        tools = [":fxt_pretty_printer"],
-    )
-    for t in _GOLDEN_TEST_DEFS
-]
+genrule(
+    name = "convert_example_benchmark_to_txt",
+    testonly = True,
+    srcs = ["//src/performance/trace2json/test_data:example_benchmark.fxt"],
+    outs = ["example_benchmark.txt"],
+    cmd = "$(execpath :fxt_pretty_printer) --input $(execpath //src/performance/trace2json/test_data:example_benchmark.fxt) --output $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":fxt_pretty_printer"],
+)
+
+genrule(
+    name = "convert_perfetto_golden_to_txt",
+    testonly = True,
+    srcs = ["data/perfetto_golden.fxt"],
+    outs = ["perfetto_golden.txt"],
+    cmd = "$(execpath :fxt_pretty_printer) --input $(execpath data/perfetto_golden.fxt) --output $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":fxt_pretty_printer"],
+)
 
 golden_test(
     name = "goldens",
     goldens = {
-        t["golden"]: ":convert_%s_to_txt" % t["name"]
-        for t in _GOLDEN_TEST_DEFS
+        "simple_trace.golden.txt": ":convert_simple_trace_to_txt",
+        "example_benchmark.golden.txt": ":convert_example_benchmark_to_txt",
+        "perfetto_golden.golden.txt": ":convert_perfetto_golden_to_txt",
     },
 )

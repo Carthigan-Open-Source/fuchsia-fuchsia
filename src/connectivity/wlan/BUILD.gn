@@ -15,7 +15,6 @@ group("wlan") {
 group("drivers") {
   deps = [
     "drivers/third_party/broadcom/brcmfmac:fuchsia_driver",
-    "drivers/wlan-virtio-hwsim",
     "drivers/wlanif:wlanif_driver",
     "drivers/wlansoftmac:wlansoftmac_driver",
     "testing/wlantap-driver:wlantap_driver",
@@ -37,7 +36,6 @@ group("tests") {
     "drivers/testing/lib/sim-fake-ap/test:wlan-sim-fake-ap-test",
     "drivers/third_party/broadcom/brcmfmac:brcmfmac_tests",
     "drivers/third_party/intel/iwlwifi/test:iwlwifi_test_pkg",
-    "drivers/wlan-virtio-hwsim:tests",
     "drivers/wlanif:tests",
     "drivers/wlansoftmac:tests",
     "drivers/wlansoftmac/rust_driver:tests",

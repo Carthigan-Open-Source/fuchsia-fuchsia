@@ -21,7 +21,9 @@ license(
     ],
     license_text = "LICENSE",
     visibility = [
-        "//build/bazel/rules/cc:__pkg__",
+        # TODO(https://fxbug.dev/596185702): Remove once the `fx_cc_library()`
+        # macro no longer requires license visibility for its defining package.
+        "//build/bazel/rules/cc/private:__pkg__",
         ":__subpackages__",
     ],
 )

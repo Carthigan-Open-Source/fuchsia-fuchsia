@@ -93,13 +93,13 @@ tables_generator_tests_*.txt
 
 # Third party repos.
 /third_party/*
+!/third_party/AGENTS.md
 !/third_party/BUILD.gn
+!/third_party/README.md
 !/third_party/abseil-cpp
 /third_party/abseil-cpp/src
 !/third_party/acpica
 /third_party/acpica/src
-!/third_party/alacritty-migrating
-/third_party/alacritty-migrating/src
 !/third_party/android/
 /third_party/android/*
 !/third_party/android/platform/
@@ -140,8 +140,6 @@ tables_generator_tests_*.txt
 /third_party/llvm-libc/src
 !/third_party/gfxstream
 /third_party/gfxstream/src
-!/third_party/gfxstream/aemu
-/third_party/gfxstream/aemu/src
 !/third_party/golibs
 !/third_party/half
 /third_party/half/src
@@ -173,6 +171,8 @@ tables_generator_tests_*.txt
 /third_party/openssl-ecjpake/src
 !/third_party/tpm2-tss/
 /third_party/tpm2-tss/src
+!/third_party/perfetto/
+/third_party/perfetto/src
 !/third_party/pigweed
 /third_party/pigweed/src
 /third_party/pigweed/nanopb

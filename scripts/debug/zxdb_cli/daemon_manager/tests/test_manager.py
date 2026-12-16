@@ -9,6 +9,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -96,12 +97,20 @@ async def _run_unix_daemon_server(
         await server.wait_closed()
 
 
-def spawn_fake_daemon(write_fd: int) -> subprocess.Popen[bytes]:
+def _signal_ready_fifo(ready_fifo: Path) -> None:
+    fd = os.open(ready_fifo, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        os.write(fd, b"1")
+    finally:
+        os.close(fd)
+
+
+def spawn_fake_daemon(ready_fifo: Path) -> subprocess.Popen[bytes]:
     """Spawns a lightweight python fake process that simulates the daemon's startup behavior.
 
     This fake process will:
-    1. Mark the write end of the pipe (write_fd) as inheritable.
-    2. Write a single byte ("1") to the pipe to signal that it is ready.
+    1. Open the named readiness FIFO (`ready_fifo`) without following symlinks.
+    2. Write a single byte ("1") to the FIFO to signal that it is ready.
     3. Sleep indefinitely (or for a long time) simulating a running daemon.
 
     Why:
@@ -110,29 +119,27 @@ def spawn_fake_daemon(write_fd: int) -> subprocess.Popen[bytes]:
       because:
       - It verifies the actual OS-level process group signal delivery (SIGTERM/SIGKILL to the PGID).
       - It avoids host process collisions (using real, active PIDs/PGIDs instead of fake integer mocks).
-      - It accurately tests the interaction of raw file descriptors, pipes, and the asyncio event loop.
+      - It accurately tests the interaction of named FIFOs, raw file descriptors, and the asyncio event loop.
 
     Trade-offs:
       - Spawning a new Python interpreter process adds a tiny overhead of 10-20ms per test run.
       - This minor overhead is vastly outweighed by the massive gains in safety, realism, and
         prevention of fragile mock configurations.
     """
-    # We want a portable python one-liner that can be executed on any host system.
-    # The code must set write_fd as inheritable, write b"1" to it, and sleep.
     code = (
-        f"import os, time; "
-        f"os.set_inheritable({write_fd}, True); "
-        f"os.write({write_fd}, b'1'); "
-        f"time.sleep(100)"
+        "import os, sys, time; "
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK); "
+        "os.write(fd, b'1'); "
+        "os.close(fd); "
+        "time.sleep(100)"
     )
 
     # We set start_new_session=True so it gets its own PGID (critical for process group signaling).
     return subprocess.Popen(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", code, str(ready_fifo)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
-        pass_fds=[write_fd],
     )
 
 
@@ -191,14 +198,17 @@ def _make_mock_popen(
 @contextlib.contextmanager
 def _isolated_runtime_env() -> Iterator[Path]:
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
-        with mock.patch.dict(
-            os.environ,
-            {
-                "ZXDB_CLI_RUNTIME_DIR": tmp_dir,
-                "FUCHSIA_BUILD_DIR_FROM_FX": "/out/default",
-            },
-            clear=True,
+        env = os.environ.copy()
+        for key in (
+            "XDG_RUNTIME_DIR",
+            "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX",
+            "FUCHSIA_BUILD_DIR",
+            "FUCHSIA_DIR",
         ):
+            env.pop(key, None)
+        env["ZXDB_CLI_RUNTIME_DIR"] = tmp_dir
+        env["FUCHSIA_BUILD_DIR_FROM_FX"] = "/out/default"
+        with mock.patch.dict(os.environ, env, clear=True):
             yield Path(tmp_dir)
 
 
@@ -225,9 +235,9 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                 proc.wait()
         super().tearDown()
 
-    def tracking_spawn(self, write_fd: int) -> subprocess.Popen[bytes]:
+    def tracking_spawn(self, ready_fifo: Path) -> subprocess.Popen[bytes]:
         """Spawns a fake daemon process and tracks it for cleanup."""
-        proc = spawn_fake_daemon(write_fd)
+        proc = spawn_fake_daemon(ready_fifo)
         self.spawned_processes.append(proc)
         return proc
 
@@ -378,41 +388,44 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         mock_uds_path.unlink.assert_called_once_with(missing_ok=True)
 
     @patch("daemon_manager.manager.FxCmd")
-    @patch("os.set_inheritable")
     @patch("subprocess.Popen")
     def test_spawn_daemon_process(
         self,
         mock_popen: Mock,
-        mock_set_inheritable: Mock,
         mock_fx_cmd_class: Mock,
     ) -> None:
-        """Tests that _spawn_daemon_process spawns Popen process group with correct pass_fds."""
+        """Tests that _spawn_daemon_process spawns Popen process group with --ready-fifo."""
+        ready_fifo = Path("/tmp/zxdb-ready-test/ready.fifo")
         mock_fx_cmd = mock_fx_cmd_class.return_value
         mock_fx_cmd.command_line.return_value = [
             "fx",
             "zxdb-daemon",
             "--port",
             "1234",
-            "--ready-fd=5",
+            f"--ready-fifo={ready_fifo}",
         ]
 
         mock_proc = Mock()
         mock_popen.return_value = mock_proc
 
         manager = DaemonManager(port=1234)
-        proc = manager._spawn_daemon_process(5)
+        proc = manager._spawn_daemon_process(ready_fifo)
         self.assertEqual(proc, mock_proc)
 
         mock_fx_cmd.command_line.assert_called_once_with(
-            "zxdb-daemon", "--port", "1234", "--ready-fd=5"
+            "zxdb-daemon", "--port", "1234", f"--ready-fifo={ready_fifo}"
         )
-        mock_set_inheritable.assert_called_once_with(5, True)
         mock_popen.assert_called_once_with(
-            ["fx", "zxdb-daemon", "--port", "1234", "--ready-fd=5"],
+            [
+                "fx",
+                "zxdb-daemon",
+                "--port",
+                "1234",
+                f"--ready-fifo={ready_fifo}",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            pass_fds=[5],
         )
 
     async def test_wait_for_ready_signal_success(self) -> None:
@@ -466,6 +479,45 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                 os.close(r)
             except OSError:
                 pass
+
+    async def test_wait_for_ready_signal_process_exit_before_fifo_write(
+        self,
+    ) -> None:
+        """Tests _wait_for_ready_signal raises DaemonCrashError when proc exits without opening FIFO."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+            fifo_path = Path(tmp_dir) / "ready.fifo"
+            os.mkfifo(fifo_path, 0o600)
+            read_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                mock_proc = _make_mock_popen(poll_return=42)
+                manager = DaemonManager(startup_timeout=5.0)
+                with self.assertRaises(DaemonCrashError) as ctx:
+                    await asyncio.wait_for(
+                        manager._wait_for_ready_signal(read_fd, proc=mock_proc),
+                        timeout=1.0,
+                    )
+                self.assertIn("code 42", str(ctx.exception))
+            finally:
+                os.close(read_fd)
+
+    async def test_wait_for_ready_signal_drains_byte_even_if_process_exited(
+        self,
+    ) -> None:
+        """Tests _wait_for_ready_signal succeeds if ready byte was written before proc exited."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+            fifo_path = Path(tmp_dir) / "ready.fifo"
+            os.mkfifo(fifo_path, 0o600)
+            read_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                _signal_ready_fifo(fifo_path)
+                mock_proc = _make_mock_popen(poll_return=0)
+                manager = DaemonManager(startup_timeout=5.0)
+                await asyncio.wait_for(
+                    manager._wait_for_ready_signal(read_fd, proc=mock_proc),
+                    timeout=1.0,
+                )
+            finally:
+                os.close(read_fd)
 
     @patch("daemon_manager.manager.UDS_PATH")
     @patch("asyncio.open_unix_connection")
@@ -702,10 +754,10 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         sock_path = Path(temp_dir) / "daemon.sock"
         ready_written = asyncio.Event()
 
-        def spawn_with_socket(write_fd: int) -> subprocess.Popen[bytes]:
+        def spawn_with_socket(ready_fifo: Path) -> subprocess.Popen[bytes]:
             if write_ready:
                 sock_path.touch()
-                os.write(write_fd, b"1")
+                _signal_ready_fifo(ready_fifo)
                 ready_written.set()
             return mock_proc
 
@@ -768,7 +820,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         cleanup_entered, release_cleanup = self._configure_blocking_cleanup(
             mock_cleanup
         )
-        mock_proc = _make_mock_popen()
+        mock_proc = _make_mock_popen(poll_return=1)
         _sock_path, manager, _ready_written = self._make_socket_spawn_manager(
             mock_proc, write_ready=False
         )
@@ -831,8 +883,8 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         bad_sock_path = blocking_file / "daemon.sock"
         mock_proc = _make_mock_popen()
 
-        def spawn_ready(write_fd: int) -> subprocess.Popen[bytes]:
-            os.write(write_fd, b"1")
+        def spawn_ready(ready_fifo: Path) -> subprocess.Popen[bytes]:
+            _signal_ready_fifo(ready_fifo)
             return mock_proc
 
         manager = DaemonManager(
@@ -870,8 +922,8 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         ready_written = asyncio.Event()
         mock_proc = _make_mock_popen()
 
-        def spawn_ready(write_fd: int) -> subprocess.Popen[bytes]:
-            os.write(write_fd, b"1")
+        def spawn_ready(ready_fifo: Path) -> subprocess.Popen[bytes]:
+            _signal_ready_fifo(ready_fifo)
             ready_written.set()
             return mock_proc
 
@@ -1356,7 +1408,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         clock = _FakeClock(100.0)
         mock_time.monotonic.side_effect = clock.monotonic
 
-        def spawn_with_delay(_wfd: int) -> subprocess.Popen[bytes]:
+        def spawn_with_delay(_ready_fifo: Path) -> subprocess.Popen[bytes]:
             clock.advance(1.0)
             return mock_proc
 
@@ -1405,7 +1457,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         clock = _FakeClock(100.0)
         mock_time.monotonic.side_effect = clock.monotonic
 
-        def spawn_with_delay(_wfd: int) -> subprocess.Popen[bytes]:
+        def spawn_with_delay(_ready_fifo: Path) -> subprocess.Popen[bytes]:
             clock.advance(1.0)
             return mock_proc
 
@@ -1878,7 +1930,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
 
         self.addAsyncCleanup(cleanup_server)
 
-        def spawn_with_uds(write_fd: int) -> subprocess.Popen[bytes]:
+        def spawn_with_uds(ready_fifo: Path) -> subprocess.Popen[bytes]:
             nonlocal server_sock, server_task
             server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             server_sock.bind(str(sock_path))
@@ -1887,7 +1939,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             server_task = loop.create_task(
                 asyncio.start_unix_server(handle_client, sock=server_sock)
             )
-            os.write(write_fd, b"1")
+            _signal_ready_fifo(ready_fifo)
             return mock_proc
 
         manager = DaemonManager(
@@ -1982,9 +2034,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
 
         mock_fx_cmd = mock_fx_cmd_cls.return_value
         mock_fx_cmd.command_line.side_effect = fake_command_line
-        r_fd, w_fd = os.pipe()
-        self.addCleanup(os.close, r_fd)
-        self.addCleanup(os.close, w_fd)
+        ready_fifo = Path("/tmp/zxdb-ready-test/ready.fifo")
 
         with mock.patch.dict(
             os.environ,
@@ -1995,7 +2045,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             clear=True,
         ):
             DaemonManager(port=1234, session_id="s1")._spawn_daemon_process(
-                w_fd
+                ready_fifo
             )
             mock_fx_cmd.command_line.assert_called_with(
                 "zxdb-daemon",
@@ -2003,7 +2053,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                 "1234",
                 "--session-id=s1",
                 "--runtime-dir=/tmp/rt",
-                f"--ready-fd={w_fd}",
+                f"--ready-fifo={ready_fifo}",
             )
             self.assertEqual(
                 mock_subprocess.Popen.call_args.kwargs["env"][
@@ -2016,9 +2066,9 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         with _isolated_runtime_env():
             manager_s2 = DaemonManager(session_id="s2")
         with mock.patch.dict(os.environ, {}, clear=True):
-            manager_s2._spawn_daemon_process(w_fd)
+            manager_s2._spawn_daemon_process(ready_fifo)
             mock_fx_cmd.command_line.assert_called_with(
-                "zxdb-daemon", "--session-id=s2", f"--ready-fd={w_fd}"
+                "zxdb-daemon", "--session-id=s2", f"--ready-fifo={ready_fifo}"
             )
 
     async def test_start_rejects_invalid_session_socket_path(self) -> None:
@@ -2072,7 +2122,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             # Stale socket is unlinked before spawn; live socket is protected.
             unlinked_before_spawn = False
 
-            def check_unlinked(_wfd: int) -> subprocess.Popen[bytes]:
+            def check_unlinked(_ready_fifo: Path) -> subprocess.Popen[bytes]:
                 nonlocal unlinked_before_spawn
                 unlinked_before_spawn = not sock_path.exists()
                 raise RuntimeError("stop after unlinking")
@@ -2111,12 +2161,12 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                 for reuse in (False, True):
                     with self.subTest(reuse_existing_daemon=reuse):
                         mock_cleanup.reset_mock()
-                        mock_proc = _make_mock_popen()
+                        mock_proc = _make_mock_popen(poll_return=1)
                         manager = DaemonManager(
                             session_id="race-sess",
                             connect_to_existing=reuse,
                             reuse_existing_daemon=reuse,
-                            spawn_fn=lambda _wfd: mock_proc,
+                            spawn_fn=lambda _ready_fifo, proc=mock_proc: proc,
                         )
                         with mock.patch.object(
                             manager,
@@ -2149,9 +2199,11 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             ready_written = asyncio.Event()
             mock_proc = _make_mock_popen()
 
-            def spawn_with_stale_sock(write_fd: int) -> subprocess.Popen[bytes]:
+            def spawn_with_stale_sock(
+                ready_fifo: Path,
+            ) -> subprocess.Popen[bytes]:
                 _create_stale_unix_socket(sock_path)
-                os.write(write_fd, b"1")
+                _signal_ready_fifo(ready_fifo)
                 ready_written.set()
                 return mock_proc
 
@@ -2169,17 +2221,19 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(sock_path.parent.exists())
 
             mock_cleanup.side_effect = None
+            crashed_proc = _make_mock_popen(poll_return=1)
             for mgr, target_sock in (
                 (
                     DaemonManager(
-                        session_id="live-sess", spawn_fn=lambda _wfd: mock_proc
+                        session_id="live-sess",
+                        spawn_fn=lambda _ready_fifo: crashed_proc,
                     ),
                     session.get_daemon_socket_path("live-sess"),
                 ),
                 (
                     DaemonManager(
                         socket_path=tmp_dir / "legacy.sock",
-                        spawn_fn=lambda _wfd: mock_proc,
+                        spawn_fn=lambda _ready_fifo: crashed_proc,
                     ),
                     tmp_dir / "legacy.sock",
                 ),
@@ -2193,6 +2247,76 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                     ), self.assertRaises(DaemonAlreadyRunningError):
                         await mgr.start()
                     self.assertTrue(target_sock.exists())
+
+    async def test_start_creates_and_cleans_up_ready_fifo_in_runtime_base_dir(
+        self,
+    ) -> None:
+        """Tests FIFO location, permissions, fast crash detection, and cleanup on exit."""
+        with _isolated_runtime_env() as runtime_base_dir:
+            observed_fifos: list[Path] = []
+
+            def spawn_crashing_proc(
+                ready_fifo: Path,
+            ) -> subprocess.Popen[bytes]:
+                observed_fifos.append(ready_fifo)
+                self.assertEqual(ready_fifo.name, "ready.fifo")
+                self.assertEqual(ready_fifo.parent.parent, runtime_base_dir)
+                self.assertTrue(
+                    ready_fifo.parent.name.startswith("zxdb-ready-")
+                )
+                self.assertEqual(
+                    stat.S_IMODE(os.lstat(ready_fifo.parent).st_mode), 0o700
+                )
+                fifo_st = os.lstat(ready_fifo)
+                self.assertTrue(stat.S_ISFIFO(fifo_st.st_mode))
+                self.assertEqual(stat.S_IMODE(fifo_st.st_mode), 0o600)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.exit(7)"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                self.spawned_processes.append(proc)
+                return proc
+
+            crash_mgr = DaemonManager(
+                session_id="crash-fifo-sess",
+                startup_timeout=10.0,
+                spawn_fn=spawn_crashing_proc,
+            )
+            with self.assertRaises(DaemonCrashError) as ctx:
+                await asyncio.wait_for(crash_mgr.start(), timeout=3.0)
+            self.assertIn("code 7", str(ctx.exception))
+            self.assertEqual(len(observed_fifos), 1)
+            self.assertFalse(observed_fifos[0].parent.exists())
+
+            sock_path = session.get_daemon_socket_path("ok-fifo-sess")
+            async with _run_unix_daemon_server(
+                sock_path, session_id="ok-fifo-sess"
+            ):
+                success_fifos: list[Path] = []
+
+                def spawn_ready_proc(
+                    ready_fifo: Path,
+                ) -> subprocess.Popen[bytes]:
+                    success_fifos.append(ready_fifo)
+                    return self.tracking_spawn(ready_fifo)
+
+                ok_mgr = DaemonManager(
+                    session_id="ok-fifo-sess",
+                    startup_timeout=5.0,
+                    spawn_fn=spawn_ready_proc,
+                )
+                with mock.patch.object(
+                    ok_mgr,
+                    "_prepare_target_session",
+                    autospec=True,
+                    return_value=False,
+                ):
+                    proc = await asyncio.wait_for(ok_mgr.start(), timeout=5.0)
+                self.assertIsNotNone(proc)
+                self.assertEqual(len(success_fifos), 1)
+                self.assertFalse(success_fifos[0].parent.exists())
 
     async def test_send_start_request_rejects_mismatched_session_id(
         self,

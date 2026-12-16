@@ -28,6 +28,22 @@ const struct FidlCodedEnum test_enum_MyFlexibleEnumWithCustomUnknownTable = {
     .validate = NULL,
 };
 
+const struct FidlCodedEnum test_enum_MyFlexibleInt16EnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.enum/MyFlexibleInt16Enum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Int16,
+    .strictness = kFidlStrictness_Flexible,
+    .validate = NULL,
+};
+
+const struct FidlCodedEnum test_enum_MyFlexibleUint16EnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.enum/MyFlexibleUint16Enum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint16,
+    .strictness = kFidlStrictness_Flexible,
+    .validate = NULL,
+};
+
 static bool EnumValidatorFor_test_enum_MyStrictEnum(uint64_t v) {
   switch (v) {
     case 1u:
@@ -43,4 +59,72 @@ const struct FidlCodedEnum test_enum_MyStrictEnumTable = {
     .underlying_type = kFidlCodedPrimitiveSubtype_Uint32,
     .strictness = kFidlStrictness_Strict,
     .validate = EnumValidatorFor_test_enum_MyStrictEnum,
+};
+
+static bool EnumValidatorFor_test_enum_MyStrictInt64Enum(uint64_t v) {
+  switch (v) {
+    case -1000000000000:
+    case 1000000000000u:
+      return true;
+    default:
+      return false;
+  }
+}
+const struct FidlCodedEnum test_enum_MyStrictInt64EnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.enum/MyStrictInt64Enum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Int64,
+    .strictness = kFidlStrictness_Strict,
+    .validate = EnumValidatorFor_test_enum_MyStrictInt64Enum,
+};
+
+static bool EnumValidatorFor_test_enum_MyStrictInt8Enum(uint64_t v) {
+  switch (v) {
+    case -1:
+    case 1u:
+      return true;
+    default:
+      return false;
+  }
+}
+const struct FidlCodedEnum test_enum_MyStrictInt8EnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.enum/MyStrictInt8Enum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Int8,
+    .strictness = kFidlStrictness_Strict,
+    .validate = EnumValidatorFor_test_enum_MyStrictInt8Enum,
+};
+
+static bool EnumValidatorFor_test_enum_MyStrictUint64Enum(uint64_t v) {
+  switch (v) {
+    case 1u:
+    case 9223372036854775808u:
+      return true;
+    default:
+      return false;
+  }
+}
+const struct FidlCodedEnum test_enum_MyStrictUint64EnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.enum/MyStrictUint64Enum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint64,
+    .strictness = kFidlStrictness_Strict,
+    .validate = EnumValidatorFor_test_enum_MyStrictUint64Enum,
+};
+
+static bool EnumValidatorFor_test_enum_MyStrictUint8Enum(uint64_t v) {
+  switch (v) {
+    case 0u:
+    case 255u:
+      return true;
+    default:
+      return false;
+  }
+}
+const struct FidlCodedEnum test_enum_MyStrictUint8EnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.enum/MyStrictUint8Enum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint8,
+    .strictness = kFidlStrictness_Strict,
+    .validate = EnumValidatorFor_test_enum_MyStrictUint8Enum,
 };

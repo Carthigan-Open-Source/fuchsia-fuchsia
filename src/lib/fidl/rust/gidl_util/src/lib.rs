@@ -153,7 +153,6 @@ pub fn to_zx_handle_disposition_t(
 /// a handle is created/closed, since "The kernel is free to re-use the
 /// integer values of closed handles for newly created objects".
 /// https://fuchsia.dev/fuchsia-src/concepts/kernel/handles#invalid_handles_and_handle_reuse
-#[cfg(target_os = "fuchsia")]
 pub fn get_info_handle_valid(handle_info: &zx_types::zx_handle_info_t) -> Result<(), Status> {
     use zx::sys;
     Status::ok(unsafe {
@@ -166,20 +165,6 @@ pub fn get_info_handle_valid(handle_info: &zx_types::zx_handle_info_t) -> Result
             std::ptr::null_mut(),
         )
     })
-}
-
-#[cfg(not(target_os = "fuchsia"))]
-pub fn get_info_handle_valid(handle_info: &zx_types::zx_handle_info_t) -> Result<(), Status> {
-    use fidl::EmulatedHandleRef;
-    // Safety: The `from_raw` method is only unsafe because it can lead to
-    // handles being double-closed if used incorrectly. We wrap it in
-    // ManuallyDrop to prevent closing the handle.
-    let handle =
-        std::mem::ManuallyDrop::new(unsafe { NullableHandle::from_raw(handle_info.handle) });
-    // Match the behavior of the syscall, returning BAD_HANDLE if the handle is
-    // the special "never a valid handle" ZX_HANDLE_INVALID, or if it is invalid
-    // because it was closed or never assigned in the first place (dangling).
-    if handle.is_invalid() || handle.is_dangling() { Err(Status::BAD_HANDLE) } else { Ok(()) }
 }
 
 /// Returns a vector of `value` repeated `len` times.

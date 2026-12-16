@@ -9,7 +9,10 @@
 #include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/dispatcher.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/runtime/testing/cpp/sync_helpers.h>
+#include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fit/thread_checker.h>
 #include <lib/sync/condition.h>
 #include <lib/sync/mutex.h>
@@ -19,13 +22,12 @@
 #include <mutex>
 #include <thread>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
 #include <gtest/gtest.h>
 #include <usb/request-cpp.h>
 
-#include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/devices/usb/testing/descriptor-builder/descriptor-builder.h"
-#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 namespace {
 namespace fhbt = fuchsia_hardware_bluetooth;
@@ -47,7 +49,10 @@ using UnownedRequestQueue = usb::BorrowedRequestQueue<void>;
 // static function calls to the methods of this class.
 class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
  public:
+  FakeUsbDevice() = default;
   explicit FakeUsbDevice(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+
+  void set_dispatcher(async_dispatcher_t* dispatcher) { dispatcher_ = dispatcher; }
 
   void set_device_descriptor(usb::DeviceDescriptorBuilder& dev_builder) {
     device_descriptor_data_ = dev_builder.Generate();
@@ -58,7 +63,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   }
 
   void ConfigureDefaultDescriptors(bool with_sco = true) {
-    // Configure the USB endpoint configuration from Core Spec v5.3, Vol 4, Part B, Sec 2.1.1.
+    // Configure the USB endpoint configuration from Core Spec v5.3, Vol 4, Part B, Section 2.1.1.
 
     // Interface 0 contains the bulk (ACL) and interrupt (HCI event) endpoints.
     // Endpoint indices are per direction (in/out).
@@ -282,7 +287,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
       return;
     }
 
-    zxlogf(ERROR, "FakeUsbDevice: received request for unknown endpoint");
+    fdf::error("FakeUsbDevice: received request for unknown endpoint");
     async::PostTask(dispatcher_, [request = std::move(request)]() mutable {
       request.Complete(ZX_ERR_IO_NOT_PRESENT, /*actual=*/0);
     });
@@ -563,7 +568,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     req.Complete(ZX_OK, /*actual=*/actual_bytes_copied);
   }
 
-  async_dispatcher_t* dispatcher_;
+  async_dispatcher_t* dispatcher_ = nullptr;
   mutable std::mutex mutex_;
 
   bool unplugged_ = false;
@@ -610,58 +615,94 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   int event_and_acl_interface_set_count_ = 0;
 };
 
-class BtTransportUsbTest : public ::gtest::TestLoopFixture {
+class TestEnvironment : public fdf_testing::Environment {
+ public:
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    compat::DeviceServer::BanjoConfig banjo_config{.default_proto_id = ZX_PROTOCOL_USB};
+    banjo_config.callbacks[ZX_PROTOCOL_USB] = [this]() {
+      return compat::DeviceServer::GenericProtocol{.ops = fake_usb_device_.proto().ops,
+                                                   .ctx = fake_usb_device_.proto().ctx};
+    };
+    compat_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(banjo_config));
+    return zx::make_result(
+        compat_server_.Serve(fdf::Dispatcher::GetCurrent()->async_dispatcher(), &to_driver_vfs));
+  }
+
+  FakeUsbDevice& fake_usb() { return fake_usb_device_; }
+
+ private:
+  FakeUsbDevice fake_usb_device_;
+  compat::DeviceServer compat_server_;
+};
+
+class FixtureConfig final {
+ public:
+  using DriverType = bt_transport_usb::Device;
+  using EnvironmentType = TestEnvironment;
+};
+
+class BtTransportUsbTest : public ::testing::Test {
  public:
   void SetUp() override {
-    fake_usb_device_.emplace(dispatcher());
-    root_device_ = MockDevice::FakeRootParent();
-    root_device_->AddProtocol(ZX_PROTOCOL_USB, fake_usb_device_->proto().ops,
-                              fake_usb_device_->proto().ctx);
+    async_dispatcher_t* fg_dispatcher = dispatcher();
+    driver_test().RunInEnvironmentTypeContext([this, fg_dispatcher](TestEnvironment& env) {
+      fake_usb_ = &env.fake_usb();
+      env.fake_usb().set_dispatcher(fg_dispatcher);
+      env.fake_usb().ConfigureDefaultDescriptors();
+    });
 
-    fake_usb_device_->ConfigureDefaultDescriptors();
+    zx::result<> result = driver_test().StartDriver();
+    ASSERT_EQ(result.status_value(), ZX_OK);
 
-    ASSERT_EQ(bt_transport_usb::Device::Create(root_device_.get(), dispatcher()), ZX_OK);
-    ASSERT_EQ(1u, root_device()->child_count());
-    ASSERT_TRUE(dut());
-    EXPECT_TRUE(fake_usb_device_->interrupt_enabled());
-    EXPECT_TRUE(fake_usb_device_->bulk_in_enabled());
-    EXPECT_TRUE(fake_usb_device_->bulk_out_enabled());
-    EXPECT_FALSE(fake_usb_device_->isoc_in_enabled());
-    EXPECT_FALSE(fake_usb_device_->isoc_out_enabled());
+    driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+      ASSERT_EQ(1u, node.children().size());
+      ASSERT_EQ(1u, node.children().count("bt-transport-usb"));
+    });
+
+    driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+      EXPECT_TRUE(env.fake_usb().interrupt_enabled());
+      EXPECT_TRUE(env.fake_usb().bulk_in_enabled());
+      EXPECT_TRUE(env.fake_usb().bulk_out_enabled());
+      EXPECT_FALSE(env.fake_usb().isoc_in_enabled());
+      EXPECT_FALSE(env.fake_usb().isoc_out_enabled());
+    });
   }
 
   void TearDown() override {
     RunLoopUntilIdle();
 
-    if (MockDevice* dev = dut()) {
-      dev->UnbindOp();
-      RunLoopUntilIdle();
-      EXPECT_EQ(dev->UnbindReplyCallStatus(), ZX_OK);
-    }
-    EXPECT_FALSE(fake_usb_device_->interrupt_enabled());
-    EXPECT_FALSE(fake_usb_device_->bulk_in_enabled());
-    EXPECT_FALSE(fake_usb_device_->bulk_out_enabled());
-    EXPECT_FALSE(fake_usb_device_->isoc_in_enabled());
-    EXPECT_FALSE(fake_usb_device_->isoc_out_enabled());
-
-    if (MockDevice* dev = dut()) {
-      dev->ReleaseOp();
+    if (!driver_stopped_) {
+      zx::result<> result = StopDriver();
+      EXPECT_EQ(result.status_value(), ZX_OK);
     }
 
-    fake_usb_device_->Unplug();
+    driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+      EXPECT_FALSE(env.fake_usb().interrupt_enabled());
+      EXPECT_FALSE(env.fake_usb().bulk_in_enabled());
+      EXPECT_FALSE(env.fake_usb().bulk_out_enabled());
+      EXPECT_FALSE(env.fake_usb().isoc_in_enabled());
+      EXPECT_FALSE(env.fake_usb().isoc_out_enabled());
+      env.fake_usb().Unplug();
+    });
   }
 
-  // The root device that bt-transport-usb binds to.
-  MockDevice* root_device() const { return root_device_.get(); }
+  zx::result<> StopDriver() {
+    driver_stopped_ = true;
+    return driver_test_.StopDriver();
+  }
 
-  // Returns the MockDevice corresponding to the bt-transport-usb driver.
-  MockDevice* dut() const { return root_device_->GetLatestChild(); }
+  FakeUsbDevice* fake_usb() { return fake_usb_; }
 
-  FakeUsbDevice* fake_usb() { return &fake_usb_device_.value(); }
+  async_dispatcher_t* dispatcher() { return fdf::Dispatcher::GetCurrent()->async_dispatcher(); }
+
+  void RunLoopUntilIdle() { driver_test().runtime().RunUntilIdle(); }
+
+  fdf_testing::ForegroundDriverTest<FixtureConfig>& driver_test() { return driver_test_; }
 
  private:
-  std::shared_ptr<MockDevice> root_device_;
-  std::optional<FakeUsbDevice> fake_usb_device_;
+  fdf_testing::ForegroundDriverTest<FixtureConfig> driver_test_;
+  FakeUsbDevice* fake_usb_ = nullptr;
+  bool driver_stopped_ = false;
 };
 
 class BtTransportUsbHciTransportProtocolTest
@@ -673,16 +714,15 @@ class BtTransportUsbHciTransportProtocolTest
   void SetUp() override {
     BtTransportUsbTest::SetUp();
     // Open HciTransport protocol.
-    auto [hci_transport_client_end, hci_transport_server_end] =
-        fidl::CreateEndpoints<fhbt::HciTransport>().value();
+    zx::result<fidl::ClientEnd<fhbt::HciTransport>> hci_transport_client_end =
+        driver_test().Connect<fhbt::HciService::HciTransport>();
+    ASSERT_TRUE(hci_transport_client_end.is_ok());
+    hci_transport_client_.Bind(std::move(*hci_transport_client_end), dispatcher(), this);
 
-    hci_transport_client_.Bind(std::move(hci_transport_client_end), dispatcher(), this);
-    dut()->GetDeviceContext<bt_transport_usb::Device>()->ConnectHciTransport(
-        std::move(hci_transport_server_end));
-
-    auto [snoop_client_end, snoop_server_end] = fidl::CreateEndpoints<fhbt::Snoop>().value();
-    snoop_client_.Bind(std::move(snoop_client_end), dispatcher(), this);
-    dut()->GetDeviceContext<bt_transport_usb::Device>()->ConnectSnoop(std::move(snoop_server_end));
+    zx::result<fidl::ClientEnd<fhbt::Snoop>> snoop_client_end =
+        driver_test().Connect<fhbt::HciService::Snoop>();
+    ASSERT_TRUE(snoop_client_end.is_ok());
+    snoop_client_.Bind(std::move(*snoop_client_end), dispatcher(), this);
 
     RunLoopUntilIdle();
   }
@@ -862,11 +902,6 @@ class BtTransportUsbHciTransportProtocolTest
   std::optional<fidl::WireClient<fhbt::ScoConnection>> sco_client_;
 
  private:
-  std::shared_ptr<fdf_testing::DriverRuntime> runtime_ = mock_ddk::GetDriverRuntime();
-  fdf::UnownedSynchronizedDispatcher hci_transport_server_dispatcher_ =
-      runtime_->StartBackgroundDispatcher();
-
-  std::optional<fidl::ServerBindingRef<fhbt::HciTransport>> hci_transport_server_;
   fidl::Client<fhbt::Snoop> snoop_client_;
 
   std::vector<std::vector<uint8_t>> received_event_packets_;
@@ -885,104 +920,117 @@ class BtTransportUsbHciTransportProtocolTest
   uint64_t current_snoop_seq_ = 0;
 };
 
-class BtTransportUsbBindFailureTest : public ::gtest::TestLoopFixture {};
+class BtTransportUsbBindFailureTest : public ::testing::Test {
+ public:
+  void SetUp() override {
+    async_dispatcher_t* fg_dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+    driver_test_.RunInEnvironmentTypeContext(
+        [fg_dispatcher](TestEnvironment& env) { env.fake_usb().set_dispatcher(fg_dispatcher); });
+  }
+
+  fdf_testing::ForegroundDriverTest<FixtureConfig>& driver_test() { return driver_test_; }
+
+ private:
+  fdf_testing::ForegroundDriverTest<FixtureConfig> driver_test_;
+};
 
 // This tests the test fixture setup and teardown.
 TEST_F(BtTransportUsbTest, Lifecycle) {}
 
 TEST_F(BtTransportUsbTest, IgnoresStalledRequest) {
-  fake_usb()->StallOneBulkInRequest();
-  EXPECT_FALSE(dut()->RemoveCalled());
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_usb().StallOneBulkInRequest(); });
+  RunLoopUntilIdle();
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+    EXPECT_TRUE(node.HasNode());
+    EXPECT_EQ(node.children().count("bt-transport-usb"), 1u);
+  });
 }
 
-TEST_F(BtTransportUsbTest, Name) { EXPECT_EQ(std::string(dut()->name()), "bt-transport-usb"); }
+TEST_F(BtTransportUsbTest, Name) {
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+    EXPECT_EQ(node.children().count("bt-transport-usb"), 1u);
+  });
+}
 
 TEST_F(BtTransportUsbTest, Properties) {
-  cpp20::span<const zx_device_str_prop_t> props = dut()->GetStringProperties();
-  ASSERT_EQ(props.size(), 2u);
-  EXPECT_EQ(props[0].key, std::string_view(bind_fuchsia_usb::VID));
-  EXPECT_EQ(props[0].property_value.data.int_val, kVendorId);
-  EXPECT_EQ(props[1].key, std::string_view(bind_fuchsia_usb::PID));
-  EXPECT_EQ(props[1].property_value.data.int_val, kProductId);
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+    ASSERT_EQ(node.children().count("bt-transport-usb"), 1u);
+    std::vector<fuchsia_driver_framework::NodeProperty2> props =
+        node.children().at("bt-transport-usb").GetProperties();
+    ASSERT_EQ(props.size(), 3u);
+    EXPECT_EQ(props[0].key(), std::string_view(bind_fuchsia_usb::VID));
+    EXPECT_EQ(props[0].value().int_value().value(), kVendorId);
+    EXPECT_EQ(props[1].key(), std::string_view(bind_fuchsia_usb::PID));
+    EXPECT_EQ(props[1].value().int_value().value(), kProductId);
+    EXPECT_EQ(props[2].key(), std::string_view(bind_fuchsia::SERVICE));
+    EXPECT_EQ(props[2].value().string_value().value(), "fuchsia.hardware.bluetooth.HciService");
+  });
 }
 
 TEST_F(BtTransportUsbBindFailureTest, NoConfigurationDescriptor) {
-  FakeUsbDevice fake_usb_device(dispatcher());
-  std::shared_ptr<MockDevice> root_device = MockDevice::FakeRootParent();
-  root_device->AddProtocol(ZX_PROTOCOL_USB, fake_usb_device.proto().ops,
-                           fake_usb_device.proto().ctx);
-  EXPECT_EQ(bt_transport_usb::Device::Create(root_device.get(), dispatcher()),
-            ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(driver_test().StartDriver().status_value(), ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(BtTransportUsbBindFailureTest, ConfigurationDescriptorWithoutInterfaces) {
-  FakeUsbDevice fake_usb_device(dispatcher());
-  std::shared_ptr<MockDevice> root_device = MockDevice::FakeRootParent();
-  root_device->AddProtocol(ZX_PROTOCOL_USB, fake_usb_device.proto().ops,
-                           fake_usb_device.proto().ctx);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    usb::ConfigurationBuilder config_builder(/*config_num=*/0);
+    env.fake_usb().set_config_descriptor(config_builder);
+    usb::DeviceDescriptorBuilder dev_builder;
+    dev_builder.AddConfiguration(config_builder);
+    env.fake_usb().set_device_descriptor(dev_builder);
+  });
 
-  usb::ConfigurationBuilder config_builder(/*config_num=*/0);
-  usb::DeviceDescriptorBuilder dev_builder;
-  dev_builder.AddConfiguration(config_builder);
-  fake_usb_device.set_device_descriptor(dev_builder);
-
-  EXPECT_EQ(bt_transport_usb::Device::Create(root_device.get(), dispatcher()),
-            ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(driver_test().StartDriver().status_value(), ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(BtTransportUsbBindFailureTest, ConfigurationDescriptorWithIncorrectNumberOfEndpoints) {
-  FakeUsbDevice fake_usb_device(dispatcher());
-  std::shared_ptr<MockDevice> root_device = MockDevice::FakeRootParent();
-  root_device->AddProtocol(ZX_PROTOCOL_USB, fake_usb_device.proto().ops,
-                           fake_usb_device.proto().ctx);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    usb::InterfaceBuilder interface_builder(/*config_num=*/0);
+    usb::EndpointBuilder interrupt_endpoint_builder(
+        /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+        /*endpoint_index=*/1, /*in=*/true);
+    interface_builder.AddEndpoint(interrupt_endpoint_builder);
+    usb::ConfigurationBuilder config_builder(/*config_num=*/0);
+    config_builder.AddInterface(interface_builder);
+    env.fake_usb().set_config_descriptor(config_builder);
+    usb::DeviceDescriptorBuilder dev_builder;
+    dev_builder.AddConfiguration(config_builder);
+    env.fake_usb().set_device_descriptor(dev_builder);
+  });
 
-  usb::InterfaceBuilder interface_builder(/*config_num=*/0);
-  usb::EndpointBuilder interrupt_endpoint_builder(
-      /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
-      /*endpoint_index=*/1, /*in=*/true);
-  interface_builder.AddEndpoint(interrupt_endpoint_builder);
-  usb::ConfigurationBuilder config_builder(/*config_num=*/0);
-  config_builder.AddInterface(interface_builder);
-  usb::DeviceDescriptorBuilder dev_builder;
-  dev_builder.AddConfiguration(config_builder);
-  fake_usb_device.set_device_descriptor(dev_builder);
-
-  EXPECT_EQ(bt_transport_usb::Device::Create(root_device.get(), dispatcher()),
-            ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(driver_test().StartDriver().status_value(), ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(BtTransportUsbBindFailureTest,
        ConfigurationDescriptorWithIncorrectEndpointTypesInInterface0) {
-  FakeUsbDevice fake_usb_device(dispatcher());
-  std::shared_ptr<MockDevice> root_device = MockDevice::FakeRootParent();
-  root_device->AddProtocol(ZX_PROTOCOL_USB, fake_usb_device.proto().ops,
-                           fake_usb_device.proto().ctx);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    usb::InterfaceBuilder interface_0_builder(/*config_num=*/0);
+    usb::EndpointBuilder interrupt_endpoint_builder(
+        /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+        /*endpoint_index=*/0, /*in=*/true);
+    interface_0_builder.AddEndpoint(interrupt_endpoint_builder);
+    usb::EndpointBuilder bulk_in_endpoint_builder(
+        /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        /*endpoint_index=*/1, /*in=*/true);
+    interface_0_builder.AddEndpoint(bulk_in_endpoint_builder);
 
-  usb::InterfaceBuilder interface_0_builder(/*config_num=*/0);
-  usb::EndpointBuilder interrupt_endpoint_builder(
-      /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
-      /*endpoint_index=*/0, /*in=*/true);
-  interface_0_builder.AddEndpoint(interrupt_endpoint_builder);
-  usb::EndpointBuilder bulk_in_endpoint_builder(
-      /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-      /*endpoint_index=*/1, /*in=*/true);
-  interface_0_builder.AddEndpoint(bulk_in_endpoint_builder);
+    // Add isoc endpoint instead of expected bulk out endpoint.
+    usb::EndpointBuilder bulk_out_endpoint_builder(
+        /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kIsochronous),
+        /*endpoint_index=*/0, /*in=*/false);
+    interface_0_builder.AddEndpoint(bulk_out_endpoint_builder);
 
-  // Add isoc endpoint instead of expected bulk out endpoint.
-  usb::EndpointBuilder bulk_out_endpoint_builder(
-      /*config_num=*/0, fidl::ToUnderlying(fdescriptor::EndpointType::kIsochronous),
-      /*endpoint_index=*/0, /*in=*/false);
-  interface_0_builder.AddEndpoint(bulk_out_endpoint_builder);
+    usb::ConfigurationBuilder config_builder(/*config_num=*/0);
+    config_builder.AddInterface(interface_0_builder);
+    env.fake_usb().set_config_descriptor(config_builder);
 
-  usb::ConfigurationBuilder config_builder(/*config_num=*/0);
-  config_builder.AddInterface(interface_0_builder);
+    usb::DeviceDescriptorBuilder dev_builder;
+    dev_builder.AddConfiguration(config_builder);
+    env.fake_usb().set_device_descriptor(dev_builder);
+  });
 
-  usb::DeviceDescriptorBuilder dev_builder;
-  dev_builder.AddConfiguration(config_builder);
-  fake_usb_device.set_device_descriptor(dev_builder);
-
-  EXPECT_EQ(bt_transport_usb::Device::Create(root_device.get(), dispatcher()),
-            ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(driver_test().StartDriver().status_value(), ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(BtTransportUsbHciTransportProtocolTest, ReceiveManySmallHciEvents) {
@@ -994,7 +1042,8 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ReceiveManySmallHciEvents) {
   const int kNumEvents = 50;
 
   for (int i = 0; i < kNumEvents; i++) {
-    ASSERT_TRUE(fake_usb()->SendHciEvent(kEventBuffer));
+    ASSERT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [&](TestEnvironment& env) { return env.fake_usb().SendHciEvent(kEventBuffer); }));
     RunLoopUntilIdle();
   }
 
@@ -1024,7 +1073,8 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, DropSnoopPackets) {
   const size_t kSnoopPacketLimit = 21;
 
   for (size_t i = 0; i < kSnoopPacketLimit + 1; i++) {
-    ASSERT_TRUE(fake_usb()->SendHciEvent(kEventBuffer));
+    ASSERT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [&](TestEnvironment& env) { return env.fake_usb().SendHciEvent(kEventBuffer); }));
     RunLoopUntilIdle();
   }
 
@@ -1038,7 +1088,8 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, DropSnoopPackets) {
   AckSnoop();
   RunLoopUntilIdle();
 
-  ASSERT_TRUE(fake_usb()->SendHciEvent(kEventBuffer));
+  ASSERT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+      [&](TestEnvironment& env) { return env.fake_usb().SendHciEvent(kEventBuffer); }));
   RunLoopUntilIdle();
   packets = snoop_received_event_packets();
   ASSERT_EQ(packets.size(), kSnoopPacketLimit + 1);
@@ -1056,8 +1107,10 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ReceiveManyHciEventsSplitIntoTwoR
 
   const int kNumEvents = 50;
   for (int i = 0; i < kNumEvents; i++) {
-    EXPECT_TRUE(fake_usb()->SendHciEvent(kPart1));
-    EXPECT_TRUE(fake_usb()->SendHciEvent(kPart2));
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [&](TestEnvironment& env) { return env.fake_usb().SendHciEvent(kPart1); }));
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [&](TestEnvironment& env) { return env.fake_usb().SendHciEvent(kPart2); }));
     RunLoopUntilIdle();
   }
 
@@ -1102,7 +1155,9 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, SendHciCommands) {
   }
 
   RunLoopUntilIdle();
-  std::vector<std::vector<uint8_t>> cmd_packets = fake_usb()->received_command_packets();
+  std::vector<std::vector<uint8_t>> cmd_packets =
+      driver_test().RunInEnvironmentTypeContext<std::vector<std::vector<uint8_t>>>(
+          [](TestEnvironment& env) { return env.fake_usb().received_command_packets(); });
   ASSERT_EQ(cmd_packets.size(), 2u);
   EXPECT_EQ(cmd_packets[0], kCmd0);
   EXPECT_EQ(cmd_packets[1], kCmd1);
@@ -1120,7 +1175,8 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ReceiveManyAclPackets) {
 
   const int kNumPackets = 50;
   for (int i = 0; i < kNumPackets; i++) {
-    EXPECT_TRUE(fake_usb()->SendOneBulkInResponse(kAclBuffer));
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [&](TestEnvironment& env) { return env.fake_usb().SendOneBulkInResponse(kAclBuffer); }));
     RunLoopUntilIdle();
   }
 
@@ -1157,7 +1213,9 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, SendManyAclPackets) {
   }
   RunLoopUntilIdle();
 
-  std::vector<std::vector<uint8_t>> packets = fake_usb()->received_acl_packets();
+  std::vector<std::vector<uint8_t>> packets =
+      driver_test().RunInEnvironmentTypeContext<std::vector<std::vector<uint8_t>>>(
+          [](TestEnvironment& env) { return env.fake_usb().received_acl_packets(); });
   ASSERT_EQ(packets.size(), kNumPackets);
   for (uint8_t i = 0; i < kNumPackets; i++) {
     if (i % 2) {
@@ -1183,7 +1241,9 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, SendManyAclPackets) {
 TEST_F(BtTransportUsbHciTransportProtocolTest, SendManyScoPackets) {
   ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
   RunLoopUntilIdle();
-  EXPECT_EQ(fake_usb()->isoc_interface_alt(), 1);
+  EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<uint8_t>(
+                [](TestEnvironment& env) { return env.fake_usb().isoc_interface_alt(); }),
+            1);
   const uint8_t kNumPackets = 8;
   for (uint8_t i = 0; i < kNumPackets; i++) {
     std::vector<uint8_t> kScoPacket = {i};
@@ -1199,7 +1259,9 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, SendManyScoPackets) {
   // Completes USB requests.
   RunLoopUntilIdle();
 
-  std::vector<std::vector<uint8_t>> sco_packets = fake_usb()->received_sco_packets();
+  std::vector<std::vector<uint8_t>> sco_packets =
+      driver_test().RunInEnvironmentTypeContext<std::vector<std::vector<uint8_t>>>(
+          [](TestEnvironment& env) { return env.fake_usb().received_sco_packets(); });
   ASSERT_EQ(sco_packets.size(), kNumPackets);
   for (uint8_t i = 0; i < kNumPackets; i++) {
     EXPECT_EQ(sco_packets[i], std::vector<uint8_t>{i});
@@ -1216,9 +1278,11 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, SendManyScoPackets) {
 TEST_F(BtTransportUsbHciTransportProtocolTest, TooManyScoPacketsQueuedInDriver) {
   ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
   RunLoopUntilIdle();
-  EXPECT_EQ(fake_usb()->isoc_interface_alt(), 1);
+  EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<uint8_t>(
+                [](TestEnvironment& env) { return env.fake_usb().isoc_interface_alt(); }),
+            1);
 
-  fake_usb()->HangSco();
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) { env.fake_usb().HangSco(); });
 
   const uint8_t kNumPackets = 9;
   for (uint8_t i = 0; i < kNumPackets; i++) {
@@ -1256,8 +1320,12 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ReceiveManyScoPackets) {
 
   const int kNumPackets = 25;
   for (int i = 0; i < kNumPackets; i++) {
-    EXPECT_TRUE(fake_usb()->SendOneIsocInResponse(kScoBufferChunk0));
-    EXPECT_TRUE(fake_usb()->SendOneIsocInResponse(kScoBufferChunk1));
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>([&](TestEnvironment& env) {
+      return env.fake_usb().SendOneIsocInResponse(kScoBufferChunk0);
+    }));
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>([&](TestEnvironment& env) {
+      return env.fake_usb().SendOneIsocInResponse(kScoBufferChunk1);
+    }));
     RunLoopUntilIdle();
   }
 
@@ -1290,7 +1358,9 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, TwoScoConnections) {
 
     RunLoopUntilIdle();
 
-    std::vector<std::vector<uint8_t>> sco_packets = fake_usb()->received_sco_packets();
+    std::vector<std::vector<uint8_t>> sco_packets =
+        driver_test().RunInEnvironmentTypeContext<std::vector<std::vector<uint8_t>>>(
+            [](TestEnvironment& env) { return env.fake_usb().received_sco_packets(); });
     ASSERT_EQ(sco_packets.size(), 1U);
     EXPECT_EQ(sco_packets[0], std::vector<uint8_t>{1});
   }
@@ -1314,7 +1384,9 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, TwoScoConnections) {
 
     RunLoopUntilIdle();
 
-    std::vector<std::vector<uint8_t>> sco_packets = fake_usb()->received_sco_packets();
+    std::vector<std::vector<uint8_t>> sco_packets =
+        driver_test().RunInEnvironmentTypeContext<std::vector<std::vector<uint8_t>>>(
+            [](TestEnvironment& env) { return env.fake_usb().received_sco_packets(); });
     ASSERT_EQ(sco_packets.size(), 2U);
     EXPECT_EQ(sco_packets[1], std::vector<uint8_t>{2});
   }
@@ -1436,10 +1508,10 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ConcurrentUsbCompletionsAndSnoopR
     if (reconnects < 3 && !snoop_received_event_packets().empty()) {
       snoop_client() = {};
       RunLoopUntilIdle();
-      auto [snoop_client_end, snoop_server_end] = fidl::CreateEndpoints<fhbt::Snoop>().value();
-      snoop_client().Bind(std::move(snoop_client_end), dispatcher(), this);
-      dut()->GetDeviceContext<bt_transport_usb::Device>()->ConnectSnoop(
-          std::move(snoop_server_end));
+      zx::result<fidl::ClientEnd<fhbt::Snoop>> snoop_client_end =
+          driver_test().Connect<fhbt::HciService::Snoop>();
+      ASSERT_TRUE(snoop_client_end.is_ok());
+      snoop_client().Bind(std::move(*snoop_client_end), dispatcher(), this);
       RunLoopUntilIdle();
       reconnects++;
       reconnected.store(true);
@@ -1509,10 +1581,10 @@ TEST_F(BtTransportUsbHciTransportProtocolTest,
   // recycled write requests and drained completer queue.
   fake_usb()->UnhangAcl();
   hci_transport_client_ = {};
-  auto [hci_client_end, hci_server_end] = fidl::CreateEndpoints<fhbt::HciTransport>().value();
-  hci_transport_client_.Bind(std::move(hci_client_end), dispatcher(), this);
-  dut()->GetDeviceContext<bt_transport_usb::Device>()->ConnectHciTransport(
-      std::move(hci_server_end));
+  zx::result<fidl::ClientEnd<fhbt::HciTransport>> hci_client_end =
+      driver_test().Connect<fhbt::HciService::HciTransport>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  hci_transport_client_.Bind(std::move(*hci_client_end), dispatcher(), this);
 
   bool new_send_ok = false;
   std::vector<uint8_t> new_packet = {0x42, 0x43};
@@ -1595,61 +1667,60 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ScoCloseWithInFlightWriteDrainsCa
   EXPECT_EQ(snoop_sent_sco_packets().size(), 2u);
 }
 
-// Verifies that a USB response error on a background thread marshals DdkAsyncRemove() onto the
+// Verifies that a USB response error on a background thread marshals device removal onto the
 // driver dispatcher rather than calling it directly on the USB completion thread.
 TEST_F(BtTransportUsbHciTransportProtocolTest,
        UsbResponseErrorFromBackgroundThreadMarshalsRemoveToDispatcher) {
-  // Fail a bulk-in USB request on a background thread and confirm DdkAsyncRemove() is not called
+  // Fail a bulk-in USB request on a background thread and confirm the node is not removed
   // synchronously on the USB completion thread.
   std::thread usb_thread([&] { EXPECT_TRUE(fake_usb()->FailOneBulkInRequest(ZX_ERR_IO)); });
   usb_thread.join();
-  EXPECT_FALSE(dut()->AsyncRemoveCalled());
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) { EXPECT_TRUE(node.HasNode()); });
 
-  // Run the driver dispatcher and confirm the posted removal task calls DdkAsyncRemove().
+  // Run the driver dispatcher and confirm the posted removal task drops the node.
   RunLoopUntilIdle();
-  EXPECT_TRUE(dut()->AsyncRemoveCalled());
+  driver_test().runtime().RunUntil([&] {
+    return !driver_test().RunInNodeContext<bool>(
+        [](fdf_testing::TestNode& node) { return node.HasNode(); });
+  });
 }
 
-// Verifies that USB completion and error tasks queued behind DdkUnbind and DdkRelease are ignored
-// safely without touching the freed Device object.
+// Verifies that USB completion and error tasks queued behind Stop() are ignored safely without
+// touching the stopped Device object.
 TEST_F(BtTransportUsbHciTransportProtocolTest,
        UnbindAndReleaseDropPendingPostedUsbCompletionTasks) {
-  // Enqueue DdkUnbind()'s cleanup task followed immediately by DdkRelease() on the dispatcher,
-  // without running the loop yet.
-  dut()->UnbindOp();
-  bool released = false;
+  // Post a task ahead of StopDriver()'s PrepareStop task so that when StopDriver() pumps the
+  // dispatcher, this task triggers USB completions from a background thread *after* PrepareStop
+  // has been enqueued — placing the PostToDispatcher() tasks behind Device::Stop().
+  bool usb_completions_posted = false;
   ASSERT_EQ(async::PostTask(dispatcher(),
-                            [this, &released] {
-                              EXPECT_EQ(dut()->UnbindReplyCallStatus(), ZX_OK);
-                              EXPECT_FALSE(dut()->AsyncRemoveCalled());
-                              dut()->ReleaseOp();
-                              released = true;
+                            [this, &usb_completions_posted] {
+                              std::thread usb_thread([this] {
+                                EXPECT_TRUE(fake_usb()->SendHciEvent({0x01, 0x01, 0x02}));
+                                EXPECT_TRUE(fake_usb()->SendOneBulkInResponse({0x04, 0x05}));
+                                EXPECT_TRUE(fake_usb()->FailOneBulkInRequest(ZX_ERR_IO));
+                              });
+                              usb_thread.join();
+                              usb_completions_posted = true;
                             }),
             ZX_OK);
 
-  // While unbind has not yet executed on the dispatcher, complete USB requests from a background
-  // thread so their PostToDispatcher() tasks are queued behind DdkUnbind() and DdkRelease().
-  std::thread usb_thread([&] {
-    EXPECT_TRUE(fake_usb()->SendHciEvent({0x01, 0x01, 0x02}));
-    EXPECT_TRUE(fake_usb()->SendOneBulkInResponse({0x04, 0x05}));
-    EXPECT_TRUE(fake_usb()->FailOneBulkInRequest(ZX_ERR_IO));
-  });
-  usb_thread.join();
-
-  // Run the dispatcher: unbind clears dispatcher_alive_, release deletes Device, and the trailing
-  // completion/error tasks must see !*alive and exit without touching the freed device.
+  // StopDriver() runs the task above, then Device::Stop() (which clears dispatcher_alive_), and
+  // returns. Draining the dispatcher then executes the trailing completion/error tasks, which must
+  // see !*alive and exit without touching the stopped driver.
+  ASSERT_EQ(StopDriver().status_value(), ZX_OK);
+  ASSERT_TRUE(usb_completions_posted);
   RunLoopUntilIdle();
-  EXPECT_TRUE(released);
   EXPECT_TRUE(received_event_packets().empty());
   EXPECT_TRUE(received_acl_packets().empty());
-  EXPECT_EQ(root_device()->child_count(), 0u);
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) { EXPECT_TRUE(node.HasNode()); });
 }
 
-// Verifies that DdkRelease() waits for an in-flight USB request that remains outstanding past
-// DdkUnbind() and finishes releasing once that request completes on a background thread.
+// Verifies that Stop() waits for an in-flight USB request that remains outstanding past
+// usb_cancel_all() and finishes stopping once that request completes on a background thread.
 TEST_F(BtTransportUsbHciTransportProtocolTest, ReleaseWaitsForInFlightUsbRequest) {
   // Configure SCO, hang outbound SCO writes, and pop one in-flight USB request out of FakeUsbDevice
-  // so it remains outstanding when unbind runs.
+  // so it remains outstanding when Stop() runs.
   ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
   RunLoopUntilIdle();
   fake_usb()->HangSco();
@@ -1665,64 +1736,43 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, ReleaseWaitsForInFlightUsbRequest
   std::optional<usb::BorrowedRequest<>> in_flight_req = fake_usb()->TakeOneIsocOutRequest();
   ASSERT_TRUE(in_flight_req.has_value());
 
-  // Unbind while in_flight_req is popped from FakeUsbDevice's queue so UsbCancelAll cannot
-  // complete it and pending_request_count_ stays nonzero entering DdkRelease().
-  dut()->UnbindOp();
-  RunLoopUntilIdle();
-  ASSERT_EQ(dut()->UnbindReplyCallStatus(), ZX_OK);
-
-  // MockDevice::ReleaseOp() has main-thread affinity, so run it on this thread and complete the
-  // held request from a background thread after ReleaseOp() enters DdkRelease().
-  std::atomic<bool> released = false;
+  // Complete the held request from a background thread once Stop() has called UsbCancelAll() on the
+  // ISOC out endpoint and is blocked waiting for pending_request_count_ to reach 0.
+  std::atomic<bool> stopped = false;
   std::thread usb_thread([&] {
-    EXPECT_EQ(root_device()->WaitUntilChildPreReleaseCalled(), ZX_OK);
+    while (fake_usb()->isoc_out_canceled_count() == 0) {
+      std::this_thread::yield();
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    EXPECT_FALSE(released.load());
+    EXPECT_FALSE(stopped.load());
     fake_usb()->CompleteIsocOutRequest(std::move(*in_flight_req));
   });
 
-  // Block in ReleaseOp() until usb_thread completes the held request, then confirm cleanup.
-  dut()->ReleaseOp();
-  released.store(true);
+  // Block in StopDriver() until usb_thread completes the held request, then confirm cleanup.
+  ASSERT_EQ(StopDriver().status_value(), ZX_OK);
+  stopped.store(true);
   usb_thread.join();
-
-  EXPECT_EQ(root_device()->child_count(), 0u);
 }
 
-// Verifies end-to-end operation on a real FDF SynchronizedDispatcher (the production
-// dispatcher == nullptr path where async::synchronization_checker checks FDF sequence IDs) when
-// USB completions run on a second background FDF dispatcher with a distinct FDF sequence ID
-// (matching usb-bus's callback_dispatcher_ in production).
+// Verifies end-to-end operation on a real background FDF SynchronizedDispatcher (where
+// async::synchronization_checker checks FDF sequence IDs) when USB completions run on a second
+// background FDF dispatcher with a distinct FDF sequence ID (matching usb-bus's
+// callback_dispatcher_ in production).
 TEST(BtTransportUsbFdfDispatcherTest, RealFdfSynchronizedDispatcherWithBackgroundCompletions) {
-  // Set up a mock root device and two distinct background FDF synchronized dispatchers: one for
-  // the bt-transport-usb driver and one for USB completion callbacks.
-  std::shared_ptr<MockDevice> root_device = MockDevice::FakeRootParent();
-  std::shared_ptr<fdf_testing::DriverRuntime> runtime = mock_ddk::GetDriverRuntime();
-  fdf::UnownedSynchronizedDispatcher driver_dispatcher = runtime->StartBackgroundDispatcher();
-  fdf::UnownedSynchronizedDispatcher usb_dispatcher = runtime->StartBackgroundDispatcher();
-  async_dispatcher_t* dispatcher = driver_dispatcher->async_dispatcher();
+  fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
+  fdf::UnownedSynchronizedDispatcher usb_dispatcher =
+      driver_test.runtime().StartBackgroundDispatcher();
 
-  // Register FakeUsbDevice on the root parent and bind bt-transport-usb on driver_dispatcher with
-  // dispatcher == nullptr so it adopts fdf::Dispatcher::GetCurrent().
-  FakeUsbDevice fake_usb(dispatcher);
-  fake_usb.ConfigureDefaultDescriptors();
-  root_device->AddProtocol(ZX_PROTOCOL_USB, fake_usb.proto().ops, fake_usb.proto().ctx);
+  FakeUsbDevice* fake_usb = nullptr;
+  driver_test.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    fake_usb = &env.fake_usb();
+    env.fake_usb().set_dispatcher(usb_dispatcher->async_dispatcher());
+    env.fake_usb().ConfigureDefaultDescriptors();
+  });
 
-  zx_status_t create_status = ZX_ERR_INTERNAL;
-  ASSERT_EQ(fdf::RunOnDispatcherSync(dispatcher,
-                                     [&] {
-                                       create_status = bt_transport_usb::Device::Create(
-                                           root_device.get(), /*dispatcher=*/nullptr);
-                                     })
-                .status_value(),
-            ZX_OK);
-  ASSERT_EQ(create_status, ZX_OK);
+  ASSERT_EQ(driver_test.StartDriver().status_value(), ZX_OK);
 
-  MockDevice* dut = root_device->GetLatestChild();
-  ASSERT_TRUE(dut);
-
-  // Connect an HciTransport client on the foreground dispatcher and bind the server end on
-  // driver_dispatcher.
+  // Connect an HciTransport client on the foreground dispatcher.
   struct HciEventCollector : public fidl::WireAsyncEventHandler<fhbt::HciTransport> {
     size_t events = 0;
     size_t acls = 0;
@@ -1736,38 +1786,45 @@ TEST(BtTransportUsbFdfDispatcherTest, RealFdfSynchronizedDispatcherWithBackgroun
     void handle_unknown_event(fidl::UnknownEventMetadata<fhbt::HciTransport>) override { FAIL(); }
   } collector;
 
-  auto [client_end, server_end] = fidl::CreateEndpoints<fhbt::HciTransport>().value();
+  zx::result<fidl::ClientEnd<fhbt::HciTransport>> client_end =
+      driver_test.Connect<fhbt::HciService::HciTransport>();
+  ASSERT_TRUE(client_end.is_ok());
   fidl::WireClient<fhbt::HciTransport> hci_client(
-      std::move(client_end), runtime->GetForegroundDispatcher()->async_dispatcher(), &collector);
-  ASSERT_EQ(fdf::RunOnDispatcherSync(
-                dispatcher,
-                [&] {
-                  dut->GetDeviceContext<bt_transport_usb::Device>()->ConnectHciTransport(
-                      std::move(server_end));
-                })
-                .status_value(),
-            ZX_OK);
+      std::move(*client_end), driver_test.runtime().GetForegroundDispatcher()->async_dispatcher(),
+      &collector);
+
+  // Round-trip a command so the HciTransport server binding is established on the driver
+  // dispatcher before triggering USB completions.
+  fidl::Arena arena;
+  std::vector<uint8_t> kCmd = {0x01, 0x02, 0x03};
+  bool cmd_replied = false;
+  hci_client
+      ->Send(
+          fhbt::wire::SentPacket::WithCommand(arena, fidl::VectorView<uint8_t>::FromExternal(kCmd)))
+      .Then([&](fidl::WireUnownedResult<fhbt::HciTransport::Send>& result) {
+        ASSERT_TRUE(result.ok());
+        cmd_replied = true;
+      });
+  driver_test.runtime().RunUntil([&] { return cmd_replied; }, zx::duration::infinite());
 
   // Trigger USB completions from usb_dispatcher (a distinct FDF sequence ID, matching usb-bus's
-  // callback_dispatcher_ in production) and verify the driver marshals them onto driver_dispatcher.
+  // callback_dispatcher_ in production) and verify the driver marshals them onto the driver
+  // dispatcher.
   ASSERT_EQ(fdf::RunOnDispatcherSync(usb_dispatcher->async_dispatcher(),
                                      [&] {
-                                       EXPECT_TRUE(fake_usb.SendHciEvent({0x01, 0x01, 0x02}));
-                                       EXPECT_TRUE(fake_usb.SendOneBulkInResponse({0x04, 0x05}));
+                                       EXPECT_TRUE(fake_usb->SendHciEvent({0x01, 0x01, 0x02}));
+                                       EXPECT_TRUE(fake_usb->SendOneBulkInResponse({0x04, 0x05}));
                                      })
                 .status_value(),
             ZX_OK);
 
   // Wait for both marshaled packets to reach the FIDL client, then tear down the device cleanly.
-  runtime->RunUntil([&] { return collector.events == 1 && collector.acls == 1; },
-                    zx::duration::infinite());
+  driver_test.runtime().RunUntil([&] { return collector.events == 1 && collector.acls == 1; },
+                                 zx::duration::infinite());
   hci_client = {};
 
-  dut->UnbindOp();
-  EXPECT_EQ(dut->WaitUntilUnbindReplyCalled(), ZX_OK);
-  EXPECT_EQ(dut->UnbindReplyCallStatus(), ZX_OK);
-  dut->ReleaseOp();
-  fake_usb.Unplug();
+  ASSERT_EQ(driver_test.StopDriver().status_value(), ZX_OK);
+  driver_test.RunInEnvironmentTypeContext([](TestEnvironment& env) { env.fake_usb().Unplug(); });
 }
 
 }  // namespace

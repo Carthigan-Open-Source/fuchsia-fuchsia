@@ -3,10 +3,12 @@
 // found in the LICENSE file.
 
 use crate::BatteryInfoSource;
-use crate::battery_info_recorders::{BatteryInfoRecorders, FaultRecoveryEvent, RecorderConfig};
+use crate::battery_info_recorders::{
+    BatteryInfoRecorders, ChargerInspectSnapshot, FaultRecoveryEvent, RecorderConfig,
+};
 use crate::cache::{
-    Cache, CachedStatus, Overtaken, Sample, SampleChange, StatusFields, Subscription,
-    duplicate_lease,
+    Cache, CachedStatus, Overtaken, Sample, SampleChange, SampleOutcome, StatusFields,
+    Subscription, duplicate_lease,
 };
 use crate::polisher::{LevelChecker, Polisher};
 use anyhow::{Context as _, Error, anyhow};
@@ -724,11 +726,15 @@ impl BatteryManager {
         }
     }
 
+    /// Updates recorders, polishes raw battery data, and evaluates suspension policy.
+    /// `charger_updated` is true only when this update carried a new charger push or a changed
+    /// charger sample, gating `input_current` recording.
     async fn process_battery_info(
         &self,
         info: fpower::BatteryInfo,
         inspect_charge_source: Option<fpower::ChargeSource>,
         sag: Option<fsystem::ActivityGovernorProxy>,
+        charger_updated: bool,
     ) -> fpower::BatteryInfo {
         let start_time_ns = get_current_time();
         let raw_level = info.level_percent;
@@ -736,14 +742,14 @@ impl BatteryManager {
         let recovery_event = self.info_recorders.update(raw_level, new_charge_status);
         self.info_recorders.record_raw_level_on_change(&info);
 
-        // Detect when the charger reports charge termination (`ChargePhase::Done`) while online
-        // and in an active charging mode (not discharging, OTG, or passthrough), but the raw fuel
-        // gauge SOC is still below `FULL_CHARGE_MIN_LEVEL_PERCENT` (95%). `resolve_charger_state`
-        // maps this condition to `ChargeStatus::NotCharging` to prevent `Polisher` from splicing
-        // the UI level to 100%, so we inspect the cached charger status directly to record the
-        // premature termination in Inspect diagnostics.
-        let premature_charge_done = self.cache.with_cached(|cached| {
-            cached.charger.is_some_and(|charger| {
+        let charger_inspect = self.cache.with_cached(|cached| {
+            // Detect when the charger reports charge termination (`ChargePhase::Done`) while
+            // online and in an active charging mode (not discharging, OTG, or passthrough), but
+            // the raw fuel gauge SOC is still below `FULL_CHARGE_MIN_LEVEL_PERCENT` (95%).
+            // `resolve_charger_state` maps this condition to `ChargeStatus::NotCharging` to
+            // prevent `Polisher` from splicing the UI level to 100%, so we inspect the cached
+            // charger status directly to record the premature termination in Inspect diagnostics.
+            let premature_charge_done = cached.charger.is_some_and(|charger| {
                 charger.online.unwrap_or(false)
                     && !matches!(
                         charger.operating_mode,
@@ -755,7 +761,17 @@ impl BatteryManager {
                     )
                     && charger.charge_phase == Some(fcharger::ChargePhase::Done)
                     && raw_level.is_some_and(|level| level < FULL_CHARGE_MIN_LEVEL_PERCENT)
-            })
+            });
+            ChargerInspectSnapshot {
+                charge_phase: cached.charger.and_then(|c| c.charge_phase),
+                // Only record `input_current_ua` when the charger status itself was updated;
+                // battery-only pushes leave `cached.charger` stale.
+                input_current_ua: charger_updated
+                    .then(|| cached.charger.and_then(|c| c.input_current_ua))
+                    .flatten(),
+                premature_charge_done,
+                charge_source: inspect_charge_source,
+            }
         });
 
         let old_is_plugged_in = Polisher::is_plugged_in(&self.cached_battery_info.borrow());
@@ -777,7 +793,7 @@ impl BatteryManager {
 
         let timestamp_ns = *info.timestamp.get_or_insert_with(get_current_time);
 
-        self.publish_to_inspect(&info, premature_charge_done, inspect_charge_source);
+        self.info_recorders.record_battery_update(&info, charger_inspect);
         // Recorded after the update's own anomalies, so that the start of flapping is not
         // replaced by the non-positive current that usually follows a reconnect.
         self.info_recorders.record_charger_flap_event(flap_event, timestamp_ns);
@@ -896,7 +912,7 @@ impl BatteryManager {
         sag: Option<fsystem::ActivityGovernorProxy>,
     ) -> bool {
         let mut sampled = matches!(update, DriverUpdate::Sampled(_) | DriverUpdate::Resumed { .. });
-        let wake_lease = match update {
+        let (wake_lease, charger_updated) = match update {
             DriverUpdate::BatteryConnected { spec, subscription, proxy } => {
                 self.cache.battery_connected(spec, subscription, proxy);
                 self.last_applied_driver_state.borrow_mut().battery.reset();
@@ -928,18 +944,18 @@ impl BatteryManager {
                 if !superseded {
                     self.cache.publish_battery(&status, wake_lease.as_ref());
                 }
-                wake_lease
+                (wake_lease, false)
             }
             // Republish so clients see the battery is gone and the charging wake lease is
             // re-evaluated, rather than latching the last state the battery reported.
             DriverUpdate::BatteryGone => {
                 self.cache.battery_gone();
                 self.info_recorders.record_disconnected();
-                None
+                (None, false)
             }
             DriverUpdate::LegacyBatteryInfo { info, wake_lease } => {
                 let inspect_charge_source = info.charge_source;
-                let info = self.process_battery_info(info, inspect_charge_source, sag).await;
+                let info = self.process_battery_info(info, inspect_charge_source, sag, false).await;
                 self.update_cached_battery_info(info, wake_lease);
                 return true;
             }
@@ -975,22 +991,25 @@ impl BatteryManager {
                         }
                     }
                 }
+                let charger_updated = repeat == PushRepeat::No
+                    && self.cache.with_cached(|cached| cached.charger != Some(&status));
                 if !superseded {
                     self.cache.publish_charger(&status, wake_lease.as_ref());
                 }
-                wake_lease.or(overtaken_push_lease)
+                (wake_lease.or(overtaken_push_lease), charger_updated)
             }
             // Republish so clients see the battery-only view and the charging wake lease is
             // re-evaluated, rather than latching the last state the charger reported.
             DriverUpdate::ChargerGone => {
                 self.cache.charger_gone();
                 self.info_recorders.record_charger_disconnect();
-                None
+                (None, false)
             }
             // A sample is stored here rather than when it is read, so that it is applied in order
             // with the drivers' pushes. The battery is not re-read as on a charger update.
             DriverUpdate::Sampled(sample) => {
-                let (change, wake_lease) = self.cache.apply_sample(sample);
+                let SampleOutcome { change, charger_changed, wake_lease } =
+                    self.cache.apply_sample(sample);
                 match change {
                     SampleChange::Unchanged => return false,
                     // A sample taken for battery-manager's own sample interval is reported
@@ -1005,7 +1024,9 @@ impl BatteryManager {
                     {
                         return false;
                     }
-                    SampleChange::InternalDue | SampleChange::StatusChanged => wake_lease,
+                    SampleChange::InternalDue | SampleChange::StatusChanged => {
+                        (wake_lease, charger_changed)
+                    }
                 }
             }
             DriverUpdate::Resumed { wake_lease } => {
@@ -1022,7 +1043,7 @@ impl BatteryManager {
                     // does too, as on a charger update.
                     Ok(Overtaken::Push { lease }) => {
                         sampled = false;
-                        wake_lease.or(lease)
+                        (wake_lease.or(lease), false)
                     }
                     Ok(Overtaken::Nothing) => {
                         // A re-read that repeats the cached status finds it polished already, as
@@ -1034,7 +1055,7 @@ impl BatteryManager {
                         if repeated && !self.data_polisher.borrow().is_level_rate_limited() {
                             return false;
                         }
-                        wake_lease
+                        (wake_lease, false)
                     }
                     Err(e) => {
                         self.info_recorders.record_battery_refresh_error();
@@ -1056,7 +1077,8 @@ impl BatteryManager {
                 if has_charger { info.charge_source } else { Some(fpower::ChargeSource::Unknown) };
             (info, inspect_charge_source)
         });
-        let info = self.process_battery_info(raw_info, inspect_charge_source, sag).await;
+        let info =
+            self.process_battery_info(raw_info, inspect_charge_source, sag, charger_updated).await;
         let sample_interval = needs_battery_sampling(&info).then_some(BATTERY_SAMPLE_INTERVAL);
         self.cache.set_battery_sample_interval(sample_interval);
         // Samples are taken for governors, periodic timer polling, or resume polling. Watchers
@@ -1123,15 +1145,6 @@ impl BatteryManager {
             .context("FIDL error querying battery status")?
             .map_err(|e| anyhow!("Failed to read battery status: {e:?}"))?;
         Ok(self.cache.publish_battery_reread(&status, sequence, lease))
-    }
-
-    fn publish_to_inspect(
-        &self,
-        info: &fpower::BatteryInfo,
-        premature_charge_done: bool,
-        charge_source: Option<fpower::ChargeSource>,
-    ) {
-        self.info_recorders.record_battery_update(info, premature_charge_done, charge_source);
     }
 
     pub fn get_battery_info_copy(&self) -> fpower::BatteryInfo {
@@ -1496,7 +1509,7 @@ impl BatteryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battery_info_recorders::PersistenceDirs;
+    use crate::battery_info_recorders::{BatteryChargePhase, BatteryChargeStatus, PersistenceDirs};
     use crate::cache::testing::{HeldReads, held_battery_driver, is_released};
     use assert_matches::assert_matches;
     use async_utils::hanging_get::server::HangingGet;
@@ -4983,6 +4996,267 @@ mod tests {
                     last_anomaly_reason: "charging_with_non_positive_current",
                 },
             },
+        });
+    }
+
+    /// Verifies that battery-manager records charge_phase and input_current from charger pushes
+    /// and samples without re-recording stale input current on battery-only pushes, and anchors
+    /// level_percent across charge_status transitions.
+    #[fuchsia::test]
+    async fn test_battery_manager_records_charge_phase_input_current_and_level_anchors() {
+        const LEVEL_FULL: f32 = 100.0;
+        const VOLTAGE_CHARGING_UV: u32 = 4_350_000;
+        const VOLTAGE_PUSH_ONLY_UV: u32 = 4_360_000;
+        const VOLTAGE_SAMPLE_ONLY_UV: u32 = 4_370_000;
+        const BATTERY_CHARGING_CURRENT_UA: i32 = 500_000;
+        const BATTERY_DISCHARGING_CURRENT_UA: i32 = -100_000;
+        const INPUT_CURRENT_FAST_UA: i32 = 1_500_000;
+        const INPUT_CURRENT_SAMPLED_UA: i32 = 1_200_000;
+        const INPUT_CURRENT_TAPER_UA: i32 = 800_000;
+        const INPUT_CURRENT_ZERO_UA: i32 = 0;
+
+        let (_dir, battery_manager) = create_manager();
+
+        let initial_battery = fbattery::Status {
+            present: Some(true),
+            level_percent: Some(LEVEL_FULL),
+            voltage_uv: Some(VOLTAGE_CHARGING_UV),
+            current_ua: Some(BATTERY_CHARGING_CURRENT_UA),
+            ..Default::default()
+        };
+        let battery_get_status = Rc::new(RefCell::new(initial_battery.clone()));
+        let battery_get_status_server = battery_get_status.clone();
+        let (battery_proxy, mut battery_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fbattery::BatteryMarker>();
+        let _battery_driver_task = fasync::Task::local(async move {
+            while let Ok(Some(req)) = battery_stream.try_next().await {
+                match req {
+                    fbattery::BatteryRequest::GetStatus { responder } => {
+                        let status = battery_get_status_server.borrow().clone();
+                        let _ = responder.send(Ok(&status));
+                    }
+                    other => panic!("Unexpected battery request: {other:?}"),
+                }
+            }
+        });
+        assert!(
+            !battery_manager
+                .apply_update(
+                    DriverUpdate::BatteryConnected {
+                        spec: None,
+                        subscription: Subscription::from_driver(None, None, None),
+                        proxy: battery_proxy,
+                    },
+                    None,
+                )
+                .await
+        );
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, initial_battery.clone()), None)
+                .await
+        );
+
+        let (charger_proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+        assert!(
+            !battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerConnected {
+                        spec: None,
+                        subscription: Subscription::from_driver(None, None, None),
+                        proxy: charger_proxy,
+                    },
+                    None,
+                )
+                .await
+        );
+
+        // 1. Initial charger push: Fast charge with 1.5A input current.
+        let fast_charger = fcharger::Status {
+            input_current_ua: Some(INPUT_CURRENT_FAST_UA),
+            ..usb_charger(fcharger::ChargePhase::Fast)
+        };
+        assert!(battery_manager.apply_update(charger_push(&fast_charger, None), None).await);
+
+        // 2. Battery-only push changing voltage must NOT re-record cached input_current.
+        let voltage_only_battery =
+            fbattery::Status { voltage_uv: Some(VOLTAGE_PUSH_ONLY_UV), ..initial_battery };
+        *battery_get_status.borrow_mut() = voltage_only_battery.clone();
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, voltage_only_battery.clone()), None)
+                .await
+        );
+
+        // 3. Battery-only periodic sample changing voltage must NOT record cached input_current.
+        let sampled_battery = fbattery::Status {
+            voltage_uv: Some(VOLTAGE_SAMPLE_ONLY_UV),
+            ..voltage_only_battery.clone()
+        };
+        assert!(!apply_battery_sample(&battery_manager, &sampled_battery, None).await);
+
+        // 4. Periodic charger sample changing only input_current records input_current without
+        //    duplicating charge_phase, even when user-visible fields do not change. A subsequent
+        //    push repeating that sampled status must not duplicate input_current either.
+        let sampled_fast = fcharger::Status {
+            input_current_ua: Some(INPUT_CURRENT_SAMPLED_UA),
+            ..fast_charger.clone()
+        };
+        assert!(!apply_charger_sample(&battery_manager, &sampled_fast, None).await);
+        assert!(battery_manager.apply_update(charger_push(&sampled_fast, None), None).await);
+
+        // 5. Charger progresses to Taper -> Done (Charging -> Full at 100%) -> Unplugged
+        //    (Full -> Discharging at 100%).
+        let taper_charger = fcharger::Status {
+            input_current_ua: Some(INPUT_CURRENT_TAPER_UA),
+            ..usb_charger(fcharger::ChargePhase::Taper)
+        };
+        assert!(battery_manager.apply_update(charger_push(&taper_charger, None), None).await);
+
+        let done_charger = fcharger::Status {
+            input_current_ua: Some(INPUT_CURRENT_ZERO_UA),
+            ..usb_charger(fcharger::ChargePhase::Done)
+        };
+        assert!(battery_manager.apply_update(charger_push(&done_charger, None), None).await);
+
+        *battery_get_status.borrow_mut() = fbattery::Status {
+            current_ua: Some(BATTERY_DISCHARGING_CURRENT_UA),
+            ..voltage_only_battery.clone()
+        };
+        let unplugged = fcharger::Status {
+            input_current_ua: Some(INPUT_CURRENT_ZERO_UA),
+            ..unplugged_charger()
+        };
+        assert!(battery_manager.apply_update(charger_push(&unplugged, None), None).await);
+
+        // 6. Charger reconnects in Fast (Discharging -> Charging) and then disappears while Fast
+        //    is active, transitioning charge_phase to Unknown without re-recording input_current.
+        *battery_get_status.borrow_mut() = voltage_only_battery;
+        assert!(battery_manager.apply_update(charger_push(&fast_charger, None), None).await);
+        assert!(battery_manager.apply_update(DriverUpdate::ChargerGone, None).await);
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            power_observability_state_recorders: contains {
+                level_percent: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    LEVEL_FULL as u64,
+                                    LEVEL_FULL as u64,
+                                    LEVEL_FULL as u64,
+                                    LEVEL_FULL as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                charge_status: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargeStatus::Charging as u64,
+                                    BatteryChargeStatus::Full as u64,
+                                    BatteryChargeStatus::Discharging as u64,
+                                    BatteryChargeStatus::Charging as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                charge_phase: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargePhase::Fast as u64,
+                                    BatteryChargePhase::Taper as u64,
+                                    BatteryChargePhase::Done as u64,
+                                    BatteryChargePhase::None as u64,
+                                    BatteryChargePhase::Fast as u64,
+                                    BatteryChargePhase::Unknown as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                input_current: contains {
+                    metadata: contains {
+                        name: "input_current",
+                        type: "numeric",
+                        units: "uA",
+                    },
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    i64::from(INPUT_CURRENT_FAST_UA),
+                                    i64::from(INPUT_CURRENT_SAMPLED_UA),
+                                    i64::from(INPUT_CURRENT_TAPER_UA),
+                                    i64::from(INPUT_CURRENT_ZERO_UA),
+                                    i64::from(INPUT_CURRENT_ZERO_UA),
+                                    i64::from(INPUT_CURRENT_FAST_UA),
+                                ],
+                            }
+                        }
+                    }
+                },
+            }
+        });
+    }
+
+    /// Verifies that a leased charger push repeating a non-waking sample forwards its wake lease
+    /// without recording a duplicate `input_current` sample.
+    #[fuchsia::test]
+    async fn test_leased_charger_repeat_push_does_not_duplicate_input_current() {
+        const BATTERY_LEVEL: f32 = 90.0;
+        const CHARGING_CURRENT_UA: i32 = 500_000;
+        const INPUT_CURRENT_TRICKLE_UA: i32 = 500_000;
+        const INPUT_CURRENT_SAMPLED_UA: i32 = 1_200_000;
+
+        let charging_90 = fbattery::Status {
+            current_ua: Some(CHARGING_CURRENT_UA),
+            ..discharging_battery(BATTERY_LEVEL)
+        };
+        let trickle = fcharger::Status {
+            input_current_ua: Some(INPUT_CURRENT_TRICKLE_UA),
+            ..usb_charger(fcharger::ChargePhase::Trickle)
+        };
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery_and_charger(&charging_90, &trickle).await;
+
+        let sampled = fcharger::Status {
+            source_type: Some(fcharger::SourceType::Ac),
+            input_current_ua: Some(INPUT_CURRENT_SAMPLED_UA),
+            ..trickle
+        };
+        assert!(apply_charger_sample(&battery_manager, &sampled, None).await);
+        let (info, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.charge_source, Some(fpower::ChargeSource::AcAdapter));
+        assert!(watcher_lease.is_none());
+
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        assert!(battery_manager.apply_update(charger_push(&sampled, Some(push_lease)), None).await);
+        let (info, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.charge_source, Some(fpower::ChargeSource::AcAdapter));
+        let watcher_lease = watcher_lease.expect("the repeat push should forward its wake lease");
+        assert_same_lease(&watcher_lease, &push_lease_peer);
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            power_observability_state_recorders: contains {
+                input_current: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![i64::from(INPUT_CURRENT_SAMPLED_UA)],
+                            }
+                        }
+                    }
+                },
+            }
         });
     }
 }

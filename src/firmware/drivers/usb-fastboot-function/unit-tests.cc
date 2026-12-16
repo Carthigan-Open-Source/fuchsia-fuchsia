@@ -25,8 +25,45 @@ constexpr uint32_t kBulkInEp = 2;
 
 class TestEndpoint : public fake_usb_endpoint::FakeEndpoint {
  public:
+  void GetInfo(GetInfoCompleter::Sync& completer) override {
+    bool use_base = false;
+    bool supports_sg = false;
+    {
+      std::scoped_lock _(lock_);
+      use_base = !expected_get_info_.empty();
+      supports_sg = supports_scatter_gather_;
+    }
+    if (use_base) {
+      FakeEndpoint::GetInfo(completer);
+      return;
+    }
+    if (!supports_sg) {
+      completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+      return;
+    }
+    completer.Reply(fit::ok(fuchsia_hardware_usb_endpoint::EndpointInfo::WithBulk(
+        fuchsia_hardware_usb_endpoint::BulkEndpointInfo().supports_scatter_gather(true))));
+  }
+
+  void set_supports_scatter_gather(bool supports_sg) {
+    std::scoped_lock _(lock_);
+    supports_scatter_gather_ = supports_sg;
+  }
+
   void QueueRequests(QueueRequestsRequest& request,
                      QueueRequestsCompleter::Sync& completer) override {
+    {
+      std::scoped_lock _(lock_);
+      for (const auto& req : request.req()) {
+        size_t total_size = 0;
+        if (req.data().has_value()) {
+          for (const auto& region : *req.data()) {
+            total_size += region.size().value_or(0);
+          }
+        }
+        queued_request_sizes_.push_back(total_size);
+      }
+    }
     fake_usb_endpoint::FakeEndpoint::QueueRequests(request, completer);
     if (on_queue_requests_) {
       on_queue_requests_();
@@ -41,14 +78,29 @@ class TestEndpoint : public fake_usb_endpoint::FakeEndpoint {
     fake_usb_endpoint::FakeEndpoint::CancelAll(completer);
   }
 
+  void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    if (register_vmo_limit_.has_value() && request.vmo_ids().size() > *register_vmo_limit_) {
+      request.vmo_ids().resize(*register_vmo_limit_);
+    }
+    fake_usb_endpoint::FakeEndpoint::RegisterVmos(request, completer);
+  }
+
   void SetOnQueueRequests(fit::closure callback) { on_queue_requests_ = std::move(callback); }
   void SetOnCancelAll(fit::closure callback) { on_cancel_all_ = std::move(callback); }
+  void set_register_vmo_limit(std::optional<size_t> limit) { register_vmo_limit_ = limit; }
   bool cancel_all_called() const { return cancel_all_called_; }
+  std::vector<size_t> queued_request_sizes() {
+    std::scoped_lock _(lock_);
+    return queued_request_sizes_;
+  }
 
  private:
   fit::closure on_queue_requests_;
   fit::closure on_cancel_all_;
+  std::optional<size_t> register_vmo_limit_;
   bool cancel_all_called_ = false;
+  bool supports_scatter_gather_ __TA_GUARDED(lock_) = false;
+  std::vector<size_t> queued_request_sizes_ __TA_GUARDED(lock_);
 };
 
 class FakeUsbFunction
@@ -736,6 +788,379 @@ TEST_F(UsbFastbootFunctionTest, ReceiveFailsOnIoRefusedMidDownload) {
 
   t.join();
   EXPECT_EQ(rx_status.load(), ZX_ERR_IO_REFUSED);
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+TEST_F(UsbFastbootFunctionTest, VmosRegisteredOnlyWhileConfigured) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+  });
+
+  EnableUsb();
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), kMaxRequestCount);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), kMaxRequestCount);
+  });
+
+  // Duplicate SetConfigured(true) must not register additional VMOs.
+  fidl::Result dup_cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(dup_cfg.is_ok()) << dup_cfg.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), kMaxRequestCount);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), kMaxRequestCount);
+  });
+
+  fidl::Result uncfg = function_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }});
+  ASSERT_TRUE(uncfg.is_ok()) << uncfg.error_value().FormatDescription();
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+  });
+
+  // Re-configuring registers fresh VMOs and allows transfers.
+  EnableUsb();
+  const std::string_view test_data = "getvar:all";
+  std::thread t([&] {
+    auto res = client()->Receive(0);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+    ValidateVmo(res.value()->data, test_data);
+  });
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, test_data.size());
+  });
+  t.join();
+
+  // Direct StopDriver() while configured must unpin all registered VMOs.
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+  });
+}
+
+TEST_F(UsbFastbootFunctionTest, ConfigureRollbackOnRegisterVmosFailure) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkInEp).set_register_vmo_limit(2);
+  });
+
+  fidl::Result cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_error());
+  ASSERT_TRUE(cfg.error_value().is_domain_error());
+  EXPECT_EQ(cfg.error_value().domain_error(), ZX_ERR_NO_MEMORY);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.disabled_endpoints().size(), 2u);
+    env.fake_dev_.fake_endpoint(kBulkInEp).set_register_vmo_limit(std::nullopt);
+  });
+
+  auto recv_res = client()->Receive(0);
+  ASSERT_TRUE(recv_res.ok());
+  EXPECT_TRUE(recv_res->is_error());
+  if (recv_res->is_error()) {
+    EXPECT_EQ(recv_res->error_value(), ZX_ERR_UNAVAILABLE);
+  }
+
+  // Subsequent configuration must recover cleanly and register the full request pools.
+  EnableUsb();
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), kMaxRequestCount);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), kMaxRequestCount);
+  });
+
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+std::vector<uint8_t> MakeTestPayload(size_t size) {
+  std::vector<uint8_t> payload(size);
+  for (size_t i = 0; i < size; ++i) {
+    payload[i] = static_cast<uint8_t>(((i * 31u) + 7u) & 0xffu);
+  }
+  return payload;
+}
+
+void ValidateVmoBytes(const zx::vmo& vmo, const std::vector<uint8_t>& expected) {
+  fzl::VmoMapper mapper;
+  ASSERT_EQ(ZX_OK, mapper.Map(vmo));
+  size_t content_size = 0;
+  ASSERT_EQ(ZX_OK, vmo.get_prop_content_size(&content_size));
+  ASSERT_EQ(content_size, expected.size());
+  EXPECT_EQ(0, memcmp(mapper.start(), expected.data(), expected.size()));
+}
+
+TEST_F(UsbFastbootFunctionTest, NonScatterGatherFallsBackTo4KiB) {
+  driver_test_.RunInDriverContext([](UsbFastbootFunction& driver) {
+    EXPECT_EQ(driver.bulk_out_request_size(), kBulkRequestSize);
+    EXPECT_EQ(driver.bulk_in_request_size(), kBulkRequestSize);
+  });
+
+  EnableUsb();
+
+  // Multi-chunk RX splits into kBulkRequestSize (4 KiB) chunks plus a packet-rounded tail.
+  const std::vector<uint8_t> rx_payload = MakeTestPayload(kBulkRequestSize + 1500);
+  std::thread rx_thread([&] {
+    auto res = client()->Receive(rx_payload.size());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    ValidateVmoBytes(res.value()->data, rx_payload);
+  });
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      pending = env.fake_dev_.fake_endpoint(kBulkOutEp).pending_request_count();
+    });
+    return pending == 2u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    auto& ep = env.fake_dev_.fake_endpoint(kBulkOutEp);
+    EXPECT_EQ(ep.queued_request_sizes(), (std::vector<size_t>{kBulkRequestSize, 3 * kPacketSize}));
+    ep.RequestComplete(
+        ZX_OK, std::vector<uint8_t>(rx_payload.begin(), rx_payload.begin() + kBulkRequestSize));
+    ep.RequestComplete(
+        ZX_OK, std::vector<uint8_t>(rx_payload.begin() + kBulkRequestSize, rx_payload.end()));
+  });
+  rx_thread.join();
+
+  // Multi-chunk TX splits into kBulkRequestSize (4 KiB) chunks plus a trailing chunk.
+  const std::vector<uint8_t> tx_payload = MakeTestPayload(kBulkRequestSize + 700);
+  fzl::OwnedVmoMapper send_vmo;
+  ASSERT_EQ(ZX_OK, send_vmo.CreateAndMap(tx_payload.size(), "test"));
+  ASSERT_EQ(ZX_OK, send_vmo.vmo().set_prop_content_size(tx_payload.size()));
+  memcpy(send_vmo.start(), tx_payload.data(), tx_payload.size());
+
+  std::thread tx_thread([&] {
+    auto res = client()->Send(send_vmo.Release());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+  });
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      pending = env.fake_dev_.fake_endpoint(kBulkInEp).pending_request_count();
+    });
+    return pending == 2u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    auto& ep = env.fake_dev_.fake_endpoint(kBulkInEp);
+    EXPECT_EQ(ep.queued_request_sizes(), (std::vector<size_t>{kBulkRequestSize, 700}));
+    auto first_chunk = ep.ReadPendingRequestData();
+    ASSERT_TRUE(first_chunk.is_ok());
+    EXPECT_EQ(*first_chunk,
+              std::vector<uint8_t>(tx_payload.begin(), tx_payload.begin() + kBulkRequestSize));
+    ep.RequestComplete(ZX_OK, kBulkRequestSize);
+
+    auto second_chunk = ep.ReadPendingRequestData();
+    ASSERT_TRUE(second_chunk.is_ok());
+    EXPECT_EQ(*second_chunk,
+              std::vector<uint8_t>(tx_payload.begin() + kBulkRequestSize, tx_payload.end()));
+    ep.RequestComplete(ZX_OK, 700);
+  });
+  tx_thread.join();
+
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+class UsbFastbootExplicitGetInfoTest : public UsbFastbootFunctionTest {
+ protected:
+  void SetUp() override {
+    driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+      env.fake_dev_.fake_endpoint(kBulkOutEp)
+          .ExpectGetInfo(
+              ZX_OK, fuchsia_hardware_usb_endpoint::EndpointInfo::WithBulk(
+                         fuchsia_hardware_usb_endpoint::BulkEndpointInfo().supports_scatter_gather(
+                             false)));
+      env.fake_dev_.fake_endpoint(kBulkInEp).ExpectGetInfo(
+          ZX_OK, fuchsia_hardware_usb_endpoint::EndpointInfo::WithControl({}));
+    });
+    UsbFastbootFunctionTest::SetUp();
+  }
+};
+
+TEST_F(UsbFastbootExplicitGetInfoTest, NonScatterGatherOrNonBulkInfoFallsBackTo4KiB) {
+  driver_test_.RunInDriverContext([](UsbFastbootFunction& driver) {
+    EXPECT_EQ(driver.bulk_out_request_size(), kBulkRequestSize);
+    EXPECT_EQ(driver.bulk_in_request_size(), kBulkRequestSize);
+  });
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+class UsbFastbootScatterGatherTest : public UsbFastbootFunctionTest {
+ protected:
+  void SetUp() override {
+    driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+      env.fake_dev_.fake_endpoint(kBulkOutEp).set_supports_scatter_gather(true);
+      env.fake_dev_.fake_endpoint(kBulkInEp).set_supports_scatter_gather(true);
+    });
+    UsbFastbootFunctionTest::SetUp();
+  }
+};
+
+TEST_F(UsbFastbootScatterGatherTest, ProbesScatterGatherBulkRequestSize) {
+  driver_test_.RunInDriverContext([](UsbFastbootFunction& driver) {
+    EXPECT_EQ(driver.bulk_out_request_size(), kScatterGatherBulkRequestSize);
+    EXPECT_EQ(driver.bulk_in_request_size(), kScatterGatherBulkRequestSize);
+  });
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+TEST_F(UsbFastbootScatterGatherTest, MultiPageReceiveShortPacketBoundary) {
+  EnableUsb();
+
+  const size_t tail_bytes = 1500;
+  const std::vector<uint8_t> payload = MakeTestPayload(kScatterGatherBulkRequestSize + tail_bytes);
+  std::thread rx_thread([&] {
+    auto res = client()->Receive(payload.size());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    ValidateVmoBytes(res.value()->data, payload);
+  });
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      pending = env.fake_dev_.fake_endpoint(kBulkOutEp).pending_request_count();
+    });
+    return pending == 2u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    auto& ep = env.fake_dev_.fake_endpoint(kBulkOutEp);
+    EXPECT_EQ(ep.queued_request_sizes(),
+              (std::vector<size_t>{kScatterGatherBulkRequestSize, 3 * kPacketSize}));
+    ep.RequestComplete(
+        ZX_OK,
+        std::vector<uint8_t>(payload.begin(), payload.begin() + kScatterGatherBulkRequestSize));
+    ep.RequestComplete(ZX_OK, std::vector<uint8_t>(payload.begin() + kScatterGatherBulkRequestSize,
+                                                   payload.end()));
+  });
+
+  rx_thread.join();
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+TEST_F(UsbFastbootScatterGatherTest, MultiPageReceiveExactPacketMultipleBoundary) {
+  EnableUsb();
+
+  const std::vector<uint8_t> payload = MakeTestPayload(kScatterGatherBulkRequestSize + kPacketSize);
+  std::thread rx_thread([&] {
+    auto res = client()->Receive(payload.size());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    ValidateVmoBytes(res.value()->data, payload);
+  });
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      pending = env.fake_dev_.fake_endpoint(kBulkOutEp).pending_request_count();
+    });
+    return pending == 2u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    auto& ep = env.fake_dev_.fake_endpoint(kBulkOutEp);
+    EXPECT_EQ(ep.queued_request_sizes(),
+              (std::vector<size_t>{kScatterGatherBulkRequestSize, kPacketSize}));
+    ep.RequestComplete(
+        ZX_OK,
+        std::vector<uint8_t>(payload.begin(), payload.begin() + kScatterGatherBulkRequestSize));
+    ep.RequestComplete(ZX_OK, std::vector<uint8_t>(payload.begin() + kScatterGatherBulkRequestSize,
+                                                   payload.end()));
+  });
+
+  rx_thread.join();
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+TEST_F(UsbFastbootScatterGatherTest, MultiPageSendAfterSmallSend) {
+  EnableUsb();
+
+  // Send a small response first to exercise request-buffer size reset on subsequent multi-page TX.
+  const std::string_view small_response = "OKAY0.4";
+  {
+    fzl::OwnedVmoMapper small_vmo;
+    InitializeSendVmo(small_vmo, small_response);
+    std::thread small_tx_thread([&] {
+      auto res = client()->Send(small_vmo.Release());
+      ASSERT_TRUE(res.ok());
+      ASSERT_TRUE(res->is_ok());
+    });
+    driver_test_.runtime().RunUntil([&] {
+      size_t pending = 0;
+      driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+        pending = env.fake_dev_.fake_endpoint(kBulkInEp).pending_request_count();
+      });
+      return pending == 1u;
+    });
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      auto& ep = env.fake_dev_.fake_endpoint(kBulkInEp);
+      auto chunk = ep.ReadPendingRequestData();
+      ASSERT_TRUE(chunk.is_ok());
+      EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(chunk->data()), chunk->size()),
+                small_response);
+      ep.RequestComplete(ZX_OK, small_response.size());
+    });
+    small_tx_thread.join();
+  }
+
+  const size_t tail_bytes = 1500;
+  const std::vector<uint8_t> payload = MakeTestPayload(kScatterGatherBulkRequestSize + tail_bytes);
+  fzl::OwnedVmoMapper send_vmo;
+  ASSERT_EQ(ZX_OK, send_vmo.CreateAndMap(payload.size(), "test"));
+  ASSERT_EQ(ZX_OK, send_vmo.vmo().set_prop_content_size(payload.size()));
+  memcpy(send_vmo.start(), payload.data(), payload.size());
+
+  std::thread tx_thread([&] {
+    auto res = client()->Send(send_vmo.Release());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+  });
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      pending = env.fake_dev_.fake_endpoint(kBulkInEp).pending_request_count();
+    });
+    return pending == 2u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    auto& ep = env.fake_dev_.fake_endpoint(kBulkInEp);
+    EXPECT_EQ(
+        ep.queued_request_sizes(),
+        (std::vector<size_t>{small_response.size(), kScatterGatherBulkRequestSize, tail_bytes}));
+
+    auto first_chunk = ep.ReadPendingRequestData();
+    ASSERT_TRUE(first_chunk.is_ok());
+    EXPECT_EQ(*first_chunk, std::vector<uint8_t>(payload.begin(),
+                                                 payload.begin() + kScatterGatherBulkRequestSize));
+    ep.RequestComplete(ZX_OK, kScatterGatherBulkRequestSize);
+
+    auto second_chunk = ep.ReadPendingRequestData();
+    ASSERT_TRUE(second_chunk.is_ok());
+    EXPECT_EQ(*second_chunk,
+              std::vector<uint8_t>(payload.begin() + kScatterGatherBulkRequestSize, payload.end()));
+    ep.RequestComplete(ZX_OK, tail_bytes);
+  });
+
+  tx_thread.join();
   ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
 

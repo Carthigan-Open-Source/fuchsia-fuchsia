@@ -108,11 +108,17 @@ impl RecordRange {
     /// Build a new `RecordRange` from the whence, start and length information in the flock
     /// struct. The opened file is used when the position needs to be considered from the local
     /// position of the file or the end of the file.
-    fn build(flock: &uapi::flock, file: &FileObject) -> Result<RecordRange, Errno> {
+    fn build(
+        current_task: &CurrentTask,
+        flock: &uapi::flock,
+        file: &FileObject,
+    ) -> Result<RecordRange, Errno> {
         let origin: __kernel_off_t = match flock.l_whence as u32 {
             SEEK_SET => 0,
             SEEK_CUR => file.offset.read(),
-            SEEK_END => file.node().info().size.try_into().map_err(|_| errno!(EINVAL))?,
+            SEEK_END => {
+                file.node().get_size(current_task)?.try_into().map_err(|_| errno!(EINVAL))?
+            }
             _ => {
                 return error!(EINVAL);
             }
@@ -431,7 +437,7 @@ impl RecordLocks {
         }
         let owner: RecordLockOwner = RecordLockOwner::new(current_task, cmd, file);
         let lock_type = RecordLockType::build(&flock)?;
-        let range = RecordRange::build(&flock, file)?;
+        let range = RecordRange::build(current_task, &flock, file)?;
         if cmd.is_get() {
             let lock_type = lock_type.ok_or_else(|| errno!(EINVAL))?;
             Ok(self.state.lock().get_conflicting_lock(owner, lock_type, &range).or_else(|| {
@@ -482,6 +488,16 @@ impl RecordLocks {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::fs::tmpfs::TmpFs;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::{
+        DirEntry, FileOps, FsNode, FsNodeInfo, FsNodeOps, NamespaceNode, fs_node_impl_not_dir,
+    };
+    use crate::{fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekable};
+    use starnix_uapi::file_mode::FileMode;
+    use starnix_uapi::open_flags::OpenFlags;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[::fuchsia::test]
     fn test_range_intersects() {
@@ -537,5 +553,90 @@ mod test {
         assert_eq!(r1 + RecordRange::new(26, 2), vec!(RecordRange::new(25, 3)));
         assert_eq!(r1 + RecordRange::new(26, 8), vec!(RecordRange::new(25, 9)));
         assert_eq!(r1 + RecordRange::new(26, 0), vec!(RecordRange::new(25, 0)));
+    }
+
+    #[::fuchsia::test]
+    async fn test_record_lock_seek_end_refreshes_size() {
+        struct StaleSizeFileOps;
+        impl FileOps for StaleSizeFileOps {
+            fileops_impl_dataless!();
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+        }
+
+        struct StaleSizeNodeOps {
+            live_size: Arc<AtomicUsize>,
+        }
+        impl FsNodeOps for StaleSizeNodeOps {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                Ok(Box::new(StaleSizeFileOps))
+            }
+
+            fn get_size(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+            ) -> Result<usize, Errno> {
+                Ok(self.live_size.load(Ordering::Relaxed))
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(kernel);
+            let live_size = Arc::new(AtomicUsize::new(4));
+            let mut info = FsNodeInfo::new(
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                current_task.current_fscred(),
+            );
+            info.size = 4;
+            let node = fs.create_node(
+                fs.allocate_ino(),
+                StaleSizeNodeOps { live_size: live_size.clone() },
+                info,
+            );
+            let entry = DirEntry::new(node.clone(), None, "stale".into());
+            let name = NamespaceNode::new_anonymous(entry);
+            let file1 = name.open(current_task, OpenFlags::RDWR).expect("open file1");
+            let file2 = name.open(current_task, OpenFlags::RDWR).expect("open file2");
+
+            // Advance the live size returned by `get_size` while leaving cached `info().size` stale.
+            live_size.store(20, Ordering::Relaxed);
+            assert_eq!(node.info().size, 4);
+
+            // `l_start = -15` from `SEEK_END` would fail with EINVAL if stale size 4 were used.
+            let set_flock = uapi::flock {
+                l_type: F_WRLCK as i16,
+                l_whence: SEEK_END as i16,
+                l_start: -15,
+                l_len: 5,
+                ..Default::default()
+            };
+            file1
+                .record_lock(current_task, RecordLockCommand::OFD_SETLK, set_flock)
+                .expect("OFD_SETLK with SEEK_END should use refreshed size");
+
+            let get_flock = uapi::flock {
+                l_type: F_WRLCK as i16,
+                l_whence: SEEK_SET as i16,
+                l_start: 0,
+                l_len: 0,
+                ..Default::default()
+            };
+            let conflict = file2
+                .record_lock(current_task, RecordLockCommand::OFD_GETLK, get_flock)
+                .expect("OFD_GETLK")
+                .expect("expected conflicting lock");
+            assert_eq!(conflict.l_start, 5);
+            assert_eq!(conflict.l_len, 5);
+        })
+        .await;
     }
 }

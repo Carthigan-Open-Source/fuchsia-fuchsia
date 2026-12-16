@@ -58,12 +58,12 @@ From //zircon/kernel/BUILD.gn:23
 
 ### all_cpu_phys_boot_tests
 
-Cause //zircon/kernel/phys:boot_tests to generate the phys boot tests
-for all supported CPUs, not just $target_cpu.
+Cause //zircon/kernel/phys:boot_tests and //src/firmware/phys:boot_tests to
+generate the phys boot tests for all supported CPUs, not just $target_cpu.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/phys/BUILD.gn:17
+From //zircon/kernel/phys/test/all_cpu_phys_boot_tests.gni:10
 
 ### all_font_file_paths
 
@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:817
+From //build/config/BUILDCONFIG.gn:818
 
 ### allowed_test_device_types
 
@@ -1005,20 +1005,20 @@ This should never be set as a build argument.
   cflags = []
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/cc/76a0ce480bc60f8c32aa69097eb2bb90b5dc71.sym"
-  debug = "debug/.build-id/cc/76a0ce480bc60f8c32aa69097eb2bb90b5dc71.debug"
+  breakpad = "debug/.build-id/86/ab0fd7c6adb709dc474328966771228f48b897.sym"
+  debug = "debug/.build-id/86/ab0fd7c6adb709dc474328966771228f48b897.debug"
   dist = "aarch64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/fa/0e56ca4a132ef537c694e3fe94df535f70689d.sym"
-  debug = "debug/.build-id/fa/0e56ca4a132ef537c694e3fe94df535f70689d.debug"
+  breakpad = "debug/.build-id/8d/e10298509fe554f0aa8c7686c0f2e49c224879.sym"
+  debug = "debug/.build-id/8d/e10298509fe554f0aa8c7686c0f2e49c224879.debug"
   dist = "aarch64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/02/91355c50e99d1b0bd89c08ba38581ebb63b840.sym"
-  debug = "debug/.build-id/02/91355c50e99d1b0bd89c08ba38581ebb63b840.debug"
+  breakpad = "debug/.build-id/5a/730507846c6df6932059adb0fa6efa9cc9e858.sym"
+  debug = "debug/.build-id/5a/730507846c6df6932059adb0fa6efa9cc9e858.debug"
   dist = "aarch64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1028,25 +1028,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=address"]
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/38/24a70d85385287cc6c462df07a5fa2bd8e7d90.sym"
-  debug = "debug/.build-id/38/24a70d85385287cc6c462df07a5fa2bd8e7d90.debug"
+  breakpad = "debug/.build-id/2a/cddf146b08361c62a6430b52835ca48b6238a1.sym"
+  debug = "debug/.build-id/2a/cddf146b08361c62a6430b52835ca48b6238a1.debug"
   dist = "clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.asan.so"
   soname = "libclang_rt.asan.so"
 }, {
-  breakpad = "debug/.build-id/85/c3c98d35148eeea8990900453a26e2aa122cb5.sym"
-  debug = "debug/.build-id/85/c3c98d35148eeea8990900453a26e2aa122cb5.debug"
+  breakpad = "debug/.build-id/a9/0d1ddc141b4a744a677b2f38cc91f776a19e2a.sym"
+  debug = "debug/.build-id/a9/0d1ddc141b4a744a677b2f38cc91f776a19e2a.debug"
   dist = "aarch64-unknown-fuchsia/asan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/08/294f0ea7e2fc679fa4a054981119cb16b72cfe.sym"
-  debug = "debug/.build-id/08/294f0ea7e2fc679fa4a054981119cb16b72cfe.debug"
+  breakpad = "debug/.build-id/7f/38b07bf0058d18291e95e00811b990c9ffe9d1.sym"
+  debug = "debug/.build-id/7f/38b07bf0058d18291e95e00811b990c9ffe9d1.debug"
   dist = "aarch64-unknown-fuchsia/asan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/3b/ad722fddca3de549f1aa4000212094d69d7b1b.sym"
-  debug = "debug/.build-id/3b/ad722fddca3de549f1aa4000212094d69d7b1b.debug"
+  breakpad = "debug/.build-id/d8/01335fa2497873578144ea99356b07d614fbc3.sym"
+  debug = "debug/.build-id/d8/01335fa2497873578144ea99356b07d614fbc3.debug"
   dist = "aarch64-unknown-fuchsia/asan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1056,25 +1056,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=undefined"]
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/b3/075602ede38b43964bfa7850619239d44e44cf.sym"
-  debug = "debug/.build-id/b3/075602ede38b43964bfa7850619239d44e44cf.debug"
+  breakpad = "debug/.build-id/4a/37a1f123e82984b0797a66e8d98b4b7e99cdeb.sym"
+  debug = "debug/.build-id/4a/37a1f123e82984b0797a66e8d98b4b7e99cdeb.debug"
   dist = "clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.ubsan_standalone.so"
   soname = "libclang_rt.ubsan_standalone.so"
 }, {
-  breakpad = "debug/.build-id/cc/76a0ce480bc60f8c32aa69097eb2bb90b5dc71.sym"
-  debug = "debug/.build-id/cc/76a0ce480bc60f8c32aa69097eb2bb90b5dc71.debug"
+  breakpad = "debug/.build-id/86/ab0fd7c6adb709dc474328966771228f48b897.sym"
+  debug = "debug/.build-id/86/ab0fd7c6adb709dc474328966771228f48b897.debug"
   dist = "aarch64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/fa/0e56ca4a132ef537c694e3fe94df535f70689d.sym"
-  debug = "debug/.build-id/fa/0e56ca4a132ef537c694e3fe94df535f70689d.debug"
+  breakpad = "debug/.build-id/8d/e10298509fe554f0aa8c7686c0f2e49c224879.sym"
+  debug = "debug/.build-id/8d/e10298509fe554f0aa8c7686c0f2e49c224879.debug"
   dist = "aarch64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/02/91355c50e99d1b0bd89c08ba38581ebb63b840.sym"
-  debug = "debug/.build-id/02/91355c50e99d1b0bd89c08ba38581ebb63b840.debug"
+  breakpad = "debug/.build-id/5a/730507846c6df6932059adb0fa6efa9cc9e858.sym"
+  debug = "debug/.build-id/5a/730507846c6df6932059adb0fa6efa9cc9e858.debug"
   dist = "aarch64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1084,25 +1084,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=hwaddress"]
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/57/abf418afc11614483279da9abb55329320570f.sym"
-  debug = "debug/.build-id/57/abf418afc11614483279da9abb55329320570f.debug"
+  breakpad = "debug/.build-id/98/198224c172a96a5b5b6f95933eea5c04401ff1.sym"
+  debug = "debug/.build-id/98/198224c172a96a5b5b6f95933eea5c04401ff1.debug"
   dist = "clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.hwasan.so"
   soname = "libclang_rt.hwasan.so"
 }, {
-  breakpad = "debug/.build-id/d4/020418efc1f4c24d1ee71ed81c57333af267fd.sym"
-  debug = "debug/.build-id/d4/020418efc1f4c24d1ee71ed81c57333af267fd.debug"
+  breakpad = "debug/.build-id/82/07a2f928010bb4141bf0dcdf8c52f426648fa4.sym"
+  debug = "debug/.build-id/82/07a2f928010bb4141bf0dcdf8c52f426648fa4.debug"
   dist = "aarch64-unknown-fuchsia/hwasan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/3e/44f4a8275470ec4834c269c70cda5eb93c6a2a.sym"
-  debug = "debug/.build-id/3e/44f4a8275470ec4834c269c70cda5eb93c6a2a.debug"
+  breakpad = "debug/.build-id/c7/e8d53a9fd31421b9c6737ca324fcb1640ed7f3.sym"
+  debug = "debug/.build-id/c7/e8d53a9fd31421b9c6737ca324fcb1640ed7f3.debug"
   dist = "aarch64-unknown-fuchsia/hwasan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/f3/8f65aebf02ff81c9c05080ead1c20b371385bc.sym"
-  debug = "debug/.build-id/f3/8f65aebf02ff81c9c05080ead1c20b371385bc.debug"
+  breakpad = "debug/.build-id/8e/0337c71df16e31e5497e4971308c838af85201.sym"
+  debug = "debug/.build-id/8e/0337c71df16e31e5497e4971308c838af85201.debug"
   dist = "aarch64-unknown-fuchsia/hwasan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1117,25 +1117,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=address"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  breakpad = "debug/.build-id/38/24a70d85385287cc6c462df07a5fa2bd8e7d90.sym"
-  debug = "debug/.build-id/38/24a70d85385287cc6c462df07a5fa2bd8e7d90.debug"
+  breakpad = "debug/.build-id/2a/cddf146b08361c62a6430b52835ca48b6238a1.sym"
+  debug = "debug/.build-id/2a/cddf146b08361c62a6430b52835ca48b6238a1.debug"
   dist = "clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.asan.so"
   soname = "libclang_rt.asan.so"
 }, {
-  breakpad = "debug/.build-id/85/c3c98d35148eeea8990900453a26e2aa122cb5.sym"
-  debug = "debug/.build-id/85/c3c98d35148eeea8990900453a26e2aa122cb5.debug"
+  breakpad = "debug/.build-id/a9/0d1ddc141b4a744a677b2f38cc91f776a19e2a.sym"
+  debug = "debug/.build-id/a9/0d1ddc141b4a744a677b2f38cc91f776a19e2a.debug"
   dist = "aarch64-unknown-fuchsia/asan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/08/294f0ea7e2fc679fa4a054981119cb16b72cfe.sym"
-  debug = "debug/.build-id/08/294f0ea7e2fc679fa4a054981119cb16b72cfe.debug"
+  breakpad = "debug/.build-id/7f/38b07bf0058d18291e95e00811b990c9ffe9d1.sym"
+  debug = "debug/.build-id/7f/38b07bf0058d18291e95e00811b990c9ffe9d1.debug"
   dist = "aarch64-unknown-fuchsia/asan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/3b/ad722fddca3de549f1aa4000212094d69d7b1b.sym"
-  debug = "debug/.build-id/3b/ad722fddca3de549f1aa4000212094d69d7b1b.debug"
+  breakpad = "debug/.build-id/d8/01335fa2497873578144ea99356b07d614fbc3.sym"
+  debug = "debug/.build-id/d8/01335fa2497873578144ea99356b07d614fbc3.debug"
   dist = "aarch64-unknown-fuchsia/asan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1145,25 +1145,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=undefined"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  breakpad = "debug/.build-id/b3/075602ede38b43964bfa7850619239d44e44cf.sym"
-  debug = "debug/.build-id/b3/075602ede38b43964bfa7850619239d44e44cf.debug"
+  breakpad = "debug/.build-id/4a/37a1f123e82984b0797a66e8d98b4b7e99cdeb.sym"
+  debug = "debug/.build-id/4a/37a1f123e82984b0797a66e8d98b4b7e99cdeb.debug"
   dist = "clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.ubsan_standalone.so"
   soname = "libclang_rt.ubsan_standalone.so"
 }, {
-  breakpad = "debug/.build-id/cc/76a0ce480bc60f8c32aa69097eb2bb90b5dc71.sym"
-  debug = "debug/.build-id/cc/76a0ce480bc60f8c32aa69097eb2bb90b5dc71.debug"
+  breakpad = "debug/.build-id/86/ab0fd7c6adb709dc474328966771228f48b897.sym"
+  debug = "debug/.build-id/86/ab0fd7c6adb709dc474328966771228f48b897.debug"
   dist = "aarch64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/fa/0e56ca4a132ef537c694e3fe94df535f70689d.sym"
-  debug = "debug/.build-id/fa/0e56ca4a132ef537c694e3fe94df535f70689d.debug"
+  breakpad = "debug/.build-id/8d/e10298509fe554f0aa8c7686c0f2e49c224879.sym"
+  debug = "debug/.build-id/8d/e10298509fe554f0aa8c7686c0f2e49c224879.debug"
   dist = "aarch64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/02/91355c50e99d1b0bd89c08ba38581ebb63b840.sym"
-  debug = "debug/.build-id/02/91355c50e99d1b0bd89c08ba38581ebb63b840.debug"
+  breakpad = "debug/.build-id/5a/730507846c6df6932059adb0fa6efa9cc9e858.sym"
+  debug = "debug/.build-id/5a/730507846c6df6932059adb0fa6efa9cc9e858.debug"
   dist = "aarch64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1173,25 +1173,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=hwaddress"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  breakpad = "debug/.build-id/57/abf418afc11614483279da9abb55329320570f.sym"
-  debug = "debug/.build-id/57/abf418afc11614483279da9abb55329320570f.debug"
+  breakpad = "debug/.build-id/98/198224c172a96a5b5b6f95933eea5c04401ff1.sym"
+  debug = "debug/.build-id/98/198224c172a96a5b5b6f95933eea5c04401ff1.debug"
   dist = "clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.hwasan.so"
   soname = "libclang_rt.hwasan.so"
 }, {
-  breakpad = "debug/.build-id/d4/020418efc1f4c24d1ee71ed81c57333af267fd.sym"
-  debug = "debug/.build-id/d4/020418efc1f4c24d1ee71ed81c57333af267fd.debug"
+  breakpad = "debug/.build-id/82/07a2f928010bb4141bf0dcdf8c52f426648fa4.sym"
+  debug = "debug/.build-id/82/07a2f928010bb4141bf0dcdf8c52f426648fa4.debug"
   dist = "aarch64-unknown-fuchsia/hwasan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/3e/44f4a8275470ec4834c269c70cda5eb93c6a2a.sym"
-  debug = "debug/.build-id/3e/44f4a8275470ec4834c269c70cda5eb93c6a2a.debug"
+  breakpad = "debug/.build-id/c7/e8d53a9fd31421b9c6737ca324fcb1640ed7f3.sym"
+  debug = "debug/.build-id/c7/e8d53a9fd31421b9c6737ca324fcb1640ed7f3.debug"
   dist = "aarch64-unknown-fuchsia/hwasan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/f3/8f65aebf02ff81c9c05080ead1c20b371385bc.sym"
-  debug = "debug/.build-id/f3/8f65aebf02ff81c9c05080ead1c20b371385bc.debug"
+  breakpad = "debug/.build-id/8e/0337c71df16e31e5497e4971308c838af85201.sym"
+  debug = "debug/.build-id/8e/0337c71df16e31e5497e4971308c838af85201.debug"
   dist = "aarch64-unknown-fuchsia/hwasan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1201,17 +1201,17 @@ This should never be set as a build argument.
   cflags = []
   ldflags = []
   runtime = [{
-  debug = "debug/.build-id/81/621455b4eaad5aefa4472bf36115a8d91b23d2.debug"
+  debug = "debug/.build-id/0b/b065af6a5d7a27ea56ef392ff21c460f3fee61.debug"
   dist = "riscv64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/df/c1ce1416fb652f3aeb9a94355e0cb8b6fcd7a1.debug"
+  debug = "debug/.build-id/59/a354604bde14330011ef8dd42657cf5bdf640c.debug"
   dist = "riscv64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/16/631a16ddc00810bef2776802aaaef8ead6a816.debug"
+  debug = "debug/.build-id/8e/ff0069c35e4999c33ad70734790b4f954922ee.debug"
   dist = "riscv64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1221,21 +1221,21 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=address"]
   ldflags = []
   runtime = [{
-  debug = "debug/.build-id/8c/cb8fc4831536f2407fa4f00c32f8bfa156284f.debug"
+  debug = "debug/.build-id/93/97d79984a15c8fef58dacafeb1c74449c5f06f.debug"
   dist = "clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.asan.so"
   soname = "libclang_rt.asan.so"
 }, {
-  debug = "debug/.build-id/cd/823f4f4c8cd96551841b9026bfff8ed5026bf8.debug"
+  debug = "debug/.build-id/2f/90f5cd6e973f83b278fdee8aa1775ace5d5722.debug"
   dist = "riscv64-unknown-fuchsia/asan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/c2/a7b60267ed3b96122f3762e790f5436079bec6.debug"
+  debug = "debug/.build-id/49/2e22e6e65312fbdf5e9a4063c5334f86972eed.debug"
   dist = "riscv64-unknown-fuchsia/asan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/c5/f854fed0dfea3989a05a64569328f8c08c69b8.debug"
+  debug = "debug/.build-id/74/0935443d5e5676f286c5b3fdec80ad609430da.debug"
   dist = "riscv64-unknown-fuchsia/asan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1245,21 +1245,21 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=undefined"]
   ldflags = []
   runtime = [{
-  debug = "debug/.build-id/80/bd23c5b93ac2ec8f1a90fd6afe6466f6b9eab4.debug"
+  debug = "debug/.build-id/bd/4dfea26290887cdb60e00798db68f3d3483a9f.debug"
   dist = "clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.ubsan_standalone.so"
   soname = "libclang_rt.ubsan_standalone.so"
 }, {
-  debug = "debug/.build-id/81/621455b4eaad5aefa4472bf36115a8d91b23d2.debug"
+  debug = "debug/.build-id/0b/b065af6a5d7a27ea56ef392ff21c460f3fee61.debug"
   dist = "riscv64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/df/c1ce1416fb652f3aeb9a94355e0cb8b6fcd7a1.debug"
+  debug = "debug/.build-id/59/a354604bde14330011ef8dd42657cf5bdf640c.debug"
   dist = "riscv64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/16/631a16ddc00810bef2776802aaaef8ead6a816.debug"
+  debug = "debug/.build-id/8e/ff0069c35e4999c33ad70734790b4f954922ee.debug"
   dist = "riscv64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1269,21 +1269,21 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=hwaddress"]
   ldflags = []
   runtime = [{
-  debug = "debug/.build-id/a0/108a6b973c05bb50600fd524a9367e1fc4dab2.debug"
+  debug = "debug/.build-id/06/57deb2cf310d3455b82109bd051b939f3c4333.debug"
   dist = "clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.hwasan.so"
   soname = "libclang_rt.hwasan.so"
 }, {
-  debug = "debug/.build-id/81/621455b4eaad5aefa4472bf36115a8d91b23d2.debug"
+  debug = "debug/.build-id/0b/b065af6a5d7a27ea56ef392ff21c460f3fee61.debug"
   dist = "riscv64-unknown-fuchsia/hwasan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/df/c1ce1416fb652f3aeb9a94355e0cb8b6fcd7a1.debug"
+  debug = "debug/.build-id/59/a354604bde14330011ef8dd42657cf5bdf640c.debug"
   dist = "riscv64-unknown-fuchsia/hwasan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/53/63723238ad73e0da798685879370b0537db401.debug"
+  debug = "debug/.build-id/1a/20ef2aab1fe13a742e2f5fb098b9c498c6d4f3.debug"
   dist = "riscv64-unknown-fuchsia/hwasan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1298,21 +1298,21 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=address"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  debug = "debug/.build-id/8c/cb8fc4831536f2407fa4f00c32f8bfa156284f.debug"
+  debug = "debug/.build-id/93/97d79984a15c8fef58dacafeb1c74449c5f06f.debug"
   dist = "clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.asan.so"
   soname = "libclang_rt.asan.so"
 }, {
-  debug = "debug/.build-id/cd/823f4f4c8cd96551841b9026bfff8ed5026bf8.debug"
+  debug = "debug/.build-id/2f/90f5cd6e973f83b278fdee8aa1775ace5d5722.debug"
   dist = "riscv64-unknown-fuchsia/asan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/c2/a7b60267ed3b96122f3762e790f5436079bec6.debug"
+  debug = "debug/.build-id/49/2e22e6e65312fbdf5e9a4063c5334f86972eed.debug"
   dist = "riscv64-unknown-fuchsia/asan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/c5/f854fed0dfea3989a05a64569328f8c08c69b8.debug"
+  debug = "debug/.build-id/74/0935443d5e5676f286c5b3fdec80ad609430da.debug"
   dist = "riscv64-unknown-fuchsia/asan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1322,21 +1322,21 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=undefined"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  debug = "debug/.build-id/80/bd23c5b93ac2ec8f1a90fd6afe6466f6b9eab4.debug"
+  debug = "debug/.build-id/bd/4dfea26290887cdb60e00798db68f3d3483a9f.debug"
   dist = "clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.ubsan_standalone.so"
   soname = "libclang_rt.ubsan_standalone.so"
 }, {
-  debug = "debug/.build-id/81/621455b4eaad5aefa4472bf36115a8d91b23d2.debug"
+  debug = "debug/.build-id/0b/b065af6a5d7a27ea56ef392ff21c460f3fee61.debug"
   dist = "riscv64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/df/c1ce1416fb652f3aeb9a94355e0cb8b6fcd7a1.debug"
+  debug = "debug/.build-id/59/a354604bde14330011ef8dd42657cf5bdf640c.debug"
   dist = "riscv64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/16/631a16ddc00810bef2776802aaaef8ead6a816.debug"
+  debug = "debug/.build-id/8e/ff0069c35e4999c33ad70734790b4f954922ee.debug"
   dist = "riscv64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1346,21 +1346,21 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=hwaddress"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  debug = "debug/.build-id/a0/108a6b973c05bb50600fd524a9367e1fc4dab2.debug"
+  debug = "debug/.build-id/06/57deb2cf310d3455b82109bd051b939f3c4333.debug"
   dist = "clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.hwasan.so"
   soname = "libclang_rt.hwasan.so"
 }, {
-  debug = "debug/.build-id/81/621455b4eaad5aefa4472bf36115a8d91b23d2.debug"
+  debug = "debug/.build-id/0b/b065af6a5d7a27ea56ef392ff21c460f3fee61.debug"
   dist = "riscv64-unknown-fuchsia/hwasan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  debug = "debug/.build-id/df/c1ce1416fb652f3aeb9a94355e0cb8b6fcd7a1.debug"
+  debug = "debug/.build-id/59/a354604bde14330011ef8dd42657cf5bdf640c.debug"
   dist = "riscv64-unknown-fuchsia/hwasan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  debug = "debug/.build-id/53/63723238ad73e0da798685879370b0537db401.debug"
+  debug = "debug/.build-id/1a/20ef2aab1fe13a742e2f5fb098b9c498c6d4f3.debug"
   dist = "riscv64-unknown-fuchsia/hwasan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1370,20 +1370,20 @@ This should never be set as a build argument.
   cflags = []
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/6e/bd725326447dc0d348c7fbf80d1a45fe1427f9.sym"
-  debug = "debug/.build-id/6e/bd725326447dc0d348c7fbf80d1a45fe1427f9.debug"
+  breakpad = "debug/.build-id/33/ff905137f22fc9f4372a3f15f1c09ff443de8a.sym"
+  debug = "debug/.build-id/33/ff905137f22fc9f4372a3f15f1c09ff443de8a.debug"
   dist = "x86_64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/1d/ae97cee450a694d16e7804a5bf675e7fa436de.sym"
-  debug = "debug/.build-id/1d/ae97cee450a694d16e7804a5bf675e7fa436de.debug"
+  breakpad = "debug/.build-id/e7/3d32a5e76a73562ee9ca3c5c24c52bd8291f3a.sym"
+  debug = "debug/.build-id/e7/3d32a5e76a73562ee9ca3c5c24c52bd8291f3a.debug"
   dist = "x86_64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/db/a8b6d8c54a1e4559e86ac4e37d4233d62f5e12.sym"
-  debug = "debug/.build-id/db/a8b6d8c54a1e4559e86ac4e37d4233d62f5e12.debug"
+  breakpad = "debug/.build-id/af/4607b303ae23dcc2eace76d53abc2677d47497.sym"
+  debug = "debug/.build-id/af/4607b303ae23dcc2eace76d53abc2677d47497.debug"
   dist = "x86_64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1393,25 +1393,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=address"]
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/ea/47ad91f0356197d945ea6f0fe5579cc24f989f.sym"
-  debug = "debug/.build-id/ea/47ad91f0356197d945ea6f0fe5579cc24f989f.debug"
+  breakpad = "debug/.build-id/5b/a95d8989da9f55af8dca4d2d5662432fc767a5.sym"
+  debug = "debug/.build-id/5b/a95d8989da9f55af8dca4d2d5662432fc767a5.debug"
   dist = "clang/24/lib/x86_64-unknown-fuchsia/libclang_rt.asan.so"
   soname = "libclang_rt.asan.so"
 }, {
-  breakpad = "debug/.build-id/3c/345e7ef672af5c370b5e639b52291ef14096f9.sym"
-  debug = "debug/.build-id/3c/345e7ef672af5c370b5e639b52291ef14096f9.debug"
+  breakpad = "debug/.build-id/4b/c9dacd5603a6729e7c9767f22fbbf597bdde66.sym"
+  debug = "debug/.build-id/4b/c9dacd5603a6729e7c9767f22fbbf597bdde66.debug"
   dist = "x86_64-unknown-fuchsia/asan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/0a/b21a37e75fdab46ce88321765ccff6b410fba9.sym"
-  debug = "debug/.build-id/0a/b21a37e75fdab46ce88321765ccff6b410fba9.debug"
+  breakpad = "debug/.build-id/68/27963e32f34d2dd871d9c5f772f8fcee802937.sym"
+  debug = "debug/.build-id/68/27963e32f34d2dd871d9c5f772f8fcee802937.debug"
   dist = "x86_64-unknown-fuchsia/asan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/c3/aa4905d6f58d3d3830ee6913f1daf53acaa55c.sym"
-  debug = "debug/.build-id/c3/aa4905d6f58d3d3830ee6913f1daf53acaa55c.debug"
+  breakpad = "debug/.build-id/29/39e3cff1e3800140dcb6c76df1371cb7583485.sym"
+  debug = "debug/.build-id/29/39e3cff1e3800140dcb6c76df1371cb7583485.debug"
   dist = "x86_64-unknown-fuchsia/asan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1421,25 +1421,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=undefined"]
   ldflags = []
   runtime = [{
-  breakpad = "debug/.build-id/67/5fd8b5ba2016b05051aa4a387931ca8e75724a.sym"
-  debug = "debug/.build-id/67/5fd8b5ba2016b05051aa4a387931ca8e75724a.debug"
+  breakpad = "debug/.build-id/f3/276a973fea314c1d7fc1b88e58a1bce15178cd.sym"
+  debug = "debug/.build-id/f3/276a973fea314c1d7fc1b88e58a1bce15178cd.debug"
   dist = "clang/24/lib/x86_64-unknown-fuchsia/libclang_rt.ubsan_standalone.so"
   soname = "libclang_rt.ubsan_standalone.so"
 }, {
-  breakpad = "debug/.build-id/6e/bd725326447dc0d348c7fbf80d1a45fe1427f9.sym"
-  debug = "debug/.build-id/6e/bd725326447dc0d348c7fbf80d1a45fe1427f9.debug"
+  breakpad = "debug/.build-id/33/ff905137f22fc9f4372a3f15f1c09ff443de8a.sym"
+  debug = "debug/.build-id/33/ff905137f22fc9f4372a3f15f1c09ff443de8a.debug"
   dist = "x86_64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/1d/ae97cee450a694d16e7804a5bf675e7fa436de.sym"
-  debug = "debug/.build-id/1d/ae97cee450a694d16e7804a5bf675e7fa436de.debug"
+  breakpad = "debug/.build-id/e7/3d32a5e76a73562ee9ca3c5c24c52bd8291f3a.sym"
+  debug = "debug/.build-id/e7/3d32a5e76a73562ee9ca3c5c24c52bd8291f3a.debug"
   dist = "x86_64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/db/a8b6d8c54a1e4559e86ac4e37d4233d62f5e12.sym"
-  debug = "debug/.build-id/db/a8b6d8c54a1e4559e86ac4e37d4233d62f5e12.debug"
+  breakpad = "debug/.build-id/af/4607b303ae23dcc2eace76d53abc2677d47497.sym"
+  debug = "debug/.build-id/af/4607b303ae23dcc2eace76d53abc2677d47497.debug"
   dist = "x86_64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1454,25 +1454,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=address"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  breakpad = "debug/.build-id/ea/47ad91f0356197d945ea6f0fe5579cc24f989f.sym"
-  debug = "debug/.build-id/ea/47ad91f0356197d945ea6f0fe5579cc24f989f.debug"
+  breakpad = "debug/.build-id/5b/a95d8989da9f55af8dca4d2d5662432fc767a5.sym"
+  debug = "debug/.build-id/5b/a95d8989da9f55af8dca4d2d5662432fc767a5.debug"
   dist = "clang/24/lib/x86_64-unknown-fuchsia/libclang_rt.asan.so"
   soname = "libclang_rt.asan.so"
 }, {
-  breakpad = "debug/.build-id/3c/345e7ef672af5c370b5e639b52291ef14096f9.sym"
-  debug = "debug/.build-id/3c/345e7ef672af5c370b5e639b52291ef14096f9.debug"
+  breakpad = "debug/.build-id/4b/c9dacd5603a6729e7c9767f22fbbf597bdde66.sym"
+  debug = "debug/.build-id/4b/c9dacd5603a6729e7c9767f22fbbf597bdde66.debug"
   dist = "x86_64-unknown-fuchsia/asan/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/0a/b21a37e75fdab46ce88321765ccff6b410fba9.sym"
-  debug = "debug/.build-id/0a/b21a37e75fdab46ce88321765ccff6b410fba9.debug"
+  breakpad = "debug/.build-id/68/27963e32f34d2dd871d9c5f772f8fcee802937.sym"
+  debug = "debug/.build-id/68/27963e32f34d2dd871d9c5f772f8fcee802937.debug"
   dist = "x86_64-unknown-fuchsia/asan/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/c3/aa4905d6f58d3d3830ee6913f1daf53acaa55c.sym"
-  debug = "debug/.build-id/c3/aa4905d6f58d3d3830ee6913f1daf53acaa55c.debug"
+  breakpad = "debug/.build-id/29/39e3cff1e3800140dcb6c76df1371cb7583485.sym"
+  debug = "debug/.build-id/29/39e3cff1e3800140dcb6c76df1371cb7583485.debug"
   dist = "x86_64-unknown-fuchsia/asan/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1482,25 +1482,25 @@ This should never be set as a build argument.
   cflags = ["-fsanitize=undefined"]
   ldflags = ["-static-libstdc++"]
   runtime = [{
-  breakpad = "debug/.build-id/67/5fd8b5ba2016b05051aa4a387931ca8e75724a.sym"
-  debug = "debug/.build-id/67/5fd8b5ba2016b05051aa4a387931ca8e75724a.debug"
+  breakpad = "debug/.build-id/f3/276a973fea314c1d7fc1b88e58a1bce15178cd.sym"
+  debug = "debug/.build-id/f3/276a973fea314c1d7fc1b88e58a1bce15178cd.debug"
   dist = "clang/24/lib/x86_64-unknown-fuchsia/libclang_rt.ubsan_standalone.so"
   soname = "libclang_rt.ubsan_standalone.so"
 }, {
-  breakpad = "debug/.build-id/6e/bd725326447dc0d348c7fbf80d1a45fe1427f9.sym"
-  debug = "debug/.build-id/6e/bd725326447dc0d348c7fbf80d1a45fe1427f9.debug"
+  breakpad = "debug/.build-id/33/ff905137f22fc9f4372a3f15f1c09ff443de8a.sym"
+  debug = "debug/.build-id/33/ff905137f22fc9f4372a3f15f1c09ff443de8a.debug"
   dist = "x86_64-unknown-fuchsia/libc++.so.2"
   name = "libc++"
   soname = "libc++.so.2"
 }, {
-  breakpad = "debug/.build-id/1d/ae97cee450a694d16e7804a5bf675e7fa436de.sym"
-  debug = "debug/.build-id/1d/ae97cee450a694d16e7804a5bf675e7fa436de.debug"
+  breakpad = "debug/.build-id/e7/3d32a5e76a73562ee9ca3c5c24c52bd8291f3a.sym"
+  debug = "debug/.build-id/e7/3d32a5e76a73562ee9ca3c5c24c52bd8291f3a.debug"
   dist = "x86_64-unknown-fuchsia/libc++abi.so.1"
   name = "libc++abi"
   soname = "libc++abi.so.1"
 }, {
-  breakpad = "debug/.build-id/db/a8b6d8c54a1e4559e86ac4e37d4233d62f5e12.sym"
-  debug = "debug/.build-id/db/a8b6d8c54a1e4559e86ac4e37d4233d62f5e12.debug"
+  breakpad = "debug/.build-id/af/4607b303ae23dcc2eace76d53abc2677d47497.sym"
+  debug = "debug/.build-id/af/4607b303ae23dcc2eace76d53abc2677d47497.debug"
   dist = "x86_64-unknown-fuchsia/libunwind.so.1"
   name = "libunwind"
   soname = "libunwind.so.1"
@@ -1681,7 +1681,7 @@ Selects the Cobalt environment to send data to. Choices:
 
 **Current value (from the default):** `false`
 
-From //src/cobalt/bin/app/BUILD.gn:16
+From //src/cobalt/bin/app/BUILD.gn:17
 
 ### comparison_diagnostics_dir
 
@@ -3399,7 +3399,7 @@ TODO(https://fxbug.dev/320511796): Cleanup when no longer necessary.
 
 **Current value (from the default):** `false`
 
-From //build/testing/boot_tests/boot_test.gni:16
+From //build/testing/boot_tests/boot_test.gni:15
 
 ### disable_xattr_for_rbe
 
@@ -3581,7 +3581,7 @@ Enables the tracing feature of mdns, which can be turned on using
 
 **Current value (from the default):** `false`
 
-From //src/connectivity/network/mdns/service/BUILD.gn:14
+From //src/connectivity/network/mdns/service/BUILD.gn:15
 
 ### enable_netboot
 
@@ -3596,25 +3596,25 @@ From //build/images/args.gni:100
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:224
+From //third_party/perfetto/src/gn/perfetto.gni:224
 
 ### enable_perfetto_benchmarks
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:234
+From //third_party/perfetto/src/gn/perfetto.gni:234
 
 ### enable_perfetto_etm_importer
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:439
+From //third_party/perfetto/src/gn/perfetto.gni:439
 
 ### enable_perfetto_fuzzers
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:237
+From //third_party/perfetto/src/gn/perfetto.gni:237
 
 ### enable_perfetto_grpc
 
@@ -3625,31 +3625,31 @@ enable this by default.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:433
+From //third_party/perfetto/src/gn/perfetto.gni:433
 
 ### enable_perfetto_heapprofd
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:181
+From //third_party/perfetto/src/gn/perfetto.gni:181
 
 ### enable_perfetto_integration_tests
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:221
+From //third_party/perfetto/src/gn/perfetto.gni:221
 
 ### enable_perfetto_ipc
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:174
+From //third_party/perfetto/src/gn/perfetto.gni:174
 
 ### enable_perfetto_llvm_demangle
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:427
+From //third_party/perfetto/src/gn/perfetto.gni:427
 
 ### enable_perfetto_llvm_symbolizer
 
@@ -3657,7 +3657,7 @@ Enables the use of the LLVM symbolizer in trace_processor.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:443
+From //third_party/perfetto/src/gn/perfetto.gni:443
 
 ### enable_perfetto_lockfree_taskrunner
 
@@ -3673,7 +3673,7 @@ perfetto_flags.aconfig)
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:317
+From //third_party/perfetto/src/gn/perfetto.gni:317
 
 ### enable_perfetto_merged_protos_check
 
@@ -3683,7 +3683,7 @@ can take a couple of minutes).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:468
+From //third_party/perfetto/src/gn/perfetto.gni:468
 
 ### enable_perfetto_pcre2
 
@@ -3694,13 +3694,13 @@ fall back to the std::regex backend.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:416
+From //third_party/perfetto/src/gn/perfetto.gni:416
 
 ### enable_perfetto_platform_services
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:165
+From //third_party/perfetto/src/gn/perfetto.gni:165
 
 ### enable_perfetto_protovm_compiler
 
@@ -3708,7 +3708,7 @@ Enables the protovm_compiler tool.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:454
+From //third_party/perfetto/src/gn/perfetto.gni:454
 
 ### enable_perfetto_re2
 
@@ -3716,97 +3716,97 @@ Enables RE2 support.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:419
+From //third_party/perfetto/src/gn/perfetto.gni:419
 
 ### enable_perfetto_rt_mutex
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:298
+From //third_party/perfetto/src/gn/perfetto.gni:298
 
 ### enable_perfetto_sock_inotify
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:305
+From //third_party/perfetto/src/gn/perfetto.gni:305
 
 ### enable_perfetto_stderr_crash_dump
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:275
+From //third_party/perfetto/src/gn/perfetto.gni:275
 
 ### enable_perfetto_system_consumer
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:324
+From //third_party/perfetto/src/gn/perfetto.gni:324
 
 ### enable_perfetto_tools
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:215
+From //third_party/perfetto/src/gn/perfetto.gni:215
 
 ### enable_perfetto_trace_processor
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:201
+From //third_party/perfetto/src/gn/perfetto.gni:201
 
 ### enable_perfetto_trace_processor_httpd
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:386
+From //third_party/perfetto/src/gn/perfetto.gni:386
 
 ### enable_perfetto_trace_processor_json
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:371
+From //third_party/perfetto/src/gn/perfetto.gni:371
 
 ### enable_perfetto_trace_processor_linenoise
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:365
+From //third_party/perfetto/src/gn/perfetto.gni:365
 
 ### enable_perfetto_trace_processor_mac_instruments
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:377
+From //third_party/perfetto/src/gn/perfetto.gni:377
 
 ### enable_perfetto_trace_processor_percentile
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:361
+From //third_party/perfetto/src/gn/perfetto.gni:361
 
 ### enable_perfetto_trace_processor_sqlite
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:353
+From //third_party/perfetto/src/gn/perfetto.gni:353
 
 ### enable_perfetto_traceconv
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:458
+From //third_party/perfetto/src/gn/perfetto.gni:458
 
 ### enable_perfetto_traced_perf
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:189
+From //third_party/perfetto/src/gn/perfetto.gni:189
 
 ### enable_perfetto_traced_probes
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:341
+From //third_party/perfetto/src/gn/perfetto.gni:341
 
 ### enable_perfetto_traced_relay
 
@@ -3815,55 +3815,55 @@ TODO(chinglinyu) check if we can enable on Windows.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:345
+From //third_party/perfetto/src/gn/perfetto.gni:345
 
 ### enable_perfetto_ui
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:462
+From //third_party/perfetto/src/gn/perfetto.gni:462
 
 ### enable_perfetto_unittests
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:217
+From //third_party/perfetto/src/gn/perfetto.gni:217
 
 ### enable_perfetto_version_gen
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:243
+From //third_party/perfetto/src/gn/perfetto.gni:243
 
 ### enable_perfetto_watchdog
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:210
+From //third_party/perfetto/src/gn/perfetto.gni:210
 
 ### enable_perfetto_winscope
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:448
+From //third_party/perfetto/src/gn/perfetto.gni:448
 
 ### enable_perfetto_x64_cpu_opt
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:283
+From //third_party/perfetto/src/gn/perfetto.gni:283
 
 ### enable_perfetto_zlib
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:394
+From //third_party/perfetto/src/gn/perfetto.gni:394
 
 ### enable_perfetto_zstd
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:408
+From //third_party/perfetto/src/gn/perfetto.gni:408
 
 ### enable_python_forkserver
 
@@ -4758,7 +4758,7 @@ All the tools/gen_* scripts set this to true. This is mainly used to locate
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:94
+From //third_party/perfetto/src/gn/perfetto.gni:94
 
 ### is_perfetto_embedder
 
@@ -4768,7 +4768,7 @@ perfetto_build_with_embedder=true in their GN files.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:99
+From //third_party/perfetto/src/gn/perfetto.gni:99
 
 ### jdk_include_path
 
@@ -4781,7 +4781,7 @@ tools/run_android_sdk_host_test from $JAVA_HOME.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:232
+From //third_party/perfetto/src/gn/perfetto.gni:232
 
 ### jtrace_enabled
 
@@ -5283,7 +5283,7 @@ From //third_party/mini_chromium/src/build/platform.gni:31
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:254
+From //third_party/perfetto/src/gn/perfetto.gni:254
 
 ### msd_arm_mali_csf_firmware_label
 
@@ -5887,7 +5887,7 @@ to off; the consumer opts in via perfetto_sdk_config.h (see build_config.h).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:508
+From //third_party/perfetto/src/gn/perfetto.gni:508
 
 ### perfetto_build_with_android
 
@@ -5898,13 +5898,13 @@ In standalone Android builds and Chromium Android builds, this is false.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:90
+From //third_party/perfetto/src/gn/perfetto.gni:90
 
 ### perfetto_enable_git_rev_version_header
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:330
+From //third_party/perfetto/src/gn/perfetto.gni:330
 
 ### perfetto_force_dcheck
 
@@ -5919,7 +5919,7 @@ See base/logging.h for the implementation of all this.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:269
+From //third_party/perfetto/src/gn/perfetto.gni:269
 
 ### perfetto_force_dlog
 
@@ -5929,7 +5929,7 @@ console.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:259
+From //third_party/perfetto/src/gn/perfetto.gni:259
 
 ### perfetto_http_additional_cors_origins
 
@@ -5938,13 +5938,13 @@ and websocket_bridge.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:103
+From //third_party/perfetto/src/gn/perfetto.gni:103
 
 ### perfetto_thread_safety_annotations
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:288
+From //third_party/perfetto/src/gn/perfetto.gni:288
 
 ### perfetto_unwinder_backend
 
@@ -5953,7 +5953,7 @@ Unwinder backend used by heapprofd and traced_perf:
 
 **Current value (from the default):** `"libunwindstack"`
 
-From //third_party/perfetto/gn/perfetto.gni:195
+From //third_party/perfetto/src/gn/perfetto.gni:195
 
 ### perfetto_use_pkgconfig
 
@@ -5965,7 +5965,7 @@ Note: that if this is enabled `perfetto_use_system_protobuf` should be also.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:478
+From //third_party/perfetto/src/gn/perfetto.gni:478
 
 ### perfetto_use_system_expat
 
@@ -5974,7 +5974,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:482
+From //third_party/perfetto/src/gn/perfetto.gni:482
 
 ### perfetto_use_system_linenoise
 
@@ -5983,7 +5983,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:486
+From //third_party/perfetto/src/gn/perfetto.gni:486
 
 ### perfetto_use_system_protobuf
 
@@ -5992,7 +5992,7 @@ from /usr/include instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:490
+From //third_party/perfetto/src/gn/perfetto.gni:490
 
 ### perfetto_use_system_re2
 
@@ -6001,7 +6001,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:494
+From //third_party/perfetto/src/gn/perfetto.gni:494
 
 ### perfetto_use_system_sqlite
 
@@ -6010,13 +6010,13 @@ from /usr/include instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:498
+From //third_party/perfetto/src/gn/perfetto.gni:498
 
 ### perfetto_use_system_zlib
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:500
+From //third_party/perfetto/src/gn/perfetto.gni:500
 
 ### perfetto_use_system_zstd
 
@@ -6025,13 +6025,13 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:504
+From //third_party/perfetto/src/gn/perfetto.gni:504
 
 ### perfetto_verbose_logs_enabled
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:349
+From //third_party/perfetto/src/gn/perfetto.gni:349
 
 ### persistent_ram_allocation_granularity
 
@@ -8065,7 +8065,7 @@ Valid alternatives vary by machine, but include "linuxboot".
 
 **Current value (from the default):** `"linuxboot"`
 
-From //zircon/kernel/phys/qemu.gni:102
+From //src/firmware/phys/qemu.gni:102
 
 ### rbe_extra_reproxy_configs
 
@@ -8369,13 +8369,13 @@ This should never be set as a build argument.
 ```none
 {
   channel = "nightly"
-  description = "rustc 1.102.0-nightly (058c70105 2026-11-24)"
+  description = "rustc 1.102.0-nightly (7ac8cbef1 2026-12-10)"
   minor = 102
-  nightly_day = 24
-  nightly_month = 11
+  nightly_day = 10
+  nightly_month = 12
   nightly_year = 2026
   patch = 0
-  version_expr_lines = ["crate::version::Version {", "    minor: 102,", "    patch: 0,", "    channel: crate::version::Channel::Nightly(", "        crate::date::Date {", "            year: 2026,", "            month: 11,", "            day: 24,", "        },", "    ),", "}"]
+  version_expr_lines = ["crate::version::Version {", "    minor: 102,", "    patch: 0,", "    channel: crate::version::Channel::Nightly(", "        crate::date::Date {", "            year: 2026,", "            month: 12,", "            day: 10,", "        },", "    ),", "}"]
 }
 ```
 
@@ -8440,7 +8440,7 @@ toolchain, so that recompilations with the new compiler can be triggered.
 When using the prebuilt, this is ignored and the CIPD instance ID of the
 prebuilt is used.
 
-**Current value (from the default):** `"bj7QN_IlAihn091rADazpaIrpwmIa8kD6-5Vod74VTIC"`
+**Current value (from the default):** `"FKOr3KAGHqx4yH4QQKBDm91R57ofwyZibz8L1pViw-EC"`
 
 From //build/rust/config.gni:59
 
@@ -8694,7 +8694,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:807
+From //build/config/BUILDCONFIG.gn:808
 
 ### select_variant_canonical
 
@@ -8704,7 +8704,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:812
+From //build/config/BUILDCONFIG.gn:813
 
 ### select_variant_shortcuts
 
@@ -8775,7 +8775,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
   name = "kubsan"
   select_variant = [{
   _zircon_cpu = "arm64"
-  dir = ["//zircon/kernel/bin", "//zircon/kernel/phys", "//zircon/kernel/phys/bin/linux-arm64-boot-shim", "//zircon/kernel/phys/test"]
+  dir = ["//src/firmware/phys/bin/linux-arm64-boot-shim", "//src/firmware/phys/tests", "//zircon/kernel/bin", "//zircon/kernel/phys", "//zircon/kernel/phys/test"]
   variant = "ubsan"
 }]
 }]
@@ -8789,7 +8789,7 @@ Skip buildtools dependency checks (needed for ChromeOS).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:471
+From //third_party/perfetto/src/gn/perfetto.gni:471
 
 ### smp_max_cpus
 
@@ -9079,7 +9079,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:1008
+From //build/config/BUILDCONFIG.gn:1009
 
 ### truncate_build_info_commit_date
 
@@ -9184,7 +9184,7 @@ Use the llvm-libc implementations of string functions.
 
 **Current value (from the default):** `false`
 
-From //sdk/lib/c/libc.gni:23
+From //sdk/lib/c/libc.gni:24
 
 ### use_prebuilt_buildidtool
 
@@ -9458,7 +9458,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:1025
+From //build/config/BUILDCONFIG.gn:1026
 
 ### zx_assert_level
 

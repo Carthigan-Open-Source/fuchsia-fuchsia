@@ -518,7 +518,13 @@ zx_status_t LibFuzzerRunner::AddArgs() {
       return status;
     }
   }
-  if (auto purge_interval = options_->purge_interval(); purge_interval != kDefaultPurgeInterval) {
+  if (auto purge_interval = options_->purge_interval(); purge_interval <= 0) {
+    options_->set_purge_interval(0);
+    // libFuzzer disables allocator purging only for negative values; 0 purges on every iteration.
+    if (auto status = process_.AddArg(MakeArg("purge_allocator_interval", -1)); status != ZX_OK) {
+      return status;
+    }
+  } else {
     purge_interval = Clamp(purge_interval, kOneSecond, "duration", "second", "purge_interval");
     options_->set_purge_interval(purge_interval);
     if (auto status =

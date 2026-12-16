@@ -6,11 +6,14 @@ package util
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/build"
 )
@@ -336,5 +339,32 @@ func TestParseTransferManifestBlobs(t *testing.T) {
 	}
 	if _, err := ParseTransferManifestBlobs(invalidVersionPath); err == nil {
 		t.Fatal("expected error for unsupported version 2, got nil")
+	}
+}
+
+func TestRunWithTimeoutPropagatesAndCancelsContext(t *testing.T) {
+	hasDeadline := make(chan bool, 1)
+	innerErr := make(chan error, 1)
+
+	err := RunWithTimeout(context.Background(), 20*time.Millisecond, func(ctx context.Context) error {
+		_, ok := ctx.Deadline()
+		hasDeadline <- ok
+		<-ctx.Done()
+		innerErr <- ctx.Err()
+		return ctx.Err()
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunWithTimeout() err = %v, want context.DeadlineExceeded", err)
+	}
+	if !<-hasDeadline {
+		t.Fatal("expected closure context to carry a deadline")
+	}
+	select {
+	case got := <-innerErr:
+		if !errors.Is(got, context.DeadlineExceeded) {
+			t.Fatalf("closure ctx.Err() = %v, want context.DeadlineExceeded", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for closure context cancellation")
 	}
 }

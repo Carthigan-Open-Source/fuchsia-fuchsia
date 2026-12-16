@@ -38,19 +38,14 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
   // when no expectations are registered, to verify no requests are sent.
   void LdsvcInit() { std::ignore = mock_.client(); }
 
-  // Force LdsvcExpectConfig() to expect Config() even when no dependencies
-  // were registered with Needed() / NeededViaLoadSet().  This is needed only
-  // for legacy musl tests, where early_init() sends Config() unconditionally.
-  void LdsvcExpectConfigAlways() { expect_config_always_ = true; }
-
   // Optionally expect the dynamic linker to send a Config(config) message.
-  // When no dependencies will be requested via the loader service, ld-startup
-  // foregoes sending Config(), so this does nothing unless Needed() /
-  // NeededViaLoadSet() has primed dependencies or LdsvcExpectConfigAlways()
-  // was called.  So this must be called after all the test's Needed() /
-  // NeededViaLoadSet() calls, and before LdsvcExpectNeeded() consumes them.
+  // When no dependencies will be requested via the loader service, the dynamic
+  // linker foregoes sending Config(), so this does nothing unless Needed() /
+  // NeededViaLoadSet() has primed dependencies.  So this must be called after
+  // all the test's Needed() / NeededViaLoadSet() calls, and before
+  // LdsvcExpectNeeded() consumes them.
   void LdsvcExpectConfig(std::optional<std::string_view> config) {
-    if (config && (expect_config_always_ || has_needed())) {
+    if (config && has_needed()) {
       mock_.ExpectConfig(*config);
     }
   }
@@ -132,7 +127,6 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
   MockLoaderServiceForTest mock_;
   std::vector<std::string> args_, env_;
   std::vector<std::pair<std::string, zx::vmo>> needed_vmos_;
-  bool expect_config_always_ = false;
 };
 
 }  // namespace ld::testing

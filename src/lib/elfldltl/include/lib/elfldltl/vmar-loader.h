@@ -57,6 +57,7 @@ class VmarLoader {
     [[nodiscard]] bool Commit(Diagnostics& diag) && {
       zx::vmar vmar = std::exchange(vmar_, {});
       if (size_ > 0) {
+        ZX_DEBUG_ASSERT(vmar.is_valid());
         zx_status_t status = vmar.protect(ZX_VM_PERM_READ, addr_, size_);
         if (status != ZX_OK) {
           return diag.SystemError("cannot protect PT_GNU_RELRO region: ", ZirconError{status});
@@ -380,6 +381,7 @@ class VmarLoader {
           const size_t copy_offset = map_offset + map_size;
           void* const copy_data = reinterpret_cast<void*>(  //
               vaddr_start + zero_fill_vmar_offset + load_bias_);
+          ZX_DEBUG_ASSERT(map_vmo->is_valid());
           zx_status_t status = map_vmo->read(copy_data, copy_offset, copy_size);
           if (status != ZX_OK) [[unlikely]] {
             diag.SystemError("cannot read segment data from file", FileOffset{copy_offset}, ": ",
@@ -433,6 +435,8 @@ class VmarLoader {
 
   zx_status_t Map(uintptr_t vmar_offset, zx_vm_option_t options, zx::unowned_vmo vmo,
                   uint64_t vmo_offset, size_t size) {
+    ZX_DEBUG_ASSERT(load_image_vmar_.is_valid());
+    ZX_DEBUG_ASSERT(vmo->is_valid());
     zx_vaddr_t vaddr;
     return load_image_vmar_.map(options, vmar_offset, *vmo, vmo_offset, size, &vaddr);
   }

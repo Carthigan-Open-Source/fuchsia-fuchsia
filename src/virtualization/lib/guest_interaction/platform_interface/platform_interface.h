@@ -24,8 +24,6 @@ class PlatformInterface {
   virtual bool DirectoryExists(std::string dir_path) = 0;
   virtual bool CreateDirectory(std::string dir_path) = 0;
   virtual int GetStubFD(uint32_t cid, uint32_t port) = 0;
-  virtual int GetServerFD(uint32_t cid, uint32_t port) = 0;
-  virtual int Accept(uint32_t sockfd) = 0;
   virtual int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
                        int32_t* std_err) = 0;
   virtual int32_t WaitPid(int32_t pid, int32_t* status, int32_t flags) = 0;
@@ -45,8 +43,6 @@ class PosixPlatform final : public PlatformInterface {
   bool DirectoryExists(std::string dir_path) override;
   bool CreateDirectory(std::string dir_path) override;
   int GetStubFD(uint32_t cid, uint32_t port) override;
-  int GetServerFD(uint32_t cid, uint32_t port) override;
-  int Accept(uint32_t sockfd) override;
   int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
                int32_t* std_err) override;
   int32_t WaitPid(int32_t pid, int32_t* status, int32_t flags) override;
@@ -93,10 +89,6 @@ class FakePlatform final : public PlatformInterface {
 
   int GetStubFD(uint32_t cid, uint32_t port) override { return get_stub_fd_return_; }
 
-  int GetServerFD(uint32_t cid, uint32_t port) override { return get_server_fd_return_; }
-
-  int Accept(uint32_t sockfd) override { return -1; }
-
   int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
                int32_t* std_err) override {
     return exec_return_;
@@ -121,7 +113,6 @@ class FakePlatform final : public PlatformInterface {
   void SetDirectoryExistsReturn(bool value) { directory_exists_return_ = value; }
   void SetCreateDirectoryReturn(bool value) { create_directory_return_ = value; }
   void SetGetStubFDReturn(int value) { get_stub_fd_return_ = value; }
-  void SetGetServerFDReturn(int value) { get_server_fd_return_ = value; }
   void SetExecReturn(int32_t value) { exec_return_ = value; }
   void SetWaitPidReturn(int32_t value) { waitpid_return_ = value; }
   void SetKillPidReturn(int value) { kill_pid_return_ = value; }
@@ -139,7 +130,6 @@ class FakePlatform final : public PlatformInterface {
   bool directory_exists_return_ = false;
   bool create_directory_return_ = false;
   int get_stub_fd_return_ = -1;
-  int get_server_fd_return_ = -1;
   int32_t exec_return_ = -1;
   int32_t waitpid_return_ = -1;
   int kill_pid_return_ = -1;

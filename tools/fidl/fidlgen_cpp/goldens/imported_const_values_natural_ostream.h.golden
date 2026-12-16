@@ -17,10 +17,16 @@ template <>
 struct fidl::ostream::Formatter<::test_importedconstvalues::MyStruct> {
   static std::ostream& Format(std::ostream& os, const ::test_importedconstvalues::MyStruct& value);
 };
+template <>
+struct fidl::ostream::Formatter<::test_importedconstvalues::MyConstBounds> {
+  static std::ostream& Format(std::ostream& os, const ::test_importedconstvalues::MyConstBounds& value);
+};
 
 namespace test_importedconstvalues {
 
 std::ostream& operator<<(std::ostream& os, const ::test_importedconstvalues::MyStruct& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_importedconstvalues::MyConstBounds& value);
 
 }  // namespace test_importedconstvalues
 

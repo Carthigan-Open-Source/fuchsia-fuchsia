@@ -51,7 +51,9 @@ if (is_host) {
     sources = [
       "common.go",
       "phase.go",
+      "pipeline.go",
       "pkg.go",
+      "session.go",
     ]
     visibility = [ "//*" ]
     deps = [
@@ -130,9 +132,12 @@ if (is_host) {
     sources = [
       "common_test.go",
       "phase_test.go",
+      "pipeline_test.go",
       "pkg_test.go",
+      "session_test.go",
     ]
     embed = [ ":botanist_lib" ]
+    deps = [ "//tools/lib/color" ]
   }
 }
 if (is_host) {

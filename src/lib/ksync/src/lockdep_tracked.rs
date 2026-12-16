@@ -439,12 +439,20 @@ unsafe impl<L: RawLock, P: ExclusiveLockPolicy<L>, const LOCK_FLAGS: lockdep::Lo
 }
 
 // SAFETY: `LockdepTracked::move_state` updates the entry's address in `ThreadLockState` via
-// `lockdep_move`, `lockdep_release` removes entries from `ThreadLockState` by pointer without
-// requiring LIFO order, and `P: AdoptableLockPolicy<L>` guarantees the inner policy is safe to
-// relocate and release out of LIFO order.
+// `lockdep_move`, `handoff_state` forwards to `P::handoff_state` leaving each slot's lockdep entry
+// attached to its own acquisition, `lockdep_release` removes entries from `ThreadLockState` by
+// pointer without requiring LIFO order, and `P: AdoptableLockPolicy<L>` guarantees the inner
+// policy upholds `AdoptableLockPolicy`'s invariants.
 unsafe impl<L: RawLock, P: AdoptableLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
     AdoptableLockPolicy<LockdepTracked<L, P, LOCK_FLAGS>> for LockdepTracked<L, P, LOCK_FLAGS>
 {
+    #[inline]
+    unsafe fn handoff_state(from: &mut Self::GuardState, to: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `AdoptableLockPolicy::handoff_state` contract.
+        unsafe {
+            P::handoff_state(&mut from.state, &mut to.state);
+        }
+    }
 }
 
 /// Guard state for an ordered [`LockdepTracked`] lock acquisition, combining lockdep's stack
@@ -668,9 +676,10 @@ unsafe impl<
 }
 
 // SAFETY: `OrderedLockPolicy<P>::move_state` transfers `order` and updates the entry's address in
-// `ThreadLockState` via `lockdep_move`, `lockdep_release` removes entries without requiring LIFO
-// order, and `P: AdoptableLockPolicy<L>` guarantees the inner policy is safe to relocate and
-// release out of LIFO order.
+// `ThreadLockState` via `lockdep_move`, `handoff_state` forwards to `P::handoff_state` leaving
+// each slot's lockdep entry and `order` attached to its own acquisition, `lockdep_release` removes
+// entries without requiring LIFO order, and `P: AdoptableLockPolicy<L>` guarantees the inner
+// policy upholds `AdoptableLockPolicy`'s invariants.
 unsafe impl<
     L: RawLock,
     P: AdoptableLockPolicy<L, AcquireArgs = ()>,
@@ -678,6 +687,13 @@ unsafe impl<
     const LOCK_FLAGS: lockdep::LockFlags,
 > AdoptableLockPolicy<LockdepTracked<L, LP, LOCK_FLAGS>> for OrderedLockPolicy<P>
 {
+    #[inline]
+    unsafe fn handoff_state(from: &mut Self::GuardState, to: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `AdoptableLockPolicy::handoff_state` contract.
+        unsafe {
+            P::handoff_state(&mut from.state, &mut to.state);
+        }
+    }
 }
 
 impl<L: RawLock, P: TryLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
@@ -908,14 +924,23 @@ macro_rules! impl_lockdep_tracked_lock_policy {
         {
         }
 
-        // SAFETY: Delegates `move_state` and `release` to `LockdepTracked<$l, $policy,
-        // LOCK_FLAGS>`, and `$policy: AdoptableLockPolicy<$l>` guarantees relocating and
-        // non-LIFO release on the acquiring thread is sound.
+        // SAFETY: Delegates `move_state`, `handoff_state`, and `release` to
+        // `LockdepTracked<$l, $policy, LOCK_FLAGS>`, and `$policy: AdoptableLockPolicy<$l>`
+        // guarantees relocating and non-LIFO release on the acquiring thread is sound.
         unsafe impl<$($generics)* const LOCK_FLAGS: $crate::LockFlags>
             $crate::AdoptableLockPolicy<$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>> for $policy
         where
             $policy: $crate::AdoptableLockPolicy<$l>,
         {
+            #[inline]
+            unsafe fn handoff_state(from: &mut Self::GuardState, to: &mut Self::GuardState) {
+                // SAFETY: Caller upholds the `AdoptableLockPolicy::handoff_state` contract.
+                unsafe {
+                    <$crate::LockdepTracked<$l, $policy, LOCK_FLAGS> as $crate::AdoptableLockPolicy<
+                        $crate::LockdepTracked<$l, $policy, LOCK_FLAGS>,
+                    >>::handoff_state(from, to);
+                }
+            }
         }
     };
     ($policy:ty $(,)?) => {

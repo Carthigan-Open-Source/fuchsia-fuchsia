@@ -17,7 +17,6 @@ schemas = [
   "cc_source_library.json",
   "companion_host_tool.json",
   "common.json",  # No associated atom type.
-  "dart_library.json",
   "data.json",
   "documentation.json",
   "experimental_python_e2e_test.json",
@@ -30,7 +29,8 @@ schemas = [
   "sysroot.json",
   "version_history.json",
 
-  # LINT.ThenChange(BUILD.bazel:schema_in_idk,
+  # LINT.ThenChange(//build/bazel/rules/idk/private/idk_atom.bzl:idk_atom_types,
+  # //build/sdk/meta/BUILD.bazel:schema_in_idk,
   # //build/sdk/sdk_common/__init__.py:idk_atom_types)
 ]
 

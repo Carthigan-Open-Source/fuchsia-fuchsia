@@ -19,13 +19,15 @@ namespace test_vectors {
 
 class ExampleUseOfVectors;
 
+constexpr uint32_t kMaxLen = 16u;
+
 class ExampleUseOfVectors {
  private:
   struct Storage_;
 
  public:
   ExampleUseOfVectors(Storage_ storage) noexcept;
-  ExampleUseOfVectors(::std::vector<uint8_t> vector_of_uint8, ::std::vector<::std::vector<bool>> vector_of_vector_of_bool) noexcept;
+  ExampleUseOfVectors(::std::vector<uint8_t> vector_of_uint8, ::std::vector<::std::vector<bool>> vector_of_vector_of_bool, ::std::vector<uint8_t> const_bounded_vector, ::std::string const_bounded_string) noexcept;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
@@ -61,22 +63,44 @@ class ExampleUseOfVectors {
 
   ExampleUseOfVectors& vector_of_vector_of_bool(::std::vector<::std::vector<bool>> value);
 
+  const ::std::vector<uint8_t>&
+  const_bounded_vector() const;
+
+  ::std::vector<uint8_t>& const_bounded_vector();
+
+  // Setter for const_bounded_vector.
+  //
+
+  ExampleUseOfVectors& const_bounded_vector(::std::vector<uint8_t> value);
+
+  const ::std::string&
+  const_bounded_string() const;
+
+  ::std::string& const_bounded_string();
+
+  // Setter for const_bounded_string.
+  //
+
+  ExampleUseOfVectors& const_bounded_string(::std::string value);
+
   ExampleUseOfVectors(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
 
  private:
   struct Storage_ final {
     ::std::vector<uint8_t> vector_of_uint8;
     ::std::vector<::std::vector<bool>> vector_of_vector_of_bool;
+    ::std::vector<uint8_t> const_bounded_vector;
+    ::std::string const_bounded_string;
   };
 
   Storage_ storage_;
   Storage_ CloneStorage_() const;
 
-  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 32>;
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 64>;
   friend struct ::fidl::internal::MemberVisitor<::test_vectors::ExampleUseOfVectors>;
   static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::std::vector<uint8_t>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty>>{
                                                        &Storage_::vector_of_uint8, 0},
-                                                   ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::vector<bool>>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty>>>{&Storage_::vector_of_vector_of_bool, 16});
+                                                   ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::vector<bool>>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty>>>{&Storage_::vector_of_vector_of_bool, 16}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<uint8_t>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty, 16>>{&Storage_::const_bounded_vector, 32}, ::fidl::internal::NaturalStructMember<Storage_, ::std::string, fidl::internal::NaturalCodingConstraintString<16>>{&Storage_::const_bounded_string, 48});
   static constexpr auto kPadding = std::make_tuple();
 };
 
@@ -90,7 +114,7 @@ template <>
 struct TypeTraits<::test_vectors::ExampleUseOfVectors> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 2;
-  static constexpr uint32_t kPrimarySize = 32;
+  static constexpr uint32_t kPrimarySize = 64;
   static constexpr uint32_t kMaxOutOfLine = 4294967295;
   static constexpr bool kHasPointer = true;
 };
@@ -100,7 +124,7 @@ struct IsStruct<::test_vectors::ExampleUseOfVectors> : public std::true_type {};
 
 template <>
 struct internal::NaturalCodingTraits<::test_vectors::ExampleUseOfVectors, ::fidl::internal::NaturalCodingConstraintEmpty> final
-    : public ::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 32> {};
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 64> {};
 
 #pragma clang diagnostic pop
 

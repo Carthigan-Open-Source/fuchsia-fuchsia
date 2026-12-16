@@ -107,7 +107,7 @@ def _fx_packaged_binary_impl(ctx):
     else:
         unstripped_file = inner_binary[DefaultInfo].files.to_list()[0]
 
-    linked_shared_libs = get_runfiles_shared_lib_binary_info(
+    runfiles_shared_libs = get_runfiles_shared_lib_binary_info(
         # TODO(https://fxbug.dev/532024842): Consider collecting from @rules_cc providers instead.
         runfiles = inner_binary[DefaultInfo].default_runfiles.merge(
             ctx.runfiles(files = _get_rust_runtime_shared_libraries(inner_binary)),
@@ -118,6 +118,20 @@ def _fx_packaged_binary_impl(ctx):
             unstripped_file.basename,
         ],
     )
+
+    # The prebuilt libstd is packaged below as a resource with its prebuilt
+    # debug symbols, so keep it out of the shared libraries that are stripped
+    # and need debug files from the build.
+    libstd_basenames = [f.basename for f in packaging_info.rust_libstd_dist]
+    links_rust_libstd = any([
+        lib.unstripped_file.basename in libstd_basenames
+        for lib in runfiles_shared_libs
+    ])
+    linked_shared_libs = [
+        lib
+        for lib in runfiles_shared_libs
+        if lib.unstripped_file.basename not in libstd_basenames
+    ]
 
     unstripped_binaries = [
         make_fuchsia_unstripped_binary_info(
@@ -150,8 +164,11 @@ def _fx_packaged_binary_impl(ctx):
     # binary or shared library is written in, and so that C++ packages never
     # pick up an unnecessary copy of libstd. (`rust_binary` / `rust_test`
     # provide `CrateInfo`; `rust_shared_library` / `rustc_cdylib` provide
-    # `TestCrateInfo`; `rustc_dylib` provides `CrateGroupInfo`.)
+    # `TestCrateInfo`; `rustc_dylib` provides `CrateGroupInfo`.) C/C++ binaries
+    # that link a `rustc_staticlib()` with `dynamic_libstd` have libstd in
+    # their runfiles.
     if (
+        links_rust_libstd or
         rust_common.crate_info in inner_binary or
         rust_common.test_crate_info in inner_binary or
         rust_common.crate_group_info in inner_binary

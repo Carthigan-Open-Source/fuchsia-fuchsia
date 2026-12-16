@@ -5,7 +5,12 @@
 #include "src/bringup/bin/critical-services/storage-watchdog/wedge_dump.h"
 
 #include <elf-search.h>
+#include <fidl/fuchsia.driver.development/cpp/fidl.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <inttypes.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/process.h>
 #include <lib/zx/suspend_token.h>
@@ -43,6 +48,9 @@
 namespace storage_watchdog {
 namespace {
 
+namespace fdf = fuchsia_driver_framework;
+namespace fdd = fuchsia_driver_development;
+
 constexpr char kTag[] = "STORAGE WATCHDOG";
 constexpr zx::duration kDeadline = zx::sec(60);
 constexpr zx::duration kSuspendTimeout = zx::msec(100);
@@ -54,20 +62,63 @@ constexpr size_t kMaxStarnixThreads = 64;
 // only the newest 128 KiB of the debuglog, so the dump must stay well below that (~64 KiB of
 // headroom) so critical-process teardown across large containers and kernel page-fault diagnostics
 // during root-job kill cannot evict the start of the dump. Runtime deltas are capped at
-// kMaxRuntimeDebuglogBytes so primary stacks always fit within kMaxStackDebuglogBytes; logs and
-// Inspect get what's left of kMaxDebuglogBytes.
+// kMaxRuntimeDebuglogBytes so primary stacks always fit within kMaxStackDebuglogBytes; health
+// checks, logs, and Inspect get what's left of kMaxDebuglogBytes.
 constexpr size_t kMaxRuntimeDebuglogBytes = 16ULL * 1024;
 constexpr size_t kMaxStackDebuglogBytes = 48ULL * 1024;
-constexpr size_t kMaxDebuglogBytes = 64ULL * 1024;
+constexpr size_t kMaxHealthCheckDebuglogBytes = 4ULL * 1024;
 static_assert(kMaxRuntimeDebuglogBytes < kMaxStackDebuglogBytes);
 static_assert(kMaxStackDebuglogBytes < kMaxDebuglogBytes);
-constexpr zx::duration kArchivistTimeout = zx::sec(10);
 
 size_t debuglog_used = 0;
 
 void Print(std::string_view text) {
   fwrite(text.data(), 1, text.size(), stdout);
   debuglog_used += DebuglogCost(text);
+}
+
+bool ShouldCheckNode(const fdd::NodeInfo& node) {
+  if (!node.moniker().has_value() || node.moniker()->empty() ||
+      node.quarantined().value_or(false) || !node.is_running().value_or(false) ||
+      !node.bound_driver_url().has_value()) {
+    return false;
+  }
+  // Only probe bootfs drivers: packaged drivers (fuchsia-pkg://) have pager-backed code and
+  // would fault on the stuck storage stack if their HealthCheck path is not resident.
+  return std::string_view(node.bound_driver_url().value()).starts_with("fuchsia-boot://");
+}
+
+std::string SanitizeHealthText(std::string_view raw) {
+  std::string out(raw);
+  for (char& c : out) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (uc < 0x20 || uc == 0x7f) {
+      c = ' ';
+    } else if (c == '"') {
+      c = '\'';
+    }
+  }
+  return out;
+}
+
+int SeverityRank(fdf::HealthStatus status) {
+  switch (status) {
+    case fdf::HealthStatus::kOk:
+      return 0;
+    case fdf::HealthStatus::kDegraded:
+      return 1;
+    case fdf::HealthStatus::kUnhealthy:
+    default:
+      return 2;
+  }
+}
+
+std::string CapHealthLine(std::string line) {
+  std::ranges::replace(line, '\n', ' ');
+  if (line.size() > kMaxLineLength) {
+    line.resize(kMaxLineLength);
+  }
+  return line;
 }
 
 const char* StateName(zx_thread_state_t state) {
@@ -698,7 +749,266 @@ void LogPrimaryTaskRuntimeDeltas(std::span<const Process> processes, const Wedge
   }
 }
 
+// Actively probes running bootfs drivers via
+// fuchsia.driver.development/Manager.RunHealthCheck(kFast) until |deadline|. Returns a summary line
+// and one "health_check <moniker>: ..." line per degraded, unhealthy, or timed-out driver.
+ArchivistSnapshot RunDriverHealthChecks(zx::time deadline, fidl::ClientEnd<fdd::Manager> manager) {
+  if (!manager.is_valid()) {
+    zx::result connected = component::Connect<fdd::Manager>();
+    if (connected.is_error()) {
+      return ArchivistSnapshot{
+          .summary = std::string("health_checks: connect: ") + connected.status_string(),
+      };
+    }
+    manager = std::move(*connected);
+  }
+  if (zx::clock::get_monotonic() >= deadline) {
+    return ArchivistSnapshot{
+        .summary = "health_checks: 0 checked, TIMED OUT, 0 lines",
+    };
+  }
+
+  enum class State {
+    kPending,
+    kOk,
+    kNoInfo,
+    kDegraded,
+    kUnhealthy,
+  };
+  struct NodeOutcome {
+    State state = State::kPending;
+    std::string line;
+  };
+
+  // Declare all state captured by FIDL callbacks before |loop|, |client|, and |iter| so their
+  // lifetimes strictly enclose the dispatcher and clients on every exit path.
+  std::vector<std::string> monikers;
+  std::unordered_set<std::string> seen;
+  std::vector<NodeOutcome> outcomes;
+  std::string error;
+  size_t completed = 0;
+  bool checks_started = false;
+
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  fidl::Client<fdd::Manager> client(std::move(manager), loop.dispatcher());
+
+  auto [iter_client_end, iter_server_end] = fidl::Endpoints<fdd::NodeInfoIterator>::Create();
+  if (fit::result get_status = client->GetNodeInfo({{}, std::move(iter_server_end), false});
+      get_status.is_error()) {
+    return ArchivistSnapshot{
+        .summary = "health_checks: GetNodeInfo: " + get_status.error_value().FormatDescription(),
+    };
+  }
+
+  fidl::Client<fdd::NodeInfoIterator> iter(std::move(iter_client_end), loop.dispatcher());
+
+  auto start_health_checks = [&] {
+    checks_started = true;
+    if (monikers.empty()) {
+      loop.Quit();
+      return;
+    }
+    outcomes.resize(monikers.size());
+    for (size_t i = 0; i < monikers.size(); i++) {
+      client->RunHealthCheck({monikers[i], fdf::HealthCheckRequest::kFast})
+          .Then([&, i](fidl::Result<fdd::Manager::RunHealthCheck>& result) {
+            NodeOutcome& out = outcomes[i];
+            const std::string& moniker = monikers[i];
+            if (result.is_ok()) {
+              const fdf::HealthCheckResponse& resp = *result;
+              fdf::HealthStatus worst = fdf::HealthStatus::kOk;
+              const fdf::HealthCondition* primary = nullptr;
+              if (resp.conditions().has_value()) {
+                for (const fdf::HealthCondition& cond : *resp.conditions()) {
+                  const fdf::HealthStatus st =
+                      cond.status().value_or(fdf::HealthStatus::kUnhealthy);
+                  if (SeverityRank(st) > SeverityRank(worst)) {
+                    worst = (st == fdf::HealthStatus::kDegraded) ? fdf::HealthStatus::kDegraded
+                                                                 : fdf::HealthStatus::kUnhealthy;
+                    primary = &cond;
+                  }
+                }
+              }
+              if (worst == fdf::HealthStatus::kOk) {
+                out.state = State::kOk;
+              } else {
+                const bool degraded = worst == fdf::HealthStatus::kDegraded;
+                out.state = degraded ? State::kDegraded : State::kUnhealthy;
+                std::string line =
+                    "health_check " + moniker + ": " + (degraded ? "DEGRADED" : "UNHEALTHY");
+                if (primary && primary->reason_code().has_value() &&
+                    !primary->reason_code()->empty()) {
+                  line += " reason=" + SanitizeHealthText(*primary->reason_code());
+                }
+                if (primary && primary->message().has_value() && !primary->message()->empty()) {
+                  line += " msg=\"" + SanitizeHealthText(*primary->message()) + "\"";
+                }
+                out.line = CapHealthLine(std::move(line));
+              }
+            } else if (result.error_value().is_domain_error()) {
+              const fdf::HealthCheckError err = result.error_value().domain_error();
+              if (err == fdf::HealthCheckError::kNotSupported ||
+                  err == fdf::HealthCheckError::kUnavailable ||
+                  err == fdf::HealthCheckError::kInvalidState ||
+                  err == fdf::HealthCheckError::kNotFound) {
+                out.state = State::kNoInfo;
+              } else {
+                out.state = State::kUnhealthy;
+                std::string err_str = "UNKNOWN";
+                if (err == fdf::HealthCheckError::kTimeout) {
+                  err_str = "TIMEOUT";
+                } else if (err == fdf::HealthCheckError::kInternalError) {
+                  err_str = "INTERNAL_ERROR";
+                } else if (err == fdf::HealthCheckError::kCommunicationError) {
+                  err_str = "COMMUNICATION_ERROR";
+                }
+                out.line = CapHealthLine("health_check " + moniker + ": ERROR=" + err_str);
+              }
+            } else {
+              out.state = State::kUnhealthy;
+              out.line = CapHealthLine("health_check " + moniker + ": FIDL_ERROR=" +
+                                       result.error_value().framework_error().FormatDescription());
+            }
+            if (++completed == monikers.size()) {
+              loop.Quit();
+            }
+          });
+    }
+  };
+
+  std::function<void()> fetch_next;
+  fetch_next = [&] {
+    iter->GetNext().Then([&](fidl::Result<fdd::NodeInfoIterator::GetNext>& result) {
+      if (result.is_error()) {
+        error = "GetNext: " + result.error_value().FormatDescription();
+        start_health_checks();
+        return;
+      }
+      if (result->nodes().empty()) {
+        start_health_checks();
+        return;
+      }
+      for (const fdd::NodeInfo& node : result->nodes()) {
+        if (ShouldCheckNode(node) && seen.insert(*node.moniker()).second) {
+          monikers.push_back(*node.moniker());
+        }
+      }
+      fetch_next();
+    });
+  };
+  fetch_next();
+
+  const bool timed_out = (loop.Run(deadline) == ZX_ERR_TIMED_OUT);
+  iter = {};
+  client = {};
+  loop.Shutdown();
+
+  size_t ok_count = 0;
+  size_t no_info_count = 0;
+  size_t problem_count = 0;
+  std::vector<std::string> lines;
+  std::vector<std::string> degraded_lines;
+  for (size_t i = 0; i < outcomes.size(); i++) {
+    switch (outcomes[i].state) {
+      case State::kOk:
+        ok_count++;
+        break;
+      case State::kNoInfo:
+        no_info_count++;
+        break;
+      case State::kDegraded:
+        problem_count++;
+        degraded_lines.push_back(std::move(outcomes[i].line));
+        break;
+      case State::kUnhealthy:
+        problem_count++;
+        lines.push_back(std::move(outcomes[i].line));
+        break;
+      case State::kPending:
+        problem_count++;
+        lines.push_back(CapHealthLine("health_check " + monikers[i] + ": TIMED_OUT"));
+        break;
+    }
+  }
+  lines.insert(lines.end(), std::make_move_iterator(degraded_lines.begin()),
+               std::make_move_iterator(degraded_lines.end()));
+
+  std::string summary = "health_checks: " + std::to_string(outcomes.size()) + " checked";
+  if (!outcomes.empty()) {
+    summary += " (" + std::to_string(ok_count) + " ok, " + std::to_string(no_info_count) +
+               " no-info, " + std::to_string(problem_count) + " problems)";
+  }
+  if (timed_out || !checks_started) {
+    summary += ", TIMED OUT";
+  }
+  if (!error.empty()) {
+    summary += ", error: " + error;
+  }
+  summary += ", " + std::to_string(lines.size()) + " lines";
+  return ArchivistSnapshot{
+      .summary = std::move(summary),
+      .lines = std::move(lines),
+  };
+}
+
 }  // namespace
+
+std::string BuildWedgeDump(std::string_view reason, std::string_view process_summary,
+                           size_t used_bytes, WedgeDumpOptions options) {
+  // Actively trigger fast driver health checks BEFORE snapshotting Archivist so that:
+  // 1) Any wedged/timed-out driver (e.g. nvme or ufs) is reported directly in the serial
+  //    wedge dump even if Archivist is slow.
+  // 2) Any [DHC] transition logs emitted by driver_manager during the sweep are present
+  //    when TakeArchivistSnapshots() runs immediately after.
+  ArchivistSnapshot health_checks = RunDriverHealthChecks(
+      zx::deadline_after(options.health_check_timeout), std::move(options.driver_manager));
+
+  // Then the log tail and storage Inspect data, as much as fits. Health check problems and
+  // Inspect are small, so they get room first, and the log tail drops its oldest lines to fit in
+  // the rest.
+  const zx::time archivist_deadline = zx::deadline_after(options.archivist_timeout);
+  ArchivistSnapshots snapshots = options.take_archivist_snapshots
+                                     ? options.take_archivist_snapshots(archivist_deadline)
+                                     : TakeArchivistSnapshots(archivist_deadline);
+
+  // Leave room for the three snapshot summary lines and the trailer below.
+  const size_t reserved =
+      (4 * (kMaxLineLength + kDebuglogRecordHeader)) + DebuglogCost(process_summary);
+  size_t room =
+      options.max_debuglog_bytes - std::min(options.max_debuglog_bytes, used_bytes + reserved);
+
+  const size_t hc_budget = std::min(room, kMaxHealthCheckDebuglogBytes);
+  std::span<const std::string> hc_lines = health_checks.lines;
+  while (DebuglogCost(hc_lines) > hc_budget) {
+    hc_lines = hc_lines.first(hc_lines.size() - 1);
+  }
+  room -= DebuglogCost(hc_lines);
+
+  std::span<const std::string> inspect = snapshots.inspect.lines;
+  while (DebuglogCost(inspect) > room) {
+    inspect = inspect.first(inspect.size() - 1);
+  }
+  room -= DebuglogCost(inspect);
+
+  std::span<const std::string> logs = NewestWithinBudget(snapshots.logs.lines, room);
+  std::string output;
+  for (auto [snapshot, lines] : {std::pair{&health_checks, hc_lines},
+                                 {&snapshots.logs, logs},
+                                 {&snapshots.inspect, inspect}}) {
+    output += std::string(kTag) + ": " + snapshot->summary + ", printing " +
+              std::to_string(lines.size()) + "\n";
+    for (const std::string& line : lines) {
+      output += line + "\n";
+    }
+  }
+
+  // The kernel prints a whole address space to the debuglog for every page fault that times out,
+  // which can push the start of the dump out of the crashlog. So repeat the reason and the process
+  // summaries at the end, where they're the last thing to go.
+  output += std::string(kTag) + ": ==== WEDGE DUMP END ==== storage stall: " + std::string(reason) +
+            "\n" + std::string(process_summary);
+  return output;
+}
 
 void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job,
                                    const WedgeDumpFocus& focus) {
@@ -760,32 +1070,7 @@ void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job,
         !DumpProcess(processes[i], pager_stuck, kMaxStackDebuglogBytes - debuglog_used, summary);
   }
 
-  // Then the log tail and storage Inspect data, as much as fits. Inspect is small, so it gets
-  // room first, and the log tail drops its oldest lines to fit in the rest.
-  ArchivistSnapshots snapshots = TakeArchivistSnapshots(zx::deadline_after(kArchivistTimeout));
-  // Leave room for the two snapshot summary lines and the trailer below.
-  const size_t reserved = (3 * (kMaxLineLength + kDebuglogRecordHeader)) + DebuglogCost(summary);
-  size_t room = kMaxDebuglogBytes - std::min(kMaxDebuglogBytes, debuglog_used + reserved);
-  std::span<const std::string> inspect = snapshots.inspect.lines;
-  while (DebuglogCost(inspect) > room) {
-    inspect = inspect.first(inspect.size() - 1);
-  }
-  room -= DebuglogCost(inspect);
-  std::span<const std::string> logs = NewestWithinBudget(snapshots.logs.lines, room);
-  for (auto [snapshot, lines] : {std::pair{&snapshots.logs, logs}, {&snapshots.inspect, inspect}}) {
-    std::string text = std::string(kTag) + ": " + snapshot->summary + ", printing " +
-                       std::to_string(lines.size()) + "\n";
-    for (const std::string& line : lines) {
-      text += line + "\n";
-    }
-    Print(text);
-  }
-
-  // The kernel prints a whole address space to the debuglog for every page fault that times out,
-  // which can push the start of the dump out of the crashlog. So repeat the reason and the process
-  // summaries at the end, where they're the last thing to go.
-  Print(std::string(kTag) + ": ==== WEDGE DUMP END ==== storage stall: " + std::string(reason) +
-        "\n" + summary);
+  Print(BuildWedgeDump(reason, summary, debuglog_used));
 
   const std::string why =
       std::format("wedge dump done in {:.1f} s",

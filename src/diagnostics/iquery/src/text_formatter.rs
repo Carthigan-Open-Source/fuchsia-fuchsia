@@ -508,7 +508,7 @@ mod tests {
     #[test_case(LinearBucketBoundsArgs { floor: -10, step: 2, index: 1, size: 4 }, (-10, -8))]
     #[test_case(LinearBucketBoundsArgs { floor: -10, step: 2, index: 2, size: 4 }, (-8, -6))]
     #[test_case(LinearBucketBoundsArgs { floor: -10, step: 2, index: 3, size: 4 }, (-6, i64::MAX))]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_linear_bucket_bounds_i64(args: LinearBucketBoundsArgs<i64>, bounds: (i64, i64)) {
         // floor, step, index, size
         assert_eq!(linear_bucket_bounds(args), bounds);
@@ -523,7 +523,7 @@ mod tests {
     #[test_case(LinearBucketBoundsArgs { floor: 1, step: 2, index: 1, size: 4 }, (1, 3))]
     #[test_case(LinearBucketBoundsArgs { floor: 1, step: 2, index: 2, size: 4 }, (3, 5))]
     #[test_case(LinearBucketBoundsArgs { floor: 1, step: 2, index: 3, size: 4 }, (5, u64::MAX))]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_linear_bucket_bounds_u64(args: LinearBucketBoundsArgs<u64>, bounds: (u64, u64)) {
         assert_eq!(linear_bucket_bounds(args), bounds);
     }
@@ -538,7 +538,7 @@ mod tests {
         LinearBucketBoundsArgs { floor: -0.5, step: 0.5, index: 3, size: 4 },
         (0.5, f64::MAX)
     )]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_linear_bucket_bounds_f64(args: LinearBucketBoundsArgs<f64>, bounds: (f64, f64)) {
         assert_eq!(linear_bucket_bounds(args), bounds);
     }
@@ -550,7 +550,7 @@ mod tests {
     #[test_case(LinearBucketBoundsArgs { floor: -10, step: 2, index: 2, size: 3 }, (-8, i64::MAX))]
     #[test_case(LinearBucketBoundsArgs { floor: -10, step: 2, index: 0, size: 2 }, (i64::MIN, -10))]
     #[test_case(LinearBucketBoundsArgs { floor: -10, step: 2, index: 1, size: 2 }, (-10, i64::MAX))]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_linear_small_bucket_bounds(args: LinearBucketBoundsArgs<i64>, bounds: (i64, i64)) {
         // floor, step, index, size
         assert_eq!(linear_bucket_bounds(args), bounds);
@@ -605,7 +605,7 @@ mod tests {
         },
         (8, i64::MAX)
     )]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_exponential_bucket_bounds_i64(
         args: ExponentialBucketBoundsArgs<i64>,
         bounds: (i64, i64),
@@ -713,7 +713,7 @@ mod tests {
         },
         (19, u64::MAX)
     )]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_exponential_bucket_bounds_u64(
         args: ExponentialBucketBoundsArgs<u64>,
         bounds: (u64, u64),
@@ -767,7 +767,7 @@ mod tests {
             size: 5 },
             (4.0, f64::MAX)
         )]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_exponential_bucket_bounds_f64(
         args: ExponentialBucketBoundsArgs<f64>,
         bounds: (f64, f64),
@@ -867,7 +867,7 @@ mod tests {
         },
         (-10, i64::MAX)
     )]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_exponential_small_bucket_bounds(
         args: ExponentialBucketBoundsArgs<i64>,
         bounds: (i64, i64),

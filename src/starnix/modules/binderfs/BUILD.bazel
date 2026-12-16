@@ -94,6 +94,7 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
+        "//src/starnix/lib/role_overrides",
         "//src/starnix/lib/starnix_task_command",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:memoffset",

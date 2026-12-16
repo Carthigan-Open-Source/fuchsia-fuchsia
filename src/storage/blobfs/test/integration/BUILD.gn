@@ -330,7 +330,8 @@ fuchsia_test_package("blobfs-integration-package") {
     "//src/storage/fvm:fvm-component",
   ]
 
-  # TODO(b/297201368): These tests timeout on RISC-V builders currently.
+  # Excluded on riscv64 due to timeouts under emulation
+  # (https://fxbug.dev/297201368).
   if (current_cpu == "riscv64") {
     test_components -= [ ":blobfs-integration" ]
   }

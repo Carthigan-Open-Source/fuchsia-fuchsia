@@ -4,13 +4,7 @@
 
 load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = [
-        "//bundles/assembly:__subpackages__",
-        "//src/connectivity/bluetooth:__subpackages__",
-    ],
-)
+package(default_applicable_licenses = ["//:license"])
 
 # The out-of-tree built bt-host package, taken directly from the CIPD prebuilt.
 # Note that the archive does not have a `.far` extension.
@@ -21,4 +15,8 @@ prebuilt_package(
         "//build/bazel/platforms:is_fuchsia_riscv64": "//build/prebuilt/connectivity/bluetooth/bt-host:riscv64",
         "//build/bazel/platforms:is_fuchsia_x64": "//build/prebuilt/connectivity/bluetooth/bt-host:x64",
     }),
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/connectivity/bluetooth:__subpackages__",
+    ],
 )

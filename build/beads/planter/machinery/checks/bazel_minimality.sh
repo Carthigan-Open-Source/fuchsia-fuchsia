@@ -1773,9 +1773,8 @@ def _extract_bzl_visibility_list(stmt):
 def is_required_bzl_visibility_allowlist_edit(norm: str) -> bool:
     if not norm.endswith(".bzl") or norm.startswith("third_party/"):
         return False
-    if not is_shared_bazel_rule_file(norm):
-        if "/private/" in f"/{norm}" or not _in_scope_loads_bzl(norm):
-            return False
+    if "/private/" in f"/{norm}" or not _in_scope_loads_bzl(norm):
+        return False
     base_bzl = git_show_out(change_base, norm)
     if not base_bzl or "visibility(" not in base_bzl:
         return False
@@ -1833,8 +1832,10 @@ def is_required_bzl_visibility_allowlist_edit(norm: str) -> bool:
         m = re.fullmatch(r"//(.+?)(?:/\.\.\.)?", entry)
         if not m:
             return False
-        added_pkg = m.group(1).strip("/")
-        if not added_pkg or added_pkg == "..." or ":" in added_pkg:
+        added_pkg = m.group(1)
+        if ":" in added_pkg or any(
+            seg in ("", ".", "..", "...") for seg in added_pkg.split("/")
+        ):
             return False
         if not any(
             added_pkg == td or added_pkg.startswith(td + "/") for td in in_scope
@@ -2517,6 +2518,8 @@ def is_allowed_scope(path: str) -> bool:
             return is_allowed_bazel_rules_allowlist_removal(norm)
         elif norm == NON_HERMETIC_DEPS_FILE:
             return is_allowed_non_hermetic_build_id_addition(norm)
+        elif norm.startswith("build/bazel/rules/") and norm.endswith(".bzl"):
+            return is_required_bzl_visibility_allowlist_edit(norm)
         else:
             return False
     if norm in ALLOWED_GLOBAL_FILES:
@@ -2729,7 +2732,9 @@ for path in sorted(changed):
                 1,
                 (
                     f"Planter must not modify files in 'build/bazel/rules/' ('{path}') except "
-                    f"removing allowlist entries from {allowlist_desc}."
+                    f"removing allowlist entries from {allowlist_desc} or adding strictly "
+                    "in-scope package entries to existing `visibility([...])` lists in "
+                    "non-private '.bzl' files loaded by in-scope packages."
                 ),
                 (
                     f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "

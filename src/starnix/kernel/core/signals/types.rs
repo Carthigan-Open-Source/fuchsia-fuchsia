@@ -60,35 +60,38 @@ impl From<SignalInfo> for KernelSignalInfo {
     }
 }
 
-/// Table of `sigaction_t` dispositions for each valid signal.
-#[derive(Debug)]
-pub struct SignalActions {
-    actions: LockDepRwLock<[sigaction_t; Signal::NUM_SIGNALS as usize + 1], SignalActionsLock>,
-}
+/// Wraps the foreign `sigaction_t` array so `#[rcu_droppable(copy)]` can be used without a manual
+/// `unsafe impl RcuDroppable`.
+#[derive(Clone, Copy, Debug, RcuDroppable)]
+#[rcu_droppable(copy)]
+struct SignalActionTable([sigaction_t; Signal::NUM_SIGNALS as usize + 1]);
 
-// SAFETY: `LockDepRwLock` is `RcuDroppable` and `[sigaction_t; ...]` contains plain `Copy` values
-// with no drop logic.
-unsafe impl RcuDroppable for SignalActions {}
+/// Table of `sigaction_t` dispositions for each valid signal.
+#[derive(Debug, RcuDroppable)]
+pub struct SignalActions {
+    actions: LockDepRwLock<SignalActionTable, SignalActionsLock>,
+}
 
 impl SignalActions {
     /// Returns a collection of `sigaction_t`s that contains default values for each signal.
     pub fn default() -> Arc<SignalActions> {
         Arc::new(SignalActions {
-            actions: [sigaction_t::default(); Signal::NUM_SIGNALS as usize + 1].into(),
+            actions: SignalActionTable([sigaction_t::default(); Signal::NUM_SIGNALS as usize + 1])
+                .into(),
         })
     }
 
     /// Returns the `sigaction_t` that is currently set for `signal`.
     pub fn get(&self, signal: Signal) -> sigaction_t {
         // This is safe, since the actions always contain a value for each signal.
-        self.actions.read()[signal.number() as usize]
+        self.actions.read().0[signal.number() as usize]
     }
 
     /// Update the action for `signal`. Returns the previously configured action.
     pub fn set(&self, signal: Signal, new_action: sigaction_t) -> sigaction_t {
         let mut actions = self.actions.write();
-        let old_action = actions[signal.number() as usize];
-        actions[signal.number() as usize] = new_action;
+        let old_action = actions.0[signal.number() as usize];
+        actions.0[signal.number() as usize] = new_action;
         old_action
     }
 
@@ -99,7 +102,7 @@ impl SignalActions {
         let actions = self.actions.read();
         let mut ignored = SigSet::default();
         let mut caught = SigSet::default();
-        for (number, action) in actions.iter().enumerate() {
+        for (number, action) in actions.0.iter().enumerate() {
             // Index 0 is unused and does not map to a valid signal, so it is skipped here.
             let Ok(signal) = Signal::try_from(UncheckedSignal::new(number as u64)) else {
                 continue;
@@ -123,7 +126,7 @@ impl SignalActions {
     /// `CLONE_CLEAR_SIGHAND`.
     pub fn fork_for_exec(&self) -> Arc<SignalActions> {
         let mut actions = *self.actions.read();
-        for action in actions.iter_mut() {
+        for action in actions.0.iter_mut() {
             let handler = action.sa_handler;
             *action = sigaction_t::default();
             if handler == SIG_IGN {
@@ -135,7 +138,7 @@ impl SignalActions {
 
     /// Resets all signal actions to the default.
     pub fn reset_to_default(&self) {
-        for action in self.actions.write().iter_mut() {
+        for action in self.actions.write().0.iter_mut() {
             *action = sigaction_t::default();
         }
     }

@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@fuchsia_build_info//:args.bzl", "idk_buildable_api_levels")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -35,12 +36,11 @@ string_flag(
     ],
 )
 
-# Configuration settings for each IDK buildable API level.
+# Configuration settings for the "PLATFORM" API level and each IDK buildable
+# API level.
 # These should only be used by IDK atom rules. In particular, they should not
 # be used to condition IDK source files as these must be consistent for all
 # API levels.
-# TODO(https://fxbug.dev/490506836): Automatically generate these config_setting
-# targets from the list of IDK buildable API levels.
 
 _api_level_condition_visibility = [
     # The location where `verify_public_symbols()` is defined - see
@@ -65,60 +65,29 @@ config_setting(
         "//tools:__subpackages__",
         "//sdk/ctf/plasa:__subpackages__",
         "//src/tests/benchmarks/fidl/benchmark_suite/gen:__pkg__",
+        "//zircon/tools/zbi:__pkg__",
         "//zircon/tools/zither:__pkg__",
     ],
 )
 
-config_setting(
-    name = "is_api_level_27",
-    flag_values = {"//build/bazel/versioning:api_level": "27"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_28",
-    flag_values = {"//build/bazel/versioning:api_level": "28"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_29",
-    flag_values = {"//build/bazel/versioning:api_level": "29"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_30",
-    flag_values = {"//build/bazel/versioning:api_level": "30"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_31",
-    flag_values = {"//build/bazel/versioning:api_level": "31"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_32",
-    flag_values = {"//build/bazel/versioning:api_level": "32"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_33",
-    flag_values = {"//build/bazel/versioning:api_level": "33"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_NEXT",
-    flag_values = {"//build/bazel/versioning:api_level": "NEXT"},
-    visibility = _api_level_condition_visibility,
-)
-
-config_setting(
-    name = "is_api_level_HEAD",
-    flag_values = {"//build/bazel/versioning:api_level": "HEAD"},
-    visibility = _api_level_condition_visibility,
-)
+# Defines config settings corresponding to each IDK buildable API level.
+# As an example, `is_api_level_NEXT` is defined when `"NEXT"` is present in the
+# `idk_buildable_api_levels` build arg. Similar targets are defined for each
+# numbered API level present in the arg. These are used by specific language
+# rules to implement API level support.
+#
+# `is_api_level_PLATFORM` is defined explicitly above because "PLATFORM" cannot
+# appear in `idk_buildable_api_levels` and that target has additional
+# visibility.
+#
+# Although list comprehensions are generally prohibited in BUILD.bazel files,
+# it is used in this case since the set of IDK buildable API levels changes over
+# time and can be overridden via the `idk_buildable_api_levels` arg.
+[
+    config_setting(
+        name = "is_api_level_" + _api_level,
+        flag_values = {"//build/bazel/versioning:api_level": _api_level},
+        visibility = _api_level_condition_visibility,
+    )
+    for _api_level in idk_buildable_api_levels
+]

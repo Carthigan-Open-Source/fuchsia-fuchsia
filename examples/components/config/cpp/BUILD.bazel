@@ -22,7 +22,6 @@ fx_cc_binary(
     name = "bin",
     # [START_EXCLUDE]
     srcs = ["main.cc"],
-    gn_output_name = "config_example_cpp",
     # [END_EXCLUDE]
     deps = [
         ":example_config",

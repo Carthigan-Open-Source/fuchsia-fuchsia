@@ -11,11 +11,12 @@ use fs_args::parse;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use starnix_core::security::check_task_capable;
-use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::task::CurrentTask;
+use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
 use starnix_core::vfs::{
-    CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode,
-    FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryDirectoryFile,
+    CacheMode, DirEntry, DirEntryOps, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
+    FileSystemOptions, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
 };
 use starnix_logging::{log_error, log_warn};
 
@@ -128,7 +129,11 @@ pub(crate) enum NetworkCapability {
 
 pub struct FuchsiaNetworkMonitorFs;
 impl FuchsiaNetworkMonitorFs {
-    pub fn new_fs(kernel: &Kernel, options: FileSystemOptions) -> Result<FileSystemHandle, Errno> {
+    pub fn new_fs(
+        current_task: &CurrentTask,
+        options: FileSystemOptions,
+    ) -> Result<FileSystemHandle, Errno> {
+        let kernel = current_task.kernel();
         let mode = if let Some(mode) = options.params.get(b"mode") {
             FileMode::from_string(mode.as_ref())?.with_type(FileMode::IFDIR)
         } else {
@@ -137,10 +142,38 @@ impl FuchsiaNetworkMonitorFs {
         let uid = options.params.get_as::<uid_t>(b"uid")?.unwrap_or(0);
         let gid = options.params.get_as::<gid_t>(b"gid")?.unwrap_or(0);
 
-        let fs = FileSystem::new(kernel, CacheMode::Permanent, FuchsiaNetworkMonitorFs, options)?;
+        let dir = SimpleDirectory::new();
+        let fs = FileSystem::new(kernel, CacheMode::Uncached, FuchsiaNetworkMonitorFs, options)?;
         let root_ino = fs.allocate_ino();
         let info = FsNodeInfo::new(mode, FsCred { uid, gid });
-        fs.create_root_with_info(root_ino, NetworkDirectoryNode::new(), info);
+        fs.create_root_with_info(root_ino, NetworkDirectoryNode::new(dir.clone()), info);
+
+        if let Some(network_manager) = kernel.expando.peek::<NetworkManager>() {
+            let default_id = network_manager.get_default_network_id();
+            let network_ids = network_manager.get_network_ids();
+            dir.edit(&fs, |dir| {
+                let creds = FsCred { uid, gid };
+                if default_id.is_some() {
+                    dir.entry_etc(
+                        DEFAULT_NETWORK_FILE_NAME.into(),
+                        DefaultNetworkIdFile::new_node(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                        creds.clone(),
+                    );
+                }
+                for id in network_ids {
+                    dir.entry_etc(
+                        id.to_string().into(),
+                        NetworkFile::new_node(id),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                        creds.clone(),
+                    );
+                }
+            });
+        }
+
         Ok(fs)
     }
 }
@@ -158,23 +191,6 @@ impl FileSystemOps for FuchsiaNetworkMonitorFs {
     }
 }
 
-pub fn fuchsia_network_monitor_fs(
-    current_task: &CurrentTask,
-    options: FileSystemOptions,
-) -> Result<FileSystemHandle, Errno> {
-    struct FuchsiaNetworkMonitorFsHandle(FileSystemHandle);
-
-    let kernel = current_task.kernel();
-    Ok(kernel
-        .expando
-        .get_or_try_init(|| {
-            FuchsiaNetworkMonitorFs::new_fs(kernel, options)
-                .map(|fs| FuchsiaNetworkMonitorFsHandle(fs))
-        })?
-        .0
-        .clone())
-}
-
 // Get the NetworkManager from the Kernel's Expando.
 //
 // Returns the NetworkManager when available, or EPERM when the NetworkManager
@@ -184,22 +200,37 @@ fn try_acquire_network_manager(current_task: &CurrentTask) -> Result<Arc<Network
     kernel.expando.peek::<NetworkManager>().ok_or_else(|| errno!(EPERM))
 }
 
-pub struct NetworkDirectoryNode;
+pub struct NetworkDirectoryNode {
+    dir: Arc<SimpleDirectory>,
+}
 
 impl NetworkDirectoryNode {
-    pub fn new() -> Self {
-        Self
+    pub fn new(dir: Arc<SimpleDirectory>) -> Self {
+        Self { dir }
     }
 }
 
 impl FsNodeOps for NetworkDirectoryNode {
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        self.dir.create_child_dir_entry_ops()
+    }
+
     fn create_file_ops(
         &self,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
-        _flags: OpenFlags,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        Ok(Box::new(MemoryDirectoryFile::new()))
+        self.dir.create_file_ops(node, current_task, flags)
+    }
+
+    fn lookup(
+        &self,
+        entry: &DirEntry,
+        current_task: &CurrentTask,
+        name: &FsStr,
+    ) -> Result<FsNodeHandle, Errno> {
+        <Arc<SimpleDirectory> as FsNodeOps>::lookup(&self.dir, entry, current_task, name)
     }
 
     fn mkdir(
@@ -245,6 +276,9 @@ impl FsNodeOps for NetworkDirectoryNode {
             ops,
             FsNodeInfo::new(mode, current_task.current_fscred()),
         );
+        self.dir.edit(&node.fs(), |dir| {
+            dir.node(name.into(), child.clone());
+        });
 
         Ok(child)
     }
@@ -268,6 +302,7 @@ impl FsNodeOps for NetworkDirectoryNode {
             let id: u32 = parse(name)?;
             network_manager.remove_network(id)?;
         }
+        self.dir.remove(name);
 
         Ok(())
     }
@@ -891,9 +926,8 @@ mod tests {
     #[::fuchsia::test]
     async fn test_mode_option() {
         spawn_kernel_and_run(async |current_task| {
-            let kernel = current_task.kernel();
             let fs = FuchsiaNetworkMonitorFs::new_fs(
-                &kernel,
+                current_task,
                 FileSystemOptions {
                     params: MountParams::parse(b"mode=0123,uid=1000,gid=2000".into())
                         .expect("parsed correctly"),
@@ -909,7 +943,7 @@ mod tests {
             }
 
             // Test defaults.
-            let fs = FuchsiaNetworkMonitorFs::new_fs(&kernel, FileSystemOptions::default())
+            let fs = FuchsiaNetworkMonitorFs::new_fs(current_task, FileSystemOptions::default())
                 .expect("new_fs");
             {
                 let info = fs.root().node.info();
@@ -917,6 +951,92 @@ mod tests {
                 assert_eq!(info.uid, 0);
                 assert_eq!(info.gid, 0);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_singleton_remount_preserves_network_files() {
+        use starnix_core::vfs::buffers::VecOutputBuffer;
+        use starnix_core::vfs::fs_registry::FsRegistry;
+        use starnix_core::vfs::{MountInfo, NamespaceNode};
+        use starnix_uapi::fs_type::FileSystemTypeFlags;
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let registry = kernel.expando.get::<FsRegistry>();
+            registry.register_singleton(
+                b"fuchsia_network_monitor_fs".into(),
+                FileSystemTypeFlags::empty(),
+                FuchsiaNetworkMonitorFs::new_fs,
+            );
+            let (client, server) =
+                fidl::endpoints::create_sync_proxy::<fnp_properties::NetworkRegistryMarker>();
+            drop(server);
+            let manager = kernel
+                .expando
+                .get_or_init(|| NetworkManager::new_with_proxy(client, &kernel.inspect_node));
+
+            let weak_fs1 = {
+                let fs1 = current_task
+                    .create_filesystem(b"fuchsia_network_monitor_fs".into(), Default::default())
+                    .expect("create initial nmfs");
+                let fs1_reuse = current_task
+                    .create_filesystem(b"fuchsia_network_monitor_fs".into(), Default::default())
+                    .expect("reuse active singleton nmfs");
+                assert!(Arc::ptr_eq(&fs1, &fs1_reuse));
+                drop(fs1_reuse);
+
+                fs1.root()
+                    .create_entry(
+                        current_task,
+                        &MountInfo::detached(),
+                        "1".into(),
+                        |dir, mount, name| {
+                            dir.create_node(
+                                current_task,
+                                mount,
+                                name,
+                                mode!(IFREG, 0o644),
+                                DeviceId::NONE,
+                            )
+                        },
+                    )
+                    .expect("create network 1 entry");
+                manager.set_default_network_id(Some(1));
+                Arc::downgrade(&fs1)
+            };
+
+            assert!(
+                weak_fs1.upgrade().is_none(),
+                "unmounted nmfs superblock should be released from weak cache"
+            );
+
+            let fs2 = current_task
+                .create_filesystem(b"fuchsia_network_monitor_fs".into(), Default::default())
+                .expect("recreate nmfs");
+
+            let net1_entry = fs2
+                .root()
+                .component_lookup(current_task, &MountInfo::detached(), "1".into())
+                .expect("network 1 should be repopulated on remount");
+            let net1_file = NamespaceNode::new_anonymous(net1_entry)
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open network 1");
+            let mut net1_buf = VecOutputBuffer::new(16);
+            let n = net1_file.read(current_task, &mut net1_buf).expect("read network 1");
+            assert_eq!(&net1_buf.data()[..n], b"{}");
+
+            let default_entry = fs2
+                .root()
+                .component_lookup(current_task, &MountInfo::detached(), "default".into())
+                .expect("default file should be repopulated on remount");
+            let default_file = NamespaceNode::new_anonymous(default_entry)
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open default");
+            let mut default_buf = VecOutputBuffer::new(16);
+            let n = default_file.read(current_task, &mut default_buf).expect("read default");
+            assert_eq!(&default_buf.data()[..n], b"1");
         })
         .await;
     }

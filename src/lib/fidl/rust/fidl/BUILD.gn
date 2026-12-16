@@ -62,6 +62,7 @@ rustc_library("fidl") {
   visibility = [ "//*" ]
   deps = []
   deps += [
+    "//sdk/rust/zx",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/fidl/rust_constants",
@@ -73,12 +74,7 @@ rustc_library("fidl") {
     "//third_party/rust_crates:thiserror",
   ]
   if (is_fuchsia) {
-    deps += [
-      "//sdk/rust/zx",
-      "//src/lib/fuchsia-async",
-    ]
-  } else {
-    deps += [ "//src/lib/fuchsia-emulated-handle" ]
+    deps += [ "//src/lib/fuchsia-async" ]
   }
 }
 
@@ -87,11 +83,11 @@ rustc_test("fidl_rust_lib_tests_bin") {
   edition = "2024"
   deps = []
   deps += [
+    "//sdk/rust/zx",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/fidl/rust_constants",
     "//src/lib/fuchsia-sync",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:slab",
@@ -100,13 +96,11 @@ rustc_test("fidl_rust_lib_tests_bin") {
   ]
   if (is_fuchsia) {
     deps += [
-      "//sdk/rust/zx",
       "//src/lib/fuchsia-async",
       "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:assert_matches",
       "//third_party/rust_crates:futures-test",
     ]
-  } else {
-    deps += [ "//src/lib/fuchsia-emulated-handle" ]
   }
 }
 

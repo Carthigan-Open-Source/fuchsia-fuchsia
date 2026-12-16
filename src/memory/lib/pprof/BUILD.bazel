@@ -15,10 +15,7 @@ package(default_applicable_licenses = ["//:license"])
 # TODO(https://fxbug.dev/42075035): Create our own copy of the protobuf file and avoid depending on perfetto.
 rust_proto_library(
     name = "pprof_proto",
-    srcs = [
-        # @fuchsia_perfetto_protos exposes //third_party/perfetto as an external Bazel repo.
-        "@fuchsia_perfetto_protos//:protos/third_party/pprof/profile.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/third_party/pprof/profile.proto
-    ],
+    srcs = ["//third_party/perfetto:src/protos/third_party/pprof/profile.proto"],
     packages = ["perfetto.third_party.perftools.profiles"],
 )
 

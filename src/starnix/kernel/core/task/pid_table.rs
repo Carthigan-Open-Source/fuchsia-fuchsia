@@ -805,7 +805,7 @@ mod tests {
     use starnix_types::ownership::Releasable;
     use starnix_uapi::signals::{SIGCHLD, SIGCONT};
     use starnix_uapi::user_address::UserRef;
-    use starnix_uapi::{CLONE_CHILD_SETTID, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
+    use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
     use std::collections::HashSet;
     use std::sync::atomic::AtomicBool;
 
@@ -1603,32 +1603,37 @@ mod tests {
             assert!(initial_tasks >= 1);
             assert_eq!(initial_tasks, kernel.pids.running_task_ids(&scope).count());
 
-            // Passing CLONE_CHILD_SETTID with a null user_child_tid fails with EFAULT after
+            // Passing CLONE_PIDFD with a null user_pidfd fails with EFAULT after
             // PidTableGuard::add_task has already incremented num_tasks, exercising the
-            // release_on_error! rollback path for both process and thread clones.
+            // release_on_error! rollback path for process clones.
             let Err(err) = current_task.clone_task(
-                CLONE_CHILD_SETTID as u64,
+                linux_uapi::CLONE_PIDFD as u64,
                 Some(SIGCHLD),
                 UserRef::default(),
                 UserRef::default(),
                 UserRef::default(),
             ) else {
-                panic!("clone_task with null user_child_tid should fail");
+                panic!("clone_task with null user_pidfd should fail");
             };
             assert_eq!(err, errno!(EFAULT));
             assert_eq!(kernel.pids.num_tasks(), initial_tasks);
             assert_eq!(kernel.pids.num_tasks(), kernel.pids.running_task_ids(&scope).count());
 
-            let Err(err) = current_task.clone_task(
-                (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND | CLONE_CHILD_SETTID) as u64,
-                Some(SIGCHLD),
+            // Cloning a thread into a killed thread group fails with EINVAL in
+            // ThreadGroup::add after PidTableGuard::add_task, exercising the thread rollback path.
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+            let Err(err) = child.clone_task(
+                (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
+                None,
                 UserRef::default(),
                 UserRef::default(),
                 UserRef::default(),
             ) else {
-                panic!("thread clone_task with null user_child_tid should fail");
+                panic!("thread clone_task into exiting thread group should fail");
             };
-            assert_eq!(err, errno!(EFAULT));
+            assert_eq!(err, errno!(EINVAL));
+            std::mem::drop(child);
             assert_eq!(kernel.pids.num_tasks(), initial_tasks);
             assert_eq!(kernel.pids.num_tasks(), kernel.pids.running_task_ids(&scope).count());
 

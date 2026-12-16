@@ -2,23 +2,24 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::doctor::{create_tables, validate_routes, RouteReport};
+use crate::doctor::{RouteReport, create_tables, validate_routes};
 use crate::query::get_cml_moniker_from_query;
 use anyhow::Result;
+use futures::future::BoxFuture;
 use moniker::Moniker;
 
 use flex_fuchsia_sys2 as fsys;
 
 pub async fn doctor_cmd_print<W: std::io::Write>(
     query: String,
-    route_validator: fsys::RouteValidatorProxy,
+    route_validator_factory: impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>>,
     realm_query: fsys::RealmQueryProxy,
     mut writer: W,
 ) -> Result<()> {
     let moniker = get_cml_moniker_from_query(&query, &realm_query).await?;
     writeln!(writer, "Moniker: {}", moniker)?;
 
-    let reports = validate_routes(&route_validator, &moniker).await?;
+    let reports = validate_routes(route_validator_factory, &moniker).await?;
     write_result_table(&moniker, &reports, writer)?;
     Ok(())
 }
@@ -48,9 +49,9 @@ pub fn write_result_table<W: std::io::Write>(
 
 pub async fn doctor_cmd_serialized(
     query: String,
-    route_validator: fsys::RouteValidatorProxy,
+    route_validator_factory: impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>>,
     realm_query: fsys::RealmQueryProxy,
 ) -> Result<Vec<RouteReport>> {
     let moniker = get_cml_moniker_from_query(&query, &realm_query).await?;
-    validate_routes(&route_validator, &moniker).await
+    validate_routes(route_validator_factory, &moniker).await
 }

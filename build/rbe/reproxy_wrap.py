@@ -8,6 +8,7 @@
 import argparse
 import dataclasses
 import datetime
+import enum
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Literal
 
 from build.auth import auth_env
 from build.rbe import rbe_profile
@@ -59,8 +61,6 @@ _ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS = (
 _ENV_RECLIENT_USE_GCE_CREDENTIALS = "RBE_use_gce_credentials"
 _ENV_RECLIENT_CREDENTIALS_HELPER = "RBE_credentials_helper"
 _ENV_RECLIENT_XATTR_DIGEST = "RBE_xattr_digest"
-
-_DEFAULT_TLS_SERVER_NAME = "remotebuildexecution.googleapis.com"
 
 _DEFAULT_CFG = _SCRIPT_DIR / "fuchsia-reproxy.cfg"
 _GCERTAUTH_CFG = _SCRIPT_DIR / "fuchsia-reproxy-gcertauth.cfg"
@@ -160,45 +160,56 @@ def _reproxy_cache_dir(env: Mapping[str, str]) -> Path:
 class _CliBootstrapFlags:
     """Summary of relevant CLI flags forwarded to reproxy bootstrap."""
 
-    present: frozenset[str] = frozenset()
-    effective_service: str | None = None
+    service: str | None = None
+    instance: str | None = None
+    cas_service: str | None = None
+    tls_server_name: str | None = None
+    tls_ca_cert: str | None = None
+    compression_threshold: str | None = None
 
     @property
     def has_unix_service(self) -> bool:
-        return (
-            self.effective_service is not None
-            and self.effective_service.startswith("unix://")
-        )
+        return self.service is not None and self.service.startswith("unix://")
 
     @property
     def has_non_unix_service(self) -> bool:
-        return "--service" in self.present and not self.has_unix_service
+        return self.service is not None and not self.has_unix_service
+
+
+def _build_bootstrap_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        add_help=False,
+        allow_abbrev=False,
+        exit_on_error=False,
+    )
+    for field in dataclasses.fields(_CliBootstrapFlags):
+        parser.add_argument(
+            f"--{field.name}", nargs="?", const="", default=None
+        )
+    return parser
+
+
+_BOOTSTRAP_CLI_PARSER = _build_bootstrap_cli_parser()
 
 
 def _parse_bootstrap_cli_flags(opts: Sequence[str]) -> _CliBootstrapFlags:
-    """Parses forwarded bootstrap CLI flags in a single pass."""
-    present: set[str] = set()
-    effective_service: str | None = None
-    i = 0
-    while i < len(opts):
-        opt = opts[i]
-        if opt.startswith("--service="):
-            present.add("--service")
-            effective_service = opt.partition("=")[2]
-        elif opt == "--service":
-            present.add("--service")
-            if i + 1 < len(opts):
-                i += 1
-                effective_service = opts[i]
-            else:
-                effective_service = None
-        elif opt.startswith("--"):
-            present.add(opt.partition("=")[0])
-        i += 1
+    """Parses forwarded bootstrap CLI flags via argparse.parse_known_args."""
+    parsed, _ = _BOOTSTRAP_CLI_PARSER.parse_known_args(opts)
     return _CliBootstrapFlags(
-        present=frozenset(present),
-        effective_service=effective_service,
+        service=parsed.service,
+        instance=parsed.instance,
+        cas_service=parsed.cas_service,
+        tls_server_name=parsed.tls_server_name,
+        tls_ca_cert=parsed.tls_ca_cert,
+        compression_threshold=parsed.compression_threshold,
     )
+
+
+class _UnsetType(enum.Enum):
+    TOKEN = enum.auto()
+
+
+_UNSET = _UnsetType.TOKEN
 
 
 def _resolve_auth_type(
@@ -207,13 +218,13 @@ def _resolve_auth_type(
     env: Mapping[str, str],
     fuchsia_dir: Path,
     *,
-    profile: rbe_profile.RbeProfile | None = None,
+    profile: rbe_profile.RbeProfile | None | Literal[_UnsetType.TOKEN] = _UNSET,
 ) -> auth_env.AuthType:
     """Resolves the effective auth type for reproxy."""
     active_profile = (
-        profile
-        if profile is not None
-        else rbe_profile.load_if_present(fuchsia_dir, env)
+        rbe_profile.load_if_present(fuchsia_dir, env)
+        if profile is _UNSET
+        else profile
     )
     return auth_env.resolve_build_auth_type(
         auth_type=auth_type,
@@ -225,6 +236,162 @@ def _resolve_auth_type(
             active_profile.auth_type if active_profile is not None else None
         ),
     )
+
+
+def _has_service_override(
+    profile: rbe_profile.RbeProfile,
+    base_env: Mapping[str, str],
+    cli_flags: _CliBootstrapFlags,
+) -> bool:
+    """Returns True if CLI or env overrides RBE service to a non-unix host."""
+    if cli_flags.service is not None:
+        return cli_flags.has_non_unix_service
+    if _ENV_RECLIENT_SERVICE not in base_env:
+        return False
+    env_service = base_env[_ENV_RECLIENT_SERVICE]
+    if env_service.startswith("unix://"):
+        return False
+    return env_service.lower() != profile.rbe_endpoint.host_port
+
+
+def _clear_serialized_endpoint_env(
+    env: dict[str, str],
+    profile: rbe_profile.RbeProfile,
+    *,
+    fuchsia_dir: Path | None,
+    clear_service: bool,
+) -> None:
+    """Clears endpoint RBE_* vars that still match serialized profile values."""
+    profile_defaults: dict[str, str] = {}
+    if clear_service:
+        profile_defaults[_ENV_RECLIENT_SERVICE] = profile.rbe_endpoint.host_port
+    if profile.cas_endpoint is not None:
+        profile_defaults[
+            _ENV_RECLIENT_CAS_SERVICE
+        ] = profile.cas_endpoint.host_port
+    if profile.rbe_endpoint.tls_server_name is not None:
+        profile_defaults[
+            _ENV_RECLIENT_TLS_SERVER_NAME
+        ] = profile.rbe_endpoint.tls_server_name
+    if profile.compression_threshold is not None:
+        profile_defaults[_ENV_RECLIENT_COMPRESSION_THRESHOLD] = str(
+            profile.compression_threshold
+        )
+    if fuchsia_dir is not None and _ENV_RECLIENT_TLS_CA_CERT in env:
+        resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
+        if resolved_ca_cert is not None:
+            profile_defaults[_ENV_RECLIENT_TLS_CA_CERT] = str(resolved_ca_cert)
+
+    for env_var, profile_value in profile_defaults.items():
+        if env.get(env_var) == profile_value:
+            env.pop(env_var, None)
+
+
+def _apply_endpoint_env(
+    env: dict[str, str],
+    *,
+    base_env: Mapping[str, str],
+    profile: rbe_profile.RbeProfile | None,
+    fuchsia_dir: Path | None,
+    cli_flags: _CliBootstrapFlags,
+) -> None:
+    """Applies profile and override endpoint/TLS/compression settings to `env`."""
+
+    def is_overridden(env_var: str, cli_value: str | None) -> bool:
+        return env_var in env or cli_value is not None
+
+    def set_default(
+        env_var: str,
+        cli_value: str | None,
+        value: str | int | None,
+    ) -> None:
+        if value is not None and not is_overridden(env_var, cli_value):
+            env[env_var] = str(value)
+
+    effective_service = (
+        cli_flags.service
+        if cli_flags.service is not None
+        else base_env.get(_ENV_RECLIENT_SERVICE, "")
+    )
+    is_unix_socket = effective_service.startswith("unix://")
+
+    if profile is None:
+        env.pop(_ENV_RECLIENT_SERVICE_NO_SECURITY, None)
+        if is_unix_socket:
+            if cli_flags.cas_service is None:
+                env.pop(_ENV_RECLIENT_CAS_SERVICE, None)
+            set_default(
+                _ENV_RECLIENT_TLS_SERVER_NAME,
+                cli_flags.tls_server_name,
+                rbe_profile.DEFAULT_RBE_ENDPOINT.host,
+            )
+        return
+
+    set_default(
+        _ENV_RECLIENT_INSTANCE, cli_flags.instance, profile.rbe_instance
+    )
+    set_default(
+        _ENV_RECLIENT_SERVICE,
+        cli_flags.service,
+        profile.rbe_endpoint.host_port,
+    )
+
+    if _has_service_override(profile, base_env, cli_flags):
+        # Clear any stale RBE_service_no_security=true and matching serialized
+        # profile endpoint vars so active-profile backend settings do not bleed
+        # onto the overridden non-unix service.
+        env.pop(_ENV_RECLIENT_SERVICE_NO_SECURITY, None)
+        if rbe_profile.has_serialized_profile_env(base_env):
+            _clear_serialized_endpoint_env(
+                env,
+                profile,
+                fuchsia_dir=fuchsia_dir,
+                clear_service=cli_flags.service is not None,
+            )
+        return
+
+    if is_unix_socket and cli_flags.cas_service is None:
+        # Drop any inherited direct RBE_cas_service so CAS traffic stays routed
+        # through the local unix:// proxy socket.
+        env.pop(_ENV_RECLIENT_CAS_SERVICE, None)
+    elif profile.cas_endpoint is not None:
+        set_default(
+            _ENV_RECLIENT_CAS_SERVICE,
+            cli_flags.cas_service,
+            profile.cas_endpoint.host_port,
+        )
+
+    set_default(
+        _ENV_RECLIENT_COMPRESSION_THRESHOLD,
+        cli_flags.compression_threshold,
+        profile.compression_threshold,
+    )
+
+    if profile.rbe_endpoint.no_security:
+        env[_ENV_RECLIENT_SERVICE_NO_SECURITY] = "true"
+        env.pop(_ENV_RECLIENT_TLS_SERVER_NAME, None)
+        env.pop(_ENV_RECLIENT_TLS_CA_CERT, None)
+        return
+
+    # Clear any stale RBE_service_no_security=true from the caller's
+    # environment so a TLS-enabled profile enforces TLS.
+    env.pop(_ENV_RECLIENT_SERVICE_NO_SECURITY, None)
+    tls_server_name = (
+        profile.rbe_endpoint.effective_tls_server_name
+        if is_unix_socket
+        else profile.rbe_endpoint.tls_server_name
+    )
+    set_default(
+        _ENV_RECLIENT_TLS_SERVER_NAME,
+        cli_flags.tls_server_name,
+        tls_server_name,
+    )
+    if fuchsia_dir is not None and not is_overridden(
+        _ENV_RECLIENT_TLS_CA_CERT, cli_flags.tls_ca_cert
+    ):
+        resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
+        if resolved_ca_cert is not None:
+            env[_ENV_RECLIENT_TLS_CA_CERT] = str(resolved_ca_cert)
 
 
 def _generate_bootstrap_env(
@@ -249,40 +416,6 @@ def _generate_bootstrap_env(
     env[_ENV_RECLIENT_OUTPUT_DIR] = str(log_dir)
     env[_ENV_RECLIENT_CACHE_DIR] = str(cache_dir)
 
-    effective_service = (
-        cli_flags.effective_service
-        if cli_flags.effective_service is not None
-        else base_env.get(_ENV_RECLIENT_SERVICE, "")
-    )
-    is_unix_socket = effective_service.startswith("unix://")
-
-    if (
-        profile is not None
-        and _ENV_RECLIENT_INSTANCE not in env
-        and "--instance" not in cli_flags.present
-    ):
-        env[_ENV_RECLIENT_INSTANCE] = profile.rbe_instance
-
-    if (
-        profile is not None
-        and _ENV_RECLIENT_SERVICE not in env
-        and "--service" not in cli_flags.present
-    ):
-        env[_ENV_RECLIENT_SERVICE] = profile.rbe_endpoint.host_port
-
-    if is_unix_socket and "--cas_service" not in cli_flags.present:
-        # Drop any inherited direct RBE_cas_service so CAS traffic stays routed
-        # through the local unix:// proxy socket.
-        env.pop(_ENV_RECLIENT_CAS_SERVICE, None)
-    elif (
-        profile is not None
-        and profile.cas_endpoint is not None
-        and not cli_flags.has_non_unix_service
-        and _ENV_RECLIENT_CAS_SERVICE not in env
-        and "--cas_service" not in cli_flags.present
-    ):
-        env[_ENV_RECLIENT_CAS_SERVICE] = profile.cas_endpoint.host_port
-
     if auth_type == auth_env.AuthType.MACHINE:
         # Clear any stale RBE_service_no_auth from the caller environment so
         # authenticated profiles do not accidentally run unauthenticated.
@@ -305,58 +438,13 @@ def _generate_bootstrap_env(
         env.pop(_ENV_RECLIENT_USE_GCE_CREDENTIALS, None)
         env.pop(_ENV_RECLIENT_CREDENTIALS_HELPER, None)
 
-    service_no_security = (
-        profile.rbe_endpoint.no_security
-        if profile is not None and not cli_flags.has_non_unix_service
-        else False
+    _apply_endpoint_env(
+        env,
+        base_env=base_env,
+        profile=profile,
+        fuchsia_dir=fuchsia_dir,
+        cli_flags=cli_flags,
     )
-    tls_server_name = (
-        profile.rbe_endpoint.effective_tls_server_name
-        if profile is not None
-        else _DEFAULT_TLS_SERVER_NAME
-    )
-
-    if service_no_security:
-        env[_ENV_RECLIENT_SERVICE_NO_SECURITY] = "true"
-        env.pop(_ENV_RECLIENT_TLS_SERVER_NAME, None)
-        env.pop(_ENV_RECLIENT_TLS_CA_CERT, None)
-    else:
-        # Clear any stale RBE_service_no_security=true from the caller's
-        # environment so a TLS-enabled profile or override enforces TLS.
-        env.pop(_ENV_RECLIENT_SERVICE_NO_SECURITY, None)
-        if (
-            _ENV_RECLIENT_TLS_SERVER_NAME not in env
-            and "--tls_server_name" not in cli_flags.present
-        ):
-            if (
-                profile is not None
-                and profile.rbe_endpoint.tls_server_name is not None
-                and not cli_flags.has_non_unix_service
-            ):
-                env[
-                    _ENV_RECLIENT_TLS_SERVER_NAME
-                ] = profile.rbe_endpoint.tls_server_name
-            elif is_unix_socket:
-                env[_ENV_RECLIENT_TLS_SERVER_NAME] = tls_server_name
-        if (
-            profile is not None
-            and fuchsia_dir is not None
-            and _ENV_RECLIENT_TLS_CA_CERT not in env
-            and "--tls_ca_cert" not in cli_flags.present
-        ):
-            resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
-            if resolved_ca_cert is not None:
-                env[_ENV_RECLIENT_TLS_CA_CERT] = str(resolved_ca_cert)
-
-    if (
-        profile is not None
-        and profile.compression_threshold is not None
-        and _ENV_RECLIENT_COMPRESSION_THRESHOLD not in env
-        and "--compression_threshold" not in cli_flags.present
-    ):
-        env[_ENV_RECLIENT_COMPRESSION_THRESHOLD] = str(
-            profile.compression_threshold
-        )
 
     if casfs_virtualize:
         env[_ENV_RECLIENT_XATTR_DIGEST] = "casfs.rbe_ari_hash"

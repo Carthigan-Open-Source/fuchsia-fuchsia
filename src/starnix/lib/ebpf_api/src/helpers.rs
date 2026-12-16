@@ -382,23 +382,23 @@ extern "C" fn bpf_get_current_pid_tgid<C: CurrentTaskProgramContext>(
     (pid as u64 | (tgid as u64) << 32).into()
 }
 
-// Trait for `EbpfProgramContext` where the first argument is a `SocketRef`,
-// i.e. it references a socket.
-pub trait Arg1IsSocketProgramContext: EbpfProgramContext {
-    type Arg1AsSocket<'a>: FromBpfValue<Self::RunContext<'a>> + SocketRef;
+/// Trait for eBPF values that are associated with a socket cookie.
+pub trait HasSocketCookie {
+    fn get_socket_cookie(&self) -> Option<u64>;
 }
 
-impl<C> Arg1IsSocketProgramContext for C
+/// Trait for `EbpfProgramContext` that supports `bpf_get_socket_cookie`.
+pub trait SocketCookieProgramContext: EbpfProgramContext {
+    type Arg1WithSocketCookie<'a>: FromBpfValue<Self::RunContext<'a>> + HasSocketCookie;
+}
+
+impl<C> SocketCookieProgramContext for C
 where
     C: EbpfProgramContext,
-    for<'a> Self::Arg1<'a>: FromBpfValue<Self::RunContext<'a>> + SocketRef,
+    for<'a> Self::Arg1<'a>: FromBpfValue<Self::RunContext<'a>> + HasSocketCookie,
 {
-    type Arg1AsSocket<'a> = Self::Arg1<'a>;
+    type Arg1WithSocketCookie<'a> = Self::Arg1<'a>;
 }
-
-// Marker trait for `EbpfProgramContext` that supports `bpf_get_socket_uid`.
-pub trait SocketCookieProgramContext: Arg1IsSocketProgramContext {}
-impl<C> SocketCookieProgramContext for C where C: Arg1IsSocketProgramContext {}
 
 extern "C" fn bpf_get_socket_cookie<'a, C: SocketCookieProgramContext>(
     context: &mut C::RunContext<'a>,
@@ -408,24 +408,19 @@ extern "C" fn bpf_get_socket_cookie<'a, C: SocketCookieProgramContext>(
     _: BpfValue,
     _: BpfValue,
 ) -> BpfValue {
-    // SAFETY: Verifier checks that the argument points at the value that
-    // that's passed as the first argument.
-    let arg1_as_socket = unsafe { C::Arg1AsSocket::from_bpf_value(context, arg1) };
-    arg1_as_socket.get_socket_cookie().unwrap_or(0).into()
-}
-
-pub trait SocketRef {
-    fn get_socket_cookie(&self) -> Option<u64>;
-    fn get_socket_uid(&self) -> Option<uid_t>;
+    // SAFETY: Verifier checks that the argument points at the value
+    // that was passed as the first argument.
+    let arg1 = unsafe { C::Arg1WithSocketCookie::from_bpf_value(context, arg1) };
+    arg1.get_socket_cookie().unwrap_or(0).into()
 }
 
 // A trait for eBPF run context with `bpf_sock` pointers.
 pub trait BpfSockContext: Sized {
-    type BpfSockRef: SocketRef + FromBpfValue<Self>;
+    type BpfSockRef: HasSocketCookie + FromBpfValue<Self>;
 }
 
 pub trait SkStorageProgramContext: EbpfProgramContext {
-    type BpfSockRef<'a>: SocketRef + FromBpfValue<Self::RunContext<'a>>;
+    type BpfSockRef<'a>: HasSocketCookie + FromBpfValue<Self::RunContext<'a>>;
 }
 
 impl<C> SkStorageProgramContext for C
@@ -442,26 +437,9 @@ pub enum LoadBytesBase {
     NetworkHeader,
 }
 
-// Marker trait for `EbpfProgramContext` that supports `bpf_get_socket_uid`.
-pub trait SocketUidProgramContext: Arg1IsSocketProgramContext {}
-impl<C> SocketUidProgramContext for C where C: Arg1IsSocketProgramContext {}
-
-extern "C" fn bpf_get_socket_uid<'a, C: SocketUidProgramContext>(
-    context: &mut C::RunContext<'a>,
-    sk_buf: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-) -> BpfValue {
-    const OVERFLOW_UID: uid_t = 65534;
-    // SAFETY: Verifier checks that the first argument points at a `__sk_buff`.
-    let sk_buf = unsafe { C::Arg1AsSocket::from_bpf_value(context, sk_buf) };
-    sk_buf.get_socket_uid().unwrap_or(OVERFLOW_UID).into()
-}
-
-// Trait for packets that support `bpf_load_bytes_relative`.
-pub trait PacketWithLoadBytes {
+/// Trait for `__sk_buff` implementations passed to eBPF programs.
+pub trait SkBuff {
+    fn get_socket_uid(&self) -> Option<uid_t>;
     fn load_bytes_relative(
         &self,
         base: LoadBytesBase,
@@ -470,46 +448,43 @@ pub trait PacketWithLoadBytes {
     ) -> i64;
 }
 
-// Trait for `EbpfProgramContext` that supports `bpf_load_bytes_relative`.
-pub trait SkbLoadBytesProgramContext: EbpfProgramContext {
-    fn skb_load_bytes_relative<'a>(
-        context: &mut Self::RunContext<'a>,
-        sk_buf: BpfValue,
-        base: LoadBytesBase,
-        offset: usize,
-        buf: EbpfBufferPtr<'_>,
-    ) -> i64;
+/// Trait for `EbpfProgramContext` where the first argument is a `__sk_buff`.
+pub trait SkBuffProgramContext: EbpfProgramContext {
+    type SkBuff<'a>: FromBpfValue<Self::RunContext<'a>> + SkBuff;
 }
 
-impl<C: EbpfProgramContext> SkbLoadBytesProgramContext for C
+impl<C> SkBuffProgramContext for C
 where
-    for<'b> C::Arg1<'b>: FromBpfValue<C::RunContext<'b>>,
-    for<'b> C::Arg1<'b>: PacketWithLoadBytes,
+    C: EbpfProgramContext,
+    for<'a> Self::Arg1<'a>: FromBpfValue<Self::RunContext<'a>> + SkBuff,
 {
-    fn skb_load_bytes_relative<'a>(
-        context: &mut Self::RunContext<'a>,
-        sk_buf: BpfValue,
-        base: LoadBytesBase,
-        offset: usize,
-        buf: EbpfBufferPtr<'_>,
-    ) -> i64 {
-        // SAFETY: Verifier checks that the argument points at the same value
-        // that was passed to the program as the first argument.
-        let sk_buf = unsafe { C::Arg1::from_bpf_value(context, sk_buf) };
-        sk_buf.load_bytes_relative(base, offset, buf)
-    }
+    type SkBuff<'a> = Self::Arg1<'a>;
 }
 
-extern "C" fn bpf_skb_load_bytes<'a, C: SkbLoadBytesProgramContext>(
+extern "C" fn bpf_get_socket_uid<'a, C: SkBuffProgramContext>(
     context: &mut C::RunContext<'a>,
     sk_buf: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+) -> BpfValue {
+    const OVERFLOW_UID: uid_t = 65534;
+    // SAFETY: The verifier checks that `sk_buf` has `Type::StructParameter { id: SK_BUF_ID }`,
+    // and `C::Arg1` (`C::SkBuff`) is the only `SK_BUF_ID` value exposed to programs in `C`, so
+    // `sk_buf` must point to the `C::Arg1` value passed into the program.
+    let sk_buf = unsafe { C::SkBuff::from_bpf_value(context, sk_buf) };
+    sk_buf.get_socket_uid().unwrap_or(OVERFLOW_UID).into()
+}
+
+fn skb_load_bytes_common<'a, C: SkBuffProgramContext>(
+    context: &mut C::RunContext<'a>,
+    sk_buf: BpfValue,
+    base: LoadBytesBase,
     offset: BpfValue,
     to: BpfValue,
     len: BpfValue,
-    _: BpfValue,
 ) -> BpfValue {
-    let base = LoadBytesBase::NetworkHeader;
-
     let Ok(offset) = offset.as_u64().try_into() else {
         return u64::MAX.into();
     };
@@ -518,10 +493,25 @@ extern "C" fn bpf_skb_load_bytes<'a, C: SkbLoadBytesProgramContext>(
     // least `len` bytes that the eBPF program has permission to access.
     let buf = unsafe { EbpfBufferPtr::new(to.as_ptr::<u8>(), len.as_u64() as usize) };
 
-    C::skb_load_bytes_relative(context, sk_buf, base, offset, buf).into()
+    // SAFETY: The verifier checks that `sk_buf` has `Type::StructParameter { id: SK_BUF_ID }`,
+    // and `C::Arg1` (`C::SkBuff`) is the only `SK_BUF_ID` value exposed to programs in `C`, so
+    // `sk_buf` must point to the `C::Arg1` value passed into the program.
+    let sk_buf = unsafe { C::SkBuff::from_bpf_value(context, sk_buf) };
+    sk_buf.load_bytes_relative(base, offset, buf).into()
 }
 
-extern "C" fn bpf_skb_load_bytes_relative<'a, C: SkbLoadBytesProgramContext>(
+extern "C" fn bpf_skb_load_bytes<'a, C: SkBuffProgramContext>(
+    context: &mut C::RunContext<'a>,
+    sk_buf: BpfValue,
+    offset: BpfValue,
+    to: BpfValue,
+    len: BpfValue,
+    _: BpfValue,
+) -> BpfValue {
+    skb_load_bytes_common::<C>(context, sk_buf, LoadBytesBase::NetworkHeader, offset, to, len)
+}
+
+extern "C" fn bpf_skb_load_bytes_relative<'a, C: SkBuffProgramContext>(
     context: &mut C::RunContext<'a>,
     sk_buf: BpfValue,
     offset: BpfValue,
@@ -534,16 +524,7 @@ extern "C" fn bpf_skb_load_bytes_relative<'a, C: SkbLoadBytesProgramContext>(
         1 => LoadBytesBase::NetworkHeader,
         _ => return u64::MAX.into(),
     };
-
-    let Ok(offset) = offset.as_u64().try_into() else {
-        return u64::MAX.into();
-    };
-
-    // SAFETY: The verifier ensures that `to` points to a valid buffer of at
-    // least `len` bytes that the eBPF program has permission to access.
-    let buf = unsafe { EbpfBufferPtr::new(to.as_ptr::<u8>(), len.as_u64() as usize) };
-
-    C::skb_load_bytes_relative(context, sk_buf, base, offset, buf).into()
+    skb_load_bytes_common::<C>(context, sk_buf, base, offset, to, len)
 }
 
 extern "C" fn bpf_sk_storage_get<'a, C: SkStorageProgramContext + MapsProgramContext>(
@@ -940,10 +921,7 @@ pub trait CgroupSockOptProgramContext:
 // Trait for `EbpfProgramContext` implementations that are used for
 // `BPF_PROG_TYPE_SOCKET_FILTER` programs.
 pub trait SocketFilterProgramContext:
-    MapsProgramContext
-    + SocketUidProgramContext
-    + SocketCookieProgramContext
-    + SkbLoadBytesProgramContext
+    MapsProgramContext + SocketCookieProgramContext + SkBuffProgramContext
 {
     fn get_helpers() -> HelperSet<Self> {
         vec![
@@ -974,9 +952,8 @@ pub trait TracepointProgramContext: MapsProgramContext + CurrentTaskProgramConte
 // `BPF_PROG_TYPE_CGROUP_SKB` programs.
 pub trait CgroupSkbProgramContext:
     MapsProgramContext
-    + SocketUidProgramContext
     + SocketCookieProgramContext
-    + SkbLoadBytesProgramContext
+    + SkBuffProgramContext
     + SkStorageProgramContext
     + SkLookupProgramContext
 {
@@ -1031,12 +1008,9 @@ mod tests {
     struct MockSocket {
         cookie: u64,
     }
-    impl SocketRef for MockSocket {
+    impl HasSocketCookie for MockSocket {
         fn get_socket_cookie(&self) -> Option<u64> {
             Some(self.cookie)
-        }
-        fn get_socket_uid(&self) -> Option<uid_t> {
-            Some(0)
         }
     }
     impl<'a> FromBpfValue<TestRunContext<'a>> for MockSocket {

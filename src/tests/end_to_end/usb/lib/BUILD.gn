@@ -11,10 +11,13 @@ python_library("usb_lib") {
   source_root = "usb_lib"
   sources = [
     "__init__.py",
+    "battery_metrics.py",
     "dmc_virtual_usb_hub.py",
+    "driver_restart_hooks.py",
     "dwc3_irq_metrics.py",
     "fastboot_utils.py",
     "irq_storm.py",
+    "kernel_memory.py",
     "link_speed.py",
     "linux_virtual_usb_hub.py",
     "sysfs_usb.py",
@@ -23,6 +26,7 @@ python_library("usb_lib") {
     "usb_power_hub_base_test.py",
     "usb_reset.py",
     "usb_traffic.py",
+    "virtual_usb_hub.py",
   ]
 
   # Shared with //src/tests/end_to_end/usb/lib/disconnect/udev.sh. Read by
@@ -42,11 +46,32 @@ python_library("usb_lib") {
 }
 
 if (is_host) {
+  python_host_test("battery_metrics_test") {
+    main_source = "battery_metrics_test.py"
+    libraries = [
+      ":usb_lib",
+      "//src/testing/end_to_end/honeydew",
+      "//third_party/mobly",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
   python_host_test("dmc_virtual_usb_hub_test") {
     main_source = "dmc_virtual_usb_hub_test.py"
     libraries = [
       ":usb_lib",
       "//src/testing/end_to_end/honeydew",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
+  python_host_test("driver_restart_hooks_test") {
+    main_source = "driver_restart_hooks_test.py"
+    libraries = [
+      ":usb_lib",
+      "//third_party/mobly",
     ]
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
@@ -80,6 +105,13 @@ if (is_host) {
       "//src/testing/end_to_end/honeydew",
       "//third_party/mobly",
     ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
+  python_host_test("kernel_memory_test") {
+    main_source = "kernel_memory_test.py"
+    libraries = [ ":usb_lib" ]
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
   }
@@ -118,10 +150,13 @@ if (is_host) {
 group("tests") {
   testonly = true
   public_deps = [
+    ":battery_metrics_test($host_toolchain)",
     ":dmc_virtual_usb_hub_test($host_toolchain)",
+    ":driver_restart_hooks_test($host_toolchain)",
     ":dwc3_irq_metrics_test($host_toolchain)",
     ":fastboot_utils_test($host_toolchain)",
     ":irq_storm_test($host_toolchain)",
+    ":kernel_memory_test($host_toolchain)",
     ":linux_virtual_usb_hub_test($host_toolchain)",
     ":usb_cli_diag_test($host_toolchain)",
     ":usb_config_test($host_toolchain)",

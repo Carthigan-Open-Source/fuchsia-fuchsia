@@ -48,13 +48,6 @@ static const std::vector<fpbus::Mmio> display_mmios{
         .name = "dsi-controller",
     }},
     {{
-        // AOBUS
-        // TODO(https://fxbug.dev/42081392): Restrict range to RTI
-        .base = T931_AOBUS_BASE,
-        .length = 0x1000,
-        .name = "always-on-rti",
-    }},
-    {{
         // RESET
         .base = T931_RESET_BASE,
         .length = T931_RESET_LENGTH,
@@ -142,6 +135,16 @@ zx::result<> PostInit::InitDisplay() {
       fdf::MakeProperty2(bind_fuchsia::NAME, "display-hiu"),
   };
 
+  std::vector<fuchsia_driver_framework::BindRule2> ao_rti_bind_rules{
+      fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_DISPLAY_AO_RTI),
+  };
+
+  std::vector<fuchsia_driver_framework::NodeProperty2> ao_rti_properties{
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "display-ao-rti"),
+  };
+
   std::vector<fuchsia_driver_framework::ParentSpec2> parents = {
       {{
           .bind_rules = gpio_bind_rules,
@@ -154,6 +157,10 @@ zx::result<> PostInit::InitDisplay() {
       {{
           .bind_rules = hiu_bind_rules,
           .properties = hiu_properties,
+      }},
+      {{
+          .bind_rules = ao_rti_bind_rules,
+          .properties = ao_rti_properties,
       }},
   };
 

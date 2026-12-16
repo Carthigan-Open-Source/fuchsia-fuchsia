@@ -88,7 +88,7 @@ rust_library(
     }),
     version = "0.27.10",
     deps = [
-        "//third_party/rust_crates/vendor/http-1.5.0:http",
+        "//third_party/rust_crates/vendor/http-1.6.0:http",
         "//third_party/rust_crates/vendor/hyper-1.13.0:hyper",
         "//third_party/rust_crates/vendor/hyper-util-0.1.21:hyper_util",
         "//third_party/rust_crates/vendor/rustls-0.23.46:rustls",

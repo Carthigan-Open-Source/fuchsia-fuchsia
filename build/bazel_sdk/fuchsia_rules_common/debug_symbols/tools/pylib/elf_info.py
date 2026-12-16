@@ -14,6 +14,9 @@ ELFMAG = b"\x7fELF"
 ELF64_HEADER_SIZE = 64
 EI_CLASS = 4
 ELFCLASS64 = 2
+ET_EXEC = 2
+ET_DYN = 3
+PT_INTERP = 0x00000003
 PT_NOTE = 0x00000004
 SHT_SYMTAB = 2
 SHT_STRTAB = 3
@@ -111,6 +114,12 @@ class ElfInput(object):
             return self._is_elf64_stripped()
         # Consider that invalid inputs are always stripped.
         return True
+
+    def is_executable(self) -> bool:
+        """Return True if this ELF file is an executable (ET_EXEC or PIE with PT_INTERP)."""
+        if self._elf_bits == 64:
+            return self._is_elf64_executable()
+        return False
 
     def get_build_id(self) -> str:
         """Return GNU Build-ID value from ELF64 file, or an empty string if not available."""
@@ -288,6 +297,9 @@ class ElfInput(object):
         """Generate (type, offset, size) tuples listing program headers in an ELF64 file."""
         e_phoff = self._unpack_from("Q", 0x20)[0]
         e_phentsize, e_phnum = self._unpack_from("HH", 0x36)
+        if e_phnum == 0:
+            return
+
         assert e_phentsize == 0x38, (
             "Invalid program header entry size %s" % e_phentsize
         )
@@ -304,6 +316,18 @@ class ElfInput(object):
             p_filesz = self._unpack_from("Q", pos + 0x020)[0]
             yield (p_type, p_offset, p_filesz)
             pos += e_phentsize
+
+    def _is_elf64_executable(self) -> bool:
+        """Return True if this ELF64 file is ET_EXEC or ET_DYN with PT_INTERP."""
+        e_type = self._unpack_from("H", 0x10)[0]
+        if e_type == ET_EXEC:
+            return True
+        if e_type == ET_DYN:
+            return any(
+                p_type == PT_INTERP
+                for p_type, _, _ in self._list_elf64_program_headers()
+            )
+        return False
 
     def _get_elf64_build_id(self) -> str:
         """Return GNU Build-ID value from ELF64 file, or an empty string if not available."""

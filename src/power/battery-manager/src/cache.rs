@@ -1229,6 +1229,16 @@ pub(crate) struct Sample {
     applied: oneshot::Sender<Option<zx::EventPair>>,
 }
 
+/// Result of applying a [`Sample`] to the cache.
+pub(crate) struct SampleOutcome {
+    /// What the sample means for battery-manager, see [`SampleChange`].
+    pub(crate) change: SampleChange,
+    /// Whether the cached charger status changed from this sample.
+    pub(crate) charger_changed: bool,
+    /// Wake lease for the sample, if any and not handed back to retry an overtaken reading.
+    pub(crate) wake_lease: Option<zx::EventPair>,
+}
+
 /// Caches battery and charger status and spec and serves `Battery` and `Charger` to governors.
 pub(crate) struct Cache {
     battery: RefCell<Topic<Battery>>,
@@ -1430,28 +1440,27 @@ impl Cache {
     /// due or whose interest changed. A status whose read was overtaken is dropped, see
     /// [`Topic::sampled`], and the sampler takes it again.
     ///
-    /// Returns what the sample means for battery-manager, see [`SampleChange`], and the sample's
-    /// wake lease.
-    pub(crate) fn apply_sample(&self, sample: Sample) -> (SampleChange, Option<zx::EventPair>) {
+    /// Returns what the sample means for battery-manager, see [`SampleChange`], whether the
+    /// charger status changed, and the sample's wake lease.
+    pub(crate) fn apply_sample(&self, sample: Sample) -> SampleOutcome {
         let Sample { battery, charger, wake_lease, include_waking, applied } = sample;
         let mut change = SampleChange::Unchanged;
         let mut overtaken = false;
-        let outcomes = [
-            battery.map(|reading| {
-                self.battery.borrow_mut().sampled(reading, wake_lease.as_ref(), include_waking)
-            }),
-            charger.map(|reading| {
-                self.charger.borrow_mut().sampled(reading, wake_lease.as_ref(), include_waking)
-            }),
-        ];
-        for outcome in outcomes.into_iter().flatten() {
+        let battery_outcome = battery.map(|reading| {
+            self.battery.borrow_mut().sampled(reading, wake_lease.as_ref(), include_waking)
+        });
+        let charger_outcome = charger.map(|reading| {
+            self.charger.borrow_mut().sampled(reading, wake_lease.as_ref(), include_waking)
+        });
+        let charger_changed = charger_outcome == Some(Some(SampleChange::StatusChanged));
+        for outcome in [battery_outcome, charger_outcome].into_iter().flatten() {
             match outcome {
                 Some(reading_change) => change = change.max(reading_change),
                 None => overtaken = true,
             }
         }
         if !overtaken {
-            return (change, wake_lease);
+            return SampleOutcome { change, charger_changed, wake_lease };
         }
         // The sampler takes the overtaken reading again, unless what overtook it has served the
         // connections. It does so with the wake lease, so that the system stays awake until then:
@@ -1462,7 +1471,7 @@ impl Cache {
             (wake_lease, None)
         };
         let _ = applied.send(retry_lease);
-        (change, wake_lease)
+        SampleOutcome { change, charger_changed, wake_lease }
     }
 
     pub(crate) fn battery_gone(&self) {
@@ -3090,7 +3099,7 @@ mod tests {
                             queued.push(sample);
                             return;
                         }
-                        let (change, _wake_lease) = cache_for_samples.apply_sample(sample);
+                        let SampleOutcome { change, .. } = cache_for_samples.apply_sample(sample);
                         if change != SampleChange::Unchanged {
                             changed_for_sampler.set(changed_for_sampler.get() + 1);
                         }
@@ -4015,5 +4024,82 @@ mod tests {
             assert_eq!(harness.reads.get(), sample);
             assert_eq!(harness.cache.sampling.sample_lease_errors.load(Ordering::Relaxed), 1);
         }
+    }
+
+    /// Verifies that `Cache::apply_sample` sets `charger_changed` iff the charger reading
+    /// changed, including when combined with a battery reading in the same `Sample`.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_apply_sample_reports_charger_changed() {
+        const INPUT_CURRENT_INITIAL_UA: i32 = 1_500_000;
+        const INPUT_CURRENT_UPDATED_UA: i32 = 1_200_000;
+
+        let cache = connected_cache();
+        cache.charger_connected(None, charger_subscription(), charger_driver());
+
+        let battery_initial = battery_status(LEVEL_PERCENT, VOLTAGE_UV);
+        let charger_initial = fcharger::Status {
+            online: Some(true),
+            input_current_ua: Some(INPUT_CURRENT_INITIAL_UA),
+            ..Default::default()
+        };
+        cache.publish_battery(&battery_initial, None);
+        cache.publish_charger(&charger_initial, None);
+
+        // 1. Battery-only sample changing battery status -> StatusChanged, charger_changed=false.
+        let battery_updated = battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV);
+        let outcome = cache.apply_sample(cache.battery_sample(&battery_updated, None));
+        assert_eq!(outcome.change, SampleChange::StatusChanged);
+        assert!(!outcome.charger_changed);
+
+        // 2. Charger-only sample changing charger status -> StatusChanged, charger_changed=true.
+        let charger_updated = fcharger::Status {
+            online: Some(true),
+            input_current_ua: Some(INPUT_CURRENT_UPDATED_UA),
+            ..Default::default()
+        };
+        let outcome = cache.apply_sample(cache.charger_sample(&charger_updated, None));
+        assert_eq!(outcome.change, SampleChange::StatusChanged);
+        assert!(outcome.charger_changed);
+
+        // 3. Charger-only sample repeating cached status -> Unchanged, charger_changed=false.
+        let outcome = cache.apply_sample(cache.charger_sample(&charger_updated, None));
+        assert_eq!(outcome.change, SampleChange::Unchanged);
+        assert!(!outcome.charger_changed);
+
+        // 4. Combined sample where only battery changed (charger repeats cached status).
+        let combined_battery_only = Sample {
+            battery: Some(Reading {
+                status: Some(battery_initial.clone()),
+                sequence: cache.battery.borrow().status_sequence,
+            }),
+            charger: Some(Reading {
+                status: Some(charger_updated.clone()),
+                sequence: cache.charger.borrow().status_sequence,
+            }),
+            wake_lease: None,
+            include_waking: true,
+            applied: oneshot::channel().0,
+        };
+        let outcome = cache.apply_sample(combined_battery_only);
+        assert_eq!(outcome.change, SampleChange::StatusChanged);
+        assert!(!outcome.charger_changed);
+
+        // 5. Combined sample where only charger changed (battery repeats cached status).
+        let combined_charger_only = Sample {
+            battery: Some(Reading {
+                status: Some(battery_initial),
+                sequence: cache.battery.borrow().status_sequence,
+            }),
+            charger: Some(Reading {
+                status: Some(charger_initial),
+                sequence: cache.charger.borrow().status_sequence,
+            }),
+            wake_lease: None,
+            include_waking: true,
+            applied: oneshot::channel().0,
+        };
+        let outcome = cache.apply_sample(combined_charger_only);
+        assert_eq!(outcome.change, SampleChange::StatusChanged);
+        assert!(outcome.charger_changed);
     }
 }

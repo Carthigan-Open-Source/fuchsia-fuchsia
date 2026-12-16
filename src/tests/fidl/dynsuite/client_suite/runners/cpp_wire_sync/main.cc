@@ -9,13 +9,179 @@
 
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <thread>
+#include <vector>
 
 #include "fidl/fidl.clientsuite/cpp/wire_types.h"
 #include "src/tests/fidl/dynsuite/client_suite/runners/cpp_util/error_util.h"
 
+namespace {
+
+class ClosedClientSessionServer : public fidl::WireServer<fidl_clientsuite::ClosedClientSession> {
+ public:
+  explicit ClosedClientSessionServer(fidl::ClientEnd<fidl_clientsuite::ClosedTarget> target)
+      : client_(std::in_place, std::move(target)) {}
+
+  void CallTwoWayNoPayload(CallTwoWayNoPayloadCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->TwoWayNoPayload();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallTwoWayStructPayload(CallTwoWayStructPayloadCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(
+          clienttest_util::ClassifyErrorOrEpitaph<
+              fidl_clientsuite::wire::NonEmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->TwoWayStructPayload();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(
+          fidl_clientsuite::wire::NonEmptyResultClassification::WithSuccess(result.value()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultClassification>(result));
+    }
+  }
+
+  void CallOneWayNoRequest(CallOneWayNoRequestCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->OneWayNoRequest();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallSendNByteVector(CallSendNByteVectorRequestView request,
+                           CallSendNByteVectorCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    std::vector<uint8_t> bytes(request->n, 0);
+    auto result = (*client_)->SendByteVector(fidl::VectorView<uint8_t>::FromExternal(bytes));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void Close(CloseCompleter::Sync& completer) override {
+    client_.reset();
+    completer.Reply();
+  }
+
+ private:
+  std::optional<fidl::WireSyncClient<fidl_clientsuite::ClosedTarget>> client_;
+};
+
+class OpenClientSessionServer : public fidl::WireServer<fidl_clientsuite::OpenClientSession> {
+ public:
+  explicit OpenClientSessionServer(fidl::ClientEnd<fidl_clientsuite::OpenTarget> target)
+      : client_(std::in_place, std::move(target)) {}
+
+  void CallStrictTwoWay(CallStrictTwoWayCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->StrictTwoWay();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallFlexibleTwoWay(CallFlexibleTwoWayCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->FlexibleTwoWay();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallStrictOneWay(CallStrictOneWayCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->StrictOneWay();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallFlexibleOneWay(CallFlexibleOneWayCompleter::Sync& completer) override {
+    if (!client_.has_value()) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(fidl::Status::Unbound()));
+      return;
+    }
+    auto result = (*client_)->FlexibleOneWay();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void Close(CloseCompleter::Sync& completer) override {
+    client_.reset();
+    completer.Reply();
+  }
+
+ private:
+  std::optional<fidl::WireSyncClient<fidl_clientsuite::OpenTarget>> client_;
+};
+
+}  // namespace
+
 class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
  public:
-  RunnerServer() = default;
+  explicit RunnerServer(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
 
   void GetVersion(GetVersionCompleter::Sync& completer) override {
     completer.Reply(fidl_clientsuite::kClientSuiteVersion);
@@ -29,6 +195,30 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
       case fidl_clientsuite::Test::kReceiveResponseWrongOrdinalUnknown:
       // TODO(https://fxbug.dev/42080225): Should validate that event txid is 0.
       case fidl_clientsuite::Test::kReceiveEventUnexpectedTxid:
+      // TODO(https://fxbug.dev/42083366): Should reject flexible unknown-method response with
+      // strict dynamic flag.
+      case fidl_clientsuite::Test::kTwoWayFlexibleSendMismatchedStrictnessUnknownMethodResponse:
+      case fidl_clientsuite::Test::
+          kTwoWayFlexibleErrorSyntaxSendMismatchedStrictnessUnknownMethodResponse:
+      // Sync two-way calls use zx_channel_call, which ignores txid == 0 epitaphs and returns
+      // ZX_ERR_PEER_CLOSED.
+      case fidl_clientsuite::Test::kReceiveEpitaphDuringTwoWayCallOk:
+      case fidl_clientsuite::Test::kReceiveEpitaphDuringTwoWayCallError:
+      case fidl_clientsuite::Test::kReceiveEpitaphBeforeTwoWayCall:
+      // Sync HandleOneEvent borrows the channel and returns the epitaph error without closing the
+      // underlying channel handle.
+      case fidl_clientsuite::Test::kReceiveEpitaphClosesImmediatelyIgnoringTrailingMessages:
+      // C++ IncomingHeaderAndMessage only validates epitaph txid == 0 and magic number; it does
+      // not validate byte length (24), 0 handles, zero padding, or the V2 at-rest flag.
+      case fidl_clientsuite::Test::kReceiveEpitaphTooShort:
+      case fidl_clientsuite::Test::kReceiveEpitaphExtraBytes:
+      case fidl_clientsuite::Test::kReceiveEpitaphWithHandle:
+      case fidl_clientsuite::Test::kReceiveEpitaphNonZeroPadding:
+      case fidl_clientsuite::Test::kReceiveEpitaphV1:
+      // C++ sync HandleOneEvent uses a statically sized IncomingEventsStorage<OpenTarget> buffer
+      // (24 bytes / 0 handles), so unknown flexible events with payloads or handles fail with
+      // kErrorSyncEventBufferTooSmall.
+      case fidl_clientsuite::Test::kUnknownFlexibleEventWithPayloadAndHandlesOpenProtocol:
         completer.Reply(false);
         return;
       default:
@@ -50,14 +240,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                            CallTwoWayNoPayloadCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayNoPayload();
-    if (result.ok()) {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayNoPayload>::WithSuccess(
-              ::fidl_clientsuite::wire::Empty()));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayNoPayload>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -65,14 +253,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                CallTwoWayStructPayloadCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayStructPayload();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructPayload>::WithSuccess(
-              result.value()));
+          fidl_clientsuite::wire::NonEmptyResultClassification::WithSuccess(result.value()));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructPayload>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultClassification>(result));
     }
   }
 
@@ -80,15 +266,18 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallTwoWayTablePayloadCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayTablePayload();
-    if (result.ok()) {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayTablePayload>::WithSuccess(
-              fidl::ObjectView<fidl_clientsuite::wire::TablePayload>::FromExternal(
-                  &result.value())));
+    if (clienttest_util::IsOk(result)) {
+      fidl::Arena arena;
+      auto builder = fidl_clientsuite::wire::TablePayload::Builder(arena);
+      if (result.value().has_some_field()) {
+        builder.some_field(result.value().some_field());
+      }
+      auto table = builder.Build();
+      completer.Reply(fidl_clientsuite::wire::TableResultClassification::WithSuccess(
+          fidl::ObjectView<fidl_clientsuite::wire::TablePayload>::FromExternal(&table)));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayTablePayload>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::TableResultClassification>(result));
     }
   }
 
@@ -96,15 +285,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallTwoWayUnionPayloadCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayUnionPayload();
-    if (result.ok()) {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayUnionPayload>::WithSuccess(
-              fidl::ObjectView<fidl_clientsuite::wire::UnionPayload>::FromExternal(
-                  &result.value())));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::UnionResultClassification::WithSuccess(
+          fidl::ObjectView<fidl_clientsuite::wire::UnionPayload>::FromExternal(&result.value())));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayUnionPayload>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::UnionResultClassification>(result));
     }
   }
 
@@ -112,19 +298,18 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                   CallTwoWayStructPayloadErrCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayStructPayloadErr();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       if (result.value().is_ok()) {
-        completer.Reply(
-            fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructPayloadErr>::WithSuccess(
-                *result.value().value()));
+        completer.Reply(fidl_clientsuite::wire::NonEmptyResultWithErrorClassification::WithSuccess(
+            *result.value().value()));
       } else {
-        completer.Reply(fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructPayloadErr>::
-                            WithApplicationError(result.value().error_value()));
+        completer.Reply(
+            fidl_clientsuite::wire::NonEmptyResultWithErrorClassification::WithApplicationError(
+                result.value().error_value()));
       }
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructPayloadErr>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultWithErrorClassification>(result));
     }
   }
 
@@ -132,14 +317,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                CallTwoWayStructRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayStructRequest(request->request.some_field);
-    if (result.ok()) {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructRequest>::WithSuccess(
-              ::fidl_clientsuite::wire::Empty()));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayStructRequest>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -147,14 +330,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallTwoWayTableRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayTableRequest(request->request);
-    if (result.ok()) {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayTableRequest>::WithSuccess(
-              ::fidl_clientsuite::wire::Empty()));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayTableRequest>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -162,14 +343,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallTwoWayUnionRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->TwoWayUnionRequest(request->request);
-    if (result.ok()) {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayUnionRequest>::WithSuccess(
-              ::fidl_clientsuite::wire::Empty()));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(
-          fidl::WireResponse<fidl_clientsuite::Runner::CallTwoWayUnionRequest>::WithFidlError(
-              clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -177,12 +356,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                            CallOneWayNoRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->OneWayNoRequest();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -190,12 +369,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                CallOneWayStructRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->OneWayStructRequest(request->request.some_field);
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -203,12 +382,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallOneWayTableRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->OneWayTableRequest(request->request);
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -216,12 +395,187 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallOneWayUnionRequestCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->OneWayUnionRequest(request->request);
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallReceivePlainHandle(CallReceivePlainHandleRequestView request,
+                              CallReceivePlainHandleCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->ReceivePlainHandle();
+    if (clienttest_util::IsOk(result)) {
+      zx_info_handle_basic_t info;
+      ZX_ASSERT(ZX_OK == result.value().handle.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
+                                                        nullptr, nullptr));
+      completer.Reply(fidl_clientsuite::wire::RightsResultClassification::WithSuccess(info.rights));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::RightsResultClassification>(result));
+    }
+  }
+
+  void CallReceiveSignalableEvent(CallReceiveSignalableEventRequestView request,
+                                  CallReceiveSignalableEventCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->ReceiveSignalableEvent();
+    if (clienttest_util::IsOk(result)) {
+      zx_info_handle_basic_t info;
+      ZX_ASSERT(ZX_OK == result.value().handle.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
+                                                        nullptr, nullptr));
+      completer.Reply(fidl_clientsuite::wire::RightsResultClassification::WithSuccess(info.rights));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::RightsResultClassification>(result));
+    }
+  }
+
+  void CallSendTransferableSignalableEvent(
+      CallSendTransferableSignalableEventRequestView request,
+      CallSendTransferableSignalableEventCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->SendTransferableSignalableEvent(zx::event(request->handle.release()));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallSendNByteVector(CallSendNByteVectorRequestView request,
+                           CallSendNByteVectorCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    std::vector<uint8_t> bytes(request->n, 0);
+    auto result = client->SendByteVector(fidl::VectorView<uint8_t>::FromExternal(bytes));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallSendNHandleVector(CallSendNHandleVectorRequestView request,
+                             CallSendNHandleVectorCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    std::vector<zx::event> handles(request->n);
+    for (auto& handle : handles) {
+      ZX_ASSERT(ZX_OK == zx::event::create(0, &handle));
+    }
+    auto result = client->SendHandleVector(fidl::VectorView<zx::event>::FromExternal(handles));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallReceiveByteVector(CallReceiveByteVectorRequestView request,
+                             CallReceiveByteVectorCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->ReceiveByteVector();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::CountResultClassification::WithSuccess(
+          static_cast<uint32_t>(result.value().vec.size())));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::CountResultClassification>(result));
+    }
+  }
+
+  void CallReceiveHandleVector(CallReceiveHandleVectorRequestView request,
+                               CallReceiveHandleVectorCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->ReceiveHandleVector();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::CountResultClassification::WithSuccess(
+          static_cast<uint32_t>(result.value().vec.size())));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::CountResultClassification>(result));
+    }
+  }
+
+  void CallSendNByteAndMHandleVectors(
+      CallSendNByteAndMHandleVectorsRequestView request,
+      CallSendNByteAndMHandleVectorsCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    std::vector<uint8_t> bytes(request->n_bytes, 0);
+    std::vector<zx::event> handles(request->n_handles);
+    for (auto& handle : handles) {
+      ZX_ASSERT(ZX_OK == zx::event::create(0, &handle));
+    }
+    auto result =
+        client->SendByteAndHandleVectors(fidl::VectorView<uint8_t>::FromExternal(bytes),
+                                         fidl::VectorView<zx::event>::FromExternal(handles));
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
+    }
+  }
+
+  void CallReceiveByteAndHandleVectors(
+      CallReceiveByteAndHandleVectorsRequestView request,
+      CallReceiveByteAndHandleVectorsCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->ReceiveByteAndHandleVectors();
+    if (clienttest_util::IsOk(result)) {
+      fidl_clientsuite::wire::ByteAndHandleCount counts{
+          .byte_count = static_cast<uint32_t>(result.value().bytes.size()),
+          .handle_count = static_cast<uint32_t>(result.value().handles.size()),
+      };
+      completer.Reply(fidl_clientsuite::wire::ByteAndHandleCountResultClassification::WithSuccess(
+          fidl::ObjectView<fidl_clientsuite::wire::ByteAndHandleCount>::FromExternal(&counts)));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::ByteAndHandleCountResultClassification>(result));
+    }
+  }
+
+  void CallPipelinedChild(CallPipelinedChildRequestView request,
+                          CallPipelinedChildCompleter::Sync& completer) override {
+    auto endpoints = fidl::CreateEndpoints<fidl_clientsuite::ChildTarget>();
+    ZX_ASSERT(endpoints.is_ok());
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto open_result = client->OpenChild(std::move(endpoints->server));
+    if (!clienttest_util::IsOk(open_result)) {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultClassification>(open_result));
+      return;
+    }
+    fidl::WireSyncClient child_client{std::move(endpoints->client)};
+    auto echo_result = child_client->Echo(request->v);
+    if (clienttest_util::IsOk(echo_result)) {
+      completer.Reply(fidl_clientsuite::wire::NonEmptyResultClassification::WithSuccess(
+          fidl_clientsuite::wire::NonEmptyPayload{.some_field = echo_result.value().v}));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultClassification>(echo_result));
+    }
+  }
+
+  void CallAjarStrictTwoWay(CallAjarStrictTwoWayRequestView request,
+                            CallAjarStrictTwoWayCompleter::Sync& completer) override {
+    fidl::WireSyncClient client{std::move(request->target)};
+    auto result = client->StrictTwoWay();
+    if (clienttest_util::IsOk(result)) {
+      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
+          ::fidl_clientsuite::wire::Empty()));
+    } else {
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -229,12 +583,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                         CallStrictOneWayCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->StrictOneWay();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -242,12 +596,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                           CallFlexibleOneWayCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->FlexibleOneWay();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -255,12 +609,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                         CallStrictTwoWayCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->StrictTwoWay();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result.error())));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -268,12 +622,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                               CallStrictTwoWayFieldsCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->StrictTwoWayFields();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(
           fidl_clientsuite::wire::NonEmptyResultClassification::WithSuccess(result.value()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::NonEmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultClassification>(result));
     }
   }
 
@@ -281,7 +635,7 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                            CallStrictTwoWayErrCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->StrictTwoWayErr();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       if (result.value().is_ok()) {
         completer.Reply(fidl_clientsuite::wire::EmptyResultWithErrorClassification::WithSuccess(
             ::fidl_clientsuite::wire::Empty()));
@@ -291,8 +645,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                 result.value().error_value()));
       }
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultWithErrorClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultWithErrorClassification>(result));
     }
   }
 
@@ -300,7 +654,7 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                  CallStrictTwoWayFieldsErrCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->StrictTwoWayFieldsErr();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       if (result.value().is_ok()) {
         completer.Reply(fidl_clientsuite::wire::NonEmptyResultWithErrorClassification::WithSuccess(
             *result.value().value()));
@@ -310,8 +664,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                 result.value().error_value()));
       }
     } else {
-      completer.Reply(fidl_clientsuite::wire::NonEmptyResultWithErrorClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultWithErrorClassification>(result));
     }
   }
 
@@ -319,12 +673,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                           CallFlexibleTwoWayCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->FlexibleTwoWay();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithSuccess(
           ::fidl_clientsuite::wire::Empty()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultClassification>(result));
     }
   }
 
@@ -332,12 +686,12 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                 CallFlexibleTwoWayFieldsCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->FlexibleTwoWayFields();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       completer.Reply(
           fidl_clientsuite::wire::NonEmptyResultClassification::WithSuccess(result.value()));
     } else {
-      completer.Reply(fidl_clientsuite::wire::NonEmptyResultClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultClassification>(result));
     }
   }
 
@@ -345,7 +699,7 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                              CallFlexibleTwoWayErrCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->FlexibleTwoWayErr();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       if (result.value().is_ok()) {
         completer.Reply(fidl_clientsuite::wire::EmptyResultWithErrorClassification::WithSuccess(
             ::fidl_clientsuite::wire::Empty()));
@@ -355,8 +709,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                 result.value().error_value()));
       }
     } else {
-      completer.Reply(fidl_clientsuite::wire::EmptyResultWithErrorClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::EmptyResultWithErrorClassification>(result));
     }
   }
 
@@ -364,7 +718,7 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                                    CallFlexibleTwoWayFieldsErrCompleter::Sync& completer) override {
     fidl::WireSyncClient client{std::move(request->target)};
     auto result = client->FlexibleTwoWayFieldsErr();
-    if (result.ok()) {
+    if (clienttest_util::IsOk(result)) {
       if (result.value().is_ok()) {
         completer.Reply(fidl_clientsuite::wire::NonEmptyResultWithErrorClassification::WithSuccess(
             *result.value().value()));
@@ -374,8 +728,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
                 result.value().error_value()));
       }
     } else {
-      completer.Reply(fidl_clientsuite::wire::NonEmptyResultWithErrorClassification::WithFidlError(
-          clienttest_util::ClassifyError(result)));
+      completer.Reply(clienttest_util::ClassifyErrorOrEpitaph<
+                      fidl_clientsuite::wire::NonEmptyResultWithErrorClassification>(result));
     }
   }
 
@@ -404,6 +758,15 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
         received_event = fidl_clientsuite::ClosedTargetEventReport::WithOnEventUnionPayload(
             fidl::ToNatural(*event));
       }
+      void OnEventSignalableEvent(
+          ::fidl::WireEvent<::fidl_clientsuite::ClosedTarget::OnEventSignalableEvent>* event)
+          override {
+        zx_info_handle_basic_t info;
+        ZX_ASSERT(ZX_OK == event->handle.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
+                                                  nullptr, nullptr));
+        received_event =
+            fidl_clientsuite::ClosedTargetEventReport::WithOnEventSignalableEvent(info.rights);
+      }
 
       // Using the natural types for the reporter makes the ajar and open
       // targets simpler to test, because |fidl_clientsuite::UnknownEvent| is >8
@@ -414,14 +777,14 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
     };
 
     std::thread([client = fidl::WireSyncClient(std::move(request->target)),
-
                  reporter = fidl::SyncClient(std::move(request->reporter))]() mutable {
       while (true) {
         EventHandler event_handler;
         auto handle_result = client.HandleOneEvent(event_handler);
-        if (!handle_result.ok()) {
-          event_handler.received_event = fidl_clientsuite::ClosedTargetEventReport::WithFidlError(
-              clienttest_util::ClassifyError(handle_result));
+        if (!clienttest_util::IsOk(handle_result)) {
+          event_handler.received_event =
+              clienttest_util::ClassifyErrorOrEpitaph<fidl_clientsuite::ClosedTargetEventReport>(
+                  handle_result);
         }
         ZX_ASSERT(event_handler.received_event.has_value());
         auto report_result = reporter->ReportEvent(event_handler.received_event.value());
@@ -435,7 +798,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
         // reporter closes so that the test case has the ability to
         // differentiate between the channel being closed due to the error vs
         // due to the channel going out of scope.
-        if (!handle_result.ok() && handle_result.reason() != fidl::Reason::kUnknownMethod) {
+        if (!clienttest_util::IsOk(handle_result) &&
+            handle_result.reason() != fidl::Reason::kUnknownMethod) {
           auto wait_status = reporter.client_end().channel().wait_one(
               ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr);
           ZX_ASSERT(wait_status == ZX_OK);
@@ -449,6 +813,16 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
   void ReceiveAjarEvents(ReceiveAjarEventsRequestView request,
                          ReceiveAjarEventsCompleter::Sync& completer) override {
     class EventHandler : public fidl::WireSyncEventHandler<fidl_clientsuite::AjarTarget> {
+      void StrictEvent() override {
+        ZX_ASSERT(!received_event.has_value());
+        received_event = fidl_clientsuite::AjarTargetEventReport::WithStrictEvent({});
+      }
+
+      void FlexibleEvent() override {
+        ZX_ASSERT(!received_event.has_value());
+        received_event = fidl_clientsuite::AjarTargetEventReport::WithFlexibleEvent({});
+      }
+
       void handle_unknown_event(
           fidl::UnknownEventMetadata<fidl_clientsuite::AjarTarget> metadata) override {
         ZX_ASSERT(!received_event.has_value());
@@ -470,9 +844,10 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
       while (true) {
         EventHandler event_handler;
         auto handle_result = client.HandleOneEvent(event_handler);
-        if (!handle_result.ok()) {
-          event_handler.received_event = fidl_clientsuite::AjarTargetEventReport::WithFidlError(
-              clienttest_util::ClassifyError(handle_result));
+        if (!clienttest_util::IsOk(handle_result)) {
+          event_handler.received_event =
+              clienttest_util::ClassifyErrorOrEpitaph<fidl_clientsuite::AjarTargetEventReport>(
+                  handle_result);
         }
         ZX_ASSERT(event_handler.received_event.has_value());
         auto report_result = reporter->ReportEvent(event_handler.received_event.value());
@@ -486,7 +861,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
         // reporter closes so that the test case has the ability to
         // differentiate between the channel being closed due to the error vs
         // due to the channel going out of scope.
-        if (!handle_result.ok() && handle_result.reason() != fidl::Reason::kUnknownMethod) {
+        if (!clienttest_util::IsOk(handle_result) &&
+            handle_result.reason() != fidl::Reason::kUnknownMethod) {
           auto wait_status = reporter.client_end().channel().wait_one(
               ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr);
           ZX_ASSERT(wait_status == ZX_OK);
@@ -531,9 +907,10 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
       while (true) {
         EventHandler event_handler;
         auto handle_result = client.HandleOneEvent(event_handler);
-        if (!handle_result.ok()) {
-          event_handler.received_event = fidl_clientsuite::OpenTargetEventReport::WithFidlError(
-              clienttest_util::ClassifyError(handle_result));
+        if (!clienttest_util::IsOk(handle_result)) {
+          event_handler.received_event =
+              clienttest_util::ClassifyErrorOrEpitaph<fidl_clientsuite::OpenTargetEventReport>(
+                  handle_result);
         }
         ZX_ASSERT(event_handler.received_event.has_value());
         auto report_result = reporter->ReportEvent(event_handler.received_event.value());
@@ -547,7 +924,8 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
         // reporter closes so that the test case has the ability to
         // differentiate between the channel being closed due to the error vs
         // due to the channel going out of scope.
-        if (!handle_result.ok() && handle_result.reason() != fidl::Reason::kUnknownMethod) {
+        if (!clienttest_util::IsOk(handle_result) &&
+            handle_result.reason() != fidl::Reason::kUnknownMethod) {
           auto wait_status = reporter.client_end().channel().wait_one(
               ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr);
           ZX_ASSERT(wait_status == ZX_OK);
@@ -557,6 +935,23 @@ class RunnerServer : public fidl::WireServer<fidl_clientsuite::Runner> {
     }).detach();
     completer.Reply();
   }
+
+  void CreateClosedClientSession(CreateClosedClientSessionRequestView request,
+                                 CreateClosedClientSessionCompleter::Sync& completer) override {
+    fidl::BindServer(dispatcher_, std::move(request->session),
+                     std::make_unique<ClosedClientSessionServer>(std::move(request->target)));
+    completer.Reply();
+  }
+
+  void CreateOpenClientSession(CreateOpenClientSessionRequestView request,
+                               CreateOpenClientSessionCompleter::Sync& completer) override {
+    fidl::BindServer(dispatcher_, std::move(request->session),
+                     std::make_unique<OpenClientSessionServer>(std::move(request->target)));
+    completer.Reply();
+  }
+
+ private:
+  async_dispatcher_t* dispatcher_;
 };
 
 int main(int argc, const char** argv) {
@@ -565,7 +960,8 @@ int main(int argc, const char** argv) {
 
   auto outgoing = component::OutgoingDirectory(loop.dispatcher());
   ZX_ASSERT(outgoing.ServeFromStartupInfo().is_ok());
-  auto result = outgoing.AddProtocol<fidl_clientsuite::Runner>(std::make_unique<RunnerServer>());
+  auto result = outgoing.AddProtocol<fidl_clientsuite::Runner>(
+      std::make_unique<RunnerServer>(loop.dispatcher()));
   ZX_ASSERT(result.is_ok());
 
   std::cout << "CPP wire sync client: ready!" << std::endl;

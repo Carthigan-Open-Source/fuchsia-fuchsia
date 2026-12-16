@@ -432,6 +432,12 @@ async fn repair_warning(
         FsckWarning::OrphanedKeys(warn_store_id, object_id) if *warn_store_id == store_id => {
             repair_orphaned_keys(store, *object_id).await
         }
+        FsckWarning::PosixOwnerUsageInconsistent(warn_store_id, owner, stored, used)
+            if *warn_store_id == store_id =>
+        {
+            repair_quota_usage(store, ObjectKeyData::posix_owner_usage(*owner), *stored, *used)
+                .await
+        }
         _ => Ok(RepairOutcome::NoAction),
     }
 }

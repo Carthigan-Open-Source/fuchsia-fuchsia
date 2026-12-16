@@ -579,7 +579,7 @@ zx::result<Endpoint::IsochParams> Endpoint::ComputeIsochParams(size_t total_len,
 zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     Endpoint& ep, DeviceState& state, std::optional<usb::RequestVariant>& request) {
   UsbRequestState pending_transfer;
-  const uint8_t index = static_cast<uint8_t>(XhciEndpointIndex(ep.ep_addr()) - 1);
+  const uint8_t ep_index = XhciEndpointIndex(ep.ep_addr());
   if (state.IsDisconnecting() || !state.GetSlot()) {
     return ZX_ERR_IO_NOT_PRESENT;
   }
@@ -598,36 +598,34 @@ zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     return ZX_ERR_INVALID_ARGS;
   }
 
-  auto load_and_validate_context = [&](bool is_isoch)
-                                       __TA_REQUIRES(state.transaction_lock()) -> zx_status_t {
+  auto load_and_validate_isoch_context =
+      [&]() __TA_REQUIRES(state.transaction_lock()) -> zx_status_t {
     if (!state.GetInputContext()) {
       return ZX_ERR_IO_NOT_PRESENT;
     }
-    auto* control = reinterpret_cast<unsigned char*>(state.GetInputContext()->virt());
-    auto* slot_context = reinterpret_cast<SlotContext*>(control + ep.hci_->slot_size_bytes());
-    auto* endpoint_context = reinterpret_cast<EndpointContext*>(
-        control + (ep.hci_->slot_size_bytes() * (2 + (index + 1))));
-    pending_transfer.burst_size = endpoint_context->MaxBurstSize() + 1;
-    pending_transfer.max_packet_size = endpoint_context->MAX_PACKET_SIZE();
-    if (is_isoch) {
-      // Isoc endpoints of the default interface (i.e. b_alternate_setting=0) are required to have
-      // a w_max_packet_size=0 to prevent enumerated devices from reserving bandwidth by default.
-      // Reject any request for a zero-length pipe as invalid (see USB 2.0 spec. 5.6.2).
-      if (pending_transfer.max_packet_size == 0) {
-        return ZX_ERR_INVALID_ARGS;
-      }
-      // Read device speed directly from the Input Context under transaction_lock().
-      const bool is_superspeed =
-          slot_context->SPEED() >= fidl::ToUnderlying(fdescriptor::UsbSpeed::kSuper);
-      // Validate Isoch TBC and TLBPC bounds before sleeping or allocating ring TRBs so an invalid
-      // request never leaves active cycle bits on Link or padding NOP TRBs.
-      auto isoch_params = ComputeIsochParams(*req_len, pending_transfer.max_packet_size,
-                                             pending_transfer.burst_size, is_superspeed);
-      if (isoch_params.is_error()) {
-        return isoch_params.error_value();
-      }
-      pending_transfer.isoch_params = isoch_params.value();
+    const dma_buffer::PagedBuffer& input_context = *state.GetInputContext();
+    const EndpointContext endpoint_context =
+        ReadEndpointContext(input_context, ep.hci_->slot_size_bytes(), ep_index);
+    pending_transfer.burst_size = endpoint_context.MaxBurstSize() + 1;
+    pending_transfer.max_packet_size = endpoint_context.MAX_PACKET_SIZE();
+    // Isoc endpoints of the default interface (i.e. b_alternate_setting=0) are required to have
+    // a w_max_packet_size=0 to prevent enumerated devices from reserving bandwidth by default.
+    // Reject any request for a zero-length pipe as invalid (see USB 2.0 spec. 5.6.2).
+    if (pending_transfer.max_packet_size == 0) {
+      return ZX_ERR_INVALID_ARGS;
     }
+    // Read device speed directly from the Input Context under transaction_lock().
+    const SlotContext slot_context = ReadSlotContext(input_context, ep.hci_->slot_size_bytes());
+    const bool is_superspeed =
+        slot_context.SPEED() >= fidl::ToUnderlying(fdescriptor::UsbSpeed::kSuper);
+    // Validate Isoch TBC and TLBPC bounds before sleeping or allocating ring TRBs so an invalid
+    // request never leaves active cycle bits on Link or padding NOP TRBs.
+    auto isoch_params = ComputeIsochParams(*req_len, pending_transfer.max_packet_size,
+                                           pending_transfer.burst_size, is_superspeed);
+    if (isoch_params.is_error()) {
+      return isoch_params.error_value();
+    }
+    pending_transfer.isoch_params = isoch_params.value();
     return ZX_OK;
   };
 
@@ -638,13 +636,11 @@ zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     if (!frame_id.has_value()) {
       return ZX_ERR_INVALID_ARGS;
     }
-  }
-  zx_status_t status = load_and_validate_context(is_isoch);
-  if (status != ZX_OK) {
-    return status;
-  }
+    zx_status_t status = load_and_validate_isoch_context();
+    if (status != ZX_OK) {
+      return status;
+    }
 
-  if (is_isoch) {
     const uint64_t initial_token = ep.transfer_ring_.token();
     // Release the lock while sleeping to avoid blocking other operations.
     state.transaction_lock().Release();
@@ -673,7 +669,7 @@ zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     if (!ep.transfer_ring_.IsIsochronous()) {
       return ZX_ERR_BAD_STATE;
     }
-    status = load_and_validate_context(/*is_isoch=*/true);
+    status = load_and_validate_isoch_context();
     if (status != ZX_OK) {
       return status;
     }
@@ -692,8 +688,8 @@ zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     ep.transfer_ring_.Restore(pending_transfer.transaction);
     request.emplace(std::move(*pending_transfer.context->request));
   });
-  status = ep.StartNormalTransaction(&pending_transfer, *req_len,
-                                     static_cast<uint8_t>(state.GetInterrupterTarget()));
+  zx_status_t status = ep.StartNormalTransaction(
+      &pending_transfer, *req_len, static_cast<uint8_t>(state.GetInterrupterTarget()));
   if (status != ZX_OK) {
     return status;
   }

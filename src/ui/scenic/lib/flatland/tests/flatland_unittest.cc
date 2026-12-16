@@ -49,6 +49,7 @@
 #include "src/ui/scenic/lib/flatland/tests/mock_flatland_presenter.h"
 #include "src/ui/scenic/lib/flatland/uber_struct_system.h"
 #include "src/ui/scenic/lib/scenic/util/error_reporter.h"
+#include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
 #include "src/ui/scenic/lib/scheduling/id.h"
 #include "src/ui/scenic/lib/utils/dispatcher_holder.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
@@ -498,6 +499,69 @@ TEST_F(FlatlandTest, MultiplePresentTokensAvailable) {
     args.expected_error = FlatlandError::kNoPresentsRemaining;
     PresentWithArgs(flatland, std::move(args), false);
   }
+}
+
+TEST_F(FlatlandTest, SkipsPresentCreditsAllowsUnlimitedPresentsAndOmitsCreditsInOnNextFrameBegin) {
+  std::shared_ptr<Flatland> flatland =
+      CreateFlatland({.skips_present_credits = true, .skips_on_next_frame_begin = false});
+
+  // Present more than `kMaxPresentsInFlight` times without receiving any present credits.
+  const uint32_t kNumPresents = scheduling::FrameScheduler::kMaxPresentsInFlight + 2;
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _))
+      .Times(kNumPresents);
+  for (uint32_t i = 0; i < kNumPresents; ++i) {
+    fuchsia_ui_composition::wire::PresentArgs present_args;
+    flatland->Present(present_args);
+  }
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetFlatlandError(flatland->GetSessionId()), static_cast<FlatlandError>(0));
+
+  // `OnNextFrameBegin` is still delivered, with `future_presentation_infos` populated and
+  // `additional_present_credits` omitted.
+  Flatland::FuturePresentationInfos presentation_infos;
+  fuchsia_scenic_scheduling::PresentationInfo info;
+  info.latch_point(5);
+  info.presentation_time(10);
+  presentation_infos.push_back(std::move(info));
+
+  flatland->OnNextFrameBegin(/*additional_present_credits=*/3, std::move(presentation_infos));
+  RunLoopUntilIdle();
+
+  const auto& events = GetOnNextFrameBeginEvents(flatland->GetSessionId());
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_FALSE(events[0].additional_present_credits().has_value());
+  ASSERT_TRUE(events[0].future_presentation_infos().has_value());
+  ASSERT_EQ(events[0].future_presentation_infos()->size(), 1u);
+  EXPECT_EQ(events[0].future_presentation_infos()->at(0).latch_point(), std::optional<int64_t>(5));
+  EXPECT_EQ(events[0].future_presentation_infos()->at(0).presentation_time(),
+            std::optional<int64_t>(10));
+}
+
+TEST_F(FlatlandTest, SkipsOnNextFrameBeginAllowsUnlimitedPresentsAndSuppressesEvent) {
+  std::shared_ptr<Flatland> flatland =
+      CreateFlatland({.skips_present_credits = true, .skips_on_next_frame_begin = true});
+
+  const uint32_t kNumPresents = scheduling::FrameScheduler::kMaxPresentsInFlight + 2;
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _))
+      .Times(kNumPresents);
+  for (uint32_t i = 0; i < kNumPresents; ++i) {
+    fuchsia_ui_composition::wire::PresentArgs present_args;
+    flatland->Present(present_args);
+  }
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetFlatlandError(flatland->GetSessionId()), static_cast<FlatlandError>(0));
+
+  // Direct `OnNextFrameBegin` call should not emit a FIDL event.
+  Flatland::FuturePresentationInfos presentation_infos;
+  fuchsia_scenic_scheduling::PresentationInfo info;
+  info.latch_point(5);
+  info.presentation_time(10);
+  presentation_infos.push_back(std::move(info));
+
+  flatland->OnNextFrameBegin(/*additional_present_credits=*/3, std::move(presentation_infos));
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(GetOnNextFrameBeginEvents(flatland->GetSessionId()).empty());
 }
 
 TEST_F(FlatlandTest, PresentWithNoFieldsSet) {
@@ -17987,7 +18051,7 @@ TEST_F(FlatlandTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginConfig) {
   }
 
   // `skips_present_credits = true` with `skips_on_next_frame_begin = false` delivers
-  // `OnNextFrameBegin`.
+  // `OnNextFrameBegin` with `additional_present_credits` omitted.
   {
     std::shared_ptr<Flatland> flatland = CreateFlatland(FlatlandConfig{
         .skips_present_credits = true,
@@ -17997,7 +18061,7 @@ TEST_F(FlatlandTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginConfig) {
     RunLoopUntilIdle();
     const auto& events = GetOnNextFrameBeginEvents(flatland->GetSessionId());
     ASSERT_EQ(events.size(), 1ul);
-    EXPECT_EQ(events[0].additional_present_credits(), 1u);
+    EXPECT_FALSE(events[0].additional_present_credits().has_value());
   }
 
   // `skips_present_credits = true` with `skips_on_next_frame_begin = false` still delivers
@@ -18012,7 +18076,7 @@ TEST_F(FlatlandTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginConfig) {
     RunLoopUntilIdle();
     const auto& events = GetOnNextFrameBeginEvents(flatland->GetSessionId());
     ASSERT_EQ(events.size(), 1ul);
-    EXPECT_EQ(events[0].additional_present_credits(), std::numeric_limits<uint32_t>::max());
+    EXPECT_FALSE(events[0].additional_present_credits().has_value());
   }
 }
 

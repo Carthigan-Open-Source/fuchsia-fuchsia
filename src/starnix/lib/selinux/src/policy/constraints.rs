@@ -6,9 +6,10 @@ use selinux_policy_derive::{Parse, Serialize, Validate};
 
 use super::bitmap::IdSet;
 use super::error::{ParseError, SerializeError, ValidateError};
-use super::parser::{Array, PolicyCursor, PolicyWriter};
+use super::indexed::IdAndNameIndexed;
+use super::parser::{Array, PolicyCursor, PolicyWriter, SymbolArray};
 use super::traits::{Parse, PolicyId, Serialize, Validate};
-use super::{AccessVector, MlsLevel, Policy, RoleId, SecurityContext, TypeId, UserId};
+use super::{AccessVector, MlsLevel, Policy, Role, RoleId, SecurityContext, TypeId, UserId};
 
 /// Set of identifiers (Users, Roles, or Types) with negative matching and flags used in constraints.
 /// Note that in practice this structure's fields are always empty for User and Role expressions,
@@ -33,6 +34,7 @@ impl<T: PolicyId> ConstraintSets<T> {
 }
 
 const TARGET_FLAG: u32 = 0x8;
+const TASK_FLAG: u32 = 0x10;
 const USER: u32 = 0x1;
 const ROLE: u32 = 0x2;
 const TYPE: u32 = 0x4;
@@ -42,9 +44,6 @@ const H1_L2: u32 = 0x80;
 const H1_H2: u32 = 0x100;
 const L1_H1: u32 = 0x200;
 const L2_H2: u32 = 0x400;
-
-const VALID_MLS_FLAGS: u32 = L1_L2 | L1_H2 | H1_L2 | H1_H2 | L1_H1 | L2_H2;
-const VALID_NON_MLS_FLAGS: u32 = USER | ROLE | TYPE;
 
 /// Pair of left and right operands for an MLS level constraint comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,11 +81,15 @@ impl MlsOperands {
     }
 }
 
-/// Subject of a constraint operand (source or target).
+/// Context referenced by a constraint name expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConstraintSubject {
+    /// Source context (`u1`/`r1`/`t1`), or old object context in `validatetrans`.
     Source,
+    /// Target context (`u2`/`r2`/`t2`), or new object context in `validatetrans`.
     Target,
+    /// Transitioning task context (`u3`/`r3`/`t3`), only valid in `validatetrans`.
+    Task,
 }
 
 impl ConstraintSubject {
@@ -94,6 +97,7 @@ impl ConstraintSubject {
         match self {
             Self::Source => 0,
             Self::Target => TARGET_FLAG,
+            Self::Task => TASK_FLAG,
         }
     }
 }
@@ -104,7 +108,7 @@ impl Validate for ConstraintSubject {
     }
 }
 
-/// Equality operator in a non-MLS constraint expression.
+/// Equality operator in a constraint expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Parse, Serialize, Validate)]
 #[policy(wire_type = u32)]
 pub enum ConstraintOperator {
@@ -112,10 +116,10 @@ pub enum ConstraintOperator {
     Ne = 2,
 }
 
-/// Operator in an MLS constraint expression.
+/// Relational operator supporting equality and dominance comparisons in constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Parse, Serialize, Validate)]
 #[policy(wire_type = u32)]
-pub enum MlsOperator {
+pub enum DominanceOperator {
     Eq = 1,
     Ne = 2,
     Dom = 3,
@@ -141,7 +145,7 @@ pub struct NameExpression<T: PolicyId> {
 }
 
 impl<T: PolicyId> NameExpression<T> {
-    /// Returns the subject ([`ConstraintSubject::Source`] or [`ConstraintSubject::Target`]) of the expression.
+    /// Returns the subject context referenced by the expression.
     fn subject(&self) -> ConstraintSubject {
         self.subject
     }
@@ -211,12 +215,12 @@ pub enum ConstraintTerm {
     Or,
     /// Comparison between source and target [`UserId`] attributes.
     UserAttributeOp(ConstraintOperator),
-    /// Comparison between source and target [`RoleId`] attributes.
-    RoleAttributeOp(ConstraintOperator),
+    /// Comparison between source and target [`RoleId`] attributes, including role dominance.
+    RoleAttributeOp(DominanceOperator),
     /// Comparison between source and target [`TypeId`] attributes.
     TypeAttributeOp(ConstraintOperator),
     /// Comparison between high and low MLS level attributes of source and target contexts.
-    MlsOp(MlsOperands, MlsOperator),
+    MlsOp(MlsOperands, DominanceOperator),
     /// Comparison of a [`UserId`] attribute against a specific set of user names.
     UserNameOp(NameExpression<UserId>),
     /// Comparison of a [`RoleId`] attribute against a specific set of role names.
@@ -255,48 +259,34 @@ impl Parse for ConstraintTerm {
             }
             Self::ATTR_EXPR => {
                 let operand_val = u32::parse(cursor)?;
-                if (operand_val & VALID_NON_MLS_FLAGS) != 0 {
-                    if (operand_val & !VALID_NON_MLS_FLAGS) != 0 {
-                        return Err(ParseError::InvalidConstraintOperandType {
-                            value: operand_val,
-                        });
+                match operand_val {
+                    USER => Ok(Self::UserAttributeOp(ConstraintOperator::parse(cursor)?)),
+                    ROLE => Ok(Self::RoleAttributeOp(DominanceOperator::parse(cursor)?)),
+                    TYPE => Ok(Self::TypeAttributeOp(ConstraintOperator::parse(cursor)?)),
+                    _ => {
+                        let operand = MlsOperands::from_u32(operand_val).ok_or(
+                            ParseError::InvalidConstraintOperandType { value: operand_val },
+                        )?;
+                        let operator = DominanceOperator::parse(cursor)?;
+                        Ok(Self::MlsOp(operand, operator))
                     }
-                    let operator = ConstraintOperator::parse(cursor)?;
-                    match operand_val {
-                        USER => Ok(Self::UserAttributeOp(operator)),
-                        ROLE => Ok(Self::RoleAttributeOp(operator)),
-                        TYPE => Ok(Self::TypeAttributeOp(operator)),
-                        _ => Err(ParseError::InvalidConstraintOperandType { value: operand_val }),
-                    }
-                } else {
-                    if (operand_val & !VALID_MLS_FLAGS) != 0 {
-                        return Err(ParseError::InvalidConstraintOperandType {
-                            value: operand_val,
-                        });
-                    }
-                    let operator = MlsOperator::parse(cursor)?;
-                    let operand = MlsOperands::from_u32(operand_val)
-                        .ok_or(ParseError::InvalidConstraintOperandType { value: operand_val })?;
-                    Ok(Self::MlsOp(operand, operator))
                 }
             }
             Self::NAME_EXPR => {
                 let operand_val = u32::parse(cursor)?;
 
-                if (operand_val & VALID_NON_MLS_FLAGS) == 0 {
-                    return Err(ParseError::InvalidConstraintOperandType { value: operand_val });
-                }
-                if (operand_val & !(VALID_NON_MLS_FLAGS | TARGET_FLAG)) != 0 {
-                    return Err(ParseError::InvalidConstraintOperandType { value: operand_val });
-                }
-
-                let subject = if operand_val & TARGET_FLAG != 0 {
-                    ConstraintSubject::Target
-                } else {
-                    ConstraintSubject::Source
+                let subject = match operand_val & (TARGET_FLAG | TASK_FLAG) {
+                    0 => ConstraintSubject::Source,
+                    TARGET_FLAG => ConstraintSubject::Target,
+                    TASK_FLAG => ConstraintSubject::Task,
+                    _ => {
+                        return Err(ParseError::InvalidConstraintOperandType {
+                            value: operand_val,
+                        });
+                    }
                 };
 
-                match operand_val & !TARGET_FLAG {
+                match operand_val & !(TARGET_FLAG | TASK_FLAG) {
                     USER => Ok(Self::UserNameOp(NameExpression::parse(cursor, subject, true)?)),
                     ROLE => Ok(Self::RoleNameOp(NameExpression::parse(cursor, subject, true)?)),
                     TYPE => Ok(Self::TypeNameOp(NameExpression::parse(cursor, subject, false)?)),
@@ -428,11 +418,29 @@ impl Constraint {
         &self.constraint_expr
     }
 
-    /// Evaluates whether `source` and `target` satisfy this constraint.
+    /// Returns `true` if any term in this constraint references the transitioning task context
+    /// (`u3`, `r3`, or `t3`).
+    pub fn uses_task_context(&self) -> bool {
+        self.constraint_expr.terms.iter().any(|term| match term {
+            ConstraintTerm::UserNameOp(expr) => expr.subject() == ConstraintSubject::Task,
+            ConstraintTerm::RoleNameOp(expr) => expr.subject() == ConstraintSubject::Task,
+            ConstraintTerm::TypeNameOp(expr) => expr.subject() == ConstraintSubject::Task,
+            _ => false,
+        })
+    }
+
+    /// Evaluates whether `source`, `target`, and optional `task` (for `validatetrans` /
+    /// `mlsvalidatetrans` rules) satisfy this constraint.
     ///
     /// Assumes that the constraint expression terms were sequenced in postfix order and validated
     /// at policy load time by [`ConstraintNode::validate`].
-    pub fn evaluate(&self, source: &SecurityContext, target: &SecurityContext) -> bool {
+    pub fn evaluate(
+        &self,
+        source: &SecurityContext,
+        target: &SecurityContext,
+        task: Option<&SecurityContext>,
+        roles: &IdAndNameIndexed<SymbolArray<Role>>,
+    ) -> bool {
         let mut stack = BitStack::default();
         for term in self.constraint_expr.terms.iter() {
             match term {
@@ -454,19 +462,34 @@ impl Constraint {
                     stack.push(evaluate_simple(source.user(), target.user(), *operator));
                 }
                 ConstraintTerm::RoleAttributeOp(operator) => {
-                    stack.push(evaluate_simple(source.role(), target.role(), *operator));
+                    stack.push(evaluate_role(source.role(), target.role(), *operator, roles));
                 }
                 ConstraintTerm::TypeAttributeOp(operator) => {
                     stack.push(evaluate_simple(source.type_(), target.type_(), *operator));
                 }
                 ConstraintTerm::UserNameOp(expr) => {
-                    stack.push(evaluate_name_expr(expr, source.user(), target.user()));
+                    stack.push(evaluate_name_expr(
+                        expr,
+                        source.user(),
+                        target.user(),
+                        task.map(SecurityContext::user),
+                    ));
                 }
                 ConstraintTerm::RoleNameOp(expr) => {
-                    stack.push(evaluate_name_expr(expr, source.role(), target.role()));
+                    stack.push(evaluate_name_expr(
+                        expr,
+                        source.role(),
+                        target.role(),
+                        task.map(SecurityContext::role),
+                    ));
                 }
                 ConstraintTerm::TypeNameOp(expr) => {
-                    stack.push(evaluate_name_expr(expr, source.type_(), target.type_()));
+                    stack.push(evaluate_name_expr(
+                        expr,
+                        source.type_(),
+                        target.type_(),
+                        task.map(SecurityContext::type_),
+                    ));
                 }
                 ConstraintTerm::MlsOp(operands, operator) => {
                     let (source_range, target_range) = (source.mls_range(), target.mls_range());
@@ -540,21 +563,48 @@ fn evaluate_simple<T: Eq>(left: T, right: T, operator: ConstraintOperator) -> bo
     }
 }
 
-fn evaluate_name_expr<T: PolicyId>(expr: &NameExpression<T>, source: T, target: T) -> bool {
+fn evaluate_name_expr<T: PolicyId>(
+    expr: &NameExpression<T>,
+    source: T,
+    target: T,
+    task: Option<T>,
+) -> bool {
     let val = match expr.subject() {
         ConstraintSubject::Source => source,
         ConstraintSubject::Target => target,
+        ConstraintSubject::Task => {
+            let Some(task) = task else {
+                return false;
+            };
+            task
+        }
     };
     evaluate_simple(expr.names().contains(val), /* right = */ true, expr.operator())
 }
 
-fn evaluate_mls(left: &MlsLevel, right: &MlsLevel, operator: MlsOperator) -> bool {
+fn evaluate_role(
+    left: RoleId,
+    right: RoleId,
+    operator: DominanceOperator,
+    roles: &IdAndNameIndexed<SymbolArray<Role>>,
+) -> bool {
+    let dominates = |a, b| roles.get_by_id(a).is_some_and(|role| role.dominates().contains(b));
     match operator {
-        MlsOperator::Eq => left == right,
-        MlsOperator::Ne => left != right,
-        MlsOperator::Dom => left.dominates(right),
-        MlsOperator::DomBy => right.dominates(left),
-        MlsOperator::Incomp => left.compare(right).is_none(),
+        DominanceOperator::Eq => left == right,
+        DominanceOperator::Ne => left != right,
+        DominanceOperator::Dom => dominates(left, right),
+        DominanceOperator::DomBy => dominates(right, left),
+        DominanceOperator::Incomp => !dominates(left, right) && !dominates(right, left),
+    }
+}
+
+fn evaluate_mls(left: &MlsLevel, right: &MlsLevel, operator: DominanceOperator) -> bool {
+    match operator {
+        DominanceOperator::Eq => left == right,
+        DominanceOperator::Ne => left != right,
+        DominanceOperator::Dom => left.dominates(right),
+        DominanceOperator::DomBy => right.dominates(left),
+        DominanceOperator::Incomp => left.compare(right).is_none(),
     }
 }
 
@@ -694,62 +744,87 @@ mod tests {
             .parse_security_context(b"user1:object_r:security_t:s0:c0-s0:c0".into())
             .expect("valid target security context");
 
+        let roles = policy.roles();
         let classes = policy.classes();
         let class_constraint_eq =
             classes.get_by_name(b"class_constraint_eq").expect("look up class");
         let class_constraint_eq_constraints = class_constraint_eq.constraints();
         assert_eq!(class_constraint_eq_constraints.len(), 1);
         // ( u1 == u2 )
-        assert!(!class_constraint_eq_constraints[0].evaluate(&source, &target));
+        assert!(
+            !class_constraint_eq_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_with_and =
             classes.get_by_name(b"class_constraint_with_and").expect("look up class");
         let class_constraint_with_and_constraints = class_constraint_with_and.constraints();
         assert_eq!(class_constraint_with_and_constraints.len(), 1);
         // ( ( u1 == u2 ) and ( t1 == t2 ) )
-        assert!(!class_constraint_with_and_constraints[0].evaluate(&source, &target));
+        assert!(
+            !class_constraint_with_and_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_with_not =
             classes.get_by_name(b"class_constraint_with_not").expect("look up class");
         let class_constraint_with_not_constraints = class_constraint_with_not.constraints();
         assert_eq!(class_constraint_with_not_constraints.len(), 1);
         // ( not ( ( u1 == u2 ) and ( t1 == t2 ) )
-        assert!(class_constraint_with_not_constraints[0].evaluate(&source, &target));
+        assert!(
+            class_constraint_with_not_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_with_names =
             classes.get_by_name(b"class_constraint_with_names").expect("look up class");
         let class_constraint_with_names_constraints = class_constraint_with_names.constraints();
         assert_eq!(class_constraint_with_names_constraints.len(), 1);
         // ( u1 != { user0 user1 })
-        assert!(!class_constraint_with_names_constraints[0].evaluate(&source, &target));
+        assert!(
+            !class_constraint_with_names_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_nested =
             classes.get_by_name(b"class_constraint_nested").expect("look up class");
         let class_constraint_nested_constraints = class_constraint_nested.constraints();
         assert_eq!(class_constraint_nested_constraints.len(), 1);
         // ( ( ( u2 == { user0 user1} ) and ( r1 == r2 ) ) or ( ( u1 == u2 ) and ( not (t1 == t2 ) ) ) )
-        assert!(class_constraint_nested_constraints[0].evaluate(&source, &target));
+        assert!(
+            class_constraint_nested_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_role_names =
             classes.get_by_name(b"class_constraint_role_names").expect("look up class");
         let class_constraint_role_names_constraints = class_constraint_role_names.constraints();
         assert_eq!(class_constraint_role_names_constraints.len(), 1);
         // ( r1 == { object_r } ) where source is object_r
-        assert!(class_constraint_role_names_constraints[0].evaluate(&source, &target));
+        assert!(
+            class_constraint_role_names_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_type_names =
             classes.get_by_name(b"class_constraint_type_names").expect("look up class");
         let class_constraint_type_names_constraints = class_constraint_type_names.constraints();
         assert_eq!(class_constraint_type_names_constraints.len(), 1);
         // ( t1 == { domain } ) where source type0 is in domain
-        assert!(class_constraint_type_names_constraints[0].evaluate(&source, &target));
+        assert!(
+            class_constraint_type_names_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
 
         let class_constraint_type_list =
             classes.get_by_name(b"class_constraint_type_list").expect("look up class");
         let class_constraint_type_list_constraints = class_constraint_type_list.constraints();
         assert_eq!(class_constraint_type_list_constraints.len(), 1);
         // ( t1 == { type0 security_t } ) where source type is type0
-        assert!(class_constraint_type_list_constraints[0].evaluate(&source, &target));
+        assert!(
+            class_constraint_type_list_constraints[0]
+                .evaluate(&source, &target, /* task = */ None, roles)
+        );
     }
 
     #[test]
@@ -764,6 +839,7 @@ mod tests {
             .parse_security_context(b"user1:object_r:security_t:s0:c0-s0:c0".into())
             .expect("valid target security context");
 
+        let roles = policy.roles();
         let classes = policy.classes();
         let class = classes.get_by_name(b"class_mls_constraints").expect("look up class");
         let constraints = class.constraints();
@@ -778,9 +854,166 @@ mod tests {
         ];
         for (i, constraint) in constraints.iter().enumerate() {
             assert_eq!(
-                crate::assert_no_alloc(|| constraint.evaluate(&source, &target)),
+                crate::assert_no_alloc(|| {
+                    constraint.evaluate(&source, &target, /* task = */ None, roles)
+                }),
                 expected[i],
                 "constraint {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_constraint_term_task_subject_parse_and_serialize() {
+        for operand_flag in [USER, ROLE, TYPE] {
+            let data: Vec<u8> = [
+                ConstraintTerm::NAME_EXPR,
+                TASK_FLAG | operand_flag,
+                1, // EQ
+                // IdSet containing ID 1
+                64,
+                64,
+                1,
+                0,
+                1,
+                0,
+                // empty ConstraintSets (7 u32s)
+                64,
+                0,
+                0,
+                64,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+            let mut cursor = PolicyCursor::new(&data);
+            let term = ConstraintTerm::parse(&mut cursor).unwrap();
+            match (operand_flag, &term) {
+                (USER, ConstraintTerm::UserNameOp(expr)) => {
+                    assert_eq!(expr.subject(), ConstraintSubject::Task);
+                }
+                (ROLE, ConstraintTerm::RoleNameOp(expr)) => {
+                    assert_eq!(expr.subject(), ConstraintSubject::Task);
+                }
+                (TYPE, ConstraintTerm::TypeNameOp(expr)) => {
+                    assert_eq!(expr.subject(), ConstraintSubject::Task);
+                }
+                _ => panic!("unexpected term {term:?} for operand {operand_flag:#x}"),
+            }
+
+            let mut writer = Vec::new();
+            let mut policy_writer = PolicyWriter::new(PolicyVersion::V33, &mut writer);
+            term.serialize(&mut policy_writer).unwrap();
+            assert_eq!(writer, data);
+        }
+
+        // Combining TARGET_FLAG and TASK_FLAG is invalid.
+        let invalid: Vec<u8> = [ConstraintTerm::NAME_EXPR, TARGET_FLAG | TASK_FLAG | USER, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut cursor = PolicyCursor::new(&invalid);
+        assert_eq!(
+            ConstraintTerm::parse(&mut cursor),
+            Err(ParseError::InvalidConstraintOperandType { value: TARGET_FLAG | TASK_FLAG | USER })
+        );
+    }
+
+    #[test]
+    fn test_role_dominance_operators_parse_serialize_and_evaluate() {
+        // Configure an asymmetric role dominance hierarchy:
+        //   object_r (1) dominates {1, 2}
+        //   role 2 dominates {2}
+        //   role 3 dominates {3} (incomparable with both 1 and 2)
+        let role_id_1 = RoleId::for_test(1);
+        let role_id_2 = RoleId::for_test(2);
+        let role_id_3 = RoleId::for_test(3);
+
+        let mut roles_bytes = Vec::new();
+        let mut writer = PolicyWriter::new(PolicyVersion::V33, &mut roles_bytes);
+        3u32.serialize(&mut writer).unwrap(); // primary_names_count
+        3u32.serialize(&mut writer).unwrap(); // count
+        for (id, name, dom_ids) in [
+            (role_id_1, b"object_r".as_slice(), vec![role_id_1, role_id_2]),
+            (role_id_2, b"low_r".as_slice(), vec![role_id_2]),
+            (role_id_3, b"other_r".as_slice(), vec![role_id_3]),
+        ] {
+            (name.len() as u32).serialize(&mut writer).unwrap();
+            id.serialize(&mut writer).unwrap();
+            0u32.serialize(&mut writer).unwrap(); // bounds = None
+            writer.write_bytes(name);
+            crate::policy::RoleSet::from_ids(dom_ids).serialize(&mut writer).unwrap();
+            crate::policy::TypeSet::empty().serialize(&mut writer).unwrap();
+        }
+        let mut cursor = PolicyCursor::new(&roles_bytes);
+        let roles = IdAndNameIndexed::<SymbolArray<Role>>::parse(&mut cursor).unwrap();
+
+        let mls_range = crate::policy::MlsRange::new(
+            MlsLevel::new(
+                crate::policy::mls::SensitivityId::for_test(1),
+                crate::policy::mls::CategorySet::empty(),
+            ),
+            None,
+        );
+        let make_ctx = |role: RoleId| {
+            SecurityContext::new(UserId::for_test(1), role, TypeId::for_test(1), mls_range.clone())
+        };
+        let high = make_ctx(role_id_1);
+        let low = make_ctx(role_id_2);
+        let other = make_ctx(role_id_3);
+
+        for (op_wire, expected_op, high_low, low_high, high_high, high_other) in [
+            (1u32, DominanceOperator::Eq, false, false, true, false),
+            (2u32, DominanceOperator::Ne, true, true, false, true),
+            (3u32, DominanceOperator::Dom, true, false, true, false),
+            (4u32, DominanceOperator::DomBy, false, true, true, false),
+            (5u32, DominanceOperator::Incomp, false, false, false, true),
+        ] {
+            let data: Vec<u8> = [
+                0u32, // access_vector
+                1,    // nexpr = 1
+                ConstraintTerm::ATTR_EXPR,
+                ROLE,
+                op_wire,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+
+            let mut cursor = PolicyCursor::new(&data);
+            let constraint = Constraint::parse(&mut cursor).unwrap();
+            assert_eq!(
+                constraint.constraint_expr().terms.as_ref(),
+                &[ConstraintTerm::RoleAttributeOp(expected_op)]
+            );
+
+            let mut serialized = Vec::new();
+            let mut policy_writer = PolicyWriter::new(PolicyVersion::V33, &mut serialized);
+            constraint.serialize(&mut policy_writer).unwrap();
+            assert_eq!(serialized, data);
+
+            assert_eq!(
+                constraint.evaluate(&high, &low, /* task = */ None, &roles),
+                high_low,
+                "{expected_op:?}"
+            );
+            assert_eq!(
+                constraint.evaluate(&low, &high, /* task = */ None, &roles),
+                low_high,
+                "{expected_op:?}"
+            );
+            assert_eq!(
+                constraint.evaluate(&high, &high, /* task = */ None, &roles),
+                high_high,
+                "{expected_op:?}"
+            );
+            assert_eq!(
+                constraint.evaluate(&high, &other, /* task = */ None, &roles),
+                high_other,
+                "{expected_op:?}"
             );
         }
     }

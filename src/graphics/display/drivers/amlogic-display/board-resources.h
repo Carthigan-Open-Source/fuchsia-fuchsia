@@ -53,9 +53,9 @@ constexpr std::string_view kMmioNameDsiController = "dsi-controller";
 // HIU (Host Interface Unit) / HHI register service parent.
 constexpr std::string_view kRegistersNameDisplayHiu = "display-hiu";
 
-// RTI registers of the AO (Always-On) power domain.
+// RTI registers of the AO (Always-On) power domain register service parent.
 // Also known as AO_RTI / AOBUS_RTI.
-constexpr std::string_view kMmioNameAlwaysOnRti = "always-on-rti";
+constexpr std::string_view kRegistersNameDisplayAoRti = "display-ao-rti";
 
 // RESET registers of the EE (Everything Else) power domain.
 constexpr std::string_view kMmioNameEeReset = "ee-reset";

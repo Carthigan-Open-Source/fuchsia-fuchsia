@@ -689,17 +689,6 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
           auto& result, auto completer) mutable {
         TRACE_DURATION("gfx", "flatland::VkRenderer::ImportBufferCollection[end]");
         TRACE_FLOW_END("gfx", "flatland::VkRenderer::ImportBufferCollection", flow_id);
-        // The caller dropped the promise, so the collection is not registered. Each token is
-        // released before it is closed so that sysmem does not fail the client's shared collection.
-        if (completer.was_canceled()) {
-          if (result.ok() && result->has_tokens()) {
-            for (auto& dup_token : result->tokens()) {
-              (void)fidl::WireCall(dup_token)->Release();
-            }
-          }
-          (void)token->Release();
-          return;
-        }
         if (!result.ok() || !result->has_tokens()) {
           FX_LOGS(ERROR) << "ImportBufferCollection failed to duplicate token: "
                          << result.status_string();
@@ -899,11 +888,11 @@ void VkRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(image_id != allocation::kInvalidImageId);
 
-  render_target_map_.erase(image_id);
-  pending_render_targets_.erase(image_id);
-  // A readback image may be registered without a render target, e.g. when
-  // `ScreenCaptureBufferCollectionImporter` rolls back a failed fallback render target import.
-  readback_image_map_.erase(image_id);
+  if (render_target_map_.contains(image_id)) {
+    render_target_map_.erase(image_id);
+    readback_image_map_.erase(image_id);
+    pending_render_targets_.erase(image_id);
+  }
 }
 
 escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metadata,
