@@ -20,8 +20,9 @@ struct SuiteArgs {
     #[argh(option, default = "10")]
     duration_secs: u64,
 
-    /// evaluation track to run: "fairness", "correctness", "stress", "streaming", or "all"
-    /// ("all" excludes "streaming"; default: "all")
+    /// evaluation track to run: "fairness", "correctness", "stress", "streaming", "fsync",
+    /// "fsync_burst", "sync_cold_read", "sync_cold_read_heavy", "sync_cold_read_heavy_n4", or
+    /// "all" ("all" runs Tracks 1-3 only; default: "all")
     #[argh(option, default = "String::from(\"all\")")]
     track: String,
 
@@ -86,6 +87,26 @@ async fn run_orchestrated_suite(
         track.eq_ignore_ascii_case("all") || track.eq_ignore_ascii_case("correctness");
     let run_stress = track.eq_ignore_ascii_case("all") || track.eq_ignore_ascii_case("stress");
     let run_streaming = track.eq_ignore_ascii_case("streaming");
+    let run_fsync_burst =
+        track.eq_ignore_ascii_case("fsync") || track.eq_ignore_ascii_case("fsync_burst");
+    let run_sync_cold_read =
+        track.eq_ignore_ascii_case("fsync") || track.eq_ignore_ascii_case("sync_cold_read");
+    let run_sync_cold_read_heavy =
+        track.eq_ignore_ascii_case("fsync") || track.eq_ignore_ascii_case("sync_cold_read_heavy");
+    let run_sync_cold_read_heavy_n4 = track.eq_ignore_ascii_case("fsync")
+        || track.eq_ignore_ascii_case("sync_cold_read_heavy_n4");
+
+    if !(run_fairness
+        || run_correctness
+        || run_stress
+        || run_streaming
+        || run_fsync_burst
+        || run_sync_cold_read
+        || run_sync_cold_read_heavy
+        || run_sync_cold_read_heavy_n4)
+    {
+        anyhow::bail!("Unknown --track value: {:?}", track);
+    }
 
     let mut all_perf_results = Vec::new();
 
@@ -277,6 +298,101 @@ async fn run_orchestrated_suite(
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
     }
 
+    // Track 5: Fsync & Cold-Read Contention (opt-in; excluded from "all" to keep CI
+    // perf metric names and small-board storage requirements unchanged).
+    if run_fsync_burst
+        || run_sync_cold_read
+        || run_sync_cold_read_heavy
+        || run_sync_cold_read_heavy_n4
+    {
+        println!("=========================================================================");
+        println!("TRACK 5: Fsync & Cold-Read Contention");
+        println!("=========================================================================");
+
+        if run_fsync_burst {
+            println!("------------------------------------------------------------------------");
+            println!(
+                "Run 5.1: Fsync Burst - 2x Unthrottled 4 KiB Sync Writers + 10 MiB/s Random Reader"
+            );
+            println!("------------------------------------------------------------------------");
+            let subs = make_fsync_burst();
+            all_perf_results.extend(
+                run_workloads(
+                    "fsync_burst",
+                    subs,
+                    duration_secs,
+                    mem_stats.clone(),
+                    timeseries_csv,
+                )
+                .await?,
+            );
+            stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+        }
+
+        if run_sync_cold_read {
+            println!("------------------------------------------------------------------------");
+            println!(
+                "Run 5.2: Sync Cold Read - 2x 2 MiB/s Sync Writers + 2 MiB/s Cold Random Reader"
+            );
+            println!("------------------------------------------------------------------------");
+            let subs = make_sync_cold_read(1);
+            all_perf_results.extend(
+                run_workloads(
+                    "sync_cold_read",
+                    subs,
+                    duration_secs,
+                    mem_stats.clone(),
+                    timeseries_csv,
+                )
+                .await?,
+            );
+            stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+        }
+
+        if run_sync_cold_read_heavy {
+            println!("------------------------------------------------------------------------");
+            println!(
+                "Run 5.3: Sync Cold Read (Heavy) - Sync Cold Read + {} MiB/s Sequential Writer",
+                COLD_READ_HEAVY_SEQ_RATE_MIBS
+            );
+            println!("------------------------------------------------------------------------");
+            let subs = make_sync_cold_read_heavy(1);
+            all_perf_results.extend(
+                run_workloads(
+                    "sync_cold_read_heavy",
+                    subs,
+                    duration_secs,
+                    mem_stats.clone(),
+                    timeseries_csv,
+                )
+                .await?,
+            );
+            stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+        }
+
+        if run_sync_cold_read_heavy_n4 {
+            println!("------------------------------------------------------------------------");
+            println!(
+                "Run 5.4: Sync Cold Read (Heavy, fsync/4) - 2x 2 MiB/s Sync Writers (fsync/4) + \
+                 Cold Reader + {} MiB/s Sequential Writer",
+                COLD_READ_HEAVY_SEQ_RATE_MIBS
+            );
+            println!("------------------------------------------------------------------------");
+            let subs = make_sync_cold_read_heavy(COLD_READ_HEAVY_N4_FSYNC_INTERVAL);
+            all_perf_results.extend(
+                run_workloads(
+                    "sync_cold_read_heavy_n4",
+                    subs,
+                    duration_secs,
+                    mem_stats.clone(),
+                    timeseries_csv,
+                )
+                .await?,
+            );
+            stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+        }
+    }
+
     if let Some(out_path) = output_fuchsiaperf {
         let json_str = serde_json::to_string_pretty(&all_perf_results)?;
         std::fs::write(out_path, json_str)?;
@@ -308,6 +424,8 @@ fn db_worker(size: u64, rate: u64, read_pct: u32) -> WorkloadSpec {
             fsync_every_n_ops: 16,
             rate_mibs: rate,
             seed: 0,
+            prefill: false,
+            unique_stride_bytes: 0,
         }),
     )
 }
@@ -315,6 +433,19 @@ fn db_worker(size: u64, rate: u64, read_pct: u32) -> WorkloadSpec {
 const DOWNLOAD_OP_SIZE: u64 = 131_072;
 const PACED_WRITER_OP_SIZE: u64 = 4 * MB;
 const PACED_WRITER_RATE_MIBS: u64 = 16;
+
+const SYNC_WRITER_OP_SIZE: u64 = 4096;
+const SYNC_WRITER_FILE_SIZE: u64 = 64 * MB;
+const FSYNC_BURST_READER_RATE_MIBS: u64 = 10;
+const COLD_READ_WRITER_RATE_MIBS: u64 = 2;
+const COLD_READ_READER_RATE_MIBS: u64 = 2;
+const COLD_READ_FILE_SIZE: u64 = 1024 * MB;
+// Match Fxfs's 128 KiB read-ahead window so each chunk read faults from storage.
+const COLD_READ_UNIQUE_STRIDE_BYTES: u64 = 131_072;
+// 4 GiB exceeds a 10 s run at 300 MiB/s so run_sequential avoids mid-run wrap fsyncs.
+const COLD_READ_HEAVY_SEQ_FILE_SIZE: u64 = 4096 * MB;
+const COLD_READ_HEAVY_SEQ_RATE_MIBS: u64 = 300;
+const COLD_READ_HEAVY_N4_FSYNC_INTERVAL: u64 = 4;
 
 fn download_worker(size: u64, rate: u64) -> WorkloadSpec {
     WorkloadSpec::new(
@@ -391,6 +522,56 @@ fn app_launch_worker(size: u64) -> WorkloadSpec {
             fsync_every_n_ops: 0,
             rate_mibs: 0,
             seed: 0,
+            prefill: false,
+            unique_stride_bytes: 0,
+        }),
+    )
+}
+
+fn sync_writer(rate_mibs: u64, fsync_every_n_ops: u64, seed: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "SyncWriter",
+        WorkloadSubcommand::Random(RandomArgs {
+            op_size_bytes: SYNC_WRITER_OP_SIZE,
+            file_size_bytes: SYNC_WRITER_FILE_SIZE,
+            read_percentage: 0,
+            fsync_every_n_ops,
+            rate_mibs,
+            seed,
+            prefill: false,
+            unique_stride_bytes: 0,
+        }),
+    )
+}
+
+fn random_reader(rate_mibs: u64, seed: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "Reader",
+        WorkloadSubcommand::Random(RandomArgs {
+            op_size_bytes: SYNC_WRITER_OP_SIZE,
+            file_size_bytes: SYNC_WRITER_FILE_SIZE,
+            read_percentage: 100,
+            fsync_every_n_ops: 0,
+            rate_mibs,
+            seed,
+            prefill: false,
+            unique_stride_bytes: 0,
+        }),
+    )
+}
+
+fn cold_random_reader(rate_mibs: u64, seed: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "ColdReader",
+        WorkloadSubcommand::Random(RandomArgs {
+            op_size_bytes: SYNC_WRITER_OP_SIZE,
+            file_size_bytes: COLD_READ_FILE_SIZE,
+            read_percentage: 100,
+            fsync_every_n_ops: 0,
+            rate_mibs,
+            seed,
+            prefill: true,
+            unique_stride_bytes: COLD_READ_UNIQUE_STRIDE_BYTES,
         }),
     )
 }
@@ -497,4 +678,22 @@ fn make_streaming_paced() -> Result<Vec<WorkloadSpec>> {
     }
     let bulk_size = stream_size.saturating_sub(paced_size);
     Ok(vec![download_worker(bulk_size, 0), paced_writer(paced_size)])
+}
+
+fn make_fsync_burst() -> Vec<WorkloadSpec> {
+    vec![sync_writer(0, 1, 1), sync_writer(0, 1, 2), random_reader(FSYNC_BURST_READER_RATE_MIBS, 3)]
+}
+
+fn make_sync_cold_read(fsync_every_n_ops: u64) -> Vec<WorkloadSpec> {
+    vec![
+        sync_writer(COLD_READ_WRITER_RATE_MIBS, fsync_every_n_ops, 1),
+        sync_writer(COLD_READ_WRITER_RATE_MIBS, fsync_every_n_ops, 2),
+        cold_random_reader(COLD_READ_READER_RATE_MIBS, 3),
+    ]
+}
+
+fn make_sync_cold_read_heavy(fsync_every_n_ops: u64) -> Vec<WorkloadSpec> {
+    let mut specs = make_sync_cold_read(fsync_every_n_ops);
+    specs.push(download_worker(COLD_READ_HEAVY_SEQ_FILE_SIZE, COLD_READ_HEAVY_SEQ_RATE_MIBS));
+    specs
 }

@@ -70,8 +70,41 @@ pub fn parse_chained_workloads(
 pub fn validate_workloads(subcommands: &[WorkloadSubcommand]) -> Result<()> {
     for sub in subcommands {
         match sub {
-            WorkloadSubcommand::Random(RandomArgs { op_size_bytes, file_size_bytes, .. })
-            | WorkloadSubcommand::Sequential(SequentialArgs {
+            WorkloadSubcommand::Random(RandomArgs {
+                op_size_bytes,
+                file_size_bytes,
+                unique_stride_bytes,
+                ..
+            }) => {
+                let op_size = get_effective_op_size(*op_size_bytes);
+                if op_size > *file_size_bytes {
+                    anyhow::bail!(
+                        "Error: {} operation size ({} B) cannot exceed file size ({} B)!",
+                        sub.name(),
+                        op_size,
+                        file_size_bytes
+                    );
+                }
+                if *unique_stride_bytes > 0 {
+                    if *unique_stride_bytes < op_size {
+                        anyhow::bail!(
+                            "Error: random unique_stride_bytes ({} B) cannot be smaller than \
+                             op_size_bytes ({} B)!",
+                            unique_stride_bytes,
+                            op_size
+                        );
+                    }
+                    if *unique_stride_bytes > *file_size_bytes {
+                        anyhow::bail!(
+                            "Error: random unique_stride_bytes ({} B) cannot exceed file size \
+                             ({} B)!",
+                            unique_stride_bytes,
+                            file_size_bytes
+                        );
+                    }
+                }
+            }
+            WorkloadSubcommand::Sequential(SequentialArgs {
                 op_size_bytes,
                 file_size_bytes,
                 ..
@@ -161,5 +194,63 @@ mod tests {
 
         let args = vec!["io_stress".to_string(), "+".to_string()];
         assert!(parse_chained_workloads(&args).is_err());
+    }
+
+    #[test]
+    fn test_parse_random_cold_read_flags() {
+        let args = vec![
+            "io_stress".to_string(),
+            "random".to_string(),
+            "--op-size-bytes".to_string(),
+            "4096".to_string(),
+            "--file-size-bytes".to_string(),
+            "1048576".to_string(),
+            "--read-percentage".to_string(),
+            "100".to_string(),
+            "--rate-mibs".to_string(),
+            "2".to_string(),
+            "--seed".to_string(),
+            "3".to_string(),
+            "--prefill".to_string(),
+            "--unique-stride-bytes".to_string(),
+            "131072".to_string(),
+        ];
+        let (_, _, subcmds) = parse_chained_workloads(&args).unwrap();
+        assert_eq!(subcmds.len(), 1);
+        match &subcmds[0] {
+            WorkloadSubcommand::Random(a) => {
+                assert!(a.prefill);
+                assert_eq!(a.unique_stride_bytes, 131_072);
+                assert_eq!(a.read_percentage, 100);
+                assert_eq!(a.rate_mibs, 2);
+                assert_eq!(a.seed, 3);
+            }
+            _ => panic!("Expected Random subcommand"),
+        }
+        validate_workloads(&subcmds).unwrap();
+    }
+
+    #[test]
+    fn test_validate_unique_stride_bytes() {
+        let make_random = |op_size_bytes, file_size_bytes, unique_stride_bytes| {
+            vec![WorkloadSubcommand::Random(RandomArgs {
+                op_size_bytes,
+                file_size_bytes,
+                read_percentage: 100,
+                fsync_every_n_ops: 0,
+                rate_mibs: 2,
+                seed: 3,
+                prefill: false,
+                unique_stride_bytes,
+            })]
+        };
+
+        // Valid stride spanning multiple chunks.
+        assert!(validate_workloads(&make_random(4096, 1_048_576, 131_072)).is_ok());
+        // Stride smaller than explicit or default (4 KiB) effective op size must be rejected.
+        assert!(validate_workloads(&make_random(8192, 1_048_576, 4096)).is_err());
+        assert!(validate_workloads(&make_random(0, 1_048_576, 2048)).is_err());
+        // Stride larger than backing file size must be rejected.
+        assert!(validate_workloads(&make_random(4096, 65_536, 131_072)).is_err());
     }
 }
