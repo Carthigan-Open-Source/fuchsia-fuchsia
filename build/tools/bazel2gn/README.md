@@ -1027,6 +1027,21 @@ multiple `outs`), since `bazel2gn` can't tell which file to use as
 * `generate_descriptor_set` and `import_protobuf_full` are forwarded
   unchanged.
 
+#### Sanitizer extra options
+
+`sanitizer_extra_options()` (from
+`//build/config/sanitizers:sanitizer_extra_options.bzl`) maps to GN
+`sanitizer_extra_options()` (from
+`//build/config/sanitizers/sanitizer_default_options.gni`), converting
+`variant_tags` to GN `tags` and passing `args`, `sanitizer`, `deps`, `testonly`,
+and `visibility` through.
+
+In Bazel, omitting `variant_tags` (or setting `variant_tags = []`) compiles and
+links the options unconditionally, while GN `sanitizer_extra_options()` requires
+non-empty `tags` to gate the target on active toolchain variants. Conversion fails
+when `variant_tags` is omitted, empty, or not a list literal, or when `features`
+is set; use `# @bazel2gn:skip` and write the GN copy by hand instead.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while

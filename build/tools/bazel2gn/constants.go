@@ -220,6 +220,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	"resource":                            "resource",
 	"resource_group":                      "resource_group",
 	"resource_tree":                       "resource_tree",
+	sanitizerExtraOptionsRule:             "sanitizer_extra_options",
 	"stamp_group":                         "group",
 
 	// `exports_files()` is a concept specific to Bazel, so there is no need to convert it.
@@ -453,6 +454,10 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 		"aidl_rust_glue":          true,
 		"persistable_bundle_aidl": true,
 		"runtime_deps":            true,
+	},
+	// GN `sanitizer_extra_options()` has no equivalent for Bazel's `features`.
+	sanitizerExtraOptionsRule: {
+		"features": true,
 	},
 }
 
@@ -916,6 +921,9 @@ var attrMapsByRules = map[string]map[string]string{
 	},
 	"power_config": {
 		"src": "value_file",
+	},
+	sanitizerExtraOptionsRule: {
+		"variant_tags": "tags",
 	},
 }
 

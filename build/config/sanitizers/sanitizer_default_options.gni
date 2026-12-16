@@ -307,21 +307,28 @@ template("sanitizer_default_options") {
 #     - Type: list(string)
 #
 #
+#   * deps
+#     - Optional: Additional dependencies (e.g., other
+#       `sanitizer_extra_options()` targets).
+#     - Type: list(label)
+#
 #   * sanitizer
 #     - Required: Name of the sanitizer to affect or "scudo".
 #     - Type: string (one of the `sanitizer_names` list or "scudo").
 #
 #   * tags
-#     - Required: The target defined is a no-op target in toolchains where
-#       $tags are not found in ${toolchain_variant.tags}.  This makes it
-#       convenient to depend on this unconditionally.
+#     - Required: Non-empty list of variant tags. The target defined is a
+#       no-op target in toolchains where $tags are not found in
+#       ${toolchain_variant.tags}.  This makes it convenient to depend on
+#       this unconditionally.
 #     - Type: list(string)
 #
 template("sanitizer_extra_options") {
   assert(defined(invoker.args),
          "sanitizer_extra_options() requires `args` (a list of strings)")
-  assert(defined(invoker.tags),
-         "sanitizer_extra_options() requires `tags` (a list of strings)")
+  assert(
+      defined(invoker.tags) && invoker.tags != [],
+      "sanitizer_extra_options() requires non-empty `tags` (a list of strings)")
   assert(
       defined(invoker.sanitizer),
       "sanitizer_extra_options requires `sanitizer` (one of ${sanitizer_names})")
@@ -329,6 +336,7 @@ template("sanitizer_extra_options") {
     source_set(target_name) {
       forward_variables_from(invoker,
                              [
+                               "deps",
                                "visibility",
                                "testonly",
                              ])
@@ -343,6 +351,7 @@ template("sanitizer_extra_options") {
       forward_variables_from(invoker,
                              [
                                "args",
+                               "deps",
                                "sanitizer",
                                "visibility",
                                "testonly",

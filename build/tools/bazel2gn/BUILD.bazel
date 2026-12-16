@@ -93,6 +93,7 @@ host_go_test(
         "rust_check_cfg_test.go",
         "rust_test_crate_test.go",
         "rustenv_test.go",
+        "sanitizer_extra_options_test.go",
         "select_test.go",
         "sentinel_test.go",
         "tags_test.go",
