@@ -12,7 +12,7 @@ stamp_group(
     stamp = "tests.stamp",
     visibility = [
         "//:__pkg__",
-        "//src/connectivity/nfc:__pkg__",
+        "//src/connectivity:__pkg__",
     ],
     deps = ["//sdk/fidl/fuchsia.hardware.nfc:fuchsia.hardware.nfc_cpp"],
 )

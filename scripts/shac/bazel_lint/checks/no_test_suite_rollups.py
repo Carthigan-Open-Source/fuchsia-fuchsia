@@ -2,11 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Checks that BUILD.bazel files don't define rollup `test_suite()` targets.
+"""Checks that BUILD.bazel files don't define rollup test targets.
 
 `tests.json` finds Bazel tests through `bazel_test_suite()` patterns in GN and
 rejects `test_suite()` labels, so a `test_suite()` that rolls up a package's or
 area's tests does nothing. Stale migration changes keep adding them anyway.
+
+The same goes for `stamp_group()`, `alias()`, and `filegroup()` targets named
+like test rollups that only wrap tests or other rollups. In `bazel2gn`
+packages, these usually exist only so that an unmigrated parent `BUILD.gn`
+can keep depending on `<pkg>:tests`.
 """
 
 import ast
@@ -29,7 +34,66 @@ _ERROR_MSG = (
     "make sure that a `bazel_test_suite()` pattern covers this package."
 )
 
+_STAND_IN_ERROR_MSG = (
+    "Don't define rollup test targets. `tests.json` finds Bazel tests "
+    "through `bazel_test_suite()` patterns in GN (such as "
+    '`"//src/foo/..."`), so a target that\'s empty or only wraps tests or '
+    "other rollups does nothing. Delete it, remove any GN dependencies on it "
+    '(such as from a parent `group("tests")`), and make sure that a '
+    "`bazel_test_suite()` pattern covers this package."
+)
+
 _RULE_TESTS_PACKAGE_VISIBILITY = "//build/bazel/rules/tests:__pkg__"
+
+# Rules that can stand in for a `test_suite()`, mapped to the attributes that
+# hold the wrapped labels.
+_STAND_IN_RULE_ATTRS = {
+    "alias": ("actual",),
+    "filegroup": ("srcs", "data"),
+    "stamp_group": ("deps",),
+}
+
+
+def _looks_like_test_rollup_name(name: str) -> bool:
+    return name == "tests" or name.endswith(("_tests", "-tests"))
+
+
+def _label_target_name(label: str) -> str:
+    if ":" in label:
+        return label.rsplit(":", 1)[1]
+    return label.rsplit("/", 1)[-1]
+
+
+def _is_test_or_rollup_label(label: str) -> bool:
+    name = _label_target_name(label)
+    return name.endswith(("_test", "-test")) or _looks_like_test_rollup_name(
+        name
+    )
+
+
+def _wraps_only_tests(call: CallInfo, attr: str) -> bool:
+    """Returns True if `attr` is missing, empty, or only lists test labels.
+
+    Non-literal values (variables, comprehensions, `select()`s, etc.) and calls
+    that forward `**kwargs` return False, since the check can't tell what they
+    contain.
+    """
+    if call.forwards_kwargs:
+        return False
+    kw = call.keywords.get(attr)
+    if kw is None:
+        return True
+    value = kw.value
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return _is_test_or_rollup_label(value.value)
+    if not isinstance(value, ast.List):
+        return False
+    return all(
+        isinstance(elt, ast.Constant)
+        and isinstance(elt.value, str)
+        and _is_test_or_rollup_label(elt.value)
+        for elt in value.elts
+    )
 
 
 def _is_visible_only_to(call: CallInfo, label: str) -> bool:
@@ -65,7 +129,7 @@ def _has_manual_tag(call: CallInfo) -> bool:
 
 @register_check
 class NoTestSuiteRollupsCheck(BazelCheck):
-    """Disallows non-manual `test_suite()` targets in BUILD.bazel files."""
+    """Disallows non-manual `test_suite()`s and stand-ins in BUILD.bazel files."""
 
     name = "bazel_no_test_suite_rollups"
     # Macros in .bzl files may use `test_suite()` to give a single test a
@@ -84,14 +148,33 @@ class NoTestSuiteRollupsCheck(BazelCheck):
     supports_targets_allowlist = True
 
     def check_call(self, fc: FileContext, call: CallInfo) -> None:
-        if call.func_name != "test_suite":
+        if call.func_name == "test_suite":
+            message = _ERROR_MSG
+        elif call.func_name in _STAND_IN_RULE_ATTRS:
+            if not self._is_stand_in_rollup(call):
+                return
+            message = _STAND_IN_ERROR_MSG
+        else:
             return
-        # Build-only test suites outside //build/bazel that only
+        # Build-only test targets outside //build/bazel that only
         # //build/bazel/rules/tests can see are built there rather than run
         # from tests.json.
         if _is_visible_only_to(call, _RULE_TESTS_PACKAGE_VISIBILITY):
             return
-        # Manual suites group tests for running by hand with `fx bazel test`.
+        # Manual suites group tests for running by hand with `fx bazel test`,
+        # and a manual tag on a stand-in at least signals the same intent.
         if _has_manual_tag(call):
             return
-        fc.report(_ERROR_MSG, call.node, level="error", url=_REFERENCE_URL)
+        fc.report(message, call.node, level="error", url=_REFERENCE_URL)
+
+    def _is_stand_in_rollup(self, call: CallInfo) -> bool:
+        if call.target_name is None or not _looks_like_test_rollup_name(
+            call.target_name
+        ):
+            return False
+        # A target that depends on anything other than tests, like a library
+        # that's only built to check that it compiles, isn't a pure rollup.
+        return all(
+            _wraps_only_tests(call, attr)
+            for attr in _STAND_IN_RULE_ATTRS[call.func_name]
+        )

@@ -13,11 +13,6 @@ alias(
 )
 
 alias(
-    name = "tests",
-    actual = "//src/devices/spmi/lib/hwreg-spmi/cpp:spmi-hwreg-cpp-test",
-)
-
-alias(
     name = "spmi-hwreg-test",
     actual = "//src/devices/spmi/lib/hwreg-spmi/cpp:spmi-hwreg-cpp-test",
 )

@@ -581,7 +581,8 @@ _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
-# Reports an error when a BUILD.bazel file defines a rollup `test_suite()`.
+# Reports an error when a BUILD.bazel file defines a rollup `test_suite()` or
+# a `stamp_group()`, `alias()`, or `filegroup()` that stands in for one.
 _bazel_no_test_suite_rollups = _make_bazel_lint_check(
     "bazel_no_test_suite_rollups",
     applies_to_globs = _BUILD_FILES,

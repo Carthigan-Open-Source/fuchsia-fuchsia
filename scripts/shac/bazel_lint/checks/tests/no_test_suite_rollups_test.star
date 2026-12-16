@@ -18,6 +18,16 @@ _ERROR_MSG = (
     "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#no-rollup-test-suites."
 )
 
+_STAND_IN_ERROR_MSG = (
+    "Don't define rollup test targets. `tests.json` finds Bazel tests " +
+    "through `bazel_test_suite()` patterns in GN (such as " +
+    "`\"//src/foo/...\"`), so a target that's empty or only wraps tests or " +
+    "other rollups does nothing. Delete it, remove any GN dependencies on " +
+    "it (such as from a parent `group(\"tests\")`), and make sure that a " +
+    "`bazel_test_suite()` pattern covers this package. " +
+    "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#no-rollup-test-suites."
+)
+
 _VIOLATION = 'test_suite(name = "tests", tests = [":foo_test"])\n'
 
 def _run_no_test_suite_rollups_test(files):
@@ -135,6 +145,148 @@ test_suite(
             end_col = 2,
         ),
     ))
+
+def test_disallowed_stand_in_rollups():
+    res = _run_no_test_suite_rollups_test({
+        "src/foo/BUILD.bazel": """
+stamp_group(
+    name = "tests",
+    testonly = True,
+    stamp = "tests.stamp",
+    deps = [],
+)
+stamp_group(
+    name = "host_tests",
+    stamp = "host_tests.stamp",
+)
+alias(
+    name = "foo-tests",
+    actual = "//src/foo/cpp:foo-cpp-test",
+)
+filegroup(
+    name = "tests",
+    srcs = [
+        ":foo_test",
+        "//src/foo/bar:tests",
+        "//src/foo/baz/tests",
+    ],
+)
+""",
+        "src/baz/tests/BUILD.bazel": """
+stamp_group(
+    name = "other_tests",
+    deps = ["//src/baz/tests"],
+)
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _STAND_IN_ERROR_MSG,
+            filepath = "src/baz/tests/BUILD.bazel",
+            line = 2,
+            end_line = 5,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _STAND_IN_ERROR_MSG,
+            filepath = "src/foo/BUILD.bazel",
+            line = 2,
+            end_line = 7,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _STAND_IN_ERROR_MSG,
+            filepath = "src/foo/BUILD.bazel",
+            line = 8,
+            end_line = 11,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _STAND_IN_ERROR_MSG,
+            filepath = "src/foo/BUILD.bazel",
+            line = 12,
+            end_line = 15,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _STAND_IN_ERROR_MSG,
+            filepath = "src/foo/BUILD.bazel",
+            line = 16,
+            end_line = 23,
+            col = 1,
+            end_col = 2,
+        ),
+    ))
+
+def test_allowed_stand_ins():
+    res = _run_no_test_suite_rollups_test({
+        "src/foo/BUILD.bazel": """
+# Builds a non-test target, so it's not a pure rollup.
+stamp_group(
+    name = "tests",
+    deps = ["//sdk/fidl/fuchsia.foo:fuchsia.foo_cpp"],
+)
+stamp_group(
+    name = "unit_tests",
+    deps = [
+        ":foo_test",
+        ":foo_lib",
+    ],
+)
+filegroup(
+    name = "data_tests",
+    srcs = [":foo_test"],
+    data = [":foo_lib"],
+)
+# The check can't tell what non-literal values contain.
+stamp_group(
+    name = "extra_tests",
+    deps = [":foo_test", EXTRA_DEP],
+)
+stamp_group(
+    name = "kwargs_tests",
+    **COMMON_KWARGS
+)
+filegroup(
+    name = "more_tests",
+    srcs = [":" + t for t in TESTS],
+)
+alias(
+    name = "other_tests",
+    actual = select({"//conditions:default": ":foo_test"}),
+)
+# Not named like a test rollup.
+stamp_group(
+    name = "drivers",
+    deps = [],
+)
+alias(
+    name = "foo-test",
+    actual = "//src/foo/cpp:foo-cpp-test",
+)
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [":foo_test"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+stamp_group(
+    name = "stress_tests",
+    deps = [":foo_stress_test"],
+    tags = ["manual"],
+)
+""",
+    })
+    asserts.eq(res.findings, ())
 
 def test_allowed_build_only_test_suites():
     res = _run_no_test_suite_rollups_test({
