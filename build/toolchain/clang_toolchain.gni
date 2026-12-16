@@ -716,8 +716,12 @@ template("clang_toolchain") {
       forward_variables_from(_rust_concurrent_jobs, "*")
       forward_variables_from(rust_toolchain_vars.tool_vars, "*")
 
-      rmeta = "{{output_dir}}/lib{{target_output_name}}.rmeta"
-      rlib = "{{output_dir}}/lib{{target_output_name}}{{output_extension}}"
+      # The "lib" prefix comes from `output_prefix` below, as with
+      # `zircon_toolchain`.  The rust_library() template in BUILDCONFIG.gn
+      # compensates for GN eliding that prefix from names that already
+      # start with it.
+      rmeta = "{{output_dir}}/{{target_output_name}}.rmeta"
+      rlib = "{{output_dir}}/{{target_output_name}}{{output_extension}}"
       depfile = "$rlib.d"
 
       restat = restat_rust
@@ -754,6 +758,7 @@ template("clang_toolchain") {
 
       default_output_dir = "{{target_out_dir}}"
       default_output_extension = ".rlib"
+      output_prefix = "lib"
     }
 
     tool("rust_staticlib") {
