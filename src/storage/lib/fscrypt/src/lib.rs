@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 pub mod direntry;
+pub mod hctr2;
 pub mod hkdf;
 pub mod proxy_filename;
 
@@ -18,6 +19,24 @@ const SUPPORTED_POLICY_FLAGS: u8 = POLICY_FLAGS_PAD_16 | POLICY_FLAGS_INO_LBLK_3
 
 pub const ENCRYPTION_MODE_AES_256_XTS: u8 = 1;
 pub const ENCRYPTION_MODE_AES_256_CTS: u8 = 4;
+pub const ENCRYPTION_MODE_AES_256_HCTR2: u8 = 10;
+
+/// Supported fscrypt filename encryption modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilenamesMode {
+    Aes256Cts,
+    Aes256Hctr2,
+}
+
+impl FilenamesMode {
+    /// Returns the Linux fscrypt mode constant for this filenames encryption mode.
+    pub const fn mode_byte(self) -> u8 {
+        match self {
+            Self::Aes256Cts => ENCRYPTION_MODE_AES_256_CTS,
+            Self::Aes256Hctr2 => ENCRYPTION_MODE_AES_256_HCTR2,
+        }
+    }
+}
 
 // TODO(https://fxbug.dev/375700939): Support different padding sizes based on
 // SET_ENCRYPTION_POLICY flags.
@@ -98,28 +117,37 @@ pub fn to_directory_keys(main_key: &[u8], uuid: &[u8], nonce: &[u8]) -> Director
 }
 
 pub struct DirectoryKeysLblk64 {
-    cts_key: [u8; 32],
+    filename_key: [u8; 32],
     dir_hash_key: [u8; 16],
 }
 
 impl DirectoryKeysLblk64 {
-    /// Returns the keys in concatenated form (32-byte `cts_key` + 16-byte `dir_hash_key`).
+    /// Returns the keys in concatenated form (32-byte filename key + 16-byte `dir_hash_key`).
     pub fn to_unwrapped_key(&self) -> Vec<u8> {
         let mut keys = Vec::with_capacity(48);
-        keys.extend_from_slice(&self.cts_key);
+        keys.extend_from_slice(&self.filename_key);
         keys.extend_from_slice(&self.dir_hash_key);
         keys
     }
 }
 
 /// Returns fscrypt directory keys for the `IV_INO_LBLK_64` algorithm
-/// (`HKDF_CONTEXT_IV_INO_LBLK_64_KEY = 4`).
-pub fn to_directory_keys_lblk64(main_key: &[u8], uuid: &[u8], nonce: &[u8]) -> DirectoryKeysLblk64 {
+/// (`HKDF_CONTEXT_IV_INO_LBLK_64_KEY = 4`).  The filename key is bound to `filenames_mode`.
+pub fn to_directory_keys_lblk64(
+    main_key: &[u8],
+    uuid: &[u8],
+    nonce: &[u8],
+    filenames_mode: FilenamesMode,
+) -> DirectoryKeysLblk64 {
     let mut hkdf_info = [0; 17];
-    hkdf_info[0] = ENCRYPTION_MODE_AES_256_CTS;
+    hkdf_info[0] = filenames_mode.mode_byte();
     hkdf_info[1..17].copy_from_slice(uuid);
     DirectoryKeysLblk64 {
-        cts_key: hkdf::fscrypt_hkdf(main_key, &hkdf_info, hkdf::HKDF_CONTEXT_IV_INO_LBLK_64_KEY),
+        filename_key: hkdf::fscrypt_hkdf(
+            main_key,
+            &hkdf_info,
+            hkdf::HKDF_CONTEXT_IV_INO_LBLK_64_KEY,
+        ),
         dir_hash_key: hkdf::fscrypt_hkdf(main_key, nonce, hkdf::HKDF_CONTEXT_DIRHASH_KEY),
     }
 }
@@ -129,6 +157,49 @@ pub fn to_xts_key(main_key: &[u8], uuid: [u8; 16]) -> [u8; 64] {
     hdkf_info[0] = ENCRYPTION_MODE_AES_256_XTS;
     hdkf_info[1..17].copy_from_slice(&uuid);
     hkdf::fscrypt_hkdf(&main_key, &hdkf_info, hkdf::HKDF_CONTEXT_IV_INO_LBLK_32_KEY)
+}
+
+/// Returns the length of an HCTR2-encrypted filename or symlink target: plaintext of `len` bytes
+/// is zero-padded to at least one AES block ([`hctr2::BLOCK_SIZE`]) and to a multiple of
+/// `padding`, capped at `max_len`.
+fn hctr2_encrypted_len(len: usize, padding: usize, max_len: usize) -> usize {
+    len.max(hctr2::BLOCK_SIZE).next_multiple_of(padding).min(max_len)
+}
+
+/// Encrypts a filename or symlink target in place using AES-256-HCTR2.
+///
+/// `padding` must be one of the Linux fscrypt padding sizes (`4`, `8`, `16`, or `32`).  Empty
+/// inputs are zero-padded to [`hctr2::BLOCK_SIZE`] bytes and round-trip back to empty on
+/// [`decrypt_filename_hctr2`].
+pub fn encrypt_filename_hctr2(
+    hctr2: &hctr2::Hctr2,
+    tweak: &[u8; hctr2::TWEAK_SIZE],
+    buffer: &mut Vec<u8>,
+    padding: usize,
+    max_len: usize,
+) -> Result<(), Error> {
+    ensure!(matches!(padding, 4 | 8 | 16 | 32), "Unsupported filename padding {padding}");
+    ensure!(buffer.len() <= max_len, "Filename too long");
+    buffer.resize(hctr2_encrypted_len(buffer.len(), padding, max_len), 0);
+    hctr2.encrypt(tweak, buffer)
+}
+
+/// Decrypts a filename or symlink target in place using AES-256-HCTR2 and strips trailing
+/// zero-padding bytes.
+///
+/// Returns an error if `buffer.len() > max_len` or `buffer.len() < hctr2::BLOCK_SIZE`.
+pub fn decrypt_filename_hctr2(
+    hctr2: &hctr2::Hctr2,
+    tweak: &[u8; hctr2::TWEAK_SIZE],
+    buffer: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<(), Error> {
+    ensure!(buffer.len() <= max_len, "Filename too long");
+    hctr2.decrypt(tweak, buffer)?;
+    while let Some(0) = buffer.last() {
+        buffer.pop();
+    }
+    Ok(())
 }
 
 /// Encrypts a filename or symlink target in place using AES-256-CTS.
@@ -217,6 +288,133 @@ mod tests {
         let key_digest = "dc34d175ba21b27e2e92829b0dc12666ce8bfbcbae387014c6bb0d8b7678dafa6466bd7565b1a5999cd3f8a39a470528fa6816768e6985f0b10804af7d657810";
         let key: [u8; 64] = hex::decode(&key_digest).unwrap().try_into().unwrap();
         assert_eq!(hex::encode(main_key_to_identifier(&key)), "fc7f69a149f89a7529374cf9e96a6d13");
+    }
+
+    #[test]
+    fn test_to_directory_keys_lblk64_mode_binding() {
+        // Golden HKDF-SHA512 vectors generated with OpenSSL 3.6.5 using:
+        //   info = "fscrypt\0" || HKDF_CONTEXT_IV_INO_LBLK_64_KEY (04) || mode || UUID
+        let main_key = hex::decode(concat!(
+            "9cdfd86c8d7023a0c11653501d81a21ee318eee2318ac17d2a44350758a2d47b",
+            "f15ff524cb07478ef5dec4df7b63cef46bd466c0909e243f23454780a7616a93",
+        ))
+        .unwrap();
+        let uuid = hex::decode("8409849be0894765acc1d6d0cc2f2c97").unwrap();
+        let nonce = hex::decode("2a585d1cfdfd427d94b00f9329f4fbf9").unwrap();
+
+        let cts = to_directory_keys_lblk64(&main_key, &uuid, &nonce, FilenamesMode::Aes256Cts)
+            .to_unwrapped_key();
+        let hctr2 = to_directory_keys_lblk64(&main_key, &uuid, &nonce, FilenamesMode::Aes256Hctr2)
+            .to_unwrapped_key();
+
+        assert_eq!(
+            hex::encode(&cts[..32]),
+            "9f5d59cdaac1960b57edcbd102ab97f58bf921975a0280a20bc41f649152d196"
+        );
+        assert_eq!(
+            hex::encode(&hctr2[..32]),
+            "d8516f7577ecbe697896d4c9106079d34722520a6cc871bdecd95d55a5ebb363"
+        );
+        // Dirhash key depends only on (main_key, nonce) and is shared across modes.
+        assert_eq!(&cts[32..48], &hctr2[32..48]);
+    }
+
+    #[test]
+    fn test_filename_hctr2_roundtrip() {
+        let hctr2 = hctr2::Hctr2::new(&[0x42; 32]);
+        let mut tweak = [0u8; hctr2::TWEAK_SIZE];
+        tweak[4] = 7;
+        let mut other_tweak = [0u8; hctr2::TWEAK_SIZE];
+        other_tweak[4] = 8;
+
+        for padding in [4, 8, 16, 32] {
+            for (len, max_len) in [
+                (0, MAX_FILENAME_LEN),
+                (1, MAX_FILENAME_LEN),
+                (15, MAX_FILENAME_LEN),
+                (16, MAX_FILENAME_LEN),
+                (17, MAX_FILENAME_LEN),
+                (33, MAX_FILENAME_LEN),
+                (MAX_FILENAME_LEN, MAX_FILENAME_LEN),
+                (MAX_SYMLINK_LEN - 1, MAX_SYMLINK_LEN),
+                (MAX_SYMLINK_LEN, MAX_SYMLINK_LEN),
+            ] {
+                let expected: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+                let mut buffer = expected.clone();
+                encrypt_filename_hctr2(&hctr2, &tweak, &mut buffer, padding, max_len).unwrap();
+                assert_eq!(buffer.len(), hctr2_encrypted_len(len, padding, max_len));
+                if len > 0 {
+                    assert_ne!(buffer[..len], expected[..]);
+                }
+
+                let mut other_buf = expected.clone();
+                encrypt_filename_hctr2(&hctr2, &other_tweak, &mut other_buf, padding, max_len)
+                    .unwrap();
+                assert_ne!(other_buf, buffer, "tweak must affect ciphertext");
+
+                decrypt_filename_hctr2(&hctr2, &tweak, &mut buffer, max_len).unwrap();
+                assert_eq!(buffer, expected, "padding {padding} len {len} max_len {max_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_filename_hctr2_bad_inputs() {
+        let hctr2 = hctr2::Hctr2::new(&[0x42; 32]);
+        let tweak = [0u8; hctr2::TWEAK_SIZE];
+
+        let mut too_long = vec![b'a'; MAX_FILENAME_LEN + 1];
+        assert!(
+            encrypt_filename_hctr2(
+                &hctr2,
+                &tweak,
+                &mut too_long,
+                FSCRYPT_PADDING,
+                MAX_FILENAME_LEN
+            )
+            .is_err()
+        );
+        for bad_padding in [0, 1, 7, 64] {
+            let mut buf = b"abc".to_vec();
+            assert!(
+                encrypt_filename_hctr2(&hctr2, &tweak, &mut buf, bad_padding, MAX_FILENAME_LEN)
+                    .is_err(),
+                "padding {bad_padding} should be rejected"
+            );
+        }
+        for (len, max_len) in [
+            (0, MAX_FILENAME_LEN),
+            (1, MAX_FILENAME_LEN),
+            (hctr2::BLOCK_SIZE - 1, MAX_FILENAME_LEN),
+            (MAX_FILENAME_LEN + 1, MAX_FILENAME_LEN),
+            (MAX_SYMLINK_LEN + 1, MAX_SYMLINK_LEN),
+        ] {
+            let mut buf = vec![0xab; len];
+            assert!(
+                decrypt_filename_hctr2(&hctr2, &tweak, &mut buf, max_len).is_err(),
+                "decrypt len {len} max_len {max_len} should fail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_context_rejects_unsupported_modes_and_flags() {
+        let mut raw = [0u8; 40];
+        raw[0] = 2;
+        raw[1] = ENCRYPTION_MODE_AES_256_XTS;
+        raw[2] = ENCRYPTION_MODE_AES_256_CTS;
+        raw[3] = POLICY_FLAGS_PAD_16;
+        assert!(Context::try_from_bytes(&raw).unwrap().is_some());
+
+        // Consumers like f2fs_reader rely on Context::try_from_bytes rejecting modes/flags
+        // they do not implement yet.
+        let mut hctr2_ctx = raw;
+        hctr2_ctx[2] = ENCRYPTION_MODE_AES_256_HCTR2;
+        assert!(Context::try_from_bytes(&hctr2_ctx).is_err());
+
+        let mut lblk64_ctx = raw;
+        lblk64_ctx[3] = 0x08 | POLICY_FLAGS_PAD_16; // IV_INO_LBLK_64
+        assert!(Context::try_from_bytes(&lblk64_ctx).is_err());
     }
 
     #[test]

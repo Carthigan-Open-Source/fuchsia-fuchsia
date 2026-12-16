@@ -328,6 +328,7 @@ mod tests {
                 fscrypt_test_data::KEY,
                 fscrypt_test_data::UUID,
                 fscrypt_test_data::DIR_NONCE,
+                fscrypt::FilenamesMode::Aes256Cts,
             )
             .to_unwrapped_key(),
         );

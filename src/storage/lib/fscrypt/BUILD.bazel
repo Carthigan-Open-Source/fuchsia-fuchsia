@@ -2,20 +2,28 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_debug")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Default optimizations are for size, but filename encryption runs on directory
+# lookup and readdir hot paths.
+# TODO(https://fxbug.dev/566966051): Switch to disable_build_flags once Rust
+# targets support it.
+# @bazel2gn:raw_attribute:if (!is_debug) { configs -= [ "//build/config:default_optimize" ] }
 rustc_library(
     name = "fscrypt",
     srcs = [
         "src/direntry.rs",
+        "src/hctr2.rs",
         "src/hkdf.rs",
         "src/lib.rs",
         "src/proxy_filename.rs",
     ],
+    build_flags = [] if is_debug else ["//build/config:optimize_speed"],
     edition = "2024",
     visibility = [
         "//src/storage/crypt/fxfs/common:__pkg__",
@@ -32,6 +40,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:base64",
         "//third_party/rust_crates/vendor:cbc",
         "//third_party/rust_crates/vendor:hmac",
+        "//third_party/rust_crates/vendor:polyval",
         "//third_party/rust_crates/vendor:sha2",
         "//third_party/rust_crates/vendor:siphasher",
         "//third_party/rust_crates/vendor:zerocopy",
