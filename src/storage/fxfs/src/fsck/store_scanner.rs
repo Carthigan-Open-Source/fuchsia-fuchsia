@@ -628,6 +628,14 @@ impl<'a> ScannedStore<'a> {
                                 }
                             }
                         }
+                    } else if matches!(
+                        self.objects.get(&key.object_id),
+                        Some(ScannedObject::Tombstone)
+                    ) {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
+                            self.store_id,
+                            key.object_id,
+                        ))?;
                     } else {
                         self.fsck
                             .warning(FsckWarning::OrphanedKeys(self.store_id, key.object_id))?;
@@ -894,38 +902,31 @@ impl<'a> ScannedStore<'a> {
             }
             ObjectKeyData::ExtendedAttribute { .. } => match value {
                 ObjectValue::None => {}
-                ObjectValue::ExtendedAttribute(ExtendedAttributeValue::Inline(_)) => {
-                    if self.objects.get(&key.object_id).is_none() {
+                ObjectValue::ExtendedAttribute(xattr) => match self.objects.get_mut(&key.object_id)
+                {
+                    Some(
+                        ScannedObject::File(ScannedFile { attributes, .. })
+                        | ScannedObject::Directory(ScannedDir { attributes, .. })
+                        | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
+                    ) => {
+                        if let ExtendedAttributeValue::AttributeId(id) = xattr {
+                            attributes.extended_attributes.push(*id);
+                        }
+                    }
+                    Some(ScannedObject::Graveyard) => { /* NOP */ }
+                    Some(ScannedObject::Tombstone) => {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
+                            self.store_id,
+                            key.object_id,
+                        ))?;
+                    }
+                    None => {
                         self.fsck.warning(FsckWarning::OrphanedExtendedAttributeRecord(
                             self.store_id,
                             key.object_id,
                         ))?;
                     }
-                }
-                ObjectValue::ExtendedAttribute(ExtendedAttributeValue::AttributeId(id)) => {
-                    match self.objects.get_mut(&key.object_id) {
-                        Some(
-                            ScannedObject::File(ScannedFile { attributes, .. })
-                            | ScannedObject::Directory(ScannedDir { attributes, .. })
-                            | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
-                        ) => {
-                            attributes.extended_attributes.push(*id);
-                        }
-                        Some(ScannedObject::Graveyard) => { /* NOP */ }
-                        Some(ScannedObject::Tombstone) => {
-                            self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                self.store_id,
-                                key.object_id,
-                            ))?;
-                        }
-                        None => {
-                            self.fsck.warning(FsckWarning::OrphanedExtendedAttributeRecord(
-                                self.store_id,
-                                key.object_id,
-                            ))?;
-                        }
-                    }
-                }
+                },
                 _ => {
                     self.fsck.error(FsckError::MalformedObjectRecord(
                         self.store_id,

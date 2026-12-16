@@ -1890,8 +1890,33 @@ async fn test_orphaned_attribute() {
     );
 }
 
+#[test_case(
+    Item::new(
+        ObjectKey::attribute(10, AttributeId::TEST_ID, AttributeKey::Attribute),
+        ObjectValue::attribute(100, false),
+    );
+    "attribute"
+)]
+#[test_case(
+    Item::new(ObjectKey::keys(10), ObjectValue::Keys(EncryptionKeys::default()));
+    "keys"
+)]
+#[test_case(
+    Item::new(
+        ObjectKey::extended_attribute(10, b"foo".to_vec()),
+        ObjectValue::inline_extended_attribute(b"value".to_vec()),
+    );
+    "inline_extended_attribute"
+)]
+#[test_case(
+    Item::new(
+        ObjectKey::extended_attribute(10, b"foo".to_vec()),
+        ObjectValue::extended_attribute(AttributeId::XATTR_RANGE_START),
+    );
+    "large_extended_attribute"
+)]
 #[fuchsia::test]
-async fn test_records_for_tombstoned_object() {
+async fn test_records_for_tombstoned_object(extra_record: Item<ObjectKey, ObjectValue>) {
     let mut test = FsckTest::new().await;
 
     let store_id = {
@@ -1914,13 +1939,7 @@ async fn test_records_for_tombstoned_object() {
         install_items_in_store(
             &fs,
             store.as_ref(),
-            vec![
-                Item::new(ObjectKey::object(10), ObjectValue::None),
-                Item::new(
-                    ObjectKey::attribute(10, AttributeId::TEST_ID, AttributeKey::Attribute),
-                    ObjectValue::attribute(100, false),
-                ),
-            ],
+            vec![Item::new(ObjectKey::object(10), ObjectValue::None), extra_record],
         )
         .await;
         store.store_object_id()
@@ -1931,8 +1950,8 @@ async fn test_records_for_tombstoned_object() {
         .await
         .expect_err("Fsck should fail");
     assert_matches!(
-        test.errors()[..],
-        [FsckIssue::Error(FsckError::TombstonedObjectHasRecords(..)), ..]
+        &test.errors()[..],
+        [FsckIssue::Error(FsckError::TombstonedObjectHasRecords(sid, 10)), ..] if *sid == store_id
     );
 }
 
