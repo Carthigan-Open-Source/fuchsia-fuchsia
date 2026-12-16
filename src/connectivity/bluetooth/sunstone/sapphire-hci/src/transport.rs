@@ -49,6 +49,11 @@ pub trait HciTx {
 
 /// An HCI packet received from the controller without an H4 packet indicator byte.
 ///
+/// The buffer for every variant must span the exact packet length declared by its HCI header, with
+/// no missing or trailing bytes. Truncated buffers or trailing bytes cause
+/// [`HciRunner::run`](crate::hci::HciRunner::run) to fail with
+/// [`HciError::ControllerError`](crate::hci::HciError::ControllerError).
+///
 /// # Examples
 ///
 /// ```

@@ -6,7 +6,8 @@
 
 use core::cell::RefCell;
 use core::task::Poll;
-use sapphire_async::broadcast::BroadcastCfg;
+use futures::FutureExt as _;
+use sapphire_async::broadcast::{BroadcastCfg, Interest};
 use sapphire_async::condition::Condition;
 use sapphire_async::pool::{PoolCfg, RcPoolCfg};
 use sapphire_async::rpc::RpcCfg;
@@ -21,7 +22,7 @@ use sapphire_sync::mutex::raw::SingleThreadMutex;
 use std::vec::Vec as StdVec;
 
 use crate::command::{MAX_COMMAND_SIZE, OutgoingCommandPacket};
-use crate::events::MAX_EVENT_SIZE;
+use crate::events::{EventSubscriber, MAX_EVENT_SIZE, PublishedEventPacket};
 use crate::hci::HciCfg;
 use crate::transport::{HciRx, HciTx, IncomingHciPacket, TransportError};
 
@@ -35,6 +36,8 @@ const EVENT_POOL_SIZE: usize = 8;
 
 /// Opcode of HCI_Reset.
 pub const RESET_OPCODE: u16 = 0x0C03;
+/// Opcode 0x0000, which Command_Complete / Command_Status use to only update the credit count.
+pub const NO_OP_OPCODE: u16 = 0x0000;
 
 /// Number of command requests the RPC channel queues.
 const RPC_QUEUE_DEPTH: usize = 4;
@@ -79,6 +82,12 @@ impl<'buf> HciCfg<'buf> for TestHciCfg {
     type CommandRpcCfg = TestRpcCfg;
 }
 
+/// An event as published by an HCI layer.
+pub type TestEventPacket<'buf> = PublishedEventPacket<'buf>;
+
+/// A subscriber to the events published by an HCI layer configured with [`TestHciCfg`].
+pub type TestSubscriber<'r, 'buf> = EventSubscriber<'r, 'buf, TestBroadcastCfg>;
+
 /// Pool that command buffers are claimed from.
 pub type CommandPool = BufferPool<MAX_COMMAND_SIZE, TestPoolCfg>;
 
@@ -107,6 +116,41 @@ impl MockController {
         (MockTx { controller: self }, MockRx { controller: self })
     }
 
+    /// Returns the number of events currently waiting in the controller's outbound queue.
+    pub fn pending_event_count(&self) -> usize {
+        self.pending_events.lock().len()
+    }
+
+    /// Queues raw event packet bytes verbatim for delivery to the host.
+    pub fn push_raw_event(&self, raw: &[u8]) {
+        let mut packet = StackVec::new();
+        packet.try_extend(raw).expect("raw event fits in MAX_EVENT_SIZE");
+        self.push_event_bytes(packet);
+    }
+
+    /// Claims a buffer from this controller's event pool, copies `raw` verbatim into it, and
+    /// returns it as a shared [`Buffer`] without going through the transport.
+    pub fn raw_event_buffer(&self, raw: &[u8]) -> Buffer<'_> {
+        let mut slot = self.event_pool.try_claim().expect("event pool has a free slot");
+        slot[..raw.len()].copy_from_slice(raw);
+        let mut buf = Buffer::new(slot.share());
+        buf.truncate_to(raw.len()).expect("raw event fits in MAX_EVENT_SIZE");
+        buf
+    }
+
+    /// Queues an event with `event_code` and `payload` for delivery to the host.
+    pub fn push_event(&self, event_code: EventCode, payload: &[u8]) {
+        self.push_event_bytes(make_event_packet(event_code, payload));
+    }
+
+    /// Queues a Command_Complete event for delivery to the host.
+    pub fn push_command_complete(&self, credits: u8, opcode: u16, return_params: &[u8]) {
+        self.push_event(
+            EventCode::COMMAND_COMPLETE,
+            &command_complete(credits, opcode, return_params),
+        );
+    }
+
     /// Queues an event whose header declares `declared_len` parameter bytes but which carries
     /// only `payload`.
     pub fn push_truncated_event(&self, event_code: EventCode, declared_len: u8, payload: &[u8]) {
@@ -118,6 +162,13 @@ impl MockController {
     fn push_event_bytes(&self, bytes: StackVec<u8, MAX_EVENT_SIZE>) {
         assert!(self.pending_events.lock().push_back(bytes).is_ok(), "event queue has room");
         self.pending_events.notify_one();
+    }
+
+    /// Claims a buffer from this controller's event pool, writes an event with `event_code` and
+    /// `payload` into it, and returns it as a shared [`Buffer`], without going through the
+    /// transport.
+    pub fn event_buffer(&self, event_code: EventCode, payload: &[u8]) -> Buffer<'_> {
+        self.raw_event_buffer(&make_event_packet(event_code, payload))
     }
 }
 
@@ -155,6 +206,26 @@ impl<'a> HciRx<'a> for MockRx<'a> {
     }
 }
 
+/// Returns `Interest::Interested` for every event.
+pub fn every_event(_: &TestEventPacket<'_>) -> Interest {
+    Interest::Interested
+}
+
+/// Returns the event code of `event`.
+pub fn event_code(event: &TestEventPacket<'_>) -> EventCode {
+    event.header().event_code().try_read().expect("known event code")
+}
+
+/// Returns the next event of `subscriber`, which must already be published.
+pub fn next_event<'buf>(subscriber: &mut TestSubscriber<'_, 'buf>) -> TestEventPacket<'buf> {
+    subscriber.next().now_or_never().expect("an event was published")
+}
+
+/// Returns the raw bytes of `event`.
+pub fn event_bytes(event: TestEventPacket<'_>) -> StdVec<u8> {
+    StdVec::from(&event.into_storage()[..])
+}
+
 /// Builds an event packet with a valid header for `event_code` and `payload`.
 pub fn make_event_packet(event_code: EventCode, payload: &[u8]) -> StackVec<u8, MAX_EVENT_SIZE> {
     let mut header = [0u8; 2];
@@ -167,6 +238,14 @@ pub fn make_event_packet(event_code: EventCode, payload: &[u8]) -> StackVec<u8, 
     packet.try_extend(&header).expect("header fits in MAX_EVENT_SIZE");
     packet.try_extend(payload).expect("payload fits in MAX_EVENT_SIZE");
     packet
+}
+
+/// Returns the Command_Complete payload, in wire order.
+pub fn command_complete(credits: u8, opcode: u16, return_params: &[u8]) -> StdVec<u8> {
+    let [opcode_lo, opcode_hi] = opcode.to_le_bytes();
+    let mut payload = StdVec::from([credits, opcode_lo, opcode_hi]);
+    payload.extend_from_slice(return_params);
+    payload
 }
 
 /// Builds a command packet for `opcode` with `params`, in a buffer claimed from `pool`.

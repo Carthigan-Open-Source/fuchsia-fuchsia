@@ -217,6 +217,65 @@ impl<'r, 'buf, Cfg: HciCfg<'buf>> EventClient<'r, 'buf, Cfg> {
     /// from the transport pauses until space becomes available.
     ///
     /// Returns `None` if the router has no room for another subscriber.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sapphire_async::broadcast::Interest;
+    /// use sapphire_emboss::hci_common::EventCode;
+    /// use sapphire_hci::hci::HciResources;
+    /// # use sapphire_async::broadcast::BroadcastCfg;
+    /// # use sapphire_async::rpc::RpcCfg;
+    /// # use sapphire_collections::storage::ArrayStorage;
+    /// # use sapphire_hci::hci::HciCfg;
+    /// # use sapphire_hci::transport::{HciRx, HciTx, IncomingHciPacket, TransportError};
+    /// # use sapphire_sync::mutex::raw::SingleThreadMutex;
+    /// # struct BcCfg;
+    /// # impl BroadcastCfg for BcCfg {
+    /// #     type Buffer = ArrayStorage<2>;
+    /// #     type SubscriptionStore = ArrayStorage<1>;
+    /// #     type Mtx = SingleThreadMutex;
+    /// # }
+    /// # struct CmdRpcCfg;
+    /// # impl RpcCfg for CmdRpcCfg {
+    /// #     type Mtx = SingleThreadMutex;
+    /// #     type Chan = ArrayStorage<2>;
+    /// # }
+    /// # #[derive(Clone)]
+    /// # struct DummyTx;
+    /// # impl HciTx for DummyTx {
+    /// #     async fn send_packet(&mut self, _: impl AsRef<[u8]>) -> Result<(), TransportError> {
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # struct DummyRx;
+    /// # impl<'buf> HciRx<'buf> for DummyRx {
+    /// #     async fn next_packet(&mut self) -> Result<IncomingHciPacket<'buf>, TransportError> {
+    /// #         core::future::pending().await
+    /// #     }
+    /// # }
+    /// # struct Cfg;
+    /// # impl<'buf> HciCfg<'buf> for Cfg {
+    /// #     type EventBroadcastCfg = BcCfg;
+    /// #     type HciTx = DummyTx;
+    /// #     type HciRx = DummyRx;
+    /// #     type CommandRpcCfg = CmdRpcCfg;
+    /// # }
+    ///
+    /// # fn main() { assert!(example().is_some()); }
+    /// # fn example() -> Option<()> {
+    ///
+    /// let mut resources = HciResources::<Cfg>::new();
+    /// let (_runner, handle) = resources.split();
+    ///
+    /// let _sub = handle.events.subscribe(|evt| match evt.header().event_code().try_read() {
+    ///     Ok(EventCode::HARDWARE_ERROR) => Interest::Interested,
+    ///     _ => Interest::Uninterested,
+    /// })?;
+    /// assert!(handle.events.subscribe(|_| Interest::Interested).is_none());
+    /// # Some(())
+    /// # }
+    /// ```
     pub fn subscribe(
         &self,
         filter: fn(&HciEvent<'buf>) -> Interest,
@@ -248,7 +307,6 @@ mod tests {
         pool: &'buf CommandPool,
         runner: HciRunner<'r, 'buf, TestHciCfg>,
         commands: CommandClient<'r, 'buf, TestHciCfg>,
-        #[expect(dead_code, reason = "read once event subscription tests are added")]
         events: EventClient<'r, 'buf, TestHciCfg>,
     }
 
@@ -283,6 +341,28 @@ mod tests {
     }
 
     #[test]
+    fn run_publishes_events() {
+        with_hci(|Fixture { controller, runner, events, .. }| {
+            let (tx, rx) = controller.transport();
+            let mut subscriber = events.subscribe(every_event).unwrap();
+
+            controller.push_event(EventCode::HARDWARE_ERROR, &[1]);
+            controller.push_command_complete(1, NO_OP_OPCODE, &[]);
+
+            BoundedExecutor::new(TestExecutor::new(), |s| {
+                let run = s.spawn(runner.run(tx, rx));
+                s.run_until_stalled();
+
+                let event = next_event(&mut subscriber);
+                assert_eq!(event_code(&event), EventCode::HARDWARE_ERROR);
+                let event = next_event(&mut subscriber);
+                assert_eq!(event_code(&event), EventCode::COMMAND_COMPLETE);
+                assert!(!run.is_finished());
+            });
+        });
+    }
+
+    #[test]
     fn run_fails_on_malformed_event() {
         with_hci(|Fixture { controller, runner, .. }| {
             let (tx, rx) = controller.transport();
@@ -294,6 +374,132 @@ mod tests {
                 s.run_until_stalled();
 
                 assert!(matches!(run.get(), Some(Err(HciError::ControllerError))));
+            });
+        });
+    }
+
+    #[test]
+    fn slow_subscriber_delays_reading_packets_until_space_is_freed() {
+        with_hci(|Fixture { controller, runner, events, .. }| {
+            let (tx, rx) = controller.transport();
+            let mut reader = events.subscribe(every_event).unwrap();
+            let mut slow = events.subscribe(every_event).unwrap();
+
+            BoundedExecutor::new(TestExecutor::new(), |s| {
+                let run = s.spawn(runner.run(tx, rx));
+                for i in 0..EVENT_QUEUE_DEPTH {
+                    let payload = [u8::try_from(i).unwrap()];
+                    controller.push_event(EventCode::HARDWARE_ERROR, &payload);
+                    s.run_until_stalled();
+                    assert_eq!(
+                        event_bytes(next_event(&mut reader)),
+                        &make_event_packet(EventCode::HARDWARE_ERROR, &payload)[..]
+                    );
+                }
+
+                // `HciRunner` reads the next event from the transport and blocks in `route_event`
+                // on the full queue, so the second event stays in the transport until `slow` reads.
+                controller.push_event(EventCode::HARDWARE_ERROR, &[0xFE]);
+                controller.push_event(EventCode::HARDWARE_ERROR, &[0xFF]);
+                s.run_until_stalled();
+                assert_eq!(
+                    controller.pending_event_count(),
+                    1,
+                    "HciRunner pauses transport reads while the event channel is full"
+                );
+                assert!(!run.is_finished());
+
+                assert_eq!(
+                    event_bytes(next_event(&mut slow)),
+                    &make_event_packet(EventCode::HARDWARE_ERROR, &[0])[..]
+                );
+                s.run_until_stalled();
+                assert_eq!(
+                    event_bytes(next_event(&mut reader)),
+                    &make_event_packet(EventCode::HARDWARE_ERROR, &[0xFE])[..]
+                );
+                assert_eq!(controller.pending_event_count(), 0);
+                assert!(!run.is_finished());
+            });
+        });
+    }
+
+    #[test]
+    fn run_keeps_publishing_events_after_command_clients_drop() {
+        with_hci(|Fixture { controller, runner, commands, events, .. }| {
+            let (tx, rx) = controller.transport();
+            let mut subscriber = events.subscribe(every_event).unwrap();
+
+            BoundedExecutor::new(TestExecutor::new(), |s| {
+                let run = s.spawn(runner.run(tx, rx));
+                s.run_until_stalled();
+
+                drop(commands);
+                s.run_until_stalled();
+                assert!(!run.is_finished());
+
+                controller.push_event(EventCode::HARDWARE_ERROR, &[1]);
+                s.run_until_stalled();
+                let event = next_event(&mut subscriber);
+                assert_eq!(event_code(&event), EventCode::HARDWARE_ERROR);
+                assert!(!run.is_finished());
+            });
+        });
+    }
+
+    #[test]
+    fn run_fails_on_event_shorter_than_header() {
+        for short_packet in [&[][..], &[u8::from(EventCode::HARDWARE_ERROR)][..]] {
+            with_hci(|Fixture { controller, runner, .. }| {
+                let (tx, rx) = controller.transport();
+                controller.push_raw_event(short_packet);
+
+                BoundedExecutor::new(TestExecutor::new(), |s| {
+                    let mut run = s.spawn(runner.run(tx, rx));
+                    s.run_until_stalled();
+                    assert!(matches!(run.get(), Some(Err(HciError::ControllerError))));
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn run_fails_on_event_with_trailing_bytes() {
+        with_hci(|Fixture { controller, runner, .. }| {
+            let (tx, rx) = controller.transport();
+            controller.push_raw_event(&[u8::from(EventCode::HARDWARE_ERROR), 1, 0x01, 0x02]);
+
+            BoundedExecutor::new(TestExecutor::new(), |s| {
+                let mut run = s.spawn(runner.run(tx, rx));
+                s.run_until_stalled();
+                assert!(matches!(run.get(), Some(Err(HciError::ControllerError))));
+            });
+        });
+    }
+
+    #[test]
+    fn run_ignores_unknown_event_codes_and_continues() {
+        with_hci(|Fixture { controller, runner, events, .. }| {
+            let (tx, rx) = controller.transport();
+            let mut hw_errors = events
+                .subscribe(|evt| match evt.header().event_code().try_read() {
+                    Ok(EventCode::HARDWARE_ERROR) => Interest::Interested,
+                    _ => Interest::Uninterested,
+                })
+                .unwrap();
+
+            // Send a reserved 0xFE event and an unassigned 0xAB event, followed by a known event.
+            controller.push_raw_event(&[0xFE, 2, 0x10, 0x20]);
+            controller.push_raw_event(&[0xAB, 0]);
+            controller.push_event(EventCode::HARDWARE_ERROR, &[0x07]);
+
+            BoundedExecutor::new(TestExecutor::new(), |s| {
+                let run = s.spawn(runner.run(tx, rx));
+                s.run_until_stalled();
+
+                let event = next_event(&mut hw_errors);
+                assert_eq!(event_code(&event), EventCode::HARDWARE_ERROR);
+                assert!(!run.is_finished());
             });
         });
     }
