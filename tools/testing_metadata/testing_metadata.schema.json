@@ -35,11 +35,87 @@
                         },
                         "additionalProperties": false
                     },
+                    "presubmit": {
+                        "type": "object",
+                        "description": "Presubmit configuration for a directory, aggregated from parent directories.",
+                        "properties": {
+                            "team": {
+                                "type": "string",
+                                "description": "The team owning the directory, from the nearest TESTING.json5 that sets presubmit.team."
+                            },
+                            "tests": {
+                                "type": "array",
+                                "items": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "description": "Indices into presubmit_tests of the entries that apply to files in this directory."
+                            }
+                        },
+                        "required": [
+                            "tests"
+                        ],
+                        "additionalProperties": false
+                    },
                     "parent_directory": {
                         "type": "string",
                         "description": "The directory that provided the closest TESTING.json5 file for this directory."
                     }
                 },
+                "additionalProperties": false
+            }
+        },
+        "presubmit_tests": {
+            "type": "array",
+            "description": "All presubmit test entries, with defaults applied and paths and labels made absolute.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "declared_in_directory": {
+                        "type": "string",
+                        "description": "The directory containing the TESTING.json5 file declaring this entry."
+                    },
+                    "team": {
+                        "type": "string",
+                        "description": "The team owning this entry."
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Absolute globs (starting with '//') of files that trigger this entry, for files in directories this entry applies to."
+                    },
+                    "external_paths": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Absolute globs (starting with '//') of files outside declared_in_directory that trigger this entry."
+                    },
+                    "exclude_paths": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Globs of files that never trigger this entry. Relative globs are matched against paths relative to declared_in_directory for files under it, and relative to the source root otherwise."
+                    },
+                    "targets": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Absolute labels ('//path:name') of tests or GN groups, or recursive Bazel patterns ('//path/...')."
+                    }
+                },
+                "required": [
+                    "declared_in_directory",
+                    "team",
+                    "paths",
+                    "external_paths",
+                    "exclude_paths",
+                    "targets"
+                ],
                 "additionalProperties": false
             }
         },
