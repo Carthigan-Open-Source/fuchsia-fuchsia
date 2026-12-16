@@ -7,10 +7,13 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.virtual.bus/cpp/wire.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/component/incoming/cpp/directory.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/device-watcher/cpp/device-watcher.h>
 #include <lib/fdio/cpp/caller.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/usb-virtual-bus-launcher/usb-virtual-bus-launcher.h>
 #include <lib/zx/time.h>
 #include <zircon/fidl.h>
@@ -288,6 +291,36 @@ TEST_F(UsbMidiIntegrationTest, DisconnectAndReconnect) {
   ASSERT_NO_FATAL_FAILURE(DiscoverMidiDevices());
   ASSERT_NO_FATAL_FAILURE(WriteMidi({0x80, 0x3C, 0x00}));
   ASSERT_NO_FATAL_FAILURE(ExpectReadMidi({0x80, 0x3C, 0x00}));
+}
+
+TEST_F(UsbMidiIntegrationTest, DisconnectWhileReadPending) {
+  // Declare completion state before client_loop so the loop shuts down and runs
+  // any canceled callbacks before these locals are destroyed.
+  libsync::Completion read_done;
+  zx_status_t read_status = ZX_OK;
+
+  async::Loop client_loop(&kAsyncLoopConfigNeverAttachToThread);
+  ASSERT_OK(client_loop.StartThread("midi-integration-client"));
+
+  fidl::WireSharedClient<fmidi::Device> source(source_device_.TakeClientEnd(),
+                                               client_loop.dispatcher());
+
+  source->Read().ThenExactlyOnce([&](fidl::WireUnownedResult<fmidi::Device::Read>& result) {
+    if (!result.ok()) {
+      read_status = result.status();
+    } else if (result->is_error()) {
+      read_status = result->error_value();
+    }
+    read_done.Signal();
+  });
+
+  // FIFO causal barrier: GetInfo() returning guarantees Read() is parked on the driver.
+  ASSERT_OK(source.sync()->GetInfo().status());
+
+  ASSERT_OK(bus_->Disconnect());
+  read_done.Wait();
+  EXPECT_TRUE(read_status == ZX_ERR_IO_NOT_PRESENT || read_status == ZX_ERR_CANCELED ||
+              read_status == ZX_ERR_PEER_CLOSED);
 }
 
 }  // namespace

@@ -90,7 +90,6 @@ if (is_fuchsia) {
       "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
       "//src/connectivity/ethernet/drivers/virtio:*",
       "//src/devices/usb/lib/usb:*",
-      "//src/media/audio/drivers/usb-audio:*",
     ]
     public_deps = [
       "//sdk/lib/driver/compat/cpp:logging",

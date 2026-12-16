@@ -5,6 +5,7 @@
 #include "usb-audio-device.h"
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_client.h>
@@ -57,9 +58,6 @@ zx::result<> UsbAudioDevice::Start(fdf::DriverContext context) {
     return usb_client.take_error();
   }
   usb_client->GetProto(&usb_proto_);
-
-  parent_req_size_ = usb_get_request_size(&usb_proto_);
-  ZX_DEBUG_ASSERT(parent_req_size_ != 0);
 
   zx::result<ddk::UsbCompositeProtocolClient> usb_composite_client =
       compat::ConnectBanjo<ddk::UsbCompositeProtocolClient>(incoming_);
@@ -242,23 +240,58 @@ void UsbAudioDevice::Probe() {
         struct MidiStreamingInfo info(ihdr);
         ParseMidiStreamingIfc(&iter, &info);
 
+        if (info.out_ep == nullptr && info.in_ep == nullptr) {
+          break;
+        }
+
+        if (info.ifc->b_alternate_setting != 0) {
+          zx_status_t set_status = usb_set_interface(&usb_proto_, info.ifc->b_interface_number,
+                                                     info.ifc->b_alternate_setting);
+          if (set_status != ZX_OK) {
+            LOG(WARNING, "Failed to set MIDI interface (iid %u, alt %u): %s",
+                info.ifc->b_interface_number, info.ifc->b_alternate_setting,
+                zx_status_get_string(set_status));
+            break;
+          }
+        }
+
+        if (!midi_usb_client_.is_valid()) {
+          zx::result usb_fidl = incoming_->Connect<fuchsia_hardware_usb::UsbService::Device>();
+          if (usb_fidl.is_error()) {
+            LOG(ERROR, "Failed to connect to UsbService for MIDI endpoints: %s",
+                usb_fidl.status_string());
+            break;
+          }
+          midi_usb_client_ = std::move(*usb_fidl);
+        }
+
         if (info.out_ep != nullptr) {
           LOG(DEBUG, "Adding MIDI sink (iid %u, ep 0x%02x)", info.ifc->b_interface_number,
               info.out_ep->b_endpoint_address);
-          auto sink = UsbMidiSink::Create(node(), &usb_proto_, midi_sink_index_++, info.ifc,
-                                          info.out_ep, parent_req_size_);
+          auto sink =
+              UsbMidiSink::Create(node(), midi_usb_client_, midi_sink_index_++,
+                                  info.out_ep->b_endpoint_address, usb_ep_max_packet(info.out_ep));
           if (sink.is_ok()) {
             midi_sinks_.push_back(std::move(*sink));
+          } else {
+            LOG(WARNING, "Failed to create MIDI sink (iid %u, ep 0x%02x): %s",
+                info.ifc->b_interface_number, info.out_ep->b_endpoint_address,
+                sink.status_string());
           }
         }
 
         if (info.in_ep != nullptr) {
           LOG(DEBUG, "Adding MIDI source (iid %u, ep 0x%02x)", info.ifc->b_interface_number,
               info.in_ep->b_endpoint_address);
-          auto source = UsbMidiSource::Create(node(), &usb_proto_, midi_source_index_++, info.ifc,
-                                              info.in_ep, parent_req_size_);
+          auto source =
+              UsbMidiSource::Create(node(), midi_usb_client_, midi_source_index_++,
+                                    info.in_ep->b_endpoint_address, usb_ep_max_packet(info.in_ep));
           if (source.is_ok()) {
             midi_sources_.push_back(std::move(*source));
+          } else {
+            LOG(WARNING, "Failed to create MIDI source (iid %u, ep 0x%02x): %s",
+                info.ifc->b_interface_number, info.in_ep->b_endpoint_address,
+                source.status_string());
           }
         }
 
