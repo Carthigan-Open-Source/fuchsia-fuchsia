@@ -18,7 +18,7 @@ use starnix_core::mm::{MappingName, MemoryAccessorExt, PAGE_SIZE};
 use starnix_core::task::CurrentTask;
 use starnix_core::vfs::{FileObject, FileOps, FsNode};
 use starnix_core::{fileops_impl_dataless, fileops_impl_nonseekable, fileops_impl_noop_sync};
-use starnix_logging::{log_error, log_info, log_warn, track_stub};
+use starnix_logging::{log_debug, log_error, log_info, log_warn, track_stub};
 use starnix_sync::{
     KgslAllocatorLock, KgslContextsLock, KgslGpuObjsLock, KgslSyncSourcesLock, LockDepMutex,
 };
@@ -103,6 +103,61 @@ struct GpuObject {
     size: u64,
     mmapsize: u64,
     gpuaddr: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GpuObjectRange {
+    gpuaddr: u64,
+    size: u64,
+}
+
+/// Resolves a userspace `kgsl_command_object` against the available GPU objects, returning the
+/// matching GPU object and the validated byte offset within it.
+fn resolve_command_object<T>(
+    gpuobjs: impl IntoIterator<Item = (T, GpuObjectRange)>,
+    obj: &kgsl_command_object,
+    kind: &str,
+) -> Result<(T, u64), Errno> {
+    // The caller does not always set the id of the command object, and the gpuaddr
+    // may not be the start of the buffer, so search for the object manually.
+    // TODO(b/393160668): profile and optimize as necessary
+    let (gpuobj, range) = gpuobjs
+        .into_iter()
+        .find(|(_, range)| {
+            range
+                .gpuaddr
+                .checked_add(range.size)
+                .is_some_and(|end| obj.gpuaddr >= range.gpuaddr && obj.gpuaddr < end)
+        })
+        .ok_or_else(|| {
+            log_debug!("kgsl: {} gpuaddr {:#x} not found", kind, obj.gpuaddr);
+            errno!(EINVAL)
+        })?;
+    let offset = (obj.gpuaddr - range.gpuaddr).checked_add(obj.offset).ok_or_else(|| {
+        log_debug!(
+            "kgsl: {} offset overflow (gpuaddr {:#x}, base {:#x}, offset {:#x})",
+            kind,
+            obj.gpuaddr,
+            range.gpuaddr,
+            obj.offset
+        );
+        errno!(EINVAL)
+    })?;
+    let end = offset.checked_add(obj.size).ok_or_else(|| {
+        log_debug!("kgsl: {} range overflow (offset {:#x}, size {:#x})", kind, offset, obj.size);
+        errno!(EINVAL)
+    })?;
+    if end > range.size {
+        log_debug!(
+            "kgsl: {} range [{:#x}, {:#x}) exceeds buffer size {:#x}",
+            kind,
+            offset,
+            end,
+            range.size
+        );
+        return error!(EINVAL);
+    }
+    Ok((gpuobj, offset))
 }
 
 fn map_flags(flags: KgslMemFlags) -> Result<u64, Errno> {
@@ -602,28 +657,19 @@ impl KgslFile {
                 |objects: &[kgsl_command_object],
                  kind: &str|
                  -> Result<Vec<kgsl_libmagma::ExecResource>, Errno> {
-                    // The caller does not always set the id of the command object, and the gpuaddr
-                    // may not be the start of the buffer, so search for the object manually.
-                    // TODO(b/393160668): profile and optimize as necessary
                     objects
                         .iter()
                         .map(|obj| {
-                            let gpuobj = gpuobjs
-                                .values()
-                                .find(|o| {
-                                    obj.gpuaddr >= o.gpuaddr && obj.gpuaddr < o.gpuaddr + o.size
-                                })
-                                .ok_or_else(|| {
-                                    log_error!(
-                                        "kgsl: {} gpuaddr {:#x} not found",
-                                        kind,
-                                        obj.gpuaddr
-                                    );
-                                    errno!(EINVAL)
-                                })?;
+                            let (gpuobj, offset) = resolve_command_object(
+                                gpuobjs.values().map(|o| {
+                                    (o, GpuObjectRange { gpuaddr: o.gpuaddr, size: o.size })
+                                }),
+                                obj,
+                                kind,
+                            )?;
                             Ok(kgsl_libmagma::ExecResource {
                                 buffer: gpuobj.buffer.clone(),
-                                offset: (obj.gpuaddr - gpuobj.gpuaddr) + obj.offset,
+                                offset,
                                 length: obj.size,
                             })
                         })
@@ -760,5 +806,139 @@ mod tests {
                 "expected align_bits={align_bits} to return ENOTSUP"
             );
         }
+    }
+
+    fn make_cmd_obj(gpuaddr: u64, offset: u64, size: u64) -> kgsl_command_object {
+        kgsl_command_object { gpuaddr, offset, size, ..Default::default() }
+    }
+
+    fn make_gpuobjs() -> [(u32, GpuObjectRange); 2] {
+        [
+            (1, GpuObjectRange { gpuaddr: 0x10000, size: 0x1000 }),
+            (2, GpuObjectRange { gpuaddr: 0x20000, size: 0x2000 }),
+        ]
+    }
+
+    #[test]
+    fn resolve_valid_base_and_sub_offsets() {
+        let gpuobjs = make_gpuobjs();
+
+        // Match at base gpuaddr with zero offset.
+        let obj = make_cmd_obj(0x10000, 0, 0x400);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), Ok((1, 0)));
+
+        // Match full object from base gpuaddr.
+        let obj = make_cmd_obj(0x10000, 0, 0x1000);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), Ok((1, 0)));
+
+        // Match at non-zero sub-offset (obj.gpuaddr > gpuobj.gpuaddr) plus obj.offset.
+        let obj = make_cmd_obj(0x20100, 0x200, 0x400);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), Ok((2, 0x300)));
+
+        // Exact upper boundary (offset + size == gpuobj.size).
+        let obj = make_cmd_obj(0x20800, 0x400, 0x1400);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), Ok((2, 0xc00)));
+
+        // Zero-sized command object within bounds (at base, interior, and exact end).
+        let obj = make_cmd_obj(0x10000, 0, 0);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), Ok((1, 0)));
+
+        let obj = make_cmd_obj(0x10400, 0x200, 0);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), Ok((1, 0x600)));
+
+        let obj = make_cmd_obj(0x10000, 0x1000, 0);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), Ok((1, 0x1000)));
+    }
+
+    #[test]
+    fn resolve_gpuaddr_not_found() {
+        let gpuobjs = make_gpuobjs();
+
+        // Below any mapped gpuaddr.
+        let obj = make_cmd_obj(0x0ffff, 0, 0x10);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        // Exactly at exclusive upper bound o.gpuaddr + o.size.
+        let obj = make_cmd_obj(0x11000, 0, 0);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), error!(EINVAL));
+
+        // Between two mapped objects.
+        let obj = make_cmd_obj(0x18000, 0, 0x10);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), error!(EINVAL));
+
+        // Empty gpuobj collection.
+        let empty: [(u32, GpuObjectRange); 0] = [];
+        let obj = make_cmd_obj(0x10000, 0, 0x10);
+        assert_eq!(resolve_command_object(empty, &obj, "command"), error!(EINVAL));
+    }
+
+    #[test]
+    fn resolve_gpuobj_end_overflow_is_ignored() {
+        let gpuobjs = [
+            (1u32, GpuObjectRange { gpuaddr: u64::MAX - 0x100, size: 0x200 }),
+            (2u32, GpuObjectRange { gpuaddr: 0x10000, size: 0x1000 }),
+        ];
+
+        // Address inside the overflowing entry must not match or panic.
+        let obj = make_cmd_obj(u64::MAX - 0x80, 0, 0x10);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        // Address that would fall inside a wrapped range must not match.
+        let obj = make_cmd_obj(0x10, 0, 0x10);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        // Non-overflowing sibling entry still resolves cleanly.
+        let obj = make_cmd_obj(0x10000, 0x10, 0x20);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), Ok((2, 0x10)));
+    }
+
+    #[test]
+    fn resolve_offset_addition_overflow() {
+        let gpuobjs = make_gpuobjs();
+
+        // (obj.gpuaddr - gpuobj.gpuaddr) + obj.offset overflows u64.
+        let obj = make_cmd_obj(0x10001, u64::MAX, 0);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        let obj = make_cmd_obj(0x10100, u64::MAX - 0x50, 0x10);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), error!(EINVAL));
+    }
+
+    #[test]
+    fn resolve_range_end_overflow() {
+        let gpuobjs = make_gpuobjs();
+
+        // offset + obj.size overflows u64 via obj.offset.
+        let obj = make_cmd_obj(0x10000, 1, u64::MAX);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        // offset + obj.size overflows u64 via gpuaddr sub-offset.
+        let obj = make_cmd_obj(0x10010, 0, u64::MAX);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), error!(EINVAL));
+
+        // offset + obj.size overflows u64 via combined sub-offset and obj.offset.
+        let obj = make_cmd_obj(0x10010, 0x20, u64::MAX - 0x2f);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+    }
+
+    #[test]
+    fn resolve_out_of_bounds_range() {
+        let gpuobjs = make_gpuobjs();
+
+        // Exceeds buffer size via obj.offset alone (even with size == 0).
+        let obj = make_cmd_obj(0x10000, 0x1001, 0);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        // Exceeds buffer size via obj.offset + obj.size.
+        let obj = make_cmd_obj(0x10000, 0x1000, 1);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), error!(EINVAL));
+
+        // Exceeds buffer size via obj.size alone.
+        let obj = make_cmd_obj(0x10000, 0, 0x1001);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "command"), error!(EINVAL));
+
+        // Exceeds buffer size via combined sub-offset + obj.offset + obj.size.
+        let obj = make_cmd_obj(0x20800, 0x400, 0x1401);
+        assert_eq!(resolve_command_object(gpuobjs, &obj, "resource"), error!(EINVAL));
     }
 }
