@@ -1,0 +1,79 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "blackout-fvm-minfs-random-op-bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "blackout_fvm_bin",
+    crate_name = "blackout_fvm_bin",
+    data = [
+        "//src/storage/fvm:fvm-component",
+        "//src/storage/minfs/bin:minfs-component",
+    ],
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/blackout/target/lib:blackout-target",
+        "//src/storage/crypt/policy",
+        "//src/storage/crypt/zxcrypt",
+        "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_rust",
+        "//src/storage/lib/fs_management/rust:fs_management",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+fx_packaged_binary(
+    name = "blackout-fvm-minfs-random-op-bin_packaged",
+    testonly = True,
+    binary = ":blackout-fvm-minfs-random-op-bin",
+    binary_name = "blackout_fvm_bin",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    testonly = True,
+    component_name = "blackout-fvm-minfs-random-op-component",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/storage/blackout/target/lib/meta:blackout.shard",
+        "//src/storage/lib/fs_management:client.shard",
+    ],
+    manifest = "meta/blackout_fvm.cml",
+)
+
+fx_component(
+    name = "blackout-fvm-minfs-random-op-component",
+    testonly = True,
+    compiled_manifest = ":manifest",
+    deps = [":blackout-fvm-minfs-random-op-bin_packaged"],
+)
+
+fx_package(
+    name = "blackout-fvm-minfs-random-op",
+    testonly = True,
+    components = [
+        ":blackout-fvm-minfs-random-op-component",
+        "//src/storage/fvm:fvm-component",
+        "//src/storage/minfs/bin:minfs-component",
+    ],
+)
