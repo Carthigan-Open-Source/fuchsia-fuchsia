@@ -1091,5 +1091,115 @@ TEST_F(UsbSessionTest, BeginTeardownSuppressesOnImplError) {
   EXPECT_EQ(delegate_.impl_error_count(), 0u);
 }
 
+TEST_F(UsbSessionTest, CnxnImmediatelyAfterFinalTxCompletionResetsInPlace) {
+  ASSERT_NO_FATAL_FAILURE(EstablishIdleHostSession());
+
+  constexpr uint32_t kPayloadSize = 16;
+  const std::vector<uint8_t> wrte_hdr = MakeAdbHeaderBytes(A_WRTE, kPayloadSize);
+  const std::vector<uint8_t> wrte_payload(kPayloadSize, 0x7e);
+  const std::vector<uint8_t> cnxn_hdr = MakeAdbHeaderBytes(A_CNXN, 0);
+
+  for (int i = 0; i < 20; ++i) {
+    SCOPED_TRACE(testing::Message() << "iteration=" << i);
+    tx_server_.set_hold_tx(false);
+    tx_server_.set_auto_complete_tx(true);
+    ASSERT_TRUE(session_->SendPacket(wrte_hdr));
+
+    // Hold the final payload TX so we can deliver its ZX_OK completion and a fresh host CNXN
+    // back-to-back on the FIDL dispatcher before the writer thread wakes from SendPacket().
+    tx_server_.set_auto_complete_tx(false);
+    tx_server_.set_hold_tx(true);
+    std::promise<bool> send_result;
+    std::future<bool> send_future = send_result.get_future();
+    std::thread writer(
+        [session = session_, &wrte_payload, promise = std::move(send_result)]() mutable {
+          promise.set_value(session->SendPacket(wrte_payload));
+        });
+    auto join_writer = fit::defer([&] {
+      if (writer.joinable()) {
+        writer.join();
+      }
+    });
+
+    tx_server_.WaitForHeldTxCount(1);
+
+    libsync::Completion client_blocked;
+    libsync::Completion release_client;
+    ASSERT_EQ(async::PostTask(client_loop_.dispatcher(),
+                              [&] {
+                                client_blocked.Signal();
+                                release_client.Wait();
+                              }),
+              ZX_OK);
+    client_blocked.Wait();
+
+    // Enqueue TX completion first and RX CNXN second while the dispatcher is paused so both
+    // completions run back-to-back on the dispatcher thread.
+    tx_server_.CompleteHeldTx(ZX_OK);
+    rx_server_.ExpectReceive(cnxn_hdr);
+    release_client.Signal();
+
+    EXPECT_TRUE(send_future.get());
+    delegate_.WaitForPacketCount(++rx_packets_delivered_);
+    rx_server_.WaitForArmed();
+    SyncClientLoop();
+    ASSERT_EQ(delegate_.reconnect_count(), 0u);
+
+    // Complete the in-place handshake so the session returns to kActive for the next iteration.
+    tx_server_.set_hold_tx(false);
+    tx_server_.set_auto_complete_tx(true);
+    ASSERT_TRUE(session_->SendPacket(cnxn_hdr));
+  }
+}
+
+TEST_F(UsbSessionTest, CnxnAfterFirstChunkOfMultiChunkTxTriggersRequestReconnect) {
+  // Use a slot size that is an exact multiple of kAdbHeaderSize so chunk 1 ends on a clean ADB
+  // packet boundary (tx_remaining_payload_bytes_ == 0) while chunk 2 is still pending.
+  constexpr size_t kAlignedSlotSize = 170 * kAdbHeaderSize;
+  ASSERT_NO_FATAL_FAILURE(EstablishIdleHostSession(kDefaultBulkSlotSize, kAlignedSlotSize));
+
+  const std::vector<uint8_t> okay_hdr = MakeAdbHeaderBytes(A_OKAY, 0);
+  std::vector<uint8_t> multi_chunk;
+  multi_chunk.reserve(kAlignedSlotSize + kAdbHeaderSize);
+  for (size_t i = 0; i < 171; ++i) {
+    multi_chunk.insert(multi_chunk.end(), okay_hdr.begin(), okay_hdr.end());
+  }
+
+  tx_server_.set_auto_complete_tx(false);
+  tx_server_.set_hold_tx(true);
+  std::promise<bool> send_result;
+  std::future<bool> send_future = send_result.get_future();
+  std::thread writer(
+      [session = session_, &multi_chunk, promise = std::move(send_result)]() mutable {
+        promise.set_value(session->SendPacket(multi_chunk));
+      });
+  auto join_writer = fit::defer([&] {
+    if (writer.joinable()) {
+      writer.join();
+    }
+  });
+
+  tx_server_.WaitForHeldTxCount(1);
+
+  libsync::Completion client_blocked;
+  libsync::Completion release_client;
+  ASSERT_EQ(async::PostTask(client_loop_.dispatcher(),
+                            [&] {
+                              client_blocked.Signal();
+                              release_client.Wait();
+                            }),
+            ZX_OK);
+  client_blocked.Wait();
+
+  tx_server_.CompleteHeldTx(ZX_OK);
+  rx_server_.ExpectReceive(MakeAdbHeaderBytes(A_CNXN, 0));
+  release_client.Signal();
+
+  delegate_.WaitForReconnectCount(1);
+  EXPECT_EQ(delegate_.last_reconnect_session(), session_);
+  EXPECT_FALSE(send_future.get());
+  TearDownSession();
+}
+
 }  // namespace
 }  // namespace adb

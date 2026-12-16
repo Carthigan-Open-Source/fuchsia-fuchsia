@@ -161,6 +161,8 @@ void UsbSession::BeginTeardown() {
     host_session_state_ = HostSessionState::kIdle;
     ResetRxStateLocked();
     tx_remaining_payload_bytes_ = 0;
+    tx_chunk_in_flight_ = false;
+    tx_has_more_chunks_ = false;
     tx_done_ = true;
     tx_status_ = ZX_ERR_CANCELED;
     old_impl = std::move(impl_);
@@ -195,6 +197,7 @@ void UsbSession::OnStatusChanged(
       ResetRxStateLocked();
       consecutive_rx_errors_ = 0;
       tx_remaining_payload_bytes_ = 0;
+      tx_has_more_chunks_ = false;
       if (is_online) {
         rx_halted_ = false;
         tx_offline_ = false;
@@ -337,19 +340,21 @@ bool UsbSession::HandleRxPayloadLocked(std::span<const uint8_t> received, size_t
                                    rx_pending_packet_ != nullptr;
   if (in_existing_session && IsAdbConnectPacket(received, rx_slot_size_)) {
     const bool rx_busy = rx_pending_packet_ != nullptr || received.size() > sizeof(amessage);
-    const bool tx_busy = tx_in_flight_ || tx_remaining_payload_bytes_ > 0 ||
+    const bool tx_busy = tx_chunk_in_flight_ || tx_has_more_chunks_ ||
+                         tx_remaining_payload_bytes_ > 0 ||
                          host_session_state_ == HostSessionState::kAwaitingNewSessionTx;
     if (rx_busy || tx_busy) {
       FX_LOGS(WARNING) << "Received ADB CNXN while data is in flight (rx_pending="
                        << (rx_pending_packet_ != nullptr) << ", rx_copied=" << rx_pending_copied_
                        << ", stale_rx=" << (received.size() - sizeof(amessage))
-                       << ", tx_in_flight=" << tx_in_flight_
+                       << ", tx_in_flight=" << (tx_chunk_in_flight_ || tx_has_more_chunks_)
                        << ", tx_remaining=" << tx_remaining_payload_bytes_
                        << ", awaiting_new_session_tx="
                        << (host_session_state_ == HostSessionState::kAwaitingNewSessionTx)
                        << "); resetting USB";
       lifecycle_ = Lifecycle::kReconnecting;
       tx_offline_ = true;
+      tx_has_more_chunks_ = false;
       ResetRxStateLocked();
       return true;
     }
@@ -371,7 +376,7 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
   AssertMutexHeld();
   const uint32_t payload_cnt = ++payload_cnt_;
   tx_cv_.wait(lock, [this]() __TA_REQUIRES(mutex_) {
-    return !tx_in_flight_ || lifecycle_ != Lifecycle::kRunning || tx_closed_;
+    return !tx_writer_active_ || lifecycle_ != Lifecycle::kRunning || tx_closed_;
   });
   if (lifecycle_ != Lifecycle::kRunning || tx_closed_ || !bulk_in_ep_.client().is_valid()) {
     FX_LOGS(DEBUG) << "Packet " << payload_cnt << " send aborted: session not running";
@@ -393,10 +398,11 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
   const uint64_t send_online_epoch = online_epoch_;
   const uint64_t send_tx_epoch = tx_epoch_;
 
-  tx_in_flight_ = true;
-  auto clear_in_flight = fit::defer([this]() {
+  tx_writer_active_ = true;
+  auto clear_writer = fit::defer([this] {
     AssertMutexHeld();
-    tx_in_flight_ = false;
+    tx_writer_active_ = false;
+    tx_has_more_chunks_ = false;
     tx_cv_.notify_all();
   });
 
@@ -434,6 +440,9 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
 
     tx_done_ = false;
     tx_status_ = ZX_ERR_INTERNAL;
+    const bool has_more_chunks = offset + chunk_len < data.size();
+    const size_t next_remaining_payload_bytes =
+        PayloadRemainingAfter(tx_remaining_payload_bytes_, chunk);
 
     fidl::OneWayStatus status = bulk_in_ep_.QueueRequest(std::move(*req));
     if (!status.ok()) {
@@ -444,6 +453,12 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
                        << " send failed: " << status.FormatDescription();
       return false;
     }
+    tx_chunk_in_flight_ = true;
+    tx_has_more_chunks_ = has_more_chunks;
+    tx_pending_remaining_payload_bytes_ = next_remaining_payload_bytes;
+    tx_pending_clearing_awaiting_handshake_ = clearing_awaiting_handshake;
+    tx_pending_online_epoch_ = send_online_epoch;
+    tx_pending_tx_epoch_ = send_tx_epoch;
     if (online_ && send_online_epoch == online_epoch_ &&
         host_session_state_ == HostSessionState::kHostDataReceived) {
       host_session_state_ = HostSessionState::kActive;
@@ -467,13 +482,6 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
       return false;
     }
 
-    if (online_ && send_online_epoch == online_epoch_ && send_tx_epoch == tx_epoch_) {
-      if (clearing_awaiting_handshake &&
-          host_session_state_ == HostSessionState::kAwaitingNewSessionTx) {
-        host_session_state_ = HostSessionState::kActive;
-      }
-      tx_remaining_payload_bytes_ = PayloadRemainingAfter(tx_remaining_payload_bytes_, chunk);
-    }
     offset += chunk_len;
   }
 
@@ -487,6 +495,8 @@ void UsbSession::OnBulkInUnbound() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     tx_closed_ = true;
+    tx_chunk_in_flight_ = false;
+    tx_has_more_chunks_ = false;
     tx_done_ = true;
     tx_status_ = ZX_ERR_PEER_CLOSED;
   }
@@ -709,8 +719,24 @@ void UsbSession::TxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
       if (completion.request().has_value()) {
         bulk_in_ep_.PutRequest(usb::FidlRequest(std::move(*completion.request())));
       }
-      tx_status_ = completion.status().value_or(ZX_ERR_IO);
+      const zx_status_t status = completion.status().value_or(ZX_ERR_IO);
+      tx_status_ = status;
       tx_done_ = true;
+      tx_chunk_in_flight_ = false;
+      // Commit post-transfer framing state on the dispatcher thread so an immediately following
+      // RxComplete() observes the completed TX even before the writer thread wakes from `tx_cv_`.
+      const bool commit_state =
+          lifecycle_ == Lifecycle::kRunning && !tx_closed_ && status == ZX_OK && online_ &&
+          tx_pending_online_epoch_ == online_epoch_ && tx_pending_tx_epoch_ == tx_epoch_;
+      if (commit_state) {
+        if (tx_pending_clearing_awaiting_handshake_ &&
+            host_session_state_ == HostSessionState::kAwaitingNewSessionTx) {
+          host_session_state_ = HostSessionState::kActive;
+        }
+        tx_remaining_payload_bytes_ = tx_pending_remaining_payload_bytes_;
+      } else {
+        tx_has_more_chunks_ = false;
+      }
     }
   }
   tx_cv_.notify_all();

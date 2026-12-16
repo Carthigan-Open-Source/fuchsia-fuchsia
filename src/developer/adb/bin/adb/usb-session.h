@@ -180,7 +180,13 @@ class UsbSession : public fidl::WireAsyncEventHandler<fuchsia_hardware_adb::UsbA
 
   bool tx_closed_ __TA_GUARDED(mutex_) = false;
   bool tx_offline_ __TA_GUARDED(mutex_) = false;
-  bool tx_in_flight_ __TA_GUARDED(mutex_) = false;
+  bool tx_writer_active_ __TA_GUARDED(mutex_) = false;
+  bool tx_chunk_in_flight_ __TA_GUARDED(mutex_) = false;
+  bool tx_has_more_chunks_ __TA_GUARDED(mutex_) = false;
+  size_t tx_pending_remaining_payload_bytes_ __TA_GUARDED(mutex_) = 0;
+  bool tx_pending_clearing_awaiting_handshake_ __TA_GUARDED(mutex_) = false;
+  uint64_t tx_pending_online_epoch_ __TA_GUARDED(mutex_) = 0;
+  uint64_t tx_pending_tx_epoch_ __TA_GUARDED(mutex_) = 0;
   bool tx_done_ __TA_GUARDED(mutex_) = false;
   zx_status_t tx_status_ __TA_GUARDED(mutex_) = ZX_OK;
   uint32_t payload_cnt_ __TA_GUARDED(mutex_) = 0;
