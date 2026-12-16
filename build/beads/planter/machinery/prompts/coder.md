@@ -190,11 +190,21 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `srcs` with `embed = [":<lib>"]`.
 - **Python**: Load `py_library` (`@rules_python//python:py_library.bzl`), `py_zipapp_binary`
   (`//build/bazel/rules/python:py_zipapp_binary.bzl`), and `host_py_test`
-  (`//build/bazel/rules/host_tests:host_py_test.bzl`).
+  (`//build/bazel/rules/host_tests:host_py_test.bzl`). In all three, list the target of every
+  directly imported module in `deps` (`py_zipapp_binary` packages only its `deps`). Pyrefly checks
+  `py_library` and `host_py_test` (not `py_zipapp_binary`'s own sources) and fails on missing
+  imports (see `build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md`). Fix missing imports
+  via `deps` and `imports` (e.g. `[".."]`). Don't edit `.py` files (or add `# pyrefly: ignore`)
+  for remaining Pyrefly errors, since only build files may change; add `tags = ["no-pyrefly"]`
+  with `TODO(https://fxbug.dev/575968075)` (or a verified open bug) to the failing `py_library` or
+  `host_py_test` instead.
   - `python_library` -> `py_library` (synced by `fx bazel2gn`; `library_deps` -> `deps`; for
     `data_package_name`/`data_sources`, stage `<pkg>/__init__.py` via `write_file` in `srcs` and
     files via `copy_file` in `data`; for `source_root`/`library_name`, use package-relative `srcs`
-    and `imports = ["."]` without `path_overwrite`/`raw_attribute`; omit `enable_mypy`).
+    and `imports = ["."]` without `path_overwrite`/`raw_attribute`; don't copy `enable_mypy`,
+    but in Case 2, if the GN target ran mypy (no `enable_mypy = false`), add
+    `# @bazel2gn:raw_attribute:enable_mypy = true` under a short comment saying GN consumers
+    still run mypy and need this library's types).
   - `python_binary` -> `py_zipapp_binary` (`main_source` -> `main` and included in `srcs`,
     `unbuffered_output`, `data_sources`, `data_package_name`; omit default `output_name =
     "<name>.pyz"`, `main_callable = "main"`, and `target_compatible_with`, and do NOT add
