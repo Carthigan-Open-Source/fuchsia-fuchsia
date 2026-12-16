@@ -291,7 +291,10 @@ class FfxTests(unittest.TestCase):
         stale_usb = custom_types.UsbAddress(target_id=7)
         observed_addr_during_check: custom_types.TargetAddr | None = None
 
-        def _record_addr(instance: ffx_impl.FfxImpl) -> None:
+        def _record_addr(
+            instance: ffx_impl.FfxImpl,
+            timeout: float | None = None,  # pylint: disable=unused-argument
+        ) -> None:
             nonlocal observed_addr_during_check
             observed_addr_during_check = instance._target_addr
 
@@ -312,6 +315,141 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called_once()
         self.assertEqual(observed_addr_during_check, expected_usb)
         self.assertEqual(ffx_obj._target_addr, expected_usb)
+
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_ffx_init_uses_default_timeout(
+        self,
+        mock_check_connection: mock.Mock,
+    ) -> None:
+        """Verify FfxImpl() passes DEFAULT_INIT_TIMEOUT_SECS to check_connection()."""
+        ffx_obj = ffx_impl.FfxImpl(
+            target_name=_INPUT_ARGS["target_query"],
+            config_data=_INPUT_ARGS["ffx_config_data"],
+        )
+        mock_check_connection.assert_called_once_with(
+            ffx_obj, timeout=ffx_interface.DEFAULT_INIT_TIMEOUT_SECS
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "get_target_address",
+        return_value=custom_types.UsbAddress(target_id=42),
+        autospec=True,
+    )
+    def test_ffx_init_usb_budgets_remaining_timeout(
+        self,
+        mock_get_target_address: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify FfxImpl() budgets remaining timeout across USB refresh and check_connection()."""
+        mock_time.monotonic.side_effect = (100.0, 105.0)
+        ffx_obj = ffx_impl.FfxImpl(
+            target_name=_INPUT_ARGS["target_query"],
+            config_data=_INPUT_ARGS["ffx_config_data"],
+            target_addr=custom_types.UsbAddress(target_id=7),
+            device_address_change=self.device_address_change,
+        )
+        mock_get_target_address.assert_called_once_with(
+            ffx_obj,
+            refresh=True,
+            timeout=ffx_interface.DEFAULT_INIT_TIMEOUT_SECS,
+        )
+        mock_check_connection.assert_called_once_with(
+            ffx_obj, timeout=ffx_interface.DEFAULT_INIT_TIMEOUT_SECS - 5.0
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "get_target_address",
+        return_value=custom_types.UsbAddress(target_id=42),
+        autospec=True,
+    )
+    def test_ffx_init_usb_timeout_expired_before_check_connection(
+        self,
+        _mock_get_target_address: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify FfxImpl() raises FfxTimeoutError when USB refresh consumes the budget."""
+        mock_time.monotonic.side_effect = (
+            100.0,
+            100.0 + ffx_interface.DEFAULT_INIT_TIMEOUT_SECS,
+        )
+        with self.assertRaisesRegex(
+            ffx_errors.FfxTimeoutError,
+            rf"{re.escape(str(ffx_interface.DEFAULT_INIT_TIMEOUT_SECS))}s.*{_TARGET_NAME}",
+        ):
+            ffx_impl.FfxImpl(
+                target_name=_INPUT_ARGS["target_query"],
+                config_data=_INPUT_ARGS["ffx_config_data"],
+                target_addr=custom_types.UsbAddress(target_id=7),
+                device_address_change=self.device_address_change,
+            )
+        mock_check_connection.assert_not_called()
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "get_target_address",
+        side_effect=ffx_errors.FfxCommandError("No 'Usb' address found"),
+        autospec=True,
+    )
+    def test_ffx_init_usb_command_error_at_deadline_raises_timeout(
+        self,
+        _mock_get_target_address: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify FfxImpl() converts USB refresh FfxCommandError to FfxTimeoutError at deadline."""
+        mock_time.monotonic.side_effect = (
+            100.0,
+            100.0 + ffx_interface.DEFAULT_INIT_TIMEOUT_SECS,
+        )
+        with self.assertRaisesRegex(
+            ffx_errors.FfxTimeoutError,
+            rf"{re.escape(str(ffx_interface.DEFAULT_INIT_TIMEOUT_SECS))}s.*{_TARGET_NAME}.*No 'Usb' address found",
+        ) as ctx:
+            ffx_impl.FfxImpl(
+                target_name=_INPUT_ARGS["target_query"],
+                config_data=_INPUT_ARGS["ffx_config_data"],
+                target_addr=custom_types.UsbAddress(target_id=7),
+                device_address_change=self.device_address_change,
+            )
+        self.assertIsInstance(
+            ctx.exception.__cause__, ffx_errors.FfxCommandError
+        )
+        mock_check_connection.assert_not_called()
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "get_target_address",
+        side_effect=ffx_errors.FfxCommandError("ffx error"),
+        autospec=True,
+    )
+    def test_ffx_init_usb_command_error_propagates_when_not_timed_out(
+        self,
+        _mock_get_target_address: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify FfxImpl() propagates USB refresh FfxCommandError before deadline."""
+        mock_time.monotonic.side_effect = (100.0, 105.0)
+        with self.assertRaisesRegex(ffx_errors.FfxCommandError, "ffx error"):
+            ffx_impl.FfxImpl(
+                target_name=_INPUT_ARGS["target_query"],
+                config_data=_INPUT_ARGS["ffx_config_data"],
+                target_addr=custom_types.UsbAddress(target_id=7),
+                device_address_change=self.device_address_change,
+            )
+        mock_check_connection.assert_not_called()
 
     def test_ffx_init_with_target_addr_raises_when_no_device_address_change(
         self,
@@ -381,6 +519,17 @@ class FfxTests(unittest.TestCase):
             self.ffx_obj_with_ip.check_connection()
 
         mock_wait_for_rcs_connection.assert_called()
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl, "wait_for_rcs_connection", autospec=True
+    )
+    def test_check_connection_non_positive_timeout_fails_fast(
+        self, mock_wait_for_rcs_connection: mock.Mock
+    ) -> None:
+        """Verify check_connection(timeout=0) fails fast without waiting."""
+        with self.assertRaises(ValueError):
+            self.ffx_obj_with_ip.check_connection(timeout=0)
+        mock_wait_for_rcs_connection.assert_not_called()
 
     @mock.patch.object(
         ffx_impl.FfxImpl,
