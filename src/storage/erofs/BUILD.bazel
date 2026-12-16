@@ -28,6 +28,7 @@ rustc_library(
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fuchsia-sync",
+        "//src/storage/erofs/zmap",
         "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
         "//third_party/lz4/rust:lz4",
         "//third_party/rust_crates/vendor:bitflags",

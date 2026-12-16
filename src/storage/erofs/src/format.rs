@@ -5,6 +5,7 @@
 //! Raw on-disk format structs for erofs. See
 //! https://erofs.docs.kernel.org/en/latest/ondisk/core_ondisk.html for more details.
 
+pub use erofs_zmap::LClusterIndex;
 use static_assertions::assert_eq_size;
 use zerocopy::byteorder::little_endian::{U16 as LEU16, U32 as LEU32, U64 as LEU64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -233,23 +234,3 @@ pub struct CompressionMapHeader {
     pub lcluster_bits: u8,
 }
 assert_eq_size!(CompressionMapHeader, [u8; 8]);
-
-/// Logical cluster index entry, for the legacy CompressedFull data layout. One of these exists per
-/// logical cluster in the inode data.
-#[derive(Debug, Clone, Copy, KnownLayout, FromBytes, IntoBytes, Immutable, Unaligned)]
-#[repr(C)]
-pub struct LClusterIndex {
-    /// Advisory bits (including cluster type).
-    pub advisory_flags: LEU16,
-    /// If this logical cluster is a HEAD cluster, this holds the offset into the cluster where the
-    /// data actually starts. The variable-length extents that map to physical clusters are not
-    /// aligned in any meaningful way and can start in the middle of a logical cluster.
-    pub extent_start_offset: LEU16,
-    /// Depending on if this logical cluster is a HEAD/PLAIN or NONHEAD type, this has two
-    /// different interpretations -
-    ///  - For HEAD and PLAIN types, this is the 4-byte block address for the physical cluster.
-    ///  - For NONHEAD, this is two 2-byte values. [0] is the distance back to its HEAD lcluster,
-    ///    and [1] is the distance forward to the next HEAD lcluster.
-    pub data_union: [u8; 4],
-}
-assert_eq_size!(LClusterIndex, [u8; 8]);

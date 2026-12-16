@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "zmap",
+    srcs = [
+        "src/lib.rs",
+    ],
+    crate_name = "erofs_zmap",
+    edition = "2024",
+    visibility = [
+        "//src/storage/erofs:__subpackages__",
+        "//src/storage/lib/blob_pager_and_verifier:__pkg__",
+        "//src/storage/lib/block_server:__pkg__",
+        "//src/storage/lib/mapping:__pkg__",
+    ],
+    deps = [
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "zmap_test",
+    crate = ":zmap",
+    edition = "2024",
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "zmap_host_test",
+    binary_name = "zmap_test",
+)
+
+fx_unittest_package(
+    name = "erofs-zmap-tests",
+    unit_tests = [":zmap_test"],
+)

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+pub use erofs_zmap::ZmapReader;
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -72,6 +73,14 @@ impl Reader for VecReader {
         let slice = self.data.get(offset_for_range..offset_for_range + data.len()).unwrap();
         data.clone_from_slice(slice);
         Ok(())
+    }
+}
+
+impl erofs_zmap::ZmapReader for VecReader {
+    type Error = ReaderError;
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        <Self as Reader>::read(self, offset, buf)
     }
 }
 
