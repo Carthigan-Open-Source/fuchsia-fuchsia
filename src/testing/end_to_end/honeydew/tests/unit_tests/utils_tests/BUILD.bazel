@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "common_utils_test",
+    testonly = True,
+    srcs = ["common_utils_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+        "//third_party/parameterized",
+    ],
+)
+
+host_py_test(
+    name = "decorators_test",
+    testonly = True,
+    srcs = ["decorators_test.py"],
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing implicit-any-lambda
+    # Pyrefly error in decorators_test.py and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/honeydew"],
+)
+
+host_py_test(
+    name = "host_shell_test",
+    testonly = True,
+    srcs = ["host_shell_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/parameterized",
+    ],
+)
+
+host_py_test(
+    name = "http_utils_test",
+    testonly = True,
+    srcs = ["http_utils_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/parameterized",
+    ],
+)
