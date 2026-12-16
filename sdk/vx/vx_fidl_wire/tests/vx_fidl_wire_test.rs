@@ -9,10 +9,15 @@ use vx_fidl_walk::{
     OP_BOOL, OP_STRING, OP_STRUCT, struct_pad_op, type_header, validate, validate_transactional,
 };
 use vx_fidl_wire::{
-    Envelope, FIDL_ALLOC_PRESENT, FIDL_DYNAMIC_FLAGS_FLEXIBLE, FIDL_DYNAMIC_FLAGS_KNOWN_MASK,
-    FIDL_DYNAMIC_FLAGS_STRICT, FIDL_HEADER_SIZE, ZX_OBJ_TYPE_NONE, ZX_RIGHT_SAME_RIGHTS, all_zero,
-    check_header, check_header_with_flags, is_valid_utf8, validate_envelope,
-    validate_handle_rights, write_header,
+    Envelope, EnvelopeKind, FIDL_ALLOC_PRESENT, FIDL_DYNAMIC_FLAGS_FLEXIBLE,
+    FIDL_DYNAMIC_FLAGS_KNOWN_MASK, FIDL_DYNAMIC_FLAGS_STRICT, FIDL_EPITAPH_SIZE,
+    FIDL_FRAMEWORK_ERR_REPLY_SIZE, FIDL_FRAMEWORK_ERR_UNION_ORDINAL,
+    FIDL_FRAMEWORK_ERR_UNKNOWN_METHOD, FIDL_HEADER_SIZE, FIDL_ORDINAL_EPITAPH, Header, UnionHeader,
+    ZX_OBJ_TYPE_NONE, ZX_RIGHT_SAME_RIGHTS, all_zero, check_header, check_header_with_flags,
+    decode_epitaph_raw, is_valid_utf8, parse_header, validate_envelope, validate_handle_rights,
+    validate_union_header, validate_vector_header, write_envelope_inline, write_envelope_ool,
+    write_envelope_zero, write_header, write_union_absent, write_union_inline, write_union_ool,
+    write_vec_header,
 };
 
 #[repr(C, align(8))]
@@ -34,11 +39,40 @@ fn wire_header_envelope_and_persist_helpers() {
     assert!(validate_envelope(&zero_env.0[..8]) == Some(Envelope::Zero));
 
     let mut inline_env = Aligned64([0u8; 64]);
-    inline_env.0[..4].copy_from_slice(&42u32.to_le_bytes());
-    inline_env.0[6..8].copy_from_slice(&1u16.to_le_bytes());
+    assert!(write_envelope_inline(&mut inline_env.0, 0, 42, 0));
+    assert!(!write_envelope_inline(&mut inline_env.0, 0, 42, 2));
+    assert!(!write_envelope_inline(&mut inline_env.0[..7], 0, 42, 0));
     assert!(
         validate_envelope(&inline_env.0[..8])
             == Some(Envelope::Inline { value: 42, num_handles: 0 })
+    );
+
+    let mut fw_reply = Aligned64([0u8; 64]);
+    assert!(!write_union_inline(&mut fw_reply.0, FIDL_HEADER_SIZE, 0, 0, 0));
+    assert!(!write_union_inline(
+        &mut fw_reply.0[..FIDL_HEADER_SIZE + 15],
+        FIDL_HEADER_SIZE,
+        3,
+        0,
+        0
+    ));
+    assert!(write_union_inline(
+        &mut fw_reply.0[..FIDL_FRAMEWORK_ERR_REPLY_SIZE],
+        FIDL_HEADER_SIZE,
+        FIDL_FRAMEWORK_ERR_UNION_ORDINAL,
+        FIDL_FRAMEWORK_ERR_UNKNOWN_METHOD as u32,
+        0,
+    ));
+    assert!(
+        validate_union_header(
+            &fw_reply.0[FIDL_HEADER_SIZE..FIDL_FRAMEWORK_ERR_REPLY_SIZE],
+            3,
+            true,
+            false
+        ) == Some(UnionHeader::Known {
+            ordinal: FIDL_FRAMEWORK_ERR_UNION_ORDINAL,
+            env_kind: EnvelopeKind::Inline,
+        })
     );
 
     // Persistence header round-trip.
@@ -239,4 +273,61 @@ fn dynamic_flags_rfc0138_accepts_all_values_on_known_ordinal() {
         validate_transactional(&[], None, true, true, ordinal ^ 1, &buf.0[..FIDL_HEADER_SIZE], &[]),
         None
     );
+}
+
+#[test]
+fn parse_header_epitaph_and_wire_writers() {
+    let mut buf = Aligned64([0xFFu8; 64]);
+    let ordinal = 0x0102_0304_0506_0708u64;
+    assert!(write_header(&mut buf.0[..FIDL_HEADER_SIZE], 9, ordinal, true));
+    assert!(
+        parse_header(&buf.0[..FIDL_HEADER_SIZE])
+            == Some(Header {
+                ordinal: core::num::NonZeroU64::new(ordinal).unwrap(),
+                txid: 9,
+                dynamic_flags: FIDL_DYNAMIC_FLAGS_FLEXIBLE,
+            })
+    );
+    assert!(parse_header(&buf.0[1..FIDL_HEADER_SIZE + 1]).is_none());
+    assert!(parse_header(&buf.0[..FIDL_HEADER_SIZE - 1]).is_none());
+    assert!(write_header(&mut buf.0[..FIDL_HEADER_SIZE], 1, 0, false));
+    assert!(parse_header(&buf.0[..FIDL_HEADER_SIZE]).is_none());
+
+    // Epitaph decoding.
+    buf.0.fill(0);
+    assert!(write_header(&mut buf.0[..FIDL_EPITAPH_SIZE], 0, FIDL_ORDINAL_EPITAPH, false));
+    buf.0[16..20].copy_from_slice(&(-25i32).to_le_bytes());
+    assert_eq!(decode_epitaph_raw(&buf.0[..FIDL_EPITAPH_SIZE]), Some(-25));
+    buf.0[20] = 1; // Non-zero trailing padding rejected.
+    assert_eq!(decode_epitaph_raw(&buf.0[..FIDL_EPITAPH_SIZE]), None);
+    buf.0[20] = 0;
+    assert!(write_header(&mut buf.0[..FIDL_EPITAPH_SIZE], 1, FIDL_ORDINAL_EPITAPH, false));
+    assert_eq!(decode_epitaph_raw(&buf.0[..FIDL_EPITAPH_SIZE]), None);
+    assert_eq!(decode_epitaph_raw(&buf.0[..FIDL_EPITAPH_SIZE + 8]), None);
+
+    // Vector, envelope, and union writers moved from `enc`.
+    assert!(write_vec_header(&mut buf.0, 0, 5, true));
+    assert_eq!(validate_vector_header(&buf.0[..16], 10, 1, false), Some(Some(5)));
+    assert!(write_vec_header(&mut buf.0, 0, 0, false));
+    assert_eq!(validate_vector_header(&buf.0[..16], 10, 1, true), Some(None));
+    assert!(!write_vec_header(&mut buf.0, 0, 1, false));
+
+    assert!(write_envelope_zero(&mut buf.0, 0));
+    assert!(validate_envelope(&buf.0[..8]) == Some(Envelope::Zero));
+    assert!(write_envelope_ool(&mut buf.0, 0, 16, 2));
+    assert!(
+        validate_envelope(&buf.0[..8])
+            == Some(Envelope::OutOfLine { num_bytes: 16, num_handles: 2 })
+    );
+    assert!(!write_envelope_ool(&mut buf.0, 0, 12, 0));
+    assert!(!write_envelope_ool(&mut buf.0, 0, 8, 3));
+
+    assert!(write_union_absent(&mut buf.0, 0));
+    assert!(validate_union_header(&buf.0[..16], 4, false, true) == Some(UnionHeader::Absent));
+    assert!(write_union_ool(&mut buf.0, 0, 2, 24, 1));
+    assert!(
+        validate_union_header(&buf.0[..16], 4, false, false)
+            == Some(UnionHeader::Known { ordinal: 2, env_kind: EnvelopeKind::OutOfLine })
+    );
+    assert!(!write_union_ool(&mut buf.0, 0, 0, 24, 0));
 }

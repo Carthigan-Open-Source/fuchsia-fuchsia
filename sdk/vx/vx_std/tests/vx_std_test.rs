@@ -630,7 +630,8 @@ fn test_opaque_const_constructors_and_sealed_map_set_lifecycle() {
     assert_eq!(EMPTY_HASH_SET.len(), 0);
     assert_eq!(EMPTY_HASH_SET.capacity(), 0);
 
-    // Self-sealing RawU64Map and RawBytesMap with idempotent sealed_drop.
+    // Self-sealing RawU64Map (explicit sealed_drop followed by Drop must be
+    // idempotent and not double-free) and RawBytesMap (automatic Drop).
     {
         let mut raw_u64 = RawU64Map::new(8, 8).unwrap();
         let v: u64 = 0xCAFE_BABE;
@@ -643,8 +644,8 @@ fn test_opaque_const_constructors_and_sealed_map_set_lifecycle() {
         assert_eq!(raw_u64.len(), 1);
         assert!(raw_u64.capacity() >= 8);
         raw_u64.sealed_drop();
-        assert!(raw_u64.is_empty());
-        assert_eq!(raw_u64.capacity(), 0);
+        assert_eq!(runtime_live_allocs(), 0);
+        drop(raw_u64);
         assert_eq!(runtime_live_allocs(), 0);
 
         let mut raw_bytes = RawBytesMap::new(8, 8).unwrap();
@@ -656,9 +657,7 @@ fn test_opaque_const_constructors_and_sealed_map_set_lifecycle() {
         }
         assert_eq!(raw_bytes.len(), 1);
         assert_eq!(runtime_live_allocs(), 2);
-        raw_bytes.sealed_drop();
-        assert!(raw_bytes.is_empty());
-        assert_eq!(raw_bytes.capacity(), 0);
+        drop(raw_bytes);
         assert_eq!(runtime_live_allocs(), 0);
     }
     runtime_assert_clean();

@@ -13,28 +13,20 @@
 
 use core::mem::MaybeUninit;
 use vx_async::{PacketAction, ReceiverSlot};
+use vx_core::instantiate_zst;
 use vx_fidl_wire::{
-    FIDL_AT_REST_FLAGS_0_USE_V2, FIDL_DYNAMIC_FLAGS_FLEXIBLE, FIDL_ENVELOPE_FLAGS_INLINING,
-    FIDL_HEADER_SIZE, FIDL_MAGIC_NUMBER_INITIAL,
+    FIDL_DYNAMIC_FLAGS_FLEXIBLE, FIDL_FRAMEWORK_ERR_REPLY_SIZE, FIDL_FRAMEWORK_ERR_UNION_ORDINAL,
+    FIDL_FRAMEWORK_ERR_UNKNOWN_METHOD, FIDL_HEADER_SIZE, FIDL_ORDINAL_EPITAPH, parse_header,
+    write_union_inline,
 };
 use vx_zx::{AsHandleRef, Channel, HandleInfo, HandleRef, Port, Signals, Status};
 
 use crate::{AlignedBuf, FidlProtocol, ProtocolOpenness, Responder};
 
-/// Canonical FIDL v2 epitaph ordinal (`0xFFFF_FFFF_FFFF_FFFF`).
-/// Servers MUST reject incoming epitaphs even on `open`/`ajar` protocols.
-const FIDL_ORDINAL_EPITAPH: u64 = 0xFFFF_FFFF_FFFF_FFFF;
-
-/// Exact byte length of an RFC-0138 `FrameworkErr::UnknownMethod` reply (`32`).
-const FRAMEWORK_ERR_REPLY_BYTES: usize = 32;
-
-/// RFC-0138 `fidl.FrameworkErr::UNKNOWN_METHOD` (`-2i32`).
-const FRAMEWORK_ERR_UNKNOWN_METHOD: i32 = -2;
-
 /// Byte capacity of the cold RFC-0138 unknown-interaction drain buffer used
 /// when an unknown flexible request exceeds a protocol's known-method `MsgBuf`.
 ///
-/// `[INTENTIONAL_DIVERGENCE: #![no_std] bounded-stack RFC-0138 unknown-interaction drain caps oversized unknown flexible requests at 256 bytes and 8 handles (closing the channel cleanly without handle leaks if exceeded), contrasting with upstream Fuchsia heap-allocated 64 KiB / 64-handle buffers (`~/git/fuchsia/src/lib/fidl/rust/fidl/src/server.rs`), so verified servers remain within tight stack budgets.]`
+/// `[INTENTIONAL_DIVERGENCE: #![no_std] bounded-stack RFC-0138 unknown-interaction drain caps oversized unknown flexible requests at 256 bytes and 8 handles (closing the channel cleanly without handle leaks if exceeded), contrasting with upstream Fuchsia heap-allocated 64 KiB / 64-handle buffers (`src/lib/fidl/rust/fidl/src/server.rs`), so verified servers remain within tight stack budgets.]`
 pub const UNKNOWN_DRAIN_BYTES: usize = 256;
 
 /// Handle capacity of the cold RFC-0138 unknown-interaction drain buffer used
@@ -47,6 +39,15 @@ pub const UNKNOWN_DRAIN_HANDLES: usize = 8;
 /// after reading one message and its handles from `chan`.
 pub type RawFidlDispatchFn = fn(HandleRef<'_>, &[u8], &mut [HandleInfo], *mut u8) -> PacketAction;
 
+/// Type-erased fallible FIDL message dispatch callback invoked by
+/// [`try_dispatch_channel_msg_raw`]: returns `None` when decoding fails (or
+/// `ctx` is null), `Some(Ok(()))` when handled, or `Some(Err(err))` on handler
+/// failure.
+pub type RawTryFidlDispatchFn =
+    fn(HandleRef<'_>, &[u8], &mut [HandleInfo], *mut u8) -> Option<Result<(), Status>>;
+
+const _: () = assert!(core::mem::size_of::<Option<Result<(), Status>>>() <= 8);
+
 /// Close every remaining non-invalid handle in `handles`, clearing each slot's
 /// handle field to [`vx_zx::NullableHandle::invalid()`] so subsequent drops
 /// never double-close consumed handles.
@@ -55,6 +56,42 @@ pub fn close_handle_infos(handles: &mut [HandleInfo]) {
     for slot in handles.iter_mut() {
         drop(slot.take_handle());
     }
+}
+
+struct CloseHandlesGuard<'a>(&'a mut [HandleInfo]);
+
+impl Drop for CloseHandlesGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        close_handle_infos(self.0);
+    }
+}
+
+#[repr(C, align(8))]
+struct AlignedHeader([u8; FIDL_HEADER_SIZE]);
+
+#[inline(always)]
+fn read_channel_msg_uninit<'m, 'h>(
+    chan: HandleRef<'_>,
+    msg_buf: &'m mut [MaybeUninit<u8>],
+    handle_buf: &'h mut [HandleInfo],
+) -> Result<(&'m [u8], &'h mut [HandleInfo]), Status> {
+    // SAFETY: `chan` is a borrowed live channel handle valid for this call.
+    let channel = unsafe { Channel::from_handle_ref(chan) };
+    let msg_cap = msg_buf.len();
+    let (nbytes, nhandles) = channel.read_etc_uninit(msg_buf, handle_buf)?;
+    if nbytes > msg_cap || nhandles > handle_buf.len() {
+        close_handle_infos(handle_buf);
+        return Err(Status::INVALID_ARGS);
+    }
+    // SAFETY: `read_etc_uninit` succeeded and initialized the first `nbytes <= msg_cap` bytes
+    // of `msg_buf`.
+    let msg = unsafe { core::slice::from_raw_parts(msg_buf.as_ptr().cast::<u8>(), nbytes) };
+    let Some(handles) = handle_buf.get_mut(..nhandles) else {
+        close_handle_infos(handle_buf);
+        return Err(Status::INVALID_ARGS);
+    };
+    Ok((msg, handles))
 }
 
 /// Non-generic core of FIDL channel server dispatch, compiled and verified once
@@ -83,41 +120,14 @@ pub fn dispatch_channel_msg_raw(
     if !observed.contains(Signals::CHANNEL_READABLE) {
         return PacketAction::Close;
     }
-    // SAFETY: `chan` is a borrowed live channel handle valid for this call.
-    let channel = unsafe { Channel::from_handle_ref(chan.as_handle_ref()) };
-    let msg_cap = msg_buf.len();
-    let Ok((nbytes, nhandles)) = channel.read_etc_uninit(msg_buf, handle_buf) else {
+    let Ok((msg, handles)) = read_channel_msg_uninit(chan.as_handle_ref(), msg_buf, handle_buf)
+    else {
         return PacketAction::Close;
     };
-    if nbytes > msg_cap || nhandles > handle_buf.len() {
-        close_handle_infos(handle_buf);
-        return PacketAction::Close;
-    }
-    // SAFETY: `read_etc_uninit` succeeded and initialized the first `nbytes <= msg_cap` bytes
-    // of `msg_buf`.
-    let msg = unsafe { core::slice::from_raw_parts(msg_buf.as_ptr() as *const u8, nbytes) };
-    let Some(handles) = handle_buf.get_mut(..nhandles) else {
-        close_handle_infos(handle_buf);
-        return PacketAction::Close;
-    };
-    let action = dispatch(chan.as_handle_ref(), msg, handles, ctx);
-    close_handle_infos(handles);
-    action
+    let guard = CloseHandlesGuard(handles);
+    dispatch(chan.as_handle_ref(), msg, guard.0, ctx)
 }
 
-/// Handle an unrecognized request on a non-closed (`Ajar` or `Open`) protocol
-/// per RFC-0138 (`0138_handling_unknown_interactions.md`).
-///
-/// - Rejects truncated/malformed FIDL v2 headers, zero/epitaph ordinals, known
-///   ordinals in `known_ordinals` (malformed known-method requests), and unknown
-///   strict requests (`(dynamic_flags & FLEXIBLE) == 0`) with [`PacketAction::Close`].
-/// - Accepts unknown flexible one-way (`txid == 0`) requests on `Ajar`/`Open`
-///   with [`PacketAction::Rearm`].
-/// - On unknown flexible two-way (`txid != 0`) requests: closes on `Ajar`, or
-///   sends the exact 32-byte RFC-0138 `FrameworkErr::UnknownMethod` (`-2i32`)
-///   reply and returns [`PacketAction::Rearm`] on `Open`.
-///
-/// `[INTENTIONAL_DIVERGENCE: Curry's #![no_std] transport handles unknown flexible interactions directly (accepting one-way calls, replying FrameworkErr::UnknownMethod on two-way calls, and closing attached handles) without invoking a user-level unknown-method callback (contrasting with upstream RFC-0138 / server_suite kOnReceivedUnknownMethod), keeping generated <Proto>Request enums exhaustive with zero overhead on existing servers.]`
 /// Decode an RFC-0138 [`FidlProtocol::OPENNESS_TABLE`] pointer into
 /// `(openness, known_ordinals)`.
 ///
@@ -148,6 +158,40 @@ unsafe fn decode_openness_table<'a>(openness_table: *const u64) -> (ProtocolOpen
     (openness, ordinals)
 }
 
+#[curry::verified]
+fn parse_unknown_flexible_header(msg: &[u8]) -> Option<(u32, u64)> {
+    let hdr_bytes = msg.get(..FIDL_HEADER_SIZE)?;
+    let mut aligned_hdr = AlignedHeader([0u8; FIDL_HEADER_SIZE]);
+    aligned_hdr.0.copy_from_slice(hdr_bytes);
+    let hdr = parse_header(&aligned_hdr.0)?;
+    let ordinal = hdr.ordinal.get();
+    if ordinal == FIDL_ORDINAL_EPITAPH || (hdr.dynamic_flags & FIDL_DYNAMIC_FLAGS_FLEXIBLE) == 0 {
+        return None;
+    }
+    Some((hdr.txid, ordinal))
+}
+
+#[repr(C, align(8))]
+struct AlignedReply([u8; FIDL_FRAMEWORK_ERR_REPLY_SIZE]);
+
+#[curry::verified]
+fn send_unknown_method_reply(chan: HandleRef<'_>, txid: u32, ordinal: u64) -> PacketAction {
+    let mut reply_buf = AlignedReply([0u8; FIDL_FRAMEWORK_ERR_REPLY_SIZE]);
+    if !write_union_inline(
+        &mut reply_buf.0,
+        FIDL_HEADER_SIZE,
+        FIDL_FRAMEWORK_ERR_UNION_ORDINAL,
+        FIDL_FRAMEWORK_ERR_UNKNOWN_METHOD as u32,
+        0,
+    ) {
+        return PacketAction::Close;
+    }
+    match Responder::new(chan, txid, ordinal).write_and_send(true, &mut reply_buf.0, &mut []) {
+        Ok(()) => PacketAction::Rearm,
+        Err(_) => PacketAction::Close,
+    }
+}
+
 /// Handle an unrecognized request on a non-closed (`Ajar` or `Open`) protocol
 /// per RFC-0138 (`0138_handling_unknown_interactions.md`).
 ///
@@ -172,25 +216,11 @@ pub unsafe fn handle_unknown_request_non_closed(
     chan: HandleRef<'_>,
     msg: &[u8],
 ) -> PacketAction {
-    if msg.len() < FIDL_HEADER_SIZE {
-        return PacketAction::Close;
-    }
     // SAFETY: Caller upholds the `OPENNESS_TABLE` invariant.
     let (openness, known_ordinals) = unsafe { decode_openness_table(openness_table) };
-    let txid = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]);
-    let at_rest_0 = msg[4];
-    let dynamic_flags = msg[6];
-    let magic = msg[7];
-    let ordinal =
-        u64::from_le_bytes([msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15]]);
-    if magic != FIDL_MAGIC_NUMBER_INITIAL
-        || (at_rest_0 & FIDL_AT_REST_FLAGS_0_USE_V2) != FIDL_AT_REST_FLAGS_0_USE_V2
-        || ordinal == 0
-        || ordinal == FIDL_ORDINAL_EPITAPH
-        || (dynamic_flags & FIDL_DYNAMIC_FLAGS_FLEXIBLE) == 0
-    {
+    let Some((txid, ordinal)) = parse_unknown_flexible_header(msg) else {
         return PacketAction::Close;
-    }
+    };
     for &known in known_ordinals {
         if known == ordinal {
             return PacketAction::Close;
@@ -205,16 +235,37 @@ pub unsafe fn handle_unknown_request_non_closed(
     if openness != ProtocolOpenness::Open {
         return PacketAction::Close;
     }
-    let mut reply_buf = AlignedBuf::<FRAMEWORK_ERR_REPLY_BYTES>::uninit();
-    let reply = reply_buf.as_zeroed_mut();
-    reply[16..24].copy_from_slice(&3u64.to_le_bytes());
-    reply[24..28].copy_from_slice(&FRAMEWORK_ERR_UNKNOWN_METHOD.to_le_bytes());
-    reply[28..30].copy_from_slice(&0u16.to_le_bytes());
-    reply[30..32].copy_from_slice(&(FIDL_ENVELOPE_FLAGS_INLINING as u16).to_le_bytes());
-    match Responder::new(chan, txid, ordinal).send(true, reply, &mut []) {
-        Ok(()) => PacketAction::Rearm,
-        Err(_) => PacketAction::Close,
+    send_unknown_method_reply(chan, txid, ordinal)
+}
+
+#[cold]
+#[curry::verified]
+fn read_and_drain_unknown_header_status(
+    chan: HandleRef<'_>,
+    hdr_out: &mut [u8; FIDL_HEADER_SIZE],
+) -> Result<(), Status> {
+    let mut msg_buf = AlignedBuf::<UNKNOWN_DRAIN_BYTES>::uninit();
+    let mut handle_buf = [const { HandleInfo::invalid() }; UNKNOWN_DRAIN_HANDLES];
+    // SAFETY: `chan` is a borrowed live channel handle valid for this call.
+    let channel = unsafe { Channel::from_handle_ref(chan.as_handle_ref()) };
+    let (nbytes, nhandles) =
+        channel.read_etc_uninit(msg_buf.as_uninit_bytes_mut(), &mut handle_buf)?;
+    let res = if nbytes > UNKNOWN_DRAIN_BYTES || nhandles > UNKNOWN_DRAIN_HANDLES {
+        Err(Status::BUFFER_TOO_SMALL)
+    } else if nbytes < FIDL_HEADER_SIZE {
+        Err(Status::INVALID_ARGS)
+    } else {
+        // SAFETY: `read_etc_uninit` succeeded and initialized at least `FIDL_HEADER_SIZE` bytes.
+        let s = unsafe { core::slice::from_raw_parts(msg_buf.as_mut_ptr(), FIDL_HEADER_SIZE) };
+        hdr_out.copy_from_slice(s);
+        Ok(())
+    };
+    if let Some(hs) = handle_buf.get_mut(..nhandles) {
+        close_handle_infos(hs);
+    } else {
+        close_handle_infos(&mut handle_buf);
     }
+    res
 }
 
 /// Non-generic cold drain helper that reads one oversized message (up to
@@ -227,29 +278,7 @@ pub fn read_and_drain_unknown_header(
     chan: HandleRef<'_>,
     hdr_out: &mut [u8; FIDL_HEADER_SIZE],
 ) -> bool {
-    let mut msg_buf = AlignedBuf::<UNKNOWN_DRAIN_BYTES>::uninit();
-    let mut handle_buf = [const { HandleInfo::invalid() }; UNKNOWN_DRAIN_HANDLES];
-    // SAFETY: `chan` is a borrowed live channel handle valid for this call.
-    let channel = unsafe { Channel::from_handle_ref(chan.as_handle_ref()) };
-    let Ok((nbytes, nhandles)) =
-        channel.read_etc_uninit(msg_buf.as_uninit_bytes_mut(), &mut handle_buf)
-    else {
-        return false;
-    };
-    let ok = nbytes <= UNKNOWN_DRAIN_BYTES
-        && nhandles <= UNKNOWN_DRAIN_HANDLES
-        && nbytes >= FIDL_HEADER_SIZE;
-    if ok {
-        // SAFETY: `read_etc_uninit` succeeded and initialized at least `FIDL_HEADER_SIZE` bytes.
-        let s = unsafe { core::slice::from_raw_parts(msg_buf.as_mut_ptr(), FIDL_HEADER_SIZE) };
-        hdr_out.copy_from_slice(s);
-    }
-    if let Some(hs) = handle_buf.get_mut(..nhandles) {
-        close_handle_infos(hs);
-    } else {
-        close_handle_infos(&mut handle_buf);
-    }
-    ok
+    read_and_drain_unknown_header_status(chan, hdr_out).is_ok()
 }
 
 /// Non-generic cold handler for `ZX_ERR_BUFFER_TOO_SMALL` on `Ajar` / `Open`
@@ -266,12 +295,26 @@ pub unsafe fn drain_oversized_unknown_non_closed(
     openness_table: *const u64,
     chan: HandleRef<'_>,
 ) -> PacketAction {
-    let mut hdr = [0u8; FIDL_HEADER_SIZE];
-    if !read_and_drain_unknown_header(chan.as_handle_ref(), &mut hdr) {
+    let mut hdr = AlignedHeader([0u8; FIDL_HEADER_SIZE]);
+    if read_and_drain_unknown_header_status(chan.as_handle_ref(), &mut hdr.0).is_err() {
         return PacketAction::Close;
     }
-    // SAFETY: Caller upholds the `OPENNESS_TABLE` invariant.
-    unsafe { handle_unknown_request_non_closed(openness_table, chan, &hdr) }
+    // SAFETY: Caller upholds the `OPENNESS_TABLE` invariant, and `hdr.0` is 8-byte aligned.
+    unsafe { handle_unknown_request_non_closed(openness_table, chan, &hdr.0) }
+}
+
+#[curry::verified]
+fn read_channel_msg_packed(
+    chan: HandleRef<'_>,
+    msg_buf: &mut [MaybeUninit<u8>],
+    handle_buf: &mut [HandleInfo],
+) -> Result<u64, Status> {
+    let (msg, handles) = read_channel_msg_uninit(chan, msg_buf, handle_buf)?;
+    let (Ok(nb), Ok(nh)) = (u32::try_from(msg.len()), u32::try_from(handles.len())) else {
+        close_handle_infos(handles);
+        return Err(Status::INVALID_ARGS);
+    };
+    Ok((nb as u64) | ((nh as u64) << 32))
 }
 
 /// Non-generic core of FIDL channel server dispatch for `Ajar` / `Open`
@@ -317,35 +360,19 @@ pub unsafe fn dispatch_channel_msg_raw_open(
     } else {
         unsafe { core::slice::from_raw_parts_mut(handle_ptr, handle_cap) }
     };
-    // SAFETY: `chan` is a borrowed live channel handle valid for this call.
-    let channel = unsafe { Channel::from_handle_ref(chan.as_handle_ref()) };
-    let (nbytes, nhandles) = match channel.read_etc_uninit(msg_buf, handle_buf) {
-        Ok(pair) => pair,
+    let packed = match read_channel_msg_packed(chan.as_handle_ref(), msg_buf, handle_buf) {
+        Ok(packed) => packed,
         Err(Status::BUFFER_TOO_SMALL) => {
             // SAFETY: Caller upholds the `OPENNESS_TABLE` invariant.
             return unsafe { drain_oversized_unknown_non_closed(openness_table, chan) };
         }
         Err(_) => return PacketAction::Close,
     };
-    if nbytes > msg_cap || nhandles > handle_buf.len() {
-        close_handle_infos(handle_buf);
-        return PacketAction::Close;
-    }
-    // SAFETY: `read_etc_uninit` succeeded and initialized the first `nbytes <= msg_cap` bytes
-    // of `msg_buf`.
-    let msg = unsafe { core::slice::from_raw_parts(msg_buf.as_ptr() as *const u8, nbytes) };
-    let Some(handles) = handle_buf.get_mut(..nhandles) else {
-        close_handle_infos(handle_buf);
-        return PacketAction::Close;
-    };
-    struct CloseHandlesGuard<'a>(&'a mut [HandleInfo]);
-    impl Drop for CloseHandlesGuard<'_> {
-        #[inline(always)]
-        fn drop(&mut self) {
-            close_handle_infos(self.0);
-        }
-    }
-    let guard = CloseHandlesGuard(handles);
+    let nbytes = ((packed as u32) as usize).min(msg_buf.len());
+    let nhandles = ((packed >> 32) as usize).min(handle_buf.len());
+    // SAFETY: `read_channel_msg_packed` initialized the first `nbytes <= msg_buf.len()` bytes.
+    let msg = unsafe { core::slice::from_raw_parts(msg_buf.as_ptr().cast::<u8>(), nbytes) };
+    let guard = CloseHandlesGuard(&mut handle_buf[..nhandles]);
     let mut action = dispatch(chan.as_handle_ref(), msg, guard.0, ctx);
     if action == PacketAction::Close {
         // SAFETY: Caller upholds the `OPENNESS_TABLE` invariant.
@@ -371,6 +398,15 @@ fn openness_table_ptr<P: FidlProtocol>() -> *const u64 {
         );
     }
     P::OPENNESS_TABLE.as_ptr()
+}
+
+/// Handle an unrecognized request for FIDL protocol `P` per RFC-0138, safely
+/// validating `P::OPENNESS_TABLE` at compile time before delegating to
+/// [`handle_unknown_request_non_closed`].
+#[inline(always)]
+pub fn handle_unknown_request<P: FidlProtocol>(chan: HandleRef<'_>, msg: &[u8]) -> PacketAction {
+    // SAFETY: `openness_table_ptr::<P>()` validates `P::OPENNESS_TABLE`'s layout at compile time.
+    unsafe { handle_unknown_request_non_closed(openness_table_ptr::<P>(), chan, msg) }
 }
 
 struct TypedDispatchCtx<'a, S, F> {
@@ -454,6 +490,143 @@ where
     }
 }
 
+#[cold]
+#[curry::verified]
+unsafe fn try_drain_oversized_unknown(
+    openness_table: *const u64,
+    chan: HandleRef<'_>,
+) -> Result<bool, Status> {
+    if openness_table.is_null() {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    let mut hdr = AlignedHeader([0u8; FIDL_HEADER_SIZE]);
+    read_and_drain_unknown_header_status(chan.as_handle_ref(), &mut hdr.0)?;
+    // SAFETY: Caller upholds the `OPENNESS_TABLE` invariant, and `hdr.0` is 8-byte aligned.
+    match unsafe { handle_unknown_request_non_closed(openness_table, chan, &hdr.0) } {
+        PacketAction::Rearm => Ok(true),
+        PacketAction::Close | PacketAction::Stop => Err(Status::NOT_SUPPORTED),
+    }
+}
+
+/// Non-generic core of [`try_dispatch_channel_msg_with_buf`], compiled and
+/// verified once in `vx_fidl` (all 8 scalar arguments fit in AArch64 `x0..x7`).
+///
+/// Pass `core::ptr::null()` for `openness_table` on `Closed` protocols, or a
+/// valid [`FidlProtocol::OPENNESS_TABLE`] pointer on `Ajar`/`Open` protocols.
+///
+/// # Safety
+///
+/// If non-null, `openness_table` must satisfy the
+/// [`handle_unknown_request_non_closed`] precondition.
+#[curry::verified]
+pub unsafe fn try_dispatch_channel_msg_raw(
+    chan: HandleRef<'_>,
+    msg_buf: &mut [MaybeUninit<u8>],
+    handle_buf: &mut [HandleInfo],
+    ctx: *mut u8,
+    dispatch: RawTryFidlDispatchFn,
+    openness_table: *const u64,
+) -> Result<bool, Status> {
+    let packed = match read_channel_msg_packed(chan.as_handle_ref(), msg_buf, handle_buf) {
+        Ok(packed) => packed,
+        Err(Status::SHOULD_WAIT) => return Ok(false),
+        Err(Status::BUFFER_TOO_SMALL) => {
+            // SAFETY: Caller guarantees `openness_table` is null or valid.
+            return unsafe { try_drain_oversized_unknown(openness_table, chan) };
+        }
+        Err(err) => return Err(err),
+    };
+    let nbytes = ((packed as u32) as usize).min(msg_buf.len());
+    let nhandles = ((packed >> 32) as usize).min(handle_buf.len());
+    // SAFETY: `read_channel_msg_packed` initialized the first `nbytes <= msg_buf.len()` bytes.
+    let msg = unsafe { core::slice::from_raw_parts(msg_buf.as_ptr().cast::<u8>(), nbytes) };
+    let guard = CloseHandlesGuard(&mut handle_buf[..nhandles]);
+    let res = match dispatch(chan.as_handle_ref(), msg, guard.0, ctx) {
+        Some(Ok(())) => Ok(true),
+        Some(Err(err)) => Err(err),
+        // SAFETY: Caller guarantees non-null `openness_table` is valid.
+        None if !openness_table.is_null()
+            && unsafe {
+                handle_unknown_request_non_closed(openness_table, chan.as_handle_ref(), msg)
+            } == PacketAction::Rearm =>
+        {
+            Ok(true)
+        }
+        None => Err(Status::NOT_SUPPORTED),
+    };
+    drop(guard);
+    res
+}
+
+fn dispatch_typed_try<P, S, F>(
+    chan: HandleRef<'_>,
+    msg: &[u8],
+    handles: &mut [HandleInfo],
+    ctx: *mut u8,
+) -> Option<Result<(), Status>>
+where
+    P: FidlProtocol,
+    F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>,
+{
+    if ctx.is_null() {
+        return None;
+    }
+    let req = P::decode(chan.as_handle_ref(), msg, handles)?;
+    // SAFETY: `try_dispatch_channel_msg_with_buf` passes a valid non-null pointer to its
+    // stack-allocated `TypedDispatchCtx<'_, S, F>` for the duration of
+    // `try_dispatch_channel_msg_raw`.
+    let dctx = unsafe { &mut *(ctx as *mut TypedDispatchCtx<'_, S, F>) };
+    let control = P::control_handle(chan.as_handle_ref());
+    Some((dctx.handler)(dctx.state, req, control))
+}
+
+/// Non-blockingly read and dispatch one FIDL request from `chan` into 8-byte-aligned
+/// `msg_buf` (and `P::HandleBuf`), distinguishing an empty channel from fatal errors.
+///
+/// - `Ok(false)`: no message queued (`Status::SHOULD_WAIT`).
+/// - `Ok(true)`: request decoded and handled, or an `Ajar`/`Open` protocol accepted an
+///   RFC-0138 unknown flexible request (draining up to [`UNKNOWN_DRAIN_BYTES`] /
+///   [`UNKNOWN_DRAIN_HANDLES`] when oversized).
+/// - `Err(err)`: terminal error (channel read error including `Status::BUFFER_TOO_SMALL`
+///   when an oversized message exceeds [`UNKNOWN_DRAIN_BYTES`] / [`UNKNOWN_DRAIN_HANDLES`],
+///   handler error, or unknown strict/malformed request / rejected RFC-0138 reply returning
+///   `Status::NOT_SUPPORTED`). Callers must close `chan` on any `Err`, because a message
+///   exceeding the drain cap remains queued at the head of the channel.
+///
+/// All unconsumed received handles are closed cleanly on every exit path.
+#[inline(always)]
+pub fn try_dispatch_channel_msg_with_buf<P, S, F>(
+    chan: HandleRef<'_>,
+    msg_buf: &mut [MaybeUninit<u8>],
+    state: &mut S,
+    handler: &mut F,
+) -> Result<bool, Status>
+where
+    P: FidlProtocol,
+    F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>,
+{
+    let mut handle_buf = P::init_handle_buf();
+    let hslice = P::handle_buf_slice(&mut handle_buf);
+    let mut dctx = TypedDispatchCtx { state, handler };
+    let table = if const { matches!(P::OPENNESS, ProtocolOpenness::Closed) } {
+        core::ptr::null()
+    } else {
+        openness_table_ptr::<P>()
+    };
+    // SAFETY: `table` is either null (`Closed`) or validated at compile time by
+    // `openness_table_ptr::<P>()`.
+    unsafe {
+        try_dispatch_channel_msg_raw(
+            chan,
+            msg_buf,
+            hslice,
+            (&mut dctx as *mut TypedDispatchCtx<'_, S, F>) as *mut u8,
+            dispatch_typed_try::<P, S, F>,
+            table,
+        )
+    }
+}
+
 /// Allocate `P::MsgBuf` on the stack and dispatch one FIDL request from `chan`
 /// via [`dispatch_channel_msg_with_buf`].
 pub fn dispatch_channel_msg<P, S, F>(
@@ -471,24 +644,24 @@ where
     dispatch_channel_msg_with_buf::<P, S, F>(chan, observed, msg_slice, state, handler)
 }
 
+/// # Safety
+///
+/// `F` must be inhabited and carry no unfulfilled construction safety invariant
+/// (see [`vx_core::instantiate_zst`]).
 #[inline(always)]
-fn instantiate_zst_handler<P, S, F>() -> F
+unsafe fn instantiate_zst_handler<P, S, F>() -> F
 where
     P: FidlProtocol,
     F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static,
 {
-    const {
-        assert!(
-            core::mem::size_of::<F>() == 0,
-            "vx_fidl::server::service_receiver requires a stateless (zero-sized) closure or fn item"
-        );
-    }
-    // SAFETY: `F` is a zero-sized `Copy` closure/fn item (never an uninhabited type because
-    // `service_receiver` can only be instantiated with a concrete callable `F`), and
-    // `size_of::<F>() == 0` is enforced at compile time above.
-    unsafe { MaybeUninit::<F>::zeroed().assume_init() }
+    // SAFETY: Forwarded from caller; `instantiate_zst` enforces `size_of::<F>() == 0`.
+    unsafe { instantiate_zst::<F>() }
 }
 
+/// # Safety
+///
+/// `F` must satisfy [`instantiate_zst_handler`]'s precondition, and non-null `ctx`
+/// must point to a valid, uniquely borrowed `S` for the duration of this call.
 fn dispatch_typed_zst<P, S, F>(
     chan: HandleRef<'_>,
     msg: &[u8],
@@ -505,10 +678,10 @@ where
     let Some(req) = P::decode(chan.as_handle_ref(), msg, handles) else {
         return PacketAction::Close;
     };
-    // SAFETY: Caller guarantees non-null `ctx` points to a valid, uniquely borrowed `S`
-    // for the duration of this call.
+    // SAFETY: Caller of `invoke_service_receiver` guarantees non-null `ctx` points to a
+    // valid, uniquely borrowed `S` and `F` is inhabited with no unfulfilled invariant.
     let state: &mut S = unsafe { &mut *(ctx as *mut S) };
-    let mut handler = instantiate_zst_handler::<P, S, F>();
+    let mut handler = unsafe { instantiate_zst_handler::<P, S, F>() };
     let control = P::control_handle(chan.as_handle_ref());
     match handler(state, req, control) {
         Ok(()) => PacketAction::Rearm,
@@ -530,7 +703,9 @@ where
         return PacketAction::Close;
     };
     let mut unit = ();
-    let mut handler = instantiate_zst_handler::<P, (), F>();
+    // SAFETY: Caller of `service_receiver_{,bounded_}stateless` guarantees `F` is
+    // inhabited with no unfulfilled construction safety invariant.
+    let mut handler = unsafe { instantiate_zst_handler::<P, (), F>() };
     let control = P::control_handle(chan.as_handle_ref());
     match handler(&mut unit, req, control) {
         Ok(()) => PacketAction::Rearm,
@@ -540,8 +715,11 @@ where
 
 /// # Safety
 ///
-/// If `ctx` is non-null, it must be properly aligned and point to a valid,
-/// initialized `S` with exclusive mutable access for the duration of this call.
+/// - `F` must be inhabited and carry no unfulfilled construction safety
+///   invariant (for example, a closure or function item previously witnessed by
+///   value; see [`vx_core::instantiate_zst`]).
+/// - If `ctx` is non-null, it must be properly aligned and point to a valid,
+///   initialized `S` with exclusive mutable access for the duration of this call.
 #[inline(always)]
 unsafe fn invoke_service_receiver<P, S, F>(
     chan: HandleRef<'_>,
@@ -591,9 +769,15 @@ where
     }
 }
 
-/// Safe stateless (`S = ()`) [`vx_async::PacketReceiverFn`] adapter for FIDL
+/// Stateless (`S = ()`) [`vx_async::PacketReceiverFn`] adapter for FIDL
 /// protocol `P` and zero-sized handler `F`. Ignores `ctx`.
-pub fn service_receiver_stateless<P, F>(
+///
+/// # Safety
+///
+/// `F` must be inhabited and carry no unfulfilled construction safety invariant
+/// (for example, a closure or function item previously witnessed by value; see
+/// [`vx_core::instantiate_zst`]).
+pub unsafe fn service_receiver_stateless<P, F>(
     _port: &Port,
     _slots: &mut [ReceiverSlot],
     _slot_idx: usize,
@@ -638,10 +822,16 @@ where
     }
 }
 
-/// Safe bounded-stack stateless (`S = ()`) [`vx_async::PacketReceiverFn`]
-/// adapter using an explicit 8-byte-aligned stack receive buffer of
-/// `MSG_BUF_CAP` bytes. Ignores `ctx`.
-pub fn service_receiver_bounded_stateless<P, F, const MSG_BUF_CAP: usize>(
+/// Bounded-stack stateless (`S = ()`) [`vx_async::PacketReceiverFn`] adapter
+/// using an explicit 8-byte-aligned stack receive buffer of `MSG_BUF_CAP`
+/// bytes. Ignores `ctx`.
+///
+/// # Safety
+///
+/// `F` must be inhabited and carry no unfulfilled construction safety invariant
+/// (for example, a closure or function item previously witnessed by value; see
+/// [`vx_core::instantiate_zst`]).
+pub unsafe fn service_receiver_bounded_stateless<P, F, const MSG_BUF_CAP: usize>(
     _port: &Port,
     _slots: &mut [ReceiverSlot],
     _slot_idx: usize,
@@ -703,8 +893,10 @@ where
 ///
 /// # Safety
 ///
-/// If `ctx` is non-null, it must be properly aligned and point to a valid,
-/// initialized `S` with exclusive mutable access for the duration of this call.
+/// - `F` must be inhabited and carry no unfulfilled construction safety
+///   invariant (see [`vx_core::instantiate_zst`]).
+/// - If `ctx` is non-null, it must be properly aligned and point to a valid,
+///   initialized `S` with exclusive mutable access for the duration of this call.
 pub unsafe fn service_receiver<P, S, F>(
     _port: &Port,
     _slots: &mut [ReceiverSlot],
@@ -729,8 +921,10 @@ where
 ///
 /// # Safety
 ///
-/// If `ctx` is non-null, it must be properly aligned and point to a valid,
-/// initialized `S` with exclusive mutable access for the duration of this call.
+/// - `F` must be inhabited and carry no unfulfilled construction safety
+///   invariant (see [`vx_core::instantiate_zst`]).
+/// - If `ctx` is non-null, it must be properly aligned and point to a valid,
+///   initialized `S` with exclusive mutable access for the duration of this call.
 pub unsafe fn service_receiver_bounded<P, S, F, const MSG_BUF_CAP: usize>(
     _port: &Port,
     _slots: &mut [ReceiverSlot],

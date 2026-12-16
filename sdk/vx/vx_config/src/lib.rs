@@ -22,7 +22,7 @@
 
 mod error;
 
-use vx_core::slice::read_u16_le;
+use vx_core::slice::{read_u16_le, write_u16_le};
 use vx_fidl_persist::{
     FIDL_PERSIST_HEADER_SIZE, strip_persist_header, validate_persist_header, write_persist_header,
 };
@@ -82,19 +82,6 @@ pub(crate) fn strip_checksum_offset(
         return Err(ConfigError::ChecksumMismatch);
     }
     u32::try_from(payload_off).map_err(|_| ConfigError::TooShort)
-}
-
-/// Validate the leading `[checksum_len: u16 LE][checksum]` prefix in `raw`
-/// against `expected_checksum`, returning the trailing unaligned RFC-0120
-/// persisted byte slice.
-#[inline(always)]
-#[allow(dead_code)]
-pub(crate) fn strip_checksum_prefix<'a>(
-    raw: &'a [u8],
-    expected_checksum: &[u8],
-) -> Result<&'a [u8], ConfigError> {
-    let off = strip_checksum_offset(raw, expected_checksum)? as usize;
-    raw.get(off..).ok_or(ConfigError::TooShort)
 }
 
 /// Verified core of [`load_persisted_from_bytes`]: validates the leading
@@ -262,8 +249,8 @@ pub(crate) fn encode_config_frame_into(
     if write_persist_header(&mut persist_hdr.0).is_err() {
         return Err(ConfigError::InvalidPersistHeader);
     }
-    if let Some(len_dst) = out.get_mut(..CHECKSUM_LEN_FIELD_BYTES) {
-        len_dst.copy_from_slice(&clen_u16.to_le_bytes());
+    if !write_u16_le(out, 0, clen_u16) {
+        return Err(ConfigError::BufferTooSmall);
     }
     if let Some(cs_dst) = out.get_mut(CHECKSUM_LEN_FIELD_BYTES..hdr_off) {
         cs_dst.copy_from_slice(checksum);

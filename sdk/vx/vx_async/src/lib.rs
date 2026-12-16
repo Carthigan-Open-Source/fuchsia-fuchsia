@@ -35,11 +35,16 @@ pub mod timer;
 use core::mem::{ManuallyDrop, MaybeUninit};
 
 use vx_types::{
-    ZX_PKT_TYPE_SIGNAL_ONE, ZX_PKT_TYPE_USER, ZX_TIME_INFINITE, ZX_WAIT_ASYNC_ONCE, ZxHandle,
+    ZX_HANDLE_INVALID, ZX_PKT_TYPE_SIGNAL_ONE, ZX_PKT_TYPE_USER, ZX_TIME_INFINITE,
+    ZX_WAIT_ASYNC_ONCE, ZxHandle,
 };
 
 pub use timer::{BootInstant, MonotonicInstant, Timer, sleep_until, sleep_until_instant};
 pub use vx_zx::{AsHandleRef, Channel, Handle, HandleRef, NullableHandle, Port, Signals, Status};
+
+/// Default Zircon channel signals waited on for readable messages or peer closure.
+pub const CHANNEL_WAIT_SIGNALS: Signals =
+    Signals::CHANNEL_READABLE.union(Signals::CHANNEL_PEER_CLOSED);
 
 /// Number of low bits reserved for the slot index in an ABA-safe port key.
 const SLOT_IDX_BITS: u32 = 16;
@@ -51,7 +56,7 @@ const SLOT_IDX_MASK: u64 = (1u64 << SLOT_IDX_BITS) - 1;
 pub const MAX_SLOT_IDX: usize = SLOT_IDX_MASK as usize;
 
 /// Bitmask for the 48-bit monotonic slot generation counter (`1..=GENERATION_MASK`).
-const GENERATION_MASK: u64 = (1u64 << (64 - SLOT_IDX_BITS)) - 1;
+const GENERATION_MASK: u64 = (1u64 << (u64::BITS - SLOT_IDX_BITS)) - 1;
 
 /// Advance a 48-bit slot generation counter monotonically, skipping `0` on wrap.
 #[inline(always)]
@@ -113,7 +118,9 @@ pub enum PacketAction {
 
 /// Packet receiver callback invoked when an armed handle fires on `port`.
 ///
-/// A receiver may also register new handles into `slots` using [`register_slot`].
+/// A receiver may also register new handles into `slots` using [`register_slot`]
+/// (or [`register_slot_with_key_base`] when `slots` uses a non-zero `key_base`,
+/// since `slot_idx` is always table-local).
 pub type PacketReceiverFn = fn(
     port: &Port,
     slots: &mut [ReceiverSlot],
@@ -147,6 +154,13 @@ const _: () = assert!(core::mem::offset_of!(ReceiverSlot, signals) == 4);
 const _: () = assert!(core::mem::offset_of!(ReceiverSlot, receiver) == 8);
 const _: () = assert!(core::mem::offset_of!(ReceiverSlot, ctx) == 16);
 const _: () = assert!(core::mem::offset_of!(ReceiverSlot, generation) == 24);
+
+impl Default for ReceiverSlot {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 impl ReceiverSlot {
     /// Empty (all-zero) slot sentinel (`generation == 0`, inactive).
@@ -225,19 +239,39 @@ impl ReceiverSlot {
     /// slot's generation counter.
     #[curry::verified]
     pub fn clear(&mut self) {
-        self.sealed_drop();
+        self.reset_metadata();
+        let _ = core::mem::take(&mut *self.handle);
     }
 
     /// Cancel any pending async wait and queued packets on `port` matching this
-    /// slot's generation-tagged key via `zx_port_cancel_key`, then close the
-    /// handle, clear metadata, and advance the slot's generation counter.
+    /// slot's generation-tagged key for `key_idx` via `zx_port_cancel_key`,
+    /// then close the handle, clear metadata, and advance the slot's generation
+    /// counter.
+    ///
+    /// For slots registered via [`register_slot_with_key_base`], pass
+    /// `key_base + slot_idx` or call [`Self::clear_on_port_with_key_base`].
     #[curry::verified]
-    pub fn clear_on_port(&mut self, port: &Port, slot_idx: usize) {
-        if !port.is_invalid() && !self.handle.is_invalid() && slot_idx <= MAX_SLOT_IDX {
-            let key = encode_port_key(self.generation, slot_idx);
+    pub fn clear_on_port(&mut self, port: &Port, key_idx: usize) {
+        if !port.is_invalid() && !self.handle.is_invalid() && key_idx <= MAX_SLOT_IDX {
+            let key = encode_port_key(self.generation, key_idx);
             let _ = cancel_slot(port, key);
         }
-        self.sealed_drop();
+        self.clear();
+    }
+
+    /// Cancel any pending async wait and queued packets on `port` for a slot
+    /// registered via [`register_slot_with_key_base`] at `key_base + slot_idx`,
+    /// then close the handle, clear metadata, and advance the slot's generation.
+    ///
+    /// If `key_base + slot_idx` overflows or exceeds [`MAX_SLOT_IDX`], skips
+    /// port cancellation and still clears the slot.
+    #[curry::verified]
+    pub fn clear_on_port_with_key_base(&mut self, port: &Port, key_base: usize, slot_idx: usize) {
+        if let Some(key_idx) = key_base.checked_add(slot_idx) {
+            self.clear_on_port(port, key_idx);
+        } else {
+            self.clear();
+        }
     }
 }
 
@@ -260,7 +294,7 @@ pub fn init_slots_empty(slots: &mut [MaybeUninit<ReceiverSlot>]) {
 /// pending waits and discards queued packets, avoiding redundant per-slot
 /// `zx_port_cancel_key` syscalls).
 #[curry::verified]
-fn clear_slots(slots: &mut [ReceiverSlot]) {
+pub fn clear_slots(slots: &mut [ReceiverSlot]) {
     let mut idx: usize = 0;
     while let Some(slot) = slots.get_mut(idx) {
         slot.clear();
@@ -313,7 +347,7 @@ impl<'a> Executor<'a> {
     /// slot handles and the owned [`Port`].
     #[curry::verified]
     pub fn init_empty(&mut self) {
-        self.sealed_drop();
+        *self = Self { slots: &mut [], port: ManuallyDrop::new(Port::invalid()) };
     }
 
     /// Create a fresh [`Port`], clear all entries in `slots`, and write the
@@ -325,10 +359,8 @@ impl<'a> Executor<'a> {
     #[curry::verified]
     pub fn new_into(slots: &'a mut [ReceiverSlot], out: &mut Self) -> Result<(), Status> {
         let port = Port::create()?;
-        out.sealed_drop();
         clear_slots(slots);
-        out.slots = slots;
-        out.port = ManuallyDrop::new(port);
+        *out = Self { slots, port: ManuallyDrop::new(port) };
         Ok(())
     }
 
@@ -347,9 +379,7 @@ impl<'a> Executor<'a> {
     /// Non-`sret` out-parameter counterpart to [`Executor::from_parts`].
     #[curry::verified]
     pub fn from_parts_into(port: Port, slots: &'a mut [ReceiverSlot], out: &mut Self) {
-        out.sealed_drop();
-        out.slots = slots;
-        out.port = ManuallyDrop::new(port);
+        *out = Self { slots, port: ManuallyDrop::new(port) };
     }
 
     /// Construct an [`Executor`] from an existing [`Port`] and pre-initialized
@@ -422,36 +452,63 @@ impl<'a> Executor<'a> {
     ///   - [`PacketAction::Rearm`]: re-arms the slot's handle and signals with
     ///     the same generation-tagged key (canceling, closing, and clearing the
     ///     slot if re-arm fails).
-    ///   - [`PacketAction::Close`]: calls `zx_port_cancel`, closes the slot's
+    ///   - [`PacketAction::Close`]: calls `zx_port_cancel_key`, closes the slot's
     ///     handle, clears the slot, and increments its generation.
     ///
     /// Cancels and closes all remaining active slot handles and the port via
     /// RAII [`Drop`] before returning.
     #[curry::verified]
-    pub fn run_singlethreaded(self) -> Result<(), Status> {
-        while has_active_slots(self.slots) {
-            let pkt = self.port.wait(ZX_TIME_INFINITE)?;
+    pub fn run_singlethreaded(mut self) -> Result<(), Status> {
+        self.run_singlethreaded_in_place()
+    }
+
+    /// Borrowed counterpart to [`Executor::run_singlethreaded`] that avoids
+    /// passing the 24-byte opaque [`Executor`] by value across verified seams.
+    ///
+    /// Resets `self` to the empty inactive state via [`Executor::init_empty`]
+    /// (canceling and closing all remaining active slot handles and the port)
+    /// before returning on every exit path.
+    #[curry::verified]
+    pub fn run_singlethreaded_in_place(&mut self) -> Result<(), Status> {
+        let res = loop {
+            if !has_active_slots(self.slots) {
+                break Ok(());
+            }
+            let pkt = match self.port.wait(ZX_TIME_INFINITE) {
+                Ok(pkt) => pkt,
+                Err(err) => break Err(err),
+            };
             match PacketKind::from_raw(pkt.pkt_type) {
                 PacketKind::User => continue,
-                PacketKind::Other => return Err(Status::NOT_SUPPORTED),
+                PacketKind::Other => break Err(Status::NOT_SUPPORTED),
                 PacketKind::SignalOne => {}
             }
             let observed = Signals::from_bits_retain(pkt.signal.observed);
-            if let Some((idx, owned_handle)) = take_slot_for_packet(self.slots, pkt.key)
-                && let Some(slot) = self.slots.get(idx)
-                && let Some(recv) = slot.receiver
+            if let Some(PacketAction::Stop) =
+                dispatch_slot_packet(&self.port, self.slots, pkt.key, observed)
             {
-                let ctx = slot.ctx;
-                let action =
-                    recv(&self.port, self.slots, idx, owned_handle.as_handle_ref(), observed, ctx);
-                if finish_packet_action(&self.port, self.slots, idx, pkt.key, owned_handle, action)
-                {
-                    break;
-                }
+                break Ok(());
             }
-        }
-        Ok(())
+        };
+        self.init_empty();
+        res
     }
+}
+
+#[curry::verified]
+fn take_slot_at(slots: &mut [ReceiverSlot], idx: usize, pkt_gen: u64) -> Option<Handle> {
+    if pkt_gen == 0 {
+        return None;
+    }
+    let slot = slots.get_mut(idx)?;
+    if slot.handle.is_invalid() || slot.generation != pkt_gen {
+        return None;
+    }
+    if slot.receiver.is_none() {
+        slot.clear();
+        return None;
+    }
+    Handle::try_from(core::mem::take(&mut *slot.handle)).ok()
 }
 
 /// Validate an incoming `ZX_PKT_TYPE_SIGNAL_ONE` packet key against `slots`
@@ -465,19 +522,49 @@ impl<'a> Executor<'a> {
 #[curry::verified]
 pub fn take_slot_for_packet(slots: &mut [ReceiverSlot], pkt_key: u64) -> Option<(usize, Handle)> {
     let (pkt_gen, idx) = decode_port_key(pkt_key);
-    if pkt_gen == 0 {
-        return None;
-    }
-    let slot = slots.get_mut(idx)?;
-    if slot.handle.is_invalid() || slot.generation != pkt_gen {
-        return None;
-    }
-    if slot.receiver.is_none() {
-        slot.clear();
-        return None;
-    }
-    let owned = Handle::try_from(core::mem::take(&mut *slot.handle)).ok()?;
+    let owned = take_slot_at(slots, idx, pkt_gen)?;
     Some((idx, owned))
+}
+
+/// Dispatch one `ZX_PKT_TYPE_SIGNAL_ONE` packet key against `slots` whose port
+/// keys encode slot indices starting at `key_base`.
+///
+/// The receiver callback receives the table-local index (`0..slots.len()`), not
+/// `key_base + idx`, so callbacks targeting another entry in `slots` must pass
+/// the same `key_base` (for example via [`ReceiverSlot::clear_on_port_with_key_base`]).
+///
+/// Returns `None` if `pkt_key` falls outside `key_base..key_base + slots.len()`
+/// or is stale/mismatched; otherwise invokes the matching receiver, applies
+/// [`finish_packet_action`], and returns `Some(action)`.
+#[curry::verified]
+pub fn dispatch_slot_packet_with_key_base(
+    port: &Port,
+    slots: &mut [ReceiverSlot],
+    key_base: usize,
+    pkt_key: u64,
+    observed: Signals,
+) -> Option<PacketAction> {
+    let (pkt_gen, raw_idx) = decode_port_key(pkt_key);
+    let idx = raw_idx.checked_sub(key_base)?;
+    let owned_handle = take_slot_at(slots, idx, pkt_gen)?;
+    let slot = slots.get(idx)?;
+    let recv = slot.receiver?;
+    let ctx = slot.ctx;
+    let action = recv(port, slots, idx, owned_handle.as_handle_ref(), observed, ctx);
+    let _ = finish_packet_action(port, slots, idx, pkt_key, owned_handle, action);
+    Some(action)
+}
+
+/// Dispatch one `ZX_PKT_TYPE_SIGNAL_ONE` packet key against `slots` (with key
+/// index base `0`), returning `Some(action)` when matched or `None` when stale.
+#[inline(always)]
+pub fn dispatch_slot_packet(
+    port: &Port,
+    slots: &mut [ReceiverSlot],
+    pkt_key: u64,
+    observed: Signals,
+) -> Option<PacketAction> {
+    dispatch_slot_packet_with_key_base(port, slots, 0, pkt_key, observed)
 }
 
 /// Apply the post-callback [`PacketAction`] for slot `idx`, `pkt_key`, and
@@ -542,6 +629,28 @@ pub fn has_active_slots(slots: &[ReceiverSlot]) -> bool {
     false
 }
 
+/// Return `true` iff `raw` is non-invalid and matches the raw handle of any
+/// slot in `slots`.
+///
+/// Note: while a callback runs inside [`dispatch_slot_packet`] /
+/// [`dispatch_slot_packet_with_key_base`] (or after [`take_slot_for_packet`]),
+/// the active slot's handle is temporarily moved out and excluded here; compare
+/// against the callback's `handle` argument as well when checking for aliases.
+#[curry::verified]
+pub fn has_raw_handle(slots: &[ReceiverSlot], raw: ZxHandle) -> bool {
+    if raw == ZX_HANDLE_INVALID {
+        return false;
+    }
+    let mut i: usize = 0;
+    while let Some(slot) = slots.get(i) {
+        if slot.handle.raw_handle() == raw {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Arm a one-shot `zx_object_wait_async` on `handle` delivering packets to
 /// `port` with `key` and `signals`.
 #[curry::verified]
@@ -554,11 +663,89 @@ pub fn arm_slot(
     handle.wait_async(port, key, signals, ZX_WAIT_ASYNC_ONCE)
 }
 
+/// Arm a one-shot `zx_object_wait_async` on `ch` for [`CHANNEL_WAIT_SIGNALS`]
+/// (`CHANNEL_READABLE | CHANNEL_PEER_CLOSED`).
+#[curry::verified]
+pub fn arm_channel(port: &Port, ch: &Channel, key: u64) -> Result<(), Status> {
+    arm_slot(port, ch.as_handle_ref(), key, CHANNEL_WAIT_SIGNALS)
+}
+
+/// Rearm `ch` on `port` for [`CHANNEL_WAIT_SIGNALS`], clearing `*ch = None`
+/// (closing the channel via RAII) and returning `false` if absent or on error.
+#[curry::verified]
+pub fn rearm_channel(port: &Port, ch: &mut Option<Channel>, key: u64) -> bool {
+    let ok = match ch.as_ref() {
+        Some(channel) => arm_channel(port, channel, key).is_ok(),
+        None => return false,
+    };
+    if !ok {
+        *ch = None;
+    }
+    ok
+}
+
+/// Rearm an active [`ReceiverSlot`] on `port` under `encode_port_key(slot.generation(), key_idx)`
+/// with its stored signals, canceling and clearing the slot on `arm_slot` error
+/// and returning `false`.
+///
+/// Returns `false` without mutating `slot` if `key_idx > MAX_SLOT_IDX` or `slot`
+/// is inactive. For slots registered via [`register_slot_with_key_base`], pass
+/// `key_base + slot_idx`.
+#[curry::verified]
+pub fn rearm_slot(port: &Port, slot: &mut ReceiverSlot, key_idx: usize) -> bool {
+    if key_idx > MAX_SLOT_IDX || !slot.is_active() {
+        return false;
+    }
+    let key = encode_port_key(slot.generation, key_idx);
+    if arm_slot(port, slot.handle.as_handle_ref(), key, slot.signals).is_ok() {
+        true
+    } else {
+        let _ = cancel_slot(port, key);
+        slot.clear();
+        false
+    }
+}
+
 /// Cancel pending async port waits and queued packets on `port` matching
 /// `key` via `zx_port_cancel_key` (`Port::cancel`).
 #[curry::verified]
 pub fn cancel_slot(port: &Port, key: u64) -> Result<(), Status> {
     port.cancel(key)
+}
+
+/// Find a free slot in `slots`, advance its generation, arm `handle` on `port`
+/// with `encode_port_key(next_gen, key_base + idx)`, and store the slot entry.
+///
+/// Returns the table-local index `idx`; use [`ReceiverSlot::clear_on_port_with_key_base`]
+/// (or pass `key_base + idx` to [`ReceiverSlot::clear_on_port`]) when canceling.
+/// Closes `handle` cleanly via RAII on every error path without mutating `slots`.
+#[curry::verified]
+pub fn register_slot_with_key_base(
+    port: &Port,
+    slots: &mut [ReceiverSlot],
+    key_base: usize,
+    handle: Handle,
+    signals: Signals,
+    receiver: PacketReceiverFn,
+    ctx: *mut u8,
+) -> Result<usize, Status> {
+    let idx = find_free_slot(slots).ok_or(Status::NO_RESOURCES)?;
+    let key_idx = idx.checked_add(key_base).ok_or(Status::NO_RESOURCES)?;
+    if key_idx > MAX_SLOT_IDX {
+        return Err(Status::NO_RESOURCES);
+    }
+    let Some(slot) = slots.get_mut(idx) else {
+        return Err(Status::NO_RESOURCES);
+    };
+    let next_gen = next_generation(slot.generation);
+    let key = encode_port_key(next_gen, key_idx);
+    arm_slot(port, handle.as_handle_ref(), key, signals)?;
+    slot.handle = ManuallyDrop::new(handle.into());
+    slot.signals = signals;
+    slot.receiver = Some(receiver);
+    slot.ctx = ctx;
+    slot.generation = next_gen;
+    Ok(idx)
 }
 
 /// Find a free slot in `slots`, advance its generation, arm `handle` on `port`
@@ -569,7 +756,7 @@ pub fn cancel_slot(port: &Port, key: u64) -> Result<(), Status> {
 /// `Err(status)` on failure (`Status::NO_RESOURCES` if full or `idx > MAX_SLOT_IDX`,
 /// or the `zx_object_wait_async` error), closing `handle` cleanly via RAII on
 /// every error path without mutating the slot.
-#[curry::verified]
+#[inline(always)]
 pub fn register_slot(
     port: &Port,
     slots: &mut [ReceiverSlot],
@@ -578,22 +765,7 @@ pub fn register_slot(
     receiver: PacketReceiverFn,
     ctx: *mut u8,
 ) -> Result<usize, Status> {
-    let idx = find_free_slot(slots).ok_or(Status::NO_RESOURCES)?;
-    if idx > MAX_SLOT_IDX {
-        return Err(Status::NO_RESOURCES);
-    }
-    let Some(slot) = slots.get_mut(idx) else {
-        return Err(Status::NO_RESOURCES);
-    };
-    let next_gen = next_generation(slot.generation);
-    let key = encode_port_key(next_gen, idx);
-    arm_slot(port, handle.as_handle_ref(), key, signals)?;
-    slot.handle = ManuallyDrop::new(handle.into());
-    slot.signals = signals;
-    slot.receiver = Some(receiver);
-    slot.ctx = ctx;
-    slot.generation = next_gen;
-    Ok(idx)
+    register_slot_with_key_base(port, slots, 0, handle, signals, receiver, ctx)
 }
 
 /// Cancel pending waits and close every valid handle in `slots`, then drop `port`.

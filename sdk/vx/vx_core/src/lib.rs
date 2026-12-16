@@ -19,3 +19,26 @@ pub mod hash;
 pub mod num;
 pub mod slice;
 pub mod str;
+
+/// Assert at compile time that `F` is a zero-sized `Copy + 'static` type.
+#[inline(always)]
+pub const fn assert_zst<F: Copy + 'static>() {
+    const {
+        assert!(core::mem::size_of::<F>() == 0, "expected a stateless (zero-sized) Copy type");
+    }
+}
+
+/// Reconstruct a zero-sized `Copy + 'static` value of type `F`.
+///
+/// # Safety
+///
+/// `F` must be inhabited and must carry no unfulfilled construction safety
+/// invariant (for example, a closure or function item previously witnessed by
+/// value).
+#[inline(always)]
+pub unsafe fn instantiate_zst<F: Copy + 'static>() -> F {
+    assert_zst::<F>();
+    // SAFETY: `size_of::<F>() == 0`, `F: Copy`, and the caller guarantees `F` is inhabited
+    // with no unfulfilled construction safety invariant.
+    unsafe { core::mem::MaybeUninit::<F>::zeroed().assume_init() }
+}

@@ -17,6 +17,9 @@
 //!   for SDK crates (`vx_fidl`, `vx_fidl_walk`, `vx_vfs`) and
 //!   `//tools/fidl/fidlgen_curry`-generated codecs.
 #![no_std]
+#![forbid(unsafe_code)]
+
+use vx_core::slice::{read_u32_le, read_u64_le, write_u64_le};
 
 pub use vx_core::slice::all_zero;
 pub use vx_core::str::is_valid_utf8;
@@ -63,6 +66,15 @@ const _: () = assert!(FIDL_HEADER_ONEWAY_FLEXIBLE == 0x0180_0002_0000_0000);
 /// Size in bytes of `fidl_message_header_t`.
 pub const FIDL_HEADER_SIZE: usize = 16;
 
+/// Canonical FIDL v2 epitaph ordinal (`kFidlOrdinalEpitaph`).
+pub const FIDL_ORDINAL_EPITAPH: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Body size in bytes of `fidl_epitaph_t` (4-byte `zx_status_t` + 4-byte zero padding).
+const FIDL_EPITAPH_BODY_SIZE: usize = 8;
+
+/// Wire size in bytes of a canonical FIDL v2 epitaph (`fidl_epitaph_t`).
+pub const FIDL_EPITAPH_SIZE: usize = FIDL_HEADER_SIZE + FIDL_EPITAPH_BODY_SIZE;
+
 /// Size in bytes of `fidl_vector_t` / `fidl_string_t` / table inline header (`count: u64, presence: u64`).
 pub const FIDL_VECTOR_HEADER_SIZE: usize = 16;
 
@@ -71,6 +83,15 @@ pub const FIDL_ENVELOPE_SIZE: usize = 8;
 
 /// Size in bytes of a FIDL v2 union inline object (`ordinal: u64` + envelope).
 pub const FIDL_UNION_SIZE: usize = 16;
+
+/// RFC-0138 flexible two-way result union ordinal for `framework_err`.
+pub const FIDL_FRAMEWORK_ERR_UNION_ORDINAL: u64 = 3;
+
+/// RFC-0138 `fidl.FrameworkErr::UNKNOWN_METHOD` (`-2i32`).
+pub const FIDL_FRAMEWORK_ERR_UNKNOWN_METHOD: i32 = -2;
+
+/// Wire size in bytes of an RFC-0138 `FrameworkErr` reply (`fidl_message_header_t` + union).
+pub const FIDL_FRAMEWORK_ERR_REPLY_SIZE: usize = FIDL_HEADER_SIZE + FIDL_UNION_SIZE;
 
 /// Size in bytes of an inline handle presence indicator (`zx_handle_t`).
 pub const FIDL_HANDLE_SIZE: usize = 4;
@@ -114,20 +135,6 @@ pub const ENVELOPE_INLINE: u32 = 2;
 /// Envelope classification: present envelope with an out-of-line value.
 pub const ENVELOPE_OUT_OF_LINE: u32 = 3;
 
-/// Vector header classification: invalid encoding.
-const VECTOR_INVALID: u32 = 0;
-/// Vector header classification: absent (`null`) optional vector.
-const VECTOR_ABSENT: u32 = 1;
-/// Vector header classification: present vector.
-const VECTOR_PRESENT: u32 = 2;
-
-/// Table header classification: invalid encoding.
-const TABLE_INVALID: u32 = 0;
-/// Table header classification: empty table (`max_ordinal == 0`).
-const TABLE_EMPTY: u32 = 1;
-/// Table header classification: non-empty table (`max_ordinal > 0`).
-const TABLE_NON_EMPTY: u32 = 2;
-
 /// Union header classification: invalid encoding.
 pub const UNION_INVALID: u32 = 0;
 /// Union header classification: absent (`null`) optional union.
@@ -136,13 +143,6 @@ pub const UNION_ABSENT: u32 = 1;
 pub const UNION_KNOWN: u32 = 2;
 /// Union header classification: present flexible union with an unknown ordinal.
 pub const UNION_UNKNOWN: u32 = 3;
-
-/// Handle presence classification: invalid encoding.
-const HANDLE_INVALID: u32 = 0;
-/// Handle presence classification: absent optional handle.
-const HANDLE_ABSENT: u32 = 1;
-/// Handle presence classification: present handle.
-const HANDLE_PRESENT: u32 = 2;
 
 // ============================================================================
 // Idiomatic Rust Classification Types
@@ -201,138 +201,96 @@ const _: () = assert!(core::mem::size_of::<UnionHeader>() == 16);
 const _: () = assert!(core::mem::align_of::<UnionHeader>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<UnionHeader>>() == 16);
 
-// ============================================================================
-// Private Strict-Align Helpers
-// ============================================================================
-
-/// Read a little-endian `u64` from 8-byte-aligned `ptr` (single `ldr x`).
-///
-/// # Safety
-///
-/// `ptr` must be 8-byte aligned and valid for reading 8 initialized bytes.
-#[inline(always)]
-unsafe fn read_u64_le(ptr: *const u8) -> u64 {
-    // SAFETY: Caller guarantees `ptr` is 8-byte aligned and valid for an 8-byte read.
-    u64::from_le(unsafe { (ptr as *const u64).read() })
+/// Decoded 16-byte FIDL v2 transactional message header (`fidl_message_header_t`).
+#[curry::stable]
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub ordinal: core::num::NonZeroU64,
+    pub txid: u32,
+    pub dynamic_flags: u8,
 }
 
-/// Read a little-endian `u32` from 4-byte-aligned `ptr` (single `ldr w`).
-///
-/// # Safety
-///
-/// `ptr` must be 4-byte aligned and valid for reading 4 initialized bytes.
-#[inline(always)]
-unsafe fn read_u32_le(ptr: *const u8) -> u32 {
-    // SAFETY: Caller guarantees `ptr` is 4-byte aligned and valid for a 4-byte read.
-    u32::from_le(unsafe { (ptr as *const u32).read() })
-}
-
-/// Classify a raw 8-byte envelope word `word` (little-endian `fidl_envelope_t`).
-#[inline(always)]
-fn classify_envelope(word: u64) -> u32 {
-    let lo = word as u32;
-    let nh = ((word >> 32) & 0xffff) as u32;
-    let flags = (word >> 48) as u32;
-    if flags == FIDL_ENVELOPE_FLAGS_INLINING {
-        if nh <= 1 { ENVELOPE_INLINE } else { ENVELOPE_INVALID }
-    } else if flags != 0 {
-        ENVELOPE_INVALID
-    } else if word == 0 {
-        ENVELOPE_ZERO
-    } else if lo >= 8 && (lo & 7) == 0 && (nh << 2) <= lo {
-        ENVELOPE_OUT_OF_LINE
-    } else {
-        ENVELOPE_INVALID
-    }
-}
-
-// ============================================================================
-// Private Inline Implementation Kernels (0-byte stack frame, zero duplication)
-// ============================================================================
-
-/// Validate a 16-byte FIDL vector header at `ptr`.
-///
-/// # Safety
-///
-/// When `len >= FIDL_VECTOR_HEADER_SIZE`, `ptr` must be 8-byte aligned and valid for reading
-/// `FIDL_VECTOR_HEADER_SIZE` initialized bytes.
-#[inline(always)]
-unsafe fn validate_vector_header_impl(
-    ptr: *const u8,
-    len: usize,
-    max_count: u64,
-    elem_size: u64,
-    nullable: bool,
-) -> (u32, u64) {
-    if len >= FIDL_VECTOR_HEADER_SIZE {
-        // SAFETY: `len >= 16`, and caller guarantees `ptr` is 8-byte aligned and readable for 16 bytes.
-        let (count, presence) = unsafe { (read_u64_le(ptr), read_u64_le(ptr.add(8))) };
-        if presence == FIDL_ALLOC_ABSENT {
-            if count == 0 && nullable {
-                return (VECTOR_ABSENT, 0);
-            }
-        } else if presence == FIDL_ALLOC_PRESENT
-            && count <= max_count
-            && (count >> 32) == 0
-            && (elem_size >> 32) == 0
-        {
-            return (VECTOR_PRESENT, count);
-        }
-    }
-    (VECTOR_INVALID, 0)
-}
-
-/// Validate a 16-byte FIDL table header at `ptr`.
-///
-/// # Safety
-///
-/// When `len >= FIDL_VECTOR_HEADER_SIZE`, `ptr` must be 8-byte aligned and valid for reading
-/// `FIDL_VECTOR_HEADER_SIZE` initialized bytes.
-#[inline(always)]
-unsafe fn validate_table_header_impl(
-    ptr: *const u8,
-    len: usize,
-    max_ordinal_cap: u64,
-) -> (u32, u64) {
-    if len >= FIDL_VECTOR_HEADER_SIZE {
-        // SAFETY: `len >= 16`, and caller guarantees `ptr` is 8-byte aligned and readable for 16 bytes.
-        let (max_ordinal, presence) = unsafe { (read_u64_le(ptr), read_u64_le(ptr.add(8))) };
-        if presence == FIDL_ALLOC_PRESENT {
-            if max_ordinal == 0 {
-                return (TABLE_EMPTY, 0);
-            } else if max_ordinal <= max_ordinal_cap && (max_ordinal >> 32) == 0 {
-                return (TABLE_NON_EMPTY, max_ordinal);
-            }
-        }
-    }
-    (TABLE_INVALID, 0)
-}
-
-/// Validate a 4-byte inline handle presence indicator at `ptr`.
-///
-/// # Safety
-///
-/// When `len >= FIDL_HANDLE_SIZE`, `ptr` must be 4-byte aligned and valid for reading
-/// `FIDL_HANDLE_SIZE` initialized bytes.
-#[inline(always)]
-unsafe fn validate_handle_presence_impl(ptr: *const u8, len: usize, nullable: bool) -> u32 {
-    if len < FIDL_HANDLE_SIZE {
-        return HANDLE_INVALID;
-    }
-    // SAFETY: `len >= 4`, and caller guarantees `ptr` is 4-byte aligned and readable for 4 bytes.
-    let v = unsafe { read_u32_le(ptr) };
-    if v == FIDL_HANDLE_PRESENT {
-        HANDLE_PRESENT
-    } else if v == FIDL_HANDLE_ABSENT && nullable {
-        HANDLE_ABSENT
-    } else {
-        HANDLE_INVALID
-    }
-}
+const _: () = assert!(core::mem::size_of::<Header>() == 16);
+const _: () = assert!(core::mem::align_of::<Header>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<Header>>() == 16);
+const _: () = assert!(core::mem::offset_of!(Header, ordinal) == 0);
+const _: () = assert!(core::mem::offset_of!(Header, txid) == 8);
+const _: () = assert!(core::mem::offset_of!(Header, dynamic_flags) == 12);
 
 // ============================================================================
 // Idiomatic Safe Rust Slice Validators & Header Helpers
 // ============================================================================
+
+#[inline(always)]
+fn parse_header_inline(buf: &[u8]) -> Option<Header> {
+    if buf.len() < FIDL_HEADER_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
+        return None;
+    }
+    let word0 = read_u64_le(buf, 0)?;
+    let ordinal = read_u64_le(buf, 8)?;
+    let txid = word0 as u32;
+    let flags0 = ((word0 >> 32) & 0xff) as u8;
+    let dynamic_flags = ((word0 >> 48) & 0xff) as u8;
+    let magic = ((word0 >> 56) & 0xff) as u8;
+    if magic != FIDL_MAGIC_NUMBER_INITIAL
+        || (flags0 & FIDL_AT_REST_FLAGS_0_USE_V2) != FIDL_AT_REST_FLAGS_0_USE_V2
+    {
+        return None;
+    }
+    let ordinal = core::num::NonZeroU64::new(ordinal)?;
+    Some(Header { ordinal, txid, dynamic_flags })
+}
+
+#[inline(always)]
+fn check_header_inline(
+    buf: &[u8],
+    expected_ordinal: u64,
+    require_nonzero_txid: bool,
+    min_body: usize,
+) -> Option<u32> {
+    let hdr = parse_header_inline(buf)?;
+    if buf.len() - FIDL_HEADER_SIZE < min_body
+        || hdr.ordinal.get() != expected_ordinal
+        || (require_nonzero_txid && hdr.txid == 0)
+    {
+        return None;
+    }
+    Some(hdr.txid)
+}
+
+/// Parse and structurally validate a 16-byte FIDL v2 transactional header at
+/// 8-byte-aligned `buf` (magic `0x01`, `USE_VERSION_V2` flag, non-zero ordinal).
+///
+/// Accepts all `dynamic_flags` values (RFC-0138) and all non-zero ordinals
+/// including [`FIDL_ORDINAL_EPITAPH`]; callers expecting a regular request,
+/// reply, or event must filter `ordinal` and `txid` as appropriate.
+#[curry::verified]
+pub fn parse_header(buf: &[u8]) -> Option<Header> {
+    parse_header_inline(buf)
+}
+
+/// Decode a canonical 24-byte FIDL v2 epitaph (`fidl_epitaph_t`) from
+/// 8-byte-aligned `msg`, returning its raw `zx_status_t` (`i32`) if valid.
+///
+/// Validates `msg.len() == FIDL_EPITAPH_SIZE`, `txid == 0`,
+/// `ordinal == FIDL_ORDINAL_EPITAPH`, zero trailing 4-byte padding, and all
+/// 256 `dynamic_flags` values per RFC-0138.
+#[curry::verified]
+pub fn decode_epitaph_raw(msg: &[u8]) -> Option<i32> {
+    if msg.len() != FIDL_EPITAPH_SIZE {
+        return None;
+    }
+    let txid = check_header_inline(msg, FIDL_ORDINAL_EPITAPH, false, FIDL_EPITAPH_BODY_SIZE)?;
+    if txid != 0 {
+        return None;
+    }
+    let raw_body = read_u64_le(msg, FIDL_HEADER_SIZE)?;
+    if (raw_body >> 32) != 0 {
+        return None;
+    }
+    Some(raw_body as i32)
+}
 
 /// Validate a 16-byte FIDL v2 transactional header at 8-byte-aligned `buf`
 /// against `expected_ordinal` and `require_nonzero_txid`.
@@ -343,13 +301,7 @@ unsafe fn validate_handle_presence_impl(ptr: *const u8, len: usize, nullable: bo
 /// Returns `Some(txid)` on success or `None` if invalid or unaligned.
 #[curry::verified]
 pub fn check_header(buf: &[u8], expected_ordinal: u64, require_nonzero_txid: bool) -> Option<u32> {
-    check_header_with_flags(
-        buf,
-        expected_ordinal,
-        require_nonzero_txid,
-        FIDL_DYNAMIC_FLAGS_STRICT,
-        0,
-    )
+    check_header_inline(buf, expected_ordinal, require_nonzero_txid, 0)
 }
 
 /// Validate a 16-byte FIDL v2 transactional header at 8-byte-aligned `buf`
@@ -373,28 +325,7 @@ pub fn check_header_with_flags(
     min_body: usize,
 ) -> Option<u32> {
     let _ = dyn_flags;
-    if buf.len() < FIDL_HEADER_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
-        return None;
-    }
-    if buf.len() - FIDL_HEADER_SIZE < min_body {
-        return None;
-    }
-    let p = buf.as_ptr() as *const u64;
-    // SAFETY: Checked above that `buf` is 8-byte aligned and at least `FIDL_HEADER_SIZE` (16) bytes.
-    let (word0, ordinal) = unsafe { (u64::from_le(*p), u64::from_le(*p.add(1))) };
-    let txid = word0 as u32;
-    let flags0 = ((word0 >> 32) & 0xff) as u8;
-    let magic = ((word0 >> 56) & 0xff) as u8;
-
-    if magic != FIDL_MAGIC_NUMBER_INITIAL
-        || (flags0 & FIDL_AT_REST_FLAGS_0_USE_V2) != FIDL_AT_REST_FLAGS_0_USE_V2
-        || ordinal == 0
-        || ordinal != expected_ordinal
-        || (require_nonzero_txid && txid == 0)
-    {
-        return None;
-    }
-    Some(txid)
+    check_header_inline(buf, expected_ordinal, require_nonzero_txid, min_body)
 }
 
 /// Write a canonical 16-byte FIDL v2 transactional header (`txid`, `ordinal`,
@@ -409,24 +340,115 @@ pub fn write_header(buf: &mut [u8], txid: u32, ordinal: u64, flexible: bool) -> 
     let upper =
         if flexible { FIDL_HEADER_WORD0_FLEXIBLE_UPPER } else { FIDL_HEADER_WORD0_CANONICAL_UPPER };
     let word0 = upper | (txid as u64);
-    let p = buf.as_mut_ptr() as *mut u64;
-    // SAFETY: Checked above that `buf` is 8-byte aligned and at least `FIDL_HEADER_SIZE` (16) bytes
-    // of uniquely borrowed mutable memory.
-    unsafe {
-        *p = word0.to_le();
-        *p.add(1) = ordinal.to_le();
-    }
-    true
+    write_u64_le(buf, 0, word0) && write_u64_le(buf, 8, ordinal)
 }
 
-/// Validate an 8-byte FIDL v2 envelope at 8-byte-aligned `buf`.
+/// Write a canonical 16-byte FIDL vector/string header `(count, presence)` at
+/// `off`, rejecting `(!present && count != 0)` or `count > u32::MAX`.
 #[curry::verified]
-pub fn validate_envelope(buf: &[u8]) -> Option<Envelope> {
-    if buf.len() < FIDL_ENVELOPE_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
-        return None;
+pub fn write_vec_header(buf: &mut [u8], off: usize, count: usize, present: bool) -> bool {
+    if (!present && count != 0) || count > FIDL_MAX_VECTOR_COUNT {
+        return false;
     }
-    // SAFETY: Checked above that `buf` is 8-byte aligned and at least `FIDL_ENVELOPE_SIZE` (8) bytes.
-    let word = unsafe { read_u64_le(buf.as_ptr()) };
+    let Some(off8) = off.checked_add(8) else {
+        return false;
+    };
+    let presence = if present { FIDL_ALLOC_PRESENT } else { FIDL_ALLOC_ABSENT };
+    write_u64_le(buf, off, count as u64) && write_u64_le(buf, off8, presence)
+}
+
+#[inline(always)]
+fn write_envelope_zero_inline(buf: &mut [u8], off: usize) -> bool {
+    write_u64_le(buf, off, 0)
+}
+
+#[inline(always)]
+fn write_envelope_inline_inner(buf: &mut [u8], off: usize, value: u32, num_handles: u16) -> bool {
+    if num_handles > 1 {
+        return false;
+    }
+    let word = (value as u64)
+        | ((num_handles as u64) << 32)
+        | ((FIDL_ENVELOPE_FLAGS_INLINING as u64) << 48);
+    write_u64_le(buf, off, word)
+}
+
+#[inline(always)]
+fn write_envelope_ool_inner(buf: &mut [u8], off: usize, num_bytes: u32, num_handles: u16) -> bool {
+    if num_bytes < 8 || (num_bytes & 7) != 0 || ((num_handles as u32) << 2) > num_bytes {
+        return false;
+    }
+    let word = (num_bytes as u64) | ((num_handles as u64) << 32);
+    write_u64_le(buf, off, word)
+}
+
+/// Write a zero (absent) 8-byte FIDL v2 envelope at `off`.
+#[curry::verified]
+pub fn write_envelope_zero(buf: &mut [u8], off: usize) -> bool {
+    write_envelope_zero_inline(buf, off)
+}
+
+/// Write a canonical 8-byte inline FIDL v2 envelope at `off` (`num_handles <= 1`).
+#[curry::verified]
+pub fn write_envelope_inline(buf: &mut [u8], off: usize, value: u32, num_handles: u16) -> bool {
+    write_envelope_inline_inner(buf, off, value, num_handles)
+}
+
+/// Write a canonical 8-byte out-of-line FIDL v2 envelope at `off`
+/// (`num_bytes >= 8`, 8-byte aligned, `(num_handles * 4) <= num_bytes`).
+#[curry::verified]
+pub fn write_envelope_ool(buf: &mut [u8], off: usize, num_bytes: u32, num_handles: u16) -> bool {
+    write_envelope_ool_inner(buf, off, num_bytes, num_handles)
+}
+
+/// Write an absent 16-byte optional union header (`ordinal = 0`, zero envelope) at `off`.
+#[curry::verified]
+pub fn write_union_absent(buf: &mut [u8], off: usize) -> bool {
+    let Some(env_off) = off.checked_add(FIDL_ENVELOPE_SIZE) else {
+        return false;
+    };
+    write_envelope_zero_inline(buf, env_off) && write_u64_le(buf, off, 0)
+}
+
+/// Write a present 16-byte inline FIDL v2 union header (`ordinal != 0`) at `off`.
+#[curry::verified]
+pub fn write_union_inline(
+    buf: &mut [u8],
+    off: usize,
+    ordinal: u64,
+    value: u32,
+    num_handles: u16,
+) -> bool {
+    if ordinal == 0 {
+        return false;
+    }
+    let Some(env_off) = off.checked_add(FIDL_ENVELOPE_SIZE) else {
+        return false;
+    };
+    write_envelope_inline_inner(buf, env_off, value, num_handles) && write_u64_le(buf, off, ordinal)
+}
+
+/// Write a present 16-byte out-of-line FIDL v2 union header (`ordinal != 0`) at `off`.
+#[curry::verified]
+pub fn write_union_ool(
+    buf: &mut [u8],
+    off: usize,
+    ordinal: u64,
+    num_bytes: u32,
+    num_handles: u16,
+) -> bool {
+    if ordinal == 0 {
+        return false;
+    }
+    let Some(env_off) = off.checked_add(FIDL_ENVELOPE_SIZE) else {
+        return false;
+    };
+    write_envelope_ool_inner(buf, env_off, num_bytes, num_handles)
+        && write_u64_le(buf, off, ordinal)
+}
+
+#[inline(always)]
+fn classify_envelope_word(word: u64) -> Option<Envelope> {
     let lo = word as u32;
     let nh = ((word >> 32) & 0xffff) as u16;
     let flags = (word >> 48) as u32;
@@ -441,6 +463,15 @@ pub fn validate_envelope(buf: &[u8]) -> Option<Envelope> {
     } else {
         None
     }
+}
+
+/// Validate an 8-byte FIDL v2 envelope at 8-byte-aligned `buf`.
+#[curry::verified]
+pub fn validate_envelope(buf: &[u8]) -> Option<Envelope> {
+    if buf.len() < FIDL_ENVELOPE_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
+        return None;
+    }
+    classify_envelope_word(read_u64_le(buf, 0)?)
 }
 
 /// Validate a 16-byte FIDL vector header (`count: u64`, `presence: u64`) at
@@ -458,14 +489,18 @@ pub fn validate_vector_header(
     if buf.len() < FIDL_VECTOR_HEADER_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
         return None;
     }
-    // SAFETY: Checked above that `buf` is 8-byte aligned and at least `FIDL_VECTOR_HEADER_SIZE` bytes.
-    let (kind, out) = unsafe {
-        validate_vector_header_impl(buf.as_ptr(), buf.len(), max_count, elem_size, nullable)
-    };
-    match kind {
-        VECTOR_ABSENT => Some(None),
-        VECTOR_PRESENT => Some(Some(out)),
-        _ => None,
+    let count = read_u64_le(buf, 0)?;
+    let presence = read_u64_le(buf, 8)?;
+    if presence == FIDL_ALLOC_ABSENT {
+        if count == 0 && nullable { Some(None) } else { None }
+    } else if presence == FIDL_ALLOC_PRESENT
+        && count <= max_count
+        && (count >> 32) == 0
+        && (elem_size >> 32) == 0
+    {
+        Some(Some(count))
+    } else {
+        None
     }
 }
 
@@ -476,13 +511,13 @@ pub fn validate_table_header(buf: &[u8], max_ordinal_cap: u64) -> Option<u64> {
     if buf.len() < FIDL_VECTOR_HEADER_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
         return None;
     }
-    // SAFETY: Checked above that `buf` is 8-byte aligned and at least `FIDL_VECTOR_HEADER_SIZE` bytes.
-    let (kind, out) =
-        unsafe { validate_table_header_impl(buf.as_ptr(), buf.len(), max_ordinal_cap) };
-    match kind {
-        TABLE_EMPTY => Some(0),
-        TABLE_NON_EMPTY => Some(out),
-        _ => None,
+    let max_ordinal = read_u64_le(buf, 0)?;
+    let presence = read_u64_le(buf, 8)?;
+    if presence == FIDL_ALLOC_PRESENT && max_ordinal <= max_ordinal_cap && (max_ordinal >> 32) == 0
+    {
+        Some(max_ordinal)
+    } else {
+        None
     }
 }
 
@@ -497,16 +532,15 @@ pub fn validate_union_header(
     if buf.len() < FIDL_UNION_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
         return None;
     }
-    // SAFETY: Checked above that `buf` is 8-byte aligned and at least `FIDL_UNION_SIZE` bytes.
-    let (ordinal, env_word) =
-        unsafe { (read_u64_le(buf.as_ptr()), read_u64_le(buf.as_ptr().add(8))) };
+    let ordinal = read_u64_le(buf, 0)?;
+    let env_word = read_u64_le(buf, FIDL_ENVELOPE_SIZE)?;
     if ordinal == 0 {
         return if env_word == 0 && nullable { Some(UnionHeader::Absent) } else { None };
     }
-    let env_kind = match classify_envelope(env_word) {
-        ENVELOPE_INLINE => EnvelopeKind::Inline,
-        ENVELOPE_OUT_OF_LINE => EnvelopeKind::OutOfLine,
-        _ => return None,
+    let env_kind = match classify_envelope_word(env_word)? {
+        Envelope::Inline { .. } => EnvelopeKind::Inline,
+        Envelope::OutOfLine { .. } => EnvelopeKind::OutOfLine,
+        Envelope::Zero => return None,
     };
     if ordinal <= max_known_ordinal {
         Some(UnionHeader::Known { ordinal, env_kind })
@@ -525,11 +559,13 @@ pub fn validate_handle_presence(buf: &[u8], nullable: bool) -> Option<bool> {
     if buf.len() < FIDL_HANDLE_SIZE || ((buf.as_ptr() as usize) & 3) != 0 {
         return None;
     }
-    // SAFETY: Checked above that `buf` is 4-byte aligned and at least `FIDL_HANDLE_SIZE` bytes.
-    match unsafe { validate_handle_presence_impl(buf.as_ptr(), buf.len(), nullable) } {
-        HANDLE_ABSENT => Some(false),
-        HANDLE_PRESENT => Some(true),
-        _ => None,
+    let v = read_u32_le(buf, 0)?;
+    if v == FIDL_HANDLE_PRESENT {
+        Some(true)
+    } else if v == FIDL_HANDLE_ABSENT && nullable {
+        Some(false)
+    } else {
+        None
     }
 }
 

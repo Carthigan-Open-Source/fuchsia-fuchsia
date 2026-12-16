@@ -18,7 +18,7 @@ pub const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 
 unsafe extern "C" {
     /// Allocate `size` (> 0) bytes aligned to power-of-2 `align` from the
-    /// active fiber-local / standalone runtime heap.
+    /// active runtime heap.
     ///
     /// Returns null on out-of-memory, quota exhaustion, or invalid arguments.
     pub fn __vx_alloc(size: usize, align: usize) -> *mut u8;

@@ -193,30 +193,19 @@ impl DeferredResponder {
         Responder::new(chan, self.txid, self.ordinal)
     }
 
-    /// Write the FIDL v2 reply header into 8-byte-aligned `buf` (body at
-    /// `buf[16..]`) and send `buf` + RFC-0028 `handles` dispositions on `chan`
-    /// via `zx_channel_write_etc`.
-    #[curry::verified]
-    pub(crate) fn send(
-        &self,
+    #[inline(always)]
+    fn send_parts(
         chan: HandleRef<'_>,
+        txid: u32,
+        ordinal: u64,
+        flexible: bool,
         buf: &mut [u8],
         handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
-        if !self.is_pending() {
-            return Err(Status::BAD_STATE);
-        }
         if chan.is_invalid() {
             return Err(Status::BAD_HANDLE);
         }
-        Responder::new(chan, self.txid, self.ordinal).send(self.flexible, buf, handles)
-    }
-
-    /// Convenience handle-free variant of [`Self::send`].
-    #[curry::verified]
-    #[allow(dead_code)]
-    pub(crate) fn send_bytes(&self, chan: HandleRef<'_>, buf: &mut [u8]) -> Result<(), Status> {
-        self.send(chan, buf, &mut [])
+        Responder::new(chan, txid, ordinal).send(flexible, buf, handles)
     }
 
     /// Single-shot Hanging-Get reply: validates `self.is_pending()`, clears
@@ -232,9 +221,9 @@ impl DeferredResponder {
         if !self.is_pending() {
             return Err(Status::BAD_STATE);
         }
-        let resp = *self;
+        let (txid, ordinal, flexible) = (self.txid, self.ordinal, self.flexible);
         *self = Self::EMPTY;
-        resp.send(chan, buf, handles)
+        Self::send_parts(chan, txid, ordinal, flexible, buf, handles)
     }
 
     /// Generation-checked single-shot Hanging-Get reply: clears `self` and
@@ -254,9 +243,9 @@ impl DeferredResponder {
             *self = Self::EMPTY;
             return Err(Status::BAD_STATE);
         }
-        let resp = *self;
+        let (txid, ordinal, flexible) = (self.txid, self.ordinal, self.flexible);
         *self = Self::EMPTY;
-        resp.send(chan, buf, handles)
+        Self::send_parts(chan, txid, ordinal, flexible, buf, handles)
     }
 
     /// Single-shot handle-free Hanging-Get reply combining [`Self::send_and_clear`]

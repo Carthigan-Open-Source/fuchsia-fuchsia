@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
 load("//build/vx:vx_rust_proc_macro.bzl", "vx_rust_proc_macro")
 
@@ -23,7 +25,16 @@ vx_rust_library(
 
 vx_rust_proc_macro(
     name = "curry",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/entry.rs",
+        "src/lib.rs",
+        "src/opaque.rs",
+        "src/rodata.rs",
+        "src/rodata_parse.rs",
+        "src/stable.rs",
+        "src/tokens.rs",
+        "src/verified.rs",
+    ],
     crate_name = "curry",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
@@ -32,4 +43,22 @@ vx_rust_proc_macro(
         "//tools/fidl/fidlgen_curry:__subpackages__",
         "//zircon/tools/zither:__pkg__",
     ],
+)
+
+rustc_library(
+    name = "mock_vx_std",
+    testonly = True,
+    srcs = ["tests/mock_vx_std.rs"],
+    crate_name = "vx_std",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_rustc_test(
+    name = "entry_termination_test",
+    srcs = ["tests/entry_termination_test.rs"],
+    crate_root = "tests/entry_termination_test.rs",
+    edition = "2024",
+    proc_macro_deps = [":curry"],
+    deps = [":mock_vx_std"],
 )

@@ -3242,6 +3242,8 @@ def main():
         "#[unsafe(no_mangle)]",
         'pub extern "C" fn zx_port_cancel() -> ZxStatus { -2 }',
         "#[unsafe(no_mangle)]",
+        'pub extern "C" fn zx_port_cancel_key() -> ZxStatus { -2 }',
+        "#[unsafe(no_mangle)]",
         'pub extern "C" fn zx_clock_get_monotonic() -> i64 { 0 }',
         "",
         "fn slice_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {",

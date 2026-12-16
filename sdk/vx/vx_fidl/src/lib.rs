@@ -23,7 +23,7 @@ pub mod endpoints;
 pub mod server;
 
 use core::mem::MaybeUninit;
-use vx_fidl_wire::{FIDL_HEADER_SIZE, write_header};
+use vx_fidl_wire::{FIDL_HEADER_SIZE, FIDL_ORDINAL_EPITAPH, decode_epitaph_raw, write_header};
 use vx_types::{ZX_CHANNEL_MAX_MSG_BYTES, ZX_CHANNEL_MAX_MSG_HANDLES};
 use vx_zx::AsHandleRef;
 
@@ -36,6 +36,66 @@ pub use endpoints::{
 pub use vx_zx::{
     Channel, Handle, HandleDisposition, HandleInfo, HandleRef, NullableHandle, Status,
 };
+
+#[inline(always)]
+fn check_rx_bounds_inline(buf: &[u8], ordinal: u64) -> Result<(), Status> {
+    if ((buf.as_ptr() as usize) & 7) != 0 || ordinal == 0 || ordinal == FIDL_ORDINAL_EPITAPH {
+        return Err(Status::INVALID_ARGS);
+    }
+    if buf.len() < FIDL_HEADER_SIZE {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn check_tx_bounds_inline(buf: &[u8], ordinal: u64, handles_len: usize) -> Result<(), Status> {
+    check_rx_bounds_inline(buf, ordinal)?;
+    if buf.len() > (ZX_CHANNEL_MAX_MSG_BYTES as usize)
+        || handles_len > (ZX_CHANNEL_MAX_MSG_HANDLES as usize)
+    {
+        return Err(Status::OUT_OF_RANGE);
+    }
+    Ok(())
+}
+
+/// Validate buffer alignment, minimum header size, and non-epitaph non-zero
+/// ordinal for FIDL message receive paths (allowing oversized receive buffers).
+#[curry::verified]
+pub fn check_rx_bounds(buf: &[u8], ordinal: u64) -> Result<(), Status> {
+    check_rx_bounds_inline(buf, ordinal)
+}
+
+/// Validate send-side alignment, ordinal, minimum header size, and Zircon
+/// channel message limits.
+#[curry::verified]
+pub fn check_tx_bounds(buf: &[u8], ordinal: u64, handles_len: usize) -> Result<(), Status> {
+    check_tx_bounds_inline(buf, ordinal, handles_len)
+}
+
+/// Decode a canonical 24-byte FIDL v2 epitaph message from 8-byte-aligned `msg`.
+///
+/// Any negative raw status (`< 0`, including [`Status::NEXT`] and
+/// [`Status::SHOULD_WAIT`]) is returned verbatim per RFC-0053; non-negative raw
+/// statuses (`>= 0`, including `ZX_OK`) map to [`Status::PEER_CLOSED`].
+#[curry::verified]
+pub fn decode_epitaph(msg: &[u8]) -> Option<Status> {
+    let raw_err = decode_epitaph_raw(msg)?;
+    Some(if raw_err < 0 { Status::err_from_raw(raw_err) } else { Status::PEER_CLOSED })
+}
+
+/// Zero-initialize `buf` in place and return it as a mutable byte slice.
+#[curry::verified]
+pub fn zero_init_bytes(buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    let ptr = buf.as_mut_ptr().cast::<u8>();
+    let len = buf.len();
+    // SAFETY: `buf` is uniquely borrowed and valid for writes of `len` bytes;
+    // zero-initializing every byte upholds `u8`'s initialization invariant.
+    unsafe {
+        core::ptr::write_bytes(ptr, 0, len);
+        core::slice::from_raw_parts_mut(ptr, len)
+    }
+}
 
 /// 8-byte-aligned fixed-capacity scratch buffer for zero-`unsafe` FIDL
 /// encoding, decoding, and RFC-0120 persistence.
@@ -75,13 +135,7 @@ impl<const N: usize> AlignedBuf<N> {
     /// Zero the buffer in place and return it as an 8-byte-aligned mutable byte slice.
     #[inline(always)]
     pub fn as_zeroed_mut(&mut self) -> &mut [u8] {
-        let ptr = self.bytes.as_mut_ptr() as *mut u8;
-        // SAFETY: `ptr` is valid for writes of `N` bytes; zero-initializing every byte
-        // before creating `&mut [u8]` upholds `u8`'s initialization invariant.
-        unsafe {
-            core::ptr::write_bytes(ptr, 0, N);
-            core::slice::from_raw_parts_mut(ptr, N)
-        }
+        zero_init_bytes(self.as_uninit_bytes_mut())
     }
 }
 
@@ -215,6 +269,21 @@ impl<'a> Responder<'a> {
         self.chan.as_handle_ref()
     }
 
+    #[inline(always)]
+    pub(crate) fn write_and_send(
+        &self,
+        flexible: bool,
+        buf: &mut [u8],
+        handles: &mut [HandleDisposition<'_>],
+    ) -> Result<(), Status> {
+        if !write_header(buf, self.txid, self.ordinal, flexible) {
+            return Err(Status::BUFFER_TOO_SMALL);
+        }
+        // SAFETY: `self.chan` is a borrowed live channel handle valid for the call.
+        let chan = unsafe { Channel::from_handle_ref(self.chan.as_handle_ref()) };
+        chan.write_etc(buf, handles)
+    }
+
     /// Write the transactional header for `self` into 8-byte-aligned `buf`
     /// (body at `buf[16..]`) and send `buf` and RFC-0028 `handles` dispositions
     /// on `self.chan` via `zx_channel_write_etc`.
@@ -225,23 +294,8 @@ impl<'a> Responder<'a> {
         buf: &mut [u8],
         handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
-        if ((buf.as_ptr() as usize) & 7) != 0 {
-            return Err(Status::INVALID_ARGS);
-        }
-        if buf.len() < FIDL_HEADER_SIZE {
-            return Err(Status::BUFFER_TOO_SMALL);
-        }
-        if buf.len() > (ZX_CHANNEL_MAX_MSG_BYTES as usize)
-            || handles.len() > (ZX_CHANNEL_MAX_MSG_HANDLES as usize)
-        {
-            return Err(Status::OUT_OF_RANGE);
-        }
-        if !write_header(buf, self.txid, self.ordinal, flexible) {
-            return Err(Status::BUFFER_TOO_SMALL);
-        }
-        // SAFETY: `self.chan` is a borrowed live channel handle valid for the call.
-        let chan = unsafe { Channel::from_handle_ref(self.chan.as_handle_ref()) };
-        chan.write_etc(buf, handles)
+        check_tx_bounds_inline(buf, self.ordinal, handles.len())?;
+        self.write_and_send(flexible, buf, handles)
     }
 }
 

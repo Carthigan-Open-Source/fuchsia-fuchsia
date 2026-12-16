@@ -23,11 +23,11 @@ pub(crate) const INITIAL_MAP_CAP: usize = 8;
 pub(crate) const HEADER_ALIGN: usize = 8;
 
 /// Mixing constant XORed into the second SipHash-1-3 key word so a single
-/// 64-bit FLS seed expands cleanly into a distinct 128-bit `(k0, k1)` key pair.
+/// 64-bit runtime seed expands cleanly into a distinct 128-bit `(k0, k1)` key pair.
 const SIP_KEY1_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
 unsafe extern "C" {
-    /// Per-fiber / per-process 64-bit hash seed from `tpidr_el0` FLS.
+    /// Per-component 64-bit runtime hash seed.
     pub(crate) fn __vx_hash_seed() -> u64;
 }
 
@@ -330,7 +330,7 @@ impl RawTable {
                 }
             }
         } else {
-            // SAFETY: `__vx_hash_seed` is the link-time FLS hash-seed accessor.
+            // SAFETY: `__vx_hash_seed` is the link-time runtime hash-seed accessor.
             self.seed = unsafe { __vx_hash_seed() };
         }
 

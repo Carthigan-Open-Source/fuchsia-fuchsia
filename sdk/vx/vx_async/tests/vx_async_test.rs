@@ -8,10 +8,11 @@ use std::mem::{MaybeUninit, align_of, size_of};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vx_async::{
-    BootInstant, Executor, Handle, HandleRef, MAX_SLOT_IDX, MonotonicInstant, PacketAction,
-    PacketKind, Port, ReceiverSlot, Signals, Status, Timer, cancel_slot, decode_port_key,
-    encode_port_key, has_active_slots, init_slots_empty, register_slot, sleep_until,
-    sleep_until_instant,
+    BootInstant, CHANNEL_WAIT_SIGNALS, Channel, Executor, Handle, HandleRef, MAX_SLOT_IDX,
+    MonotonicInstant, PacketAction, PacketKind, Port, ReceiverSlot, Signals, Status, Timer,
+    arm_channel, cancel_slot, decode_port_key, dispatch_slot_packet_with_key_base, encode_port_key,
+    has_active_slots, has_raw_handle, init_slots_empty, rearm_channel, rearm_slot, register_slot,
+    register_slot_with_key_base, sleep_until, sleep_until_instant,
 };
 
 // ============================================================================
@@ -411,8 +412,7 @@ fn executor_opaque_layout_and_empty_lifecycle() {
 
     exec.init_empty();
     assert!(!exec.has_port());
-    exec.sealed_drop();
-    exec.sealed_drop();
+    exec.init_empty();
     drop(exec);
 
     with_kernel(|k| {
@@ -422,7 +422,7 @@ fn executor_opaque_layout_and_empty_lifecycle() {
 }
 
 #[test]
-fn executor_new_into_and_sealed_drop_zero_leaks() {
+fn executor_new_into_and_drop_zero_leaks() {
     with_kernel(|k| k.reset());
 
     let mut slots = [const { ReceiverSlot::EMPTY }; 3];
@@ -465,9 +465,9 @@ fn executor_new_into_and_sealed_drop_zero_leaks() {
         exec.register(h1, Signals::CHANNEL_READABLE, dummy_receiver, core::ptr::null_mut())
             == Ok(1)
     );
-    // Explicit `sealed_drop` closes all slot handles and the port (skipping redundant
+    // `init_empty` closes all slot handles and the port (skipping redundant
     // per-slot `zx_port_cancel_key` syscalls right before closing the port), and resets to empty.
-    exec.sealed_drop();
+    exec.init_empty();
     assert!(!exec.has_port());
     assert!(exec.port().is_invalid());
     assert_eq!(exec.slots_len(), 0);
@@ -483,8 +483,8 @@ fn executor_new_into_and_sealed_drop_zero_leaks() {
         );
     });
 
-    // Idempotent: second `sealed_drop` + automatic `Drop` must not double-close.
-    exec.sealed_drop();
+    // Idempotent: second `init_empty` + automatic `Drop` must not double-close.
+    exec.init_empty();
     drop(exec);
     assert!(slots[0].is_empty());
     assert!(slots[1].is_empty());
@@ -721,7 +721,7 @@ fn aba_stale_packet_dropped_after_slot_close_and_reuse() {
     let key1 = encode_port_key(exec.slots()[1].generation(), 1);
 
     with_kernel(|k| {
-        // 1. Deliver old slot 0 -> closes slot 0 (bumps gen, calls zx_port_cancel).
+        // 1. Deliver old slot 0 -> closes slot 0 (bumps gen, calls zx_port_cancel_key).
         k.packets.push_back(MockPortPacket {
             key: old_key0,
             pkt_type: ZX_PKT_TYPE_SIGNAL_ONE,
@@ -998,4 +998,187 @@ fn failed_rearm_cancels_closes_bumps_gen_and_exits_when_empty() {
         assert!(k.closed.contains(&h0_raw));
         assert!(k.live.is_empty(), "handles leaked: {:?}", k.live);
     });
+}
+
+#[test]
+fn channel_arm_rearm_has_raw_handle_and_key_base_dispatch() {
+    fn close_rx(
+        _port: &Port,
+        _slots: &mut [ReceiverSlot],
+        _idx: usize,
+        _h: HandleRef<'_>,
+        _obs: Signals,
+        _ctx: *mut u8,
+    ) -> PacketAction {
+        PacketAction::Close
+    }
+
+    with_kernel(|k| k.reset());
+    let port = unsafe { Port::from_raw(with_kernel(|k| k.alloc())) };
+    let ch = unsafe { Channel::from_raw(with_kernel(|k| k.alloc())) };
+    let ch_raw = ch.raw_handle();
+    assert!(arm_channel(&port, &ch, 77) == Ok(()));
+    with_kernel(|k| {
+        assert_eq!(
+            k.wait_async_calls.last(),
+            Some(&(ch_raw, port.raw_handle(), 77, CHANNEL_WAIT_SIGNALS.bits()))
+        );
+    });
+
+    let mut opt_ch = Some(ch);
+    assert!(rearm_channel(&port, &mut opt_ch, 78));
+    assert!(opt_ch.is_some());
+    with_kernel(|k| k.force_wait_async_err = Some(ZX_ERR_BAD_HANDLE));
+    assert!(!rearm_channel(&port, &mut opt_ch, 79));
+    assert!(opt_ch.is_none());
+    assert!(!rearm_channel(&port, &mut opt_ch, 80));
+    with_kernel(|k| k.force_wait_async_err = None);
+
+    let mut slots = [const { ReceiverSlot::EMPTY }; 2];
+    let h = alloc_handle();
+    let h_raw = h.raw_handle();
+    assert!(!has_raw_handle(&slots, 0));
+    assert!(!has_raw_handle(&slots, h_raw));
+    let idx = register_slot_with_key_base(
+        &port,
+        &mut slots,
+        10,
+        h,
+        CHANNEL_WAIT_SIGNALS,
+        close_rx,
+        core::ptr::null_mut(),
+    )
+    .ok()
+    .expect("register_slot_with_key_base");
+    assert_eq!(idx, 0);
+    assert!(has_raw_handle(&slots, h_raw));
+    let key = encode_port_key(slots[0].generation(), 10);
+    assert!(rearm_slot(&port, &mut slots[0], 10));
+    assert!(!rearm_slot(&port, &mut slots[0], MAX_SLOT_IDX + 1));
+    assert!(slots[0].is_active());
+    // Wrong key_base is ignored as stale.
+    assert!(
+        dispatch_slot_packet_with_key_base(&port, &mut slots, 0, key, Signals::CHANNEL_READABLE)
+            .is_none()
+    );
+    // Matching key_base dispatches and closes.
+    assert!(
+        dispatch_slot_packet_with_key_base(&port, &mut slots, 10, key, Signals::CHANNEL_READABLE)
+            == Some(PacketAction::Close)
+    );
+    assert!(!has_raw_handle(&slots, h_raw));
+    // `clear_on_port_with_key_base` cancels `key_base + slot_idx`, not `slot_idx`.
+    let h_kb = alloc_handle();
+    let idx_kb = register_slot_with_key_base(
+        &port,
+        &mut slots,
+        10,
+        h_kb,
+        CHANNEL_WAIT_SIGNALS,
+        close_rx,
+        core::ptr::null_mut(),
+    )
+    .ok()
+    .expect("register_slot_with_key_base clear");
+    let expected_kb_key = encode_port_key(slots[idx_kb].generation(), 10 + idx_kb);
+    let wrong_zero_key = encode_port_key(slots[idx_kb].generation(), idx_kb);
+    with_kernel(|k| k.port_cancel_key_calls.clear());
+    slots[idx_kb].clear_on_port_with_key_base(&port, 10, idx_kb);
+    assert!(slots[idx_kb].is_empty());
+    with_kernel(|k| {
+        assert_eq!(k.port_cancel_key_calls, vec![(port.raw_handle(), 0, expected_kb_key)]);
+        assert!(!k.port_cancel_key_calls.iter().any(|&(_, _, c)| c == wrong_zero_key));
+    });
+    // `clear_on_port_with_key_base` skips cancel on overflow while still clearing the slot.
+    let h_ov = alloc_handle();
+    let idx_ov = register_slot_with_key_base(
+        &port,
+        &mut slots,
+        1,
+        h_ov,
+        CHANNEL_WAIT_SIGNALS,
+        close_rx,
+        core::ptr::null_mut(),
+    )
+    .ok()
+    .expect("register_slot_with_key_base overflow clear");
+    with_kernel(|k| k.port_cancel_key_calls.clear());
+    slots[idx_ov].clear_on_port_with_key_base(&port, usize::MAX, 1);
+    assert!(slots[idx_ov].is_empty());
+    with_kernel(|k| assert!(k.port_cancel_key_calls.is_empty()));
+    // `rearm_slot` cancels and clears when `zx_object_wait_async` fails.
+    let h_fail = alloc_handle();
+    assert!(
+        register_slot_with_key_base(
+            &port,
+            &mut slots,
+            10,
+            h_fail,
+            CHANNEL_WAIT_SIGNALS,
+            close_rx,
+            core::ptr::null_mut(),
+        ) == Ok(0)
+    );
+    let fail_key = encode_port_key(slots[0].generation(), 10);
+    with_kernel(|k| {
+        k.port_cancel_key_calls.clear();
+        k.force_wait_async_err = Some(ZX_ERR_BAD_HANDLE);
+    });
+    assert!(!rearm_slot(&port, &mut slots[0], 10));
+    assert!(slots[0].is_empty());
+    with_kernel(|k| {
+        k.force_wait_async_err = None;
+        assert_eq!(k.port_cancel_key_calls, vec![(port.raw_handle(), 0, fail_key)]);
+    });
+    // Overflow / out-of-range key_base returns NO_RESOURCES and closes handle.
+    let overflow_h = alloc_handle();
+    assert!(
+        register_slot_with_key_base(
+            &port,
+            &mut slots,
+            MAX_SLOT_IDX + 1,
+            overflow_h,
+            CHANNEL_WAIT_SIGNALS,
+            close_rx,
+            core::ptr::null_mut(),
+        ) == Err(Status::NO_RESOURCES)
+    );
+    drop(port);
+    with_kernel(|k| assert!(k.live.is_empty(), "handles leaked: {:?}", k.live));
+}
+
+#[test]
+fn executor_run_singlethreaded_in_place_resets_and_closes() {
+    fn stop_rx(
+        _port: &Port,
+        _slots: &mut [ReceiverSlot],
+        _slot_idx: usize,
+        _handle: HandleRef<'_>,
+        _observed: Signals,
+        _ctx: *mut u8,
+    ) -> PacketAction {
+        PacketAction::Stop
+    }
+
+    with_kernel(|k| k.reset());
+    let mut slots = [const { ReceiverSlot::EMPTY }; 1];
+    let mut exec = Executor::empty();
+    assert!(Executor::new_into(&mut slots, &mut exec).is_ok());
+    let h0 = alloc_handle();
+    assert!(exec.register(h0, Signals::CHANNEL_READABLE, stop_rx, core::ptr::null_mut()) == Ok(0));
+    let key0 = encode_port_key(exec.slots()[0].generation(), 0);
+    with_kernel(|k| {
+        k.packets.push_back(MockPortPacket {
+            key: key0,
+            pkt_type: ZX_PKT_TYPE_SIGNAL_ONE,
+            observed: Signals::CHANNEL_READABLE.bits(),
+            ..Default::default()
+        });
+    });
+    assert!(exec.run_singlethreaded_in_place() == Ok(()));
+    assert!(!exec.has_port());
+    assert_eq!(exec.slots_len(), 0);
+    with_kernel(|k| assert!(k.live.is_empty(), "handles leaked: {:?}", k.live));
+    drop(exec);
+    with_kernel(|k| assert!(k.live.is_empty(), "handles leaked after drop: {:?}", k.live));
 }

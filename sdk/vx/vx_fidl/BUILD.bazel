@@ -25,6 +25,7 @@ vx_rust_library(
     deps = [
         "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_async",
+        "//sdk/vx/vx_core",
         "//sdk/vx/vx_fidl_wire",
         "//sdk/vx/vx_types",
         "//sdk/vx/vx_zx",
@@ -33,9 +34,15 @@ vx_rust_library(
 
 vx_rust_library(
     name = "vx_fidl_async_client",
-    srcs = ["src/async_client.rs"],
+    srcs = [
+        "src/async_client/client.rs",
+        "src/async_client/mod.rs",
+        "src/async_client/proxy.rs",
+        "src/async_client/transport.rs",
+        "src/async_client/types.rs",
+    ],
     crate_name = "vx_fidl_async_client",
-    crate_root = "src/async_client.rs",
+    crate_root = "src/async_client/mod.rs",
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
         "//examples/components/routing/vx:__subpackages__",
@@ -45,7 +52,7 @@ vx_rust_library(
     deps = [
         ":vx_fidl",
         "//sdk/vx/curry:curry_abi",
-        "//sdk/vx/vx_core",
+        "//sdk/vx/vx_async",
         "//sdk/vx/vx_fidl_wire",
         "//sdk/vx/vx_types",
         "//sdk/vx/vx_zx",
@@ -84,4 +91,19 @@ host_rustc_test(
     crate_root = "tests/vx_fidl_codec_test.rs",
     edition = "2024",
     deps = [":vx_fidl_codec"],
+)
+
+host_rustc_test(
+    name = "vx_fidl_async_client_test",
+    srcs = ["tests/vx_fidl_async_client_test.rs"],
+    crate_root = "tests/vx_fidl_async_client_test.rs",
+    edition = "2024",
+    deps = [
+        ":vx_fidl",
+        ":vx_fidl_async_client",
+        "//sdk/vx/vx_async",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
 )
