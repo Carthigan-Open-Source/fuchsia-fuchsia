@@ -300,3 +300,206 @@ TEST(MouseTest, OverMaxButtonsTest) {
   hid_input_report::Mouse mouse;
   ASSERT_EQ(hid_input_report::ParseResult::kTooManyItems, mouse.ParseReportDescriptor(descriptor));
 }
+
+namespace {
+
+TEST(MouseTest, RelativeMouseIgnoresPhysicalUnitsAndPhysicalRange) {
+  // 12-bit relative X/Y plus 8-bit relative Wheel with English Linear (inch,
+  // exponent -3 => 25.4 um/unit) and distinct Physical Min/Max that persist
+  // across Wheel per USB HID 1.11 Section 6.2.2.7.
+  constexpr uint8_t kPhysicalUnitsMouseDescriptor[] = {
+      0x05, 0x01,        // Usage Page (Generic Desktop)
+      0x09, 0x02,        // Usage (Mouse)
+      0xA1, 0x01,        // Collection (Application)
+      0x09, 0x01,        //   Usage (Pointer)
+      0xA1, 0x00,        //   Collection (Physical)
+      0x05, 0x09,        //     Usage Page (Button)
+      0x19, 0x01,        //     Usage Minimum (1)
+      0x29, 0x03,        //     Usage Maximum (3)
+      0x15, 0x00,        //     Logical Minimum (0)
+      0x25, 0x01,        //     Logical Maximum (1)
+      0x95, 0x03,        //     Report Count (3)
+      0x75, 0x01,        //     Report Size (1)
+      0x81, 0x02,        //     Input (Data,Var,Abs)
+      0x95, 0x01,        //     Report Count (1)
+      0x75, 0x05,        //     Report Size (5)
+      0x81, 0x03,        //     Input (Const,Var,Abs)
+      0x05, 0x01,        //     Usage Page (Generic Desktop)
+      0x09, 0x30,        //     Usage (X)
+      0x09, 0x31,        //     Usage (Y)
+      0x16, 0x01, 0xF8,  //     Logical Minimum (-2047)
+      0x26, 0xFF, 0x07,  //     Logical Maximum (2047)
+      0x36, 0x18, 0xFC,  //     Physical Minimum (-1000)
+      0x46, 0xE8, 0x03,  //     Physical Maximum (1000)
+      0x55, 0x0D,        //     Unit Exponent (-3)
+      0x65, 0x13,        //     Unit (English Linear: inches)
+      0x75, 0x0C,        //     Report Size (12)
+      0x95, 0x02,        //     Report Count (2)
+      0x81, 0x06,        //     Input (Data,Var,Rel)
+      0x09, 0x38,        //     Usage (Wheel)
+      0x15, 0x81,        //     Logical Minimum (-127)
+      0x25, 0x7F,        //     Logical Maximum (127)
+      0x75, 0x08,        //     Report Size (8)
+      0x95, 0x01,        //     Report Count (1)
+      0x81, 0x06,        //     Input (Data,Var,Rel)
+      0xC0,              //   End Collection
+      0xC0,              // End Collection
+  };
+
+  hid::DeviceDescriptor* dev_desc = nullptr;
+  ASSERT_EQ(hid::ParseResult::kParseOk,
+            hid::ParseReportDescriptor(kPhysicalUnitsMouseDescriptor,
+                                       sizeof(kPhysicalUnitsMouseDescriptor), &dev_desc));
+  auto free_descriptor = fit::defer([dev_desc] { hid::FreeDeviceDescriptor(dev_desc); });
+
+  hid_input_report::Mouse mouse;
+  ASSERT_EQ(hid_input_report::ParseResult::kOk, mouse.ParseReportDescriptor(dev_desc->report[0]));
+
+  hid_input_report::TestDescriptorAllocator descriptor_allocator;
+  fuchsia_input_report::wire::DeviceDescriptor descriptor(descriptor_allocator);
+  ASSERT_EQ(hid_input_report::ParseResult::kOk,
+            mouse.CreateDescriptor(descriptor_allocator, descriptor));
+  ASSERT_TRUE(descriptor.has_mouse());
+  ASSERT_TRUE(descriptor.mouse().has_input());
+  const auto& mouse_desc = descriptor.mouse().input();
+
+  ASSERT_TRUE(mouse_desc.has_movement_x());
+  EXPECT_EQ(-2047, mouse_desc.movement_x().range.min);
+  EXPECT_EQ(2047, mouse_desc.movement_x().range.max);
+  EXPECT_EQ(fuchsia_input::wire::UnitType::kNone, mouse_desc.movement_x().unit.type);
+  EXPECT_EQ(0, mouse_desc.movement_x().unit.exponent);
+
+  ASSERT_TRUE(mouse_desc.has_movement_y());
+  EXPECT_EQ(-2047, mouse_desc.movement_y().range.min);
+  EXPECT_EQ(2047, mouse_desc.movement_y().range.max);
+  EXPECT_EQ(fuchsia_input::wire::UnitType::kNone, mouse_desc.movement_y().unit.type);
+  EXPECT_EQ(0, mouse_desc.movement_y().unit.exponent);
+
+  ASSERT_TRUE(mouse_desc.has_scroll_v());
+  EXPECT_EQ(-127, mouse_desc.scroll_v().range.min);
+  EXPECT_EQ(127, mouse_desc.scroll_v().range.max);
+  EXPECT_EQ(fuchsia_input::wire::UnitType::kNone, mouse_desc.scroll_v().unit.type);
+  EXPECT_EQ(0, mouse_desc.scroll_v().unit.exponent);
+
+  constexpr int16_t kRelX = 11;
+  constexpr int16_t kRelY = -14;
+  constexpr int8_t kWheel = -3;
+  const uint32_t packed_xy =
+      (static_cast<uint32_t>(kRelX) & 0xFFFu) | ((static_cast<uint32_t>(kRelY) & 0xFFFu) << 12u);
+  const uint8_t report_data[] = {
+      0x01,  // Button 1 pressed
+      static_cast<uint8_t>(packed_xy & 0xFFu),
+      static_cast<uint8_t>((packed_xy >> 8u) & 0xFFu),
+      static_cast<uint8_t>((packed_xy >> 16u) & 0xFFu),
+      static_cast<uint8_t>(kWheel),
+  };
+
+  hid_input_report::TestReportAllocator report_allocator;
+  fuchsia_input_report::wire::InputReport input_report(report_allocator);
+  ASSERT_EQ(
+      hid_input_report::ParseResult::kOk,
+      mouse.ParseInputReport(report_data, sizeof(report_data), report_allocator, input_report));
+
+  ASSERT_TRUE(input_report.has_mouse());
+  ASSERT_TRUE(input_report.mouse().has_movement_x());
+  EXPECT_EQ(kRelX, input_report.mouse().movement_x());
+  ASSERT_TRUE(input_report.mouse().has_movement_y());
+  EXPECT_EQ(kRelY, input_report.mouse().movement_y());
+  ASSERT_TRUE(input_report.mouse().has_scroll_v());
+  EXPECT_EQ(kWheel, input_report.mouse().scroll_v());
+  ASSERT_TRUE(input_report.mouse().has_pressed_buttons());
+  ASSERT_EQ(1U, input_report.mouse().pressed_buttons().size());
+  EXPECT_EQ(1, input_report.mouse().pressed_buttons()[0]);
+}
+
+TEST(MouseTest, AbsoluteMousePreservesPhysicalUnitsWhileWheelUsesLogical) {
+  constexpr uint8_t kAbsolutePhysicalMouseDescriptor[] = {
+      0x05, 0x01,        // Usage Page (Generic Desktop)
+      0x09, 0x02,        // Usage (Mouse)
+      0xA1, 0x01,        // Collection (Application)
+      0x09, 0x01,        //   Usage (Pointer)
+      0xA1, 0x00,        //   Collection (Physical)
+      0x09, 0x30,        //     Usage (X)
+      0x09, 0x31,        //     Usage (Y)
+      0x16, 0x00, 0x00,  //     Logical Minimum (0)
+      0x26, 0xE8, 0x03,  //     Logical Maximum (1000)
+      0x36, 0x00, 0x00,  //     Physical Minimum (0)
+      0x46, 0xF4, 0x01,  //     Physical Maximum (500)
+      0x55, 0x0D,        //     Unit Exponent (-3)
+      0x65, 0x13,        //     Unit (English Linear: inches)
+      0x75, 0x10,        //     Report Size (16)
+      0x95, 0x02,        //     Report Count (2)
+      0x81, 0x02,        //     Input (Data,Var,Abs)
+      0x09, 0x38,        //     Usage (Wheel)
+      0x15, 0x81,        //     Logical Minimum (-127)
+      0x25, 0x7F,        //     Logical Maximum (127)
+      0x75, 0x08,        //     Report Size (8)
+      0x95, 0x01,        //     Report Count (1)
+      0x81, 0x06,        //     Input (Data,Var,Rel)
+      0xC0,              //   End Collection
+      0xC0,              // End Collection
+  };
+
+  struct __attribute__((packed)) AbsolutePhysicalMouseReport {
+    uint16_t position_x;
+    uint16_t position_y;
+    int8_t wheel;
+  };
+
+  hid::DeviceDescriptor* dev_desc = nullptr;
+  ASSERT_EQ(hid::ParseResult::kParseOk,
+            hid::ParseReportDescriptor(kAbsolutePhysicalMouseDescriptor,
+                                       sizeof(kAbsolutePhysicalMouseDescriptor), &dev_desc));
+  auto free_descriptor = fit::defer([dev_desc] { hid::FreeDeviceDescriptor(dev_desc); });
+
+  hid_input_report::Mouse mouse;
+  ASSERT_EQ(hid_input_report::ParseResult::kOk, mouse.ParseReportDescriptor(dev_desc->report[0]));
+
+  hid_input_report::TestDescriptorAllocator descriptor_allocator;
+  fuchsia_input_report::wire::DeviceDescriptor descriptor(descriptor_allocator);
+  ASSERT_EQ(hid_input_report::ParseResult::kOk,
+            mouse.CreateDescriptor(descriptor_allocator, descriptor));
+  ASSERT_TRUE(descriptor.has_mouse());
+  ASSERT_TRUE(descriptor.mouse().has_input());
+  const auto& mouse_desc = descriptor.mouse().input();
+
+  ASSERT_TRUE(mouse_desc.has_position_x());
+  EXPECT_EQ(0, mouse_desc.position_x().range.min);
+  EXPECT_EQ(12700, mouse_desc.position_x().range.max);
+  EXPECT_EQ(fuchsia_input::wire::UnitType::kMeters, mouse_desc.position_x().unit.type);
+  EXPECT_EQ(-6, mouse_desc.position_x().unit.exponent);
+
+  ASSERT_TRUE(mouse_desc.has_position_y());
+  EXPECT_EQ(0, mouse_desc.position_y().range.min);
+  EXPECT_EQ(12700, mouse_desc.position_y().range.max);
+  EXPECT_EQ(fuchsia_input::wire::UnitType::kMeters, mouse_desc.position_y().unit.type);
+  EXPECT_EQ(-6, mouse_desc.position_y().unit.exponent);
+
+  ASSERT_TRUE(mouse_desc.has_scroll_v());
+  EXPECT_EQ(-127, mouse_desc.scroll_v().range.min);
+  EXPECT_EQ(127, mouse_desc.scroll_v().range.max);
+  EXPECT_EQ(fuchsia_input::wire::UnitType::kNone, mouse_desc.scroll_v().unit.type);
+  EXPECT_EQ(0, mouse_desc.scroll_v().unit.exponent);
+
+  const AbsolutePhysicalMouseReport report_data = {
+      .position_x = 100,
+      .position_y = 200,
+      .wheel = -2,
+  };
+
+  hid_input_report::TestReportAllocator report_allocator;
+  fuchsia_input_report::wire::InputReport input_report(report_allocator);
+  ASSERT_EQ(hid_input_report::ParseResult::kOk,
+            mouse.ParseInputReport(reinterpret_cast<const uint8_t*>(&report_data),
+                                   sizeof(report_data), report_allocator, input_report));
+
+  ASSERT_TRUE(input_report.has_mouse());
+  ASSERT_TRUE(input_report.mouse().has_position_x());
+  EXPECT_EQ(1270, input_report.mouse().position_x());
+  ASSERT_TRUE(input_report.mouse().has_position_y());
+  EXPECT_EQ(2540, input_report.mouse().position_y());
+  ASSERT_TRUE(input_report.mouse().has_scroll_v());
+  EXPECT_EQ(-2, input_report.mouse().scroll_v());
+}
+
+}  // namespace

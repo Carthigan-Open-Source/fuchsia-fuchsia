@@ -15,6 +15,24 @@
 
 namespace hid_input_report {
 
+namespace {
+
+// Per USB HID 1.11 Section 6.2.2.7 ("Global Items",
+// https://www.usb.org/sites/default/files/hid1_11.pdf), Unit, Unit Exponent,
+// and Physical Min/Max persist across subsequent Main items until reset.
+// Relative mouse motion and scroll consumers expect raw logical counts/ticks;
+// converting through hid::ExtractAsUnitType() scales deltas into physical
+// units (e.g., 25.4 um/count for 1000 CPI English Linear units) and leaks
+// distance units onto Wheel. Normalize relative axes to logical counts while
+// preserving physical units on absolute position axes.
+hid::Attributes LogicalAxisAttributes(hid::Attributes attr) {
+  attr.phys_mm = attr.logc_mm;
+  attr.unit = {};
+  return attr;
+}
+
+}  // namespace
+
 ParseResult Mouse::ParseReportDescriptor(const hid::ReportDescriptor& hid_report_descriptor) {
   std::optional<hid::Attributes> movement_x;
   std::optional<hid::Attributes> movement_y;
@@ -31,18 +49,18 @@ ParseResult Mouse::ParseReportDescriptor(const hid::ReportDescriptor& hid_report
       if (field.flags & hid::FieldTypeFlags::kAbsolute) {
         position_x = field.attr;
       } else {
-        movement_x = field.attr;
+        movement_x = LogicalAxisAttributes(field.attr);
       }
     } else if (field.attr.usage ==
                hid::USAGE(hid::usage::Page::kGenericDesktop, hid::usage::GenericDesktop::kY)) {
       if (field.flags & hid::FieldTypeFlags::kAbsolute) {
         position_y = field.attr;
       } else {
-        movement_y = field.attr;
+        movement_y = LogicalAxisAttributes(field.attr);
       }
     } else if (field.attr.usage ==
                hid::USAGE(hid::usage::Page::kGenericDesktop, hid::usage::GenericDesktop::kWheel)) {
-      scroll_v = field.attr;
+      scroll_v = LogicalAxisAttributes(field.attr);
     } else if (field.attr.usage.page == hid::usage::Page::kButton) {
       if (!buttons.try_push_back(field.attr)) {
         return ParseResult::kTooManyItems;
