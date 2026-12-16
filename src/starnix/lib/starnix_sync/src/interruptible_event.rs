@@ -396,7 +396,7 @@ impl InterruptibleEvent {
             };
 
             if let Some(guard) = clean_guard
-                && guard.take_clean_requested()
+                && guard.take_clean_requested(Ordering::Relaxed)
             {
                 starnix_stack::clean_stack();
                 loaded = self.load_state();

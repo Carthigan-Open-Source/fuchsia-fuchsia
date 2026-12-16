@@ -4,7 +4,7 @@
 
 //! Low-frequency epoch-based stack cleaning for long-running blocking waits.
 //!
-//! Blocking waits in Starnix (`InterruptibleEvent`) typically pass
+//! Blocking waits in Starnix (`InterruptibleEvent`, `PortEvent`) typically pass
 //! `zx::MonotonicInstant::INFINITE` and wake up in microseconds or milliseconds. Passing a
 //! per-wait finite deadline (such as `now + 5s`) to Zircon syscalls would turn every short sleep
 //! into a timed wait, bypassing Zircon's infinite-deadline fast path and contending on the global
@@ -21,6 +21,7 @@
 //! enters a new wait.
 
 use crate::interruptible_event::InterruptibleEvent;
+use crate::port_event::PortEvent;
 use crate::{LockDepMutex, StackCleanerRegistryLock};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::marker::PhantomData;
@@ -100,6 +101,7 @@ const SWEEPER_FUTEX_PARKED: i32 = 1;
 #[derive(Clone, Copy)]
 enum WakeTarget {
     InterruptibleEvent(*const InterruptibleEvent),
+    PortEvent(*const PortEvent),
     #[cfg(test)]
     TestCallback {
         wake_fn: fn(*const ()),
@@ -107,8 +109,8 @@ enum WakeTarget {
     },
 }
 
-// SAFETY: `InterruptibleEvent` is `Sync`, and the target pointee is guaranteed to remain live for
-// the duration of `SWEEPER_BUSY` (and test callbacks follow the same contract).
+// SAFETY: `InterruptibleEvent` and `PortEvent` are `Sync`, and the target pointee is guaranteed to
+// remain live for the duration of `SWEEPER_BUSY` (and test callbacks follow the same contract).
 unsafe impl Send for WakeTarget {}
 
 impl WakeTarget {
@@ -121,6 +123,8 @@ impl WakeTarget {
         match self {
             // SAFETY: Guaranteed live by the `SWEEPER_BUSY` protocol.
             WakeTarget::InterruptibleEvent(ptr) => unsafe { (*ptr).wake_for_stack_clean() },
+            // SAFETY: Guaranteed live by the `SWEEPER_BUSY` protocol.
+            WakeTarget::PortEvent(ptr) => unsafe { (*ptr).wake_for_stack_clean() },
             #[cfg(test)]
             WakeTarget::TestCallback { wake_fn, context } => wake_fn(context),
         }
@@ -279,12 +283,36 @@ pub(crate) struct StackCleanGuard<'a> {
 impl<'a> StackCleanGuard<'a> {
     /// Returns `true` (at most once per wait) if the sweeper requested a stack clean for this
     /// wait, marking the slot as [`CLEANED`] so subsequent epochs will not wake it again.
+    ///
+    /// `load_ordering` is used for the initial check of `ThreadSlot::state`:
+    /// - Callers whose wake path is already serialized by a kernel wait queue (such as
+    ///   `InterruptibleEvent` or `PortEvent` in futex mode) pass `Ordering::Relaxed` on the hot
+    ///   path.
+    /// - Callers pairing this check with a preceding `Ordering::SeqCst` write or observation of a
+    ///   separate target-side atomic `flag` (such as `PortEvent::futex` or
+    ///   `PortEvent::has_pending_stack_clean_packet`) must pass `Ordering::SeqCst`. Here the two
+    ///   atomics are `ThreadSlot::state` and `flag`: the sweeper sets `CLEAN_REQUESTED` on
+    ///   `ThreadSlot::state` (`SeqCst`) before accessing `flag` (`SeqCst`), and the waiter writes
+    ///   or observes the updated `flag` (`SeqCst`) before calling this method. `AcqRel` (or
+    ///   `Acquire`/`Release`) is not strong enough because no synchronizes-with edge connects the
+    ///   sweeper's `ThreadSlot::state` write to the waiter or the waiter's `flag` store to the
+    ///   sweeper, so store-load reordering could let the sweeper read the stale `flag` value
+    ///   (skipping the wake) while this load reads `CLEAN_REQUESTED == 0` and the waiter blocks.
+    ///   With `SeqCst`, all participating operations share a single total order, guaranteeing one
+    ///   of:
+    ///   a) The sweeper's `SeqCst` access to `flag` follows the `SeqCst` update to `flag`, so the
+    ///      sweeper observes the updated `flag` and issues the wake.
+    ///   b) The sweeper's `SeqCst` access to `flag` precedes the `SeqCst` update to `flag` (which
+    ///      is at or before the waiter's `SeqCst` write or observation of `flag`), so by
+    ///      transitivity the sweeper's `CLEAN_REQUESTED` store precedes this `SeqCst` load of
+    ///      `ThreadSlot::state`, and this call observes `CLEAN_REQUESTED` (unless already consumed
+    ///      earlier in this wait) before the waiter blocks.
     #[inline]
-    pub(crate) fn take_clean_requested(&self) -> bool {
+    pub(crate) fn take_clean_requested(&self, load_ordering: Ordering) -> bool {
         let Some(slot) = self.slot else {
             return false;
         };
-        if (slot.state.load(Ordering::Relaxed) & CLEAN_REQUESTED) == 0 {
+        if (slot.state.load(load_ordering) & CLEAN_REQUESTED) == 0 {
             return false;
         }
         self.take_clean_requested_slow(slot)
@@ -404,6 +432,18 @@ impl StackCleaner {
         // SAFETY: `event` is borrowed for the entire duration of `with_wait`, which finishes or
         // drops the guard (waiting for `SWEEPER_BUSY` to clear) before returning or unwinding.
         unsafe { self.with_wait(WakeTarget::InterruptibleEvent(event as *const _), body).0 }
+    }
+
+    /// Runs `body` while the current thread is registered as blocked on `event`.
+    #[inline]
+    pub(crate) fn with_port_event<R>(
+        &self,
+        event: &PortEvent,
+        body: impl FnOnce(&StackCleanGuard<'_>) -> R,
+    ) -> R {
+        // SAFETY: `event` is borrowed for the entire duration of `with_wait`, which finishes or
+        // drops the guard (waiting for `SWEEPER_BUSY` to clear) before returning or unwinding.
+        unsafe { self.with_wait(WakeTarget::PortEvent(event as *const _), body).0 }
     }
 
     /// Registers `target` on the current thread's slot for the duration of `body`, guaranteeing
@@ -769,7 +809,7 @@ pub(crate) use test::TestStackCleaner;
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::InterruptibleEvent;
+    use crate::{InterruptibleEvent, NotifyKind, PortEvent, PortWaitResult};
     use std::collections::HashMap;
     use std::sync::Weak;
     use std::sync::atomic::AtomicUsize;
@@ -1164,17 +1204,17 @@ mod test {
                 assert!(cleaner.advance_epoch_and_sweep());
                 assert_eq!(wakes.load(Ordering::Relaxed), 0);
                 assert_eq!(cleaner.wake_count(), 0);
-                assert!(!guard.take_clean_requested());
+                assert!(!guard.take_clean_requested(Ordering::Relaxed));
 
                 // Second tick bumps epoch 2 -> 3 (`prev_epoch == 2`): waiter has spanned
                 // epoch 2 and MUST be woken once.
                 assert!(cleaner.advance_epoch_and_sweep());
                 assert_eq!(wakes.load(Ordering::Relaxed), 1);
                 assert_eq!(cleaner.wake_count(), 1);
-                assert!(guard.take_clean_requested());
+                assert!(guard.take_clean_requested(Ordering::Relaxed));
                 // Consuming the clean request marks the slot `CLEANED`, so it only triggers
                 // once.
-                assert!(!guard.take_clean_requested());
+                assert!(!guard.take_clean_requested(Ordering::Relaxed));
                 assert_eq!(cleaner.clean_count(), 1);
 
                 // Subsequent ticks must leave the already-clean waiter alone and report no
@@ -1195,7 +1235,7 @@ mod test {
                 assert_eq!(wakes.load(Ordering::Relaxed), 1);
                 assert!(cleaner.advance_epoch_and_sweep());
                 assert_eq!(wakes.load(Ordering::Relaxed), 2);
-                assert!(guard.take_clean_requested());
+                assert!(guard.take_clean_requested(Ordering::Relaxed));
                 assert_eq!(cleaner.clean_count(), 2);
             })
         };
@@ -1361,6 +1401,27 @@ mod test {
         assert_eq!(
             guard.block_until_with_cleaner(None, zx::MonotonicInstant::INFINITE, cleaner.cleaner()),
             Ok(())
+        );
+
+        // Non-blocking `PortEvent` polls (both futex and port modes) and already-notified waits do
+        // not register.
+        let port_event = PortEvent::new();
+        assert_eq!(
+            port_event.wait_with_cleaner(zx::MonotonicInstant::ZERO, cleaner.cleaner()),
+            PortWaitResult::TimedOut
+        );
+        port_event.notify(NotifyKind::Regular);
+        assert_eq!(
+            port_event.wait_with_cleaner(zx::MonotonicInstant::INFINITE, cleaner.cleaner()),
+            PortWaitResult::Notification { kind: NotifyKind::Regular }
+        );
+        let object = zx::Event::create();
+        port_event
+            .object_wait_async(&object, 1, zx::Signals::USER_0, zx::WaitAsyncOpts::empty())
+            .unwrap();
+        assert_eq!(
+            port_event.wait_with_cleaner(zx::MonotonicInstant::INFINITE_PAST, cleaner.cleaner()),
+            PortWaitResult::TimedOut
         );
 
         assert_eq!(cleaner.registered_thread_count(), 0);
@@ -1545,6 +1606,36 @@ mod test {
                                 cleaner_ref.cleaner(),
                             ),
                             Ok(())
+                        );
+                    });
+                }
+            });
+
+            // Stack-allocated `PortEvent` (both futex and port paths) under concurrent sweeps.
+            let cleaner_ref = &cleaner;
+            scope.spawn(move || {
+                for i in 0..300 {
+                    let event = PortEvent::new();
+                    let object = zx::Event::create();
+                    if i % 2 == 0 {
+                        event
+                            .object_wait_async(
+                                &object,
+                                1,
+                                zx::Signals::USER_0,
+                                zx::WaitAsyncOpts::empty(),
+                            )
+                            .unwrap();
+                    }
+                    std::thread::scope(|inner| {
+                        let event_ref = &event;
+                        inner.spawn(move || event_ref.notify(NotifyKind::Regular));
+                        assert_eq!(
+                            event.wait_with_cleaner(
+                                zx::MonotonicInstant::INFINITE,
+                                cleaner_ref.cleaner(),
+                            ),
+                            PortWaitResult::Notification { kind: NotifyKind::Regular }
                         );
                     });
                 }
