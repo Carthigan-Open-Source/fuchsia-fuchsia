@@ -5,8 +5,8 @@
 use crate::ptrace::{PtraceEventData, PtraceOptions, StopState};
 use crate::signals::{SignalInfo, WaitingOptions};
 use crate::task::{
-    Pid, PidTableGuard, ProcessSelector, Task, ThreadGroup, WaitQueue, WaitResult,
-    ZombieNotification, ZombieProcess,
+    Pid, PidTableGuard, ProcessSelector, Task, ThreadGroup, ThreadGroupLifecycleWaitValue,
+    WaitQueue, WaitResult, ZombieNotification, ZombieProcess,
 };
 use starnix_types::ownership::{OwnedRef, Releasable};
 use starnix_uapi::error;
@@ -347,22 +347,66 @@ impl ZombiePtracees {
         }
     }
 
+    /// If `tid` is a traced leader with a deferred canonical zombie, removes its artificial
+    /// ptrace zombie without clearing ptrace state and returns the canonical zombie.
+    fn take_deferred_leader(
+        &mut self,
+        pids: &mut PidTableGuard<'_>,
+        tid: &Pid,
+    ) -> Option<OwnedRef<ZombieProcess>> {
+        let is_deferred_leader = self
+            .zombies
+            .get(tid)
+            .is_some_and(|z| z.artificial_zombie.task.is_leader() && z.notification.is_some());
+        if !is_deferred_leader {
+            return None;
+        }
+        let traced_zombie = self.zombies.remove(tid)?;
+        traced_zombie.artificial_zombie.release(pids);
+        traced_zombie.notification.map(|n| n.zombie)
+    }
+
     /// When a parent dies without having been notified, replace it with a given
     /// new parent.
-    pub fn reparent(old_parent: &ThreadGroup, new_parent: &ThreadGroup) {
-        let mut lockless_list = old_parent.read().deferred_zombie_ptracers.clone();
+    pub fn reparent(
+        old_parent: &ThreadGroup,
+        new_parent: &ThreadGroup,
+        pids: &mut PidTableGuard<'_>,
+    ) {
+        let deferred = std::mem::take(&mut old_parent.write().deferred_zombie_ptracers);
+        let mut remaining_deferred = Vec::new();
 
-        for deferred_zombie_ptracer in &lockless_list {
-            if let Ok(tg) = deferred_zombie_ptracer.tracer_pid.get_thread_group() {
-                tg.write().zombie_ptracees.set_parent_of(
-                    &deferred_zombie_ptracer.tracee_tid,
-                    None,
-                    new_parent,
-                );
+        for deferred_zombie_ptracer in deferred {
+            let Ok(tg) = deferred_zombie_ptracer.tracer_pid.get_thread_group() else {
+                continue;
+            };
+            let mut tg_state = tg.write();
+            if tg.as_ref() == new_parent {
+                // If the new parent is also tracing an exited leader, move the canonical zombie
+                // straight into `zombie_children` instead of keeping a self-deferred ptrace
+                // zombie. Non-leader tracees still need a separate ptrace wait first.
+                if let Some(zombie) = tg_state
+                    .zombie_ptracees
+                    .take_deferred_leader(pids, &deferred_zombie_ptracer.tracee_tid)
+                {
+                    tg_state.zombie_children.push(zombie);
+                    tg_state
+                        .lifecycle_waiters
+                        .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
+                    continue;
+                }
             }
+            tg_state.zombie_ptracees.set_parent_of(
+                &deferred_zombie_ptracer.tracee_tid,
+                None,
+                new_parent,
+            );
+            remaining_deferred.push(deferred_zombie_ptracer);
         }
-        let mut new_state = new_parent.write();
-        new_state.deferred_zombie_ptracers.append(&mut lockless_list);
+
+        if !remaining_deferred.is_empty() {
+            new_parent.write().deferred_zombie_ptracers.append(&mut remaining_deferred);
+        }
     }
 
     /// Returns true iff there is a zombie waiting to be delivered to the tracers matching the

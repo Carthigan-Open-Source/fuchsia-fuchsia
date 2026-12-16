@@ -1101,7 +1101,7 @@ impl ThreadGroup {
                                 .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
                         }
                     }
-                    ZombiePtracees::reparent(self, &reaper);
+                    ZombiePtracees::reparent(self, &reaper, &mut pids);
 
                     for (child, _) in &children {
                         child.kill_orphaned_pgrp(&pids, Some(self), None);
@@ -3085,7 +3085,7 @@ mod test {
     use starnix_uapi::{
         __WALL, CLONE_PARENT, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, PTRACE_CONT,
         PTRACE_EVENT_EXIT, PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXIT, SI_TKILL, WEXITED,
-        WNOWAIT,
+        WNOHANG, WNOWAIT,
     };
     use std::sync::{Barrier, mpsc};
 
@@ -4942,6 +4942,175 @@ mod test {
             tracer_parent.thread_group().kill(ExitStatus::Exit(0), None);
             drop(tracer_parent);
             assert!(own_child_task.read().ptrace.is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_subreaper_tracer_reaps_leader_canonical_zombie_and_time_stats() {
+        spawn_kernel_and_run(async |current_task| {
+            // When a subreaper tracer becomes the real parent of a traced leader, reparenting
+            // promotes the canonical zombie straight into `zombie_children`. Both WNOWAIT peeking
+            // and reaping report its exit status and CPU time stats, and reaping accumulates
+            // `children_time_stats`.
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.pid.clone();
+            let child_task = Arc::clone(&child.task);
+
+            assert_eq!(
+                ptrace_attach(
+                    current_task,
+                    &child.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+
+            // Populate `children_time_stats` so the canonical zombie's stats are non-zero and
+            // distinct from the artificial ptrace zombie (whose `time_stats` is always zero).
+            let extra_stats = TaskTimeStats {
+                user_time: zx::MonotonicDuration::from_millis(12),
+                system_time: zx::MonotonicDuration::from_millis(34),
+            };
+            child.thread_group().write().children_time_stats = extra_stats;
+            let expected_stats = child.thread_group().time_stats() + extra_stats;
+            let before_stats = current_task.thread_group().read().children_time_stats;
+
+            child.thread_group().kill(ExitStatus::Exit(42), None);
+            drop(child);
+
+            // Exit `parent` so `ZombiePtracees::reparent()` promotes `child`'s canonical zombie
+            // into `current_task.zombie_children`.
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(parent);
+
+            {
+                let tg = current_task.thread_group().read();
+                assert!(tg.zombie_ptracees.is_empty());
+                assert!(tg.deferred_zombie_ptracers.iter().all(|dzp| dzp.tracee_pid != child_pid));
+            }
+            assert!(child_task.read().ptrace.is_some());
+
+            let wnowait = WaitingOptions::new_for_waitid(WEXITED | WNOWAIT | WNOHANG).unwrap();
+            let peek_result =
+                wait_on_pid(current_task, &ProcessSelector::Pid(child_pid.clone()), &wnowait)
+                    .expect("peek wait")
+                    .expect("canonical zombie on peek");
+            assert_eq!(peek_result.zombie_state.exit_status, ExitStatus::Exit(42));
+            assert_eq!(peek_result.zombie_state.time_stats, expected_stats);
+            assert_eq!(current_task.thread_group().read().children_time_stats, before_stats);
+            assert!(child_task.read().ptrace.is_some());
+            assert!(child_pid.get_process().is_some());
+
+            let reap = WaitingOptions::new_for_wait4(WNOHANG).unwrap();
+            let wait_result =
+                wait_on_pid(current_task, &ProcessSelector::Pid(child_pid.clone()), &reap)
+                    .expect("reap wait")
+                    .expect("canonical zombie on reap");
+            assert_eq!(wait_result.zombie_state.exit_status, ExitStatus::Exit(42));
+            assert_eq!(wait_result.zombie_state.time_stats, expected_stats);
+            assert_eq!(
+                current_task.thread_group().read().children_time_stats,
+                before_stats + expected_stats,
+            );
+            assert!(child_pid.get_process().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_subreaper_tracer_exit_clears_ptrace_on_reparented_leader() {
+        spawn_kernel_and_run(async |current_task| {
+            // If a subreaper tracer adopts an exited traced leader and then exits without reaping
+            // it, reparenting clears stale ptrace state and passes the zombie to the next reaper.
+            let mut subreaper = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            subreaper.thread_group().write().is_child_subreaper = true;
+            let parent = subreaper.clone_task_for_test(0, Some(SIGCHLD));
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.pid.clone();
+            let child_task = Arc::clone(&child.task);
+
+            assert_eq!(
+                ptrace_attach(
+                    &mut subreaper,
+                    &child.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+            child.thread_group().kill(ExitStatus::Exit(9), None);
+            drop(child);
+
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(parent);
+            assert!(subreaper.thread_group().read().zombie_ptracees.is_empty());
+            assert!(child_task.read().ptrace.is_some());
+
+            subreaper.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(subreaper);
+            assert!(child_task.read().ptrace.is_none());
+
+            let reap = WaitingOptions::new_for_wait4(WNOHANG).unwrap();
+            let wait_result =
+                wait_on_pid(current_task, &ProcessSelector::Pid(child_pid.clone()), &reap)
+                    .expect("reap wait")
+                    .expect("reparented zombie");
+            assert_eq!(wait_result.zombie_state.exit_status, ExitStatus::Exit(9));
+            assert!(child_pid.get_process().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_subreaper_tracer_delivers_canonical_zombie_for_non_leader_tracee() {
+        spawn_kernel_and_run(async |current_task| {
+            // Subreaper tracer reaping a traced non-leader thread that exited last must deliver
+            // the deferred canonical process zombie separately instead of reaping it directly.
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_leader = parent.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child_leader.pid.clone();
+            let child_worker = child_leader.clone_task_for_test(
+                (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
+                Some(SIGCHLD),
+            );
+            let child_worker_task = Arc::clone(&child_worker.task);
+            assert_eq!(
+                ptrace_attach(
+                    current_task,
+                    &child_worker.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+            // Leader exits first; traced non-leader exits last and triggers group exit.
+            drop(child_leader);
+            child_worker.thread_group().kill(ExitStatus::Exit(7), None);
+            drop(child_worker);
+
+            // Parent exits, reparenting the deferred canonical zombie to `current_task`.
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(parent);
+
+            let reap = WaitingOptions::new_for_wait4(WNOHANG).unwrap();
+            let wait_result =
+                wait_on_pid(current_task, &ProcessSelector::Pid(child_pid.clone()), &reap)
+                    .expect("non-leader ptrace wait")
+                    .expect("non-leader ptrace wait result");
+            assert_eq!(wait_result.zombie_state.exit_status, ExitStatus::Exit(7));
+            assert!(child_worker_task.read().ptrace.is_none());
+            // Canonical zombie was delivered to `zombie_children`, not directly reaped yet.
+            assert!(child_pid.get_process().is_some());
+
+            let group_result =
+                wait_on_pid(current_task, &ProcessSelector::Pid(child_pid.clone()), &reap)
+                    .expect("group wait")
+                    .expect("canonical group zombie");
+            assert_eq!(group_result.zombie_state.exit_status, ExitStatus::Exit(7));
+            assert!(child_pid.get_process().is_none());
         })
         .await;
     }
