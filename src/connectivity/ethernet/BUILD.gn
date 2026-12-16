@@ -10,7 +10,6 @@ group("drivers") {
     "drivers/asix-88179:fake-asix-88179",
     "drivers/dwmac",
     "drivers/ethernet/netdevice-migration",
-    "drivers/realtek-8211f",
     "drivers/rndis-function",
     "drivers/usb-cdc-ecm",
     "drivers/usb-cdc-function",

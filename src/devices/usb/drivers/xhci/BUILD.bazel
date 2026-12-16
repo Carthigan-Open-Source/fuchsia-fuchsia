@@ -146,10 +146,6 @@ cc_driver(
 driver_component(
     name = "xhci",
     dml = ":xhci-dml",
-    visibility = [
-        "//build/bazel/rules/drivers:__pkg__",
-        "//src/devices/usb:__pkg__",
-    ],
     deps = [
         ":usb_xhci_bind",
         ":xhci-driver",
@@ -159,7 +155,6 @@ driver_component(
 driver_component(
     name = "xhci-pci",
     dml = ":xhci-pci-dml",
-    visibility = ["//bundles/drivers/pci:__pkg__"],
     deps = [
         ":usb_xhci_pci_bind",
         ":xhci-driver",

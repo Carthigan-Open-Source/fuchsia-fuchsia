@@ -11,7 +11,6 @@ group("tests") {
     "dwmac:tests",
     "ethernet:tests",
     "realtek-8111:tests",
-    "realtek-8211f:tests",
     "rndis-function:tests",
     "usb-cdc-ecm:tests",
     "usb-cdc-function:tests",

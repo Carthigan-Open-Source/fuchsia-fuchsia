@@ -15,7 +15,6 @@ group("pci") {
     "//src/devices/misc/drivers/virtio-rng:virtio_rng",
     "//src/devices/misc/drivers/virtio-socket:virtio_socket",
     "//src/devices/serial/drivers/virtio-console:virtio_console",
-    "//src/devices/usb/drivers/xhci:xhci-pci",
     "//src/graphics/display/drivers/framebuffer-amd-display",
     "//src/graphics/display/drivers/framebuffer-bochs-display",
     "//src/graphics/display/drivers/framebuffer-intel-display",
