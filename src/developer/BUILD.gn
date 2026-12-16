@@ -25,7 +25,7 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "adb:tests",
-    "build_info:tests",
+    "build_info/testing:tests",
     "debug:tests",
     "ffx:tests",
     "forensics:tests",

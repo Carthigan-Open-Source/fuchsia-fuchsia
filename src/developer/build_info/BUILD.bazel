@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -30,7 +30,7 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-cc_library(
+fx_cc_library(
     name = "lib",
     srcs = ["build_info.cc"],
     hdrs = ["build_info.h"],
@@ -113,6 +113,36 @@ rustc_binary(
     ],
 )
 
+fx_packaged_binary(
+    name = "shell_packaged_bin",
+    binary = ":shell_bin",
+    binary_name = "build-info",
+)
+
+fx_component_manifest(
+    name = "build-info-shell-manifest",
+    component_name = "build-info-shell",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/build_info_shell.cml",
+)
+
+fx_component(
+    name = "build-info-shell-component",
+    compiled_manifest = ":build-info-shell-manifest",
+    deps = [
+        ":shell_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "build-info-shell",
+    components = [
+        ":build-info-shell-component",
+    ],
+)
+
 fx_cc_binary(
     name = "build_info_unittest_bin",
     testonly = True,
@@ -126,11 +156,6 @@ fx_cc_binary(
     ],
 )
 
-# Needs reviewer attention (bazel2gn skip): build-info-unittest was already
-# migrated to Bazel and wrapped by bazel_test_suite("build-info-unittest") in
-# BUILD.gn; generating a duplicate GN fuchsia_unittest_package("build-info-unittest")
-# collides with the existing bazel_test_suite target name.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "build-info-unittest",
     # Tests may produce ERROR logs when validating behavior in scenarios where
