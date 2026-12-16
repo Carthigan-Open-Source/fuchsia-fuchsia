@@ -19,7 +19,7 @@ use mapping::{
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 use storage_ptr_slice::MutPtrByteSlice;
@@ -367,6 +367,80 @@ impl Drop for DirectPageRequest {
     }
 }
 
+/// Wraps a [`BlockService`] so closing a mapper session rejects new reads and maps any in-flight
+/// allocation or read errors and dropped completion callbacks to `ZX_ERR_CANCELED`.
+struct GatedBlockService {
+    inner: Arc<dyn BlockService>,
+    closed: Arc<AtomicBool>,
+}
+
+impl GatedBlockService {
+    fn new(inner: Arc<dyn BlockService>) -> Arc<Self> {
+        Arc::new(Self { inner, closed: Arc::new(AtomicBool::new(false)) })
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl BlockService for GatedBlockService {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(zx::Status::CANCELED.into());
+        }
+        let res = self.inner.allocate_buffer(max_len);
+
+        // Re-check after a potentially blocking allocation so non-`CANCELED` shutdown errors are
+        // remapped and any newly allocated buffer is released immediately.
+        if self.closed.load(Ordering::Acquire) {
+            return Err(zx::Status::CANCELED.into());
+        }
+        res
+    }
+
+    /// Submits a block read unless closed, remapping post-close errors and dropped completion
+    /// callbacks to `ZX_ERR_CANCELED`.
+    ///
+    /// Note: if `close()` runs concurrently while `self.inner.read_blocks` is rejecting a
+    /// submission by dropping the completion callback and returning `Err`, the drop guard may
+    /// invoke `on_complete(Err(ZX_ERR_CANCELED))` before this method also returns
+    /// `Err(ZX_ERR_CANCELED)`. Current `mapping` callers ignore the callback error when
+    /// `read_blocks` returns `Err`, so avoiding extra hot-path synchronization here is safe.
+    fn read_blocks(
+        &self,
+        device_offset: u64,
+        dest_buffer: OwnedBuffer,
+        on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+    ) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(zx::Status::CANCELED.into());
+        }
+        let guard = scopeguard::guard((self.closed.clone(), on_complete), |(closed, cb)| {
+            if closed.load(Ordering::Acquire) {
+                cb(Err(zx::Status::CANCELED.into()));
+            }
+        });
+        self.inner
+            .read_blocks(
+                device_offset,
+                dest_buffer,
+                Box::new(move |res| {
+                    let (closed, cb) = scopeguard::ScopeGuard::into_inner(guard);
+                    let res = if closed.load(Ordering::Acquire) {
+                        res.map_err(|_| zx::Status::CANCELED.into())
+                    } else {
+                        res
+                    };
+                    cb(res);
+                }),
+            )
+            .map_err(|err| {
+                if self.closed.load(Ordering::Acquire) { zx::Status::CANCELED.into() } else { err }
+            })
+    }
+}
+
 /// RAII guard for the detached mapping VMO command thread.
 ///
 /// The thread is detached rather than joined synchronously in `Drop` for the same reason as
@@ -446,7 +520,7 @@ struct PreparedMapperSession {
 impl PreparedMapperSession {
     fn new<D: DeliveryHandler>(
         handler: Arc<dyn MapperHandler>,
-        service: Arc<dyn BlockService>,
+        service: Arc<GatedBlockService>,
         mapping_vmo: zx::Vmo,
         files: Arc<Files<dyn BlockService, D>>,
         session_pager: SessionPager,
@@ -480,12 +554,15 @@ impl PreparedMapperSession {
 
 async fn run_mapper_session_loop<D: DeliveryHandler>(
     handler: Arc<dyn MapperHandler>,
-    service: Arc<dyn BlockService>,
+    service: Arc<GatedBlockService>,
     session: ServerEnd<fblock::MapperSessionMarker>,
     files: Arc<Files<dyn BlockService, D>>,
     session_pager: SessionPager,
 ) -> Result<(), Error> {
+    // Declare `_close_guard` after `scope` so dropping this future closes `service` (blocking
+    // parent and child reads) before `scope` cancels child tasks.
     let scope = fasync::Scope::new();
+    let _close_guard = scopeguard::guard(&service, |service| service.close());
     let mut active_recording: Option<(fblock::RecordingControlHandle, fasync::JoinHandle<()>)> =
         None;
     let mut stream = session.into_stream();
@@ -525,11 +602,15 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
                             let _ = session.close_with_epitaph(zx::Status::NOT_SUPPORTED);
                             continue;
                         };
-                        let child_files =
-                            Files::new_child(service.clone(), child_port, parent_files.clone());
+                        let child_service = GatedBlockService::new(service.clone());
+                        let child_files = Files::new_child(
+                            child_service.clone() as Arc<dyn BlockService>,
+                            child_port,
+                            parent_files.clone(),
+                        );
                         match PreparedMapperSession::new(
                             handler.clone(),
-                            service.clone(),
+                            child_service,
                             mapping_vmo,
                             child_files,
                             SessionPager::Child,
@@ -560,7 +641,7 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
                     {
                         let files = files.clone();
                         let handler = handler.clone();
-                        let service = service.clone();
+                        let service: Arc<dyn BlockService> = service.clone();
                         scope.spawn(async move {
                             if let Err(error) = files.wait_for_file(parent_key).await {
                                 log::warn!(
@@ -632,6 +713,7 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
                 responder.send(Ok(()))?;
             }
             fblock::MapperSessionRequest::Close { responder } => {
+                service.close();
                 responder.send(Ok(()))?;
                 break;
             }
@@ -639,6 +721,8 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
         }
     }
 
+    // Close `service` before canceling/awaiting child tasks on peer-close as well as `Close`.
+    drop(_close_guard);
     scope.cancel().await;
     Ok(())
 }
@@ -650,10 +734,12 @@ fn prepare_mapper_session(
     port: Option<zx::Port>,
     delivery_queue: Option<zx::Vmo>,
 ) -> Result<PreparedMapperSession, zx::Status> {
+    let service = GatedBlockService::new(service);
+    let block_service: Arc<dyn BlockService> = service.clone();
     match (port, delivery_queue) {
         (Some(port), Some(delivery_queue)) => {
             let verifier = handler.on_open_mapper_session(&mapping_vmo, delivery_queue)?;
-            let files = Arc::new(Files::new(service.clone(), verifier, port));
+            let files = Arc::new(Files::new(block_service, verifier, port));
             let session_pager = SessionPager::Verifier(files.clone());
             PreparedMapperSession::new(
                 handler,
@@ -669,7 +755,7 @@ fn prepare_mapper_session(
             let port = zx::Port::create();
             let direct_pager =
                 DirectPager::new(pager, port.duplicate_handle(zx::Rights::SAME_RIGHTS)?);
-            let files = Arc::new(Files::new(service.clone(), direct_pager.clone(), port));
+            let files = Arc::new(Files::new(block_service, direct_pager.clone(), port));
             PreparedMapperSession::new(
                 handler,
                 service,
@@ -700,11 +786,14 @@ mod tests {
     use fidl::endpoints::create_proxy;
     use fidl_fuchsia_storage_block as fblock;
     use futures::StreamExt as _;
+    use futures::channel::mpsc as futures_mpsc;
     use mapping::testing::serialize_fsverity_metadata;
     use mapping::{
         DELIVERY_VMO_SIZE, DeliveryCommand, Extent, Extents, MappingCommand,
         PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, TARGET_READ_AHEAD_SIZE,
     };
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc as std_mpsc;
     use storage_device::buffer::OwnedBuffer;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_profile::{FileMessage, Message as _};
@@ -2070,5 +2159,337 @@ mod tests {
         vmo.read(&mut first_page, 0).expect("read reused page");
         assert_eq!(&first_page[..16], &[0x55u8; 16]);
         assert_eq!(&first_page[16..], &vec![0u8; page_size - 16][..]);
+    }
+
+    #[fuchsia::test]
+    fn test_gated_block_service_close_cancels_reads() {
+        type PendingRead = (OwnedBuffer, Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>);
+        type Hook = Box<dyn FnOnce() -> Result<(), Error> + Send>;
+
+        struct QueueBlockService {
+            allocator: Arc<BufferAllocator>,
+            pending: Mutex<Vec<PendingRead>>,
+            next_alloc_hook: Mutex<Option<Hook>>,
+            next_read_hook: Mutex<Option<Hook>>,
+        }
+
+        impl BlockService for QueueBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                if let Some(hook) = self.next_alloc_hook.lock().take() {
+                    hook()?;
+                }
+                Ok(self.allocator.allocate_buffer_sync_owned(max_len))
+            }
+
+            fn read_blocks(
+                &self,
+                _device_offset: u64,
+                dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                if let Some(hook) = self.next_read_hook.lock().take() {
+                    hook()?;
+                }
+                self.pending.lock().push((dest_buffer, on_complete));
+                Ok(())
+            }
+        }
+
+        let allocator =
+            Arc::new(BufferAllocator::new(BlockSize::SIZE_4KIB, BufferSource::new(65536)));
+        let inner = Arc::new(QueueBlockService {
+            allocator,
+            pending: Mutex::new(Vec::new()),
+            next_alloc_hook: Mutex::new(None),
+            next_read_hook: Mutex::new(None),
+        });
+        let parent = GatedBlockService::new(inner.clone());
+        let child = GatedBlockService::new(parent.clone());
+        let child2 = GatedBlockService::new(parent.clone());
+
+        let results: Arc<Mutex<Vec<Result<(), Option<zx::Status>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let submit = |svc: &GatedBlockService| {
+            let buf = svc.allocate_buffer(4096).unwrap();
+            let results = results.clone();
+            svc.read_blocks(
+                0,
+                buf,
+                Box::new(move |res| {
+                    results
+                        .lock()
+                        .push(res.map(|_| ()).map_err(|e| e.downcast_ref::<zx::Status>().copied()));
+                }),
+            )
+            .unwrap();
+        };
+
+        // Dropping a callback while still open must not fabricate `CANCELED`.
+        submit(&child);
+        drop(inner.pending.lock().pop().unwrap());
+        assert!(results.lock().is_empty());
+
+        // Submit three in-flight reads on `child`, then close `child` only.
+        submit(&child);
+        submit(&child);
+        submit(&child);
+        let extra_buf = child.allocate_buffer(4096).unwrap();
+        child.close();
+
+        // Subsequent allocations and reads on `child` fail with `CANCELED`, while `parent` stays
+        // open.
+        assert_eq!(
+            child.allocate_buffer(4096).unwrap_err().downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+        assert_eq!(
+            child
+                .read_blocks(0, extra_buf, Box::new(|_| {}))
+                .unwrap_err()
+                .downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+        assert!(parent.allocate_buffer(4096).is_ok());
+
+        // In-flight error and dropped callback become `CANCELED`; in-flight `Ok` is preserved.
+        let mut pending = inner.pending.lock().drain(..).collect::<Vec<_>>();
+        let (buf_ok, cb_ok) = pending.remove(0);
+        let (_buf_err, cb_err) = pending.remove(0);
+        let (_buf_drop, cb_drop) = pending.remove(0);
+        cb_ok(Ok(buf_ok));
+        cb_err(Err(anyhow::anyhow!("device closed")));
+        drop(cb_drop);
+        assert_eq!(
+            *results.lock(),
+            vec![Ok(()), Err(Some(zx::Status::CANCELED)), Err(Some(zx::Status::CANCELED))]
+        );
+        results.lock().clear();
+
+        // Closing `parent` cancels both subsequent and in-flight reads on an open `child2`.
+        submit(&child2);
+        submit(&child2);
+        let child2_buf = child2.allocate_buffer(4096).unwrap();
+        parent.close();
+
+        assert_eq!(
+            child2.allocate_buffer(4096).unwrap_err().downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+        assert_eq!(
+            child2
+                .read_blocks(0, child2_buf, Box::new(|_| {}))
+                .unwrap_err()
+                .downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+        let mut pending = inner.pending.lock().drain(..).collect::<Vec<_>>();
+        let (_buf_err, cb_err) = pending.remove(0);
+        let (_buf_drop, cb_drop) = pending.remove(0);
+        cb_err(Err(anyhow::anyhow!("parent closed")));
+        drop(cb_drop);
+        assert_eq!(
+            *results.lock(),
+            vec![Err(Some(zx::Status::CANCELED)), Err(Some(zx::Status::CANCELED))]
+        );
+
+        // Concurrent `close()` during `inner.allocate_buffer` (both `Err` and `Ok`) and during a
+        // synchronously failing `inner.read_blocks` remaps to `CANCELED`.
+        let racing_alloc_err = GatedBlockService::new(inner.clone());
+        let gate = racing_alloc_err.clone();
+        *inner.next_alloc_hook.lock() = Some(Box::new(move || {
+            gate.close();
+            Err(zx::Status::PEER_CLOSED.into())
+        }));
+        assert_eq!(
+            racing_alloc_err.allocate_buffer(4096).unwrap_err().downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+
+        let racing_alloc_ok = GatedBlockService::new(inner.clone());
+        let gate = racing_alloc_ok.clone();
+        *inner.next_alloc_hook.lock() = Some(Box::new(move || {
+            gate.close();
+            Ok(())
+        }));
+        assert_eq!(
+            racing_alloc_ok.allocate_buffer(4096).unwrap_err().downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+
+        let racing_read_err = GatedBlockService::new(inner.clone());
+        let buf = racing_read_err.allocate_buffer(4096).unwrap();
+        let gate = racing_read_err.clone();
+        *inner.next_read_hook.lock() = Some(Box::new(move || {
+            gate.close();
+            Err(zx::Status::IO.into())
+        }));
+        assert_eq!(
+            racing_read_err
+                .read_blocks(0, buf, Box::new(|_| {}))
+                .unwrap_err()
+                .downcast_ref::<zx::Status>(),
+            Some(&zx::Status::CANCELED)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_mapper_session_close_and_drop_cancel_reads() {
+        type PendingRead = (OwnedBuffer, Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>);
+
+        enum CloseMode {
+            FidlClose,
+            PeerClose,
+            DropFuture,
+        }
+
+        struct BlockingBlockService {
+            allocator: Arc<BufferAllocator>,
+            alloc_calls: AtomicUsize,
+            read_calls: AtomicUsize,
+            pending: Mutex<Vec<PendingRead>>,
+            read_seen_tx: futures_mpsc::UnboundedSender<()>,
+            third_alloc_seen_tx: futures_mpsc::UnboundedSender<()>,
+            third_alloc_release_rx: Mutex<Option<std_mpsc::Receiver<Result<(), zx::Status>>>>,
+        }
+
+        impl BlockService for BlockingBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                let n = self.alloc_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 2 {
+                    let _ = self.third_alloc_seen_tx.unbounded_send(());
+                    if let Some(rx) = self.third_alloc_release_rx.lock().take() {
+                        rx.recv().map_err(|_| zx::Status::PEER_CLOSED)??;
+                    }
+                }
+                Ok(self.allocator.allocate_buffer_sync_owned(max_len))
+            }
+
+            fn read_blocks(
+                &self,
+                _device_offset: u64,
+                dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                self.pending.lock().push((dest_buffer, on_complete));
+                let _ = self.read_seen_tx.unbounded_send(());
+                Ok(())
+            }
+        }
+
+        for mode in [CloseMode::FidlClose, CloseMode::PeerClose, CloseMode::DropFuture] {
+            let (read_seen_tx, mut read_seen_rx) = futures_mpsc::unbounded();
+            let (third_alloc_seen_tx, mut third_alloc_seen_rx) = futures_mpsc::unbounded();
+            let (third_alloc_release_tx, third_alloc_release_rx) = std_mpsc::channel();
+            let service = Arc::new(BlockingBlockService {
+                allocator: Arc::new(BufferAllocator::new(
+                    BlockSize::SIZE_4KIB,
+                    BufferSource::new(65536),
+                )),
+                alloc_calls: AtomicUsize::new(0),
+                read_calls: AtomicUsize::new(0),
+                pending: Mutex::new(Vec::new()),
+                read_seen_tx,
+                third_alloc_seen_tx,
+                third_alloc_release_rx: Mutex::new(Some(third_alloc_release_rx)),
+            });
+
+            let (proxy, server) = create_proxy::<fblock::MapperSessionMarker>();
+            let mapping_vmo = zx::Vmo::create(65536).unwrap();
+            let port = zx::Port::create();
+            let delivery_queue = zx::Vmo::create(DELIVERY_VMO_SIZE).unwrap();
+            let delivery_rx = Receiver::<RawDeliveryCommand>::new(
+                delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                PENDING_DELIVERY_COMMANDS_CAPACITY,
+            )
+            .unwrap();
+
+            let fut = serve_mapper_session(
+                Arc::new(FakeHandler),
+                service.clone(),
+                server,
+                mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                Some(port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                Some(delivery_queue),
+            )
+            .unwrap();
+            let task = fasync::Task::spawn(async move {
+                let _ = fut.await;
+            });
+
+            let mut sender =
+                SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256).unwrap();
+            for key in 1..=3u64 {
+                let data =
+                    Extents::try_new([Extent::try_new(0..4096, Some(0)).unwrap()], 0).unwrap();
+                let meta =
+                    Extents::try_new([Extent::try_new(0..4096, Some(4096)).unwrap()], 0).unwrap();
+                let mut payload = sender.reserve_payload(16).unwrap();
+                for (mut chunk, val) in payload
+                    .data()
+                    .chunks_mut(8)
+                    .zip(Extents::encode_extents(&data).chain(Extents::encode_extents(&meta)))
+                {
+                    chunk.copy_from_slice(&val.to_le_bytes());
+                }
+                let cmd = MappingCommand::Mappings {
+                    key,
+                    offset: payload.offset() as u32,
+                    stored_size: 4096,
+                    uncompressed_size: 4096,
+                    device_offset: 0,
+                    metadata_count: 1,
+                    extent_count: 1,
+                    encrypted: false,
+                };
+                payload.commit(cmd.into()).unwrap();
+            }
+
+            // Wait until keys 1 and 2 have in-flight reads and key 3 is blocked in allocation.
+            read_seen_rx.next().await.unwrap();
+            read_seen_rx.next().await.unwrap();
+            third_alloc_seen_rx.next().await.unwrap();
+
+            // Teardown must complete immediately without waiting for pending reads/allocations.
+            let alloc_result = match mode {
+                CloseMode::FidlClose => {
+                    proxy.close().await.unwrap().expect("close failed");
+                    task.await;
+                    Ok(())
+                }
+                CloseMode::PeerClose => {
+                    drop(proxy);
+                    task.await;
+                    Err(zx::Status::PEER_CLOSED)
+                }
+                CloseMode::DropFuture => {
+                    let _ = task.abort().await;
+                    Ok(())
+                }
+            };
+
+            // Release the blocked allocation and finish both in-flight reads with an error and a
+            // dropped callback. Key 3 must be canceled before reaching `read_blocks`, and none of
+            // the three keys may emit `FailBlob`.
+            third_alloc_release_tx.send(alloc_result).unwrap();
+            let mut pending = service.pending.lock().drain(..).collect::<Vec<_>>();
+            assert_eq!(pending.len(), 2);
+            let (_buf1, cb1) = pending.remove(0);
+            let (_buf2, cb2) = pending.remove(0);
+            cb1(Err(anyhow::anyhow!("device closed")));
+            drop(cb2);
+
+            // Draining until `SIG_SHUTDOWN` also confirms all `Files`/`Verifier` references drop.
+            let commands = fasync::unblock(move || {
+                let mut cmds = Vec::new();
+                while let Ok(msg) = delivery_rx.claim() {
+                    cmds.push(DeliveryCommand::try_from(*msg).unwrap());
+                }
+                cmds
+            })
+            .await;
+            assert!(commands.is_empty(), "expected no delivery commands, got {commands:?}");
+            assert_eq!(service.read_calls.load(Ordering::SeqCst), 2);
+        }
     }
 }
