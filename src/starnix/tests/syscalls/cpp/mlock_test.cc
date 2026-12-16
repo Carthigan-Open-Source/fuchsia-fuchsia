@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fcntl.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
@@ -10,7 +11,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -28,6 +34,10 @@
 
 #ifndef MREMAP_DONTUNMAP
 #define MREMAP_DONTUNMAP 4
+#endif
+
+#ifndef MCL_ONFAULT
+#define MCL_ONFAULT 0x04
 #endif
 
 // Whether the container is configured to never populate memory on mlock().
@@ -608,6 +618,503 @@ TEST_F(MlockProcTest, MlockStopsPopulatingAtProtNoneMapping) {
     EXPECT_EQ(GetRss(start), page_size);
   }
   EXPECT_EQ(GetRss(last_page), 0u);
+}
+
+// Tests for mlockall() and munlockall(). Each test runs in a child process, so that the locks and
+// the mlockall() mode don't leak into the test process.
+class MlockallTest : public MlockProcTest {
+ protected:
+  static void RunInChild(fit::function<void()> action) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess(std::move(action));
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // Returns whether a child process will be able to lock its whole address space, after raising
+  // its RLIMIT_MEMLOCK soft limit with `AllowLockingAllMemory()`.
+  static bool CanLockAllMemory() {
+    if (test_helper::HasCapability(CAP_IPC_LOCK)) {
+      return true;
+    }
+    struct rlimit limit;
+    SAFE_SYSCALL(getrlimit(RLIMIT_MEMLOCK, &limit));
+    return limit.rlim_max == RLIM_INFINITY;
+  }
+
+  static void AllowLockingAllMemory() {
+    struct rlimit limit;
+    SAFE_SYSCALL(getrlimit(RLIMIT_MEMLOCK, &limit));
+    limit.rlim_cur = limit.rlim_max;
+    SAFE_SYSCALL(setrlimit(RLIMIT_MEMLOCK, &limit));
+  }
+
+  // Returns whether `DropIpcLockWithMemlockLimit()` can set any soft limit.
+  static bool CanSetAnyMemlockLimit() {
+    struct rlimit limit;
+    SAFE_SYSCALL(getrlimit(RLIMIT_MEMLOCK, &limit));
+    return limit.rlim_max == RLIM_INFINITY || test_helper::HasCapability(CAP_SYS_RESOURCE);
+  }
+
+  // Makes the calling process subject to RLIMIT_MEMLOCK, with a soft limit of `soft_limit`.
+  static void DropIpcLockWithMemlockLimit(rlim_t soft_limit) {
+    if (test_helper::HasCapability(CAP_IPC_LOCK)) {
+      test_helper::UnsetCapability(CAP_IPC_LOCK);
+    }
+    struct rlimit limit;
+    SAFE_SYSCALL(getrlimit(RLIMIT_MEMLOCK, &limit));
+    limit.rlim_cur = soft_limit;
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < soft_limit) {
+      // Requires CAP_SYS_RESOURCE.
+      limit.rlim_max = soft_limit;
+    }
+    SAFE_SYSCALL(setrlimit(RLIMIT_MEMLOCK, &limit));
+  }
+
+  // Reads `VmSize` (in bytes) from `status_path` into a caller-provided buffer without heap
+  // allocations, so reading it cannot grow or trim the heap and change `VmSize` before a
+  // subsequent `mlockall()` call.
+  static std::optional<size_t> ReadVmSizeBytes(const char* status_path, char* buf,
+                                               size_t buf_size) {
+    fbl::unique_fd fd(HANDLE_EINTR(open(status_path, O_RDONLY)));
+    if (!fd.is_valid()) {
+      ADD_FAILURE() << "failed to open " << status_path << ": " << strerror(errno);
+      return std::nullopt;
+    }
+    size_t total = 0;
+    while (total < buf_size) {
+      ssize_t n = HANDLE_EINTR(read(fd.get(), buf + total, buf_size - total));
+      if (n < 0) {
+        ADD_FAILURE() << "failed to read " << status_path << ": " << strerror(errno);
+        return std::nullopt;
+      }
+      if (n == 0) {
+        break;
+      }
+      total += static_cast<size_t>(n);
+    }
+    if (total == buf_size) {
+      ADD_FAILURE() << status_path << " exceeded fixed read buffer";
+      return std::nullopt;
+    }
+    std::string_view contents(buf, total);
+    constexpr std::string_view kPrefix = "VmSize:";
+    while (!contents.empty()) {
+      size_t newline = contents.find('\n');
+      std::string_view line = contents.substr(0, newline);
+      contents =
+          (newline == std::string_view::npos) ? std::string_view{} : contents.substr(newline + 1);
+      if (!line.starts_with(kPrefix)) {
+        continue;
+      }
+      line.remove_prefix(kPrefix.size());
+      while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+        line.remove_prefix(1);
+      }
+      size_t kb = 0;
+      auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), kb);
+      if (ec != std::errc{}) {
+        return std::nullopt;
+      }
+      std::string_view suffix(ptr, static_cast<size_t>((line.data() + line.size()) - ptr));
+      while (!suffix.empty() && (suffix.front() == ' ' || suffix.front() == '\t')) {
+        suffix.remove_prefix(1);
+      }
+      if (suffix != "kB") {
+        return std::nullopt;
+      }
+      return kb * 1024;
+    }
+    return std::nullopt;
+  }
+
+  // Returns the first mapping in /proc/self/smaps whose locked state is `locked`, ignoring the
+  // mappings that are never locked: the special mappings provided by the kernel ("[vdso]",
+  // "[vvar]", ...) and, on Linux, droppable mappings ("dp" in VmFlags).
+  std::optional<test_helper::MemoryMappingExt> FindMapping(bool locked) {
+    std::string smaps;
+    if (!files::ReadFileToString(proc_path() + "/self/smaps", &smaps)) {
+      ADD_FAILURE() << "failed to read smaps";
+      return std::nullopt;
+    }
+    return FindMappingIn(smaps, locked);
+  }
+
+  static std::optional<test_helper::MemoryMappingExt> FindMappingIn(std::string_view smaps,
+                                                                    bool locked) {
+    return test_helper::find_memory_mapping_ext(
+        [locked](const test_helper::MemoryMappingExt& mapping) {
+          return !mapping.pathname.starts_with("[v") && !mapping.ContainsFlag("dp") &&
+                 mapping.ContainsFlag("lo") == locked;
+        },
+        smaps);
+  }
+};
+
+TEST_F(MlockallTest, InvalidFlags) {
+  RunInChild([] {
+    EXPECT_THAT(mlockall(0), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(mlockall(MCL_ONFAULT), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(mlockall(MCL_CURRENT | 0x8), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(mlockall(~(MCL_CURRENT | MCL_FUTURE)), SyscallFailsWithErrno(EINVAL));
+    // Invalid flags are reported before a missing permission.
+    DropIpcLockWithMemlockLimit(0);
+    EXPECT_THAT(mlockall(0), SyscallFailsWithErrno(EINVAL));
+  });
+}
+
+TEST_F(MlockallTest, UpperFlagBitsAreIgnored) {
+#if !defined(__LP64__)
+  GTEST_SKIP() << "Syscall arguments are 32-bit";
+#else
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([] {
+    AllowLockingAllMemory();
+    // The flags argument is an int.
+    EXPECT_THAT(syscall(SYS_mlockall, (1UL << 32) | MCL_CURRENT), SyscallSucceeds());
+  });
+#endif
+}
+
+TEST_F(MlockallTest, ZeroRlimitFailsWithEperm) {
+  RunInChild([] {
+    DropIpcLockWithMemlockLimit(0);
+    for (int flags : {MCL_CURRENT, MCL_CURRENT | MCL_ONFAULT}) {
+      EXPECT_THAT(mlockall(flags), SyscallFailsWithErrno(EPERM)) << "flags: " << flags;
+    }
+    // munlockall() always succeeds.
+    EXPECT_THAT(munlockall(), SyscallSucceeds());
+  });
+}
+
+TEST_F(MlockallTest, CapIpcLockBypassesRlimit) {
+  if (!test_helper::HasCapability(CAP_IPC_LOCK)) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Missing CAP_IPC_LOCK on Starnix";
+    GTEST_SKIP() << "Requires CAP_IPC_LOCK";
+  }
+  RunInChild([this] {
+    struct rlimit limit = {0, 0};
+    SAFE_SYSCALL(setrlimit(RLIMIT_MEMLOCK, &limit));
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+    auto vmlck = GetStatusFieldInKb("VmLck");
+    ASSERT_NE(vmlck, std::nullopt);
+    EXPECT_GT(*vmlck, 0u);
+  });
+}
+
+TEST_F(MlockallTest, CurrentChecksTheWholeAddressSpaceAgainstRlimit) {
+  if (!CanSetAnyMemlockLimit()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Can't raise RLIMIT_MEMLOCK to the size of the address space on Starnix";
+    GTEST_SKIP() << "Can't raise RLIMIT_MEMLOCK to the size of the address space";
+  }
+  RunInChild([this] {
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    // PROT_NONE reservations count, as they are part of VmSize.
+    auto reservation = test_helper::ScopedMMap::MMapAnon(64 * page_size, PROT_NONE);
+    ASSERT_THAT(reservation, SyscallResultIsOk());
+
+    // A non-zero limit lower than a page is not enough.
+    DropIpcLockWithMemlockLimit(7);
+    EXPECT_THAT(mlockall(MCL_CURRENT), SyscallFailsWithErrno(ENOMEM));
+
+    // Allocate the status path and read buffer beforehand so reading /proc/self/status neither
+    // grows nor trims the heap between reporting VmSize and calling mlockall().
+    const std::string status_path = proc_path() + "/self/status";
+    const size_t status_buf_size = 4 * page_size;
+    auto status_buf = test_helper::ScopedMMap::MMapAnon(status_buf_size);
+    ASSERT_THAT(status_buf, SyscallResultIsOk());
+
+    auto vm_size = ReadVmSizeBytes(status_path.c_str(), status_buf->as<char>(), status_buf_size);
+    ASSERT_NE(vm_size, std::nullopt);
+    DropIpcLockWithMemlockLimit(*vm_size - page_size);
+    // Call mlockall() before constructing any gMock matcher so heap allocations cannot change
+    // VmSize between ReadVmSizeBytes() and mlockall().
+    int rv = mlockall(MCL_CURRENT);
+    int err = errno;
+    EXPECT_EQ(rv, -1);
+    EXPECT_EQ(err, ENOMEM) << strerror(err);
+
+    // The failed calls changed nothing.
+    EXPECT_EQ(FindMapping(/*locked=*/true), std::nullopt);
+
+    // Locking the whole address space succeeds with a limit of exactly VmSize.
+    vm_size = ReadVmSizeBytes(status_path.c_str(), status_buf->as<char>(), status_buf_size);
+    ASSERT_NE(vm_size, std::nullopt);
+    DropIpcLockWithMemlockLimit(*vm_size);
+    rv = mlockall(MCL_CURRENT);
+    err = errno;
+    EXPECT_EQ(rv, 0) << strerror(err);
+  });
+}
+
+TEST_F(MlockallTest, CurrentLocksAllMappings) {
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this] {
+    AllowLockingAllMemory();
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    const size_t map_size = 4 * page_size;
+
+    uint8_t* anon;
+    auto anon_mapping = MapIsolated(map_size, &anon);
+    ASSERT_THAT(anon_mapping, SyscallResultIsOk());
+    uint8_t* prot_none = reinterpret_cast<uint8_t*>(anon_mapping->mapping());
+
+    test_helper::ScopedTempFD file;
+    ASSERT_TRUE(file);
+    std::string contents(map_size, 'f');
+    ASSERT_THAT(write(file.fd(), contents.data(), map_size), SyscallSucceedsWithValue(map_size));
+    auto shared_file = test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE,
+                                                     MAP_SHARED, file.fd(), 0);
+    ASSERT_THAT(shared_file, SyscallResultIsOk());
+    auto private_file =
+        test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ, MAP_PRIVATE, file.fd(), 0);
+    ASSERT_THAT(private_file, SyscallResultIsOk());
+
+    auto vmlck_before = GetStatusFieldInKb("VmLck");
+    ASSERT_EQ(vmlck_before, 0u);
+
+    // Read /proc/self/smaps into a buffer allocated beforehand, so that reading it doesn't allocate
+    // new, unlocked memory.
+    const size_t buffer_size = 4 * 1024 * 1024;
+    auto buffer = test_helper::ScopedMMap::MMapAnon(buffer_size);
+    ASSERT_THAT(buffer, SyscallResultIsOk());
+    fbl::unique_fd smaps_fd(open((proc_path() + "/self/smaps").c_str(), O_RDONLY));
+    ASSERT_TRUE(smaps_fd.is_valid());
+
+    const int rv = mlockall(MCL_CURRENT);
+    const int err = errno;
+    ASSERT_EQ(rv, 0) << strerror(err);
+
+    char* smaps = static_cast<char*>(buffer->mapping());
+    size_t smaps_size = 0;
+    ssize_t bytes_read;
+    while ((bytes_read = HANDLE_EINTR(
+                read(smaps_fd.get(), smaps + smaps_size, buffer_size - smaps_size))) > 0) {
+      smaps_size += static_cast<size_t>(bytes_read);
+    }
+    ASSERT_EQ(bytes_read, 0) << strerror(errno);
+    ASSERT_GT(smaps_size, 0u);
+    ASSERT_LT(smaps_size, buffer_size);
+    auto unlocked = FindMappingIn(std::string_view(smaps, smaps_size), /*locked=*/false);
+    EXPECT_EQ(unlocked, std::nullopt) << *unlocked;
+
+    for (const volatile void* addr : {static_cast<void*>(anon), static_cast<void*>(prot_none),
+                                      shared_file->mapping(), private_file->mapping()}) {
+      EXPECT_TRUE(ExpectMappingLocked(addr)) << addr;
+    }
+
+    // The special mappings provided by the kernel are not locked.
+    auto vdso = getauxval(AT_SYSINFO_EHDR);
+    if (vdso) {
+      EXPECT_TRUE(ExpectMappingLocked(reinterpret_cast<void*>(vdso), /*expected_locked=*/false));
+    }
+
+    auto vmlck_after = GetStatusFieldInKb("VmLck");
+    ASSERT_NE(vmlck_after, std::nullopt);
+    EXPECT_GE(*vmlck_after * 1024, 3 * map_size + 2 * page_size);
+
+    if (!kMlockAlwaysOnFault) {
+      // Writable private memory is populated, PROT_NONE memory is not.
+      EXPECT_EQ(GetRss(anon), map_size);
+      EXPECT_EQ(GetRss(prot_none), 0u);
+    }
+  });
+}
+
+TEST_F(MlockallTest, CurrentLocksFileMappingsPastEndOfFile) {
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this] {
+    AllowLockingAllMemory();
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    test_helper::ScopedTempFD file;
+    ASSERT_TRUE(file);
+    const size_t file_size = 2 * page_size;
+    std::string contents(file_size, 'f');
+    ASSERT_THAT(write(file.fd(), contents.data(), file_size), SyscallSucceedsWithValue(file_size));
+
+    // A two-page file, mapped as four pages, with read-only shared/private and writable private
+    // mappings (an untouched writable private mapping exercises pre-lock copy-on-write promotion,
+    // and a CoW-modified one exercises clamped COMMIT population on a past-EOF file).
+    std::vector<test_helper::ScopedMMap> ro_mappings;
+    for (int sharing : {MAP_SHARED, MAP_PRIVATE}) {
+      auto mapping =
+          test_helper::ScopedMMap::MMap(nullptr, 4 * page_size, PROT_READ, sharing, file.fd(), 0);
+      ASSERT_THAT(mapping, SyscallResultIsOk());
+      ro_mappings.push_back(std::move(*mapping));
+    }
+    auto untouched_rw_private = test_helper::ScopedMMap::MMap(
+        nullptr, 4 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, file.fd(), 0);
+    ASSERT_THAT(untouched_rw_private, SyscallResultIsOk());
+    auto rw_private = test_helper::ScopedMMap::MMap(nullptr, 4 * page_size, PROT_READ | PROT_WRITE,
+                                                    MAP_PRIVATE, file.fd(), 0);
+    ASSERT_THAT(rw_private, SyscallResultIsOk());
+    // Write to the first page so the mapping becomes CoW-modified (selecting COMMIT) while the
+    // second in-bounds page remains unpopulated until mlockall().
+    static_cast<volatile char*>(rw_private->mapping())[0] = 'w';
+
+    // A 0-byte file, mapped as two pages.
+    test_helper::ScopedTempFD empty_file;
+    ASSERT_TRUE(empty_file);
+    auto empty_mapping = test_helper::ScopedMMap::MMap(nullptr, 2 * page_size, PROT_READ,
+                                                       MAP_PRIVATE, empty_file.fd(), 0);
+    ASSERT_THAT(empty_mapping, SyscallResultIsOk());
+
+    // The pages past the end of the file can't be populated, but the mappings are locked and the
+    // valid pages before EOF are populated.
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+    EXPECT_TRUE(ExpectMappingLocked(untouched_rw_private->mapping()));
+    EXPECT_EQ(static_cast<volatile char*>(untouched_rw_private->mapping())[0], 'f');
+    EXPECT_TRUE(ExpectMappingLocked(rw_private->mapping()));
+    if (!kMlockAlwaysOnFault) {
+      EXPECT_EQ(GetRss(rw_private->mapping()), file_size);
+    }
+    EXPECT_EQ(static_cast<volatile char*>(rw_private->mapping())[0], 'w');
+    EXPECT_EQ(static_cast<volatile char*>(rw_private->mapping())[page_size], 'f');
+    for (const auto& mapping : ro_mappings) {
+      EXPECT_TRUE(ExpectMappingLocked(mapping.mapping()));
+      EXPECT_EQ(static_cast<volatile char*>(mapping.mapping())[0], 'f');
+    }
+    EXPECT_TRUE(ExpectMappingLocked(empty_mapping->mapping()));
+  });
+}
+
+TEST_F(MlockallTest, CurrentOnFaultDoesNotPopulate) {
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this] {
+    AllowLockingAllMemory();
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    const size_t map_size = 4 * page_size;
+    uint8_t* start;
+    auto mapping = MapIsolated(map_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+
+    ASSERT_THAT(mlockall(MCL_CURRENT | MCL_ONFAULT), SyscallSucceeds());
+    EXPECT_TRUE(ExpectMappingLocked(start));
+    EXPECT_EQ(GetRss(start), 0u);
+
+    // Locking again without MCL_ONFAULT populates the memory, unless running on Starnix with
+    // mlock_always_onfault enabled.
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+    // `MLOCK_ALWAYS_ONFAULT` is a Starnix-only container feature.
+    const size_t expected_rss = (kMlockAlwaysOnFault && test_helper::IsStarnix()) ? 0u : map_size;
+    EXPECT_EQ(GetRss(start), expected_rss);
+  });
+}
+
+TEST_F(MlockallTest, CurrentDoesNotLockNewMappings) {
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this] {
+    AllowLockingAllMemory();
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+    uint8_t* start;
+    auto mapping = MapIsolated(page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    EXPECT_TRUE(ExpectMappingLocked(start, /*expected_locked=*/false));
+  });
+}
+
+TEST_F(MlockallTest, MunlockallUnlocksEverything) {
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this] {
+    AllowLockingAllMemory();
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    uint8_t* start;
+    auto mapping = MapIsolated(4 * page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(syscall(SYS_mlock2, start, page_size, MLOCK_ONFAULT), SyscallSucceeds());
+
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+    auto vmlck = GetStatusFieldInKb("VmLck");
+    ASSERT_NE(vmlck, std::nullopt);
+    EXPECT_GT(*vmlck, 0u);
+
+    ASSERT_THAT(munlockall(), SyscallSucceeds());
+    vmlck = GetStatusFieldInKb("VmLck");
+    ASSERT_NE(vmlck, std::nullopt);
+    EXPECT_EQ(*vmlck, 0u);
+    auto locked = FindMapping(/*locked=*/true);
+    EXPECT_EQ(locked, std::nullopt) << *locked;
+  });
+}
+
+TEST_F(MlockallTest, NotInheritedByFork) {
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this] {
+    AllowLockingAllMemory();
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+    RunInChild([this, page_size] {
+      auto vmlck = GetStatusFieldInKb("VmLck");
+      ASSERT_NE(vmlck, std::nullopt);
+      EXPECT_EQ(*vmlck, 0u);
+      uint8_t* start;
+      auto mapping = MapIsolated(page_size, &start);
+      ASSERT_THAT(mapping, SyscallResultIsOk());
+      EXPECT_TRUE(ExpectMappingLocked(start, /*expected_locked=*/false));
+    });
+  });
+}
+
+TEST_F(MlockallTest, SkipsMappingsThatCantBeLocked) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // Like the special mappings provided by the kernel, the data pages of a BPF ring buffer are not
+  // locked (they aren't backed by a VMO on Starnix, so they can't be pinned).
+  fbl::unique_fd ringbuf = CreateRingBuffer(page_size);
+  if (!ringbuf.is_valid()) {
+    if (!test_helper::IsStarnix() && (errno == EPERM || errno == EACCES)) {
+      GTEST_SKIP() << "Can't create a BPF ring buffer: " << strerror(errno);
+    }
+    FAIL() << "BPF_MAP_CREATE failed: " << strerror(errno);
+  }
+  if (!CanLockAllMemory()) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
+    GTEST_SKIP() << "Can't lock the whole address space";
+  }
+  RunInChild([this, &ringbuf, page_size] {
+    AllowLockingAllMemory();
+    // The producer page and the data pages, mapped twice.
+    const size_t size = page_size + 2 * page_size;
+    auto data = test_helper::ScopedMMap::MMap(nullptr, size, PROT_READ, MAP_SHARED, ringbuf.get(),
+                                              page_size);
+    ASSERT_THAT(data, SyscallResultIsOk());
+    uint8_t* old_start;
+    auto old_mapping = MapIsolated(page_size, &old_start);
+    ASSERT_THAT(old_mapping, SyscallResultIsOk());
+
+    ASSERT_THAT(mlockall(MCL_CURRENT), SyscallSucceeds());
+
+    // The ring buffer is skipped, but the rest of the address space is locked and populated.
+    EXPECT_TRUE(ExpectMappingLocked(data->mapping(), /*expected_locked=*/false));
+    EXPECT_TRUE(ExpectMappingLocked(old_start));
+    if (!kMlockAlwaysOnFault) {
+      EXPECT_EQ(GetRss(old_start), page_size);
+    }
+    auto vmlck = GetStatusFieldInKb("VmLck");
+    ASSERT_NE(vmlck, std::nullopt);
+    EXPECT_GT(*vmlck, 0u);
+  });
 }
 
 TEST_F(MlockProcTest, MlockSkipsSpecialMappings) {

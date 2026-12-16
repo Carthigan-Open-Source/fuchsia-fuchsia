@@ -54,8 +54,8 @@ use starnix_uapi::{
     MADV_DONTNEED, MADV_DONTNEED_LOCKED, MADV_FREE, MADV_HUGEPAGE, MADV_HWPOISON, MADV_KEEPONFORK,
     MADV_MERGEABLE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_PAGEOUT, MADV_POPULATE_READ, MADV_RANDOM,
     MADV_REMOVE, MADV_SEQUENTIAL, MADV_SOFT_OFFLINE, MADV_UNMERGEABLE, MADV_WILLNEED,
-    MADV_WIPEONFORK, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, errno, error,
-    from_status_like_fdio,
+    MADV_WIPEONFORK, MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT, MREMAP_DONTUNMAP, MREMAP_FIXED,
+    MREMAP_MAYMOVE, errno, error, from_status_like_fdio,
 };
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
@@ -183,6 +183,15 @@ bitflags! {
         const ASYNC = starnix_uapi::MS_ASYNC;
         const INVALIDATE = starnix_uapi::MS_INVALIDATE;
         const SYNC = starnix_uapi::MS_SYNC;
+    }
+}
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct MlockallFlags: u32 {
+        const CURRENT = MCL_CURRENT;
+        const FUTURE = MCL_FUTURE;
+        const ONFAULT = MCL_ONFAULT;
     }
 }
 
@@ -482,6 +491,7 @@ impl DerefMut for MemoryManagerState {
 pub(super) struct ReleasedMappings {
     doomed: Vec<Mapping>,
     doomed_pins: Vec<Arc<PinnedMapping>>,
+    doomed_pin_map: RangeMap<UserAddress, Arc<PinnedMapping>>,
 }
 
 impl ReleasedMappings {
@@ -493,12 +503,17 @@ impl ReleasedMappings {
         self.doomed_pins.extend(mappings);
     }
 
+    fn set_pin_map(&mut self, pin_map: RangeMap<UserAddress, Arc<PinnedMapping>>) {
+        debug_assert!(self.doomed_pin_map.is_empty());
+        self.doomed_pin_map = pin_map;
+    }
+
     fn is_empty(&self) -> bool {
-        self.doomed.is_empty() && self.doomed_pins.is_empty()
+        self.doomed.is_empty() && self.doomed_pins.is_empty() && self.doomed_pin_map.is_empty()
     }
 
     fn len(&self) -> usize {
-        self.doomed.len() + self.doomed_pins.len()
+        self.doomed.len() + self.doomed_pins.len() + self.doomed_pin_map.len()
     }
 
     pub(super) fn finalize(&mut self, mm_state: LockDepWriteGuard<'_, MemoryManagerState>) {
@@ -507,6 +522,7 @@ impl ReleasedMappings {
         std::mem::drop(mm_state);
         std::mem::take(&mut self.doomed);
         std::mem::take(&mut self.doomed_pins);
+        std::mem::take(&mut self.doomed_pin_map);
     }
 }
 
@@ -1487,9 +1503,7 @@ impl MemoryManagerState {
                         {
                             cow_addrs.push(range.start);
                         }
-                        if mapping.mapping_mode() == MappingMode::Lazy
-                            && !ranges_to_update.contains(range)
-                        {
+                        if mapping.mapping_mode() == MappingMode::Lazy {
                             ranges_to_update.push(range.clone());
                         }
                     }
@@ -1690,7 +1704,11 @@ impl MemoryManagerState {
         if !current_task.kernel().features.mlock_always_onfault
             && populate_range.start < populate_range.end
         {
-            match self.populate_locked_range(&mm.mapping_context, populate_range) {
+            match self.populate_locked_range(
+                &mm.mapping_context,
+                populate_range,
+                /*best_effort=*/ false,
+            ) {
                 // Invalidate cached stats while `self` still holds the state write lock
                 // (see `MemoryManager::map_memory`).
                 Ok(()) => mm.invalidate_cached_stats(),
@@ -3049,19 +3067,27 @@ impl MemoryManagerState {
         }
 
         let kernel = current_task.kernel();
-        let failed_to_lock =
-            self.lock_range(context, kernel, start_addr..end_addr, released_mappings)?;
+        let failed_to_lock = self.lock_range(
+            context,
+            kernel,
+            start_addr..end_addr,
+            /*apply_vmar_always_need=*/ true,
+            released_mappings,
+        )?;
 
         if !on_fault && !kernel.features.mlock_always_onfault {
-            self.populate_locked_range(context, start_addr..end_addr)?;
+            self.populate_locked_range(context, start_addr..end_addr, /*best_effort=*/ false)?;
         }
 
         if failed_to_lock { error!(ENOMEM) } else { Ok(()) }
     }
 
-    /// Locks the mappings in `range`, which must be non-empty, page-aligned, and fully mapped:
-    /// marks them `LOCKED`, materializes them in `user_vmar`, and pins their memory as configured
-    /// by `mlock_pin_flavor`. Neither checks `RLIMIT_MEMLOCK` nor populates the range.
+    /// Locks the mappings in `range`, which must be non-empty and page-aligned: marks them
+    /// `LOCKED`, materializes them in `user_vmar`, and pins their memory as configured by
+    /// `mlock_pin_flavor`. Neither checks `RLIMIT_MEMLOCK` nor populates the range.
+    ///
+    /// For `MlockPinFlavor::VmarAlwaysNeed`, skips `ZX_VMAR_OP_ALWAYS_NEED` when
+    /// `apply_vmar_always_need` is false so `mlockall()` can apply it under the read lock.
     ///
     /// Returns whether `range` contains `PROT_NONE` mappings, which are locked, but can't be
     /// populated.
@@ -3070,6 +3096,7 @@ impl MemoryManagerState {
         context: &MappingContext,
         kernel: &Kernel,
         range: Range<UserAddress>,
+        apply_vmar_always_need: bool,
         released_mappings: &mut ReleasedMappings,
     ) -> Result<bool, Errno> {
         let Range { start: start_addr, end: end_addr } = range;
@@ -3140,12 +3167,14 @@ impl MemoryManagerState {
             }
         }
 
-        self.ensure_range_mapped_in_user_vmar(
-            start_addr,
-            Some(end_addr - start_addr),
-            context,
-            released_mappings,
-        )?;
+        if !updates.is_empty() {
+            self.ensure_range_mapped_in_user_vmar(
+                start_addr,
+                Some(end_addr - start_addr),
+                context,
+                released_mappings,
+            )?;
+        }
 
         // Lock the mappings before populating so a populate failure leaves the range locked.
         for (range, mut mapping, shadow_mapping) in updates {
@@ -3162,62 +3191,115 @@ impl MemoryManagerState {
 
         // Apply the hint before populating, so that a populate failure does not skip it. It only
         // applies to the locked mappings, so that the ones that can't be locked are left alone.
-        match kernel.features.mlock_pin_flavor {
-            MlockPinFlavor::VmarAlwaysNeed => {
-                for (range, mapping) in self.mappings.range(start_addr..end_addr) {
-                    if !mapping.flags().contains(MappingFlags::LOCKED) {
-                        continue;
-                    }
-                    let start = std::cmp::max(range.start, start_addr);
-                    let end = std::cmp::min(range.end, end_addr);
-                    context
-                        .user_vmar
-                        .op_range(zx::VmarOp::ALWAYS_NEED, start.ptr(), end - start)
-                        .map_err(Self::mlock_op_range_status_to_errno)?;
-                }
-            }
-            // The shadow process doesn't use any vmar-level operations to pin memory.
-            MlockPinFlavor::Noop | MlockPinFlavor::ShadowProcess => (),
+        if apply_vmar_always_need
+            && matches!(kernel.features.mlock_pin_flavor, MlockPinFlavor::VmarAlwaysNeed)
+        {
+            self.apply_vmar_always_need(context, start_addr..end_addr)?;
         }
 
         Ok(failed_to_lock)
     }
 
-    /// Populates the locked `range`, as required by mlock(2). `range` must be page-aligned and
-    /// already materialized in `user_vmar` (e.g., by `lock_range()`). Populating stops at the
-    /// first `PROT_NONE` mapping. Mappings that aren't locked (e.g. the ones that can't be locked)
-    /// are skipped.
-    fn populate_locked_range(
+    /// Applies `ZX_VMAR_OP_ALWAYS_NEED` to every locked mapping in `range`.
+    fn apply_vmar_always_need(
         &self,
         context: &MappingContext,
         range: Range<UserAddress>,
     ) -> Result<(), Errno> {
         let Range { start: start_addr, end: end_addr } = range;
-        // Batch the same operation on the nearby ranges together.
-        let mut current_op: Option<(zx::VmarOp, Range<UserAddress>)> = None;
-        let flush = |op: zx::VmarOp, range: Range<UserAddress>| -> Result<(), Errno> {
-            match context.user_vmar.op_range(op, range.start.ptr(), range.end - range.start) {
-                Ok(()) => Ok(()),
-                // `ZX_VMAR_OP_PREFETCH` requires `ZX_RIGHT_READ` on the backing VMO, which an
-                // execute-only mapping on XOM-capable architectures may lack. Fall back to
-                // prefetching each locked mapping individually and skip those that return
-                // `ACCESS_DENIED`, so `mlock()` still succeeds and populates subsequent mappings.
-                Err(zx::Status::ACCESS_DENIED) if op == zx::VmarOp::PREFETCH => {
-                    for (sub_range, mapping) in self.mappings.range(range.clone()) {
-                        if !mapping.flags().contains(MappingFlags::LOCKED) {
-                            continue;
-                        }
-                        let sub_start = std::cmp::max(sub_range.start, range.start);
-                        let sub_end = std::cmp::min(sub_range.end, range.end);
-                        match context.user_vmar.op_range(op, sub_start.ptr(), sub_end - sub_start) {
-                            Ok(()) | Err(zx::Status::ACCESS_DENIED) => {}
-                            Err(e) => return Err(Self::mlock_op_range_status_to_errno(e)),
-                        }
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(Self::mlock_op_range_status_to_errno(e)),
+        // Coalesce adjacent clamped locked ranges to reduce the number of kernel VMAR operations.
+        let mut pending: Option<Range<UserAddress>> = None;
+        let flush = |range: Range<UserAddress>| -> Result<(), Errno> {
+            if context
+                .user_vmar
+                .op_range(zx::VmarOp::ALWAYS_NEED, range.start.ptr(), range.end - range.start)
+                .is_ok()
+            {
+                return Ok(());
             }
+            for (sub_range, mapping) in self.mappings.range(range.clone()) {
+                if !mapping.flags().contains(MappingFlags::LOCKED) {
+                    continue;
+                }
+                let start = std::cmp::max(sub_range.start, range.start);
+                let end = std::cmp::min(sub_range.end, range.end);
+                self.vmar_always_need(context, start..end, mapping)?;
+            }
+            Ok(())
+        };
+
+        for (range, mapping) in self.mappings.range(start_addr..end_addr) {
+            if !mapping.flags().contains(MappingFlags::LOCKED) {
+                continue;
+            }
+            let sub_start = std::cmp::max(range.start, start_addr);
+            let sub_end = std::cmp::min(range.end, end_addr);
+            let sub_end = (sub_start + self.backing_clamped_len(mapping, sub_start..sub_end))?;
+            if sub_start == sub_end {
+                continue;
+            }
+            if let Some(pending_range) = &mut pending
+                && pending_range.end == sub_start
+            {
+                pending_range.end = sub_end;
+            } else if let Some(pending_range) = pending.replace(sub_start..sub_end) {
+                flush(pending_range)?;
+            }
+        }
+
+        if let Some(pending_range) = pending {
+            flush(pending_range)?;
+        }
+
+        Ok(())
+    }
+
+    /// Populates the locked `range`, as required by mlock(2) and mlockall(2). `range` must be
+    /// page-aligned and already materialized in `user_vmar` (e.g., by `lock_range()`). Mappings
+    /// that aren't locked (e.g. the ones that can't be locked) are skipped.
+    ///
+    /// When `best_effort` is false (`mlock()`), populating stops at the first `PROT_NONE` mapping
+    /// and propagates errors. When `best_effort` is true (`mlockall()`), `PROT_NONE` mappings are
+    /// skipped, each mapping's length is clamped to its backing VMO size so valid pages before EOF
+    /// are still populated, and individual population errors are ignored.
+    fn populate_locked_range(
+        &self,
+        context: &MappingContext,
+        range: Range<UserAddress>,
+        best_effort: bool,
+    ) -> Result<(), Errno> {
+        let Range { start: start_addr, end: end_addr } = range;
+        // Coalesce adjacent ranges that use the same VMAR op.
+        let mut pending: Option<(zx::VmarOp, Range<UserAddress>)> = None;
+        let flush = |op: zx::VmarOp, range: Range<UserAddress>| -> Result<(), Errno> {
+            let res = context.user_vmar.op_range(op, range.start.ptr(), range.end - range.start);
+            if res.is_ok() {
+                return Ok(());
+            }
+            if !best_effort && (res != Err(zx::Status::ACCESS_DENIED) || op != zx::VmarOp::PREFETCH)
+            {
+                return res.map_err(Self::mlock_op_range_status_to_errno);
+            }
+            // A coalesced `op_range` stops at the first failing mapping (e.g., `ACCESS_DENIED` on
+            // `ZX_VMAR_OP_PREFETCH` for an execute-only mapping lacking `ZX_RIGHT_READ`, or a
+            // past-EOF mapping in best-effort mode). Fall back to populating each locked mapping
+            // in `range` individually so later mappings are not skipped.
+            for (sub_range, mapping) in self.mappings.range(range.clone()) {
+                if !mapping.flags().contains(MappingFlags::LOCKED) {
+                    continue;
+                }
+                let start = std::cmp::max(sub_range.start, range.start);
+                let end = std::cmp::min(sub_range.end, range.end);
+                if best_effort {
+                    let _ = self.vmar_op_clamped(context, op, start..end, mapping);
+                } else {
+                    match context.user_vmar.op_range(op, start.ptr(), end - start) {
+                        Ok(()) | Err(zx::Status::ACCESS_DENIED) => {}
+                        Err(e) => return Err(Self::mlock_op_range_status_to_errno(e)),
+                    }
+                }
+            }
+            Ok(())
         };
 
         for (range, mapping) in self.mappings.range(start_addr..end_addr) {
@@ -3225,6 +3307,8 @@ impl MemoryManagerState {
             let sub_end = std::cmp::min(range.end, end_addr);
             debug_assert!(sub_start < sub_end, "mappings.range() yields intersecting ranges");
 
+            // Skip the mappings that can't be locked, and the ones that were unlocked or remapped
+            // since `range` was locked, if the write lock was released in between.
             if !mapping.flags().contains(MappingFlags::LOCKED) {
                 continue;
             }
@@ -3245,21 +3329,36 @@ impl MemoryManagerState {
                 .intersects(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXEC)
             {
                 zx::VmarOp::PREFETCH
+            } else if best_effort {
+                continue;
             } else {
                 break;
             };
 
-            if let Some((op, range)) = &mut current_op
+            // In best-effort mode, clamp to the backing VMO size so `op_range` doesn't reject the
+            // whole mapping with `ZX_ERR_OUT_OF_RANGE` when it extends past EOF.
+            let sub_end = if best_effort {
+                (sub_start + self.backing_clamped_len(mapping, sub_start..sub_end))?
+            } else {
+                sub_end
+            };
+            if sub_start == sub_end {
+                continue;
+            }
+
+            // Extend the pending op if it is adjacent and uses the same op; otherwise flush it and
+            // start a new pending range.
+            if let Some((op, range)) = &mut pending
                 && *op == new_op
                 && range.end == sub_start
             {
                 range.end = sub_end;
-            } else if let Some((op, range)) = current_op.replace((new_op, sub_start..sub_end)) {
+            } else if let Some((op, range)) = pending.replace((new_op, sub_start..sub_end)) {
                 flush(op, range)?;
             }
         }
 
-        if let Some((op, range)) = current_op {
+        if let Some((op, range)) = pending {
             flush(op, range)?;
         }
 
@@ -3395,6 +3494,61 @@ impl MemoryManagerState {
         }
     }
 
+    /// Returns the length of `range` clamped to the size of `mapping`'s backing memory.
+    fn backing_clamped_len(&self, mapping: &Mapping, range: Range<UserAddress>) -> usize {
+        match self.get_mapping_backing(mapping) {
+            MappingBacking::Memory(m) => {
+                let offset = m.address_to_offset(range.start);
+                let available = m.memory().get_size().saturating_sub(offset);
+                std::cmp::min(
+                    range.end - range.start,
+                    usize::try_from(available).unwrap_or(usize::MAX),
+                )
+            }
+            MappingBacking::PrivateAnonymous => range.end - range.start,
+        }
+    }
+
+    /// Applies `op` to `range` of `mapping`, clamped to the size of its backing memory (since
+    /// `op_range` fails with `ZX_ERR_OUT_OF_RANGE` for pages mapped past the end of the VMO).
+    /// Retries if the backing memory is concurrently truncated between checking its size and
+    /// calling `op_range`.
+    fn vmar_op_clamped(
+        &self,
+        context: &MappingContext,
+        op: zx::VmarOp,
+        range: Range<UserAddress>,
+        mapping: &Mapping,
+    ) -> Result<(), zx::Status> {
+        let mut len = self.backing_clamped_len(mapping, range.clone());
+        while len > 0 {
+            match context.user_vmar.op_range(op, range.start.ptr(), len) {
+                Ok(()) => return Ok(()),
+                Err(zx::Status::OUT_OF_RANGE) => {
+                    let new_len = self.backing_clamped_len(mapping, range.clone());
+                    if new_len >= len {
+                        return Ok(());
+                    }
+                    len = new_len;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies `ZX_VMAR_OP_ALWAYS_NEED` to `range` of `mapping`, clamped to the size of its
+    /// backing memory.
+    fn vmar_always_need(
+        &self,
+        context: &MappingContext,
+        range: Range<UserAddress>,
+        mapping: &Mapping,
+    ) -> Result<(), Errno> {
+        self.vmar_op_clamped(context, zx::VmarOp::ALWAYS_NEED, range, mapping)
+            .map_err(Self::mlock_op_range_status_to_errno)
+    }
+
     /// Re-establishes the mlock pin for the locked `mapping` covering `range` after its backing
     /// memory has been replaced, e.g. by a copy-on-write child.
     ///
@@ -3418,25 +3572,7 @@ impl MemoryManagerState {
             }
             MlockPinFlavor::VmarAlwaysNeed => {
                 if mapping.mapping_mode() == MappingMode::Eager {
-                    // Clamp to the backing memory size so re-pinning a locked file mapping that
-                    // extends past EOF (e.g. after `mremap`) still hints the in-bounds prefix
-                    // instead of failing `op_range` with `ZX_ERR_OUT_OF_RANGE`.
-                    let len = match self.get_mapping_backing(mapping) {
-                        MappingBacking::Memory(m) => {
-                            let offset = m.address_to_offset(range.start);
-                            let avail =
-                                usize::try_from(m.memory().get_size().saturating_sub(offset))
-                                    .unwrap_or(usize::MAX);
-                            std::cmp::min(range.end - range.start, avail)
-                        }
-                        MappingBacking::PrivateAnonymous => range.end - range.start,
-                    };
-                    if len > 0 {
-                        context
-                            .user_vmar
-                            .op_range(zx::VmarOp::ALWAYS_NEED, range.start.ptr(), len)
-                            .map_err(Self::mlock_op_range_status_to_errno)?;
-                    }
+                    self.vmar_always_need(context, range.clone(), mapping)?;
                 }
             }
             MlockPinFlavor::Noop => (),
@@ -3491,6 +3627,81 @@ impl MemoryManagerState {
         }
 
         Ok(())
+    }
+
+    /// Locks the address space as requested by mlockall(). Returns the range of locked mappings
+    /// when `MCL_CURRENT` locked a non-empty span.
+    fn mlockall(
+        &mut self,
+        context: &MappingContext,
+        current_task: &CurrentTask,
+        flags: MlockallFlags,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<Option<Range<UserAddress>>, Errno> {
+        let lock_current = flags.contains(MlockallFlags::CURRENT);
+
+        // Without CAP_IPC_LOCK, nothing can be locked with a zero RLIMIT_MEMLOCK, and MCL_CURRENT
+        // requires the limit to cover the whole address space, as reported in VmSize.
+        let memlock_rlimit = current_task.thread_group().get_rlimit(Resource::MEMLOCK);
+        let exceeds_rlimit = memlock_rlimit == 0
+            || (lock_current && self.mappings.total_usage as u64 > memlock_rlimit);
+        if exceeds_rlimit
+            && crate::security::check_task_capable(current_task, CAP_IPC_LOCK).is_err()
+        {
+            return if memlock_rlimit == 0 { error!(EPERM) } else { error!(ENOMEM) };
+        }
+
+        let mut locked_range = None;
+        if lock_current {
+            let mut iter = self.mappings.iter();
+            if let Some((first, _)) = iter.next() {
+                let start = first.start;
+                let end = iter.next_back().map_or(first.end, |(r, _)| r.end);
+                let full_range = start..end;
+                let kernel = current_task.kernel();
+                // Mappings that can't be locked are skipped, and PROT_NONE mappings are locked
+                // without failing.
+                //
+                // For `MlockPinFlavor::VmarAlwaysNeed`, defer `ZX_VMAR_OP_ALWAYS_NEED` to the
+                // read-lock phase so pager I/O does not hold the MM write lock.
+                self.lock_range(
+                    context,
+                    kernel,
+                    full_range.clone(),
+                    /*apply_vmar_always_need=*/ false,
+                    released_mappings,
+                )?;
+                locked_range = Some(full_range);
+            }
+        }
+
+        Ok(locked_range)
+    }
+
+    /// Unlocks every mapping. Returns whether any mappings were unlocked.
+    ///
+    /// As with munlock(), memory locked with `MlockPinFlavor::VmarAlwaysNeed` keeps the
+    /// `ZX_VMAR_OP_ALWAYS_NEED` hint, which can't be undone.
+    fn munlockall(&mut self, released_mappings: &mut ReleasedMappings) -> bool {
+        if self.mappings.locked_usage == 0 {
+            debug_assert!(self.shadow_mappings_for_mlock.is_empty());
+            return false;
+        }
+        let unlocked: Vec<_> = self
+            .mappings
+            .iter()
+            .filter(|(_, mapping)| mapping.flags().contains(MappingFlags::LOCKED))
+            .map(|(range, mapping)| {
+                let mut mapping = mapping.clone();
+                mapping.clear_mlock();
+                (range.clone(), mapping)
+            })
+            .collect();
+        for (range, mapping) in unlocked {
+            released_mappings.extend(self.mappings.insert(range, mapping));
+        }
+        released_mappings.set_pin_map(std::mem::take(&mut self.shadow_mappings_for_mlock));
+        true
     }
 
     /// Builds a list of page-bounded [`VmsplicePayload`] segments covering up to `max_bytes`
@@ -3711,6 +3922,8 @@ impl MemoryManagerState {
             .checked_sub(low_addr.ptr())
             .ok_or_else(|| anyhow!("Invalid growth range"))?;
         // TODO(https://fxbug.dev/571982693): Enforce RLIMIT_STACK on the total grown mapping size.
+        // TODO(https://fxbug.dev/596936575): Keep growing a locked mapping locked (e.g. after
+        // mlockall(MCL_CURRENT)), subject to RLIMIT_MEMLOCK.
 
         let before_len = released_mappings.len();
         self.map_anonymous(
@@ -6766,6 +6979,62 @@ impl MemoryManager {
         result
     }
 
+    /// Implements mlockall().
+    pub fn mlockall(&self, current_task: &CurrentTask, flags: MlockallFlags) -> Result<(), Errno> {
+        let mut state = self.state.write();
+        let mut released_mappings = ReleasedMappings::default();
+        let result =
+            state.mlockall(&self.mapping_context, current_task, flags, &mut released_mappings);
+        if matches!(result, Ok(Some(_))) {
+            // Invalidate the cached stats while the state is still locked (see `map_memory`).
+            self.invalidate_cached_stats();
+        }
+        released_mappings.finalize(state);
+
+        let Some(range) = result? else {
+            return Ok(());
+        };
+
+        let kernel = current_task.kernel();
+        let needs_always_need =
+            matches!(kernel.features.mlock_pin_flavor, MlockPinFlavor::VmarAlwaysNeed);
+        let needs_populate =
+            !flags.contains(MlockallFlags::ONFAULT) && !kernel.features.mlock_always_onfault;
+        if !needs_always_need && !needs_populate {
+            return Ok(());
+        }
+
+        // Populate under the read lock so other threads can still fault in memory and query the
+        // address space in the meantime.
+        //
+        // For `MlockPinFlavor::VmarAlwaysNeed`, apply `ZX_VMAR_OP_ALWAYS_NEED` here as well.
+        let state = self.state.read();
+        let always_need_result = if needs_always_need {
+            state.apply_vmar_always_need(&self.mapping_context, range.clone())
+        } else {
+            Ok(())
+        };
+        if always_need_result.is_ok() && needs_populate {
+            let _ = state.populate_locked_range(
+                &self.mapping_context,
+                range,
+                /*best_effort=*/ true,
+            );
+        }
+        self.invalidate_cached_stats();
+        always_need_result
+    }
+
+    pub fn munlockall(&self) {
+        let mut state = self.state.write();
+        let mut released_mappings = ReleasedMappings::default();
+        if state.munlockall(&mut released_mappings) {
+            // Invalidate the cached stats while the state is still locked (see `map_memory`).
+            self.invalidate_cached_stats();
+        }
+        released_mappings.finalize(state);
+    }
+
     pub fn log_memory_map(&self, task: &Task, fault_address: UserAddress) {
         let fs_context = task.fs();
         let state = self.state.read();
@@ -7372,8 +7641,9 @@ impl MemoryManager {
     /// - `vm_size` and `vm_stack` are always exact (`O(1)` from `Mappings::{total_usage,
     ///   stack_usage}`), and so is `vm_lck` (from `Mappings::locked_usage`).
     /// - `MAP_POPULATE` (when `!prot_flags.is_empty()`, since `PROT_NONE` does not populate
-    ///   pages), `mlock`, `munlock`, and `process_mrelease` explicitly invalidate the cache, so
-    ///   bulk page population/reclaim and `rss_locked` changes are reflected immediately.
+    ///   pages), `mlock`, `munlock`, `mlockall`, `munlockall`, and `process_mrelease` explicitly
+    ///   invalidate the cache, so bulk page population/reclaim and `rss_locked` changes are
+    ///   reflected immediately.
     /// - Other `Mappings` mutations (lazy VMA fault materialization, `mprotect`, `PR_SET_VMA`,
     ///   `madvise`, non-`POPULATE` `mmap`, `PROT_NONE` `MAP_POPULATE`, `munmap`) and in-place page
     ///   faults do not invalidate the cache, so `vm_rss`, `rss_*`, `vm_swap`, `vm_data`, and
@@ -10034,6 +10304,83 @@ mod tests {
         .await;
     }
 
+    #[::fuchsia::test]
+    async fn test_mlockall_pins_exactly_the_locked_mappings() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+                let mut addrs = vec![];
+                for prot in [PROT_READ | PROT_WRITE, PROT_NONE, PROT_READ] {
+                    addrs.push(
+                        do_mmap(
+                            current_task,
+                            UserAddress::default(),
+                            page_size * 2,
+                            prot,
+                            MAP_PRIVATE | MAP_ANONYMOUS,
+                            FdNumber::from_raw(-1),
+                            0,
+                        )
+                        .expect("mmap failed"),
+                    );
+                }
+                // Mappings that are already locked aren't pinned again.
+                mm.mlock(current_task, addrs[0], page_size * 2, false).expect("mlock failed");
+
+                mm.mlockall(current_task, MlockallFlags::CURRENT).expect("mlockall failed");
+                {
+                    let state = mm.state.read();
+                    let mut locked_bytes = 0;
+                    for (range, mapping) in state.mappings.iter() {
+                        let is_special =
+                            matches!(mapping.name(), MappingNameRef::Vdso | MappingNameRef::Vvar);
+                        assert_eq!(
+                            mapping.flags().contains(MappingFlags::LOCKED),
+                            !is_special,
+                            "{range:?}"
+                        );
+                        if !is_special {
+                            locked_bytes += range.end - range.start;
+                        }
+                    }
+                    // Every locked byte is pinned exactly once.
+                    let pinned_bytes: usize = state
+                        .shadow_mappings_for_mlock
+                        .iter()
+                        .map(|(range, _)| range.end - range.start)
+                        .sum();
+                    assert!(locked_bytes > 0);
+                    assert_eq!(pinned_bytes, locked_bytes);
+                    for (range, _) in state.shadow_mappings_for_mlock.iter() {
+                        assert!(
+                            state
+                                .mappings
+                                .range(range.clone())
+                                .all(|(_, m)| m.flags().contains(MappingFlags::LOCKED)),
+                            "{range:?}"
+                        );
+                    }
+                }
+
+                assert!(!MlockShadowProcess::pinned_vmo_koids(current_task.kernel()).is_empty());
+
+                mm.munlockall();
+                let state = mm.state.read();
+                assert!(
+                    state
+                        .mappings
+                        .iter()
+                        .all(|(_, mapping)| !mapping.flags().contains(MappingFlags::LOCKED))
+                );
+                assert_eq!(state.shadow_mappings_for_mlock.iter().count(), 0);
+                assert!(MlockShadowProcess::pinned_vmo_koids(current_task.kernel()).is_empty());
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
+        )
+        .await;
+    }
+
     /// Maps a 3-page memfd read-only and `MAP_PRIVATE`, returning the fd and mapping address.
     fn map_private_read_only_memfd(current_task: &CurrentTask) -> (FdNumber, UserAddress) {
         let file =
@@ -10895,6 +11242,85 @@ mod tests {
                 cached_zx_map_info_bytes: *PAGE_SIZE as u32,
                 ..Default::default()
             },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mlockall_recovers_from_coalesced_prefetch_error() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+
+                // Place a detached pager-backed VMO (whose `PREFETCH` fails with `BAD_STATE`)
+                // immediately before an attached pager-backed `PROT_READ | MAP_SHARED` mapping so
+                // `mlockall()` coalesces both into a single `ZX_VMAR_OP_PREFETCH` call. When that
+                // call fails, the best-effort per-mapping recovery loop must still populate the
+                // subsequent mapping.
+                let pager = zx::Pager::create(zx::PagerOptions::empty()).unwrap();
+                let detach_port = zx::Port::create();
+                let detached_vmo =
+                    pager.create_vmo(zx::VmoOptions::empty(), &detach_port, 0, *PAGE_SIZE).unwrap();
+                pager.detach_vmo(&detached_vmo).unwrap();
+                let detached_child =
+                    detached_vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0).unwrap();
+
+                let port = zx::Port::create();
+                let pager_vmo =
+                    pager.create_vmo(zx::VmoOptions::empty(), &port, 1, *PAGE_SIZE).unwrap();
+                let pager_child =
+                    pager_vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0).unwrap();
+
+                let range_base = do_mmap(
+                    current_task,
+                    UserAddress::default(),
+                    page_size * 2,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+                .expect("mmap reservation failed");
+                mm.map_memory(
+                    DesiredAddress::FixedOverwrite(range_base),
+                    Arc::new(MemoryObject::from(detached_child)),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map_memory detached VMO failed");
+                mm.map_memory(
+                    DesiredAddress::FixedOverwrite((range_base + page_size).unwrap()),
+                    Arc::new(MemoryObject::from(pager_child)),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map_memory pager VMO failed");
+
+                let pager_vmo_for_thread =
+                    pager_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let pager_thread = std::thread::spawn(move || {
+                    let packet = port
+                        .wait(zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(10)))
+                        .expect("expected pager request from mlockall PREFETCH recovery");
+                    assert_eq!(packet.key(), 1);
+                    let aux_vmo = zx::Vmo::create(*PAGE_SIZE).unwrap();
+                    aux_vmo.write(&[0x42; 16], 0).unwrap();
+                    pager.supply_pages(&pager_vmo_for_thread, 0..*PAGE_SIZE, &aux_vmo, 0).unwrap();
+                });
+
+                assert_eq!(mm.mlockall(current_task, MlockallFlags::CURRENT), Ok(()));
+                pager_thread.join().expect("pager thread panicked");
+                assert_eq!(pager_vmo.info().unwrap().committed_bytes, *PAGE_SIZE);
+                mm.munlockall();
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
         )
         .await;
     }

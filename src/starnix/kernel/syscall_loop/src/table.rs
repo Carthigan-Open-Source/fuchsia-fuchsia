@@ -306,7 +306,7 @@ pub fn dispatch_syscall(
         mremap[5],
         msync[3],
         munlock[2],
-        munlockall[1],
+        munlockall[0],
         munmap[2],
         nanosleep[2],
         newfstatat[4],
