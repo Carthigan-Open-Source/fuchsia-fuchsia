@@ -6,6 +6,7 @@ use bitflags::bitflags;
 use linux_uapi as uapi;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+pub const EPOLLEXCLUSIVE: u32 = 1 << 28;
 pub const EPOLLWAKEUP: u32 = 1 << 29;
 pub const EPOLLONESHOT: u32 = 1 << 30;
 pub const EPOLLET: u32 = 1 << 31;
@@ -26,6 +27,7 @@ bitflags::bitflags! {
         const POLLMSG = uapi::POLLMSG;
         const POLLREMOVE = uapi::POLLREMOVE;
         const POLLRDHUP = uapi::POLLRDHUP;
+        const EPOLLEXCLUSIVE = EPOLLEXCLUSIVE;
         const EPOLLET = EPOLLET;
         const EPOLLONESHOT = EPOLLONESHOT;
         const EPOLLWAKEUP = EPOLLWAKEUP;

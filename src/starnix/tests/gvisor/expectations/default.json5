@@ -254,15 +254,6 @@
                 // TODO(https://fxbug.dev/586789080): Support epoll on /dev/random and /dev/urandom.
                 "EpollTest.WatchOpenRandomDevice",
 
-                // TODO(https://fxbug.dev/581946201): Validate EPOLLEXCLUSIVE in epoll_ctl.
-                "EpollTest.ExclusiveAddEpollTargetCycleEINVAL",
-                "EpollTest.ExclusiveAddEpollTargetEINVAL",
-                "EpollTest.ExclusiveAddInvalidBitsEINVAL",
-                "EpollTest.ExclusiveAddInvalidBitsExistingEINVAL",
-                "EpollTest.ExclusiveInterestModEINVAL",
-                "EpollTest.ExclusiveModEINVAL",
-                "EpollTest.ExclusiveModNotRegisteredEINVAL",
-
                 // exceptions_test
                 "ExceptionTest.AlignmentCheck",
 
