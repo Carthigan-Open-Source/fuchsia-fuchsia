@@ -83,10 +83,12 @@ TEST(PrctlTest, SubReaperTest) {
 }
 
 TEST(PrctlTest, SecureBits) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETPCAP}));
+
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
-    SAFE_SYSCALL_SKIP_ON_EPERM(prctl(PR_SET_SECUREBITS, SECBIT_NOROOT));
+    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_NOROOT), SyscallSucceeds());
     ASSERT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_NOROOT));
     ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS), SyscallSucceeds());
     ASSERT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_KEEP_CAPS));
@@ -500,30 +502,28 @@ TEST(PrctlTest, Argv0SniffingIsUndetectableInUserspace) {
 }
 
 TEST(PrctlTest, DropCapabilities) {
-  // TODO(https://fxbug.dev/42080141): Find out why this test does not work on host in CQ
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This test does not work on Linux in CQ";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETPCAP}));
 
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAPBSET_READ, CAP_DAC_OVERRIDE)), true);
-    ASSERT_EQ(SAFE_SYSCALL_SKIP_ON_EPERM(prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE)), 0);
+    ASSERT_THAT(prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE), SyscallSucceeds());
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAPBSET_READ, CAP_DAC_OVERRIDE)), false);
   });
 }
 
 TEST(PrctlTest, AmbientCapabilitiesBasicOperations) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasPermittedCapabilities({CAP_CHOWN}));
+
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
+    test_helper::SetCapabilityInheritable(CAP_CHOWN);
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, CAP_CHOWN, 0, 0)), 0);
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0)), 0);
 
-    ASSERT_EQ(
-        SAFE_SYSCALL_SKIP_ON_EPERM(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_CHOWN, 0, 0)),
-        0);  // Requires CAP_SETPCAP ?
+    ASSERT_THAT(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_CHOWN, 0, 0), SyscallSucceeds());
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0)), 1);
 
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)), 0);

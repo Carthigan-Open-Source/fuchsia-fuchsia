@@ -61,18 +61,18 @@ matchers or fixtures (read each header directly for current APIs):
   Starnix failures in `expectations/*.json5` with a
   `TODO(https://fxbug.dev/...)` comment rather than branching on `IsStarnix()`.
   Keep `IsStarnix()` usage minimal (e.g., paired as `!IsStarnix()` with runtime
-  capability/feature probes, or narrowly isolating an unavoidable bug-tracked
-  divergence).
-- **Do not silently skip privileged tests on Starnix**: Avoid unconditional
-  `EPERM` skips (such as `SAFE_SYSCALL_SKIP_ON_EPERM`, which skips even on
-  Starnix; see `TODO(https://fxbug.dev/317285180)` in `test_helper.h`). For new
-  tests, gate privileged operations on explicit capability probes
-  (`HasCapability(...)` / `HasSysAdmin()`) paired with `!IsStarnix()` so Starnix
-  fails loudly instead of silently skipping.
-- **Do not rely on `GTEST_SKIP()` inside forked or cloned child lambdas**:
-  `GTEST_SKIP()`-emitting helpers leave `testing::Test::HasFailure()` false, so
-  a child spawned via `ForkHelper` or `CloneHelper` exits `0` and silently
-  passes rather than skipping or failing.
+  kernel-version/feature probes, or narrowly isolating an unavoidable
+  bug-tracked divergence).
+- **Do not silently skip privileged tests on Starnix or Machina**: Both Starnix
+  (`starnix_syscalls_cpp_tests`) and Machina (`linux_syscalls_cpp_tests`) set
+  `TEST_REQUIRE_PRIVILEGES=1`; only unprivileged host-Linux runs may skip for
+  missing privileges. Use `SKIP_UNLESS_PRIVILEGED(...)` from `test_helper.h`
+  (paired with `HasCapabilities({...})`, `HasPermittedCapabilities({...})`,
+  `HasSysAdmin()`, or `getuid() == 0`) so privileged runners fail loudly while
+  unprivileged host Linux skips cleanly.
+- **Check preconditions before forking or cloning**: Never call `GTEST_SKIP()`
+  or `SKIP_UNLESS_PRIVILEGED(...)` inside `ForkHelper` or `CloneHelper` child
+  lambdas; both helpers trap `testing::Test::IsSkipped()` and fail the child.
 - **Avoid wall-clock sleeps (`usleep` or short `poll` timeouts) for thread
   synchronization or timestamp advancement**: Under CI, AEMU virtualization, and
   sanitizer load, fixed sleeps race scheduler delays (silently bypassing

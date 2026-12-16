@@ -258,6 +258,10 @@ pid_t ForkHelper::RunInForkedProcess(fit::function<void()> action) {
   }
   child_pids_.clear();
   action();
+  if (testing::Test::IsSkipped()) {
+    ADD_FAILURE() << "GTEST_SKIP() cannot be used inside ForkHelper::RunInForkedProcess; "
+                     "check preconditions in the parent before forking.";
+  }
   // Flush buffers before exiting to ensure failures are logged. Unlike exit(), _exit() bypasses
   // flushing.
   fflush(nullptr);
@@ -267,6 +271,10 @@ pid_t ForkHelper::RunInForkedProcess(fit::function<void()> action) {
 int CloneHelper::LambdaWrapper(void *action_ptr) {
   auto *cloned = static_cast<ClonedAction *>(action_ptr);
   cloned->action();
+  if (testing::Test::IsSkipped()) {
+    ADD_FAILURE() << "GTEST_SKIP() cannot be used inside CloneHelper::runInClonedChild; "
+                     "check preconditions in the parent before cloning.";
+  }
   if (cloned->flush_stdio) {
     fflush(nullptr);
   }

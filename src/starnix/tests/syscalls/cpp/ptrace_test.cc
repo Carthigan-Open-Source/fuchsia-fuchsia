@@ -2311,8 +2311,7 @@ TEST(PtraceTest, UndefinedInstructionSignal) {
     // Execute a generic undefined instruction on RISC-V (0x00000000 is always illegal)
     asm volatile(".word 0x00000000");
 #else
-    // Fallback or skip
-    GTEST_SKIP() << "Unsupported architecture";
+#error "Unsupported architecture"
 #endif
     _exit(1);  // Should not be reached
   });

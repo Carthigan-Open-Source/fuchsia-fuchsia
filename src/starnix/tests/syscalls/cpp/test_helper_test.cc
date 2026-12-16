@@ -52,6 +52,26 @@ TEST(TestHelperTest, DetectFailingChildren) {
   EXPECT_FALSE(helper.WaitForChildren());
 }
 
+TEST(TestHelperTest, DetectSkippedForkedChildren) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([] { GTEST_SKIP() << "Unexpected child skip"; });
+
+  EXPECT_FALSE(helper.WaitForChildren());
+}
+
+TEST(TestHelperTest, DetectSkippedClonedChildren) {
+  test_helper::CloneHelper helper;
+
+  int child_pid = helper.runInClonedChild(SIGCHLD, [] { GTEST_SKIP() << "Unexpected child skip"; });
+  ASSERT_GT(child_pid, 0);
+
+  int status = 0;
+  ASSERT_THAT(HANDLE_EINTR(waitpid(child_pid, &status, 0)), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_NE(WEXITSTATUS(status), 0);
+}
+
 TEST(ScopedTestDirTest, DoesntLeakFileDescriptors) {
   test_helper::ForkHelper helper;
 

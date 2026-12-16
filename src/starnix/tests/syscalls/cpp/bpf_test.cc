@@ -1336,15 +1336,9 @@ TEST_F(BpfMapTest, MMapRingBufMremapNoWriteEscalation) {
 }
 
 TEST_F(BpfMapTest, MMapArrayMremapFails) {
-  bpf_attr attr = {
-      .map_type = BPF_MAP_TYPE_ARRAY,
-      .key_size = sizeof(int),
-      .value_size = static_cast<uint32_t>(getpagesize()),
-      .max_entries = 1,
-      .map_flags = BPF_F_MMAPABLE,
-  };
-  fbl::unique_fd mappable_map_fd(SAFE_SYSCALL_SKIP_ON_EPERM(bpf(BPF_MAP_CREATE, &attr)));
-  ASSERT_TRUE(mappable_map_fd.is_valid());
+  auto mappable_map_fd = TryCreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int),
+                                      static_cast<uint32_t>(getpagesize()), 1, BPF_F_MMAPABLE);
+  ASSERT_THAT(mappable_map_fd.get(), SyscallSucceeds());
 
   auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
       nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, mappable_map_fd.get(), 0));

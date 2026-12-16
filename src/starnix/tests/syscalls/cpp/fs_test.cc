@@ -920,9 +920,7 @@ TEST_F(CapDacTest, PartialModeGrantCapabilitySemantics) {
 class AccessTest : public ::testing::Test {
  protected:
   void SetUp() {
-    if (getuid() != 0) {
-      GTEST_SKIP() << "Not running as root, skipping.";
-    }
+    SKIP_UNLESS_PRIVILEGED(getuid() == 0);
 
     ASSERT_THAT(chmod(test_folder_.path().c_str(), 0777), SyscallSucceeds());
 
@@ -1151,12 +1149,11 @@ TEST_F(AccessTest, FsGidIgnoredUnlessEaccess) {
 
 // access() for root users should use permitted capabilities instead of effective capabilities.
 TEST_F(AccessTest, RootAccessCheckUsesPermittedCaps) {
+  SKIP_UNLESS_PRIVILEGED(geteuid() == 0);
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasPermittedCapabilities({CAP_DAC_OVERRIDE}));
+
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    ASSERT_EQ(geteuid(), 0u);
-    if (!test_helper::HasCapabilityPermitted(CAP_DAC_OVERRIDE)) {
-      GTEST_SKIP() << "Missing CAP_DAC_OVERRIDE in permitted set, skipping.";
-    }
     test_helper::UnsetCapabilityEffective(CAP_DAC_OVERRIDE);
     ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
     EXPECT_THAT(access(only_user_file_.c_str(), W_OK), SyscallSucceeds());
@@ -1166,12 +1163,11 @@ TEST_F(AccessTest, RootAccessCheckUsesPermittedCaps) {
 
 // faccessat() with AT_EACCESS for root users should check against the effective capability set.
 TEST_F(AccessTest, RootAccessCheckWithAtEaccessUsesEffectiveCaps) {
+  SKIP_UNLESS_PRIVILEGED(geteuid() == 0);
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasPermittedCapabilities({CAP_DAC_OVERRIDE}));
+
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    ASSERT_EQ(geteuid(), 0u);
-    if (!test_helper::HasCapabilityPermitted(CAP_DAC_OVERRIDE)) {
-      GTEST_SKIP() << "Missing CAP_DAC_OVERRIDE in permitted set, skipping.";
-    }
     test_helper::UnsetCapabilityEffective(CAP_DAC_OVERRIDE);
     ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
     EXPECT_THAT(faccessat(AT_FDCWD, only_user_file_.c_str(), W_OK, AT_EACCESS),
