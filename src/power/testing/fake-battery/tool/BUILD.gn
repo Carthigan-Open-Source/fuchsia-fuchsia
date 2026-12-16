@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
 import("//build/rust/rustc_binary.gni")
 
@@ -35,10 +34,6 @@ rustc_binary("fake_battery_cli_bin") {
 fuchsia_package("package") {
   package_name = "fake_battery_cli_pkg"
   deps = [ ":fake_battery_cli_bin" ]
-}
-
-export_fuchsia_package_to_bazel("package_for_bazel") {
-  package = ":package"
 }
 
 # Run with `fx test fake-battery-cli-unittests`.

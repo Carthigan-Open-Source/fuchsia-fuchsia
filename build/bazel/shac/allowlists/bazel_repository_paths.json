@@ -294,13 +294,6 @@
             ]
         },
         {
-            "path": "src/power/testing/fake-battery/tool/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "fake_battery_cli_pkg"
-            ]
-        },
-        {
             "path": "src/security/lib/scrutiny/collector/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

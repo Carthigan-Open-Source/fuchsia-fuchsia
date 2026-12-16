@@ -30,38 +30,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "sdk/lib/driver/devicetree/testing/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/camera/drivers/controller/sherlock/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/camera/drivers/hw_accel/gdc/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/camera/drivers/hw_accel/ge2d/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/camera/drivers/sensors/imx227/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/chromium/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/bluetooth/core/bt-host/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/bluetooth/hci/vendor/broadcom/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/connectivity/bluetooth/sunstone/sapphire-async/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -106,39 +74,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/openthread/drivers/ot-radio/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/developer/build_info/testing/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/board/drivers/astro/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/board/drivers/crosvm/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/board/drivers/x86/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/driver-lab/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
             "path": "src/devices/rtc/drivers/nxp/pcf8563/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/serial/drivers/uart16550/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -154,75 +94,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/usb/drivers/dwc3/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/diagnostics/validator/inspect/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/display/drivers/amlogic-display/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/display/testing/fake-display-stack-host/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/graphics/drivers/msd-arm-mali-csf/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/graphics/drivers/msd-arm-mali/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/drivers/msd-vsi-vip/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/lib/fuchsia-cprng/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/media/codec/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/media/drivers/amlogic_decoder/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/microfuchsia/tee/ta/noop/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/power/testing/fake-battery/tool/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/sys/pkg/repositories/devhost/keys/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/testing/fidl/intl_property_manager/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/ui/bin/terminal/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/ui/input/drivers/focaltech/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/ui/testing/test_ui_stack/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/virtualization/tests/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
