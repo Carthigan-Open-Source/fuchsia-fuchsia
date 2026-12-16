@@ -1930,6 +1930,37 @@ impl NamespaceNode {
         Ok(child)
     }
 
+    /// Advances `self` to `child_entry`, following mounts and symlinks according to `context`.
+    ///
+    /// Returns `Ok(true)` if `self` stayed on `(self.mount, child_entry)` (meaning any remaining
+    /// pipelined child lookups under `child_entry` are still valid), or `Ok(false)` if resolution
+    /// crossed a mountpoint or followed a symlink to a different entry.
+    fn advance_to_child(
+        &mut self,
+        current_task: &CurrentTask,
+        context: &mut LookupContext,
+        child_entry: DirEntryHandle,
+    ) -> Result<bool, Errno> {
+        if (!child_entry.node.is_lnk() || context.symlink_mode == SymlinkMode::NoFollow)
+            && !child_entry.has_mounts()
+        {
+            if context.directory_mode == DirectoryMode::MustBeDirectory
+                && !child_entry.node.is_dir()
+            {
+                return error!(ENOTDIR);
+            }
+            self.entry = child_entry;
+            return Ok(true);
+        }
+        let expected_entry = Arc::clone(&child_entry);
+        let child = self.with_new_entry(child_entry);
+        let resolved = self.resolve_child(current_task, context, child)?;
+        let stayed_on_child =
+            resolved.mount == self.mount && Arc::ptr_eq(&resolved.entry, &expected_entry);
+        *self = resolved;
+        Ok(stayed_on_child)
+    }
+
     /// Traverse down a parent-to-child link in the namespace.
     pub fn lookup_children(
         &self,
@@ -1974,7 +2005,9 @@ impl NamespaceNode {
 
                 // Make sure this can't escape a chroot.
                 if *current_namespace_node != root {
-                    if let Some(parent) = current_namespace_node.parent() {
+                    if let Some(parent_entry) = current_namespace_node.parent_within_mount() {
+                        current_namespace_node.entry = parent_entry;
+                    } else if let Some(parent) = current_namespace_node.parent() {
                         *current_namespace_node = parent;
                     }
                 }
@@ -1995,15 +2028,12 @@ impl NamespaceNode {
             if basenames.len() == 1
                 || !current_namespace_node.entry.node.ops().has_lookup_pipelined()
             {
-                let child = current_namespace_node.with_new_entry(
-                    current_namespace_node.entry.component_lookup(
-                        current_task,
-                        &current_namespace_node.mount,
-                        basename,
-                    )?,
-                );
-                *current_namespace_node =
-                    current_namespace_node.resolve_child(current_task, context, child)?;
+                let child_entry = current_namespace_node.entry.component_lookup(
+                    current_task,
+                    &current_namespace_node.mount,
+                    basename,
+                )?;
+                current_namespace_node.advance_to_child(current_task, context, child_entry)?;
                 basenames = &basenames[1..];
                 continue;
             }
@@ -2022,10 +2052,7 @@ impl NamespaceNode {
             );
             for entry in precomputed_entries {
                 basenames = &basenames[1..];
-                let child = current_namespace_node.with_new_entry(entry?);
-                *current_namespace_node =
-                    current_namespace_node.resolve_child(current_task, context, child.clone())?;
-                if *current_namespace_node != child {
+                if !current_namespace_node.advance_to_child(current_task, context, entry?)? {
                     break;
                 }
             }
@@ -2040,9 +2067,14 @@ impl NamespaceNode {
     /// FsNode except at mountpoints, where the link switches from one
     /// filesystem to another.
     pub fn parent(&self) -> Option<NamespaceNode> {
-        let mountpoint_or_self = self.escape_mount();
-        let parent = mountpoint_or_self.entry.parent()?;
-        Some(mountpoint_or_self.with_new_entry(parent))
+        if self.mount_if_root().is_ok() {
+            let mut mountpoint_or_self = self.escape_mount();
+            let parent = mountpoint_or_self.entry.parent()?;
+            mountpoint_or_self.entry = parent;
+            Some(mountpoint_or_self)
+        } else {
+            self.entry.parent().map(|parent| self.with_new_entry(parent))
+        }
     }
 
     /// Returns the parent, but does not escape mounts i.e. returns None if this node
@@ -2148,6 +2180,9 @@ impl NamespaceNode {
     /// This is not exactly the same as parent(). If parent() is called on a root, it will escape
     /// the mount, but then return the parent of the mount point instead of the mount point.
     fn escape_mount(&self) -> NamespaceNode {
+        if self.mount_if_root().is_err() {
+            return self.clone();
+        }
         let kernel = self.entry.node.fs().kernel.upgrade().expect("kernel");
         let deferred_nodes = RefCell::new(SmallVec::<[NamespaceNode; 4]>::new());
         let deferred_mounts = RefCell::new(SmallVec::<[MountHandle; 2]>::new());
