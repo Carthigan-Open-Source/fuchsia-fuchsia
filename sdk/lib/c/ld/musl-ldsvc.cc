@@ -63,12 +63,30 @@ constexpr auto MakeDiagnostics() {
   return elfldltl::Diagnostics{elfldltl::PrintfDiagnosticsReport(_dl_ldsvc_error), Flags{}};
 }
 
+// Stored loader service channel handle and pending startup Config() string.
+// Plain POD types keep musl-ldsvc.basic free of static constructors and
+// __cxa_atexit destructors.
+zx_handle_t gLoaderSvc = ZX_HANDLE_INVALID;
+const char* gLoaderSvcConfig = nullptr;
+
 }  // namespace
 
+zx_handle_t _dl_ldsvc_init(zx_handle_t channel, const char* config) {
+  gLoaderSvcConfig = config;
+  return std::exchange(gLoaderSvc, channel);
+}
+
+zx_handle_t _dl_ldsvc_get(void) { return gLoaderSvc; }
+
+zx_handle_t _dl_ldsvc_set(zx_handle_t new_svc) {
+  gLoaderSvcConfig = nullptr;
+  return std::exchange(gLoaderSvc, new_svc);
+}
+
 // Begins the in-place lifetime of Client in `storage`, taking ownership of
-// `channel` until _dl_ldsvc_client_destroy() releases it.
-void _dl_ldsvc_client_init(dl_ldsvc_client_t* storage, zx_handle_t channel) {
-  new (storage->bytes) Client{zx::channel{channel}};
+// `gLoaderSvc` until _dl_ldsvc_client_destroy() restores it.
+void _dl_ldsvc_client_init(dl_ldsvc_client_t* storage) {
+  new (storage->bytes) Client{zx::channel{std::exchange(gLoaderSvc, ZX_HANDLE_INVALID)}};
 }
 
 // Drains any pending replies without ending the Client lifetime or releasing
@@ -78,24 +96,25 @@ void _dl_ldsvc_client_abort(dl_ldsvc_client_t* storage) {
   GetClient(storage).Abort(diag);
 }
 
-// Reclaims the owned channel handle from Finish() and ends the in-place Client
-// lifetime, returning handle ownership to the caller.
-zx_handle_t _dl_ldsvc_client_destroy(dl_ldsvc_client_t* storage) {
+// Reclaims the owned channel handle from Finish() back into `gLoaderSvc` and
+// ends the in-place Client lifetime.
+void _dl_ldsvc_client_destroy(dl_ldsvc_client_t* storage) {
   Client& client = GetClient(storage);
-  zx::channel channel = std::move(client).Finish();
+  assert(gLoaderSvc == ZX_HANDLE_INVALID);
+  gLoaderSvc = std::move(client).Finish().release();
   std::destroy_at(&client);
-  return channel.release();
 }
 
 // Issues a non-blocking prefetch on the active Client.  `module` is borrowed
-// by pointer and must stay alive until fetched or aborted.
-bool _dl_ldsvc_client_prefetch(dl_ldsvc_client_t* storage, const char* config, const char* name,
-                               struct dso* module, bool more) {
+// by pointer and must stay alive until fetched or aborted.  Defers Config()
+// until the first dependency request on the startup loader service.
+bool _dl_ldsvc_client_prefetch(dl_ldsvc_client_t* storage, const char* name, struct dso* module,
+                               bool more) {
   Client& client = GetClient(storage);
   auto diag = MakeDiagnostics();
   const elfldltl::Soname<> soname{name};
   const ModuleProxy proxy{module};
-  if (config != nullptr) {
+  if (const char* config = std::exchange(gLoaderSvcConfig, nullptr)) {
     return client.prefetch_function(config)(diag, soname, proxy, more);
   }
   return client.prefetch_function()(diag, soname, proxy, more);

@@ -20,13 +20,33 @@ typedef struct {
   alignas(8) unsigned char bytes[17 * sizeof(void*)];
 } dl_ldsvc_client_t;
 
-// These are defined in C++ (musl-ldsvc.cc) and called from dynlink.c.
+// These are defined in C++ (musl-ldsvc.cc) and called from dynlink.c (and
+// other legacy libc ldsvc helpers).  musl-ldsvc.cc wholly owns the stored
+// loader service channel handle and its pending startup Config() string.
 //
+// Installs the startup loader service channel handle and optional startup
+// Config() string (which may be NULL), returning any previously stored handle.
+// Called once during single-threaded early startup.
+zx_handle_t _dl_ldsvc_init(zx_handle_t channel, const char* config) __LOCAL;
+
+// Returns the currently stored loader service channel handle (or
+// ZX_HANDLE_INVALID if none is installed or a client session currently owns
+// it) without transferring ownership.  Caller must hold _dlfcn_lock() or
+// _dl_wrlock().
+zx_handle_t _dl_ldsvc_get(void) __LOCAL;
+
+// Replaces the stored loader service channel handle with `new_svc`, clears any
+// pending startup Config() string so post-startup custom loader services are
+// never sent Config(), and returns ownership of the previous handle.  Caller
+// must hold _dl_wrlock().
+zx_handle_t _dl_ldsvc_set(zx_handle_t new_svc) __LOCAL;
+
 // _dl_ldsvc_client_init() constructs the client in-place in `storage`, taking
-// ownership of `channel` (which may be ZX_HANDLE_INVALID).  Every initialized
-// client must be torn down with _dl_ldsvc_client_destroy() unless the process
-// is about to exit.
-void _dl_ldsvc_client_init(dl_ldsvc_client_t* storage, zx_handle_t channel) __NONNULL((1)) __LOCAL;
+// ownership of the stored loader service channel handle until
+// _dl_ldsvc_client_destroy() restores it.  Every initialized client must be
+// torn down with _dl_ldsvc_client_destroy() unless the process is about to
+// exit.
+void _dl_ldsvc_client_init(dl_ldsvc_client_t* storage) __NONNULL((1)) __LOCAL;
 
 // Drains and discards any in-flight prefetch and Config() replies on `storage`
 // so _dl_ldsvc_client_destroy() can safely reclaim the channel after an early
@@ -34,16 +54,17 @@ void _dl_ldsvc_client_init(dl_ldsvc_client_t* storage, zx_handle_t channel) __NO
 void _dl_ldsvc_client_abort(dl_ldsvc_client_t* storage) __NONNULL((1)) __LOCAL;
 
 // Destroys the client in `storage` and returns ownership of its channel handle
-// (or ZX_HANDLE_INVALID if none was installed or the channel failed).  All
-// prefetched requests must already have been fetched or drained via abort.
-zx_handle_t _dl_ldsvc_client_destroy(dl_ldsvc_client_t* storage) __NONNULL((1)) __LOCAL;
+// (or ZX_HANDLE_INVALID if none was installed or the channel failed) back to
+// musl-ldsvc storage.  All prefetched requests must already have been fetched
+// or drained via abort.
+void _dl_ldsvc_client_destroy(dl_ldsvc_client_t* storage) __NONNULL((1)) __LOCAL;
 
 // Queues an asynchronous LoadObject(`name`) request associated with `module`,
-// which must remain valid until fetched or aborted.  If `config` is non-NULL,
-// sends Config(`config`) before the request.  `more` hints whether additional
-// prefetches will follow in the same batch.
-bool _dl_ldsvc_client_prefetch(dl_ldsvc_client_t* storage, const char* config, const char* name,
-                               struct dso* module, bool more) __NONNULL((1, 3, 4)) __LOCAL;
+// which must remain valid until fetched or aborted.  If a startup Config()
+// string is still pending, sends Config() once before this request.  `more`
+// hints whether additional prefetches will follow in the same batch.
+bool _dl_ldsvc_client_prefetch(dl_ldsvc_client_t* storage, const char* name, struct dso* module,
+                               bool more) __NONNULL((1, 2, 3)) __LOCAL;
 
 // Completes the fetch for `module` and returns ownership of the resulting VMO
 // handle, or ZX_HANDLE_INVALID on failure (already reported via _dl_ldsvc_error).

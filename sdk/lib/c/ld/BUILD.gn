@@ -295,6 +295,9 @@ hermetic_source_set("musl-ldsvc.basic") {
     "_dl_ldsvc_client_fetch",
     "_dl_ldsvc_client_init",
     "_dl_ldsvc_client_prefetch",
+    "_dl_ldsvc_get",
+    "_dl_ldsvc_init",
+    "_dl_ldsvc_set",
   ]
 
   undefined_symbols = libc_hermetic_undefs + [
