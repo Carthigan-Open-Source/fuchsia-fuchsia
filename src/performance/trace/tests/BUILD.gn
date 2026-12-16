@@ -2,365 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("tests") {
   testonly = true
   deps = [ ":trace_tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-source_set("run_test") {
-  testonly = true
-
-  sources = [
-    "run_test.cc",
-    "run_test.h",
-  ]
-
-  public_deps = [
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":integration_test_utils",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/fdio",
-    "//src/lib/fxl:fxl_cli",
-    "//src/performance/lib/test_utils",
-    "//src/performance/trace:options",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-source_set("integration_test_utils") {
-  testonly = true
-
-  sources = [
-    "integration_test_utils.cc",
-    "integration_test_utils.h",
-  ]
-
-  public_deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/performance/trace:options",
-    "//zircon/system/ulib/trace-provider",
-    "//zircon/system/ulib/trace-reader",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/fdio",
-    "//src/lib/fxl:fxl_cli",
-    "//third_party/rapidjson",
-    "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/trace-reader",
-  ]
-}
-
-# Same as "integration_test_utils" except uses trace-with-static-engine.
-# This is done in order to ensure trace-engine-static is used.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
-source_set("integration_test_utils_with_trace_with_static_engine") {
-  testonly = true
-
-  defines = [ "USE_STATIC_ENGINE" ]
-
-  sources = [
-    "integration_test_utils.cc",
-    "integration_test_utils.h",
-  ]
-
-  public_deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/performance/trace:options",
-    "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
-    "//zircon/system/ulib/trace-reader",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/fdio",
-    "//src/lib/fxl:fxl_cli",
-    "//third_party/rapidjson",
-    "//zircon/system/ulib/trace:trace-with-static-engine",
-    "//zircon/system/ulib/trace-reader",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("trace_integration_tests") {
-  testonly = true
-
-  sources = [ "trace_integration_tests.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    ":run_test",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl:fxl_cli",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/lib/fxl/test:test_settings",
-    "//src/performance/lib/test_utils",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("basic_integration_test_app") {
-  testonly = true
-
-  sources = [
-    "basic_integration_tests.cc",
-    "basic_integration_tests.h",
-    "fill_buffer_and_alert_integration_test.cc",
-    "fill_buffer_integration_test.cc",
-    "integration_test_main.cc",
-    "simple_integration_test.cc",
-  ]
-
-  deps = [
-    ":integration_test_utils",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//src/lib/fxl:fxl_cli",
-    "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/trace-provider",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
-shared_library("self_contained_provider") {
-  testonly = true
-
-  sources = [
-    "self_contained_provider.cc",
-    "self_contained_provider.h",
-  ]
-
-  deps = [
-    ":integration_test_utils_with_trace_with_static_engine",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//src/lib/fxl:fxl_cli",
-    "//zircon/system/ulib/trace:trace-with-static-engine",
-    "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
-executable("two_providers_two_engines_test_app") {
-  testonly = true
-
-  sources = [
-    "integration_test_main.cc",
-    "self_contained_provider.h",
-    "two_providers_two_engines.cc",
-  ]
-
-  deps = [
-    ":integration_test_utils",
-    ":self_contained_provider",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//src/lib/fxl:fxl_cli",
-    "//src/performance/trace:options",
-    "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/trace-provider",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("return_child_result_tests") {
-  testonly = true
-
-  sources = [ "return_child_result_tests.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    ":run_test",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/performance/lib/test_utils",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("detach_tests") {
-  testonly = true
-
-  sources = [ "detach_tests.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    ":run_test",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl/test:gtest_main",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-so migrate
-executable("shared_provider_app") {
-  testonly = true
-
-  sources = [ "shared_provider.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl:fxl_cli",
-    "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/trace-provider:trace-provider-so",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("shared_provider_integration_tests") {
-  testonly = true
-
-  sources = [ "shared_provider_integration_tests.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    ":run_test",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl/test:gtest_main",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/trace-reader",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("provider_destruction_app") {
-  testonly = true
-
-  sources = [ "provider_destruction.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//src/lib/fxl:fxl_cli",
-    "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/trace-provider",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-executable("provider_destruction_tests") {
-  testonly = true
-
-  sources = [ "provider_destruction_tests.cc" ]
-
-  deps = [
-    ":integration_test_utils",
-    ":run_test",
-    "//src/lib/fxl/test:gtest_main",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/trace-reader",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:bin, //src/performance/trace:options, //src/performance/trace_manager:component_hermetic, //zircon/system/ulib/trace-provider:trace-provider-so migrate (required above :trace_tests for GN get_target_outputs())
-fuchsia_component("trace_tests_component") {
-  testonly = true
-  component_name = "trace_tests"
-  manifest = "meta/trace_tests.cml"
-  deps = [ ":trace_tests_bin" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-fuchsia_component("detach_tests_component") {
-  testonly = true
-  component_name = "detach_tests"
-  manifest = "meta/detach_tests.cml"
-  deps = [ ":detach_tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-fuchsia_component("provider_destruction_tests_component") {
-  testonly = true
-  component_name = "provider_destruction_tests"
-  manifest = "meta/provider_destruction_tests.cml"
-  deps = [ ":provider_destruction_tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-fuchsia_test_component("return_child_result_tests_component") {
-  component_name = "return_child_result_tests"
-  manifest = "meta/return_child_result_tests.cml"
-  deps = [ ":return_child_result_tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:bin, //src/performance/trace:options, //src/performance/trace_manager:component_hermetic, //zircon/system/ulib/trace-provider:trace-provider-so migrate (required above :trace_tests for GN get_target_outputs())
-fuchsia_test_component("list_categories_tests_component") {
-  component_name = "list_categories_tests"
-  manifest = "meta/list_categories_tests.cml"
-  deps = [ ":list_categories_tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options migrate
-fuchsia_test_component("shared_provider_integration_tests_component") {
-  component_name = "shared_provider_integration_tests"
-  manifest = "meta/shared_provider_integration_tests.cml"
-  deps = [ ":shared_provider_integration_tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:options, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
-fuchsia_test_component("trace_integration_tests_component") {
-  component_name = "trace_integration_tests"
-  manifest = "meta/trace_integration_tests.cml"
-  deps = [
-    ":basic_integration_test_app",
-    ":trace_integration_tests",
-    ":two_providers_two_engines_test_app",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/performance/trace:bin, //src/performance/trace:options, //src/performance/trace_manager:component_hermetic, //zircon/system/ulib/trace-provider:trace-provider-so migrate
-fuchsia_test_package("trace_tests") {
-  package_name = "trace_tests"
-  test_components = [
-    ":detach_tests_component",
-    ":list_categories_tests_component",
-    ":provider_destruction_tests_component",
-    ":return_child_result_tests_component",
-    ":shared_provider_integration_tests_component",
-    ":trace_integration_tests_component",
-    ":trace_tests_component",
-  ]
-  deps = [
-    ":provider_destruction_app",
-    ":return_1234",
-    ":run_awhile",
-    ":shared_provider_app",
-    "//src/performance/trace:bin",
-    "//src/performance/trace_manager:component_hermetic",
-  ]
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -410,6 +54,221 @@ source_set("component_context") {
   ]
 }
 
+source_set("run_test") {
+  testonly = true
+  sources = [ "run_test.cc" ]
+  public = [ "run_test.h" ]
+  deps = [
+    ":integration_test_utils",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/fdio",
+    "//src/lib/fxl:fxl_cli",
+    "//src/performance/lib/test_utils",
+    "//src/performance/trace:options",
+  ]
+  public_deps = [
+    "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("integration_test_utils") {
+  testonly = true
+  sources = [ "integration_test_utils.cc" ]
+  public = [ "integration_test_utils.h" ]
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fdio",
+    "//src/lib/fxl:fxl_cli",
+    "//third_party/rapidjson",
+    "//zircon/system/ulib/trace",
+  ]
+  public_deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/performance/trace:options",
+    "//zircon/system/ulib/trace-provider",
+    "//zircon/system/ulib/trace-reader",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("integration_test_utils_with_trace_with_static_engine") {
+  testonly = true
+  sources = [ "integration_test_utils.cc" ]
+  public = [ "integration_test_utils.h" ]
+  defines = [ "USE_STATIC_ENGINE" ]
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fdio",
+    "//src/lib/fxl:fxl_cli",
+    "//third_party/rapidjson",
+    "//zircon/system/ulib/trace:trace-with-static-engine",
+  ]
+  public_deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/performance/trace:options",
+    "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
+    "//zircon/system/ulib/trace-reader",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+executable("trace_integration_tests") {
+  testonly = true
+  sources = [ "trace_integration_tests.cc" ]
+  deps = [
+    ":integration_test_utils",
+    ":run_test",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl:fxl_cli",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/fxl/test:test_settings",
+    "//src/performance/lib/test_utils",
+    "//third_party/googletest:gtest",
+  ]
+}
+
+executable("basic_integration_test_app") {
+  testonly = true
+  sources = [
+    "basic_integration_tests.cc",
+    "basic_integration_tests.h",
+    "fill_buffer_and_alert_integration_test.cc",
+    "fill_buffer_integration_test.cc",
+    "integration_test_main.cc",
+    "simple_integration_test.cc",
+  ]
+  deps = [
+    ":integration_test_utils",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/trace-provider",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+shared_library("self_contained_provider") {
+  testonly = true
+  sources = [ "self_contained_provider.cc" ]
+  public = [ "self_contained_provider.h" ]
+  deps = [
+    ":integration_test_utils_with_trace_with_static_engine",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/trace:trace-with-static-engine",
+    "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
+  ]
+}
+
+executable("two_providers_two_engines_test_app") {
+  testonly = true
+  sources = [
+    "integration_test_main.cc",
+    "two_providers_two_engines.cc",
+  ]
+  deps = [
+    ":integration_test_utils",
+    ":self_contained_provider",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl:fxl_cli",
+    "//src/performance/trace:options",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/trace-provider",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+executable("return_child_result_tests") {
+  testonly = true
+  sources = [ "return_child_result_tests.cc" ]
+  deps = [
+    ":integration_test_utils",
+    ":run_test",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/performance/lib/test_utils",
+    "//third_party/googletest:gtest",
+  ]
+}
+
+executable("detach_tests") {
+  testonly = true
+  sources = [ "detach_tests.cc" ]
+  deps = [
+    ":integration_test_utils",
+    ":run_test",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+executable("shared_provider_app") {
+  testonly = true
+  sources = [ "shared_provider.cc" ]
+  deps = [
+    ":integration_test_utils",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/trace-provider:trace-provider-so",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+executable("shared_provider_integration_tests") {
+  testonly = true
+  sources = [ "shared_provider_integration_tests.cc" ]
+  deps = [
+    ":integration_test_utils",
+    ":run_test",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/trace-reader",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+executable("provider_destruction_app") {
+  testonly = true
+  sources = [ "provider_destruction.cc" ]
+  deps = [
+    ":integration_test_utils",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/trace-provider",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+executable("provider_destruction_tests") {
+  testonly = true
+  sources = [ "provider_destruction_tests.cc" ]
+  deps = [
+    ":integration_test_utils",
+    ":run_test",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/trace-reader",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
 executable("trace_tests_bin") {
   testonly = true
   output_name = "trace_tests"
@@ -438,5 +297,112 @@ if (is_fuchsia) {
     testonly = true
     sources = [ "run_awhile.cc" ]
     deps = [ "//zircon/system/ulib/zx" ]
+  }
+}
+
+fuchsia_component_manifest("trace_tests_manifest") {
+  testonly = true
+  component_name = "trace_tests"
+  manifest = "meta/trace_tests.cml"
+}
+
+fuchsia_test_component("trace_tests_component") {
+  cm_label = ":trace_tests_manifest"
+  deps = [ ":trace_tests_bin" ]
+}
+
+fuchsia_component_manifest("detach_tests_manifest") {
+  testonly = true
+  component_name = "detach_tests"
+  manifest = "meta/detach_tests.cml"
+}
+
+fuchsia_test_component("detach_tests_component") {
+  cm_label = ":detach_tests_manifest"
+  deps = [ ":detach_tests" ]
+}
+
+fuchsia_component_manifest("provider_destruction_tests_manifest") {
+  testonly = true
+  component_name = "provider_destruction_tests"
+  manifest = "meta/provider_destruction_tests.cml"
+}
+
+fuchsia_test_component("provider_destruction_tests_component") {
+  cm_label = ":provider_destruction_tests_manifest"
+  deps = [ ":provider_destruction_tests" ]
+}
+
+fuchsia_component_manifest("return_child_result_tests_manifest") {
+  testonly = true
+  component_name = "return_child_result_tests"
+  manifest = "meta/return_child_result_tests.cml"
+}
+
+fuchsia_test_component("return_child_result_tests_component") {
+  cm_label = ":return_child_result_tests_manifest"
+  deps = [ ":return_child_result_tests" ]
+}
+
+fuchsia_component_manifest("list_categories_tests_manifest") {
+  testonly = true
+  component_name = "list_categories_tests"
+  manifest = "meta/list_categories_tests.cml"
+}
+
+fuchsia_test_component("list_categories_tests_component") {
+  cm_label = ":list_categories_tests_manifest"
+  deps = [ ":list_categories_tests" ]
+}
+
+fuchsia_component_manifest("shared_provider_integration_tests_manifest") {
+  testonly = true
+  component_name = "shared_provider_integration_tests"
+  manifest = "meta/shared_provider_integration_tests.cml"
+}
+
+fuchsia_test_component("shared_provider_integration_tests_component") {
+  cm_label = ":shared_provider_integration_tests_manifest"
+  deps = [ ":shared_provider_integration_tests" ]
+}
+
+fuchsia_component_manifest("trace_integration_tests_manifest") {
+  testonly = true
+  component_name = "trace_integration_tests"
+  manifest = "meta/trace_integration_tests.cml"
+}
+
+fuchsia_test_component("trace_integration_tests_component") {
+  cm_label = ":trace_integration_tests_manifest"
+  deps = [
+    ":basic_integration_test_app",
+    ":trace_integration_tests",
+    ":two_providers_two_engines_test_app",
+  ]
+}
+
+fuchsia_test_package("trace_tests") {
+  package_name = "trace_tests-gn"
+  test_components = [
+    ":detach_tests_component",
+    ":list_categories_tests_component",
+    ":provider_destruction_tests_component",
+    ":return_child_result_tests_component",
+    ":shared_provider_integration_tests_component",
+    ":trace_integration_tests_component",
+    ":trace_tests_component",
+  ]
+  deps = [
+    ":provider_destruction_app",
+    ":return_1234",
+    ":run_awhile",
+    ":shared_provider_app",
+    "//src/performance/trace:bin",
+    "//src/performance/trace_manager:component_hermetic",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
   }
 }
