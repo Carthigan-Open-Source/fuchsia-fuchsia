@@ -73,6 +73,23 @@ TEST_F(GenfsconCreateTest, Create) {
   });
 }
 
+TEST_F(GenfsconCreateTest, CreateReturnsCachedNode) {
+  RunWithFuseMemfs([] {
+    // Keep "test" open so that its labeled node stays cached when the server returns the same
+    // node ID for "TEST". Both names get fuse_t either way, so the inode check is what confirms
+    // that the cached node was reused.
+    fbl::unique_fd lower(open("/fuse/test", O_WRONLY | O_CREAT, 0755));
+    ASSERT_THAT(lower.get(), SyscallSucceeds());
+    EXPECT_THAT(GetLabel(lower.get()), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));
+
+    fbl::unique_fd upper(open("/fuse/TEST", O_WRONLY | O_CREAT, 0755));
+    ASSERT_THAT(upper.get(), SyscallSucceeds());
+    EXPECT_THAT(GetLabel(upper.get()), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));
+
+    EXPECT_THAT(IsSameInode(lower.get(), upper.get()), SyscallResultIsOk(true));
+  });
+}
+
 TEST_F(GenfsconCreateTest, FsCreateCon) {
   RunWithFuseMemfs([] {
     auto fscreate = ScopedTaskAttrResetter::SetTaskAttr(

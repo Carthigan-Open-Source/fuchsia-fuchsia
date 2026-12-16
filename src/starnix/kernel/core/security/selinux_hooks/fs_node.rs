@@ -425,13 +425,16 @@ pub(in crate::security) fn fs_node_init_on_create(
     // based on its file mode.
     let new_node_class = fs_node_ensure_class(new_node)?;
 
-    // By definition this is a new `FsNode` so should not have already been labeled, except by a
-    // file-system implementation that supplied the security context inline when creating the node
-    // remotely (see `dentry_init_security()`), which is only possible for xattr-labeled
-    // file-systems.
+    // A newly created `FsNode` should not already be labeled, except when:
+    // - an xattr-labeled filesystem supplied the security context inline when creating the node
+    //   remotely (see `dentry_init_security()`), or
+    // - a filesystem with externally managed node IDs (e.g., FUSE) returns an existing cached node
+    //   on creation. Returning `Ok(None)` preserves its existing SID, matching Linux's behavior
+    //   when initializing a dentry for an already-labeled inode.
     if let Some(sid) = new_node.selinux_state().sid() {
         assert!(
-            new_node.fs().security_state.state.supports_xattr(),
+            new_node.fs().security_state.state.supports_xattr()
+                || new_node.fs().uses_external_node_ids(),
             "init_on_create() for {:?} with sid {:?}",
             new_node,
             sid

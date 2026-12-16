@@ -425,6 +425,11 @@ impl FileSystem {
         self.ops.fs_lockdep_type()
     }
 
+    /// Returns whether this filesystem assigns external node IDs, delegated from `FileSystemOps`.
+    pub fn uses_external_node_ids(&self) -> bool {
+        self.ops.uses_external_node_ids()
+    }
+
     /// The root directory entry of this file system.
     ///
     /// Panics if this file system does not have a root directory.
