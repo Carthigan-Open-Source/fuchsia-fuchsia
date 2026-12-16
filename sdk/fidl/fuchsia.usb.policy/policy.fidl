@@ -90,9 +90,11 @@ type PortHealth = table {
     /// Omitted when no port identifier is available.
     1: id string:MAX_ID_LENGTH;
     /// Indicates whether the physical USB connection is attached ([CableStatus]).
-    /// Reports `CONNECTED` when `data_role` is `HOST` or when a peripheral controller is attached,
-    /// `DISCONNECTED` when unplugged or when `data_role` is `NONE` without an attached peripheral
-    /// controller (including data-less chargers), or omitted when attachment state is unknown.
+    /// Reports `CONNECTED` when `data_role` is `HOST` on a cable-detected port or when a
+    /// peripheral controller is attached, `DISCONNECTED` when unplugged or when `data_role` is
+    /// `NONE` without an attached peripheral controller (including data-less chargers), or
+    /// omitted when attachment state is unknown (such as on fixed host-only ports without
+    /// physical cable-attach detection).
     2: cable_status CableStatus;
     /// Current USB data role reported by [`fuchsia.hardware.usb.policy/RoleWatcher`].
     /// Omitted when no role provider is connected or before the first update is received.
