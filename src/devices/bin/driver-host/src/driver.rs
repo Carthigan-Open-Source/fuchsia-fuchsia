@@ -1,267 +1,41 @@
-// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::conversion::{
-    convert_health_alert, convert_health_check_error, convert_health_check_request,
-    convert_health_check_response, convert_start_args,
-};
-use crate::loader::{Library, LoaderService};
+mod health;
+mod hooks;
+mod power;
+
+use crate::conversion::{convert_health_check_request, convert_start_args};
+use crate::loader::LoaderService;
 use crate::modules::ModulesAndSymbols;
-use crate::utils::*;
+use crate::utils::{
+    DispatcherOpts, basename, get_file_vmo, get_program_string, get_program_strvec,
+};
 use fdf::{AutoReleaseDispatcher, OnDispatcher};
 use fdf_component::Incoming;
-use fidl::endpoints::{ClientEnd, RequestStream, ServerEnd};
-use fidl_fuchsia_data as fdata;
+use fidl::endpoints::{RequestStream, ServerEnd};
 use fidl_fuchsia_driver_framework as fidl_fdf;
 use fidl_fuchsia_driver_host as fdh;
-use fidl_fuchsia_power_broker::{
-    DependencyToken, ElementControlMarker, ElementRunnerMarker, ElementRunnerRequest,
-    LeaseDependency, LeaseSchema, TopologyProxy,
-};
 use fidl_next::ClientDispatcher;
 use fidl_next_fuchsia_driver_framework as fidl_next_fdf;
-use fuchsia_async::TimeoutExt;
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
 use futures::future::FusedFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
+use health::*;
+use hooks::*;
 use log::warn;
 use namespace::Namespace;
+use power::*;
 use std::collections::HashMap;
-use std::ffi::c_char;
-use std::ptr::NonNull;
 use std::sync::{Arc, Weak};
 use zx::Status;
-
-unsafe extern "C" {
-    fn driver_host_find_symbol(
-        passive_abi: u64,
-        so_name: *const c_char,
-        so_name_len: usize,
-        symbol_name: *const c_char,
-        symbol_name_len: usize,
-    ) -> u64;
-
-}
 
 type DriverClient = fidl_next::Client<
     fidl_next_fuchsia_driver_framework::Driver,
     fdf_fidl::DriverChannel<fdf::AsyncDispatcher>,
 >;
-
-/// The maximum number of health alerts from a driver that can be queued for forwarding to
-/// DriverManager. Alerts received while the queue is full are dropped.
-const HEALTH_ALERT_QUEUE_CAPACITY: usize = 64;
-
-// Per-level deadlines for a driver to answer a HealthCheck. A check that misses its deadline
-// fails with TIMEOUT, which usually means the driver's dispatcher is wedged. These three
-// constants mirror the deadlines documented on
-// `fuchsia.driver.framework/HealthCheckRequest`; keep them in sync.
-const PING_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(250);
-const FAST_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
-const DEEP_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(120);
-
-struct DriverEventHandler {
-    alert_tx: mpsc::Sender<fidl_fdf::HealthAlert>,
-    // Number of alerts dropped because the queue was full. Only used to rate-limit the warning.
-    dropped: u64,
-}
-
-impl<T: fidl_next::Transport> fidl_next_fdf::DriverClientHandler<T> for DriverEventHandler {
-    async fn on_health_alert(
-        &mut self,
-        request: fidl_next::Request<fidl_next_fdf::driver::OnHealthAlert, T>,
-    ) {
-        let Some(alert) = convert_health_alert(request.payload().alert) else {
-            return;
-        };
-        if let Err(e) = self.alert_tx.try_send(alert)
-            && e.is_full()
-        {
-            // Warn at 1, 2, 4, 8, ... drops so an alert flood doesn't become a log flood. This
-            // mirrors the SDK's HealthAlertReporter.
-            self.dropped += 1;
-            if self.dropped.is_power_of_two() {
-                warn!("Health alert queue full; dropped {} alerts so far", self.dropped);
-            }
-        }
-    }
-}
-
-struct LoadedDriver(u64);
-
-impl LoadedDriver {
-    fn get_hooks(&self, module_name: &str) -> Result<Hooks, Status> {
-        const SYMBOL: &str = "__fuchsia_driver_registration__";
-        let registration_addr = unsafe {
-            driver_host_find_symbol(
-                self.0,
-                module_name.as_ptr() as *const c_char,
-                module_name.len(),
-                SYMBOL.as_ptr() as *const c_char,
-                SYMBOL.len(),
-            )
-        };
-        if registration_addr == 0 {
-            return Err(Status::NOT_FOUND);
-        }
-        Hooks::new(registration_addr as *mut _)
-    }
-
-    fn get_symbols(
-        &self,
-        program: &fdata::Dictionary,
-    ) -> Result<Vec<fidl_fdf::NodeSymbol>, Status> {
-        let default = Vec::new();
-        let modules = get_program_objvec(program, "modules")?.unwrap_or(&default);
-
-        let mut symbols = Vec::new();
-
-        for module in modules {
-            let mut module_name = get_program_string(module, "module_name")?;
-            // Special case for compat. The syntax could allow more more generic references to other
-            // fields, but we don't need that for now, so we hardcode support for one specific field.
-            if module_name == "#program.compat" {
-                module_name = get_program_string(program, "compat")?;
-            }
-            let so_name = basename(module_name);
-
-            // Lookup symbols specific to this module.
-            let module_symbols = get_program_strvec(module, "symbols")?.ok_or(Status::NOT_FOUND)?;
-            for symbol in module_symbols {
-                let address = unsafe {
-                    driver_host_find_symbol(
-                        self.0,
-                        so_name.as_ptr() as *const c_char,
-                        so_name.len(),
-                        symbol.as_ptr() as *const c_char,
-                        symbol.len(),
-                    )
-                };
-                if address == 0 {
-                    return Err(Status::INVALID_ARGS);
-                }
-                symbols.push(fidl_fdf::NodeSymbol {
-                    name: Some(symbol.to_string()),
-                    address: Some(address),
-                    module_name: Some(module_name.to_string()),
-                    ..Default::default()
-                });
-            }
-        }
-
-        Ok(symbols)
-    }
-}
-
-#[derive(Debug)]
-struct Hooks(NonNull<fdf_sys::DriverRegistration>);
-/// SAFETY: These hooks are just static pointers to code and therefore have no thread local state.
-unsafe impl Send for Hooks {}
-/// SAFETY: These hooks are valid on every thread after they are loaded.
-unsafe impl Sync for Hooks {}
-
-impl Hooks {
-    fn new(registration: *mut fdf_sys::DriverRegistration) -> Result<Hooks, Status> {
-        if registration.is_null() {
-            log::error!("__fuchsia_driver_registration__ symbol not available in driver");
-        }
-        let registration: NonNull<fdf_sys::DriverRegistration> =
-            NonNull::new(registration.cast()).ok_or(Status::NOT_FOUND)?;
-        // SAFETY: The symbol is valid as long as the shared library is not closed. So its
-        // lifetime must track that of |library| from above. We also do a null check to ensure
-        // it's a valid pointer.
-        let hooks = unsafe { registration.as_ref() };
-        let version = hooks.version;
-        if version < 1 || version > fdf_sys::DRIVER_REGISTRATION_VERSION_MAX {
-            log::error!("Failed to start driver, unknown driver registration version: {version}");
-            return Err(Status::WRONG_TYPE);
-        }
-        if hooks.v1.initialize.is_none() || hooks.v1.destroy.is_none() {
-            log::error!("Failed to start driver, missing methods");
-            return Err(Status::WRONG_TYPE);
-        }
-        Ok(Hooks(registration))
-    }
-
-    fn new_from_library(library: &Library) -> Result<Hooks, Status> {
-        // SAFETY: The symbol is valid as long as the shared library is not closed. So its
-        // lifetime must track that of |library| from above. We also do a null check to ensure
-        // it's a valid pointer.
-        Hooks::new(unsafe {
-            libc::dlsym(library.ptr.as_ptr(), c"__fuchsia_driver_registration__".as_ptr())
-        } as *mut _)
-    }
-
-    fn initialize(&self, channel_handle: fdf::DriverHandle) -> Token {
-        // SAFETY: We know there are 0 other references to this. This is ref-safe because we know
-        // the underlying memory is valid for the lifetime of the DriverInner object.
-        let hooks = unsafe { self.0.as_ref() };
-        let initialize_func = hooks.v1.initialize.unwrap();
-        // SAFETY: We know it's safe to call initialize from the initial dispatcher.
-        Token(unsafe { initialize_func(channel_handle.into_raw().get()) }.addr())
-    }
-
-    /// # Threading
-    ///
-    /// Must be called in the same sequence as initialize was called.
-    fn destroy(&self, token: Token) {
-        // SAFETY: We know there are 0 other references to this. This is ref-safe because we know
-        // the underlying memory is valid for the lifetime of the DriverInner object.
-        let hooks = unsafe { self.0.as_ref() };
-        let destroy_func = hooks.v1.destroy.unwrap();
-        // SAFETY: We need to call destroy if we've called initialize. This will be
-        // synchronized with initialize to occur when the driver is destroyed in the shutdown
-        // observer for the dispatcher.
-        unsafe { destroy_func(token.0 as *mut _) };
-    }
-}
-
-#[derive(Debug)]
-struct Token(usize);
-
-#[derive(Debug)]
-struct LegacyDynamicallyLinkedState {
-    #[allow(unused)]
-    library: Library,
-
-    // Modules listed in the program's module section.
-    #[allow(unused)]
-    modules_and_symbols: ModulesAndSymbols,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DriverPowerState {
-    Resumed,
-    SuspendRequested,
-    Suspended,
-    ResumeRequested,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PowerConfiguration {
-    DriverOwned,
-    RuntimeControlled,
-    NoElement,
-}
-
-impl From<&fdata::Dictionary> for PowerConfiguration {
-    fn from(program: &fdata::Dictionary) -> Self {
-        let power_aware =
-            get_program_string(program, "suspend_enabled").is_ok_and(|val| matches!(val, "true"));
-
-        let power_managed_dispatchers_enabled =
-            get_program_string(program, "power_managed_dispatchers_enabled")
-                .is_ok_and(|val| matches!(val, "true"));
-
-        match (power_aware, power_managed_dispatchers_enabled) {
-            (_, true) => PowerConfiguration::RuntimeControlled,
-            (true, false) => PowerConfiguration::DriverOwned,
-            (false, false) => PowerConfiguration::NoElement,
-        }
-    }
-}
 
 #[derive(Debug)]
 struct DriverInner {
@@ -318,21 +92,6 @@ struct DriverInner {
     resume_requester: Option<fdf_env::ResumeRequesterRegistration>,
 }
 
-#[derive(Debug)]
-struct PowerElementHandles {
-    control: Option<ClientEnd<ElementControlMarker>>,
-    runner: Option<ServerEnd<ElementRunnerMarker>>,
-    element_token: DependencyToken,
-    topology: Option<TopologyProxy>,
-}
-
-#[derive(Debug)]
-enum PowerElementState {
-    DriverOwned(Option<ClientEnd<ElementControlMarker>>),
-    RuntimeControlled(PowerElementHandles),
-    NoElement,
-}
-
 impl Drop for DriverInner {
     fn drop(&mut self) {
         self.destroy();
@@ -381,65 +140,8 @@ pub(crate) struct Driver {
     runtime_handle: Mutex<Option<fdf_env::Driver<Driver>>>,
     inner: Mutex<DriverInner>,
 }
+
 impl Driver {
-    fn process_power_elements(
-        power_element_args: Option<fidl_fdf::PowerElementArgs>,
-        power_config: PowerConfiguration,
-        incoming: &Incoming,
-    ) -> (PowerElementState, Option<fidl_fdf::PowerElementArgs>) {
-        let Some(args) = power_element_args else {
-            return (PowerElementState::NoElement, None);
-        };
-
-        let fidl_fdf::PowerElementArgs {
-            control_client: Some(control_client),
-            runner_server: Some(runner_server),
-            token: Some(token),
-            ..
-        } = args
-        else {
-            return (PowerElementState::NoElement, None);
-        };
-
-        match power_config {
-            PowerConfiguration::DriverOwned => {
-                let power_element = PowerElementState::DriverOwned(Some(control_client));
-                let for_driver = Some(fidl_fdf::PowerElementArgs {
-                    control_client: None,
-                    runner_server: Some(runner_server),
-                    token: Some(token),
-                    ..Default::default()
-                });
-                (power_element, for_driver)
-            }
-            PowerConfiguration::RuntimeControlled => {
-                let topology = match incoming.connect_protocol::<TopologyProxy>() {
-                    Ok(t) => Some(t),
-                    Err(e) => {
-                        log::warn!("Failed to connect to Topology via incoming: {e:?}");
-                        // Continue setup even if connecting to Topology fails.
-                        None
-                    }
-                };
-                let token_clone = token
-                    .duplicate_handle(fidl::Rights::SAME_RIGHTS)
-                    .expect("Failed to duplicate token");
-                let power_element = PowerElementState::RuntimeControlled(PowerElementHandles {
-                    control: Some(control_client),
-                    runner: Some(runner_server),
-                    element_token: token,
-                    topology,
-                });
-                let for_driver = Some(fidl_fdf::PowerElementArgs {
-                    token: Some(token_clone),
-                    ..Default::default()
-                });
-                (power_element, for_driver)
-            }
-            PowerConfiguration::NoElement => (PowerElementState::NoElement, None),
-        }
-    }
-
     pub async fn load(
         env: &fdf_env::Environment,
         mut start_args: fidl_fdf::DriverStartArgs,
@@ -504,11 +206,8 @@ impl Driver {
         });
 
         // All or nothing, either we get all the power element-related handles or we get none.
-        let (power_element, for_driver) = Self::process_power_elements(
-            start_args.power_element_args.take(),
-            power_config,
-            &incoming,
-        );
+        let (power_element, for_driver) =
+            process_power_elements(start_args.power_element_args.take(), power_config, &incoming);
         start_args.power_element_args = for_driver;
 
         let driver = Arc::new(Driver {
@@ -593,11 +292,8 @@ impl Driver {
         });
 
         // All or nothing, either we get all the power element-related handles or we get none.
-        let (power_element, for_driver) = Self::process_power_elements(
-            start_args.power_element_args.take(),
-            power_config,
-            &incoming,
-        );
+        let (power_element, for_driver) =
+            process_power_elements(start_args.power_element_args.take(), power_config, &incoming);
         start_args.power_element_args = for_driver;
 
         let driver = Arc::new(Driver {
@@ -720,7 +416,7 @@ impl Driver {
             self.inner.lock().internal_stop_tx = Some(internal_stop_tx);
         }
 
-        self.start_power_element_runner(client.clone(), scope);
+        start_power_element_runner(self, client.clone(), scope);
 
         let weak_self = Arc::downgrade(self);
         scope.spawn_local(async move {
@@ -777,11 +473,6 @@ impl Driver {
                             }
                             fdh::DriverRequest::HealthCheck { request, responder } => {
                                 let req_next = convert_health_check_request(request);
-                                let timeout = match req_next {
-                                    fidl_next_fdf::HealthCheckRequest::Ping => PING_TIMEOUT,
-                                    fidl_next_fdf::HealthCheckRequest::Fast => FAST_TIMEOUT,
-                                    fidl_next_fdf::HealthCheckRequest::Deep => DEEP_TIMEOUT,
-                                };
                                 // A suspended driver's dispatchers are stopped by the runtime,
                                 // so forwarding the check to the driver's `fdf::Health` server
                                 // (via `client` below) would only time out and misreport a
@@ -795,7 +486,7 @@ impl Driver {
                                 // while resumed but whose deadline ran out while the driver was
                                 // suspending is answered INVALID_STATE rather than TIMEOUT.
                                 let power_state =
-                                    weak_self.upgrade().map(|driver| driver.inner.lock().power_state);
+                                    weak_self.upgrade().map(|driver| power::power_state(&driver));
                                 if power_state != Some(DriverPowerState::Resumed) {
                                     log::warn!(
                                         "HealthCheck received while driver is not resumed \
@@ -810,37 +501,7 @@ impl Driver {
                                 health_check_responders.insert(id, responder);
                                 let client_clone = client.clone();
                                 health_checks.push(async move {
-                                    let res = async move {
-                                        match client_clone.health_check(req_next).await {
-                                            Ok(Ok(resp)) => {
-                                                Ok(convert_health_check_response(resp))
-                                            }
-                                            Ok(Err(err)) => Err(convert_health_check_error(err)),
-                                            // A driver built against an SDK that predates
-                                            // HealthCheck answers the flexible method with
-                                            // UNKNOWN_METHOD. That is expected, not an error.
-                                            Err(fidl_next::Error::Protocol(
-                                                fidl_next::ProtocolError::FrameworkError(
-                                                    fidl_next::FrameworkError::UnknownMethod,
-                                                ),
-                                            )) => Err(fidl_fdf::HealthCheckError::NotSupported),
-                                            Err(e) => {
-                                                log::warn!(
-                                                    "Failed to forward HealthCheck to driver: {e:?}"
-                                                );
-                                                Err(fidl_fdf::HealthCheckError::InternalError)
-                                            }
-                                        }
-                                    }
-                                    // On deadline the two-way future is dropped, which cancels
-                                    // the transaction so a late reply is discarded. The check
-                                    // itself keeps running inside the driver until it finishes
-                                    // or the driver stops.
-                                    .on_timeout(fuchsia_async::MonotonicInstant::after(timeout), || {
-                                        Err(fidl_fdf::HealthCheckError::Timeout)
-                                    })
-                                    .await;
-                                    (id, res)
+                                    (id, forward_health_check(client_clone, req_next).await)
                                 });
                             }
                         },
@@ -860,7 +521,7 @@ impl Driver {
                         // resumed state while this check was in flight, its result (typically
                         // a TIMEOUT from stopped dispatchers) says nothing about its health.
                         let resumed = weak_self.upgrade().is_some_and(|driver| {
-                            driver.inner.lock().power_state == DriverPowerState::Resumed
+                            power::power_state(&driver) == DriverPowerState::Resumed
                         });
                         let res = if resumed {
                             res
@@ -924,7 +585,7 @@ impl Driver {
         }
 
         if let Some(driver) = weak_self.upgrade() {
-            drop(driver.inner.lock().stop_lease.take());
+            release_stop_lease(&driver);
         }
 
         let server_end = ServerEnd::new(
@@ -948,180 +609,8 @@ impl Driver {
             log::warn!("Driver no longer exists");
             return false;
         };
-
-        // Note: We first have to completely resume the driver
-        // (if its suspended) before we can stop the driver.
-        let state = {
-            let mut inner = driver.inner.lock();
-            inner.stop_requested = true;
-            inner.power_state
-        };
-        match state {
-            DriverPowerState::Suspended | DriverPowerState::SuspendRequested => {
-                driver.inner.lock().resume_sender = Some(resume_sender);
-                driver.request_power_lease();
-                {
-                    let mut inner = driver.inner.lock();
-                    inner.stop_lease = inner.active_lease.take();
-                }
-            }
-            DriverPowerState::ResumeRequested => {
-                driver.inner.lock().resume_sender = Some(resume_sender);
-            }
-            DriverPowerState::Resumed => {
-                // Nothing to do here if the driver is already in a Resumed state.
-            }
-        };
-
+        prepare_stop(&driver, resume_sender);
         true
-    }
-
-    fn start_power_element_runner(
-        self: &Arc<Self>,
-        client: DriverClient,
-        scope: &fuchsia_async::Scope,
-    ) {
-        let mut inner = self.inner.lock();
-        if let PowerElementState::RuntimeControlled(PowerElementHandles { runner, .. }) =
-            &mut inner.power_element
-        {
-            // Runtime-controlled power element: Deeply integrated with the driver and the
-            // driver runtime. Element changes propagate through to the driver runtime to
-            // manage task dispatching, and call a lifecycle hook on the driver to manage
-            // the state of the hardware.
-            inner.power_element_runner_task = Some(self.spawn_power_element_runner(
-                runner.take().expect("runner"),
-                client,
-                scope,
-            ));
-            drop(inner);
-
-            let weak_self = Arc::downgrade(self);
-            let resume_requester = fdf_env::ResumeRequester::new(move || {
-                if let Some(driver) = weak_self.upgrade() {
-                    driver.request_power_lease();
-                    Ok(())
-                } else {
-                    Err(zx::Status::PEER_CLOSED)
-                }
-            });
-
-            let registration = self
-                .runtime_handle
-                .lock()
-                .as_ref()
-                .expect("driver must have a runtime handle")
-                .register_resume_requester(resume_requester);
-            self.inner.lock().resume_requester = Some(registration);
-        }
-    }
-
-    // Signals our local oneshots in case of a failure communicating
-    // with the power broker to unblock driver shutdown.
-    fn signal_shutdown_fallbacks(&self) {
-        let mut inner = self.inner.lock();
-        if let Some(sender) = inner.resume_sender.take() {
-            sender.send(()).ok();
-        }
-        if let Some(sender) = inner.internal_stop_tx.take() {
-            sender.send(()).ok();
-        }
-    }
-
-    async fn handle_suspend_transition(self: &Arc<Self>, client: &DriverClient) -> Result<(), ()> {
-        {
-            let mut inner = self.inner.lock();
-
-            // Fail the transition, which closes the runner instead of answering, once the driver
-            // has been asked to stop. The driver may need its dispatchers to stop, and nothing
-            // would resume it again. Not answering leaves the power element, and so what it
-            // depends on, at its current level until the element goes away with the driver.
-            if inner.stop_requested {
-                log::info!("Not suspending {} because it was asked to stop", self.url);
-                return Err(());
-            }
-
-            inner.power_state = DriverPowerState::SuspendRequested;
-        }
-        if self.suspend_driver(client).await.is_err() {
-            self.signal_shutdown_fallbacks();
-            return Err(());
-        }
-        {
-            let mut inner = self.inner.lock();
-            inner.power_state = DriverPowerState::Suspended;
-        }
-        Ok(())
-    }
-
-    async fn handle_resume_transition(self: &Arc<Self>, client: &DriverClient) -> Result<(), ()> {
-        let lease = {
-            let mut inner = self.inner.lock();
-
-            // Skip resume transition if the driver is already resumed or resume requested.
-            if inner.power_state == DriverPowerState::Resumed
-                || inner.power_state == DriverPowerState::ResumeRequested
-            {
-                return Ok(());
-            }
-
-            inner.power_state = DriverPowerState::ResumeRequested;
-            inner.active_lease.take()
-        };
-
-        if self.resume_driver(client, lease).await.is_err() {
-            self.signal_shutdown_fallbacks();
-            return Err(());
-        }
-
-        {
-            let mut inner = self.inner.lock();
-            inner.power_state = DriverPowerState::Resumed;
-            if let Some(sender) = inner.resume_sender.take() {
-                sender.send(()).ok();
-            }
-        }
-        Ok(())
-    }
-
-    fn spawn_power_element_runner(
-        self: &Arc<Self>,
-        runner_channel: ServerEnd<ElementRunnerMarker>,
-        client: DriverClient,
-        scope: &fuchsia_async::Scope,
-    ) -> fuchsia_async::Task<()> {
-        let mut element_runner_req_stream = runner_channel.into_stream();
-        let weak_self = Arc::downgrade(self);
-        scope.spawn_local(async move {
-            while let Ok(Some(ElementRunnerRequest::SetLevel { level, responder })) =
-                element_runner_req_stream.try_next().await
-            {
-                let Some(driver) = weak_self.upgrade() else {
-                    log::warn!("spawn_power_element_runner: driver was freed");
-                    break;
-                };
-
-                // TODO(https://fxbug.dev/515015623): Use enums instead of 0/1.
-                if level == 0 {
-                    if driver.handle_suspend_transition(&client).await.is_err() {
-                        break;
-                    }
-                    if let Err(e) = responder.send() {
-                        log::warn!("spawn_power_element_runner: failed to send SetLevel(0) response: {:?}", e);
-                    }
-                } else {
-                    if level != 1 {
-                        log::error!("Invalid power element level (treating as resume): {}", level);
-                    }
-                    if driver.handle_resume_transition(&client).await.is_err() {
-                        break;
-                    }
-                    if let Err(e) = responder.send() {
-                        log::warn!("spawn_power_element_runner: failed to send SetLevel({}) response: {:?}", level, e);
-                    }
-                }
-            }
-        }).into()
     }
 
     pub fn get_url(&self) -> &str {
@@ -1136,202 +625,17 @@ impl Driver {
         })
     }
 
-    /// This function is called when the driver needs to be taken out of the suspended state.
-    /// This is only supported when the power element is in `RuntimeControlled` state. This
-    /// returns immediately and the work is done asynchronously. Eventually a `SetLevel(1)`
-    /// request will arrive via the `ElementRunner` protocol where the driver will resume.
-    ///
-    /// If the power element is not in `RuntimeControlled` state, or the driver is already resuming
-    /// or resumed, this function will do nothing.
-    pub fn request_power_lease(self: &Arc<Self>) {
-        let self_clone = self.clone();
-        let remote_token;
-        let dispatcher;
-        {
-            let mut inner = self.inner.lock();
-            let PowerElementState::RuntimeControlled(..) = &inner.power_element else {
-                return;
-            };
-
-            // The driver runtime calls this for every wake vector that fires while the driver's
-            // dispatchers are suspended, and they stay suspended until the driver's resume hook
-            // has returned. The lease is handed to that hook, so one taken after the hook was
-            // called would never be dropped and would keep the power element on for good.
-            match inner.power_state {
-                DriverPowerState::SuspendRequested | DriverPowerState::Suspended => {}
-                // The driver is already on its way up (or, if this call raced with the end of
-                // the resume, already there) and runs its pending wake vector callbacks as soon
-                // as its dispatchers resume.
-                DriverPowerState::ResumeRequested | DriverPowerState::Resumed => return,
-            }
-
-            let (local_token, remote) = zx::EventPair::create();
-            inner.active_lease = Some(local_token);
-            remote_token = remote;
-            dispatcher = inner
-                .always_on_dispatcher
-                .as_ref()
-                .expect("dispatcher should always be valid")
-                .as_async_dispatcher();
-        }
-
-        // This spawns the request to acquire a power lease to run under the driver dispatcher
-        // asynchronously.
-        dispatcher.spawn(async move {
-            self_clone.acquire_power_lease(remote_token).await;
-        });
-    }
-
-    async fn acquire_power_lease(&self, remote_token: zx::EventPair) {
-        let (element_token, topology) = {
-            let inner = self.inner.lock();
-            let PowerElementState::RuntimeControlled(PowerElementHandles {
-                element_token,
-                topology,
-                ..
-            }) = &inner.power_element
-            else {
-                return;
-            };
-            let element_token = element_token
-                .duplicate_handle(fidl::Rights::SAME_RIGHTS)
-                .expect("Failed to duplicate token");
-            let topology = topology.clone();
-            (element_token, topology)
-        };
-
-        // Lease name limit is 64.
-        let mut lease_name = format!("{}:{}", self.node_name, basename(&self.url));
-        if lease_name.len() > 64 {
-            let cut = lease_name.floor_char_boundary(64);
-            lease_name.truncate(cut);
-        }
-
-        let lease_schema = LeaseSchema {
-            lease_token: Some(remote_token),
-            lease_name: Some(lease_name),
-            dependencies: Some(vec![LeaseDependency {
-                requires_token: Some(element_token),
-                requires_level: Some(1),
-                ..Default::default()
-            }]),
-            should_return_pending_lease: Some(true),
-            ..Default::default()
-        };
-
-        if let Some(topology) = topology {
-            match topology.lease(lease_schema).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    log::error!("Failed to request lease: {e:?}");
-                    self.signal_shutdown_fallbacks();
-                }
-                Err(e) => {
-                    log::error!("FIDL error requesting lease: {e:?}");
-                    self.signal_shutdown_fallbacks();
-                }
-            }
-        } else {
-            log::error!("Topology proxy not available");
-            self.signal_shutdown_fallbacks();
-        }
-    }
-
-    async fn suspend_driver(self: &Arc<Self>, client: &DriverClient) -> Result<(), ()> {
-        // Suspending a driver involves two steps:
-        // 1: Suspend the driver from the perspective of the driver runtime. This will put the
-        // dispatchers into the suspended state ensuring no more work will be performed for them.
-        // 2: Send the suspend call to the driver via the Driver protocol. This will give the
-        // driver the opportunity to suspend its hardware. This runs on the always-on dispatcher
-        // so it bypasses the suspend we do in step 1.
-
-        let (completer_sender, completer_receiver) = oneshot::channel();
-        let completer = fdf_env::SuspendCompleter::new(move || {
-            completer_sender.send(()).ok();
-        });
-
-        self.runtime_handle
-            .lock()
-            .as_ref()
-            .expect("driver must have a runtime handle")
-            .driver_suspend(completer);
-
-        match completer_receiver.await {
-            Ok(()) => match client.suspend().await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => {
-                    log::error!("Driver suspend application error for {}: {:?}", self.url, e,);
-                    Err(())
-                }
-                Err(e) => {
-                    log::error!("Driver suspend FIDL error for {}: {:?}", self.url, e);
-                    Err(())
-                }
-            },
-            Err(_) => {
-                log::error!("Failed to receive suspend completion for {}", self.url);
-                Err(())
-            }
-        }
-    }
-
-    async fn resume_driver(
-        self: &Arc<Self>,
-        client: &DriverClient,
-        lease: Option<zx::EventPair>,
-    ) -> Result<(), ()> {
-        // Resuming a driver involves two steps:
-        // 1: Send the resume call to the driver via the Driver protocol. This will give the
-        // driver the opportunity to resume its hardware. This runs on the always-on dispatcher
-        // so it bypasses the suspend we do in step 1 of suspend_driver.
-        // 2: Resume the driver from the perspective of the driver runtime. This will put the
-        // dispatchers into the running state ensuring that work is once again processed.
-        match client.resume(lease).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log::error!("Driver resume application error for {}: {:?}", self.url, e);
-                return Err(());
-            }
-            Err(e) => {
-                log::error!("Driver resume FIDL error for {}: {:?}", self.url, e);
-                return Err(());
-            }
-        }
-
-        self.runtime_handle
-            .lock()
-            .as_ref()
-            .expect("driver must have a runtime handle")
-            .driver_resume();
-        Ok(())
-    }
-
     /// Shutdown the driver. The process is asynchronous. All references to the driver should be
     /// dropped prior to invoking this method.
     /// This method will do nothing if invoked multiple times or if runtime_handle was never
     /// initialized.
     fn shutdown(&self, driver_request: ServerEnd<fdh::DriverMarker>) {
-        // Drop the power element runner task to prevent it from sending any
-        // more requests on the runtime_handle which we are about to take.
-        drop(self.inner.lock().power_element_runner_task.take());
-
-        // Clean up our resume requester from the runtime. This is only available
-        // in drivers that have RuntimeControlled power_elements.
-        if let Some(registration) = self.inner.lock().resume_requester.take() {
-            registration.unregister();
-        }
+        stop_power_runner(self);
 
         let runtime_handle = self.runtime_handle.lock().take();
         let shutdown_signaler = self.inner.lock().shutdown_signaler.take();
 
-        // Drop the element control channel to destroy the power element
-        match &mut self.inner.lock().power_element {
-            PowerElementState::RuntimeControlled(PowerElementHandles { control, .. })
-            | PowerElementState::DriverOwned(control) => {
-                drop(control.take());
-            }
-            _ => {}
-        }
+        drop_power_element(self);
 
         if let Some(runtime_handle) = runtime_handle {
             runtime_handle.shutdown(move |runtime_handle| {
@@ -1363,14 +667,12 @@ impl PartialEq<fdf_env::UnownedDriver> for Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fdf::{DispatcherBuilder, OnDriverDispatcher, WakeVectorRegistration};
+    use fdf::DispatcherBuilder;
     use fidl_fuchsia_power_broker::{
-        ElementRunnerProxy, TopologyMarker, TopologyRequest, TopologyRequestStream,
+        ElementRunnerMarker, ElementRunnerProxy, LeaseSchema, TopologyMarker, TopologyRequest,
+        TopologyRequestStream,
     };
-    use libasync::OnSignals;
-    use std::pin::Pin;
-    use std::sync::mpsc;
-    use std::task::{Context, Wake, Waker};
+    use std::ptr::NonNull;
 
     unsafe extern "C" fn fake_initialize(
         _server_handle: fdf_sys::fdf_handle_t,
@@ -1390,14 +692,14 @@ mod tests {
     };
 
     /// The power broker that the power element of a test driver is connected to.
-    struct FakePowerBroker {
+    pub struct FakePowerBroker {
         topology: TopologyRequestStream,
-        runner: ElementRunnerProxy,
+        pub runner: ElementRunnerProxy,
     }
 
     impl FakePowerBroker {
         /// Waits for the driver host to lease the driver's power element and grants the lease.
-        async fn expect_lease(&mut self) -> LeaseSchema {
+        pub async fn expect_lease(&mut self) -> LeaseSchema {
             match self.topology.try_next().await {
                 Ok(Some(TopologyRequest::Lease { payload, responder })) => {
                     responder.send(Ok(())).expect("failed to respond to lease request");
@@ -1410,7 +712,7 @@ mod tests {
 
     /// Creates a driver with a runtime controlled power element and registers it with the driver
     /// runtime the way `Driver::load` does, without loading a driver library.
-    fn create_test_driver(env: &fdf_env::Environment) -> (Arc<Driver>, FakePowerBroker) {
+    pub fn create_test_driver(env: &fdf_env::Environment) -> (Arc<Driver>, FakePowerBroker) {
         let (runner_client, runner_server) =
             fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
         let (topology, topology_stream) =
@@ -1465,13 +767,13 @@ mod tests {
 
     /// Creates a client for the driver's `fuchsia.driver.framework/Driver` protocol. Nothing serves
     /// the protocol because the tests never get to the point of calling into the driver.
-    fn create_driver_client(driver: &Driver) -> DriverClient {
+    pub fn create_driver_client(driver: &Driver) -> DriverClient {
         create_unanswered_driver_client(driver).0
     }
 
     /// Like `create_driver_client`, but calls into the driver stay pending instead of failing for
     /// as long as the second return value is kept alive.
-    fn create_unanswered_driver_client(driver: &Driver) -> (DriverClient, impl Sized + use<>) {
+    pub fn create_unanswered_driver_client(driver: &Driver) -> (DriverClient, impl Sized + use<>) {
         let always_on =
             driver.inner.lock().always_on_dispatcher.as_ref().unwrap().as_async_dispatcher();
         let (client_end, server_end) = fdf_fidl::create_channel_with_dispatchers::<
@@ -1483,7 +785,7 @@ mod tests {
     }
 
     /// Shuts down a driver created by `create_test_driver` and waits until it is gone.
-    async fn shutdown_test_driver(driver: Arc<Driver>, scope: fuchsia_async::Scope) {
+    pub async fn shutdown_test_driver(driver: Arc<Driver>, scope: fuchsia_async::Scope) {
         // The driver runtime doesn't shut down suspended dispatchers, so resume them first, like
         // the driver host does before it stops a driver.
         driver.runtime_handle.lock().as_ref().unwrap().driver_resume();
@@ -1501,203 +803,6 @@ mod tests {
         while Arc::strong_count(&driver) > 1 {
             fuchsia_async::Timer::new(fuchsia_async::MonotonicDuration::from_millis(1)).await;
         }
-    }
-
-    /// A waker that blocks the thread that wakes it until it is released.
-    struct BlockingWaker {
-        entered: Mutex<Option<oneshot::Sender<()>>>,
-        release: Mutex<mpsc::Receiver<()>>,
-    }
-
-    impl Wake for BlockingWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let Some(entered) = self.entered.lock().take() else {
-                return;
-            };
-            let _ = entered.send(());
-            // This returns once the waker is released or the release sender is dropped.
-            let _ = self.release.lock().recv();
-        }
-    }
-
-    /// A wake vector callback that keeps executing on a driver dispatcher until it is released.
-    struct InFlightWakeVector<'a> {
-        release: mpsc::Sender<()>,
-        _wait: OnSignals<&'a zx::Event>,
-        _registration: WakeVectorRegistration,
-    }
-
-    impl InFlightWakeVector<'_> {
-        /// Lets the wake vector callback return.
-        fn release(self) {
-            self.release.send(()).expect("wake vector callback is gone");
-        }
-    }
-
-    /// Registers `event` as a wake vector of `dispatcher`, waits on it on `dispatcher` and
-    /// signals it. Returns once the callback of the wait is executing, which it keeps doing until
-    /// it is released.
-    async fn start_wake_vector_callback<'a>(
-        dispatcher: &fdf::AsyncDispatcher,
-        event: &'a zx::Event,
-    ) -> InFlightWakeVector<'a> {
-        let registration = dispatcher.register_wake_vector(event, zx::Signals::USER_0).unwrap();
-        let (entered_sender, entered_receiver) = oneshot::channel();
-        let (release, release_receiver) = mpsc::channel();
-        let waker = Waker::from(Arc::new(BlockingWaker {
-            entered: Mutex::new(Some(entered_sender)),
-            release: Mutex::new(release_receiver),
-        }));
-        // The callback of the wait wakes `waker`, which blocks it.
-        let mut wait = OnSignals::new_on(dispatcher.clone(), event, zx::Signals::USER_0);
-        assert!(Pin::new(&mut wait).poll(&mut Context::from_waker(&waker)).is_pending());
-        event.signal(zx::Signals::empty(), zx::Signals::USER_0).unwrap();
-        entered_receiver.await.expect("wake vector callback did not run");
-        InFlightWakeVector { release, _wait: wait, _registration: registration }
-    }
-
-    // When a driver is suspended while one of its wake vector callbacks is executing, the driver
-    // runtime calls the resume requester from within `fdf_env_driver_suspend`. That must neither
-    // deadlock nor be lost.
-    #[fuchsia::test]
-    async fn suspend_with_wake_vector_in_flight_requests_power_lease() {
-        let env = fdf_env::Environment::start(0).unwrap();
-        let (driver, mut power_broker) = create_test_driver(&env);
-        let client = create_driver_client(&driver);
-        let scope = fuchsia_async::Scope::new();
-        driver.start_power_element_runner(client.clone(), &scope);
-
-        let dispatcher = driver.inner.lock().dispatcher.as_ref().unwrap().as_async_dispatcher();
-        let event = zx::Event::create();
-        let wake_vector = start_wake_vector_callback(&dispatcher, &event).await;
-
-        // Suspending the runtime only completes once the wake vector callback returns, so this
-        // stays pending. It is dropped there since nothing serves the driver protocol, which is
-        // what it would use next.
-        assert!(driver.handle_suspend_transition(&client).now_or_never().is_none());
-
-        wake_vector.release();
-        let lease = power_broker.expect_lease().await;
-        assert_eq!(lease.lease_name.as_deref(), Some("test-node:test-driver.cm"));
-        assert!(driver.inner.lock().active_lease.is_some());
-
-        shutdown_test_driver(driver, scope).await;
-    }
-
-    // When the resume requester is registered while the driver is suspended and one of its wake
-    // vector callbacks is executing, the driver runtime calls the requester from within
-    // `fdf_env_register_resume_requester`. That must neither deadlock nor be lost.
-    #[fuchsia::test]
-    async fn start_power_element_runner_while_suspended_with_wake_vector_in_flight() {
-        let env = fdf_env::Environment::start(0).unwrap();
-        let (driver, mut power_broker) = create_test_driver(&env);
-        let client = create_driver_client(&driver);
-
-        let dispatcher = driver.inner.lock().dispatcher.as_ref().unwrap().as_async_dispatcher();
-        let event = zx::Event::create();
-        let wake_vector = start_wake_vector_callback(&dispatcher, &event).await;
-
-        // No resume requester is registered yet, so the driver runtime can't request a resume.
-        assert!(driver.handle_suspend_transition(&client).now_or_never().is_none());
-
-        let scope = fuchsia_async::Scope::new();
-        driver.start_power_element_runner(client, &scope);
-
-        wake_vector.release();
-        power_broker.expect_lease().await;
-        assert!(driver.inner.lock().active_lease.is_some());
-
-        shutdown_test_driver(driver, scope).await;
-    }
-
-    // The driver runtime keeps the dispatchers of a driver suspended until its resume hook has
-    // returned, so a wake vector that fires while the hook runs makes the runtime request another
-    // resume. The lease is only ever handed to the resume hook, so one taken for such a request
-    // would never be dropped.
-    #[fuchsia::test]
-    async fn wake_vector_during_resume_does_not_take_power_lease() {
-        let env = fdf_env::Environment::start(0).unwrap();
-        let (driver, _power_broker) = create_test_driver(&env);
-        let (client, _unanswered) = create_unanswered_driver_client(&driver);
-
-        let dispatcher = driver.inner.lock().dispatcher.as_ref().unwrap().as_async_dispatcher();
-        let event = zx::Event::create();
-        let wake_vector = start_wake_vector_callback(&dispatcher, &event).await;
-
-        // No resume requester is registered yet, so the driver runtime can't request a resume.
-        assert!(driver.handle_suspend_transition(&client).now_or_never().is_none());
-
-        // The resume hook never returns, so the runtime stays suspended.
-        assert!(driver.handle_resume_transition(&client).now_or_never().is_none());
-        assert_eq!(driver.inner.lock().power_state, DriverPowerState::ResumeRequested);
-
-        // The driver runtime calls the requester from within `fdf_env_register_resume_requester`
-        // because of the wake vector callback that is still executing.
-        let scope = fuchsia_async::Scope::new();
-        driver.start_power_element_runner(client, &scope);
-        assert!(driver.inner.lock().active_lease.is_none());
-
-        wake_vector.release();
-        shutdown_test_driver(driver, scope).await;
-    }
-
-    // `request_power_lease` can also be called after the driver has resumed, since the driver
-    // runtime doesn't hold its lock while it requests a resume.
-    #[fuchsia::test]
-    async fn request_power_lease_only_takes_lease_before_resume_starts() {
-        let env = fdf_env::Environment::start(0).unwrap();
-        let (driver, mut power_broker) = create_test_driver(&env);
-
-        for state in [DriverPowerState::ResumeRequested, DriverPowerState::Resumed] {
-            driver.inner.lock().power_state = state;
-            driver.request_power_lease();
-            assert!(driver.inner.lock().active_lease.is_none(), "took a lease while {state:?}");
-        }
-
-        // Before the resume hook is called, the lease is what resumes the driver.
-        for state in [DriverPowerState::SuspendRequested, DriverPowerState::Suspended] {
-            driver.inner.lock().power_state = state;
-            driver.request_power_lease();
-            power_broker.expect_lease().await;
-            // Clear the lease so that the next state can't pass on this one.
-            let lease = driver.inner.lock().active_lease.take();
-            assert!(lease.is_some(), "took no lease while {state:?}");
-        }
-
-        shutdown_test_driver(driver, fuchsia_async::Scope::new()).await;
-    }
-
-    // A driver that was asked to stop may need its dispatchers to do so, so it must not be
-    // suspended anymore.
-    #[fuchsia::test]
-    async fn driver_is_not_suspended_after_stop_request() {
-        let env = fdf_env::Environment::start(0).unwrap();
-        let (driver, power_broker) = create_test_driver(&env);
-        let client = create_driver_client(&driver);
-        let scope = fuchsia_async::Scope::new();
-        driver.start_power_element_runner(client, &scope);
-
-        let (resume_sender, _resume_receiver) = oneshot::channel();
-        assert!(Driver::handle_stop_request(Arc::downgrade(&driver), resume_sender));
-
-        // The runner closes its channel instead of answering, which leaves the power element at
-        // its current level.
-        assert!(power_broker.runner.set_level(0).await.is_err());
-        assert_eq!(driver.inner.lock().power_state, DriverPowerState::Resumed);
-
-        // The dispatchers of the driver still run.
-        let dispatcher = driver.inner.lock().dispatcher.as_ref().unwrap().as_async_dispatcher();
-        let (ran_sender, ran_receiver) = oneshot::channel();
-        dispatcher.spawn(async move {
-            let _ = ran_sender.send(());
-        });
-        ran_receiver.await.expect("task did not run");
-
-        shutdown_test_driver(driver, scope).await;
     }
 
     /// The transport of the lifecycle server of the fake driver below.
@@ -1750,12 +855,14 @@ mod tests {
     unsafe extern "C" fn failing_start_initialize(
         server_handle: fdf_sys::fdf_handle_t,
     ) -> *mut std::ffi::c_void {
+        // SAFETY: Called on a driver runtime dispatcher with a valid driver channel handle.
         let root_dispatcher = unsafe {
             fdf::DriverDispatcherRef::from_raw(
                 NonNull::new(fdf_sys::fdf_dispatcher_get_current_dispatcher())
                     .expect("Non-null current dispatcher"),
             )
         };
+        // SAFETY: `server_handle` is a valid non-zero driver transport handle passed by the host.
         let server_channel = unsafe {
             fdf::Channel::<[fidl_next::Chunk]>::from_driver_handle(
                 fdf::DriverHandle::new_unchecked(
@@ -1810,168 +917,6 @@ mod tests {
             }
         }
         scope.abort().await;
-    }
-
-    #[fuchsia::test]
-    fn power_configuration_from_program() {
-        let empty = fdata::Dictionary::default();
-        assert_eq!(PowerConfiguration::from(&empty), PowerConfiguration::NoElement);
-
-        let false_both = fdata::Dictionary {
-            entries: Some(vec![
-                fdata::DictionaryEntry {
-                    key: "suspend_enabled".to_string(),
-                    value: Some(Box::new(fdata::DictionaryValue::Str("false".to_string()))),
-                },
-                fdata::DictionaryEntry {
-                    key: "power_managed_dispatchers_enabled".to_string(),
-                    value: Some(Box::new(fdata::DictionaryValue::Str("false".to_string()))),
-                },
-            ]),
-            ..Default::default()
-        };
-        assert_eq!(PowerConfiguration::from(&false_both), PowerConfiguration::NoElement);
-
-        let driver_owned = fdata::Dictionary {
-            entries: Some(vec![fdata::DictionaryEntry {
-                key: "suspend_enabled".to_string(),
-                value: Some(Box::new(fdata::DictionaryValue::Str("true".to_string()))),
-            }]),
-            ..Default::default()
-        };
-        assert_eq!(PowerConfiguration::from(&driver_owned), PowerConfiguration::DriverOwned);
-
-        let runtime_controlled = fdata::Dictionary {
-            entries: Some(vec![fdata::DictionaryEntry {
-                key: "power_managed_dispatchers_enabled".to_string(),
-                value: Some(Box::new(fdata::DictionaryValue::Str("true".to_string()))),
-            }]),
-            ..Default::default()
-        };
-        assert_eq!(
-            PowerConfiguration::from(&runtime_controlled),
-            PowerConfiguration::RuntimeControlled
-        );
-    }
-
-    #[fuchsia::test]
-    async fn process_power_elements_respects_configuration() {
-        let incoming: Incoming = namespace::Namespace::new().into();
-
-        // 1. NoElement with no handles -> NoElement
-        let (state, for_driver) =
-            Driver::process_power_elements(None, PowerConfiguration::NoElement, &incoming);
-        assert!(matches!(state, PowerElementState::NoElement));
-        assert!(for_driver.is_none());
-
-        // 2. DriverOwned with handles -> DriverOwned, runner and token remain in for_driver
-        let (control_client, _control_server) =
-            fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::ElementControlMarker>();
-        let (_runner_client, runner_server) =
-            fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let pe_args = fidl_fdf::PowerElementArgs {
-            control_client: Some(control_client),
-            runner_server: Some(runner_server),
-            token: Some(zx::Event::create()),
-            ..Default::default()
-        };
-        let (state, for_driver) = Driver::process_power_elements(
-            Some(pe_args),
-            PowerConfiguration::DriverOwned,
-            &incoming,
-        );
-        assert!(matches!(state, PowerElementState::DriverOwned(Some(_))));
-        let pe_args = for_driver.as_ref().unwrap();
-        assert!(pe_args.control_client.is_none());
-        assert!(pe_args.runner_server.is_some());
-        assert!(pe_args.token.is_some());
-
-        // 3. RuntimeControlled with handles -> RuntimeControlled, only token remains in for_driver
-        let (control_client, _control_server) =
-            fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::ElementControlMarker>();
-        let (_runner_client, runner_server) =
-            fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let pe_args = fidl_fdf::PowerElementArgs {
-            control_client: Some(control_client),
-            runner_server: Some(runner_server),
-            token: Some(zx::Event::create()),
-            ..Default::default()
-        };
-        let (state, for_driver) = Driver::process_power_elements(
-            Some(pe_args),
-            PowerConfiguration::RuntimeControlled,
-            &incoming,
-        );
-        assert!(matches!(state, PowerElementState::RuntimeControlled(_)));
-        let pe_args = for_driver.as_ref().unwrap();
-        assert!(pe_args.control_client.is_none());
-        assert!(pe_args.runner_server.is_none());
-        assert!(pe_args.token.is_some());
-
-        // 4. NoElement even if handles are provided -> NoElement and None for driver
-        let (control_client, _control_server) =
-            fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::ElementControlMarker>();
-        let (_runner_client, runner_server) =
-            fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let pe_args = fidl_fdf::PowerElementArgs {
-            control_client: Some(control_client),
-            runner_server: Some(runner_server),
-            token: Some(zx::Event::create()),
-            ..Default::default()
-        };
-        let (state, for_driver) =
-            Driver::process_power_elements(Some(pe_args), PowerConfiguration::NoElement, &incoming);
-        assert!(matches!(state, PowerElementState::NoElement));
-        assert!(for_driver.is_none());
-    }
-
-    #[fuchsia::test]
-    async fn process_power_elements_missing_required_handle_returns_no_element() {
-        let incoming: Incoming = namespace::Namespace::new().into();
-        for config in [PowerConfiguration::DriverOwned, PowerConfiguration::RuntimeControlled] {
-            let (_runner_client_1, runner_server_1) =
-                fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-            let missing_control = fidl_fdf::PowerElementArgs {
-                control_client: None,
-                runner_server: Some(runner_server_1),
-                token: Some(zx::Event::create()),
-                ..Default::default()
-            };
-            let (control_client_2, _control_server_2) =
-                fidl::endpoints::create_endpoints::<ElementControlMarker>();
-            let missing_runner = fidl_fdf::PowerElementArgs {
-                control_client: Some(control_client_2),
-                runner_server: None,
-                token: Some(zx::Event::create()),
-                ..Default::default()
-            };
-            let (control_client_3, _control_server_3) =
-                fidl::endpoints::create_endpoints::<ElementControlMarker>();
-            let (_runner_client_3, runner_server_3) =
-                fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-            let missing_token = fidl_fdf::PowerElementArgs {
-                control_client: Some(control_client_3),
-                runner_server: Some(runner_server_3),
-                token: None,
-                ..Default::default()
-            };
-            for (case, pe_args) in [
-                ("missing control_client", missing_control),
-                ("missing runner_server", missing_runner),
-                ("missing token", missing_token),
-            ] {
-                let (state, for_driver) =
-                    Driver::process_power_elements(Some(pe_args), config, &incoming);
-                assert!(
-                    matches!(state, PowerElementState::NoElement),
-                    "config={config:?}, case={case}: expected NoElement, got {state:?}"
-                );
-                assert!(
-                    for_driver.is_none(),
-                    "config={config:?}, case={case}: expected None for_driver, got {for_driver:?}"
-                );
-            }
-        }
     }
 }
 

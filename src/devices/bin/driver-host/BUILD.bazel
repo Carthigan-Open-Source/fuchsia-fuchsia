@@ -19,6 +19,10 @@ package(default_applicable_licenses = ["//:license"])
 _BIN_COMMON_SRCS = [
     "src/conversion.rs",
     "src/driver.rs",
+    "src/driver/health.rs",
+    "src/driver/hooks.rs",
+    "src/driver/power.rs",
+    "src/driver/power/runtime_controlled.rs",
     "src/driver_host.rs",
     "src/loader.rs",
     "src/main.rs",
