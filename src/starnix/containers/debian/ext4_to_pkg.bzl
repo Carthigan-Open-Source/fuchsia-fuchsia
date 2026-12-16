@@ -38,7 +38,10 @@ load(
     "package_resources_providers",
 )
 
-visibility(["//src/starnix/containers/debian/..."])
+visibility([
+    "//src/starnix/build",
+    "//src/starnix/containers/debian/...",
+])
 
 def _ext4_to_pkg_impl(ctx):
     out_dir = ctx.actions.declare_directory(ctx.label.name)
