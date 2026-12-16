@@ -157,6 +157,7 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:once_cell",
     "//third_party/rust_crates/vendor:pin-project",
     "//third_party/rust_crates/vendor:rand",
+    "//third_party/rust_crates/vendor:ringbuf",
     "//third_party/rust_crates/vendor:scopeguard",
     "//third_party/rust_crates/vendor:smallvec",
     "//third_party/rust_crates/vendor:static_assertions",

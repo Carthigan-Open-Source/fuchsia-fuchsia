@@ -16,7 +16,7 @@ use fidl_fuchsia_net as fnet;
 use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_posix_socket as fposix_socket;
 use fuchsia_async as fasync;
-use futures::channel::{mpsc, oneshot};
+use futures::channel::oneshot;
 use log::{debug, error};
 use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersion, Ipv4, Ipv6};
 use net_types::{NonMappedAddr, SpecifiedAddr, ZonedAddr};
@@ -48,7 +48,8 @@ use crate::bindings::{BindingsCtx, Ctx};
 
 mod buffer;
 use buffer::{
-    CoreReceiveBuffer, CoreSendBuffer, ReceiveBufferReader, TxTaskReceiver, TxTaskSender,
+    CoreReceiveBuffer, CoreSendBuffer, ReceiveBufferCoreHandle, ReceiveBufferReader,
+    TxTaskReceiver, TxTaskSender,
 };
 
 /// Maximum values allowed on linux: https://github.com/torvalds/linux/blob/0326074ff4652329f2a1a9c8685104576bd8d131/include/net/tcp.h#L159-L161
@@ -61,20 +62,20 @@ type TcpSocketId<I> = tcp::TcpSocketId<I, WeakDeviceId<BindingsCtx>, BindingsCtx
 #[derive(Debug)]
 pub(crate) struct UnconnectedSocketData {
     zx_socket: Arc<zx::Socket>,
-    rx_task_sender: mpsc::UnboundedSender<ReceiveBufferReader>,
+    rx_core_handle: ReceiveBufferCoreHandle,
     tx_task_sender: TxTaskSender,
     data_notifier: Option<DataNotifier>,
 }
 
 impl IntoBuffers<CoreReceiveBuffer, CoreSendBuffer> for UnconnectedSocketData {
     fn into_buffers(self, buffer_sizes: BufferSizes) -> (CoreReceiveBuffer, CoreSendBuffer) {
-        let Self { zx_socket, rx_task_sender, tx_task_sender, data_notifier } = self;
+        let Self { zx_socket, rx_core_handle, tx_task_sender, data_notifier } = self;
         let BufferSizes { send, receive } = buffer_sizes;
         zx_socket
             .signal_peer(zx::Signals::NONE, ZXSIO_SIGNAL_CONNECTED)
             .expect("failed to signal connection established");
 
-        let receive_buffer = CoreReceiveBuffer::new(rx_task_sender, receive, data_notifier);
+        let receive_buffer = CoreReceiveBuffer::new(rx_core_handle, receive, data_notifier);
         let send_buffer = CoreSendBuffer::new(send, tx_task_sender);
         (receive_buffer, send_buffer)
     }
@@ -90,14 +91,14 @@ pub(crate) struct PeerZirconSocketAndTaskData {
 
 #[derive(Debug)]
 struct TaskSpawnData {
-    rx_task_receiver: mpsc::UnboundedReceiver<ReceiveBufferReader>,
+    rx_reader: ReceiveBufferReader,
     tx_task_receiver: TxTaskReceiver,
     socket: Arc<zx::Socket>,
 }
 
 impl ListenerNotifier for UnconnectedSocketData {
     fn accept_queue_changed(&mut self, change: AcceptQueueChange) {
-        let Self { zx_socket, rx_task_sender: _, tx_task_sender: _, data_notifier } = self;
+        let Self { zx_socket, rx_core_handle: _, tx_task_sender: _, data_notifier } = self;
         match change {
             AcceptQueueChange::ConnectionAdded { was_empty } => {
                 // Only signal the peer when the queue transitions from empty to
@@ -140,18 +141,18 @@ impl TcpBindingsTypes for BindingsCtx {
         let (local, peer) = zx::Socket::create_stream();
         let socket = Arc::new(local);
 
-        let (rx_task_sender, rx_task_receiver) = mpsc::unbounded();
+        let (rx_core_handle, rx_reader) = ReceiveBufferCoreHandle::new_pair();
         let (tx_task_sender, tx_task_receiver) = TxTaskSender::new();
         let (receive_buffer, send_buffer) = UnconnectedSocketData {
             zx_socket: Arc::clone(&socket),
-            rx_task_sender,
+            rx_core_handle,
             tx_task_sender,
             data_notifier: None,
         }
         .into_buffers(buffer_sizes);
         let returned_buffers = PeerZirconSocketAndTaskData {
             peer,
-            spawn_data: TaskSpawnData { socket, tx_task_receiver, rx_task_receiver },
+            spawn_data: TaskSpawnData { socket, tx_task_receiver, rx_reader },
         };
         (receive_buffer, send_buffer, returned_buffers)
     }
@@ -228,7 +229,7 @@ where
         let local = Arc::new(local);
         let SocketWorkerProperties {} = properties;
 
-        let (rx_task_sender, rx_task_receiver) = mpsc::unbounded();
+        let (rx_core_handle, rx_reader) = ReceiveBufferCoreHandle::new_pair();
         let (tx_task_sender, tx_task_receiver) = TxTaskSender::new();
 
         let data_notifier = wake_group
@@ -238,7 +239,7 @@ where
         let id = ctx.api().tcp::<I>().create(UnconnectedSocketData {
             zx_socket: Arc::clone(&local),
             tx_task_sender,
-            rx_task_sender,
+            rx_core_handle,
             data_notifier: data_notifier.clone(),
         });
 
@@ -251,7 +252,7 @@ where
         Self {
             id,
             peer,
-            task_data: Some(TaskSpawnData { socket: local, tx_task_receiver, rx_task_receiver }),
+            task_data: Some(TaskSpawnData { socket: local, tx_task_receiver, rx_reader }),
             task_control: None,
             data_notifier,
         }
@@ -455,7 +456,7 @@ fn spawn_tasks<I: IpExt>(
     id: TcpSocketId<I>,
     data: TaskSpawnData,
 ) -> TaskControl {
-    let TaskSpawnData { socket, rx_task_receiver, tx_task_receiver } = data;
+    let TaskSpawnData { socket, rx_reader, tx_task_receiver } = data;
 
     let (send_shutdown, send_shutdown_receiver) = oneshot::channel();
     let send_task = buffer::send_task(
@@ -467,8 +468,7 @@ fn spawn_tasks<I: IpExt>(
     let scope = fasync::Scope::new_with_name("tcp");
     let _: fasync::JoinHandle<()> = scope.spawn(send_task);
 
-    let receive_task =
-        buffer::receive_task(socket, buffer::ReceiveTaskArgs { ctx, id }, rx_task_receiver);
+    let receive_task = buffer::receive_task(socket, buffer::ReceiveTaskArgs { ctx, id }, rx_reader);
     let _: fasync::JoinHandle<()> = scope.spawn(receive_task);
     TaskControl { send_shutdown: Some(send_shutdown), scope }
 }
