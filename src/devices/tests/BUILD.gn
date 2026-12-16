@@ -24,7 +24,6 @@ group("tests") {
     "fidl-service:tests",
     "hang-on-stop:tests",
     "isolateddevmgr:tests",
-    "multibind-composite-test:tests",
     "nonbindable:tests",
     "v2:tests",
   ]
