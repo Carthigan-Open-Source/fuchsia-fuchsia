@@ -4,7 +4,7 @@
 
 //! Low-frequency epoch-based stack cleaning for long-running blocking waits.
 //!
-//! Blocking waits in Starnix (`InterruptibleEvent`, `PortEvent`) typically pass
+//! Blocking waits in Starnix (`InterruptibleEvent`, `PortEvent`, `ObjectWaiter`) typically pass
 //! `zx::MonotonicInstant::INFINITE` and wake up in microseconds or milliseconds. Passing a
 //! per-wait finite deadline (such as `now + 5s`) to Zircon syscalls would turn every short sleep
 //! into a timed wait, bypassing Zircon's infinite-deadline fast path and contending on the global
@@ -21,6 +21,7 @@
 //! enters a new wait.
 
 use crate::interruptible_event::InterruptibleEvent;
+use crate::object_waiter::ObjectWaiter;
 use crate::port_event::PortEvent;
 use crate::{LockDepMutex, StackCleanerRegistryLock};
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -102,6 +103,7 @@ const SWEEPER_FUTEX_PARKED: i32 = 1;
 enum WakeTarget {
     InterruptibleEvent(*const InterruptibleEvent),
     PortEvent(*const PortEvent),
+    ObjectWaiter(*const ObjectWaiter),
     #[cfg(test)]
     TestCallback {
         wake_fn: fn(*const ()),
@@ -109,8 +111,9 @@ enum WakeTarget {
     },
 }
 
-// SAFETY: `InterruptibleEvent` and `PortEvent` are `Sync`, and the target pointee is guaranteed to
-// remain live for the duration of `SWEEPER_BUSY` (and test callbacks follow the same contract).
+// SAFETY: `InterruptibleEvent`, `PortEvent`, and `ObjectWaiter` are `Sync`, and the target
+// pointee is guaranteed to remain live for the duration of `SWEEPER_BUSY` (and test callbacks
+// follow the same contract).
 unsafe impl Send for WakeTarget {}
 
 impl WakeTarget {
@@ -125,6 +128,8 @@ impl WakeTarget {
             WakeTarget::InterruptibleEvent(ptr) => unsafe { (*ptr).wake_for_stack_clean() },
             // SAFETY: Guaranteed live by the `SWEEPER_BUSY` protocol.
             WakeTarget::PortEvent(ptr) => unsafe { (*ptr).wake_for_stack_clean() },
+            // SAFETY: Guaranteed live by the `SWEEPER_BUSY` protocol.
+            WakeTarget::ObjectWaiter(ptr) => unsafe { (*ptr).wake_for_stack_clean() },
             #[cfg(test)]
             WakeTarget::TestCallback { wake_fn, context } => wake_fn(context),
         }
@@ -444,6 +449,21 @@ impl StackCleaner {
         // SAFETY: `event` is borrowed for the entire duration of `with_wait`, which finishes or
         // drops the guard (waiting for `SWEEPER_BUSY` to clear) before returning or unwinding.
         unsafe { self.with_wait(WakeTarget::PortEvent(event as *const _), body).0 }
+    }
+
+    /// Runs `body` while the current thread is registered as blocked on `waiter`.
+    ///
+    /// Returns `(result, clean_requested)`, where `clean_requested` is `true` if a sweeper
+    /// requested a stack clean at any point during the wait (even if it raced with exit).
+    #[inline]
+    pub(crate) fn with_object_waiter<R>(
+        &self,
+        waiter: &ObjectWaiter,
+        body: impl FnOnce(&StackCleanGuard<'_>) -> R,
+    ) -> (R, bool) {
+        // SAFETY: `waiter` is borrowed for the entire duration of `with_wait`, which finishes or
+        // drops the guard (waiting for `SWEEPER_BUSY` to clear) before returning or unwinding.
+        unsafe { self.with_wait(WakeTarget::ObjectWaiter(waiter as *const _), body) }
     }
 
     /// Registers `target` on the current thread's slot for the duration of `body`, guaranteeing
@@ -809,7 +829,7 @@ pub(crate) use test::TestStackCleaner;
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{InterruptibleEvent, NotifyKind, PortEvent, PortWaitResult};
+    use crate::{InterruptibleEvent, NotifyKind, ObjectWaiter, PortEvent, PortWaitResult};
     use std::collections::HashMap;
     use std::sync::Weak;
     use std::sync::atomic::AtomicUsize;
@@ -1424,6 +1444,17 @@ mod test {
             PortWaitResult::TimedOut
         );
 
+        // Non-blocking `ObjectWaiter` polls do not register.
+        let waiter = ObjectWaiter::new();
+        assert_eq!(
+            waiter.begin_wait().wait_many_with_cleaner(
+                [object.wait_item(zx::Signals::USER_0)],
+                zx::MonotonicInstant::ZERO,
+                cleaner.cleaner(),
+            ),
+            Err(crate::ObjectWaitError::DeadlineExpired)
+        );
+
         assert_eq!(cleaner.registered_thread_count(), 0);
         assert!(cleaner.is_parked());
         assert_eq!(cleaner.sweep_count(), 0);
@@ -1637,6 +1668,35 @@ mod test {
                             ),
                             PortWaitResult::Notification { kind: NotifyKind::Regular }
                         );
+                    });
+                }
+            });
+
+            // `ObjectWaiter` rapid create/wait/signal-or-interrupt/drop under concurrent sweeps.
+            let cleaner_ref = &cleaner;
+            scope.spawn(move || {
+                for i in 0..300 {
+                    let waiter = ObjectWaiter::new();
+                    let object = zx::Event::create();
+                    let guard = waiter.begin_wait();
+                    std::thread::scope(|inner| {
+                        let waiter_ref = &waiter;
+                        let object_ref = &object;
+                        let expected = if i % 2 == 0 {
+                            inner.spawn(move || {
+                                object_ref.signal(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+                            });
+                            Ok([zx::Signals::USER_0])
+                        } else {
+                            inner.spawn(move || waiter_ref.interrupt());
+                            Err(crate::ObjectWaitError::Interrupted)
+                        };
+                        let result = guard.wait_many_with_cleaner(
+                            [object.wait_item(zx::Signals::USER_0)],
+                            zx::MonotonicInstant::INFINITE,
+                            cleaner_ref.cleaner(),
+                        );
+                        assert_eq!(result, expected);
                     });
                 }
             });

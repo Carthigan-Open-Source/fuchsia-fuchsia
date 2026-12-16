@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::stack_cleaner::StackCleaner;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -35,21 +36,22 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// waiter but before they actually start blocking, while the interruptions of previous waits,
 /// which arrive before `begin_wait`, are ignored.
 ///
-/// The event of the waiter is only signaled when a wait is actually interrupted, and only cleared
-/// after such a wait, so that a wait that is not interrupted costs no more syscall than
-/// `zx_object_wait_many` itself.
+/// The event of the waiter is only signaled and cleared when a wait is interrupted or woken for
+/// epoch-based stack cleaning on a long wait, so a short wait that is not interrupted costs no
+/// more syscalls than `zx_object_wait_many` itself.
 ///
-/// As with `InterruptibleEvent` and `PortEvent`, a wait that remains blocked for
-/// `STACK_CLEAN_DELAY` wakes up once to decommit the unused pages of the stack of the thread with
+/// As with `InterruptibleEvent` and `PortEvent`, a wait that remains blocked across a stack-cleaner
+/// epoch wakes up once to decommit the unused pages of the stack of the thread with
 /// `starnix_stack::clean_stack`, and then blocks again until the deadline.
 #[derive(Debug)]
 pub struct ObjectWaiter {
     /// The event that `interrupt` signals with `INTERRUPTED_SIGNAL`, and that `wait_many` waits for
     /// along with the objects of the caller.
     ///
-    /// The signal is only asserted while `state` is `INTERRUPTING` or `INTERRUPTED`, so that an
-    /// interruption that arrives before `wait_many` blocks still ends the wait. The end of an
-    /// interrupted wait deasserts it.
+    /// `INTERRUPTED_SIGNAL` is only asserted while `state` is `INTERRUPTING` or `INTERRUPTED`, so
+    /// that an interruption that arrives before `wait_many` blocks still ends the wait. The end of
+    /// an interrupted wait deasserts it. `CLEAN_STACK_SIGNAL` is asserted independently by the
+    /// stack-cleaner sweeper and cleared by `wait_many`.
     event: zx::Event,
 
     /// The state of the waiter: `IDLE`, `WAITING`, `INTERRUPTING` or `INTERRUPTED`.
@@ -79,6 +81,10 @@ const INTERRUPTED: u8 = 3;
 
 /// The signal that `interrupt` asserts on the event of the waiter.
 const INTERRUPTED_SIGNAL: zx::Signals = zx::Signals::EVENT_SIGNALED;
+
+/// The signal that the stack-cleaner sweeper asserts on the event of the waiter. Disjoint from
+/// [`INTERRUPTED_SIGNAL`] so stack cleaning does not affect interruption state.
+const CLEAN_STACK_SIGNAL: zx::Signals = zx::Signals::USER_0;
 
 /// The number of wait items, including the event of the waiter, that `wait_many` keeps on the
 /// stack. Waits for more objects allocate.
@@ -152,6 +158,13 @@ impl ObjectWaiter {
         }
     }
 
+    /// Wakes a thread blocked in [`ObjectWaitGuard::wait_many`] so it can call
+    /// `starnix_stack::clean_stack()` without altering interruption state.
+    pub(crate) fn wake_for_stack_clean(&self) {
+        // The event is owned by this object, so signaling it cannot fail.
+        let _ = self.event.signal(zx::Signals::NONE, CLEAN_STACK_SIGNAL);
+    }
+
     /// Ends the current wait, and returns to the `IDLE` state.
     ///
     /// Returns whether the wait was interrupted, that is, whether `interrupt` moved the state out
@@ -202,14 +215,14 @@ impl<'a> ObjectWaitGuard<'a> {
         items: [zx::WaitItem<'_>; N],
         deadline: zx::MonotonicInstant,
     ) -> Result<[zx::Signals; N], ObjectWaitError> {
-        self.wait_many_with_clean_delay(items, deadline, crate::STACK_CLEAN_DELAY)
+        self.wait_many_with_cleaner(items, deadline, StackCleaner::global())
     }
 
-    fn wait_many_with_clean_delay<const N: usize>(
+    pub(crate) fn wait_many_with_cleaner<const N: usize>(
         self,
         items: [zx::WaitItem<'_>; N],
         deadline: zx::MonotonicInstant,
-        clean_delay: zx::MonotonicDuration,
+        cleaner: &StackCleaner,
     ) -> Result<[zx::Signals; N], ObjectWaitError> {
         const { assert!(N < zx::sys::ZX_WAIT_MANY_MAX_ITEMS, "Too many items to wait for") };
 
@@ -220,19 +233,44 @@ impl<'a> ObjectWaitGuard<'a> {
         let mut all_items: SmallVec<[zx::WaitItem<'_>; WAIT_ITEMS_COMMON_SIZE]> =
             SmallVec::with_capacity(N + 1);
         all_items.extend(items);
-        all_items.push(waiter.event.wait_item(INTERRUPTED_SIGNAL));
+        all_items.push(waiter.event.wait_item(INTERRUPTED_SIGNAL | CLEAN_STACK_SIGNAL));
 
-        // Clean the stack once if the wait remains blocked for `clean_delay`.
-        let mut clean_deadline = crate::initial_clean_deadline(deadline, clean_delay);
-        let result = loop {
-            match zx::object_wait_many(&mut all_items, clean_deadline) {
-                Err(zx::Status::TIMED_OUT) if clean_deadline < deadline => {
-                    starnix_stack::clean_stack();
-                    clean_deadline = deadline;
+        // `with_object_waiter` ends stack-clean tracking before returning, so no sweeper is still
+        // touching `waiter.event` when `self.end()` transitions the waiter back to `IDLE`.
+        // Non-blocking polls never register with the cleaner, so `CLEAN_STACK_SIGNAL` is unset.
+        let (result, clean_requested) = if deadline > zx::MonotonicInstant::ZERO {
+            cleaner.with_object_waiter(waiter, |clean_guard| {
+                loop {
+                    let result = zx::object_wait_many(&mut all_items, deadline);
+                    if !matches!(result, Ok(false)) {
+                        break result;
+                    }
+                    let event_pending = all_items[N].pending();
+                    if !event_pending.contains(CLEAN_STACK_SIGNAL) {
+                        break Ok(false);
+                    }
+                    let any_item_signaled = all_items[..N]
+                        .iter()
+                        .any(|item| item.pending().intersects(item.waiting_for()));
+                    let completed = any_item_signaled || event_pending.contains(INTERRUPTED_SIGNAL);
+                    let should_clean =
+                        !completed && clean_guard.take_clean_requested(Ordering::Relaxed);
+                    let _ = waiter.event.signal(CLEAN_STACK_SIGNAL, zx::Signals::NONE);
+                    if completed {
+                        break Ok(false);
+                    }
+                    if should_clean {
+                        starnix_stack::clean_stack();
+                    }
                 }
-                result => break result,
-            }
+            })
+        } else {
+            (zx::object_wait_many(&mut all_items, deadline), false)
         };
+        if clean_requested {
+            // Ensure `CLEAN_STACK_SIGNAL` is cleared if a sweep raced with wait exit.
+            let _ = waiter.event.signal(CLEAN_STACK_SIGNAL, zx::Signals::NONE);
+        }
 
         // The state of the waiter, rather than the signals that `zx_object_wait_many` returned,
         // tells whether the wait was interrupted: `interrupt` may have moved the state out of
@@ -266,7 +304,9 @@ impl Drop for ObjectWaitGuard<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::stack_cleaner::TestStackCleaner;
     use std::sync::atomic::AtomicBool;
+    use test_case::test_case;
 
     fn signal(event: &zx::Event) {
         event.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("failed to signal event");
@@ -300,6 +340,11 @@ mod test {
     /// Returns whether the event of `waiter` is signaled.
     fn is_event_signaled(waiter: &ObjectWaiter) -> bool {
         waiter.event.wait_one(INTERRUPTED_SIGNAL, zx::MonotonicInstant::INFINITE_PAST).is_ok()
+    }
+
+    /// Returns whether the stack-clean signal on the event of `waiter` is asserted.
+    fn is_clean_signaled(waiter: &ObjectWaiter) -> bool {
+        waiter.event.wait_one(CLEAN_STACK_SIGNAL, zx::MonotonicInstant::INFINITE_PAST).is_ok()
     }
 
     #[test]
@@ -510,42 +555,149 @@ mod test {
         let _ = waiter.begin_wait();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_wait_clean_stack() {
         let waiter = ObjectWaiter::new();
         let event = zx::Event::create();
-        let wait = |guard: ObjectWaitGuard<'_>, deadline| {
-            guard.wait_many_with_clean_delay(
-                [event.wait_item(zx::Signals::USER_0)],
-                deadline,
-                zx::MonotonicDuration::from_millis(10),
-            )
-        };
 
-        // After cleaning the stack, the wait blocks again until the deadline expires...
-        let deadline = zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(30));
-        assert_eq!(wait(waiter.begin_wait(), deadline), Err(ObjectWaitError::DeadlineExpired));
-        assert!(zx::MonotonicInstant::get() >= deadline);
+        // After cleaning the stack, the wait blocks again until the real deadline expires...
+        TestStackCleaner::assert_clean_stack_then_timeout(
+            zx::ThreadBlockType::WaitMany,
+            |deadline, cleaner| {
+                assert_eq!(
+                    waiter.begin_wait().wait_many_with_cleaner(
+                        [event.wait_item(zx::Signals::USER_0)],
+                        deadline,
+                        cleaner,
+                    ),
+                    Err(ObjectWaitError::DeadlineExpired)
+                );
+                assert!(!is_event_signaled(&waiter));
+                assert!(!is_clean_signaled(&waiter));
+            },
+        );
+
+        let cleaner = TestStackCleaner::new_manual();
+        let waiter_thread = TestStackCleaner::current_thread_handle();
+
+        let assert_clean_then_wake =
+            |expected_cleans: usize,
+             expected_result: Result<[zx::Signals; 1], ObjectWaitError>,
+             wake: &(dyn Fn() + Sync)| {
+                let initial_wakes = cleaner.wake_count();
+                let guard = waiter.begin_wait();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        scopeguard::defer! {
+                            wake();
+                        }
+                        cleaner.wait_for_blocked_threads(1);
+                        TestStackCleaner::wait_for_thread_blocked(
+                            &waiter_thread,
+                            zx::ThreadBlockType::WaitMany,
+                        );
+                        assert!(cleaner.advance_epoch_and_sweep());
+                        assert_eq!(cleaner.wake_count(), initial_wakes);
+                        assert!(cleaner.advance_epoch_and_sweep());
+                        assert_eq!(cleaner.wake_count(), initial_wakes + 1);
+                        cleaner.wait_for_clean_count(expected_cleans);
+                        assert!(!cleaner.advance_epoch_and_sweep());
+                        assert_eq!(cleaner.wake_count(), initial_wakes + 1);
+                    });
+                    let result = guard.wait_many_with_cleaner(
+                        [event.wait_item(zx::Signals::USER_0)],
+                        zx::MonotonicInstant::INFINITE,
+                        cleaner.cleaner(),
+                    );
+                    assert_eq!(result, expected_result);
+                });
+                assert_eq!(cleaner.clean_count(), expected_cleans);
+                assert!(!is_event_signaled(&waiter));
+                assert!(!is_clean_signaled(&waiter));
+            };
 
         // ...the wait is interrupted...
-        let guard = waiter.begin_wait();
-        let other_waiter = Arc::clone(&waiter);
-        let thread = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            other_waiter.interrupt();
-        });
-        let result = wait(guard, zx::MonotonicInstant::INFINITE);
-        assert_eq!(result, Err(ObjectWaitError::Interrupted));
-        thread.join().expect("failed to join thread");
+        assert_clean_then_wake(1, Err(ObjectWaitError::Interrupted), &|| waiter.interrupt());
 
         // ...or an object is signaled.
-        let other_event = event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-        let thread = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            signal(&other_event);
+        assert_clean_then_wake(2, Ok([zx::Signals::USER_0]), &|| signal(&event));
+    }
+
+    #[fuchsia::test]
+    fn test_reused_waiter_clears_clean_signal_on_exit_race() {
+        const ITERATIONS: usize = 500;
+
+        let cleaner = TestStackCleaner::new_manual();
+        let waiter = ObjectWaiter::new();
+        let signaled_event = zx::Event::create();
+        signal(&signaled_event);
+        let unsignaled_event = zx::Event::create();
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let cleaner_ref = &cleaner;
+            let done_ref = &done;
+            scope.spawn(move || {
+                while !done_ref.load(Ordering::Acquire) {
+                    cleaner_ref.advance_epoch_and_sweep();
+                }
+            });
+            scopeguard::defer! {
+                done.store(true, Ordering::Release);
+            }
+
+            for iteration in 0..ITERATIONS {
+                if iteration % 16 == 0 {
+                    let result = waiter.begin_wait().wait_many_with_cleaner(
+                        [unsignaled_event.wait_item(zx::Signals::USER_0)],
+                        zx::MonotonicInstant::after(zx::MonotonicDuration::from_micros(200)),
+                        cleaner.cleaner(),
+                    );
+                    assert_eq!(result, Err(ObjectWaitError::DeadlineExpired));
+                } else {
+                    let result = waiter.begin_wait().wait_many_with_cleaner(
+                        [signaled_event.wait_item(zx::Signals::USER_0)],
+                        zx::MonotonicInstant::INFINITE,
+                        cleaner.cleaner(),
+                    );
+                    assert_eq!(result, Ok([zx::Signals::USER_0]));
+                }
+                assert!(!is_event_signaled(&waiter));
+                assert!(!is_clean_signaled(&waiter));
+            }
         });
-        let result = wait(waiter.begin_wait(), zx::MonotonicInstant::INFINITE);
-        assert_eq!(result, Ok([zx::Signals::USER_0]));
-        thread.join().expect("failed to join thread");
+    }
+
+    // `CLEAN_STACK_SIGNAL` observed alongside a signaled caller item, `INTERRUPTED_SIGNAL`, or
+    // both returns the expected result (prioritizing `Interrupted`), clears asserted signals, and
+    // skips stack cleaning.
+    #[test_case(true, false, Ok([zx::Signals::USER_0]); "signaled item")]
+    #[test_case(false, true, Err(ObjectWaitError::Interrupted); "interrupted")]
+    #[test_case(true, true, Err(ObjectWaitError::Interrupted); "signaled item and interrupted")]
+    fn test_clean_stack_signal_with_caller_item_or_interrupt(
+        signal_item: bool,
+        interrupt: bool,
+        expected: Result<[zx::Signals; 1], ObjectWaitError>,
+    ) {
+        let cleaner = TestStackCleaner::new_manual();
+        let waiter = ObjectWaiter::new();
+        let event = zx::Event::create();
+        let guard = waiter.begin_wait();
+        if signal_item {
+            signal(&event);
+        }
+        if interrupt {
+            waiter.interrupt();
+        }
+        waiter.wake_for_stack_clean();
+        let result = guard.wait_many_with_cleaner(
+            [event.wait_item(zx::Signals::USER_0)],
+            zx::MonotonicInstant::INFINITE,
+            cleaner.cleaner(),
+        );
+        assert_eq!(result, expected);
+        assert!(!is_event_signaled(&waiter));
+        assert!(!is_clean_signaled(&waiter));
+        assert_eq!(cleaner.clean_count(), 0);
     }
 }
