@@ -275,6 +275,7 @@ impl PendingEagerCommit {
         lbc_weak: Weak<RefCell<LogicalBufferCollection>>,
         commit_res: Result<VmoCommitOutcome, oneshot::Canceled>,
     ) {
+        fuchsia_trace::duration!(c"gfx", c"PendingEagerCommit::Finish");
         let Some(owner) = lbc_weak.upgrade() else {
             if let Ok(outcome) = commit_res {
                 self.delete_vmos(outcome.vmos);
@@ -1809,6 +1810,7 @@ impl LogicalBufferCollection {
     // -------------------------------------------------------------------------
 
     pub fn maybe_allocate(owner: &Rc<RefCell<Self>>) {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::MaybeAllocate");
         let _keep_alive = Rc::clone(owner);
         loop {
             // It is possible for `maybe_allocate` to run just after `on_strong_node_count_zero`
@@ -3469,6 +3471,7 @@ impl LogicalBufferCollection {
         };
 
         if need_clear && !already_cleared {
+            fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::VmoOpZero", "size_bytes" => info.size_bytes);
             if let Err(status) = parent_vmo.op_range(zx::VmoOp::ZERO, 0, info.size_bytes) {
                 self.log_error(&format!(
                     "parent_vmo.op_range(ZX_VMO_OP_ZERO) failed - status: {status}"
@@ -3482,6 +3485,7 @@ impl LogicalBufferCollection {
         // and `is_already_cleared_on_allocate() == true` while `need_flush: false`, and REE cache
         // ops on HW-protected physical pages fault or fail.
         if should_cache_clean_parent_vmo(need_clear, need_flush, already_cleared) {
+            fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::VmoOpCacheClean", "size_bytes" => info.size_bytes);
             #[cfg(test)]
             TEST_CREATE_LOGICAL_BUFFER_CACHE_CLEAN_COUNT.with(|c| c.set(c.get() + 1));
             // Flush out the zeroes written above, or zeroes already in the pages (but not yet

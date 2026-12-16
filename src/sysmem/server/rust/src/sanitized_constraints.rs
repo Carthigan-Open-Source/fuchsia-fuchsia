@@ -489,6 +489,7 @@ pub fn combine_constraints(
     ctx: &mut dyn ConstraintsContext,
     mut constraints_list: Vec<ConstraintsEntry>,
 ) -> Option<fsysmem2::BufferCollectionConstraints> {
+    fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::CombineConstraints");
     if constraints_list.is_empty() {
         ctx.log_info("No constraints provided by any participant");
         return None;

@@ -107,6 +107,7 @@ impl MemoryAllocator for ExternalMemoryAllocator {
         buffer_collection_id: u64,
         buffer_index: u32,
     ) -> Result<zx::Vmo, zx::Status> {
+        fuchsia_trace::duration!(c"gfx", c"ExternalMemoryAllocator::Allocate", "size_bytes" => raw_vmo_size);
         let page_size = u64::from(zx::system_get_page_size());
         debug_assert_eq!(raw_vmo_size % page_size, 0, "raw_vmo_size: {raw_vmo_size:#x}");
         debug_assert_eq!(
