@@ -6,9 +6,21 @@ load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode"
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -174,4 +186,84 @@ fx_unittest_package(
     name = "pci-unit-test",
     max_log_severity = "ERROR",
     unit_tests = [":pci-unit"],
+)
+
+rustc_test(
+    name = "pci-driver",
+    srcs = ["driver/driver_tests.rs"],
+    crate_name = "pci_driver_test",
+    crate_root = "driver/driver_tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    # Packaged device test using Zircon and Fuchsia-only driver test realm deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-runtime",
+    ],
+)
+
+fx_packaged_binary(
+    name = "pci-driver-bin",
+    testonly = True,
+    binary = ":pci-driver",
+    binary_name = "pci_driver_test",
+)
+
+fx_component_manifest(
+    name = "pci-driver-test_manifest",
+    testonly = True,
+    component_name = "pci-driver-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/pci-driver-test.cml",
+)
+
+fx_test_component(
+    name = "pci-driver-test_component",
+    compiled_manifest = ":pci-driver-test_manifest",
+    test_type = "system",
+    deps = [":pci-driver-bin"],
+)
+
+fx_package(
+    name = "pci_driver_test",
+    package_name = "pci-driver-test",
+    testonly = True,
+    components = [
+        ":pci_fake",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/bus/drivers/platform",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":pci-driver-test_component"],
+)
+
+fx_test(
+    name = "pci-driver-test",
+    max_log_severity = "ERROR",
+    package = ":pci_driver_test",
 )

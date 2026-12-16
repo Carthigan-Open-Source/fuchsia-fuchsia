@@ -2,46 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/driver_test_realm/realm_builder/rust:rust migrate
-rustc_test("pci-driver") {
-  edition = "2024"
-  output_name = "pci_driver_test"
-  testonly = true
-  source_root = "driver/driver_tests.rs"
-  sources = [ "driver/driver_tests.rs" ]
-  deps = [
-    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
-    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
-    "//sdk/lib/driver_test_realm/realm_builder/rust",
-    "//sdk/rust/zx",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-component-test",
-    "//src/lib/fuchsia-runtime",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/driver_test_realm/realm_builder/rust:rust migrate
-fuchsia_unittest_package("pci_driver_test") {
-  package_name = "pci-driver-test"
-  manifest = "meta/pci-driver-test.cml"
-  test_type = "system"
-  deps = [
-    ":pci-driver",
-    ":pci_fake",
-    "//src/devices/bus/drivers/platform",
-  ]
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -214,6 +174,63 @@ fuchsia_unittest_package("pci-unit-test") {
   package_name = "pci-unit-test-gn"
   component_name = "pci-unit-test"
   deps = [ ":pci-unit" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+if (is_fuchsia) {
+  rustc_test("pci-driver") {
+    sources = [ "driver/driver_tests.rs" ]
+    output_name = "pci_driver_test"
+    source_root = "driver/driver_tests.rs"
+    edition = "2024"
+    deps = [
+      "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+      "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
+      "//sdk/lib/driver_test_realm/realm_builder/rust",
+      "//sdk/rust/zx",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-component-test",
+      "//src/lib/fuchsia-runtime",
+    ]
+  }
+}
+
+fuchsia_component_manifest("pci-driver-test_manifest") {
+  testonly = true
+  component_name = "pci-driver-test"
+  manifest = "meta/pci-driver-test.cml"
+}
+
+fuchsia_test_component("pci-driver-test_component") {
+  cm_label = ":pci-driver-test_manifest"
+  test_type = "system"
+  deps = [ ":pci-driver" ]
+}
+
+fuchsia_test_package("pci_driver_test") {
+  package_name = "pci-driver-test-gn"
+  test_components = [ ":pci-driver-test_component" ]
+  deps = [
+    ":pci_fake",
+    "//sdk/lib/driver_test_realm:driver_manager_test",
+    "//sdk/lib/driver_test_realm:driver_test_realm_component",
+    "//sdk/lib/driver_test_realm:dtr_support_component",
+    "//sdk/lib/driver_test_realm:fake_resolver",
+    "//sdk/lib/driver_test_realm:manifest_provider",
+    "//src/devices/bin/devfs:component-for-test",
+    "//src/devices/bin/driver-host:component",
+    "//src/devices/bin/driver-host:next_component",
+    "//src/devices/bin/driver-index:component",
+    "//src/devices/bin/driver_manager:driver_shared_libraries",
+    "//src/devices/bin/driver_manager/devfs:component",
+    "//src/devices/bus/drivers/platform",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+  ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
