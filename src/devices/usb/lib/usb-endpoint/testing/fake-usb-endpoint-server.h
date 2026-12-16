@@ -233,6 +233,11 @@ class FakeEndpoint : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint
     return requests_.size();
   }
 
+  virtual size_t registered_vmo_count() {
+    std::scoped_lock _(lock_);
+    return vmos_.size();
+  }
+
   // Duplicates and returns a previously registered VMO with vmo_id.
   zx::result<zx::vmo> GetVmo(fuchsia_hardware_usb_request::VmoId vmo_id) {
     std::lock_guard<std::mutex> _(lock_);

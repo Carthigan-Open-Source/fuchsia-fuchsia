@@ -38,6 +38,15 @@ class FakeUsbEndpoint : public fake_usb_endpoint::FakeEndpoint {
 
   void ExpectRegisterVmos(uint32_t count) { expected_register_vmos_ += count; }
   void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    std::function<void(FakeUsbEndpoint&, RegisterVmosRequest&, RegisterVmosCompleter::Sync&)> cb;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      cb = on_register_vmos_;
+    }
+    if (cb) {
+      cb(*this, request, completer);
+      return;
+    }
     ASSERT_TRUE(expected_register_vmos_ > 0);
     expected_register_vmos_ -= static_cast<uint32_t>(request.vmo_ids().size());
     fake_usb_endpoint::FakeEndpoint::RegisterVmos(request, completer);
@@ -46,27 +55,75 @@ class FakeUsbEndpoint : public fake_usb_endpoint::FakeEndpoint {
   void ExpectUnregisterVmos(uint32_t count) { expected_unregister_vmos_ += count; }
   void UnregisterVmos(UnregisterVmosRequest& request,
                       UnregisterVmosCompleter::Sync& completer) override {
+    std::function<void(FakeUsbEndpoint&, UnregisterVmosRequest&, UnregisterVmosCompleter::Sync&)>
+        cb;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      cb = on_unregister_vmos_;
+    }
+    if (cb) {
+      cb(*this, request, completer);
+      return;
+    }
     ASSERT_TRUE(expected_unregister_vmos_ > 0);
     expected_unregister_vmos_ -= static_cast<uint32_t>(request.vmo_ids().size());
     fake_usb_endpoint::FakeEndpoint::UnregisterVmos(request, completer);
   }
 
+  void DefaultRegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) {
+    fake_usb_endpoint::FakeEndpoint::RegisterVmos(request, completer);
+  }
+
+  void DefaultUnregisterVmos(UnregisterVmosRequest& request,
+                             UnregisterVmosCompleter::Sync& completer) {
+    fake_usb_endpoint::FakeEndpoint::UnregisterVmos(request, completer);
+  }
+
+  bool EraseVmo(uint64_t vmo_id) {
+    std::lock_guard<std::mutex> _(lock_);
+    return vmos_.erase(vmo_id) > 0;
+  }
+
   void QueueRequests(QueueRequestsRequest& request,
                      QueueRequestsCompleter::Sync& completer) override {
     fake_usb_endpoint::FakeEndpoint::QueueRequests(request, completer);
-    if (on_queue_requests_) {
-      on_queue_requests_(*this);
+    std::function<void(FakeUsbEndpoint&)> cb;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      cb = on_queue_requests_;
+    }
+    if (cb) {
+      cb(*this);
     }
   }
 
   void set_on_queue_requests(std::function<void(FakeUsbEndpoint&)> cb) {
-    on_queue_requests_ = std::move(cb);
+    std::lock_guard<std::mutex> _(lock_);
+    on_queue_requests_.swap(cb);
+  }
+
+  void set_on_register_vmos(
+      std::function<void(FakeUsbEndpoint&, RegisterVmosRequest&, RegisterVmosCompleter::Sync&)>
+          cb) {
+    std::lock_guard<std::mutex> _(lock_);
+    on_register_vmos_.swap(cb);
+  }
+
+  void set_on_unregister_vmos(
+      std::function<void(FakeUsbEndpoint&, UnregisterVmosRequest&, UnregisterVmosCompleter::Sync&)>
+          cb) {
+    std::lock_guard<std::mutex> _(lock_);
+    on_unregister_vmos_.swap(cb);
   }
 
  private:
   std::atomic_uint32_t expected_register_vmos_ = 0;
   std::atomic_uint32_t expected_unregister_vmos_ = 0;
-  std::function<void(FakeUsbEndpoint&)> on_queue_requests_ = nullptr;
+  std::function<void(FakeUsbEndpoint&)> on_queue_requests_ __TA_GUARDED(lock_) = nullptr;
+  std::function<void(FakeUsbEndpoint&, RegisterVmosRequest&, RegisterVmosCompleter::Sync&)>
+      on_register_vmos_ __TA_GUARDED(lock_) = nullptr;
+  std::function<void(FakeUsbEndpoint&, UnregisterVmosRequest&, UnregisterVmosCompleter::Sync&)>
+      on_unregister_vmos_ __TA_GUARDED(lock_) = nullptr;
 };
 
 class FakeUsbServer
@@ -1769,6 +1826,448 @@ TEST_F(UsbEndpointClientTest, ReentrantCloseDuringInitDrainCancelsInit) {
   ASSERT_OK(client_->QueueFreeRequest().status_value());
   third_ep.RequestComplete(ZX_OK, 0);
   completed.Wait();
+}
+
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsUnmapsUnregistersAndReadds) {
+  constexpr size_t kCount = 4;
+  constexpr size_t kVmoSize = 4096;
+  auto& ep = server_->fake_endpoint(kEpAddr);
+
+  ep.ExpectRegisterVmos(kCount);
+  ASSERT_EQ(client_->AddRequests(kCount, kVmoSize), kCount);
+  EXPECT_EQ(client_->GetTotalCount(), kCount);
+  EXPECT_EQ(ep.registered_vmo_count(), kCount);
+
+  std::optional<usb::FidlRequest> req = client_->GetRequest();
+  ASSERT_TRUE(req.has_value());
+  const uint64_t vmo_id = (*req)->data()->at(0).vmo_id().value();
+  zx::result<zx::vmo> vmo = ep.GetVmo(vmo_id);
+  ASSERT_OK(vmo.status_value());
+  EXPECT_EQ(NumMappings(*vmo), 1u);
+  client_->PutRequest(std::move(*req));
+
+  ep.ExpectUnregisterVmos(kCount);
+  EXPECT_OK(client_->DeleteFreeRequests());
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_EQ(client_->GetInFlightCount(), 0u);
+  EXPECT_TRUE(client_->RequestsFull());
+  EXPECT_TRUE(client_->RequestsEmpty());
+  EXPECT_EQ(ep.registered_vmo_count(), 0u);
+  EXPECT_EQ(NumMappings(*vmo), 0u);
+  EXPECT_STATUS(client_->GetMapped()(vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+
+  // Re-adding requests after DeleteFreeRequests() succeeds with fresh VMOs.
+  ep.ExpectRegisterVmos(kCount);
+  ASSERT_EQ(client_->AddRequests(kCount, kVmoSize), kCount);
+  EXPECT_EQ(client_->GetTotalCount(), kCount);
+  EXPECT_EQ(ep.registered_vmo_count(), kCount);
+
+  ep.ExpectUnregisterVmos(kCount);
+}
+
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsPreservesInFlightAndMappedVmoOwner) {
+  constexpr size_t kVmoSize = 4096;
+  std::optional<RegisteredRequest> pooled;
+  std::optional<RegisteredRequest> in_flight;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &pooled));
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &in_flight));
+
+  std::optional<usb::MappedVmo> held_mapping = ResolveMapping(*client_, pooled->vmo_id);
+  ASSERT_TRUE(held_mapping.has_value());
+  client_->PutRequest(std::move(pooled->req));
+
+  auto& ep = server_->fake_endpoint(kEpAddr);
+  ep.ExpectUnregisterVmos(1);
+  EXPECT_OK(client_->DeleteFreeRequests());
+
+  EXPECT_EQ(client_->GetTotalCount(), 1u);
+  EXPECT_EQ(client_->GetInFlightCount(), 1u);
+  EXPECT_EQ(ep.registered_vmo_count(), 1u);
+  // Pooled VMO was unregistered from the server, but stays mapped locally until |held_mapping|
+  // drops.
+  EXPECT_STATUS(client_->GetMapped()(pooled->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(NumMappings(pooled->vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectWritableThroughMapping(*held_mapping, pooled->vmo, {0x12, 0x34, 0x56, 0x78}));
+  held_mapping.reset();
+  EXPECT_EQ(NumMappings(pooled->vmo), 0u);
+
+  // In-flight VMO remains mapped and registered until returned and removed.
+  EXPECT_OK(client_->GetMapped()(in_flight->vmo_id).status_value());
+  EXPECT_EQ(NumMappings(in_flight->vmo), 1u);
+  client_->PutRequest(std::move(in_flight->req));
+  ep.ExpectUnregisterVmos(1);
+  EXPECT_OK(client_->DeleteFreeRequests());
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_EQ(ep.registered_vmo_count(), 0u);
+  EXPECT_EQ(NumMappings(in_flight->vmo), 0u);
+}
+
+TEST_F(UsbEndpointClientTest, AddAndDeleteFreeRequestsChunksExceedingVmoVectorMax) {
+  constexpr size_t kOverMax = fuchsia_hardware_usb_endpoint::kVmoVectorMax + 5;
+  auto& ep = server_->fake_endpoint(kEpAddr);
+
+  ep.ExpectRegisterVmos(kOverMax);
+  ASSERT_EQ(client_->AddRequests(kOverMax, 4096), kOverMax);
+  EXPECT_EQ(client_->GetTotalCount(), kOverMax);
+  EXPECT_EQ(ep.registered_vmo_count(), kOverMax);
+
+  ep.ExpectUnregisterVmos(kOverMax);
+  EXPECT_OK(client_->DeleteFreeRequests());
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_EQ(ep.registered_vmo_count(), 0u);
+}
+
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsAfterPeerClosed) {
+  auto& ep = server_->fake_endpoint(kEpAddr);
+  ep.ExpectRegisterVmos(2);
+  ASSERT_EQ(client_->AddRequests(2, 4096), 2u);
+
+  ShutdownServer();
+  zx_status_t status = client_->DeleteFreeRequests();
+  EXPECT_TRUE(status == ZX_ERR_PEER_CLOSED || status == ZX_ERR_CANCELED, "unexpected status: %s",
+              zx_status_get_string(status));
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+}
+
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsMultiBatchContinuesAfterFailedVmoId) {
+  constexpr size_t kMaxBatch = fuchsia_hardware_usb_endpoint::kVmoVectorMax;
+  constexpr size_t kOverMax = kMaxBatch + 5;
+  auto& ep = server_->fake_endpoint(kEpAddr);
+
+  ep.ExpectRegisterVmos(kOverMax);
+  ASSERT_EQ(client_->AddRequests(kOverMax, 4096), kOverMax);
+  EXPECT_EQ(ep.registered_vmo_count(), kOverMax);
+
+  std::atomic<size_t> batch_calls = 0;
+  std::vector<size_t> batch_sizes;
+  std::mutex batch_mutex;
+  ep.set_on_unregister_vmos([&](FakeUsbEndpoint& fake_ep,
+                                FakeUsbEndpoint::UnregisterVmosRequest& request,
+                                FakeUsbEndpoint::UnregisterVmosCompleter::Sync& completer) {
+    const size_t batch_idx = batch_calls.fetch_add(1);
+    {
+      std::scoped_lock lock(batch_mutex);
+      batch_sizes.push_back(request.vmo_ids().size());
+    }
+    fuchsia_hardware_usb_endpoint::EndpointUnregisterVmosResponse response;
+    // Fail the first VMO ID in each batch with a distinct status while erasing the remaining IDs.
+    for (size_t i = 0; i < request.vmo_ids().size(); ++i) {
+      const uint64_t vmo_id = request.vmo_ids()[i];
+      if (i == 0) {
+        response.failed_vmo_ids().push_back(vmo_id);
+        response.errors().push_back(batch_idx == 0 ? ZX_ERR_BAD_STATE : ZX_ERR_IO);
+      } else {
+        EXPECT_TRUE(fake_ep.EraseVmo(vmo_id));
+      }
+    }
+    completer.Reply(std::move(response));
+  });
+  auto clear_hook = fit::defer([&] {
+    ShutdownServer();
+    ep.set_on_unregister_vmos(nullptr);
+  });
+
+  EXPECT_STATUS(client_->DeleteFreeRequests(), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(batch_calls.load(), 2u);
+  {
+    std::scoped_lock lock(batch_mutex);
+    ASSERT_EQ(batch_sizes.size(), 2u);
+    EXPECT_EQ(batch_sizes[0], kMaxBatch);
+    EXPECT_EQ(batch_sizes[1], kOverMax - kMaxBatch);
+  }
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_TRUE(client_->RequestsEmpty());
+  EXPECT_EQ(ep.registered_vmo_count(), 2u);
+}
+
+TEST_F(UsbEndpointClientTest, ConcurrentCloseDuringAddRequestsLeavesNoStaleEntries) {
+  constexpr size_t kMaxBatch = fuchsia_hardware_usb_endpoint::kVmoVectorMax;
+  constexpr size_t kOverMax = kMaxBatch + 5;
+  auto& ep = server_->fake_endpoint(kEpAddr);
+
+  libsync::Completion in_register;
+  libsync::Completion allow_reply;
+  libsync::Completion client_loop_parked;
+  libsync::Completion unblock_client_loop;
+  std::atomic<size_t> register_calls = 0;
+  std::mutex ids_mutex;
+  std::vector<uint64_t> requested_ids;
+
+  ep.set_on_register_vmos([&](FakeUsbEndpoint& fake_ep,
+                              FakeUsbEndpoint::RegisterVmosRequest& request,
+                              FakeUsbEndpoint::RegisterVmosCompleter::Sync& completer) {
+    register_calls.fetch_add(1);
+    in_register.Signal();
+    allow_reply.Wait();
+    {
+      std::scoped_lock lock(ids_mutex);
+      for (const auto& info : request.vmo_ids()) {
+        if (info.id().has_value()) {
+          requested_ids.push_back(*info.id());
+        }
+      }
+    }
+    fake_ep.DefaultRegisterVmos(request, completer);
+  });
+
+  std::atomic<size_t> added_count = std::numeric_limits<size_t>::max();
+  std::thread add_thread([&] { added_count.store(client_->AddRequests(kOverMax, 4096)); });
+  auto cleanup = fit::defer([&] {
+    allow_reply.Signal();
+    unblock_client_loop.Signal();
+    if (add_thread.joinable()) {
+      add_thread.join();
+    }
+    ShutdownClient();
+    ShutdownServer();
+    ep.set_on_register_vmos(nullptr);
+  });
+
+  in_register.Wait();
+
+  // Park client_loop_ so AsyncTeardown()'s TeardownTask cannot run yet and client_.is_valid()
+  // remains true while Close() marks teardown_initiated_ and increments binding_generation_.
+  ASSERT_OK(async::PostTask(client_dispatcher(), [&] {
+    client_loop_parked.Signal();
+    unblock_client_loop.Wait();
+  }));
+  client_loop_parked.Wait();
+
+  ASSERT_OK(client_->Close());
+  EXPECT_TRUE(client_->client().is_valid());
+
+  allow_reply.Signal();
+  add_thread.join();
+
+  EXPECT_EQ(added_count.load(), 0u);
+  EXPECT_EQ(register_calls.load(), 1u);
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_TRUE(client_->RequestsEmpty());
+  {
+    std::scoped_lock lock(ids_mutex);
+    EXPECT_EQ(requested_ids.size(), kMaxBatch);
+    for (uint64_t vmo_id : requested_ids) {
+      zx::result<zx::vmo> vmo = ep.GetVmo(vmo_id);
+      ASSERT_OK(vmo.status_value());
+      EXPECT_STATUS(client_->GetMapped()(vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+      EXPECT_EQ(NumMappings(*vmo), 0u);
+    }
+  }
+
+  // Subsequent AddRequests() after Close() (even before TeardownTask completes) returns 0 without
+  // issuing another FIDL RegisterVmos call.
+  EXPECT_EQ(client_->AddRequests(1, 4096), 0u);
+  EXPECT_EQ(register_calls.load(), 1u);
+}
+
+TEST_F(UsbEndpointClientTest, ConcurrentInitRebindDuringAddRequestsLeavesNoStaleEntries) {
+  constexpr size_t kMaxBatch = fuchsia_hardware_usb_endpoint::kVmoVectorMax;
+  constexpr size_t kOverMax = kMaxBatch + 5;
+  auto& ep1 = server_->fake_endpoint(kEpAddr);
+
+  FakeUsbEndpoint ep2;
+  async::Loop second_server_loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(second_server_loop.StartThread("usb-endpoint-client-test-second-server"));
+  async::Loop second_client_loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(second_client_loop.StartThread("usb-endpoint-client-test-second-client"));
+
+  libsync::Completion in_register;
+  libsync::Completion allow_reply;
+  libsync::Completion client_loop_parked;
+  libsync::Completion unblock_client_loop;
+  std::atomic<size_t> register_calls = 0;
+  std::mutex ids_mutex;
+  std::vector<uint64_t> requested_ids;
+
+  ep1.set_on_register_vmos([&](FakeUsbEndpoint& fake_ep,
+                               FakeUsbEndpoint::RegisterVmosRequest& request,
+                               FakeUsbEndpoint::RegisterVmosCompleter::Sync& completer) {
+    register_calls.fetch_add(1);
+    in_register.Signal();
+    allow_reply.Wait();
+    {
+      std::scoped_lock lock(ids_mutex);
+      for (const auto& info : request.vmo_ids()) {
+        if (info.id().has_value()) {
+          requested_ids.push_back(*info.id());
+        }
+      }
+    }
+    fake_ep.DefaultRegisterVmos(request, completer);
+  });
+
+  std::atomic<size_t> added_count = std::numeric_limits<size_t>::max();
+  std::thread add_thread([&] { added_count.store(client_->AddRequests(kOverMax, 4096)); });
+  auto cleanup = fit::defer([&] {
+    allow_reply.Signal();
+    unblock_client_loop.Signal();
+    if (add_thread.joinable()) {
+      add_thread.join();
+    }
+    ShutdownClient();
+    ShutdownServer();
+    ep1.set_on_register_vmos(nullptr);
+    if (client_) {
+      (void)client_->Close();
+      client_.reset();
+    }
+    second_client_loop.Shutdown();
+    second_server_loop.Shutdown();
+  });
+
+  in_register.Wait();
+
+  // Park binding 1's dispatcher so binding 1 stays open while server 1 replies, exercising the
+  // generation check when publishing VMOs after Init() rebinds to binding 2.
+  ASSERT_OK(async::PostTask(client_dispatcher(), [&] {
+    client_loop_parked.Signal();
+    unblock_client_loop.Wait();
+  }));
+  client_loop_parked.Wait();
+
+  auto second_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ep2.Connect(second_server_loop.dispatcher(), std::move(second_endpoints.server));
+  ASSERT_OK(client_->Init(std::move(second_endpoints.client), second_client_loop.dispatcher()));
+
+  allow_reply.Signal();
+  add_thread.join();
+
+  EXPECT_EQ(added_count.load(), 0u);
+  EXPECT_EQ(register_calls.load(), 1u);
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_TRUE(client_->RequestsEmpty());
+  {
+    std::scoped_lock lock(ids_mutex);
+    EXPECT_EQ(requested_ids.size(), kMaxBatch);
+    for (uint64_t vmo_id : requested_ids) {
+      zx::result<zx::vmo> vmo = ep1.GetVmo(vmo_id);
+      ASSERT_OK(vmo.status_value());
+      EXPECT_STATUS(client_->GetMapped()(vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+      EXPECT_EQ(NumMappings(*vmo), 0u);
+    }
+  }
+
+  // Binding 2 operates cleanly with fresh VMOs.
+  ep2.ExpectRegisterVmos(2);
+  ASSERT_EQ(client_->AddRequests(2, 4096), 2u);
+  EXPECT_EQ(client_->GetTotalCount(), 2u);
+  EXPECT_EQ(ep2.registered_vmo_count(), 2u);
+
+  unblock_client_loop.Signal();
+  EXPECT_OK(client_->Close());
+}
+
+TEST_F(UsbEndpointClientTest, ConcurrentCloseAndInitRebindDuringDeleteFreeRequests) {
+  auto& ep1 = server_->fake_endpoint(kEpAddr);
+  std::optional<RegisteredRequest> reg1;
+  std::optional<RegisteredRequest> reg2;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(4096, &reg1));
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(4096, &reg2));
+  client_->PutRequest(std::move(reg1->req));
+  client_->PutRequest(std::move(reg2->req));
+
+  libsync::Completion in_unregister1;
+  libsync::Completion allow_reply1;
+  ep1.set_on_unregister_vmos([&](FakeUsbEndpoint& fake_ep,
+                                 FakeUsbEndpoint::UnregisterVmosRequest& request,
+                                 FakeUsbEndpoint::UnregisterVmosCompleter::Sync& completer) {
+    in_unregister1.Signal();
+    allow_reply1.Wait();
+    fake_ep.DefaultUnregisterVmos(request, completer);
+  });
+
+  std::atomic<zx_status_t> remove_status1 = ZX_ERR_INTERNAL;
+  std::thread remove_thread1([&] { remove_status1.store(client_->DeleteFreeRequests()); });
+  auto cleanup1 = fit::defer([&] {
+    allow_reply1.Signal();
+    if (remove_thread1.joinable()) {
+      remove_thread1.join();
+    }
+    ShutdownServer();
+    ep1.set_on_unregister_vmos(nullptr);
+  });
+
+  in_unregister1.Wait();
+  ASSERT_OK(client_->Close());
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_STATUS(client_->GetMapped()(reg1->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+  EXPECT_STATUS(client_->GetMapped()(reg2->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(NumMappings(reg1->vmo), 0u);
+  EXPECT_EQ(NumMappings(reg2->vmo), 0u);
+
+  allow_reply1.Signal();
+  remove_thread1.join();
+  EXPECT_TRUE(remove_status1.load() == ZX_OK || remove_status1.load() == ZX_ERR_CANCELED ||
+              remove_status1.load() == ZX_ERR_PEER_CLOSED);
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+
+  // Now verify concurrent Init() rebind during DeleteFreeRequests().
+  FakeUsbEndpoint ep2;
+  FakeUsbEndpoint ep3;
+  async::Loop second_server_loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(second_server_loop.StartThread("usb-endpoint-client-test-second-server"));
+  async::Loop third_server_loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(third_server_loop.StartThread("usb-endpoint-client-test-third-server"));
+  async::Loop second_client_loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(second_client_loop.StartThread("usb-endpoint-client-test-second-client"));
+
+  libsync::Completion in_unregister2;
+  libsync::Completion allow_reply2;
+  std::thread remove_thread2;
+  auto cleanup2 = fit::defer([&] {
+    allow_reply2.Signal();
+    if (remove_thread2.joinable()) {
+      remove_thread2.join();
+    }
+    if (client_) {
+      (void)client_->Close();
+      client_.reset();
+    }
+    second_client_loop.Shutdown();
+    third_server_loop.Shutdown();
+    second_server_loop.Shutdown();
+    ep2.set_on_unregister_vmos(nullptr);
+  });
+
+  auto ep2_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ep2.Connect(second_server_loop.dispatcher(), std::move(ep2_endpoints.server));
+  ASSERT_OK(client_->Init(std::move(ep2_endpoints.client), second_client_loop.dispatcher()));
+  ep2.ExpectRegisterVmos(2);
+  ASSERT_EQ(client_->AddRequests(2, 4096), 2u);
+  std::optional<usb::FidlRequest> ep2_req = client_->GetRequest();
+  ASSERT_TRUE(ep2_req.has_value());
+  const uint64_t ep2_vmo_id = (*ep2_req)->data()->at(0).vmo_id().value();
+  client_->PutRequest(std::move(*ep2_req));
+
+  ep2.set_on_unregister_vmos([&](FakeUsbEndpoint& fake_ep,
+                                 FakeUsbEndpoint::UnregisterVmosRequest& request,
+                                 FakeUsbEndpoint::UnregisterVmosCompleter::Sync& completer) {
+    in_unregister2.Signal();
+    allow_reply2.Wait();
+    fake_ep.DefaultUnregisterVmos(request, completer);
+  });
+
+  std::atomic<zx_status_t> remove_status2 = ZX_ERR_INTERNAL;
+  remove_thread2 = std::thread([&] { remove_status2.store(client_->DeleteFreeRequests()); });
+  in_unregister2.Wait();
+
+  auto ep3_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ep3.Connect(third_server_loop.dispatcher(), std::move(ep3_endpoints.server));
+  ASSERT_OK(client_->Init(std::move(ep3_endpoints.client), second_client_loop.dispatcher()));
+  ep3.ExpectRegisterVmos(3);
+  ASSERT_EQ(client_->AddRequests(3, 4096), 3u);
+
+  allow_reply2.Signal();
+  remove_thread2.join();
+  EXPECT_TRUE(remove_status2.load() == ZX_OK || remove_status2.load() == ZX_ERR_CANCELED ||
+              remove_status2.load() == ZX_ERR_PEER_CLOSED);
+
+  // Binding 3's pool and mappings remain intact and binding 2's VMO is absent.
+  EXPECT_EQ(client_->GetTotalCount(), 3u);
+  EXPECT_EQ(ep3.registered_vmo_count(), 3u);
+  EXPECT_STATUS(client_->GetMapped()(ep2_vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+  EXPECT_OK(client_->Close());
 }
 
 }  // namespace
