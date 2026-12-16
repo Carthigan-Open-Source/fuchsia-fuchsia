@@ -708,6 +708,10 @@ impl FileOps for SyncFile {
         }
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -717,7 +721,7 @@ impl FileOps for SyncFile {
         event_handler: EventHandler,
     ) -> Option<WaitCanceler> {
         if !events.contains(FdEvents::POLLIN) {
-            return None;
+            return Some(WaitCanceler::new_noop());
         }
 
         let count = Arc::<AtomicCounter<usize>>::new(0.into());
@@ -745,7 +749,8 @@ impl FileOps for SyncFile {
                 Ok(o) => o,
                 Err(e) => {
                     log_warn!("Error returned from wake_on_zircon_signals: {:?}", e);
-                    return None;
+                    canceler.cancel();
+                    return Some(WaitCanceler::new_noop());
                 }
             };
 
@@ -2390,6 +2395,57 @@ mod test {
             assert!(!remote_file.downcast_file::<RemoteCounter>().unwrap().has_cached_koid());
             assert!(
                 !remote_no_dup_file.downcast_file::<RemoteCounter>().unwrap().has_cached_koid()
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_supports_epoll_without_pollin() {
+        spawn_kernel_and_run(async |current_task| {
+            let sync_file =
+                SyncFile::new_file(current_task, [0u8; 32], SyncFence { sync_points: vec![] })
+                    .expect("create sync file");
+            assert!(sync_file.supports_epoll());
+            let waiter = Waiter::new();
+            sync_file
+                .wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None)
+                .expect("wait_async should return Some")
+                .cancel();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_wait_async_error_cancels_earlier_waits_and_returns_some() {
+        spawn_kernel_and_run(async |current_task| {
+            let valid_counter = zx::Counter::create();
+            let valid_sp = SyncPoint::new(
+                Timeline::Hwc,
+                valid_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            );
+            let no_wait_counter = zx::Counter::create()
+                .duplicate_handle(zx::Rights::TRANSFER | zx::Rights::DUPLICATE)
+                .expect("duplicate counter without ZX_RIGHT_WAIT");
+            let bad_sp = SyncPoint::new(Timeline::Magma, no_wait_counter);
+            let sync_file = SyncFile::new_file(
+                current_task,
+                [0u8; 32],
+                SyncFence { sync_points: vec![valid_sp, bad_sp] },
+            )
+            .expect("create sync file");
+
+            let waiter = Waiter::new();
+            sync_file
+                .wait_async(current_task, &waiter, FdEvents::POLLIN, EventHandler::None)
+                .expect("wait_async should return Some")
+                .cancel();
+
+            // Signaling the first counter must not wake the waiter since its wait was canceled.
+            signal_counter(&valid_counter, 1);
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
             );
         })
         .await;

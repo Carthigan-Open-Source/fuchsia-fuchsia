@@ -556,6 +556,10 @@ impl FileOps for EpollFileObject {
     fileops_impl_noop_sync!();
     fileops_impl_dataless!();
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -1001,6 +1005,10 @@ mod tests {
         fileops_impl_nonseekable!();
         fileops_impl_noop_sync!();
         fileops_impl_dataless!();
+
+        fn supports_epoll(&self) -> bool {
+            true
+        }
 
         fn wait_async(
             &self,
@@ -1725,6 +1733,10 @@ mod tests {
             fileops_impl_nonseekable!();
             fileops_impl_noop_sync!();
             fileops_impl_dataless!();
+
+            fn supports_epoll(&self) -> bool {
+                true
+            }
 
             fn wait_async(
                 &self,

@@ -120,6 +120,10 @@ impl FileOps for SignalFd {
         })
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

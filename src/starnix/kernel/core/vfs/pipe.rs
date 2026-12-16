@@ -576,6 +576,10 @@ impl FileOps for PipeFileObject {
         Ok(bytes_written)
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         file: &FileObject,

@@ -57,6 +57,10 @@ impl FileOps for NanohubSocketFile {
         self.socket_file.write(file, current_task, offset, data)
     }
 
+    fn supports_epoll(&self) -> bool {
+        self.socket_file.supports_epoll()
+    }
+
     fn wait_async(
         &self,
         file: &FileObject,

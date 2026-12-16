@@ -21,7 +21,9 @@ use starnix_core::vfs::{
     fileops_impl_delegate_read_write_and_seek, fileops_impl_noop_sync,
 };
 use starnix_logging::{log_error, track_stub};
-use starnix_sync::{LockDepMutex, MemoryPressureMonitor, MemoryPressureMonitorClientState};
+use starnix_sync::{
+    LockDepMutex, LockGuarded, MemoryPressureMonitor, MemoryPressureMonitorClientState,
+};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::vfs::FdEvents;
@@ -29,6 +31,7 @@ use starnix_uapi::{errno, error};
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Creates the /proc/pressure directory. https://docs.kernel.org/accounting/psi.html
 pub fn pressure_directory(kernel: &Kernel, fs: &FileSystemHandle) -> Option<FsNodeHandle> {
@@ -68,9 +71,23 @@ impl Default for PsiProvider {
     }
 }
 
+struct MemoryPressureMonitorState {
+    monitor: LockDepMutex<Option<Arc<PressureMonitorThread>>, MemoryPressureMonitor>,
+    has_monitor: LockGuarded<AtomicBool, Option<Arc<PressureMonitorThread>>>,
+}
+
+impl MemoryPressureMonitorState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            monitor: LockDepMutex::new(None),
+            has_monitor: LockGuarded::new(AtomicBool::new(false)),
+        })
+    }
+}
+
 struct MemoryPressureFileSource {
     psi_provider: Arc<PsiProvider>,
-    monitor: Arc<LockDepMutex<Option<Arc<PressureMonitorThread>>, MemoryPressureMonitor>>,
+    state: Arc<MemoryPressureMonitorState>,
 }
 
 impl DynamicFileSource for MemoryPressureFileSource {
@@ -153,7 +170,7 @@ impl DynamicFileSource for MemoryPressureFileSource {
             }
         };
 
-        let mut monitor = self.monitor.lock();
+        let mut monitor = self.state.monitor.lock();
         if monitor.is_some() {
             return error!(EBUSY);
         }
@@ -175,6 +192,7 @@ impl DynamicFileSource for MemoryPressureFileSource {
         };
 
         *monitor = Some(PressureMonitorThread::new(&current_task.kernel(), zircon_event, window));
+        self.state.has_monitor.write(&monitor).store(true, Ordering::Relaxed);
 
         Ok(data.len())
     }
@@ -182,19 +200,19 @@ impl DynamicFileSource for MemoryPressureFileSource {
 
 struct MemoryPressureFile {
     source: DynamicFile<MemoryPressureFileSource>,
-    monitor: Arc<LockDepMutex<Option<Arc<PressureMonitorThread>>, MemoryPressureMonitor>>,
+    state: Arc<MemoryPressureMonitorState>,
 }
 
 impl MemoryPressureFile {
     pub fn new_node(psi_provider: Arc<PsiProvider>) -> impl FsNodeOps {
         SimpleFileNode::new(move |_| {
-            let monitor = Arc::new(LockDepMutex::new(None));
+            let state = MemoryPressureMonitorState::new();
             Ok(Self {
                 source: DynamicFile::new(MemoryPressureFileSource {
                     psi_provider: psi_provider.clone(),
-                    monitor: monitor.clone(),
+                    state: state.clone(),
                 }),
-                monitor,
+                state,
             })
         })
     }
@@ -205,9 +223,18 @@ impl FileOps for MemoryPressureFile {
     fileops_impl_noop_sync!();
 
     fn close(self: Box<Self>, _file: &FileObjectState, _current_task: &CurrentTask) {
-        if let Some(monitor) = self.monitor.lock().take() {
-            monitor.stop();
+        let mut monitor = self.state.monitor.lock();
+        if let Some(monitor_thread) = monitor.take() {
+            self.state.has_monitor.write(&monitor).store(false, Ordering::Relaxed);
+            drop(monitor);
+            monitor_thread.stop();
         }
+    }
+
+    fn supports_epoll(&self) -> bool {
+        // Matches current `wait_async` behavior; on Linux `/proc/pressure/memory` is epollable
+        // even before a PSI trigger is written.
+        self.state.has_monitor.load(Ordering::Relaxed)
     }
 
     fn wait_async(
@@ -218,7 +245,7 @@ impl FileOps for MemoryPressureFile {
         _events: FdEvents,
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
-        let monitor = self.monitor.lock();
+        let monitor = self.state.monitor.lock();
         let Some(ref monitor) = *monitor else {
             return None;
         };
@@ -260,7 +287,7 @@ impl FileOps for MemoryPressureFile {
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
         let mut events = FdEvents::POLLIN | FdEvents::POLLOUT;
-        let monitor = self.monitor.lock();
+        let monitor = self.state.monitor.lock();
         if let Some(ref monitor) = *monitor {
             // Note: the following logic assumes that userspace will never poll from more than one
             // thread at the same time. We'll need to revisit it if it stops being the case.
@@ -475,6 +502,10 @@ impl FileOps for StubPressureFile {
     fileops_impl_delegate_read_write_and_seek!(self, self.0);
     fileops_impl_noop_sync!();
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         file: &FileObject,
@@ -490,5 +521,33 @@ impl FileOps for StubPressureFile {
             }
         }
         Some(waiter.fake_wait())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::fuchsia::test]
+    fn test_memory_pressure_file_supports_epoll_without_locking_monitor() {
+        let state = MemoryPressureMonitorState::new();
+        let file = MemoryPressureFile {
+            source: DynamicFile::new(MemoryPressureFileSource {
+                psi_provider: Arc::new(PsiProvider { proxy: None }),
+                state: state.clone(),
+            }),
+            state: state.clone(),
+        };
+
+        // Pre-setup: no monitor registered yet.
+        assert!(!file.supports_epoll());
+
+        // `supports_epoll()` must stay lock-free while `state.monitor` is held (e.g. during a
+        // blocking `watch_memory_stall` FIDL call in `write()`).
+        let monitor = state.monitor.lock();
+        state.has_monitor.write(&monitor).store(true, Ordering::Relaxed);
+        assert!(file.supports_epoll());
+        state.has_monitor.write(&monitor).store(false, Ordering::Relaxed);
+        assert!(!file.supports_epoll());
     }
 }

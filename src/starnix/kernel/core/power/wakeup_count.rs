@@ -73,6 +73,10 @@ impl FileOps for PowerWakeupCountFile {
         })
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -98,7 +102,7 @@ impl FileOps for PowerWakeupCountFile {
                     .expect("Failed to wait on zircon signals"),
             ));
         }
-        None
+        Some(WaitCanceler::new_noop())
     }
 
     fn query_events(
@@ -117,7 +121,7 @@ impl FileOps for PowerWakeupCountFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run_sync;
+    use crate::testing::{spawn_kernel_and_run, spawn_kernel_and_run_sync};
     use crate::vfs::Anon;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use starnix_uapi::errno;
@@ -214,6 +218,29 @@ mod tests {
             assert!(write_wakeup_count(&file, current_task, "1\n").is_ok());
 
             manager.unregister_external_wake_source_local(event.koid().unwrap());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_wakeup_count_supports_epoll_without_pollin() {
+        spawn_kernel_and_run(async |current_task| {
+            let manager = current_task.kernel().suspend_resume_manager.clone();
+            let blocking_event = manager.duplicate_lock_event();
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(PowerWakeupCountFile { suspend_resume_manager: manager, blocking_event }),
+                OpenFlags::RDWR,
+                "[wakeup_count]",
+            );
+            assert!(file.supports_epoll());
+            let waiter = Waiter::new();
+            let canceler =
+                file.wait_async(current_task, &waiter, FdEvents::POLLOUT, EventHandler::None);
+            assert!(canceler.is_some());
+            if let Some(canceler) = canceler {
+                canceler.cancel();
+            }
         })
         .await;
     }

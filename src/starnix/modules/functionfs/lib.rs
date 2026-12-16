@@ -1396,6 +1396,10 @@ impl FileOps for FunctionFsControlEndpoint {
         Ok(data.drain())
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         file: &FileObject,

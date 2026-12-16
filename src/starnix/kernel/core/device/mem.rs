@@ -336,6 +336,12 @@ impl FileOps for DevKmsg {
         Ok(0)
     }
 
+    fn supports_epoll(&self) -> bool {
+        // Matches current `wait_async` behavior; on Linux `O_WRONLY` `/dev/kmsg` is still
+        // epollable.
+        self.0.is_some()
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

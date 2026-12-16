@@ -165,6 +165,10 @@ impl FileOps for DevFuse {
         self.connection.write(current_task, data)
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

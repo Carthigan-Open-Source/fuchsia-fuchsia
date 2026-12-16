@@ -418,6 +418,10 @@ impl FileOps for DevPtmxFile {
         })
     }
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -551,6 +555,10 @@ impl FileOps for TtyFile {
         file.blocking_op(current_task, FdEvents::POLLOUT | FdEvents::POLLHUP, None, || {
             self.terminal.replica_write(data)
         })
+    }
+
+    fn supports_epoll(&self) -> bool {
+        true
     }
 
     fn wait_async(

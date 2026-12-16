@@ -1325,6 +1325,10 @@ impl FileOps for ProcMountsFile {
     fileops_impl_delegate_read_write_and_seek!(self, self.dynamic_file);
     fileops_impl_noop_sync!();
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

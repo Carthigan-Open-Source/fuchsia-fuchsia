@@ -3069,11 +3069,16 @@ pub fn sys_io_destroy(current_task: &CurrentTask, ctx_id: aio_context_t) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::KernelFeatures;
+    use crate::task::{KernelFeatures, WaitCanceler};
     use crate::testing::*;
+    use crate::vfs::{
+        CloseFreeSafe, FileObject, FileOps, ProxyFileOps, fileops_impl_dataless,
+        fileops_impl_nonseekable, fileops_impl_noop_sync,
+    };
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::auth::CAP_DAC_OVERRIDE;
     use starnix_uapi::{O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use zerocopy::IntoBytes;
 
     #[::fuchsia::test]
@@ -3907,6 +3912,93 @@ mod tests {
             assert_eq!(pollfds_out[1].revents, POLLIN as i16);
             assert_eq!(pollfds_out[2].revents, 0);
             assert_eq!(pollfds_out[3].revents, POLLIN as i16);
+        })
+        .await;
+    }
+
+    struct ProbeEpollFile {
+        supports_epoll: bool,
+        wait_async_calls: AtomicUsize,
+    }
+
+    impl ProbeEpollFile {
+        fn new_file(current_task: &CurrentTask, supports_epoll: bool) -> FileHandle {
+            crate::testing::anon_test_file(
+                current_task,
+                Box::new(Self { supports_epoll, wait_async_calls: AtomicUsize::new(0) }),
+                OpenFlags::RDWR,
+            )
+        }
+    }
+
+    impl FileOps for ProbeEpollFile {
+        fileops_impl_nonseekable!();
+        fileops_impl_dataless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_epoll(&self) -> bool {
+            self.supports_epoll
+        }
+
+        fn wait_async(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _waiter: &Waiter,
+            _events: FdEvents,
+            _handler: EventHandler,
+        ) -> Option<WaitCanceler> {
+            self.wait_async_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    impl CloseFreeSafe for ProbeEpollFile {}
+
+    #[::fuchsia::test]
+    async fn test_supports_epoll_default_and_override() {
+        spawn_kernel_and_run(async |current_task| {
+            struct DefaultFile;
+            impl FileOps for DefaultFile {
+                fileops_impl_nonseekable!();
+                fileops_impl_dataless!();
+                fileops_impl_noop_sync!();
+            }
+            let default_file = crate::testing::anon_test_file(
+                current_task,
+                Box::new(DefaultFile),
+                OpenFlags::RDWR,
+            );
+            assert!(!default_file.supports_epoll());
+
+            for expected in [true, false] {
+                let file = ProbeEpollFile::new_file(current_task, expected);
+                let probe = file.downcast_file::<ProbeEpollFile>().unwrap();
+                assert_eq!(file.supports_epoll(), expected);
+                assert_eq!(probe.wait_async_calls.load(Ordering::Relaxed), 0);
+
+                // `ProxyFileOps` forwards `supports_epoll` without probing `wait_async`.
+                let proxy = crate::testing::anon_test_file(
+                    current_task,
+                    Box::new(ProxyFileOps(file.clone())),
+                    OpenFlags::RDWR,
+                );
+                assert_eq!(proxy.supports_epoll(), expected);
+                assert_eq!(probe.wait_async_calls.load(Ordering::Relaxed), 0);
+
+                // `Deref` (`Arc<T: CloseFreeSafe>`) forwards `supports_epoll` without probing.
+                let arc_probe = Arc::new(ProbeEpollFile {
+                    supports_epoll: expected,
+                    wait_async_calls: AtomicUsize::new(0),
+                });
+                let arc_file = crate::testing::anon_test_file(
+                    current_task,
+                    Box::new(Arc::clone(&arc_probe)),
+                    OpenFlags::RDWR,
+                );
+                assert_eq!(arc_file.supports_epoll(), expected);
+                assert_eq!(arc_probe.wait_async_calls.load(Ordering::Relaxed), 0);
+            }
         })
         .await;
     }

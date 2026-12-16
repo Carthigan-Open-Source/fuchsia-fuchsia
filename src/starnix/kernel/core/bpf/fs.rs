@@ -187,6 +187,10 @@ impl FileOps for BpfHandle {
         default_mmap(file, current_task, addr, memory_offset, length, prot_flags, options)
     }
 
+    fn supports_epoll(&self) -> bool {
+        matches!(self, BpfHandle::Map(_))
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

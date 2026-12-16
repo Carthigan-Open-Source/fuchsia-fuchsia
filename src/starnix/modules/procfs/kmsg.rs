@@ -76,6 +76,10 @@ impl FileOps for KmsgFile {
     fileops_impl_seekless!();
     fileops_impl_noop_sync!();
 
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -84,11 +88,15 @@ impl FileOps for KmsgFile {
         events: FdEvents,
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
-        let syslog = current_task
+        let Ok(syslog) = current_task
             .kernel()
             .syslog
             .access(current_task, SyslogAccess::ProcKmsg(SyslogAction::SizeUnread))
-            .ok()?;
+        else {
+            // Return a no-op canceler instead of `None` so `epoll` surfaces `query_events`'s error
+            // (e.g. `EACCES`/`ENOENT`) instead of reporting `EPERM`.
+            return Some(WaitCanceler::new_noop());
+        };
         Some(syslog.wait(waiter, events, handler))
     }
 
@@ -140,10 +148,41 @@ impl FileOps for KmsgFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use starnix_core::task::{EventHandler, Waiter};
     use starnix_core::testing::{anon_test_file, spawn_kernel_and_run};
     use starnix_core::vfs::EpollFileObject;
     use starnix_core::vfs::buffers::VecOutputBuffer;
+    use starnix_uapi::error;
     use starnix_uapi::vfs::EpollEvent;
+
+    #[::fuchsia::test]
+    async fn test_proc_kmsg_supports_epoll_without_syslog() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = anon_test_file(&current_task, Box::new(KmsgFile), OpenFlags::RDONLY);
+            assert!(file.supports_epoll());
+
+            let waiter = Waiter::new();
+            let canceler =
+                file.wait_async(&current_task, &waiter, FdEvents::POLLIN, EventHandler::None);
+            assert!(canceler.is_some());
+            if let Some(canceler) = canceler {
+                canceler.cancel();
+            }
+
+            let epoll_handle = EpollFileObject::new_file(&current_task);
+            let epoll = epoll_handle.downcast_file::<EpollFileObject>().expect("EpollFileObject");
+            assert_eq!(
+                epoll.add(
+                    &current_task,
+                    &file,
+                    &epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN, 1),
+                ),
+                error!(ENOENT)
+            );
+        })
+        .await;
+    }
 
     #[::fuchsia::test]
     async fn test_proc_kmsg_closed_stream_does_not_report_pollhup() {

@@ -806,6 +806,16 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         error!(ENOTDIR)
     }
 
+    /// Returns whether this file supports monitoring with `epoll(7)`.
+    ///
+    /// Implementations returning `true` must ensure [`Self::wait_async`] always returns `Some(...)`
+    /// (using [`WaitCanceler::new_noop`] for unmonitored masks or states). Implementations that
+    /// override [`Self::wait_async`] only for internal `blocking_op` waits (such as
+    /// `/proc/sys/net` directories) should keep returning `false`. Defaults to `false`.
+    fn supports_epoll(&self) -> bool {
+        false
+    }
+
     /// Establish a one-shot, edge-triggered, asynchronous wait for the given FdEvents for the
     /// given file and task. Returns `None` if this file does not support blocking waits.
     ///
@@ -814,6 +824,7 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     /// query_events after calling this.
     ///
     /// If your file does not support blocking waits, leave this as the default implementation.
+    /// Implementations that support `epoll(7)` must also override [`Self::supports_epoll`].
     fn wait_async(
         &self,
         _file: &FileObject,
@@ -1132,6 +1143,10 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         sink: &mut dyn DirentSink,
     ) -> Result<(), Errno> {
         self.deref().readdir(file, current_task, sink)
+    }
+
+    fn supports_epoll(&self) -> bool {
+        self.deref().supports_epoll()
     }
 
     fn wait_async(
@@ -2255,6 +2270,9 @@ impl FileOps for ProxyFileOps {
     }
     fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
         self.0.ops().flush(&self.0, current_task);
+    }
+    fn supports_epoll(&self) -> bool {
+        self.0.ops().supports_epoll()
     }
     fn wait_async(
         &self,
@@ -3701,6 +3719,11 @@ impl FileObject {
         }
         *self.lease.lock() = lease;
         Ok(())
+    }
+
+    /// Returns whether this file supports monitoring with `epoll(7)`.
+    pub fn supports_epoll(&self) -> bool {
+        self.ops().supports_epoll()
     }
 
     /// Wait on the specified events and call the EventHandler when ready
