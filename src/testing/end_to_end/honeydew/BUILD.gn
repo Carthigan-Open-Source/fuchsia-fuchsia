@@ -170,7 +170,6 @@ group("functional_tests") {
       "honeydew/affordances/usb/tests/functional_tests:tests",
       "honeydew/affordances/virtual_audio/tests/functional_tests:tests",
       "honeydew/auxiliary_devices/power_switch/tests/functional_tests:tests",
-      "honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:tests",
       "honeydew/device_classes/tests/functional_tests:tests",
       "honeydew/fuchsia_device/tests/functional_tests:tests",
       "honeydew/transports/adb/tests/functional_tests:tests",
@@ -182,7 +181,10 @@ group("functional_tests") {
 }
 
 bazel_test_suite("bazel_functional_tests") {
-  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/..." ]
+  tests = [
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
