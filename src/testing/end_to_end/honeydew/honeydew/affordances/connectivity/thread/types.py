@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 import enum
+import ipaddress
 
 import fidl_fuchsia_lowpan_device as f_lowpan_device
 
 
 class ThreadRole(enum.StrEnum):
-    """OpenThread device role."""
+    """OpenThread device role (`state` CLI output).
+
+    See: https://openthread.io/reference/group/api-thread-general#otdevicerole
+    """
 
     DISABLED = "disabled"
     DETACHED = "detached"
@@ -42,3 +47,27 @@ class ThreadRole(enum.StrEnum):
         ):
             return ThreadRole.DISABLED
         return ThreadRole.DETACHED
+
+
+@enum.unique
+class BorderRoutingState(enum.StrEnum):
+    """OpenThread Border Routing Manager state (`br state` CLI output).
+
+    See: https://openthread.io/reference/group/api-border-routing#otborderroutingstate
+    """
+
+    UNINITIALIZED = "uninitialized"
+    DISABLED = "disabled"
+    STOPPED = "stopped"
+    RUNNING = "running"
+
+
+@dataclasses.dataclass(frozen=True)
+class BorderRoutingPrefixes:
+    """Local and favored IPv6 prefixes from OpenThread `br *prefix` commands.
+
+    See: https://openthread.io/reference/cli/commands#br_omrprefix
+    """
+
+    local: ipaddress.IPv6Network | None = None
+    favored: ipaddress.IPv6Network | None = None
