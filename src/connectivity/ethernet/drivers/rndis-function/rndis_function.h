@@ -133,6 +133,7 @@ class RndisFunction : public fdf::DriverBase2,
   std::optional<std::vector<uint8_t>> QueryOid(uint32_t oid, void *input, size_t length);
   zx_status_t SetOid(uint32_t oid, const uint8_t *input, size_t length);
 
+  void CancelEndpointsAsync();
   void ContinueStop();
   void CancelAllRequests();
   void Notify();
@@ -158,6 +159,7 @@ class RndisFunction : public fdf::DriverBase2,
   bool needs_endpoint_disable_ = false;
   bool rndis_ready_ = false;
   bool shutting_down_ = false;
+  size_t pending_cancels_ = 0;
   bool notification_endpoint_dead_ = false;
   bool bulk_in_endpoint_dead_ = false;
   bool bulk_out_endpoint_dead_ = false;

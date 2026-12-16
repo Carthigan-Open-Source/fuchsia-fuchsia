@@ -48,12 +48,30 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
     }
   }
 
+  void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    std::optional<size_t> limit;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      limit = register_vmo_limit_;
+    }
+    if (limit.has_value() && request.vmo_ids().size() > *limit) {
+      request.vmo_ids().resize(*limit);
+    }
+    fake_usb_endpoint::FakeEndpoint::RegisterVmos(request, completer);
+  }
+
   void set_on_queue_requests(fit::function<void(FakeEndpoint&)> callback) {
     on_queue_requests_ = std::move(callback);
   }
 
+  void set_register_vmo_limit(std::optional<size_t> limit) {
+    std::lock_guard<std::mutex> guard(lock_);
+    register_vmo_limit_ = limit;
+  }
+
  private:
   fit::function<void(FakeEndpoint&)> on_queue_requests_;
+  std::optional<size_t> register_vmo_limit_;
 };
 
 class FakeFunction
@@ -96,8 +114,13 @@ class FakeFunction
       fidl::internal::NaturalCompleter<ffunction::UsbFunction::ConfigureEndpoint>::Sync& completer)
       override {
     config_ep_calls_++;
-    if (config_endpoint_status_ != ZX_OK) {
-      completer.Reply(fit::error(config_endpoint_status_));
+    zx_status_t status = config_endpoint_status_;
+    if (auto it = config_endpoint_status_by_addr_.find(request.endpoint_address());
+        it != config_endpoint_status_by_addr_.end()) {
+      status = it->second;
+    }
+    if (status != ZX_OK) {
+      completer.Reply(fit::error(status));
     } else {
       completer.Reply(fit::ok());
     }
@@ -116,6 +139,13 @@ class FakeFunction
   }
 
   void set_config_endpoint_status(zx_status_t status) { config_endpoint_status_ = status; }
+  void set_config_endpoint_status_for(uint8_t ep_addr, zx_status_t status) {
+    if (status == ZX_OK) {
+      config_endpoint_status_by_addr_.erase(ep_addr);
+    } else {
+      config_endpoint_status_by_addr_[ep_addr] = status;
+    }
+  }
   void set_disable_endpoint_status(zx_status_t status) { disable_endpoint_status_ = status; }
 
   size_t ConfigEpCalls() const { return config_ep_calls_; }
@@ -131,6 +161,7 @@ class FakeFunction
   size_t config_ep_calls_ = 0;
   size_t disable_ep_calls_ = 0;
   zx_status_t config_endpoint_status_ = ZX_OK;
+  std::map<uint8_t, zx_status_t> config_endpoint_status_by_addr_;
   zx_status_t disable_endpoint_status_ = ZX_OK;
   async_dispatcher_t* dispatcher_;
 };
@@ -362,7 +393,16 @@ class RndisFunctionTest : public ::testing::Test {
       ASSERT_TRUE(env.fake_ifc_.HasPort());
       net_port_client_.Bind(env.fake_ifc_.TakePort());
       function_interface_client_.Bind(env.fake_function_.TakeInterface());
+      // No VMOs should be registered while unconfigured.
+      EXPECT_EQ(env.fake_function_.fake_endpoint(1).registered_vmo_count(), 0u);
+      EXPECT_EQ(env.fake_function_.fake_endpoint(2).registered_vmo_count(), 0u);
+      EXPECT_EQ(env.fake_function_.fake_endpoint(3).registered_vmo_count(), 0u);
     });
+
+    ASSERT_OK(function_interface_client_->SetConfigured({{
+        .configured = true,
+        .speed = fdescriptor::UsbSpeed::kHigh,
+    }}));
   }
 
   void TearDown() override { ASSERT_OK(driver_test_.StopDriver()); }
@@ -1639,6 +1679,398 @@ TEST_F(RndisFunctionTest, QueueTxOversizedBatchAndStop) {
       zx::duration::infinite()));
   driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
     EXPECT_FALSE(env.fake_ifc_.PopCompleteTx().has_value());
+  });
+}
+
+TEST_F(RndisFunctionTest, VmosRegisteredOnlyWhileConfigured) {
+  fdf::Arena arena(kArenaTag);
+  uint8_t notif_addr = 0;
+  uint8_t bulk_in_addr = 0;
+  uint8_t bulk_out_addr = 0;
+  driver_test_.RunInDriverContext([&](RndisFunction& driver) {
+    notif_addr = driver.NotificationAddress();
+    bulk_in_addr = driver.BulkInAddress();
+    bulk_out_addr = driver.BulkOutAddress();
+  });
+
+  // Configured by SetUp().
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(),
+              RndisFunction::kRequestPoolSize);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(),
+              RndisFunction::kRequestPoolSize);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(),
+              RndisFunction::kRequestPoolSize);
+  });
+
+  // Start network device and put both bulk RX and bulk TX transfers in flight.
+  StartNetworkDevice();
+  constexpr uint8_t kVmoId = 1;
+  constexpr size_t kTxLen = 16;
+  std::array<uint8_t, kTxLen> tx_payload;
+  for (size_t i = 0; i < tx_payload.size(); ++i) {
+    tx_payload[i] = static_cast<uint8_t>(0x30 + i);
+  }
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(4096, 0, &vmo));
+  ASSERT_OK(vmo.write(tx_payload.data(), 0, tx_payload.size()));
+  zx::vmo dup;
+  ASSERT_OK(vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
+  fdf::WireUnownedResult vmo_result =
+      net_impl_client_.buffer(arena)->PrepareVmo(kVmoId, std::move(dup));
+  ASSERT_TRUE(vmo_result.ok()) << vmo_result.error().FormatDescription();
+  ASSERT_OK(vmo_result.value().s);
+
+  libsync::Completion rx_queued;
+  libsync::Completion tx_queued;
+  RunInFunctionContext([&](FakeFunction& function) {
+    function.fake_endpoint(bulk_out_addr).set_on_queue_requests([&](FakeEndpoint& ep) {
+      if (ep.pending_request_count() == RndisFunction::kRequestPoolSize) {
+        rx_queued.Signal();
+      }
+    });
+    function.fake_endpoint(bulk_in_addr).set_on_queue_requests([&](FakeEndpoint& ep) {
+      if (ep.pending_request_count() == 1) {
+        tx_queued.Signal();
+      }
+    });
+  });
+
+  SetPacketFilter();
+  rx_queued.Wait();
+
+  constexpr uint32_t kInitialTxId = 10;
+  {
+    fnetdev::wire::BufferRegion region = {.vmo = kVmoId, .offset = 0, .length = kTxLen};
+    fnetdev::wire::TxBuffer tx_buffer{
+        .id = kInitialTxId,
+        .data = fidl::VectorView<fnetdev::wire::BufferRegion>::FromExternal(&region, 1),
+    };
+    ASSERT_OK(net_impl_client_.buffer(arena)
+                  ->QueueTx(fidl::VectorView<fnetdev::wire::TxBuffer>::FromExternal(&tx_buffer, 1))
+                  .status());
+  }
+  tx_queued.Wait();
+
+  libsync::Completion tx_completed;
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    env.fake_function_.fake_endpoint(bulk_out_addr).set_on_queue_requests(nullptr);
+    env.fake_function_.fake_endpoint(bulk_in_addr).set_on_queue_requests(nullptr);
+    env.fake_ifc_.set_on_complete_tx([&]() { tx_completed.Signal(); });
+  });
+
+  // Deconfigure while TX and RX are in flight: drains transfers, cancels TX, and unpins all VMOs.
+  ASSERT_OK(function_interface_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }}));
+  tx_completed.Wait();
+  tx_completed.Reset();
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    std::optional complete = env.fake_ifc_.PopCompleteTx();
+    ASSERT_TRUE(complete.has_value());
+    EXPECT_EQ(complete->id, kInitialTxId);
+    EXPECT_STATUS(complete->status, ZX_ERR_CANCELED);
+    EXPECT_FALSE(env.fake_ifc_.PopCompleteTx().has_value());
+    EXPECT_EQ(env.fake_function_.fake_endpoint(notif_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_function_.fake_endpoint(bulk_in_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_function_.fake_endpoint(bulk_out_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_function_.fake_endpoint(bulk_in_addr).pending_request_count(), 0u);
+    EXPECT_EQ(env.fake_function_.fake_endpoint(bulk_out_addr).pending_request_count(), 0u);
+  });
+
+  // Re-configuring allocates fresh VMOs on all three endpoints and restores TX/RX flow.
+  ASSERT_OK(function_interface_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }}));
+  rx_queued.Reset();
+  tx_queued.Reset();
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(),
+              RndisFunction::kRequestPoolSize);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(),
+              RndisFunction::kRequestPoolSize);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(),
+              RndisFunction::kRequestPoolSize);
+    function.fake_endpoint(bulk_out_addr).set_on_queue_requests([&](FakeEndpoint& ep) {
+      if (ep.pending_request_count() == RndisFunction::kRequestPoolSize) {
+        rx_queued.Signal();
+      }
+    });
+    function.fake_endpoint(bulk_in_addr).set_on_queue_requests([&](FakeEndpoint& ep) {
+      if (ep.pending_request_count() == 1) {
+        tx_queued.Signal();
+      }
+    });
+  });
+
+  SetPacketFilter();
+  rx_queued.Wait();
+
+  // Verify post-reconnect TX packet flow.
+  constexpr uint32_t kReconnectTxId = 20;
+  {
+    fnetdev::wire::BufferRegion region = {.vmo = kVmoId, .offset = 0, .length = kTxLen};
+    fnetdev::wire::TxBuffer tx_buffer{
+        .id = kReconnectTxId,
+        .data = fidl::VectorView<fnetdev::wire::BufferRegion>::FromExternal(&region, 1),
+    };
+    ASSERT_OK(net_impl_client_.buffer(arena)
+                  ->QueueTx(fidl::VectorView<fnetdev::wire::TxBuffer>::FromExternal(&tx_buffer, 1))
+                  .status());
+  }
+  tx_queued.Wait();
+  RunInFunctionContext([&](FakeFunction& function) {
+    function.fake_endpoint(bulk_in_addr).set_on_queue_requests(nullptr);
+    function.fake_endpoint(bulk_out_addr).set_on_queue_requests(nullptr);
+    zx::result<std::vector<uint8_t>> req_data =
+        function.fake_endpoint(bulk_in_addr).ReadPendingRequestData();
+    ASSERT_OK(req_data);
+    ASSERT_EQ(req_data->size(), sizeof(rndis_packet_header) + kTxLen);
+    std::span<const uint8_t> payload_span(req_data->data() + sizeof(rndis_packet_header), kTxLen);
+    EXPECT_THAT(payload_span, ::testing::ElementsAreArray(tx_payload));
+    function.fake_endpoint(bulk_in_addr)
+        .RequestComplete(ZX_OK, sizeof(rndis_packet_header) + kTxLen);
+  });
+  tx_completed.Wait();
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    env.fake_ifc_.set_on_complete_tx(nullptr);
+    std::optional complete = env.fake_ifc_.PopCompleteTx();
+    ASSERT_TRUE(complete.has_value());
+    EXPECT_EQ(complete->id, kReconnectTxId);
+    EXPECT_OK(complete->status);
+  });
+
+  // Verify post-reconnect RX packet flow.
+  constexpr size_t kRxLen = 16;
+  struct RxPayload {
+    rndis_packet_header header;
+    uint8_t data[kRxLen];
+  };
+  RxPayload rx_payload = {};
+  rx_payload.header.msg_type = RNDIS_PACKET_MSG;
+  rx_payload.header.msg_length = sizeof(rx_payload);
+  rx_payload.header.data_offset =
+      sizeof(rndis_packet_header) - offsetof(rndis_packet_header, data_offset);
+  rx_payload.header.data_length = kRxLen;
+  for (size_t i = 0; i < kRxLen; ++i) {
+    rx_payload.data[i] = static_cast<uint8_t>(0x80 + i);
+  }
+
+  libsync::Completion rx_completed;
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    auto* bytes = reinterpret_cast<uint8_t*>(&rx_payload);
+    env.fake_ifc_.set_on_complete_rx([&]() { rx_completed.Signal(); });
+    env.fake_function_.fake_endpoint(bulk_out_addr)
+        .RequestComplete(ZX_OK, std::vector<uint8_t>(bytes, bytes + sizeof(rx_payload)));
+  });
+
+  constexpr uint32_t kRxBufferId = 21;
+  fnetdev::wire::RxSpaceBuffer rx_space = {
+      .id = kRxBufferId,
+      .region = {.vmo = kVmoId, .offset = 64, .length = 256},
+  };
+  ASSERT_OK(
+      net_impl_client_.buffer(arena)
+          ->QueueRxSpace(fidl::VectorView<fnetdev::wire::RxSpaceBuffer>::FromExternal(&rx_space, 1))
+          .status());
+  rx_completed.Wait();
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    env.fake_ifc_.set_on_complete_rx(nullptr);
+    std::optional rx = env.fake_ifc_.PopCompleteRx();
+    ASSERT_TRUE(rx.has_value());
+    ASSERT_EQ(rx->data().size(), 1u);
+    EXPECT_EQ(rx->data()[0].id(), kRxBufferId);
+    EXPECT_EQ(rx->data()[0].length(), kRxLen);
+  });
+  std::array<uint8_t, kRxLen> rx_read = {};
+  ASSERT_OK(vmo.read(rx_read.data(), 64, kRxLen));
+  EXPECT_THAT(rx_read, ::testing::ElementsAreArray(rx_payload.data));
+}
+
+TEST_F(RndisFunctionTest, ConfigureEndpointsRollbackAndPartialAllocation) {
+  uint8_t notif_addr = 0;
+  uint8_t bulk_in_addr = 0;
+  uint8_t bulk_out_addr = 0;
+  driver_test_.RunInDriverContext([&](RndisFunction& driver) {
+    notif_addr = driver.NotificationAddress();
+    bulk_in_addr = driver.BulkInAddress();
+    bulk_out_addr = driver.BulkOutAddress();
+  });
+
+  ASSERT_OK(function_interface_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }}));
+
+  // 1. ConfigureEndpoint failure on the 3rd endpoint disables the 2 already configured endpoints.
+  size_t disable_before = 0;
+  RunInFunctionContext([&](FakeFunction& function) {
+    disable_before = function.DisableEpCalls();
+    function.set_config_endpoint_status_for(bulk_out_addr, ZX_ERR_IO);
+  });
+  fidl::Result cfg = function_interface_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_error());
+  ASSERT_TRUE(cfg.error_value().is_domain_error());
+  EXPECT_STATUS(cfg.error_value().domain_error(), ZX_ERR_IO);
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.DisableEpCalls(), disable_before + 2);
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(), 0u);
+    function.set_config_endpoint_status_for(bulk_out_addr, ZX_OK);
+  });
+
+  // 2. RegisterVmos returning 0 on bulk_out rolls back endpoints and partial VMOs on other eps.
+  RunInFunctionContext([&](FakeFunction& function) {
+    disable_before = function.DisableEpCalls();
+    function.fake_endpoint(notif_addr).set_register_vmo_limit(4);
+    function.fake_endpoint(bulk_in_addr).set_register_vmo_limit(4);
+    function.fake_endpoint(bulk_out_addr).set_register_vmo_limit(0);
+  });
+  cfg = function_interface_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_error());
+  ASSERT_TRUE(cfg.error_value().is_domain_error());
+  EXPECT_STATUS(cfg.error_value().domain_error(), ZX_ERR_NO_RESOURCES);
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.DisableEpCalls(), disable_before + 3);
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(), 0u);
+    // 3. Partial allocation (> 0 on all endpoints) succeeds under memory pressure.
+    function.fake_endpoint(bulk_out_addr).set_register_vmo_limit(4);
+  });
+
+  ASSERT_OK(function_interface_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }}));
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(), 4u);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(), 4u);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(), 4u);
+    function.fake_endpoint(notif_addr).set_register_vmo_limit(std::nullopt);
+    function.fake_endpoint(bulk_in_addr).set_register_vmo_limit(std::nullopt);
+    function.fake_endpoint(bulk_out_addr).set_register_vmo_limit(std::nullopt);
+  });
+}
+
+TEST_F(RndisFunctionTest, HaltBlocksSetOidAndAvoidsDoubleDisable) {
+  StartNetworkDevice();
+  uint8_t notif_addr = 0;
+  uint8_t bulk_in_addr = 0;
+  uint8_t bulk_out_addr = 0;
+  driver_test_.RunInDriverContext([&](RndisFunction& driver) {
+    notif_addr = driver.NotificationAddress();
+    bulk_in_addr = driver.BulkInAddress();
+    bulk_out_addr = driver.BulkOutAddress();
+  });
+
+  libsync::Completion port_status_changed;
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    env.fake_ifc_.set_on_port_status_changed([&]() { port_status_changed.Signal(); });
+  });
+
+  SetPacketFilter();
+  port_status_changed.Wait();
+  port_status_changed.Reset();
+
+  rndis_header halt_msg{
+      .msg_type = RNDIS_HALT_MSG,
+      .msg_length = sizeof(rndis_header),
+      .request_id = 42,
+  };
+  WriteCommand(&halt_msg, sizeof(halt_msg));
+  port_status_changed.Wait();
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    env.fake_ifc_.set_on_port_status_changed(nullptr);
+    EXPECT_EQ(env.fake_function_.DisableEpCalls(), 3u);
+    ASSERT_TRUE(env.fake_ifc_.last_online().has_value());
+    EXPECT_FALSE(env.fake_ifc_.last_online().value());
+  });
+
+  // SetOid after Halt must fail without marking the port online or queueing bulk RX requests.
+  struct SetPacketFilterPayload {
+    rndis_set header;
+    uint32_t filter;
+  } __PACKED;
+  SetPacketFilterPayload set = {};
+  set.header.msg_type = RNDIS_SET_MSG;
+  set.header.msg_length = sizeof(set);
+  set.header.request_id = 43;
+  set.header.oid = OID_GEN_CURRENT_PACKET_FILTER;
+  set.header.info_buffer_length = sizeof(set.filter);
+  set.header.info_buffer_offset = sizeof(rndis_set) - offsetof(rndis_set, request_id);
+  WriteCommand(&set, sizeof(set));
+
+  rndis_set_complete response{};
+  ReadResponse(&response, sizeof(response));
+  EXPECT_EQ(response.msg_type, static_cast<uint32_t>(RNDIS_SET_CMPLT));
+  EXPECT_EQ(response.request_id, 43u);
+  EXPECT_EQ(response.status, static_cast<uint32_t>(RNDIS_STATUS_FAILURE));
+
+  driver_test_.RunInEnvironmentTypeContext([&](RndisFunctionTestEnvironment& env) {
+    EXPECT_FALSE(env.fake_ifc_.last_online().value());
+    EXPECT_EQ(env.fake_function_.fake_endpoint(bulk_out_addr).pending_request_count(), 0u);
+  });
+
+  // SetConfigured(false) after Halt unpins VMOs without calling DisableEndpoints() a second time.
+  ASSERT_OK(function_interface_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }}));
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.DisableEpCalls(), 3u);
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(), 0u);
+  });
+}
+
+TEST_F(RndisFunctionTest, UnconfigureCompletesWhenEndpointClosesWithInFlightRequests) {
+  StartNetworkDevice();
+  uint8_t notif_addr = 0;
+  uint8_t bulk_in_addr = 0;
+  uint8_t bulk_out_addr = 0;
+  driver_test_.RunInDriverContext([&](RndisFunction& driver) {
+    notif_addr = driver.NotificationAddress();
+    bulk_in_addr = driver.BulkInAddress();
+    bulk_out_addr = driver.BulkOutAddress();
+  });
+
+  libsync::Completion rx_queued;
+  RunInFunctionContext([&](FakeFunction& function) {
+    function.fake_endpoint(bulk_out_addr).set_on_queue_requests([&](FakeEndpoint& ep) {
+      if (ep.pending_request_count() == RndisFunction::kRequestPoolSize) {
+        rx_queued.Signal();
+      }
+    });
+  });
+  SetPacketFilter();
+  rx_queued.Wait();
+
+  // Close the bulk OUT endpoint abruptly while requests are in flight.
+  RunInFunctionContext([&](FakeFunction& function) {
+    function.fake_endpoint(bulk_out_addr).set_on_queue_requests(nullptr);
+    function.fake_endpoint(bulk_out_addr).Disconnect();
+  });
+
+  // SetConfigured(false) must treat the unbound endpoint as drained and unpin remaining endpoints.
+  ASSERT_OK(function_interface_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }}));
+  RunInFunctionContext([&](FakeFunction& function) {
+    EXPECT_EQ(function.fake_endpoint(notif_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_in_addr).registered_vmo_count(), 0u);
+    EXPECT_EQ(function.fake_endpoint(bulk_out_addr).registered_vmo_count(), 0u);
   });
 }
 
