@@ -45,6 +45,7 @@ class DriverOutput : public AudioOutput {
  protected:
   // AudioOutput implementation
   zx_status_t Init() FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token()) override;
+  void Cleanup() FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token()) override;
   void OnWakeup() FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token()) override;
   std::optional<AudioOutput::FrameSpan> StartMixJob(zx::time ref_time)
       FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token()) override;
@@ -58,6 +59,16 @@ class DriverOutput : public AudioOutput {
   // AudioDevice implementation
   void ApplyGainLimits(fuchsia::media::AudioGainInfo* in_out_info,
                        fuchsia::media::AudioGainValidFlags set_flags) override;
+
+  // Exposed for DriverOutputTest; `FXL_NO_THREAD_SAFETY_ANALYSIS` allows checking pending state on
+  // the single-threaded test loop both before and after `AudioDevice::Cleanup()` clears
+  // `mix_domain_`.
+  bool audible_countdown_pending() const FXL_NO_THREAD_SAFETY_ANALYSIS {
+    return audible_countdown_.is_pending();
+  }
+  bool ultrasonic_countdown_pending() const FXL_NO_THREAD_SAFETY_ANALYSIS {
+    return ultrasonic_countdown_.is_pending();
+  }
 
  private:
   enum class State {
@@ -115,16 +126,20 @@ class DriverOutput : public AudioOutput {
   static std::atomic<uint32_t> final_mix_instance_num_;
   WavWriter<kEnableFinalMixWavWriter> wav_writer_;
 
+  void ArmCountdownToDisableAudible(zx::duration countdown)
+      FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token());
+  void ArmCountdownToDisableUltrasonic(zx::duration countdown)
+      FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token());
   void CountdownExpiredAudible();
   void CountdownExpiredUltrasonic();
   zx_status_t CancelCountdownAudible();
   zx_status_t CancelCountdownUltrasonic();
   uint64_t UpdateActiveChannels() FXL_EXCLUSIVE_LOCKS_REQUIRED(mix_domain().token());
 
-  async::TaskClosureMethod<DriverOutput, &DriverOutput::CountdownExpiredAudible> audible_countdown_{
-      this};
+  async::TaskClosureMethod<DriverOutput, &DriverOutput::CountdownExpiredAudible> audible_countdown_
+      FXL_GUARDED_BY(mix_domain().token()){this};
   async::TaskClosureMethod<DriverOutput, &DriverOutput::CountdownExpiredUltrasonic>
-      ultrasonic_countdown_{this};
+      ultrasonic_countdown_ FXL_GUARDED_BY(mix_domain().token()){this};
 
   // Set only once during OnDriverConfigComplete, subsequently readable from arbitrary context
   bool supports_audible_;
