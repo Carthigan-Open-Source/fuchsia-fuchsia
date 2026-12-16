@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Canonical VX visor ABI types and `tpidr_el0` fiber-local storage accessors."""
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "visor_abi",
+    srcs = [
+        "src/context.rs",
+        "src/fls.rs",
+        "src/ids.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "visor_abi",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = ["//src/vx:__subpackages__"],
+    deps = ["//sdk/vx/curry:curry_abi"],
+)
+
+alias(
+    name = "abi",
+    actual = ":visor_abi",
+    visibility = ["//src/vx:__subpackages__"],
+)
+
+host_rustc_test(
+    name = "visor_abi_test",
+    srcs = ["tests/host_unit_test.rs"],
+    crate_root = "tests/host_unit_test.rs",
+    edition = "2024",
+    deps = [":visor_abi"],
+)

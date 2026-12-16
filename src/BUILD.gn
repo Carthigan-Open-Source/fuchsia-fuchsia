@@ -56,6 +56,7 @@ group("tests_no_e2e") {
     "testing:tests",
     "ui:tests",
     "virtualization:tests",
+    "vx:tests",
     "zircon:tests",
   ]
 }

@@ -125,3 +125,23 @@ dependencies:
   main`) and runs it under `host_test()` with `test_args`, `data`, and `env`
   support, while still auditing any theorems in the test source or transitive
   dependencies.
+
+## VX Rust Build Macros
+
+* **`vx_rust_library` (`//build/vx:vx_rust_library.bzl`):** Wraps Fuchsia's
+  `rustc_library` with Rust 2024 edition defaults for `#![no_std]` VX SDK and
+  runtime crates.
+* **`vx_rust_binary` (`//build/vx:vx_rust_binary.bzl`):** Defines a VX
+  `#![no_std]` Rust binary. When `component_entry = True`, compiles `srcs` as a
+  library crate (allowing
+  crate-level `#![forbid(unsafe_code)]`), transitions the binary and its
+  transitive dependencies out of instrumented toolchain variants (since
+  `-nostdlib` binaries link without sanitizer/coverage runtimes), and links a
+  `PT_INTERP`-free static-PIE Fuchsia AArch64 executable (`-z stack-size=65536`,
+  `-z relro`, `-z now`) whose naked `_start` applies `DT_RELR`/`DT_REL`/`DT_RELA`
+  self-relocations (failing closed on `DT_JMPREL`/`DT_PLTRELSZ` and
+  non-`R_AARCH64_RELATIVE` entries), initializes `vx_vdso_trampolines`, seeds the runtime hash
+  seed from `zx_cprng_draw`, re-protects `PT_GNU_RELRO` read-only, maps a
+  guarded 16 KiB ShadowCallStack, and bootstraps
+  `//src/vx/visor/standalone:StandaloneRuntime` before entering
+  `<crate>::__vx_component_main()`.

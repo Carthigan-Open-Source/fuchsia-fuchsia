@@ -35,8 +35,10 @@ vx_rust_library(
     crate_name = "vx_zx",
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
+        "//build/vx:__subpackages__",
         "//examples/components/routing/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [

@@ -12,7 +12,11 @@ vx_rust_library(
     srcs = ["src/lib.rs"],
     crate_name = "vx_runtime",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = ["//sdk/vx:__subpackages__"],
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
     deps = [
         "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_processargs",

@@ -25,7 +25,10 @@ load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_cc//cc/common:debug_package_info.bzl", "DebugPackageInfo")
 load("@rules_rust//rust:rust_common.bzl", "BuildInfo", "rust_common")
 
-visibility(["//build/bazel/rules/rust/..."])
+visibility([
+    "//build/bazel/rules/rust/...",
+    "//build/vx/...",
+])
 
 _RUST_KNOWN_PROVIDERS = [
     CcInfo,

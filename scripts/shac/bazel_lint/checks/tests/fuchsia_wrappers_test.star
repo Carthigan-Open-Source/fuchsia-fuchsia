@@ -1021,6 +1021,10 @@ def test_policy_exempt_directories():
         ),
         "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/fuchsia_cc.bzl": _VIOLATION_CALL,
         "build/bazel_sdk/tests/foo/BUILD.bazel": _VIOLATION_CALL,
+        "build/vx/vx_rust_binary.bzl": (
+            'load("@rules_rust//rust:defs.bzl", "rust_binary")\n' +
+            "def vx_rust_binary(name):\n    rust_binary(name = name)\n"
+        ),
     })
     asserts.eq(res.findings, ())
 

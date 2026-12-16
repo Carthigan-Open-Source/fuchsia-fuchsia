@@ -12,7 +12,10 @@ vx_rust_library(
     srcs = ["src/lib.rs"],
     crate_name = "vx_processargs",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = ["//sdk/vx:__subpackages__"],
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
 )
 
 vx_rust_library(
@@ -21,7 +24,10 @@ vx_rust_library(
     crate_name = "vx_processargs_names",
     crate_root = "src/names.rs",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = ["//sdk/vx:__subpackages__"],
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
 )
 
 host_rustc_test(

@@ -309,6 +309,10 @@ class FuchsiaWrappersCheck(BazelCheck):
         # `_is_sdk_target_call()`.)
         "build/bazel_sdk/bazel_rules_fuchsia/**",
         "build/bazel_sdk/tests/**",
+        # Standalone `#![no_std]` / `-nostdlib` static-PIE Rust binary macro;
+        # cannot use `rustc_binary` because it unconditionally adds
+        # `fdio_for_rust_stdlib` (pulling in libc, Scudo, and `PT_INTERP`).
+        "build/vx/vx_rust_binary.bzl",
     )
     supports_allowlist = True
     supports_targets_allowlist = True

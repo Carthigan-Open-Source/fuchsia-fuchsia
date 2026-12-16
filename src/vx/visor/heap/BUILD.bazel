@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Multi-tenant `#![no_std]` segregated slab and guarded large-VMO allocator."""
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "visor_heap",
+    srcs = [
+        "src/abi_exports.rs",
+        "src/large.rs",
+        "src/lib.rs",
+        "src/slab.rs",
+        "src/tenant.rs",
+    ],
+    crate_name = "visor_heap",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = ["//src/vx:__subpackages__"],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_zx",
+        "//src/vx/visor/abi",
+        "//src/vx/visor/region",
+    ],
+)
+
+alias(
+    name = "heap",
+    actual = ":visor_heap",
+    visibility = ["//src/vx:__subpackages__"],
+)
+
+host_rustc_test(
+    name = "visor_heap_test",
+    srcs = ["tests/host_unit_test.rs"],
+    crate_root = "tests/host_unit_test.rs",
+    edition = "2024",
+    deps = [
+        ":visor_heap",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+        "//src/vx/visor/abi",
+        "//src/vx/visor/region",
+    ],
+)

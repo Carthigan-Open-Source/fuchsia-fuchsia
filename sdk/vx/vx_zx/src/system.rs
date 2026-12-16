@@ -10,7 +10,7 @@ use vx_sys::{
     ZX_SYSTEM_EVENT_MEMORY_PRESSURE_CRITICAL, ZX_SYSTEM_EVENT_MEMORY_PRESSURE_NORMAL,
     ZX_SYSTEM_EVENT_MEMORY_PRESSURE_WARNING, ZX_SYSTEM_EVENT_OUT_OF_MEMORY, ZX_TIME_INFINITE,
     ZxHandle, ZxInstantBoot, ZxInstantMono, zx_clock_get_boot, zx_clock_get_monotonic,
-    zx_system_event_type_t, zx_system_get_event, zx_system_get_page_size,
+    zx_cprng_draw, zx_system_event_type_t, zx_system_get_event, zx_system_get_page_size,
 };
 
 use crate::event::Event;
@@ -96,6 +96,14 @@ pub fn clock_get_monotonic() -> ZxInstantMono {
 pub fn clock_get_boot() -> ZxInstantBoot {
     // SAFETY: `zx_clock_get_boot` is a pure vDSO query taking no arguments.
     unsafe { zx_clock_get_boot() }
+}
+
+/// Fill `buf` with cryptographically secure random bytes from the kernel CPRNG
+/// (`zx_cprng_draw`).
+#[inline(always)]
+pub fn cprng_draw(buf: &mut [u8]) {
+    // SAFETY: `buf` is a valid, exclusively borrowed writable byte slice for `buf.len()` bytes.
+    unsafe { zx_cprng_draw(buf.as_mut_ptr(), buf.len()) };
 }
 
 /// Retrieve a kernel-signaled system memory-pressure event handle via `zx_system_get_event`.
