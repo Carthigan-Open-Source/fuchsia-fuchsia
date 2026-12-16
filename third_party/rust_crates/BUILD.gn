@@ -1540,11 +1540,11 @@ group("pin-project-1.2.0") {
 }
 
 group("pin-project-lite") {
-  public_deps = [ ":pin-project-lite-v0_2_17" ]
+  public_deps = [ ":pin-project-lite-v0_2_19" ]
 }
 
-group("pin-project-lite-0.2.17") {
-  public_deps = [ ":pin-project-lite-v0_2_17" ]
+group("pin-project-lite-0.2.19") {
+  public_deps = [ ":pin-project-lite-v0_2_19" ]
 }
 
 group("pin-weak") {
@@ -3216,7 +3216,7 @@ rustc_library("ahash-v0_8_15") {
     "--cfg=build_hasher_hash_one",
   ]
   if (current_cpu == "x64" || current_cpu == "arm64" || false || false ||
-      false || false) {
+      current_cpu == "riscv64" || false) {
     rustflags += [ "--cfg=folded_multiply" ]
   }
 
@@ -4004,7 +4004,7 @@ rustc_library("async-channel-v2_5_0") {
   deps += [ ":concurrent-queue-v2_5_0" ]
   deps += [ ":event-listener-strategy-v0_5_4" ]
   deps += [ ":futures-core-v0_3_34" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -4076,7 +4076,7 @@ rustc_library("async-lock-v3_5_0") {
   deps = []
   deps += [ ":event-listener-strategy-v0_5_4" ]
   deps += [ ":event-listener-v5_4_2" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -4111,7 +4111,7 @@ rustc_library("async-notify-v0_3_4") {
   deps = []
   deps += [ ":event-listener-v5_4_2" ]
   deps += [ ":futures-core-v0_3_34" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -4186,7 +4186,7 @@ rustc_library("async-stream-v0_3_6") {
   deps = []
   deps += [ ":async-stream-impl-v0_3_6($host_toolchain)" ]
   deps += [ ":futures-core-v0_3_34" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -9012,7 +9012,7 @@ rustc_library("event-listener-v5_4_2") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   if (!(current_cpu == "wasm32")) {
     deps += [ ":parking-v2_2_1" ]
   }
@@ -9052,7 +9052,7 @@ rustc_library("event-listener-strategy-v0_5_4") {
 
   deps = []
   deps += [ ":event-listener-v5_4_2" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -9978,7 +9978,7 @@ rustc_library("futures-lite-v2_6_1") {
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":futures-io-v0_3_34" ]
   deps += [ ":parking-v2_2_1" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -10175,7 +10175,7 @@ rustc_library("futures-util-v0_3_34") {
   deps += [ ":futures-macro-v0_3_34($host_toolchain)" ]
   deps += [ ":futures-sink-v0_3_34" ]
   deps += [ ":futures-task-v0_3_34" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   deps += [ ":slab-v0_4_12" ]
 
   rustenv = []
@@ -11460,7 +11460,7 @@ rustc_library("http-body-util-v0_1_5") {
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":http-v1_6_0" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
 
   rustenv = []
 
@@ -11639,7 +11639,7 @@ rustc_library("hyper-v1_13_0") {
   deps += [ ":httparse-v1_10_1" ]
   deps += [ ":httpdate-v1_0_3" ]
   deps += [ ":itoa-v1_0_19" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   deps += [ ":smallvec-v1_16_6" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":want-v0_3_2" ]
@@ -11736,7 +11736,7 @@ rustc_library("hyper-util-v0_1_21") {
   deps += [ ":http-v1_6_0" ]
   deps += [ ":httparse-v1_10_1" ]
   deps += [ ":hyper-v1_13_0" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   deps += [ ":socket2-v0_6_5" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tower-service-v0_3_3" ]
@@ -16148,19 +16148,19 @@ rustc_macro("pin-project-internal-v1_2_0") {
   applicable_licenses = [ ":pin-project-internal-v1_2_0.license" ]
 }
 
-license("pin-project-lite-v0_2_17.license") {
+license("pin-project-lite-v0_2_19.license") {
   public_package_name = "pin_project_lite"
   license_files = [
-    "//third_party/rust_crates/vendor/pin-project-lite-0.2.17/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pin-project-lite-0.2.17/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pin-project-lite-0.2.19/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pin-project-lite-0.2.19/LICENSE-MIT",
   ]
 }
 
-rustc_library("pin-project-lite-v0_2_17") {
+rustc_library("pin-project-lite-v0_2_19") {
   crate_name = "pin_project_lite"
   source_root =
-      "//third_party/rust_crates/vendor/pin-project-lite-0.2.17/src/lib.rs"
-  output_name = "pin_project_lite-3e9f93f6ec785552"
+      "//third_party/rust_crates/vendor/pin-project-lite-0.2.19/src/lib.rs"
+  output_name = "pin_project_lite-1af5d67d7e430e8b"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -16172,13 +16172,13 @@ rustc_library("pin-project-lite-v0_2_17") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=3e9f93f6ec785552",
-    "-Cextra-filename=-3e9f93f6ec785552",
+    "-Cmetadata=1af5d67d7e430e8b",
+    "-Cextra-filename=-1af5d67d7e430e8b",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pin-project-lite-v0_2_17.license" ]
+  applicable_licenses = [ ":pin-project-lite-v0_2_19.license" ]
 }
 
 license("pin-weak-v1_1_0.license") {
@@ -23175,7 +23175,7 @@ rustc_library("tokio-v1_54_1") {
 
   deps = []
   deps += [ ":mio-v1_2_5" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   if (true && current_os == "linux") {
     deps += [ ":libc-v0_2_191" ]
     deps += [ ":mio-v1_2_5" ]
@@ -23342,7 +23342,7 @@ rustc_library("tokio-stream-v0_1_19") {
 
   deps = []
   deps += [ ":futures-core-v0_3_34" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   deps += [ ":tokio-v1_54_1" ]
 
   rustenv = []
@@ -23604,7 +23604,7 @@ rustc_library("tracing-v0_1_44") {
   deps = []
   deps += [ ":tracing-core-v0_1_36" ]
   deps += [ ":log-v0_4_35" ]
-  deps += [ ":pin-project-lite-v0_2_17" ]
+  deps += [ ":pin-project-lite-v0_2_19" ]
   deps += [ ":tracing-attributes-v0_1_31($host_toolchain)" ]
 
   rustenv = []
