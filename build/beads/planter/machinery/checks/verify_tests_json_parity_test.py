@@ -3604,6 +3604,145 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             ]
             self.assertTrue(all(not c["has_sl"] for c in calls_err), calls_err)
 
+    def test_27_tests_json_parity_sh_jiri_skew_fails_closed_with_remediation(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "tests_json_parity.sh"
+        base_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp) / "ws"
+            ws.mkdir()
+            self._init_git_repo(ws)
+            (ws / ".gitignore").write_text(
+                "/third_party/\n/out/\n", encoding="utf-8"
+            )
+            (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
+            (ws / "out" / "default").mkdir(parents=True)
+            (ws / "out" / "default" / "args.gn").write_text(
+                'target_labels = [ "//bundles/buildbot/core" ]\n'
+                'host_labels = [ "//bundles/buildbot/host" ]\n',
+                encoding="utf-8",
+            )
+            (ws / "bundles" / "buildbot" / "core").mkdir(parents=True)
+            (ws / "bundles" / "buildbot" / "core" / "BUILD.gn").write_text(
+                'group("core") {}\n', encoding="utf-8"
+            )
+            (ws / "bundles" / "buildbot" / "host").mkdir(parents=True)
+            (ws / "bundles" / "buildbot" / "host" / "BUILD.gn").write_text(
+                'group("host") {}\n', encoding="utf-8"
+            )
+            (ws / "build" / "skew").mkdir(parents=True)
+            (ws / "build" / "skew" / "BUILD.gn").write_text(
+                'import("//third_party/skew/src/foo.gn")\n', encoding="utf-8"
+            )
+            (ws / "src" / "pkg").mkdir(parents=True)
+            (ws / "src" / "pkg" / "BUILD.gn").write_text(
+                'source_set("pkg") {}\n', encoding="utf-8"
+            )
+
+            sub = ws / "third_party" / "skew" / "src"
+            sub.mkdir(parents=True)
+            self._init_git_repo(sub)
+            (sub / "foo.gn").write_text("# v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "v1"], cwd=sub, check=True
+            )
+            exp_rev = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=sub, text=True
+            ).strip()
+            (sub / "foo.gn").write_text("# v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "v2"], cwd=sub, check=True
+            )
+
+            (ws / "manifests").mkdir()
+            (ws / "manifests" / "all").write_text(
+                f'<manifest><projects><project name="skew" path="third_party/skew/src" revision="{exp_rev}"/></projects></manifest>\n',
+                encoding="utf-8",
+            )
+
+            mode_file = ws / "out" / "gen_mode.txt"
+            mode_file.write_text("baseline_skew", encoding="utf-8")
+            fx_py = ws / "scripts" / "_fake_skew_fx.py"
+            fx_py.parent.mkdir(parents=True, exist_ok=True)
+            fx_py.write_text(
+                "import json, pathlib, sys\n"
+                f"ws = pathlib.Path({str(ws)!r})\n"
+                f"mode_file = pathlib.Path({str(mode_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] != ['gen']:\n"
+                "    sys.exit(0)\n"
+                "mode = mode_file.read_text(encoding='utf-8').strip()\n"
+                "has_bazel = (ws / 'src' / 'pkg' / 'BUILD.bazel').is_file()\n"
+                "if (mode == 'baseline_skew' and not has_bazel) or (mode == 'after_fail' and has_bazel):\n"
+                "    sys.stderr.write(\n"
+                "        'ERROR at //build/skew/BUILD.gn:1:1: Unable to load.\\n'\n"
+                "        'Unable to load \"//third_party/skew/src/foo.gn\".\\n'\n"
+                "    )\n"
+                "    sys.exit(1)\n"
+                "(ws / 'out' / 'default' / 'tests.json').write_text('[]', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fx_sh = ws / "scripts" / "fx"
+            fx_sh.write_text(
+                f'#!/bin/sh\nexec "{os.path.abspath(sys.executable)}" -B "{fx_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            fx_sh.chmod(0o755)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=ws, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+
+            (ws / "src" / "pkg" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "pkg")\n', encoding="utf-8"
+            )
+            run_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR="src/pkg",
+                PLANTER_CHANGE_BASE=base_sha,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+
+            # 1. Baseline skew stays fail-closed (ERROR) with jiri-sync remediation.
+            out_base = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_base = [f for f in out_base if f["severity"] == "ERROR"]
+            self.assertEqual(len(errs_base), 1, out_base)
+            self.assertEqual(
+                errs_base[0]["category"], "tests_json_parity_fx_gen_failed"
+            )
+            self.assertIn("third_party/skew/src", errs_base[0]["remediation"])
+            self.assertIn("jiri worktree sync", errs_base[0]["remediation"])
+
+            # 2. When baseline passed and post-change `after` fails, standard
+            #    remediation is emitted without blaming jiri skew.
+            mode_file.write_text("after_fail", encoding="utf-8")
+            out_after = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_after = [f for f in out_after if f["severity"] == "ERROR"]
+            self.assertEqual(len(errs_after), 1, out_after)
+            self.assertEqual(
+                errs_after[0]["category"], "tests_json_parity_fx_gen_failed"
+            )
+            self.assertNotIn("jiri worktree sync", errs_after[0]["remediation"])
+
 
 def main() -> None:
     global _CHECKS_DIR

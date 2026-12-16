@@ -2621,6 +2621,43 @@ def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs
                 })
 
 
+# Check that commit Test: footers do not invoke GN (`fx build`/`fx test`) when `fx gen` fails on jiri skew.
+def check_gn_skew_failed_test_footers(step_items, footer_lines):
+    if not footer_lines:
+        return
+    is_gn_skewed = any(
+        isinstance(item, dict)
+        and item.get("category") == "preexisting_failure_gn_build"
+        and "pre-existing workspace jiri skew" in (item.get("message") or "")
+        for item in (step_items or [])
+    )
+    if not is_gn_skewed:
+        return
+    for m_line in footer_lines:
+        if not re.search(r"\bfx\s+(?:(?:--dir|-t)\s+\S+\s+)*(?:build|test)\b", m_line):
+            continue
+        findings.append({
+            "source": "build_verification",
+            "category": "test_footer_gn_gen_skew",
+            "severity": "ERROR",
+            "file": "COMMIT_MSG",
+            "line": 0,
+            "message": (
+                f"Commit `Test:` footer `{m_line}` invokes GN (`fx build`/`fx test`), "
+                "which fails because `fx gen` is blocked by pre-existing workspace jiri "
+                "subproject skew and causes Planter's `test_verifier` (`fx gn desc` / "
+                "`fx test --dry`) to fail."
+            ),
+            "remediation": (
+                f"Amend the commit message and `CoderReport.test_footers` to replace "
+                f"`{m_line}` with exit-0 verification command(s) that do not run `fx gen` "
+                "(such as `Test: fx bazel build --config=fuchsia_platform @//<dir>[:<target>]` "
+                "or `Test: fx bazel test --config=host @//<dir>:<test>`, plus `Test: fx lint`), "
+                "and report with `disputed_findings: []`."
+            ),
+        })
+
+
 # Emit a single workspace_write_error finding when the checkout/build mount rejects writes.
 def append_workspace_write_error(pdir, err):
     findings.append(build_workspace_write_error_finding(pdir, err))
@@ -2649,6 +2686,7 @@ if reused is not None:
                    "set PLANTER_BUILD_NO_REUSE=1 to rebuild.",
     })
     check_ext_repo_failed_test_footers(reused, locals().get("test_footer_lines", []), dirs)
+    check_gn_skew_failed_test_footers(reused, locals().get("test_footer_lines", []))
     print(json.dumps(findings, indent=2))
     sys.exit(0)
 
@@ -4931,6 +4969,7 @@ def augment_build_failure_remediation(step_name, step_cmd, fail_file, base_rem):
 failed = set()
 step_findings_start = len(findings)
 gn_build_scoped = False
+gn_gen_skewed = False
 rbe_auth_failed = False
 _swap_stale_planter_args_gn()
 for name, cmd in steps:
@@ -4947,7 +4986,7 @@ for name, cmd in steps:
                     {"source": "build_verification", "category": "dependents_note", "severity": "INFO", "message": n} for n in notes
                 )
     if name == "gn_build_dependents":
-        if "gn_build" in failed or gn_build_scoped:
+        if "gn_build" in failed or gn_build_scoped or gn_gen_skewed:
             continue
         labels, notes = dependent_labels()
         findings.extend(
@@ -4966,7 +5005,7 @@ for name, cmd in steps:
                            + " ".join(exported_tests["device"] + exported_tests["host"]),
             })
             continue
-        if "gn_build" in failed:
+        if "gn_build" in failed or gn_gen_skewed:
             continue
         findings.extend(
             {"source": "build_verification", "category": "bazel_tests_note", "severity": "INFO", "message": n}
@@ -5148,8 +5187,25 @@ for name, cmd in steps:
             })
             continue
     if name in ("gn_build", "gn_build_dependents"):
-        note = unrelated_bazel_failure(output) or preexisting_unmodified_gn_failure(
-            name, code, output
+        skew_note = (
+            _pcl.unrelated_gn_jiri_subproject_skew(
+                output,
+                workdir=workdir,
+                changed_paths=changed_set,
+                target_dirs=dirs,
+                change_base=change_base,
+                git_root=git_root,
+                repo_prefix=repo_prefix,
+            )
+            if _pcl is not None and hasattr(_pcl, "unrelated_gn_jiri_subproject_skew")
+            else None
+        )
+        if skew_note and name == "gn_build":
+            gn_gen_skewed = True
+        note = (
+            unrelated_bazel_failure(output)
+            or skew_note
+            or preexisting_unmodified_gn_failure(name, code, output)
         )
         if note:
             text, file, line = summarize(output, LOCATION)
@@ -5214,6 +5270,7 @@ for name, cmd in steps:
 _restore_swapped_args_gn()
 step_findings = findings[step_findings_start:]
 check_ext_repo_failed_test_footers(step_findings, locals().get("test_footer_lines", []), dirs)
+check_gn_skew_failed_test_footers(step_findings, locals().get("test_footer_lines", []))
 if reuse_key and not any(f.get("severity") in STEP_BLOCKING for f in step_findings):
     try:
         if _fingerprint() != reuse_key:

@@ -1780,12 +1780,36 @@ def is_stale_planter_managed_restore_failure(gen_err):
 restore_gen_err = run_gen() if ran_revert_or_custom_args else None
 
 if baseline.get("error") is not None:
+    skew_note = (
+        pcl.unrelated_gn_jiri_subproject_skew(
+            baseline["error"],
+            workdir=workdir,
+            changed_paths=paths,
+            target_dirs=touched_dirs,
+            change_base=change_base,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+            include_bazel_note=False,
+        )
+        if pcl is not None and hasattr(pcl, "unrelated_gn_jiri_subproject_skew")
+        else None
+    )
+    baseline_rem = (
+        f"{skew_note} Sync the skewed jiri subproject(s) in the checkout "
+        "(for example with `jiri worktree sync` or `jiri update`) rather than "
+        "editing untouched GN files or the subproject(s), then re-run so "
+        "`fx gen` succeeds and `<build dir>/tests.json` can be verified "
+        "(`tests_json_parity` fails closed on `fx gen` errors and cannot be "
+        "waived via `disputed_findings`)."
+        if skew_note
+        else FX_GEN_REMEDIATION
+    )
     add(
         "tests_json_parity_fx_gen_failed",
         "ERROR",
         f"`fx gen` before the change failed ({baseline['error']}); tests.json "
         "parity failed closed.",
-        remediation=FX_GEN_REMEDIATION,
+        remediation=baseline_rem,
     )
     finish()
 
