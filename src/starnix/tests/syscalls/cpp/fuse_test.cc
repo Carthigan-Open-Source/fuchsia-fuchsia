@@ -476,7 +476,8 @@ class FuseServer {
     return negotiated_init_flags_.load(std::memory_order_acquire);
   }
 
-  testing::AssertionResult Mount(const std::string& path, unsigned long mount_flags = 0) {
+  testing::AssertionResult Mount(const std::string& path, uint64_t mount_flags = 0,
+                                 const std::string& extra_mount_options = "") {
     OK_OR_RETURN(OpenFuseDevice());
 
     struct stat stat_buffer;
@@ -487,6 +488,9 @@ class FuseServer {
     std::string options =
         fxl::StringPrintf("fd=%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd_.get(),
                           stat_buffer.st_mode & S_IFMT, getuid(), getgid());
+    if (!extra_mount_options.empty()) {
+      options += "," + extra_mount_options;
+    }
     if (mount("fuse", path.c_str(), "fuse", mount_flags, options.c_str()) == -1) {
       return testing::AssertionFailure() << "Failed to mount fuse device: " << strerror(errno);
     }
@@ -1292,15 +1296,15 @@ class FuseServerTest : public ::testing::Test {
  protected:
   std::string GetMountDir() { return mount_dir_->path(); }
 
-  testing::AssertionResult Mount(std::shared_ptr<FuseServer> server,
-                                 unsigned long mount_flags = 0) {
+  testing::AssertionResult Mount(std::shared_ptr<FuseServer> server, uint64_t mount_flags = 0,
+                                 const std::string& extra_mount_options = "") {
     test_helper::ScopedTempDir mount_dir;
     if (mount_dir.path().empty()) {
       return testing::AssertionFailure()
              << "Unable to create temporary directory: " << strerror(errno);
     }
 
-    OK_OR_RETURN(server->Mount(mount_dir.path(), mount_flags));
+    OK_OR_RETURN(server->Mount(mount_dir.path(), mount_flags, extra_mount_options));
     mount_dir_ = std::move(mount_dir);
     server_ = std::move(server);
 
@@ -1998,6 +2002,7 @@ struct BypassAccessTestCase {
   uint32_t want_init_flags;
   int access_reply;
   uint64_t max_access_count;
+  const char* extra_mount_options = "";
 };
 
 class CountingFuseServer : public FuseServer {
@@ -2305,7 +2310,7 @@ TEST_P(FuseServerBypassAccessTest, BypassAccess) {
   FileSystem& fs = server->fs();
   ASSERT_TRUE(fs.AddFileAtRoot(kSomeFile1Name));
   ASSERT_TRUE(fs.AddFileAtRoot(kSomeFile2Name));
-  ASSERT_TRUE(Mount(server));
+  ASSERT_TRUE(Mount(server, /*mount_flags=*/0, test_case.extra_mount_options));
 
   server->WaitForInit();
   EXPECT_EQ(server->AccessCount(), 0u);
@@ -2339,7 +2344,13 @@ INSTANTIATE_TEST_SUITE_P(
         // The kernel should never send a |FUSE_ACCESS| request if we set the
         // |FUSE_POSIX_ACL| init flag.
         BypassAccessTestCase{
-            .want_init_flags = FUSE_POSIX_ACL, .access_reply = 0, .max_access_count = 0}));
+            .want_init_flags = FUSE_POSIX_ACL, .access_reply = 0, .max_access_count = 0},
+        // The kernel never sends a |FUSE_ACCESS| request when mounted with
+        // |default_permissions|.
+        BypassAccessTestCase{.want_init_flags = 0,
+                             .access_reply = 0,
+                             .max_access_count = 0,
+                             .extra_mount_options = "default_permissions"}));
 
 TEST_F(FuseServerTest, BypassUnsupportedXAttr) {
   constexpr char kAttrName[] = "user.test";
