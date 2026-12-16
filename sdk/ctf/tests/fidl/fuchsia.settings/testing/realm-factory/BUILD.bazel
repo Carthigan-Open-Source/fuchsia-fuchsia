@@ -77,4 +77,5 @@ fx_package(
         "//src/settings/service:setui_service_v2",
         "//src/sys/stash:stash_v2",
     ],
+    visibility = ["//sdk/ctf/tests/fidl/fuchsia.settings:__pkg__"],
 )
