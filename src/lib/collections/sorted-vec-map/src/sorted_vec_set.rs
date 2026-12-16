@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::SortedVecMap;
 use crate::sorted_vec_map::{Iter as MapIter, Keys};
+use crate::{SortedVecMap, cautious_capacity};
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -400,10 +400,8 @@ where
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let mut builder = match seq.size_hint() {
-                    Some(hint) => SortedVecSetBuilder::with_capacity(hint),
-                    None => SortedVecSetBuilder::new(),
-                };
+                let mut builder =
+                    SortedVecSetBuilder::with_capacity(cautious_capacity::<T>(seq.size_hint()));
                 while let Some(value) = seq.next_element()? {
                     builder.insert(value);
                 }
@@ -470,7 +468,13 @@ impl<T: Ord> FromIterator<T> for SortedVecSetBuilder<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_PREALLOC_BYTES;
+    use serde::Deserialize as _;
+    use serde::de::value::{Error as SerdeValueError, SeqAccessDeserializer};
+    use serde::de::{DeserializeSeed, Error as _, IntoDeserializer, SeqAccess};
     use test_case::test_case;
+
+    const LARGE_ELEMENT_PADDING_BYTES: usize = 16 * 1024;
 
     #[test_case(0 => 0; "empty_set")]
     #[test_case(10 => 10; "with_some_capacity")]
@@ -601,6 +605,124 @@ mod tests {
         let serialized = serde_json::to_vec(&set).unwrap();
         let deserialized: SortedVecSet<i32> = serde_json::from_slice(&serialized).unwrap();
         assert_eq!(set, deserialized);
+    }
+
+    struct HintSeqAccess<T> {
+        hint: Option<usize>,
+        elements: std::vec::IntoIter<T>,
+        fail_after_elements: bool,
+    }
+
+    impl<'de, T> SeqAccess<'de> for HintSeqAccess<T>
+    where
+        T: IntoDeserializer<'de, SerdeValueError>,
+    {
+        type Error = SerdeValueError;
+
+        fn next_element_seed<Seed>(
+            &mut self,
+            seed: Seed,
+        ) -> Result<Option<Seed::Value>, Self::Error>
+        where
+            Seed: DeserializeSeed<'de>,
+        {
+            match self.elements.next() {
+                Some(element) => seed.deserialize(element.into_deserializer()).map(Some),
+                None if self.fail_after_elements => {
+                    Err(SerdeValueError::custom("unexpected end of sequence"))
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.hint
+        }
+    }
+
+    #[test_case(Some(usize::MAX), vec![], vec![]; "oversized_hint_empty")]
+    #[test_case(Some(usize::MAX), vec![3, 1, 2, 1], vec![1, 2, 3]; "oversized_hint_with_elements")]
+    #[test_case(Some(16), vec![], vec![]; "normal_hint_empty")]
+    #[test_case(Some(0), vec![], vec![]; "zero_hint_empty")]
+    #[test_case(None, vec![], vec![]; "none_hint_empty")]
+    #[test_case(Some(0), vec![3, 1, 2], vec![1, 2, 3]; "zero_hint_with_elements")]
+    #[test_case(None, vec![3, 1, 2], vec![1, 2, 3]; "none_hint_with_elements")]
+    fn test_deserialize_size_hint_capped(
+        hint: Option<usize>,
+        elements: Vec<i32>,
+        expected: Vec<i32>,
+    ) {
+        let deserializer = SeqAccessDeserializer::new(HintSeqAccess {
+            hint,
+            elements: elements.into_iter(),
+            fail_after_elements: false,
+        });
+        let set = SortedVecSet::<i32>::deserialize(deserializer).unwrap();
+        let expected_capacity = cautious_capacity::<i32>(hint);
+        if expected.is_empty() {
+            assert_eq!(set.capacity(), expected_capacity);
+        } else {
+            assert!(set.capacity() >= expected_capacity);
+            assert!(set.capacity() <= MAX_PREALLOC_BYTES / std::mem::size_of::<i32>());
+        }
+        assert_eq!(Vec::from(set), expected);
+    }
+
+    #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+    struct LargeElement {
+        id: i32,
+        _padding: [u8; LARGE_ELEMENT_PADDING_BYTES],
+    }
+
+    impl<'de> serde::Deserialize<'de> for LargeElement {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let id = i32::deserialize(deserializer)?;
+            Ok(Self { id, _padding: [0; LARGE_ELEMENT_PADDING_BYTES] })
+        }
+    }
+
+    #[test]
+    fn test_deserialize_grows_past_prealloc_cap() {
+        let initial_capacity = cautious_capacity::<LargeElement>(Some(usize::MAX));
+        assert!(initial_capacity > 0);
+        let element_count = initial_capacity + 2;
+        let elements: Vec<i32> = (0..element_count as i32).rev().collect();
+        let deserializer = SeqAccessDeserializer::new(HintSeqAccess {
+            hint: Some(usize::MAX),
+            elements: elements.into_iter(),
+            fail_after_elements: false,
+        });
+        let set = SortedVecSet::<LargeElement>::deserialize(deserializer).unwrap();
+        assert_eq!(set.len(), element_count);
+        assert!(set.capacity() >= element_count);
+        assert!(set.capacity() * std::mem::size_of::<LargeElement>() > MAX_PREALLOC_BYTES);
+        let actual_ids: Vec<i32> = set.into_iter().map(|element| element.id).collect();
+        let expected_ids: Vec<i32> = (0..element_count as i32).collect();
+        assert_eq!(actual_ids, expected_ids);
+    }
+
+    #[test]
+    fn test_deserialize_oversized_hint_error_does_not_panic() {
+        let deserializer = SeqAccessDeserializer::new(HintSeqAccess::<i32> {
+            hint: Some(usize::MAX),
+            elements: Vec::new().into_iter(),
+            fail_after_elements: true,
+        });
+        assert!(SortedVecSet::<i32>::deserialize(deserializer).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_oversized_hint_zst() {
+        let deserializer = SeqAccessDeserializer::new(HintSeqAccess {
+            hint: Some(usize::MAX),
+            elements: vec![(), ()].into_iter(),
+            fail_after_elements: false,
+        });
+        let set = SortedVecSet::<()>::deserialize(deserializer).unwrap();
+        assert_eq!(Vec::from(set), vec![()]);
     }
 
     #[test]
