@@ -109,12 +109,16 @@ pub trait ServerOperation {
             return None;
         };
 
-        // If both parties support SRM, then it can be enabled.
-        if srm_supported_locally && *srm == SingleResponseMode::Enable {
-            Some(SingleResponseMode::Enable)
-        } else {
-            // Otherwise, either we don't support it locally, or the peer requested to disable it.
-            Some(SingleResponseMode::Disable)
+        match *srm {
+            SingleResponseMode::Unsupported(raw) => {
+                warn!(srm = raw; "Ignoring unsupported SingleResponseMode header value");
+                None
+            }
+            SingleResponseMode::Enable if srm_supported_locally => Some(SingleResponseMode::Enable),
+            SingleResponseMode::Enable | SingleResponseMode::Disable => {
+                // Either we don't support it locally, or the peer requested to disable it.
+                Some(SingleResponseMode::Disable)
+            }
         }
     }
 
@@ -1683,6 +1687,61 @@ mod tests {
             &mut remote,
             |response| assert_eq!(*response.code(), ResponseCode::Ok),
             OpCode::PutFinal,
+        );
+    }
+
+    #[fuchsia::test]
+    fn get_request_ignores_invalid_srm_header_and_disables_srm() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(Transport::Socket, /*srm=*/ true);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        obex_server.set_max_packet_size(20);
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // GET (0x03) carrying Name("a") and invalid SRM (0x97 0x02).
+        let raw_request =
+            vec![0x03, 0x00, 0x0c, 0x01, 0x00, 0x07, 0x00, 0x61, 0x00, 0x00, 0x97, 0x02];
+        let mut send_fut = remote.send(raw_request);
+        exec.run_until_stalled(&mut send_fut).expect("sent").expect("send ok");
+        test_app.set_response(Ok(HeaderSet::from_header(Header::Length(0x20))));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Continue);
+            assert!(!response.headers().contains_header(&HeaderIdentifier::SingleResponseMode));
+            assert!(response.headers().contains_header(&HeaderIdentifier::Length));
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::Get);
+
+        // Because invalid SRM was ignored (disabled), GetFinal must wait for a second GetFinal
+        // rather than streaming the remaining chunk automatically.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_get_final(HeaderSet::new()));
+        test_app.set_get_response(((0..20).collect(), HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Continue);
+                expect_body(response.headers(), (0..14).collect());
+            },
+            OpCode::GetFinal,
+        );
+        expect_stream_pending(&mut exec, &mut remote);
+
+        send_packet(&mut exec, &mut remote, RequestPacket::new_get_final(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Ok);
+                expect_end_of_body(response.headers(), (14..20).collect());
+            },
+            OpCode::GetFinal,
         );
     }
 }

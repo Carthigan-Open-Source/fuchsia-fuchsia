@@ -125,7 +125,9 @@ impl ServerOperation for PutOperation {
                 // and reply with the negotiated SRM header.
                 let response_headers = match self.srm {
                     Some(SingleResponseMode::Enable) => return Ok(OperationRequest::None),
-                    Some(SingleResponseMode::Disable) => HeaderSet::new(),
+                    Some(SingleResponseMode::Disable | SingleResponseMode::Unsupported(_)) => {
+                        HeaderSet::new()
+                    }
                     None => {
                         self.srm = Self::check_headers_for_srm(self.srm_supported, &headers);
                         // If SRM was just negotiated then we need to include it in the response.

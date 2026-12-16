@@ -45,14 +45,21 @@ pub(crate) trait SrmOperation {
     /// Checks the provided response `headers` for the SRM flag and updates the local SRM state
     /// for the operation.
     fn check_response_for_srm(&mut self, headers: &HeaderSet) {
-        let srm_response = if let Some(Header::SingleResponseMode(srm)) =
-            headers.get(&HeaderIdentifier::SingleResponseMode)
-        {
-            *srm
-        } else {
-            // No SRM indication from peer defaults to disabled.
-            trace!(operation:? = Self::OPERATION_TYPE; "Response doesn't contain SRM header");
-            SingleResponseMode::Disable
+        let srm_response = match headers.get(&HeaderIdentifier::SingleResponseMode) {
+            Some(Header::SingleResponseMode(SingleResponseMode::Unsupported(raw))) => {
+                warn!(
+                    operation:? = Self::OPERATION_TYPE,
+                    srm = raw;
+                    "Ignoring unsupported SingleResponseMode header value"
+                );
+                SingleResponseMode::Disable
+            }
+            Some(Header::SingleResponseMode(srm)) => *srm,
+            _ => {
+                // No SRM indication from peer defaults to disabled.
+                trace!(operation:? = Self::OPERATION_TYPE; "Response doesn't contain SRM header");
+                SingleResponseMode::Disable
+            }
         };
 
         trace!(current_status:? = self.get_srm(), operation:? = Self::OPERATION_TYPE; "Peer responded with {srm_response:?}");

@@ -613,4 +613,34 @@ mod tests {
             Err(Error::Packet(PacketError::Data(_)))
         );
     }
+
+    #[fuchsia::test]
+    fn get_data_ignores_invalid_srm_header_and_disables_srm() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let operation = setup_get_operation(&mut transport, HeaderSet::new());
+
+        let get_data_fut = operation.get_data(HeaderSet::new());
+        let mut get_data_fut = pin!(get_data_fut);
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 1");
+
+        expect_request(&mut exec, &mut remote, expect_code(OpCode::GetFinal));
+        // Continue (0x90) carrying invalid SRM (0x97 0x02) and Body [1, 2].
+        let raw_response = vec![0x90, 0x00, 0x0a, 0x97, 0x02, 0x48, 0x00, 0x05, 0x01, 0x02];
+        let mut send_fut = remote.send(raw_response);
+        exec.run_until_stalled(&mut send_fut).expect("sent").expect("send ok");
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 2");
+
+        // Invalid SRM is ignored, so SRM is treated as disabled and client sends another GetFinal.
+        let response2 = ResponsePacket::new_no_data(
+            ResponseCode::Ok,
+            HeaderSet::from_header(Header::EndOfBody(vec![3, 4])),
+        );
+        expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::GetFinal), response2);
+
+        let user_data =
+            exec.run_until_stalled(&mut get_data_fut).expect("complete").expect("valid response");
+        assert_eq!(user_data, vec![1, 2, 3, 4]);
+    }
 }

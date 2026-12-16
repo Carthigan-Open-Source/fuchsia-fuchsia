@@ -350,17 +350,51 @@ impl TryFrom<&[u8]> for TagLengthValue {
     }
 }
 
-decodable_enum! {
-    /// Value indicating support for the Single Response Mode (SRM) feature in OBEX. Used as part
-    /// of `Header::SingleResponseMode`.
-    /// Defined in OBEX 1.5 Section 2.2.23.
-    pub enum SingleResponseMode<u8, PacketError, Reserved> {
-        // A request to disable SRM for the current operation.
-        Disable = 0x00,
-        // A request to enable SRM for the current operation.
-        Enable = 0x01,
-        // Per GOEP 2.1.1 Section 4.6, the `Supported` SRM flag is not used.
-        // Supported = 0x02,
+/// Value indicating support for the Single Response Mode (SRM) feature in OBEX. Used as part
+/// of `Header::SingleResponseMode`.
+///
+/// Defined in OBEX 1.5 Section 2.2.23. Per GOEP 2.1.1 Section 4.6, only `Disable` (`0x00`) and
+/// `Enable` (`0x01`) are used; `Supported` (`0x02`) is prohibited and, along with reserved values
+/// (`0x03..=0xFF`), is decoded as [`Self::Unsupported`] so packet decoding succeeds and
+/// receivers can ignore invalid or unexpected values.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SingleResponseMode {
+    /// A request to disable SRM for the current operation (`0x00`).
+    Disable,
+    /// A request to enable SRM for the current operation (`0x01`).
+    Enable,
+    /// An unsupported or reserved SRM header value (`0x02..=0xFF`).
+    Unsupported(u8),
+}
+
+impl SingleResponseMode {
+    const DISABLE_RAW: u8 = 0x00;
+    const ENABLE_RAW: u8 = 0x01;
+}
+
+impl From<u8> for SingleResponseMode {
+    fn from(src: u8) -> Self {
+        match src {
+            Self::DISABLE_RAW => Self::Disable,
+            Self::ENABLE_RAW => Self::Enable,
+            value => Self::Unsupported(value),
+        }
+    }
+}
+
+impl From<&SingleResponseMode> for u8 {
+    fn from(src: &SingleResponseMode) -> u8 {
+        match src {
+            SingleResponseMode::Disable => SingleResponseMode::DISABLE_RAW,
+            SingleResponseMode::Enable => SingleResponseMode::ENABLE_RAW,
+            SingleResponseMode::Unsupported(value) => *value,
+        }
+    }
+}
+
+impl From<SingleResponseMode> for u8 {
+    fn from(src: SingleResponseMode) -> u8 {
+        u8::from(&src)
     }
 }
 
@@ -957,7 +991,7 @@ impl Decodable for Header {
                 Ok(Header::Permissions(u32::from_be_bytes(data[..].try_into().unwrap())))
             }
             HeaderIdentifier::SingleResponseMode => {
-                Ok(Header::SingleResponseMode(SingleResponseMode::try_from(buf[start_idx])?))
+                Ok(Header::SingleResponseMode(SingleResponseMode::from(buf[start_idx])))
             }
             HeaderIdentifier::SingleResponseModeParameters => {
                 Ok(Header::SingleResponseModeParameters(SingleResponseModeParameters::from(
@@ -1857,6 +1891,39 @@ mod tests {
             assert_eq!(buf, [0x98, raw]);
             assert_eq!(
                 Header::decode(&buf).expect("unsupported SRMP should decode without error"),
+                unsupported
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn convert_srm_values() {
+        assert_eq!(SingleResponseMode::from(0x00), SingleResponseMode::Disable);
+        assert_eq!(u8::from(SingleResponseMode::Disable), 0x00);
+        assert_eq!(u8::from(&SingleResponseMode::Disable), 0x00);
+
+        assert_eq!(SingleResponseMode::from(0x01), SingleResponseMode::Enable);
+        assert_eq!(u8::from(SingleResponseMode::Enable), 0x01);
+        assert_eq!(u8::from(&SingleResponseMode::Enable), 0x01);
+
+        for raw in [0x02, 0x03, 0xff] {
+            let srm = SingleResponseMode::from(raw);
+            assert_eq!(srm, SingleResponseMode::Unsupported(raw));
+            assert_eq!(u8::from(srm), raw);
+            assert_eq!(u8::from(&srm), raw);
+        }
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_srm_header() {
+        for raw in [0x02, 0x03, 0xff] {
+            let unsupported = Header::SingleResponseMode(SingleResponseMode::Unsupported(raw));
+            assert_eq!(unsupported.encoded_len(), 2);
+            let mut buf = vec![0; unsupported.encoded_len()];
+            unsupported.encode(&mut buf).expect("can encode unsupported SRM");
+            assert_eq!(buf, [0x97, raw]);
+            assert_eq!(
+                Header::decode(&buf).expect("unsupported SRM should decode without error"),
                 unsupported
             );
         }

@@ -159,6 +159,9 @@ impl HeaderSet {
         if let Some(Header::SingleResponseMode(srm)) =
             self.get(&HeaderIdentifier::SingleResponseMode)
         {
+            if let SingleResponseMode::Unsupported(raw) = *srm {
+                return Err(Error::other(format!("unsupported SRM value {raw:#x}")));
+            }
             // Current set requests to enable SRM, but it is not supported locally.
             if *srm == SingleResponseMode::Enable && local != SingleResponseMode::Enable {
                 return Err(Error::SrmNotSupported);
@@ -446,6 +449,14 @@ mod tests {
         assert_matches!(
             headers.get(&HeaderIdentifier::SingleResponseMode),
             Some(Header::SingleResponseMode(SingleResponseMode::Enable))
+        );
+
+        let mut headers = HeaderSet::from_header(SingleResponseMode::Unsupported(0x02).into());
+        let result = headers.try_add_srm(SingleResponseMode::Enable);
+        assert_matches!(result, Err(Error::Other(_)));
+        assert_matches!(
+            headers.get(&HeaderIdentifier::SingleResponseMode),
+            Some(Header::SingleResponseMode(SingleResponseMode::Unsupported(0x02)))
         );
     }
 
