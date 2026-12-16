@@ -3,9 +3,146 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Note: Don't move this to bazel until bazel supports code coverage.
+# Kept dual-built with GN via bazel2gn until Bazel supports code coverage and
+# board_input_bundles cut over from fuchsia_prebuilt_package.
+dml_outputs(
+    name = "dwc3-dml",
+    dml = "meta/dwc3.dml",
+    driver_name = "dwc3",
+)
+
+dml_parser_cc_library(
+    name = "dwc3-metadata",
+    dml = ":dwc3-dml",
+)
+
+driver_bind_bytecode(
+    name = "dwc3_bind",
+    bind_output = "dwc3.bindbc",
+    dml = ":dwc3-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+#
+# Includes headers from visibility-restricted internal targets or transitive
+# public_deps.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "dwc3.cc",
+        "dwc3-commands.cc",
+        "dwc3-endpoints.cc",
+        "dwc3-ep0.cc",
+        "dwc3-events.cc",
+        "dwc3-metrics.cc",
+    ],
+    hdrs = [
+        "dwc3.h",
+        "dwc3-event-fifo.h",
+        "dwc3-fifo.h",
+        "dwc3-metrics.h",
+        "dwc3-regs.h",
+        "dwc3-trb-fifo.h",
+        "dwc3-types.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//zircon/system/ulib/sync",
+    ],
+    deps = [
+        ":dwc3-config",
+        ":dwc3-metadata",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.dci:fuchsia.hardware.usb.dci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.phy:fuchsia.hardware.usb.phy_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_cpp",
+        "//sdk/fidl/fuchsia.hardware.vreg:fuchsia.hardware.vreg_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async_patterns/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:usb-fidl-sdk",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server-sdk",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "dwc3-driver",
+    output_name = "dwc3",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "dwc3-component",
+    dml = ":dwc3-dml",
+    deps = [
+        ":dwc3-driver",
+        ":dwc3_bind",
+    ],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "dwc3-config",
+    cm_label = ":dwc3-dml_manifest",
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "dwc3",
     archive = "@gn_targets//src/devices/usb/drivers/dwc3:package",
@@ -13,4 +150,120 @@ fuchsia_prebuilt_package(
         "meta/dwc3.cm",
     ],
     visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "dwc3-test-bin",
+    srcs = [
+        "dwc3-commands-test.cc",
+        "dwc3-endpoints-test.cc",
+        "dwc3-ep0-test.cc",
+        "dwc3-events-test.cc",
+        "dwc3-test.cc",
+        "dwc3-test-fixture.h",
+    ],
+    gn_output_name = "dwc3-test",
+    deps = [
+        ":common",
+        ":dwc3-config",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.dci:fuchsia.hardware.usb.dci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.phy:fuchsia.hardware.usb.phy_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/fidl/fuchsia.hardware.vreg:fuchsia.hardware.vreg_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/fake-clock/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/fake-reset/cpp",
+        "//sdk/lib/driver/fake-vreg/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit-promise",
+        "//src/devices/testing/fake-mmio-reg",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "dwc3-fifo-test-bin",
+    srcs = [
+        "dwc3-fifo.h",
+        "dwc3-fifo-test.cc",
+    ],
+    gn_output_name = "dwc3-fifo-test",
+    deps = [
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/dma-buffer",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "dwc3-trb-fifo-test-bin",
+    srcs = [
+        "dwc3-fifo.h",
+        "dwc3-trb-fifo.h",
+        "dwc3-trb-fifo-test.cc",
+        "dwc3-types.h",
+    ],
+    gn_output_name = "dwc3-trb-fifo-test",
+    deps = [
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/dma-buffer",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "dwc3-metrics-test-bin",
+    srcs = ["dwc3-metrics-test.cc"],
+    gn_output_name = "dwc3-metrics-test",
+    deps = [
+        ":common",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "dwc3-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":dwc3-test-bin"],
+)
+
+fx_unittest_package(
+    name = "dwc3-fifo-test",
+    unit_tests = [":dwc3-fifo-test-bin"],
+)
+
+fx_unittest_package(
+    name = "dwc3-trb-fifo-test",
+    unit_tests = [":dwc3-trb-fifo-test-bin"],
+)
+
+fx_unittest_package(
+    name = "dwc3-metrics-test",
+    unit_tests = [":dwc3-metrics-test-bin"],
 )
