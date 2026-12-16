@@ -44,8 +44,6 @@ fx_packaged_binary(
 fx_cc_test_binary(
     name = "cpp_bin",
     srcs = ["cpp/test.cc"],
-    # Required for `#include <src/lib/fsl/vmo/strings.h>`.
-    copts = ["-I."],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//examples/diagnostics/inspect/codelab/cpp/testing:inspect-cpp-codelab-testing",

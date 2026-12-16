@@ -56,11 +56,6 @@ fx_cc_library(
         "metrics.h",
         "monitor.h",
     ],
-    # TODO(https://fxbug.dev/570694755): high_water.cc uses angled
-    # workspace-root `#include <src/lib/files/...>`, which GN resolves via root
-    # `-I.` while Bazel only searches `-iquote .` by default.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",

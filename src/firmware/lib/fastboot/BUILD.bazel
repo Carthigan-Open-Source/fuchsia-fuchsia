@@ -44,9 +44,6 @@ fx_cc_library(
         "include/lib/fastboot/fastboot.h",
         "sparse_format.h",
     ],
-    # Needed for angled workspace-root `#include <sdk/lib/syslog/cpp/macros.h>`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
         "//sdk/lib/async-default",
