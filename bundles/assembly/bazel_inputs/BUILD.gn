@@ -885,8 +885,7 @@ group("camera") {
 }
 
 group("factory_data") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/factory/factory_store_providers" ]
+  deps = []
 }
 
 group("fshost_common") {

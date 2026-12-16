@@ -82,6 +82,13 @@ fx_component(
     deps = [":factory_store_providers_packaged_bin"],
 )
 
+fx_package(
+    name = "factory_store_providers",
+    components = [":factory_store_providers_comp"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "bin_test",
     crate = ":bin",
