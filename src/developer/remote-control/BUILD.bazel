@@ -2,6 +2,30 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -11,4 +35,217 @@ exports_files(
         "meta/remote-control.core_shard.cml",
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "remote-control",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/remote-control.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "remote_control_config",
+    cm_label = ":manifest",
+)
+
+# TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+# The GN unit test target (`lib_test`) links against `experimental_libc_deps`
+# when `experimental_libc_opt_in` is set; the new libc is GN-only.
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/host_identifier.rs",
+        "src/http.rs",
+        "src/lib.rs",
+    ],
+    compile_data = [
+        # Root package holds MILESTONE in Bazel; GN references //integration/MILESTONE directly.
+        "//:integration/MILESTONE",  # @bazel2gn:path_overwrite://integration/MILESTONE
+    ],
+    crate_name = "remote_control",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    deps = [
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_rust",
+        "//sdk/rust/zx",
+        "//src/developer/remote-control/fidl:fuchsia.developer.remotecontrol.connector_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
+        "//src/sys/lib/component_debug",
+        "//src/sys/lib/moniker",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+# TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+# The new libc (//sdk/lib/c:new-libc-bundle) is only available in GN, so only
+# the GN copy links against it when `experimental_libc_opt_in` is set.
+# @bazel2gn:raw_attribute:deps += experimental_libc_deps
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Matches program.binary in meta/test_driver.cml.
+    crate_name = "remote_control_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//src/lib/fidl/rust/fidl_test_util",
+        "//src/lib/fuchsia",
+    ],
+)
+
+# TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+# The new libc (//sdk/lib/c:new-libc-bundle) is only available in GN, so only
+# the GN copy links against it when `experimental_libc_opt_in` is set.
+# @bazel2gn:raw_attribute:deps += experimental_libc_deps
+rustc_binary(
+    name = "bin",
+    srcs = [
+        "src/fdomain.rs",
+        "src/main.rs",
+        "src/vsock.rs",
+    ],
+    binary_name = "remote_control_bin",
+    edition = "2024",
+    deps = [
+        ":lib",
+        ":remote_control_config",
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.vsock:fuchsia.vsock_rust",
+        "//src/connectivity/overnet/lib/circuit",
+        "//src/connectivity/overnet/lib/core",
+        "//src/lib/diagnostics/log/rust",
+        "//src/lib/fdomain/container",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust/fidl_message",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+# TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+# The new libc (//sdk/lib/c:new-libc-bundle) is only available in GN, so only
+# the GN copy links against it when `experimental_libc_opt_in` is set.
+# @bazel2gn:raw_attribute:deps += experimental_libc_deps
+rustc_test(
+    name = "bin_test",
+    crate = ":bin",
+    # Matches the GN unit test output name from rustc_binary("bin").
+    crate_name = "remote_control_bin_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.vsock:fuchsia.hardware.vsock_rust",
+        "//src/lib/fuchsia",
+    ],
+)
+
+fx_packaged_binary(
+    name = "remote_control_packaged_bin",
+    binary = ":bin",
+    binary_name = "remote_control_bin",
+)
+
+fx_component(
+    name = "remote-control-component",
+    compiled_manifest = ":manifest",
+    deps = [":remote_control_packaged_bin"],
+)
+
+# The GN test packages are written by hand above the sentinel in BUILD.gn,
+# because they forward `experimental_libc_package_args`. When
+# `experimental_libc_opt_in` is set, only the GN packages run (with the new
+# libc): //src/developer:bazel_tests excludes the Bazel ones.
+# Packaged binary helper for Bazel test component; GN uses :lib_test directly.
+# @bazel2gn:skip
+fx_packaged_binary(
+    name = "lib_test_packaged_bin",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "remote_control_lib_test",
+)
+
+fx_component_manifest(
+    name = "lib_test-test-driver-manifest",
+    testonly = True,
+    component_name = "test_driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test_driver.cml",
+)
+
+fx_component(
+    name = "lib_test-test-driver",
+    testonly = True,
+    compiled_manifest = ":lib_test-test-driver-manifest",
+    deps = [":lib_test_packaged_bin"],
+)
+
+# bazel2gn does not translate fx_test_component or manifests only referenced by it.
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "lib_test-component-manifest",
+    testonly = True,
+    component_name = "remote_control_lib_test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/remote_control_lib_test.cml",
+)
+
+# bazel2gn does not translate fx_test_component; GN copy stays above sentinel.
+# @bazel2gn:skip
+fx_test_component(
+    name = "lib_test-component",
+    compiled_manifest = ":lib_test-component-manifest",
+)
+
+# GN keeps remote-control-lib-tests above sentinel to forward experimental_libc_package_args.
+# @bazel2gn:skip
+fx_package(
+    name = "remote-control-lib-tests-package",
+    package_name = "remote-control-lib-tests",
+    components = [":lib_test-test-driver"],
+    subpackages = ["//src/connectivity/network/netstack3:package-for-tests"],
+    test_components = [":lib_test-component"],
+)
+
+fx_test(
+    name = "remote-control-lib-tests",
+    max_log_severity = "ERROR",
+    package = ":remote-control-lib-tests-package",
+)
+
+# Needs reviewer attention (bazel2gn skip): GN keeps remote-control-bin-tests
+# above sentinel to forward experimental_libc_package_args
+# (https://fxbug.dev/492249787), which is GN-only.
+# @bazel2gn:skip
+fx_unittest_package(
+    name = "remote-control-bin-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":bin_test"],
 )

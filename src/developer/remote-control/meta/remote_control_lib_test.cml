@@ -9,7 +9,7 @@
     children: [
         {
             name: "test-driver",
-            url: "fuchsia-pkg://fuchsia.com/remote-control-lib-tests#meta/test_driver.cm",
+            url: "#meta/test_driver.cm",
         },
         {
             name: "netstack",
