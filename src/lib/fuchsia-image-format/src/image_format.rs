@@ -546,6 +546,7 @@ pub fn image_format_stride_bytes_per_width_pixel_v2(
         fimages2::PixelFormat::A2B10G10R10 => Ok(4),
         fimages2::PixelFormat::A2R10G10B10 => Ok(4),
         fimages2::PixelFormat::P010 => Ok(2),
+        fimages2::PixelFormat::R16 => Ok(2),
         _ => Err(format_err!(
             "stride_bytes_per_width_pixel not available for pixel_format: {:?}",
             pixel_format
@@ -918,6 +919,10 @@ mod tests {
         assert_eq!(
             4,
             image_format_stride_bytes_per_width_pixel_v2(fimages2::PixelFormat::R8G8B8A8).unwrap()
+        );
+        assert_eq!(
+            2,
+            image_format_stride_bytes_per_width_pixel_v2(fimages2::PixelFormat::R16).unwrap()
         );
         assert!(
             image_format_stride_bytes_per_width_pixel_v2(fimages2::PixelFormat::DoNotCare).is_err()

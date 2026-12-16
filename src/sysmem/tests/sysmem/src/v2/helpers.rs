@@ -904,15 +904,26 @@ pub fn has_alpha_or_x(pixel_format: fimages2::PixelFormat) -> bool {
         | fimages2::PixelFormat::R8
         | fimages2::PixelFormat::R8G8
         | fimages2::PixelFormat::P010
-        | fimages2::PixelFormat::R8G8B8 => false,
+        | fimages2::PixelFormat::R8G8B8
+        | fimages2::PixelFormat::R16 => false,
         other => panic!("has_alpha_or_x missing case for value: {}", other.into_primitive()),
     }
 }
 
-pub fn is_yuv(pixel_format: fimages2::PixelFormat) -> bool {
+/// Returns an example valid `ColorSpace` for `pixel_format` in tests.
+///
+/// Single-channel formats (`R8`, `L8`, `R16`) can also carry Y-only data (and `Passthrough`), even
+/// though this helper returns `Srgb` as a valid default.
+pub fn default_test_color_space(pixel_format: fimages2::PixelFormat) -> fimages2::ColorSpace {
     assert_ne!(pixel_format, fimages2::PixelFormat::DoNotCare);
     assert_ne!(pixel_format, fimages2::PixelFormat::Invalid);
     match pixel_format {
+        fimages2::PixelFormat::P010 => fimages2::ColorSpace::Rec2100,
+        fimages2::PixelFormat::I420
+        | fimages2::PixelFormat::M420
+        | fimages2::PixelFormat::Nv12
+        | fimages2::PixelFormat::Yuy2
+        | fimages2::PixelFormat::Yv12 => fimages2::ColorSpace::Rec709,
         fimages2::PixelFormat::R8G8B8A8
         | fimages2::PixelFormat::B8G8R8A8
         | fimages2::PixelFormat::R2G2B2X2
@@ -923,14 +934,11 @@ pub fn is_yuv(pixel_format: fimages2::PixelFormat) -> bool {
         | fimages2::PixelFormat::R3G3B2
         | fimages2::PixelFormat::R8
         | fimages2::PixelFormat::R8G8
-        | fimages2::PixelFormat::P010
         | fimages2::PixelFormat::R8G8B8
-        | fimages2::PixelFormat::L8 => false,
-        fimages2::PixelFormat::I420
-        | fimages2::PixelFormat::M420
-        | fimages2::PixelFormat::Nv12
-        | fimages2::PixelFormat::Yuy2
-        | fimages2::PixelFormat::Yv12 => true,
-        other => panic!("is_yuv missing case for value: {}", other.into_primitive()),
+        | fimages2::PixelFormat::R16
+        | fimages2::PixelFormat::L8 => fimages2::ColorSpace::Srgb,
+        other => {
+            panic!("default_test_color_space missing case for value: {}", other.into_primitive())
+        }
     }
 }

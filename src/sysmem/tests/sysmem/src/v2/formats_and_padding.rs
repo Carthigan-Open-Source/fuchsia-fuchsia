@@ -8,8 +8,8 @@
 use crate::helpers::{
     AllocatorV2, Format, INF, convert_token_to_collection_v2, create_group_under_token_v2,
     create_initial_token_v2, create_token_under_group_v2, create_token_under_token_v2,
-    has_alpha_or_x, is_yuv, make_single_participant_collection_v2, set_heap_constraints_v2,
-    set_min_camping_constraints_v2, set_picky_constraints_v2,
+    default_test_color_space, has_alpha_or_x, make_single_participant_collection_v2,
+    set_heap_constraints_v2, set_min_camping_constraints_v2, set_picky_constraints_v2,
     set_pixel_format_modifier_constraints_v2, set_specific_constraints_v2,
 };
 use fidl::endpoints::{SynchronousProxy as _, create_endpoints};
@@ -1521,6 +1521,7 @@ pub(crate) fn is_alpha_present_field() {
         fimages2::PixelFormat::A2B10G10R10,
         fimages2::PixelFormat::P010,
         fimages2::PixelFormat::R8G8B8,
+        fimages2::PixelFormat::R16,
     ];
 
     for &pixel_format in PIXEL_FORMATS {
@@ -1547,13 +1548,7 @@ pub(crate) fn is_alpha_present_field() {
                 let parent_collection = convert_token_to_collection_v2(parent_token);
                 let child_collection = convert_token_to_collection_v2(child_token);
 
-                let color_space = if pixel_format == fimages2::PixelFormat::P010 {
-                    fimages2::ColorSpace::Rec2100
-                } else if is_yuv(pixel_format) {
-                    fimages2::ColorSpace::Rec709
-                } else {
-                    fimages2::ColorSpace::Srgb
-                };
+                let color_space = default_test_color_space(pixel_format);
 
                 let mut constraints = fsysmem2::BufferCollectionConstraints {
                     min_buffer_count: Some(1),
@@ -2000,6 +1995,7 @@ pub(crate) fn pad_for_block_size_mini_stress() {
         fimages2::PixelFormat::A2R10G10B10,
         fimages2::PixelFormat::A2B10G10R10,
         fimages2::PixelFormat::R8G8B8,
+        fimages2::PixelFormat::R16,
         fimages2::PixelFormat::Yuy2,
     ];
     // Currently there are no fuchsia.images2.PixelFormatModifier values which could return true
