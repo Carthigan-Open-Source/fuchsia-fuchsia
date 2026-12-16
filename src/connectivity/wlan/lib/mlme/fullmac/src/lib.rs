@@ -375,12 +375,19 @@ mod tests {
     use super::*;
     use crate::device::test_utils::{DriverCall, FakeFullmacDevice, FakeFullmacDeviceMocks};
     use assert_matches::assert_matches;
+    use fidl_fuchsia_wlan_fullmac as fidl_fullmac;
+    use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
     use futures::Future;
     use futures::task::Poll;
     use std::pin::Pin;
     use std::sync::Arc;
+    use wlan_common::fake_fidl_bss_description;
+    use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
+    use wlan_power_manager_testing::{
+        FakeSyncPowerManager, assert_lease_alive, assert_lease_closed, assert_sole_lease_handle,
+    };
 
     #[test]
     fn test_happy_path() {
@@ -536,6 +543,279 @@ mod tests {
         );
     }
 
+    const SME_CONNECTING_WAKE_LEASE: &str = "sme-connecting";
+    const SME_ROAMING_WAKE_LEASE: &str = "sme-roaming";
+
+    struct WakeLeaseTestFixture<F> {
+        power_manager: Arc<FakeSyncPowerManager>,
+        test_fut: Pin<Box<F>>,
+        bss: fidl_ieee80211::BssDescription,
+        fullmac_ifc_proxy: fidl_fullmac::WlanFullmacImplIfcProxy,
+        client_sme_proxy: fidl_sme::ClientSmeProxy,
+        // Declared last so the future and FIDL proxies drop before `TestExecutor`.
+        h: TestHelper,
+    }
+
+    fn set_up_wake_lease_test() -> WakeLeaseTestFixture<impl Future<Output = Result<(), zx::Status>>>
+    {
+        let power_manager = Arc::new(FakeSyncPowerManager::new());
+        let (mut h, mut test_fut) =
+            TestHelper::set_up_with_options(true, Arc::clone(&power_manager) as _);
+
+        // Configure an open 2.4 GHz channel-1 BSS matching the fake device's advertised band caps.
+        let bss = fake_fidl_bss_description!(
+            protection => FakeProtectionCfg::Open,
+            channel: wlan_common::channel::Channel::new(
+                1,
+                wlan_common::channel::Bandwidth::Cbw20,
+                fidl_ieee80211::WlanBand::TwoGhz,
+            ),
+            rates: vec![2, 4, 11],
+        );
+        h.fake_device.lock().query_device_info_mock.as_mut().unwrap().band_caps =
+            Some(vec![fidl_fullmac::BandCapability {
+                band: Some(fidl_ieee80211::WlanBand::TwoGhz),
+                basic_rates: Some(vec![2, 4, 11]),
+                primary_channels: Some(vec![fidl_ieee80211::ChannelNumber {
+                    band: fidl_ieee80211::WlanBand::TwoGhz,
+                    number: 1,
+                }]),
+                ..Default::default()
+            }]);
+
+        // Boot MLME/SME and extract the driver-to-MLME indication proxy plus the ClientSme proxy.
+        assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        assert_matches!(h.startup_receiver.try_recv(), Ok(Some(Ok(()))));
+
+        let fullmac_ifc_proxy =
+            h.fake_device.lock().fullmac_ifc_client_end.take().unwrap().into_proxy();
+        let (client_sme_proxy, client_sme_server) =
+            fidl::endpoints::create_proxy::<fidl_sme::ClientSmeMarker>();
+        let mut get_client_sme_fut =
+            h.generic_sme_proxy.as_ref().unwrap().get_client_sme(client_sme_server);
+        assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        assert_matches!(h.exec.run_until_stalled(&mut get_client_sme_fut), Poll::Ready(Ok(Ok(()))));
+
+        WakeLeaseTestFixture {
+            power_manager,
+            h,
+            test_fut,
+            bss,
+            fullmac_ifc_proxy,
+            client_sme_proxy,
+        }
+    }
+
+    impl<F: Future<Output = Result<(), zx::Status>>> WakeLeaseTestFixture<F> {
+        fn connect_open_bss(&mut self) -> fidl_sme::ConnectTransactionEventStream {
+            let (connect_txn, connect_txn_server) =
+                fidl::endpoints::create_proxy::<fidl_sme::ConnectTransactionMarker>();
+            let mut connect_txn_stream = connect_txn.take_event_stream();
+            let connect_req = fidl_sme::ConnectRequest {
+                ssid: b"foo".to_vec(),
+                bss_description: self.bss.clone(),
+                multiple_bss_candidates: false,
+                authentication: fidl_internal::Authentication {
+                    protocol: fidl_internal::Protocol::Open,
+                    credentials: None,
+                },
+                deprecated_scan_type: fidl_common::ScanType::Passive,
+            };
+            // Issue Connect and confirm SME immediately acquires its "sme-connecting" lease.
+            self.client_sme_proxy.connect(&connect_req, Some(connect_txn_server)).unwrap();
+            assert_matches!(self.h.exec.run_until_stalled(&mut self.test_fut), Poll::Pending);
+            assert_eq!(self.power_manager.active_leases.lock().len(), 1);
+            assert_eq!(self.power_manager.active_leases.lock()[0].0, SME_CONNECTING_WAKE_LEASE);
+
+            // Confirm association and verify the lease remains held while OnConnectResult is queued.
+            let mut connect_conf_fut = self.fullmac_ifc_proxy.connect_conf(
+                &fidl_fullmac::WlanFullmacImplIfcConnectConfRequest {
+                    peer_sta_address: Some(self.bss.bssid),
+                    result_code: Some(fidl_ieee80211::StatusCode::Success),
+                    association_id: Some(1),
+                    association_ies: Some(vec![]),
+                    ..Default::default()
+                },
+            );
+            assert_matches!(self.h.exec.run_until_stalled(&mut self.test_fut), Poll::Pending);
+            assert_matches!(
+                self.h.exec.run_until_stalled(&mut connect_conf_fut),
+                Poll::Ready(Ok(()))
+            );
+            assert_lease_alive(&self.power_manager.active_leases.lock()[0].1);
+
+            // Receive OnConnectResult, match its token to "sme-connecting", and verify dropping it
+            // closes the server peer (SME released its own handle upon leaving Connecting).
+            let received_connect_lease = assert_matches!(
+                self.h.exec.run_until_stalled(&mut connect_txn_stream.next()),
+                Poll::Ready(Some(Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult {
+                    result,
+                    wake_lease: Some(lease),
+                }))) => {
+                    assert_eq!(result.code, fidl_ieee80211::StatusCode::Success);
+                    lease
+                }
+            );
+            assert_sole_lease_handle(
+                received_connect_lease,
+                &self.power_manager.active_leases.lock()[0].1,
+            );
+            connect_txn_stream
+        }
+    }
+
+    // Verifies SME duplicates its "sme-connecting" lease onto OnConnectResult and drops its own
+    // handle upon leaving Connecting.
+    #[test]
+    fn test_wake_lease_connect_result() {
+        let mut f = set_up_wake_lease_test();
+        let _ = f.connect_open_bss();
+    }
+
+    // Verifies RoamStartInd holds the driver wake_lease while SME acquires "sme-roaming", then
+    // immediately releases the driver lease (one-hop handoff) and forwards a duplicate of
+    // "sme-roaming" on OnRoamResult when RoamResultInd completes.
+    #[test]
+    fn test_wake_lease_roam_handoff() {
+        let mut f = set_up_wake_lease_test();
+        let mut connect_txn_stream = f.connect_open_bss();
+
+        // Watch the driver lease to verify make-before-break ordering: it must still be open at the
+        // moment SME requests "sme-roaming" from the power manager.
+        let (roam_start_lease, roam_start_peer) = zx::EventPair::create();
+        f.power_manager
+            .watch_driver_lease(roam_start_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap());
+
+        // Deliver RoamStartInd and verify the driver lease is dropped once "sme-roaming" is held.
+        let mut roam_start_fut = f.fullmac_ifc_proxy.roam_start_ind(
+            fidl_fullmac::WlanFullmacImplIfcRoamStartIndRequest {
+                selected_bss: Some(f.bss.clone()),
+                selected_bssid: Some(f.bss.bssid),
+                original_association_maintained: Some(true),
+                wake_lease: Some(roam_start_lease),
+                ..Default::default()
+            },
+        );
+        assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
+        assert_matches!(f.h.exec.run_until_stalled(&mut roam_start_fut), Poll::Ready(Ok(())));
+        assert_eq!(f.power_manager.active_leases.lock().len(), 2);
+        assert_eq!(f.power_manager.active_leases.lock()[1].0, SME_ROAMING_WAKE_LEASE);
+        assert!(f.power_manager.was_driver_lease_alive_at_take(SME_ROAMING_WAKE_LEASE));
+        assert_lease_closed(&roam_start_peer);
+        assert_lease_alive(&f.power_manager.active_leases.lock()[1].1);
+
+        // Complete the roam with a separate driver lease; SME drops it immediately because
+        // "sme-roaming" already covers the transition and stays queued on OnRoamResult.
+        let (roam_result_lease, roam_result_peer) = zx::EventPair::create();
+        let mut roam_result_fut = f.fullmac_ifc_proxy.roam_result_ind(
+            fidl_fullmac::WlanFullmacImplIfcRoamResultIndRequest {
+                selected_bssid: Some(f.bss.bssid),
+                status_code: Some(fidl_ieee80211::StatusCode::Success),
+                original_association_maintained: Some(false),
+                target_bss_authenticated: Some(true),
+                association_id: Some(2),
+                association_ies: Some(vec![]),
+                wake_lease: Some(roam_result_lease),
+                ..Default::default()
+            },
+        );
+        assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
+        assert_matches!(f.h.exec.run_until_stalled(&mut roam_result_fut), Poll::Ready(Ok(())));
+        assert_lease_closed(&roam_result_peer);
+        assert_lease_alive(&f.power_manager.active_leases.lock()[1].1);
+
+        // Receive OnRoamResult, verify it duplicates "sme-roaming", and confirm drop closes it.
+        let received_roam_result_lease = assert_matches!(
+            f.h.exec.run_until_stalled(&mut connect_txn_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult {
+                result,
+                wake_lease: Some(lease),
+            }))) => {
+                assert_eq!(result.status_code, fidl_ieee80211::StatusCode::Success);
+                lease
+            }
+        );
+        assert_sole_lease_handle(
+            received_roam_result_lease,
+            &f.power_manager.active_leases.lock()[1].1,
+        );
+    }
+
+    // Verifies DisassocInd holds the driver wake_lease while SME acquires its reconnect
+    // "sme-connecting" lease, releases the driver lease, and duplicates "sme-connecting" onto
+    // both OnDisconnect { is_sme_reconnecting: true } and OnConnectResult { is_reconnect: true }.
+    #[test]
+    fn test_wake_lease_disassoc_reconnect_handoff() {
+        let mut f = set_up_wake_lease_test();
+        let mut connect_txn_stream = f.connect_open_bss();
+
+        // Watch disassoc_lease to verify it remains alive while SME acquires the reconnect lease.
+        let (disassoc_lease, disassoc_peer) = zx::EventPair::create();
+        f.power_manager
+            .watch_driver_lease(disassoc_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap());
+
+        // Send DisassocInd and verify the driver lease closes after handoff to "sme-connecting".
+        let mut disassoc_fut =
+            f.fullmac_ifc_proxy.disassoc_ind(fidl_fullmac::WlanFullmacImplIfcDisassocIndRequest {
+                peer_sta_address: Some(f.bss.bssid),
+                reason_code: Some(fidl_ieee80211::ReasonCode::ReasonInactivity),
+                locally_initiated: Some(false),
+                wake_lease: Some(disassoc_lease),
+                ..Default::default()
+            });
+        assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
+        assert_matches!(f.h.exec.run_until_stalled(&mut disassoc_fut), Poll::Ready(Ok(())));
+        assert_eq!(f.power_manager.active_leases.lock().len(), 2);
+        assert_eq!(f.power_manager.active_leases.lock()[1].0, SME_CONNECTING_WAKE_LEASE);
+        assert!(f.power_manager.was_driver_lease_alive_at_take(SME_CONNECTING_WAKE_LEASE));
+        assert_lease_closed(&disassoc_peer);
+        let sme_reconnect_server_koid = f.power_manager.active_leases.lock()[1].1.koid().unwrap();
+
+        // Confirm OnDisconnect carries a duplicate of the reconnect "sme-connecting" lease.
+        let received_disassoc_lease = assert_matches!(
+            f.h.exec.run_until_stalled(&mut connect_txn_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect {
+                info: fidl_sme::DisconnectInfo { is_sme_reconnecting: true, .. },
+                wake_lease: Some(lease),
+            }))) => lease
+        );
+        assert_eq!(
+            received_disassoc_lease.basic_info().unwrap().related_koid,
+            sme_reconnect_server_koid
+        );
+        drop(received_disassoc_lease);
+        // SME's own "sme-connecting" lease remains alive across the ongoing reconnect attempt.
+        assert_lease_alive(&f.power_manager.active_leases.lock()[1].1);
+
+        // Finish reconnecting and verify OnConnectResult carries a duplicate of that same reconnect
+        // lease, which closes once the receiver drops it.
+        let mut reconnect_conf_fut =
+            f.fullmac_ifc_proxy.connect_conf(&fidl_fullmac::WlanFullmacImplIfcConnectConfRequest {
+                peer_sta_address: Some(f.bss.bssid),
+                result_code: Some(fidl_ieee80211::StatusCode::Success),
+                association_id: Some(2),
+                association_ies: Some(vec![]),
+                ..Default::default()
+            });
+        assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
+        assert_matches!(f.h.exec.run_until_stalled(&mut reconnect_conf_fut), Poll::Ready(Ok(())));
+        let received_reconnect_lease = assert_matches!(
+            f.h.exec.run_until_stalled(&mut connect_txn_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult {
+                result: fidl_sme::ConnectResult {
+                    code: fidl_ieee80211::StatusCode::Success,
+                    is_reconnect: true,
+                    ..
+                },
+                wake_lease: Some(lease),
+            }))) => lease
+        );
+        assert_sole_lease_handle(
+            received_reconnect_lease,
+            &f.power_manager.active_leases.lock()[1].1,
+        );
+    }
+
     struct TestHelper {
         fake_device: Arc<Mutex<FakeFullmacDeviceMocks>>,
         driver_event_sender: mpsc::UnboundedSender<FullmacDriverEvent>,
@@ -555,6 +835,13 @@ mod tests {
 
         pub fn set_up_with_usme_bootstrap(
             bootstrap: bool,
+        ) -> (Self, Pin<Box<impl Future<Output = Result<(), zx::Status>>>>) {
+            Self::set_up_with_options(bootstrap, Arc::new(()))
+        }
+
+        pub fn set_up_with_options(
+            bootstrap: bool,
+            power_manager: Arc<dyn SyncPowerManager>,
         ) -> (Self, Pin<Box<impl Future<Output = Result<(), zx::Status>>>>) {
             let exec = fasync::TestExecutor::new();
 
@@ -586,7 +873,7 @@ mod tests {
                 driver_event_stream,
                 inspector,
                 startup_sender,
-                Arc::new(()),
+                power_manager,
             ));
 
             let test_helper = TestHelper {

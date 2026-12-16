@@ -104,6 +104,7 @@ rustc_test("wlan-fullmac-mlme_test") {
            "//third_party/rust_crates:thiserror",
          ] +
          [
+           "//src/connectivity/wlan/lib/power_manager:power_manager_testing",
            "//src/lib/fuchsia",
            "//src/lib/fuchsia-sync",
            "//third_party/rust_crates:assert_matches",

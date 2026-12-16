@@ -18,6 +18,7 @@ use fullmac_helpers::{COMPATIBLE_OPEN_BSS, COMPATIBLE_WPA2_BSS, COMPATIBLE_WPA3_
 use futures::StreamExt;
 use ieee80211::{MacAddr, MacAddrBytes};
 use wlan_common::random_fidl_bss_description;
+use wlan_power_manager_testing::assert_sole_lease_handle;
 use wlan_rsn::key::Tk;
 use wlan_rsn::key::exchange::Key;
 use wlan_rsn::rsna::{AuthStatus, SecAssocStatus, SecAssocUpdate, UpdateSink};
@@ -950,12 +951,14 @@ async fn test_remote_deauth() {
     let (_client_sme_proxy, mut connect_txn_event_stream, mut fullmac_driver) =
         setup_connected_to_open_bss(FullmacDriverConfig { ..Default::default() }).await;
 
+    let (deauth_lease, deauth_peer) = zx::EventPair::create();
     fullmac_driver
         .ifc_proxy
         .deauth_ind(fidl_fullmac::WlanFullmacImplIfcDeauthIndRequest {
             peer_sta_address: Some(COMPATIBLE_OPEN_BSS.bssid.to_array()),
             reason_code: Some(fidl_ieee80211::ReasonCode::UnspecifiedReason),
             locally_initiated: Some(false),
+            wake_lease: Some(deauth_lease),
             ..Default::default()
         })
         .await
@@ -969,7 +972,7 @@ async fn test_remote_deauth() {
                 .expect("Failed to respond to OnLinkStateChanged");
     });
 
-    assert_matches!(
+    let received_deauth_lease = assert_matches!(
         connect_txn_event_stream.next().await,
         Some(Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect {
             info: fidl_sme::DisconnectInfo {
@@ -979,9 +982,11 @@ async fn test_remote_deauth() {
                     reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason
                 }),
             },
-            ..
-        }))
+            wake_lease: Some(lease),
+        })) => lease
     );
+    // Confirm the driver lease passes straight through and closes once the caller drops it.
+    assert_sole_lease_handle(received_deauth_lease, &deauth_peer);
 }
 
 #[fuchsia::test]
@@ -1205,4 +1210,175 @@ async fn test_wmm_status() {
     assert!(wmm_ac_params_eq(&wmm_params.ac_bk_params, &sme_wmm_status.ac_bk_params));
     assert!(wmm_ac_params_eq(&wmm_params.ac_vi_params, &sme_wmm_status.ac_vi_params));
     assert!(wmm_ac_params_eq(&wmm_params.ac_vo_params, &sme_wmm_status.ac_vo_params));
+}
+
+// Verifies OnRssiThresholdBreached wake_lease pass-through across the testcontroller-driver FIDL
+// bridge and real MLME/SME components.
+#[fuchsia::test]
+async fn test_wake_lease_propagation_rssi_threshold_breached() {
+    let (_client_sme_proxy, mut connect_txn_event_stream, fullmac_driver) =
+        setup_connected_to_open_bss(FullmacDriverConfig { ..Default::default() }).await;
+
+    let (rssi_lease, rssi_peer) = zx::EventPair::create();
+    fullmac_driver
+        .ifc_proxy
+        .on_rssi_threshold_breached(
+            fidl_fullmac::WlanFullmacImplIfcOnRssiThresholdBreachedRequest {
+                cur_rssi_dbm: Some(-70),
+                wake_lease: Some(rssi_lease),
+                ..Default::default()
+            },
+        )
+        .expect("Failed to send OnRssiThresholdBreached");
+
+    let received_rssi_lease = assert_matches!(
+        connect_txn_event_stream.next().await,
+        Some(Ok(fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached {
+            cur_rssi_dbm: -70,
+            wake_lease: Some(lease),
+        })) => lease
+    );
+    // Confirm the event carries the original driver token and no extra handle is retained.
+    assert_sole_lease_handle(received_rssi_lease, &rssi_peer);
+}
+
+// Verifies OnScheduledScanMatchesAvailable wake_lease pass-through across the testcontroller-driver
+// FIDL bridge and real MLME/SME components.
+#[fuchsia::test]
+async fn test_wake_lease_propagation_scheduled_scan_matches_available() {
+    let (client_sme_proxy, _connect_txn_event_stream, mut fullmac_driver) =
+        setup_connected_to_open_bss(FullmacDriverConfig { ..Default::default() }).await;
+
+    // Start a scheduled scan while acknowledging the driver request concurrently to get txn_id.
+    let (sched_scan_txn, sched_scan_txn_server) =
+        fidl::endpoints::create_proxy::<fidl_sme::ScheduledScanTransactionMarker>();
+    let mut sched_scan_event_stream = sched_scan_txn.take_event_stream();
+    let start_sched_scan_fut = client_sme_proxy.start_scheduled_scan(
+        &fidl_common::ScheduledScanRequest { ..Default::default() },
+        sched_scan_txn_server,
+    );
+    let driver_sched_scan_fut = async {
+        assert_matches!(
+            fullmac_driver.request_stream.next().await,
+            fidl_fullmac::WlanFullmacImpl_Request::StartScheduledScan { payload, responder } => {
+                responder.send(Ok(())).expect("Failed to respond to StartScheduledScan");
+                payload.txn_id.expect("Missing txn_id")
+            }
+        )
+    };
+    let (start_res, sched_scan_txn_id) =
+        futures::join!(start_sched_scan_fut, driver_sched_scan_fut);
+    start_res.expect("FIDL error").expect("StartScheduledScan error");
+
+    // Emit a match event carrying a driver lease and confirm pass-through without retaining a copy.
+    let (sched_scan_lease, sched_scan_peer) = zx::EventPair::create();
+    fullmac_driver
+        .ifc_proxy
+        .on_scheduled_scan_matches_available(
+            fidl_fullmac::WlanFullmacImplIfcOnScheduledScanMatchesAvailableRequest {
+                txn_id: Some(sched_scan_txn_id),
+                wake_lease: Some(sched_scan_lease),
+                ..Default::default()
+            },
+        )
+        .expect("Failed to send OnScheduledScanMatchesAvailable");
+
+    let received_sched_scan_lease = assert_matches!(
+        sched_scan_event_stream.next().await,
+        Some(Ok(fidl_sme::ScheduledScanTransactionEvent::OnScheduledScanMatchesAvailable {
+            wake_lease: Some(lease),
+            ..
+        })) => lease
+    );
+    assert_sole_lease_handle(received_sched_scan_lease, &sched_scan_peer);
+    // Close the scheduled-scan channel and ack StopScheduledScan to keep request_stream drained.
+    drop(sched_scan_event_stream);
+    drop(sched_scan_txn);
+    assert_matches!(
+        fullmac_driver.request_stream.next().await,
+        fidl_fullmac::WlanFullmacImpl_Request::StopScheduledScan { responder, .. } => {
+            responder.send(Ok(())).expect("Failed to respond to StopScheduledScan");
+        }
+    );
+}
+
+// Verifies RoamStartInd and RoamResultInd forward across testcontroller-driver and SME falls back
+// to the driver wake_lease when ActivityGovernor is unavailable in this driver-only test realm.
+#[fuchsia::test]
+async fn test_wake_lease_propagation_roam() {
+    let (_client_sme_proxy, mut connect_txn_event_stream, mut fullmac_driver) =
+        setup_connected_to_open_bss(FullmacDriverConfig { ..Default::default() }).await;
+
+    // Use a distinct BSSID and separate leases for start vs. completion to confirm which lease SME
+    // retains across the roam.
+    let mut roam_bss = COMPATIBLE_OPEN_BSS.clone();
+    roam_bss.bssid = [2, 2, 2, 2, 2, 2].into();
+    let (roam_start_lease, roam_start_peer) = zx::EventPair::create();
+    let (roam_result_lease, roam_result_peer) = zx::EventPair::create();
+
+    let driver_roam_fut = async {
+        // RoamStartInd with original_association_maintained = false transitions the link offline.
+        fullmac_driver
+            .ifc_proxy
+            .roam_start_ind(fidl_fullmac::WlanFullmacImplIfcRoamStartIndRequest {
+                selected_bss: Some(roam_bss.clone().into()),
+                selected_bssid: Some(roam_bss.bssid.to_array()),
+                original_association_maintained: Some(false),
+                wake_lease: Some(roam_start_lease),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to send RoamStartInd");
+
+        assert_matches!(
+            fullmac_driver.request_stream.next().await,
+            fidl_fullmac::WlanFullmacImpl_Request::OnLinkStateChanged { payload, responder } => {
+                assert_eq!(payload.online, Some(false));
+                responder.send().expect("Failed to respond to OnLinkStateChanged");
+            }
+        );
+
+        // Successful RoamResultInd restores link state online with a second (superseded) lease.
+        fullmac_driver
+            .ifc_proxy
+            .roam_result_ind(fidl_fullmac::WlanFullmacImplIfcRoamResultIndRequest {
+                selected_bssid: Some(roam_bss.bssid.to_array()),
+                status_code: Some(fidl_ieee80211::StatusCode::Success),
+                original_association_maintained: Some(false),
+                target_bss_authenticated: Some(true),
+                association_id: Some(2),
+                association_ies: Some(vec![]),
+                wake_lease: Some(roam_result_lease),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to send RoamResultInd");
+
+        assert_matches!(
+            fullmac_driver.request_stream.next().await,
+            fidl_fullmac::WlanFullmacImpl_Request::OnLinkStateChanged { payload, responder } => {
+                assert_eq!(payload.online, Some(true));
+                responder.send().expect("Failed to respond to OnLinkStateChanged");
+            }
+        );
+    };
+
+    let (roam_event, ()) = futures::join!(connect_txn_event_stream.next(), driver_roam_fut);
+    let received_roam_lease = assert_matches!(
+        roam_event,
+        Some(Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult {
+            result,
+            wake_lease: Some(lease),
+        })) => {
+            assert_eq!(result.status_code, fidl_ieee80211::StatusCode::Success);
+            assert_eq!(result.bssid, roam_bss.bssid.to_array());
+            lease
+        }
+    );
+    // Confirm OnRoamResult carries the fallback roam_start_lease with no retained copy, and wait
+    // for the superseded roam_result_lease (dropped by SME after queuing OnRoamResult) to close.
+    assert_sole_lease_handle(received_roam_lease, &roam_start_peer);
+    let _ = fuchsia_async::OnSignals::new(&roam_result_peer, zx::Signals::EVENTPAIR_PEER_CLOSED)
+        .await
+        .expect("roam_result_peer did not close");
 }
