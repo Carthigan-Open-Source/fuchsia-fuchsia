@@ -1290,16 +1290,12 @@ impl DynamicFileSource for ProcMountsFileSource {
         // entire list in one go. Should we have a BTreeMap<u64, Weak<Mount>> in the Namespace?
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
-        for_each_mount(&self.namespace.root_mount, &mut |mount| {
-            let mountpoint = mount.mountpoint().unwrap_or_else(|| mount.root());
-            if !mountpoint.is_descendant_of(&self.root) {
-                return Ok(());
-            }
+        for_each_visible_mount(&self.root, &self.namespace, &mut |mount, _parent, path| {
             write!(
                 sink,
                 "{} {} {} {}{}",
                 mount.fs.options.source_for_display(),
-                mountpoint.path_from_root(Some(&self.root)).into_path(),
+                path,
                 mount.fs.name(),
                 // Report the union of the FileSystem and Mount flags, as well as any FileSystem-
                 // or LSM-specific options.
@@ -1308,8 +1304,7 @@ impl DynamicFileSource for ProcMountsFileSource {
             )?;
             writeln!(sink, " 0 0")?;
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 }
 
@@ -1381,13 +1376,7 @@ impl DynamicFileSource for ProcMountinfoFile {
         // entire list in one go. Should we have a BTreeMap<u64, Weak<Mount>> in the Namespace?
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
-        for_each_mount(&self.namespace.root_mount, &mut |mount| {
-            let mountpoint = mount.mountpoint().unwrap_or_else(|| mount.root());
-            if !mountpoint.is_descendant_of(&self.root) {
-                return Ok(());
-            }
-            // Can't fail, mountpoint() and root() can't return a NamespaceNode with no mount
-            let parent = mountpoint.mount.as_ref().unwrap();
+        for_each_visible_mount(&self.root, &self.namespace, &mut |mount, parent, path| {
             write!(
                 sink,
                 "{} {} {} {} {} {}",
@@ -1395,7 +1384,7 @@ impl DynamicFileSource for ProcMountinfoFile {
                 parent.id,
                 mount.root.node.fs().dev_id,
                 path_from_fs_root(&mount.root),
-                mountpoint.path_from_root(Some(&self.root)).into_path(),
+                path,
                 mount.mount_flags(),
             )?;
             if let Some(peer_group) = mount.peer_group() {
@@ -1415,9 +1404,35 @@ impl DynamicFileSource for ProcMountinfoFile {
                 mount.fs.format_options(current_task.kernel())?,
             )?;
             Ok(())
-        })?;
-        Ok(())
+        })
     }
+}
+
+fn visible_parent_and_path(
+    root: &NamespaceNode,
+    ns: &Namespace,
+    mount: &MountHandle,
+) -> Option<(MountHandle, FsString)> {
+    let mountpoint =
+        if Arc::ptr_eq(mount, &ns.root_mount) { mount.root() } else { mount.mountpoint()? };
+    let PathWithReachability::Reachable(path) = mountpoint.path_from_root(Some(root)) else {
+        return None;
+    };
+    let parent = mountpoint.mount.handle.expect("mountpoint always has a mount");
+    Some((parent, path))
+}
+
+fn for_each_visible_mount(
+    root: &NamespaceNode,
+    ns: &Namespace,
+    callback: &mut impl FnMut(&MountHandle, &MountHandle, FsString) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    for_each_mount(&ns.root_mount, &mut |mount| {
+        let Some((parent, path)) = visible_parent_and_path(root, ns, mount) else {
+            return Ok(());
+        };
+        callback(mount, &parent, path)
+    })
 }
 
 fn for_each_mount<E>(
@@ -2814,7 +2829,7 @@ impl Drop for Submount {
 
 #[cfg(test)]
 mod test {
-    use super::fstorage_cache;
+    use super::{for_each_visible_mount, fstorage_cache};
     use crate::fs::tmpfs::TmpFs;
     use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
@@ -2828,10 +2843,10 @@ mod test {
     use crate::vfs::{
         CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
         FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
-        FileWriteGuardMode, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, LookupContext,
-        MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, PathWithReachability,
-        RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WeakFileHandle, WhatToMount,
-        fileops_impl_noop_sync, fs_node_impl_dir_readonly, new_memfd,
+        FileWriteGuardMode, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
+        LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
+        PathWithReachability, RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WeakFileHandle,
+        WhatToMount, fileops_impl_noop_sync, fs_node_impl_dir_readonly, new_memfd,
     };
     use futures::TryStreamExt as _;
     use starnix_sync::Mutex;
@@ -4621,6 +4636,118 @@ mod test {
             )
             .unwrap();
             assert!(escaped_nested.lookup_cached_child("leaf".into()).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_for_each_visible_mount_chroot_filtering() {
+        spawn_kernel_and_run(async |current_task| {
+            let root_fs = TmpFs::new_fs(current_task.kernel());
+            for name in ["outside", "jail"] {
+                root_fs.root().create_dir(&current_task, name.into()).expect("mkdir");
+            }
+            let ns = Namespace::new(root_fs);
+            let outside_root = mount_tmpfs(&current_task, &ns.root(), "outside");
+            let jail_root = mount_tmpfs(&current_task, &ns.root(), "jail");
+            for name in ["inner", "subdir"] {
+                jail_root.entry.create_dir(&current_task, name.into()).expect("mkdir");
+            }
+            let inner_root = mount_tmpfs(&current_task, &jail_root, "inner");
+            let subdir = lookup(&current_task, &jail_root, "subdir");
+            subdir.entry.create_dir(&current_task, "deep".into()).expect("mkdir deep");
+            let deep_root = mount_tmpfs(&current_task, &subdir, "deep");
+
+            let id_of = |node: &NamespaceNode| node.mount_if_root().expect("mount root").id;
+            let root_id = ns.root_mount.id;
+            let (outside_id, jail_id, inner_id, deep_id) =
+                (id_of(&outside_root), id_of(&jail_root), id_of(&inner_root), id_of(&deep_root));
+
+            let collect_mounts = |root: &NamespaceNode| {
+                let mut entries: Vec<(u64, u64, FsString)> = Vec::new();
+                for_each_visible_mount(root, &ns, &mut |mount, parent, path| {
+                    entries.push((mount.id, parent.id, path));
+                    Ok(())
+                })
+                .expect("for_each_visible_mount");
+                entries.sort();
+                entries
+            };
+
+            let mut expected_all = vec![
+                (root_id, root_id, FsString::from("/")),
+                (outside_id, root_id, FsString::from("/outside")),
+                (jail_id, root_id, FsString::from("/jail")),
+                (inner_id, jail_id, FsString::from("/jail/inner")),
+                (deep_id, jail_id, FsString::from("/jail/subdir/deep")),
+            ];
+            expected_all.sort();
+            assert_eq!(collect_mounts(&ns.root()), expected_all);
+
+            // Chrooting onto a mountpoint omits `ns.root_mount` and outside mounts, reports `/`
+            // for the chroot mount, and reports chroot-relative paths for nested submounts.
+            let mut expected_jail = vec![
+                (jail_id, root_id, FsString::from("/")),
+                (inner_id, jail_id, FsString::from("/inner")),
+                (deep_id, jail_id, FsString::from("/subdir/deep")),
+            ];
+            expected_jail.sort();
+            assert_eq!(collect_mounts(&jail_root), expected_jail);
+
+            // Chrooting into a subdirectory inside `jail` omits `jail` itself and keeps only
+            // mounts reachable beneath that subdirectory.
+            assert_eq!(collect_mounts(&subdir), vec![(deep_id, jail_id, FsString::from("/deep"))]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_for_each_visible_mount_skips_detached_mount() {
+        spawn_kernel_and_run(async |current_task| {
+            let root_fs = TmpFs::new_fs(current_task.kernel());
+            for name in ["a", "b"] {
+                root_fs.root().create_dir(&current_task, name.into()).expect("mkdir");
+            }
+            let ns = Namespace::new(root_fs);
+            // Keep strong `NamespaceNode` references alive so `for_each_mount` upgrades the
+            // snapshotted weak reference to the detached sibling mount and exercises
+            // `mount.mountpoint() == None`.
+            let mut siblings = [
+                Some(mount_tmpfs(&current_task, &ns.root(), "a")),
+                Some(mount_tmpfs(&current_task, &ns.root(), "b")),
+            ];
+
+            let root = ns.root();
+            let mut visited: Vec<(u64, FsString)> = Vec::new();
+            let mut detached_root = None;
+            for_each_visible_mount(&root, &ns, &mut |mount, _parent, path| {
+                visited.push((mount.id, path));
+                if detached_root.is_none() && !Arc::ptr_eq(mount, &ns.root_mount) {
+                    let other = siblings
+                        .iter_mut()
+                        .find(|slot| {
+                            slot.as_ref().is_some_and(|n| {
+                                !Arc::ptr_eq(n.mount_if_root().expect("sibling mount"), mount)
+                            })
+                        })
+                        .and_then(Option::take)
+                        .expect("sibling to detach");
+                    other.unmount(UnmountFlags::DETACH).expect("detach sibling");
+                    detached_root = Some(other);
+                }
+                Ok(())
+            })
+            .expect("for_each_visible_mount");
+
+            let detached_root = detached_root.expect("should have detached sibling submount");
+            let detached_mount = detached_root.mount_if_root().expect("detached mount").clone();
+            assert_eq!(visited.len(), 2);
+            assert!(visited.iter().any(|(id, path)| *id == ns.root_mount.id && path == "/"));
+            assert!(!visited.iter().any(|(id, _)| *id == detached_mount.id));
+            assert!(detached_mount.mountpoint().is_none());
+            // Regression check: even when chrooted onto the detached mount itself,
+            // `visible_parent_and_path` skips it instead of falling back to `mount.root()`.
+            assert!(super::visible_parent_and_path(&detached_root, &ns, &detached_mount).is_none());
         })
         .await;
     }
