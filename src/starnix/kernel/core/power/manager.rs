@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::power::{SuspendState, SuspendStats};
-use crate::task::CurrentTask;
+use crate::task::{CurrentTask, KernelThreads};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -14,6 +14,7 @@ use fidl::endpoints::Proxy;
 use fidl_fuchsia_power_observability as fobs;
 use fidl_fuchsia_session_power as fpower;
 use fidl_fuchsia_starnix_runner as frunner;
+use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_inspect as inspect;
 use fuchsia_inspect::ArrayProperty;
@@ -95,6 +96,9 @@ pub enum WakeupSourceOrigin {
     WakeLock(String),
     Epoll(crate::vfs::EpollKey),
     HAL(String),
+    /// External wakeup sources are those originating from the Fuchsia platform itself, commonly via
+    /// the WakeGroup FIDL API.
+    External(zx::Koid, String),
 }
 
 impl std::string::ToString for WakeupSourceOrigin {
@@ -103,6 +107,7 @@ impl std::string::ToString for WakeupSourceOrigin {
             WakeupSourceOrigin::WakeLock(lock) => lock.clone(),
             WakeupSourceOrigin::Epoll(key) => format!("[epoll] {}", key),
             WakeupSourceOrigin::HAL(lock) => format!("[HAL] {}", lock),
+            WakeupSourceOrigin::External(_, name) => name.clone(),
         }
     }
 }
@@ -154,6 +159,27 @@ pub struct SuspendResumeManagerInner {
 
     /// Callbacks invoked immediately before and after container suspension.
     suspend_callbacks: Vec<Arc<dyn SuspendCallbacks>>,
+
+    /// Monotonic identifier assigned to each watched external wake source registration so a
+    /// cancelled watcher cannot interfere with a subsequent registration for the same koid.
+    next_external_wake_source_id: u64,
+}
+
+/// Port key used by `WatchedExternalSource::active_port` to retain queued active transitions even
+/// if the external handle returns to inactive before the background watcher is polled.
+const ACTIVE_PORT_KEY: u64 = 1;
+
+#[derive(Debug)]
+struct WatchedExternalSource {
+    watcher_id: u64,
+    origin: WakeupSourceOrigin,
+    /// Dropping this handle signals `EVENTPAIR_PEER_CLOSED` to cancel the watcher.
+    _cancel_on_drop: zx::EventPair,
+    /// Dedicated port holding an armed oneshot `wait_async` for `signals` whenever `origin` is
+    /// inactive so short `inactive -> active -> inactive` pulses are observed across watcher
+    /// scheduling and re-arm windows.
+    active_port: zx::Port,
+    active_wait_armed: bool,
 }
 
 #[derive(Debug)]
@@ -164,12 +190,66 @@ struct ExternalWakeSource {
     signals: zx::Signals,
     /// The name of the wake source.
     name: String,
+    /// Present when the source also defines mutually exclusive inactive signals and is mirrored
+    /// into `wakeup_sources` by a background watcher.
+    watched: Option<WatchedExternalSource>,
+}
+
+enum QueuedActivation {
+    Pending,
+    Activated,
+    Stopped,
+}
+
+impl ExternalWakeSource {
+    fn is_active(&self) -> bool {
+        self.handle.wait_one(self.signals, zx::MonotonicInstant::INFINITE_PAST).is_ok()
+    }
+
+    fn arm_active_wait(&mut self) -> Result<(), zx::Status> {
+        let Some(watched) = &mut self.watched else {
+            return Ok(());
+        };
+        if !watched.active_wait_armed {
+            self.handle.wait_async(
+                &watched.active_port,
+                ACTIVE_PORT_KEY,
+                self.signals,
+                zx::WaitAsyncOpts::empty(),
+            )?;
+            watched.active_wait_armed = true;
+        }
+        Ok(())
+    }
+
+    fn disarm_active_wait(&mut self) {
+        let Some(watched) = &mut self.watched else {
+            return;
+        };
+        if watched.active_wait_armed {
+            let _ = watched.active_port.cancel(ACTIVE_PORT_KEY);
+            let _ = watched.active_port.wait(zx::MonotonicInstant::INFINITE_PAST);
+            watched.active_wait_armed = false;
+        }
+    }
+
+    fn take_pending_active_signal(&mut self) -> Option<&WakeupSourceOrigin> {
+        let watched = self.watched.as_mut()?;
+        if !watched.active_wait_armed {
+            return None;
+        }
+        if watched.active_port.wait(zx::MonotonicInstant::INFINITE_PAST).is_ok() {
+            watched.active_wait_armed = false;
+            Some(&watched.origin)
+        } else {
+            None
+        }
+    }
 }
 
 impl SuspendResumeManager {
-    pub fn add_external_wake_source(
-        &self,
-        handle: zx::NullableHandle,
+    fn register_runner_wake_source(
+        handle: &zx::NullableHandle,
         signals: zx::Signals,
         name: String,
     ) -> Result<(), Errno> {
@@ -182,7 +262,7 @@ impl SuspendResumeManager {
                         .duplicate_handle(zx::Rights::SAME_RIGHTS)
                         .expect("Failed to dup handle"),
                 ),
-                name: Some(name.clone()),
+                name: Some(name),
                 handle: Some(
                     handle.duplicate_handle(zx::Rights::SAME_RIGHTS).map_err(|e| errno!(EIO, e))?,
                 ),
@@ -190,19 +270,161 @@ impl SuspendResumeManager {
                 ..Default::default()
             })
             .map_err(|e| errno!(EIO, e))?;
+        Ok(())
+    }
+
+    pub fn add_external_wake_source(
+        &self,
+        handle: zx::NullableHandle,
+        signals: zx::Signals,
+        name: String,
+    ) -> Result<(), Errno> {
+        Self::register_runner_wake_source(&handle, signals, name.clone())?;
 
         let koid = handle.koid().map_err(|e| errno!(EINVAL, e))?;
-        self.lock().external_wake_sources.insert(
+        let local_handle =
+            handle.duplicate_handle(zx::Rights::SAME_RIGHTS).map_err(|e| errno!(EIO, e))?;
+        let mut state = self.lock();
+        state.remove_external_wake_source_entry(koid);
+        state.external_wake_sources.insert(
             koid,
-            ExternalWakeSource {
-                handle: handle
-                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                    .map_err(|e| errno!(EIO, e))?,
-                signals,
-                name,
-            },
+            ExternalWakeSource { handle: local_handle, signals, name, watched: None },
         );
         Ok(())
+    }
+
+    /// Registers an external wake source whose `active_signals` and `inactive_signals` are
+    /// mutually exclusive. In addition to registering with the runner, spawns a background
+    /// watcher that mirrors active/inactive transitions into `wakeup_sources` so they participate
+    /// in `/sys/power/wakeup_count`.
+    pub fn add_external_wake_source_with_inactive_signals(
+        self: &Arc<Self>,
+        kthreads: &KernelThreads,
+        handle: zx::NullableHandle,
+        active_signals: zx::Signals,
+        inactive_signals: zx::Signals,
+        name: String,
+    ) -> Result<(), Errno> {
+        let watcher_future = self.register_watched_external_wake_source_inner(
+            handle,
+            active_signals,
+            inactive_signals,
+            name,
+            true,
+        )?;
+        kthreads.spawn_future(
+            move || async move {
+                watcher_future.await;
+            },
+            "external_wake_source_watcher",
+        );
+        Ok(())
+    }
+
+    /// Registers a watched external wake source locally without contacting the runner, returning
+    /// the watcher future to be driven on an async executor.
+    #[cfg(test)]
+    pub(super) fn register_watched_external_wake_source(
+        self: &Arc<Self>,
+        handle: zx::NullableHandle,
+        active_signals: zx::Signals,
+        inactive_signals: zx::Signals,
+        name: String,
+    ) -> Result<impl Future<Output = ()> + Send + 'static, Errno> {
+        self.register_watched_external_wake_source_inner(
+            handle,
+            active_signals,
+            inactive_signals,
+            name,
+            false,
+        )
+    }
+
+    fn register_watched_external_wake_source_inner(
+        self: &Arc<Self>,
+        handle: zx::NullableHandle,
+        active_signals: zx::Signals,
+        inactive_signals: zx::Signals,
+        name: String,
+        register_runner: bool,
+    ) -> Result<impl Future<Output = ()> + Send + 'static, Errno> {
+        if active_signals.is_empty()
+            || inactive_signals.is_empty()
+            || active_signals.intersects(inactive_signals)
+        {
+            return error!(EINVAL);
+        }
+        // Perform all fallible local setup (including arming `active_port`) before registering
+        // with the runner so local failures never leak a runner wake source entry and transitions
+        // during the RPC cannot be missed.
+        let koid = handle.koid().map_err(|e| errno!(EINVAL, e))?;
+        let watcher_handle =
+            handle.duplicate_handle(zx::Rights::SAME_RIGHTS).map_err(|e| errno!(EIO, e))?;
+        let active_port = zx::Port::create();
+        handle
+            .wait_async(&active_port, ACTIVE_PORT_KEY, active_signals, zx::WaitAsyncOpts::empty())
+            .map_err(|e| errno!(EIO, e))?;
+        if register_runner {
+            Self::register_runner_wake_source(&handle, active_signals, name.clone())?;
+        }
+
+        let (watcher_reader, cancel_on_drop) = zx::EventPair::create();
+        let origin = WakeupSourceOrigin::External(koid, name.clone());
+        let watcher_id = {
+            let mut state = self.lock();
+            state.remove_external_wake_source_entry(koid);
+            let watcher_id = state.next_external_wake_source_id;
+            state.next_external_wake_source_id += 1;
+            state.external_wake_sources.insert(
+                koid,
+                ExternalWakeSource {
+                    handle,
+                    signals: active_signals,
+                    name,
+                    watched: Some(WatchedExternalSource {
+                        watcher_id,
+                        origin: origin.clone(),
+                        _cancel_on_drop: cancel_on_drop,
+                        active_port,
+                        active_wait_armed: true,
+                    }),
+                },
+            );
+            state.sync_watched_external_wake_sources();
+            watcher_id
+        };
+
+        let weak_manager = Arc::downgrade(self);
+        // Guard constructed outside the async block so dropping the future (even before its first
+        // poll) or exiting the watcher loop abnormally clears `source.watched` and releases
+        // `origin` rather than leaving `active_wakeup_source_count` permanently elevated.
+        let cleanup = scopeguard::guard(
+            (weak_manager.clone(), koid, watcher_id, origin.clone()),
+            |(manager, koid, watcher_id, origin)| {
+                if let Some(manager) = manager.upgrade() {
+                    manager.disable_external_wake_source_watcher(koid, watcher_id, &origin);
+                }
+            },
+        );
+        Ok(async move {
+            let _cleanup = cleanup;
+            let cancel = std::pin::pin!(fasync::OnSignals::new(
+                &watcher_reader,
+                zx::Signals::EVENTPAIR_PEER_CLOSED,
+            ));
+            let watch = std::pin::pin!(watch_external_wake_source(
+                weak_manager,
+                koid,
+                watcher_id,
+                origin,
+                watcher_handle,
+                active_signals,
+                inactive_signals,
+            ));
+            // Keep `cancel` on the left so `futures::future::select` checks peer-closure first on
+            // every poll.
+            let _ = futures::future::select(cancel, watch).await;
+        })
     }
 
     pub fn remove_external_wake_source(&self, handle: zx::NullableHandle) -> Result<(), Errno> {
@@ -210,7 +432,7 @@ impl SuspendResumeManager {
             .map_err(|e| errno!(EINVAL, format!("Failed to connect to manager: {e:?}")))?;
 
         let koid = handle.koid().map_err(|e| errno!(EINVAL, e))?;
-        self.lock().external_wake_sources.remove(&koid);
+        self.unregister_external_wake_source_local(koid);
 
         manager
             .remove_wake_source(frunner::ManagerRemoveWakeSourceRequest {
@@ -225,6 +447,162 @@ impl SuspendResumeManager {
             .map_err(|e| errno!(EIO, e))?;
 
         Ok(())
+    }
+
+    pub(crate) fn unregister_external_wake_source_local(&self, koid: zx::Koid) {
+        self.lock().remove_external_wake_source_entry(koid);
+    }
+
+    fn activate_external_wake_source(
+        &self,
+        koid: zx::Koid,
+        watcher_id: u64,
+        origin: &WakeupSourceOrigin,
+        only_if_queued: bool,
+    ) -> QueuedActivation {
+        let mut state = self.lock();
+        let already_active = state.is_wakeup_source_active(origin);
+        let Some(source) = state.watched_source_mut(koid, watcher_id) else {
+            return QueuedActivation::Stopped;
+        };
+        if only_if_queued {
+            if !already_active && source.take_pending_active_signal().is_none() {
+                return QueuedActivation::Pending;
+            }
+        } else {
+            source.disarm_active_wait();
+        }
+        if !already_active {
+            state.activate_wakeup_source(origin.clone(), None);
+        }
+        QueuedActivation::Activated
+    }
+
+    fn on_external_wake_source_inactive(
+        &self,
+        koid: zx::Koid,
+        watcher_id: u64,
+        origin: &WakeupSourceOrigin,
+    ) -> bool {
+        let mut state = self.lock();
+        let Some(source) = state.watched_source_mut(koid, watcher_id) else {
+            return false;
+        };
+        // Re-arm the dedicated port before releasing the wakeup source so pulses arriving before
+        // the watcher's next `OnSignals` poll are not dropped.
+        if let Err(status) = source.arm_active_wait() {
+            log_warn!(
+                "Failed to re-arm external wake source {:?} ({status}); disabling wakeup_count mirroring",
+                source.name
+            );
+            source.watched = None;
+            state.remove_wakeup_source(origin, false);
+            return false;
+        }
+        state.remove_wakeup_source(origin, false);
+        true
+    }
+
+    fn disable_external_wake_source_watcher(
+        &self,
+        koid: zx::Koid,
+        watcher_id: u64,
+        origin: &WakeupSourceOrigin,
+    ) {
+        let mut state = self.lock();
+        if let Some(source) = state.watched_source_mut(koid, watcher_id) {
+            source.watched = None;
+            state.remove_wakeup_source(origin, false);
+        }
+    }
+}
+
+fn check_exclusive_signals(
+    res: Result<zx::Signals, zx::Status>,
+    forbidden: zx::Signals,
+    origin: &WakeupSourceOrigin,
+) -> bool {
+    match res {
+        Ok(observed) if observed.intersects(forbidden) => {
+            log_warn!(
+                "External wake source {:?} asserted active and inactive signals simultaneously; disabling wakeup_count mirroring",
+                origin
+            );
+            false
+        }
+        Ok(_) => true,
+        Err(status) => {
+            log_warn!(
+                "Failed to wait on external wake source {:?} ({status}); disabling wakeup_count mirroring",
+                origin
+            );
+            false
+        }
+    }
+}
+
+async fn watch_external_wake_source(
+    manager: Weak<SuspendResumeManager>,
+    koid: zx::Koid,
+    watcher_id: u64,
+    origin: WakeupSourceOrigin,
+    handle: zx::NullableHandle,
+    active_signals: zx::Signals,
+    inactive_signals: zx::Signals,
+) {
+    loop {
+        let mut active_fut = std::pin::pin!(fasync::OnSignals::new(&handle, active_signals));
+        let mut checked_queued = false;
+        // Poll `active_fut` first so its async wait is armed on the executor port before checking
+        // `active_port` (or prior synchronous activation) under the manager lock. Any active edge
+        // before `wait_async` is captured by `active_port` or `already_active`; any edge after it
+        // queues directly onto `active_fut` even if the signal clears again before wakeup.
+        let activated = std::future::poll_fn(|cx| {
+            let only_if_queued = match active_fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(res) => {
+                    if !check_exclusive_signals(res, inactive_signals, &origin) {
+                        return std::task::Poll::Ready(false);
+                    }
+                    false
+                }
+                std::task::Poll::Pending => {
+                    if checked_queued {
+                        return std::task::Poll::Pending;
+                    }
+                    checked_queued = true;
+                    true
+                }
+            };
+            let Some(strong_manager) = manager.upgrade() else {
+                return std::task::Poll::Ready(false);
+            };
+            match strong_manager.activate_external_wake_source(
+                koid,
+                watcher_id,
+                &origin,
+                only_if_queued,
+            ) {
+                QueuedActivation::Activated => std::task::Poll::Ready(true),
+                QueuedActivation::Stopped => std::task::Poll::Ready(false),
+                QueuedActivation::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await;
+        if !activated {
+            break;
+        }
+
+        let res = fasync::OnSignals::new(&handle, inactive_signals).await;
+        if !check_exclusive_signals(res, active_signals, &origin) {
+            break;
+        }
+
+        let Some(strong_manager) = manager.upgrade() else {
+            break;
+        };
+        if !strong_manager.on_external_wake_source_inactive(koid, watcher_id, &origin) {
+            break;
+        }
     }
 }
 
@@ -268,21 +646,121 @@ impl Default for SuspendResumeManagerInner {
             total_wakeup_source_event_count: 0,
             external_wake_sources: Default::default(),
             suspend_callbacks: Default::default(),
+            next_external_wake_source_id: 0,
         }
     }
 }
 
 impl SuspendResumeManagerInner {
-    // Returns true if there are no wake locks preventing suspension.
-    pub fn can_suspend(&self) -> bool {
+    /// Returns true if there are no wake locks or watched external wake sources preventing
+    /// suspension.
+    pub fn can_suspend(&mut self) -> bool {
+        self.sync_watched_external_wake_sources();
         self.active_wakeup_source_count == 0
     }
 
     /// Returns the total number of completed wakeup events, or `None` if a wakeup source is
     /// currently preventing suspension.
-    pub fn total_wakeup_events(&self) -> Option<u64> {
+    pub fn total_wakeup_events(&mut self) -> Option<u64> {
         self.can_suspend()
             .then_some(self.total_wakeup_source_event_count + self.suspend_stats.success_count)
+    }
+
+    /// Synchronously activates any watched external wake source with an observed or queued active
+    /// transition before its background watcher has been scheduled.
+    pub(super) fn sync_watched_external_wake_sources(&mut self) {
+        let mut newly_active = Vec::new();
+        for source in self.external_wake_sources.values_mut() {
+            let Some(watched) = &source.watched else {
+                continue;
+            };
+            let already_active = self
+                .wakeup_sources
+                .get(&watched.origin)
+                .is_some_and(|entry| entry.active_since != zx::MonotonicInstant::ZERO);
+            if !already_active && let Some(origin) = source.take_pending_active_signal() {
+                newly_active.push(origin.clone());
+            }
+        }
+        for origin in newly_active {
+            self.activate_wakeup_source(origin, None);
+        }
+    }
+
+    fn watched_source_mut(
+        &mut self,
+        koid: zx::Koid,
+        watcher_id: u64,
+    ) -> Option<&mut ExternalWakeSource> {
+        self.external_wake_sources.get_mut(&koid).filter(|source| {
+            source.watched.as_ref().is_some_and(|watched| watched.watcher_id == watcher_id)
+        })
+    }
+
+    fn is_wakeup_source_active(&self, origin: &WakeupSourceOrigin) -> bool {
+        self.wakeup_sources
+            .get(origin)
+            .is_some_and(|entry| entry.active_since != zx::MonotonicInstant::ZERO)
+    }
+
+    fn remove_external_wake_source_entry(&mut self, koid: zx::Koid) {
+        if let Some(old) = self.external_wake_sources.remove(&koid) {
+            if let Some(watched) = old.watched {
+                self.remove_wakeup_source(&watched.origin, false);
+            }
+        }
+    }
+
+    fn activate_wakeup_source(
+        &mut self,
+        origin: WakeupSourceOrigin,
+        actor: Option<starnix_task_command::TaskCommand>,
+    ) -> bool {
+        let did_activate = {
+            let entry = self.wakeup_sources.entry(origin).or_default();
+            entry.last_actor = actor;
+            let now = zx::MonotonicInstant::get();
+            entry.active_count += 1;
+            entry.event_count += 1;
+            entry.last_change = now;
+            if entry.active_since == zx::MonotonicInstant::ZERO {
+                entry.active_since = now;
+                true
+            } else {
+                false
+            }
+        };
+        if did_activate {
+            self.active_wakeup_source_count += 1;
+            self.signal_wake_events();
+        }
+        did_activate
+    }
+
+    fn remove_wakeup_source(&mut self, origin: &WakeupSourceOrigin, timed_out: bool) -> bool {
+        let removed = match self.wakeup_sources.get_mut(origin) {
+            Some(entry) if entry.active_since != zx::MonotonicInstant::ZERO => {
+                if timed_out {
+                    entry.expire_count += 1;
+                }
+
+                let now = zx::MonotonicInstant::get();
+                let duration = now - entry.active_since;
+                entry.total_time += duration;
+                entry.max_time = std::cmp::max(duration, entry.max_time);
+                entry.last_change = now;
+                entry.active_since = zx::MonotonicInstant::ZERO;
+
+                true
+            }
+            _ => false,
+        };
+        if removed {
+            self.active_wakeup_source_count -= 1;
+            self.total_wakeup_source_event_count += 1;
+            self.signal_wake_events();
+        }
+        removed
     }
 
     pub fn active_wake_locks(&self) -> Vec<WakeupSourceOrigin> {
@@ -442,6 +920,20 @@ impl Default for SuspendResumeManager {
     }
 }
 
+impl Drop for SuspendResumeManager {
+    fn drop(&mut self) {
+        // Drain external wake sources and release any active watched entries so each watcher's
+        // control eventpair closes (signaling `EVENTPAIR_PEER_CLOSED`) and the retained `inner`
+        // held by the process-global inspect lazy child does not stay stuck active.
+        let mut state = self.inner.lock();
+        for source in std::mem::take(&mut state.external_wake_sources).into_values() {
+            if let Some(watched) = source.watched {
+                state.remove_wakeup_source(&watched.origin, false);
+            }
+        }
+    }
+}
+
 impl SuspendResumeManager {
     /// Locks and returns the inner state of the manager.
     pub fn lock(&self) -> LockDepGuard<'_, SuspendResumeManagerInner> {
@@ -485,26 +977,7 @@ impl SuspendResumeManager {
         origin: WakeupSourceOrigin,
         actor: Option<starnix_task_command::TaskCommand>,
     ) -> bool {
-        let mut state = self.lock();
-        let did_activate = {
-            let entry = state.wakeup_sources.entry(origin).or_default();
-            entry.last_actor = actor;
-            let now = zx::MonotonicInstant::get();
-            entry.active_count += 1;
-            entry.event_count += 1;
-            entry.last_change = now;
-            if entry.active_since == zx::MonotonicInstant::ZERO {
-                entry.active_since = now;
-                true
-            } else {
-                false
-            }
-        };
-        if did_activate {
-            state.active_wakeup_source_count += 1;
-            state.signal_wake_events();
-        }
-        did_activate
+        self.lock().activate_wakeup_source(origin, actor)
     }
 
     pub fn deactivate_wakeup_source(&self, origin: &WakeupSourceOrigin) -> bool {
@@ -516,30 +989,7 @@ impl SuspendResumeManager {
     }
 
     fn remove_wakeup_source(&self, origin: &WakeupSourceOrigin, timed_out: bool) -> bool {
-        let mut state = self.lock();
-        let removed = match state.wakeup_sources.get_mut(origin) {
-            Some(entry) if entry.active_since != zx::MonotonicInstant::ZERO => {
-                if timed_out {
-                    entry.expire_count += 1;
-                }
-
-                let now = zx::MonotonicInstant::get();
-                let duration = now - entry.active_since;
-                entry.total_time += duration;
-                entry.max_time = std::cmp::max(duration, entry.max_time);
-                entry.last_change = now;
-                entry.active_since = zx::MonotonicInstant::ZERO;
-
-                true
-            }
-            _ => false,
-        };
-        if removed {
-            state.active_wakeup_source_count -= 1;
-            state.total_wakeup_source_event_count += 1;
-            state.signal_wake_events();
-        }
-        removed
+        self.lock().remove_wakeup_source(origin, timed_out)
     }
 
     pub fn add_message_counter(
@@ -632,13 +1082,10 @@ impl SuspendResumeManager {
         }
 
         // Check if any external wake sources are active.
-        let external_wake_source_abort = state.external_wake_sources.values().find_map(|source| {
-            if source.handle.wait_one(source.signals, zx::MonotonicInstant::INFINITE_PAST).is_ok() {
-                Some(source.name.clone())
-            } else {
-                None
-            }
-        });
+        let external_wake_source_abort = state
+            .external_wake_sources
+            .values()
+            .find_map(|source| if source.is_active() { Some(source.name.clone()) } else { None });
 
         if let Some(name) = external_wake_source_abort {
             self.report_failed_suspension(state, &format!("external wake source: {}", name));
@@ -740,7 +1187,12 @@ impl SuspendResumeManager {
             .collect();
 
         for source in state.external_wake_sources.values() {
-            if source.handle.wait_one(source.signals, zx::MonotonicInstant::INFINITE_PAST).is_ok() {
+            if let Some(watched) = &source.watched {
+                if state.is_wakeup_source_active(&watched.origin) {
+                    continue;
+                }
+            }
+            if source.is_active() {
                 wakeup_sources.push(source.name.clone());
             }
         }
@@ -1076,7 +1528,6 @@ mod test {
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_test_placeholders::{EchoMarker, EchoRequest};
-    use fuchsia_async as fasync;
     use fuchsia_inspect as inspect;
     use futures::StreamExt;
     use futures::channel::mpsc;
@@ -1360,6 +1811,402 @@ mod test {
         assert_eq!(
             events,
             vec!["before:first", "before:second", "suspend", "after:second", "after:first"]
+        );
+    }
+
+    #[::fuchsia::test]
+    async fn test_watched_external_wake_source_lifecycle() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let blocking_event = manager.duplicate_lock_event();
+        let event = zx::Event::create();
+        event.signal(zx::Signals::empty(), INACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-watched".to_string(),
+            )
+            .expect("register watched external wake source");
+        let watcher_task = fasync::Task::local(watcher);
+
+        assert!(manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(0));
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+
+        // Transition to active: watcher mirrors activation into wakeup_sources and clears USER_0.
+        event.signal(INACTIVE, ACTIVE).unwrap();
+        fasync::OnSignals::new(&blocking_event, zx::Signals::EVENT_SIGNALED)
+            .await
+            .expect("wait for active signal");
+        assert!(!manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), None);
+        assert_eq!(manager.lock().total_wakeup_source_event_count, 0);
+        // External sources must not appear in userspace /sys/power/wake_lock listings.
+        assert!(manager.lock().active_wake_locks().is_empty());
+
+        // Transition back to inactive: watcher deactivates and increments total_wakeup_events.
+        event.signal(ACTIVE, INACTIVE).unwrap();
+        fasync::OnSignals::new(&blocking_event, zx::Signals::USER_0)
+            .await
+            .expect("wait for idle signal");
+        assert!(manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(1));
+
+        // A second active/inactive cycle increments the count again.
+        event.signal(INACTIVE, ACTIVE).unwrap();
+        fasync::OnSignals::new(&blocking_event, zx::Signals::EVENT_SIGNALED)
+            .await
+            .expect("wait for second active signal");
+        event.signal(ACTIVE, INACTIVE).unwrap();
+        fasync::OnSignals::new(&blocking_event, zx::Signals::USER_0)
+            .await
+            .expect("wait for second idle signal");
+        assert!(manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(2));
+
+        // Verify `active_port` was re-armed after the completed signal-driven cycle: a short pulse
+        // before yielding to the watcher must still synchronously block `can_suspend()` and then
+        // complete once the watcher runs.
+        event.signal(INACTIVE, ACTIVE).unwrap();
+        event.signal(ACTIVE, INACTIVE).unwrap();
+        assert!(!manager.lock().can_suspend());
+        fasync::OnSignals::new(&blocking_event, zx::Signals::USER_0)
+            .await
+            .expect("wait for pulsed idle signal");
+        assert!(manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(3));
+
+        // Removing the external wake source cancels the watcher cleanly.
+        manager.unregister_external_wake_source_local(event.koid().unwrap());
+        watcher_task.await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_watched_external_wake_source_removed_while_active() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let blocking_event = manager.duplicate_lock_event();
+        let event = zx::Event::create();
+        // Start active at registration time.
+        event.signal(zx::Signals::empty(), ACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-remove-active".to_string(),
+            )
+            .expect("register watched external wake source");
+        assert!(!manager.lock().can_suspend());
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+
+        let mut watcher = std::pin::pin!(watcher);
+        // Poll the watcher once so it observes activation and parks in the active-phase wait before
+        // we unregister the source.
+        assert!(futures::poll!(&mut watcher).is_pending());
+
+        // Removing while active must release the wakeup source immediately and cancel the watcher.
+        manager.unregister_external_wake_source_local(event.koid().unwrap());
+        assert!(manager.lock().can_suspend());
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+        assert_eq!(manager.lock().total_wakeup_events(), Some(1));
+
+        // Re-registering the same handle while the first watcher is tearing down must not allow the
+        // cancelled watcher to deactivate the new registration.
+        let watcher2 = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-remove-active".to_string(),
+            )
+            .expect("re-register watched external wake source");
+        let watcher2_task = fasync::Task::local(watcher2);
+        watcher.await;
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+        assert_eq!(manager.lock().total_wakeup_events(), None);
+        assert_eq!(manager.lock().total_wakeup_source_event_count, 1);
+
+        // Overwriting an active registration in place with a different name must release the
+        // displaced origin instead of leaking `active_wakeup_source_count`.
+        let watcher3 = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-remove-active-renamed".to_string(),
+            )
+            .expect("overwrite watched external wake source");
+        let watcher3_task = fasync::Task::local(watcher3);
+        watcher2_task.await;
+        assert!(!manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), None);
+        assert_eq!(manager.lock().total_wakeup_source_event_count, 2);
+
+        manager.unregister_external_wake_source_local(event.koid().unwrap());
+        watcher3_task.await;
+        assert!(manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(3));
+    }
+
+    #[::fuchsia::test]
+    async fn test_dropping_manager_cancels_watched_external_wake_source() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let inner = manager.inner.clone();
+        let blocking_event = manager.duplicate_lock_event();
+        let event = zx::Event::create();
+        let origin =
+            WakeupSourceOrigin::External(event.koid().unwrap(), "test-drop-manager".to_string());
+        event.signal(zx::Signals::empty(), ACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-drop-manager".to_string(),
+            )
+            .expect("register watched external wake source");
+        let mut watcher = std::pin::pin!(watcher);
+        assert!(futures::poll!(&mut watcher).is_pending());
+        assert_eq!(inner.lock().active_wakeup_source_count, 1);
+
+        drop(manager);
+        watcher.await;
+
+        let state = inner.lock();
+        assert!(state.external_wake_sources.is_empty());
+        assert_eq!(state.active_wakeup_source_count, 0);
+        assert!(!state.is_wakeup_source_active(&origin));
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+    }
+
+    #[::fuchsia::test]
+    async fn test_watched_external_wake_source_short_pulse_before_watcher_runs() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let blocking_event = manager.duplicate_lock_event();
+        let event = zx::Event::create();
+        event.signal(zx::Signals::empty(), INACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-short-pulse".to_string(),
+            )
+            .expect("register watched external wake source");
+
+        // Complete a full INACTIVE -> ACTIVE -> INACTIVE pulse before either `can_suspend()` or
+        // the watcher is polled: `can_suspend()` must still see the queued pulse.
+        event.signal(INACTIVE, ACTIVE).unwrap();
+        event.signal(ACTIVE, INACTIVE).unwrap();
+        assert!(!manager.lock().can_suspend());
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+
+        let mut watcher = std::pin::pin!(watcher);
+        assert!(futures::poll!(&mut watcher).is_pending());
+        assert!(
+            blocking_event
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST)
+                .is_ok()
+        );
+        assert!(manager.lock().can_suspend());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(1));
+
+        // A full pulse before a fresh watcher's first poll (without calling `can_suspend()`) must
+        // also be picked up directly via `active_port`.
+        manager.unregister_external_wake_source_local(event.koid().unwrap());
+        watcher.await;
+
+        let watcher2 = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-short-pulse".to_string(),
+            )
+            .expect("re-register watched external wake source");
+        event.signal(INACTIVE, ACTIVE).unwrap();
+        event.signal(ACTIVE, INACTIVE).unwrap();
+        let mut watcher2 = std::pin::pin!(watcher2);
+        assert!(futures::poll!(&mut watcher2).is_pending());
+        assert_eq!(manager.lock().total_wakeup_events(), Some(2));
+
+        // Verify `active_port` was re-armed after activating through the queued-port path as well.
+        event.signal(INACTIVE, ACTIVE).unwrap();
+        event.signal(ACTIVE, INACTIVE).unwrap();
+        assert!(!manager.lock().can_suspend());
+
+        manager.unregister_external_wake_source_local(event.koid().unwrap());
+        watcher2.await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_watched_external_wake_source_simultaneous_signals_stops_watcher() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let event = zx::Event::create();
+        let koid = event.koid().unwrap();
+        event.signal(zx::Signals::empty(), ACTIVE | INACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-both-signals".to_string(),
+            )
+            .expect("register watched external wake source");
+        // Must terminate instead of spinning forever when both signals are asserted at once.
+        watcher.await;
+        assert!(manager.lock().can_suspend());
+        assert!(manager.lock().external_wake_sources.get(&koid).unwrap().watched.is_none());
+    }
+
+    #[::fuchsia::test]
+    async fn test_watched_external_wake_source_simultaneous_signals_while_active_stops_watcher() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let event = zx::Event::create();
+        let koid = event.koid().unwrap();
+        event.signal(zx::Signals::empty(), ACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-both-signals-while-active".to_string(),
+            )
+            .expect("register watched external wake source");
+        let mut watcher = std::pin::pin!(watcher);
+        // Poll once so the watcher observes activation and parks in the active-phase wait for
+        // `INACTIVE`.
+        assert!(futures::poll!(&mut watcher).is_pending());
+        assert_eq!(manager.lock().active_wakeup_source_count, 1);
+
+        // Assert `INACTIVE` without clearing `ACTIVE` to hit the active-phase exclusivity check.
+        event.signal(zx::Signals::empty(), INACTIVE).unwrap();
+        watcher.await;
+
+        let mut state = manager.lock();
+        assert_eq!(state.active_wakeup_source_count, 0);
+        assert!(state.can_suspend());
+        assert!(state.external_wake_sources.get(&koid).unwrap().watched.is_none());
+    }
+
+    #[::fuchsia::test]
+    fn test_dropping_watcher_future_disables_mirroring() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let event = zx::Event::create();
+        let koid = event.koid().unwrap();
+        event.signal(zx::Signals::empty(), ACTIVE).unwrap();
+
+        let watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "test-drop-watcher".to_string(),
+            )
+            .expect("register watched external wake source");
+        assert!(!manager.lock().can_suspend());
+
+        // Dropping the unpolled future must release activation and fall back to unwatched.
+        drop(watcher);
+        assert!(manager.lock().can_suspend());
+        assert!(manager.lock().external_wake_sources.get(&koid).unwrap().watched.is_none());
+    }
+
+    #[::fuchsia::test]
+    fn test_watched_external_wake_source_invalid_signals() {
+        let manager = Arc::new(SuspendResumeManager::default());
+        let event = zx::Event::create();
+
+        for (active, inactive) in [
+            (zx::Signals::empty(), zx::Signals::USER_1),
+            (zx::Signals::USER_0, zx::Signals::empty()),
+            (zx::Signals::USER_0, zx::Signals::USER_0),
+            (zx::Signals::USER_0 | zx::Signals::USER_1, zx::Signals::USER_1),
+        ] {
+            let res = manager.register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                active,
+                inactive,
+                "invalid".to_string(),
+            );
+            assert_eq!(res.err(), Some(errno!(EINVAL)));
+        }
+    }
+
+    #[::fuchsia::test]
+    fn test_report_failed_suspension_deduplicates_watched_external_source() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let event = zx::Event::create();
+        event.signal(zx::Signals::empty(), ACTIVE).unwrap();
+
+        let _watcher = manager
+            .register_watched_external_wake_source(
+                event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                ACTIVE,
+                INACTIVE,
+                "netstack-wake-group".to_string(),
+            )
+            .expect("register watched external wake source");
+
+        manager.report_failed_suspension(manager.lock(), "kernel wake lock");
+        assert_eq!(
+            manager.suspend_stats().last_resume_reason.as_deref(),
+            Some("Abort: netstack-wake-group")
         );
     }
 }

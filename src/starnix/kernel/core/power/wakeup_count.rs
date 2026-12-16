@@ -28,12 +28,12 @@ pub struct PowerWakeupCountFile {
 
 impl PowerWakeupCountFile {
     pub fn new_node(suspend_resume_manager: Arc<SuspendResumeManager>) -> impl FsNodeOps {
-        SimpleFileNode::new(move |_| {
-            Ok(Self {
-                suspend_resume_manager: suspend_resume_manager.clone(),
-                blocking_event: suspend_resume_manager.duplicate_lock_event(),
-            })
-        })
+        SimpleFileNode::new(move |_| Ok(Self::new(suspend_resume_manager.clone())))
+    }
+
+    fn new(suspend_resume_manager: Arc<SuspendResumeManager>) -> Self {
+        let blocking_event = suspend_resume_manager.duplicate_lock_event();
+        Self { suspend_resume_manager, blocking_event }
     }
 }
 
@@ -82,6 +82,7 @@ impl FileOps for PowerWakeupCountFile {
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
         if events.contains(FdEvents::POLLIN) {
+            self.suspend_resume_manager.lock().sync_watched_external_wake_sources();
             let signal_handler = SignalHandler {
                 inner: SignalHandlerInner::ZxHandle(|_signals| FdEvents::POLLIN),
                 event_handler: handler,
@@ -110,5 +111,110 @@ impl FileOps for PowerWakeupCountFile {
             events |= FdEvents::POLLIN;
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::spawn_kernel_and_run_sync;
+    use crate::vfs::Anon;
+    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use starnix_uapi::errno;
+    use starnix_uapi::open_flags::OpenFlags;
+
+    fn read_wakeup_count(file: &FileObject, current_task: &CurrentTask) -> Result<String, Errno> {
+        let mut buf = VecOutputBuffer::new(64);
+        file.read_at(current_task, 0, &mut buf)?;
+        Ok(String::from_utf8(Vec::from(buf)).expect("valid utf8"))
+    }
+
+    fn write_wakeup_count(
+        file: &FileObject,
+        current_task: &CurrentTask,
+        value: &str,
+    ) -> Result<usize, Errno> {
+        let mut buf = VecInputBuffer::new(value.as_bytes());
+        file.write_at(current_task, 0, &mut buf)
+    }
+
+    #[::fuchsia::test]
+    async fn test_wakeup_count_with_watched_external_wake_source() {
+        const ACTIVE: zx::Signals = zx::Signals::USER_0;
+        const INACTIVE: zx::Signals = zx::Signals::USER_1;
+
+        spawn_kernel_and_run_sync(|current_task| {
+            let manager = current_task.kernel().suspend_resume_manager.clone();
+            let event = zx::Event::create();
+            event.signal(zx::Signals::empty(), INACTIVE).unwrap();
+
+            let watcher = manager
+                .register_watched_external_wake_source(
+                    event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into_handle(),
+                    ACTIVE,
+                    INACTIVE,
+                    "test-external".to_string(),
+                )
+                .expect("register watched external wake source");
+            let blocking_event = manager.duplicate_lock_event();
+
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(PowerWakeupCountFile::new(manager.clone())),
+                OpenFlags::RDWR | OpenFlags::NONBLOCK,
+                "[wakeup_count]",
+            );
+
+            // Initially idle: readable and writable with count 0.
+            assert!(
+                file.query_events(current_task).expect("query_events").contains(FdEvents::POLLIN)
+            );
+            assert_eq!(read_wakeup_count(&file, current_task).as_deref(), Ok("0\n"));
+            assert!(write_wakeup_count(&file, current_task, "0\n").is_ok());
+
+            // Signal active while the watcher is still unspawned and call `wait_async` before any
+            // `can_suspend()` caller so `wait_async`'s own sync path is exercised directly.
+            event.signal(INACTIVE, ACTIVE).unwrap();
+            let waiter = Waiter::new();
+            let canceler = file
+                .wait_async(current_task, &waiter, FdEvents::POLLIN, EventHandler::None)
+                .expect("wait_async");
+            assert!(
+                blocking_event
+                    .wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST)
+                    .is_ok()
+            );
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::INFINITE_PAST),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            assert!(
+                !file.query_events(current_task).expect("query_events").contains(FdEvents::POLLIN)
+            );
+            assert_eq!(read_wakeup_count(&file, current_task), Err(errno!(EAGAIN)));
+            assert_eq!(write_wakeup_count(&file, current_task, "0\n"), Err(errno!(EINVAL)));
+
+            // Transition back to inactive, then spawn the watcher: waiter wakes and count bumps.
+            event.signal(ACTIVE, INACTIVE).unwrap();
+            current_task.kernel().kthreads.spawn_future(
+                move || async move {
+                    watcher.await;
+                },
+                "test_external_wake_source_watcher",
+            );
+            waiter.wait_until(current_task, zx::MonotonicInstant::INFINITE).expect("wait_until");
+            canceler.cancel();
+
+            assert!(
+                file.query_events(current_task).expect("query_events").contains(FdEvents::POLLIN)
+            );
+            assert_eq!(read_wakeup_count(&file, current_task).as_deref(), Ok("1\n"));
+            assert_eq!(write_wakeup_count(&file, current_task, "0\n"), Err(errno!(EINVAL)));
+            assert!(write_wakeup_count(&file, current_task, "1\n").is_ok());
+
+            manager.unregister_external_wake_source_local(event.koid().unwrap());
+        })
+        .await;
     }
 }
