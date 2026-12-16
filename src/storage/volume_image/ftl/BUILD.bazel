@@ -21,6 +21,92 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "raw-nand-image-utils",
+    hdrs = ["raw_nand_image_utils.h"],
+    deps = [
+        ":raw-nand-options",
+        "//sdk/lib/fit-promise",
+        "//src/storage/volume_image/utils:io-interfaces",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-image-internal",
+    srcs = ["ftl_image_internal.cc"],
+    hdrs = ["ftl_image_internal.h"],
+    implementation_deps = ["//zircon/third_party/ulib/safemath"],
+    deps = [
+        ":raw-nand-image-utils",
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-io",
+    srcs = ["ftl_io.cc"],
+    hdrs = ["ftl_io.h"],
+    implementation_deps = [
+        ":raw-nand-image-utils",
+        "//zircon/system/ulib/fbl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//src/storage/lib/ftl",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-raw-nand-image-writer",
+    srcs = ["ftl_raw_nand_image_writer.cc"],
+    hdrs = ["ftl_raw_nand_image_writer.h"],
+    implementation_deps = [
+        ":ftl-image-internal",
+        ":raw-nand-image-utils",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = ["//src/storage/bin/fvm:__pkg__"],
+    deps = [
+        ":raw-nand-image",
+        ":raw-nand-options",
+        "//sdk/lib/fit-promise",
+        "//src/storage/volume_image/utils:io-interfaces",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-image",
+    srcs = ["ftl_image.cc"],
+    hdrs = ["ftl_image.h"],
+    implementation_deps = [
+        ":ftl-image-internal",
+        ":raw-nand-image-utils",
+        "//src/storage/volume_image/utils:block-utils",
+        "//zircon/system/ulib/fbl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = [
+        "//src/storage/bin/fvm:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":raw-nand-options",
+        "//sdk/lib/fit-promise",
+        "//src/storage/volume_image:partition",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "ftl-test-helper",
     testonly = True,
     srcs = ["ftl_test_helper.cc"],
@@ -29,6 +115,48 @@ fx_cc_library(
     deps = [
         ":raw-nand-options",
         "//src/storage/lib/ftl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-test",
+    testonly = True,
+    srcs = [
+        "ftl_image_internal_test.cc",
+        "ftl_image_test.cc",
+        "ftl_io_test.cc",
+        "ftl_raw_nand_image_writer_test.cc",
+        "raw_nand_image_utils_test.cc",
+    ],
+    implementation_deps = [
+        ":ftl-image",
+        ":ftl-image-internal",
+        ":ftl-io",
+        ":ftl-raw-nand-image-writer",
+        ":ftl-test-helper",
+        ":raw-nand-image-utils",
+        "//src/storage/volume_image/utils:block-utils",
+        "//src/storage/volume_image/utils:fd-io",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ftl-integration-test",
+    testonly = True,
+    srcs = ["ftl_image_integration_test.cc"],
+    implementation_deps = [
+        ":ftl-image",
+        ":ftl-image-internal",
+        ":ftl-raw-nand-image-writer",
+        ":ftl-test-helper",
+        ":raw-nand-image-utils",
+        "//src/storage/lib/ftl",
+        "//src/storage/volume_image/utils:block-utils",
+        "//src/storage/volume_image/utils:fd-io",
+        "@com_google_googletest//:gtest",
     ],
     alwayslink = True,
 )
