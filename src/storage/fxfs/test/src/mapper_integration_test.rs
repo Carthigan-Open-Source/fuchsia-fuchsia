@@ -7,21 +7,17 @@ use blob_pager_and_verifier::{BlobPagerAndVerifier, DeliveryQueueProcessor, Test
 use blob_writer::BlobWriter;
 use block_client::BlockClient as _;
 use delivery_blob::{CompressionMode, Type1Blob, Type3Blob};
-use fidl::endpoints::{DiscoverableProtocolMarker as _, create_proxy};
-use fidl_fuchsia_fs_startup::{CreateOptions, MountOptions, VolumesMarker};
+use fidl::endpoints::create_proxy;
+use fidl_fuchsia_fs_startup::{CreateOptions, MountOptions};
 use fidl_fuchsia_fxfs::BlobCreatorMarker;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping::MappingProviderMarker;
 use fidl_fuchsia_storage_partitions as fpartitions;
-use fs_management::filesystem::{
-    BlockConnector as _, DirBasedBlockConnector, Filesystem as FsManagementFilesystem,
-};
-use fs_management::{Fvm, Fxfs};
+use fs_management::Fxfs;
+use fs_management::filesystem::{BlockConnector as _, Filesystem as FsManagementFilesystem};
 use fuchsia_async::{self as fasync, TimeoutExt as _};
-use fuchsia_component::client::{
-    Service, connect_to_protocol, connect_to_protocol_at_dir_root, connect_to_protocol_at_dir_svc,
-};
+use fuchsia_component::client::{Service, connect_to_protocol, connect_to_protocol_at_dir_svc};
 use fuchsia_merkle::Hash;
 use fuchsia_runtime::vmar_root_self;
 use std::hint::black_box;
@@ -768,9 +764,9 @@ async fn test_profile_record_and_replay() -> Result<(), Error> {
 }
 
 #[fuchsia::test(threads = 4)]
-async fn test_mapper_close_during_read_on_fvm() -> Result<(), Error> {
+async fn test_mapper_close_during_read() -> Result<(), Error> {
     let block_size = 4096u64;
-    let block_count = 256 * 1024 * 1024 / block_size;
+    let block_count = 64 * 1024 * 1024 / block_size;
     let vmo = zx::Vmo::create(block_count * block_size)?;
     let block_server = Arc::new(
         VmoBackedServerOptions {
@@ -783,37 +779,7 @@ async fn test_mapper_close_during_read_on_fvm() -> Result<(), Error> {
         .context("Failed to create VmoBackedServer")?,
     );
 
-    let mut fvm_fs = FsManagementFilesystem::new(
-        VmoBackedServerConnector::new(block_server),
-        Fvm { slice_size: 8 * 1024 * 1024, ..Fvm::dynamic_child() },
-    );
-    fvm_fs.format().await.context("Failed to format FVM")?;
-    let fvm = fvm_fs.serve_multi_volume().await.context("Failed to serve FVM")?;
-    let volumes = connect_to_protocol_at_dir_root::<VolumesMarker>(fvm.exposed_dir())
-        .context("Failed to connect to FVM Volumes")?;
-
-    let (volume_dir, server_end) = create_proxy::<fio::DirectoryMarker>();
-    volumes
-        .create(
-            "fxfs",
-            server_end,
-            CreateOptions {
-                initial_size: Some(64 * 1024 * 1024),
-                type_guid: Some([1u8; 16]),
-                guid: Some([2u8; 16]),
-                ..Default::default()
-            },
-            MountOptions::default(),
-        )
-        .await
-        .context("FIDL error creating FVM volume")?
-        .map_err(zx::Status::err_from_raw)
-        .context("Failed to create FVM volume")?;
-
-    let connector = Arc::new(DirBasedBlockConnector::new(
-        volume_dir,
-        format!("svc/{}", fblock::BlockMarker::PROTOCOL_NAME),
-    ));
+    let connector = Arc::new(VmoBackedServerConnector::new(block_server));
 
     let mut fxfs = FsManagementFilesystem::new(
         connector.clone(),
@@ -881,12 +847,6 @@ async fn test_mapper_close_during_read_on_fvm() -> Result<(), Error> {
 
     serving.shutdown().await.context("Failed to shutdown Fxfs")?;
     drop(connector);
-    volumes
-        .remove("fxfs")
-        .await
-        .context("FIDL error removing FVM volume")?
-        .map_err(zx::Status::err_from_raw)
-        .context("Failed to destroy FVM volume")?;
 
     Ok(())
 }

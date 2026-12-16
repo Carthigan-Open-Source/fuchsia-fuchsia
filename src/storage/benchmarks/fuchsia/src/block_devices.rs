@@ -349,7 +349,7 @@ mod tests {
         let ramdisk_factory = RamdiskFactory::new(BLOCK_SIZE, BLOCK_COUNT);
         let ramdisk = ramdisk_factory
             .create_block_device(&BlockDeviceConfig {
-                requires_fvm: false,
+                requires_fvm: true,
                 use_zxcrypt: false,
                 volume_size: Some(RAMDISK_FVM_SLICE_SIZE as u64 * 3),
             })
