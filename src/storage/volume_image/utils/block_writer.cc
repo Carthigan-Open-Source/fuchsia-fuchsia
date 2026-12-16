@@ -4,6 +4,7 @@
 
 #include "src/storage/volume_image/utils/block_writer.h"
 
+#include <algorithm>
 #include <iostream>
 
 #include "src/storage/volume_image/utils/block_utils.h"

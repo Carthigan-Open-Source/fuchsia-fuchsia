@@ -4,6 +4,8 @@
 
 #include "src/storage/volume_image/utils/block_utils.h"
 
+#include <limits>
+
 #include <gtest/gtest.h>
 
 namespace storage::volume_image {
@@ -37,6 +39,15 @@ TEST(BlockUtilsTest, GetBlockCountFromUnalignedByteOffsetIsCorrect) {
   EXPECT_EQ(GetBlockCount(2049, 513, 512), 2u);
   EXPECT_EQ(GetBlockCount(2049, 1023, 512), 2u);
   EXPECT_EQ(GetBlockCount(2049, 1024, 512), 3u);
+}
+
+TEST(BlockUtilsTest, CheckedGetBlockCountDetectsZeroBlockSizeAndOverflow) {
+  EXPECT_FALSE(CheckedGetBlockCount(0, 0, 0).IsValid());
+  EXPECT_FALSE(CheckedGetBlockCount(0, 512, 0).IsValid());
+  EXPECT_FALSE(CheckedGetBlockCount(0, std::numeric_limits<uint64_t>::max(), 512).IsValid());
+  EXPECT_FALSE(CheckedGetBlockCount(0, std::numeric_limits<uint64_t>::max() - 510, 512).IsValid());
+  EXPECT_FALSE(CheckedGetBlockCount(std::numeric_limits<uint64_t>::max(), 1, 512).IsValid());
+  EXPECT_EQ(CheckedGetBlockCount(2049, 512, 512).ValueOrDie(), 2u);
 }
 
 TEST(BlockUtilsTest, GetBlockOffsetIsCorrect) {

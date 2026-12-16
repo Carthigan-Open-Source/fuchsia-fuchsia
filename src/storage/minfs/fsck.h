@@ -31,16 +31,17 @@ enum class BlockType {
   kDoubleIndirect  // Contains an array of block numbers of pointing to indirect blocks.
 };
 
-#ifdef __Fuchsia__
 // Validates header information.
+zx::result<> CheckSuperblock(const Superblock& info, uint32_t max_blocks);
+
+#ifdef __Fuchsia__
+// Validates header information, including verifying FVM slices against `device` when non-null.
 zx::result<> CheckSuperblock(const Superblock& info, block_client::BlockDevice* device,
                              uint32_t max_blocks);
 // Reconstructs and updates the alloc_*_counts of superblock.
 zx::result<> ReconstructAllocCounts(fs::TransactionHandler* transaction_handler,
                                     block_client::BlockDevice* device, Superblock* out_info);
 #else
-// Validates header information.
-zx::result<> CheckSuperblock(const Superblock& info, uint32_t max_blocks);
 // Reconstructs and updates the alloc_*_counts of superblock.
 zx::result<> ReconstructAllocCounts(fs::TransactionHandler* transaction_handler,
                                     Superblock* out_info);
