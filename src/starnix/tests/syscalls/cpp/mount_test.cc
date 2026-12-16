@@ -1085,6 +1085,273 @@ TEST_F(MountTest, BusyWithMmap) {
   ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
 }
 
+TEST_F(MountTest, DevPtsUnmountWithOpenPtmx) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  auto dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  auto pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+
+  // Opening `dev/pts/ptmx` directly reuses its `devpts` mount for `TIOCGPTPEER` and pins it
+  // until closed.
+  fbl::unique_fd direct_ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(direct_ptmx.get(), SyscallSucceeds());
+  int unlock = 0;
+  ASSERT_THAT(ioctl(direct_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  fbl::unique_fd direct_peer(ioctl(direct_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(direct_peer.get(), SyscallSucceeds());
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  direct_peer.reset();
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  direct_ptmx.reset();
+
+  // Bind-mounting `dev/pts/ptmx` onto itself escapes the file bind mount and reuses the enclosing
+  // `devpts` mount at `TIOCGPTPEER` time.
+  {
+    const std::string direct_ptmx_path = pts_dir + "/ptmx";
+    ASSERT_THAT(
+        mount(direct_ptmx_path.c_str(), direct_ptmx_path.c_str(), nullptr, MS_BIND, nullptr),
+        SyscallSucceeds());
+    auto cleanup_self_bind = fit::defer([&] { umount2(direct_ptmx_path.c_str(), MNT_DETACH); });
+    fbl::unique_fd self_bind_ptmx(open(direct_ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(self_bind_ptmx.get(), SyscallSucceeds());
+    ASSERT_THAT(ioctl(self_bind_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    fbl::unique_fd self_bind_peer(ioctl(self_bind_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    ASSERT_THAT(self_bind_peer.get(), SyscallSucceeds());
+    self_bind_peer.reset();
+    self_bind_ptmx.reset();
+    ASSERT_THAT(umount2(direct_ptmx_path.c_str(), 0), SyscallSucceeds());
+    cleanup_self_bind.cancel();
+  }
+
+  // Bind-mounting `dev/pts/ptmx` onto `dev/bind_ptmx` neither pins `dev/pts` nor reuses the file
+  // bind mount at `TIOCGPTPEER` time.
+  auto bind_ptmx_path = TestPath("dev/bind_ptmx");
+  {
+    fbl::unique_fd placeholder = MakeFile("dev/bind_ptmx");
+    ASSERT_THAT(placeholder.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount((pts_dir + "/ptmx").c_str(), bind_ptmx_path.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_bind = fit::defer([&] { umount2(bind_ptmx_path.c_str(), MNT_DETACH); });
+  fbl::unique_fd bind_ptmx(open(bind_ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(bind_ptmx.get(), SyscallSucceeds());
+  ASSERT_THAT(ioctl(bind_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  fbl::unique_fd bind_peer(ioctl(bind_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(bind_peer.get(), SyscallSucceeds());
+  bind_peer.reset();
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(bind_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  bind_ptmx.reset();
+  ASSERT_THAT(umount2(bind_ptmx_path.c_str(), 0), SyscallSucceeds());
+  cleanup_bind.cancel();
+
+  // Opening a sibling `dev/ptmx` character device (major 5, minor 2) does not pin `dev/pts`,
+  // though an open peer replica FD obtained via `TIOCGPTPEER` does. Once the peer is closed,
+  // `dev/pts` unmounts cleanly and subsequent `TIOCGPTPEER` fails with `ENODEV` even if a fresh
+  // `devpts` instance is mounted at `dev/pts`.
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  auto ptmx_path = TestPath("dev/ptmx");
+  ASSERT_THAT(mknod(ptmx_path.c_str(), S_IFCHR | 0666, makedev(5, 2)), SyscallSucceeds());
+  fbl::unique_fd sibling_ptmx(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(sibling_ptmx.get(), SyscallSucceeds());
+
+  ASSERT_THAT(ioctl(sibling_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  fbl::unique_fd peer_fd(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(peer_fd.get(), SyscallSucceeds());
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+
+  peer_fd.reset();
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+
+  sibling_ptmx.reset();
+  ASSERT_THAT(umount2(dev_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_dev.cancel();
+}
+
+TEST_F(MountTest, DevPtsPeerLookupSemantics) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  auto dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  auto pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666,mode=0666"),
+              SyscallSucceeds());
+  auto ptmx_path = TestPath("dev/ptmx");
+  ASSERT_THAT(mknod(ptmx_path.c_str(), S_IFCHR | 0666, makedev(5, 2)), SyscallSucceeds());
+
+  fbl::unique_fd sibling_ptmx(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(sibling_ptmx.get(), SyscallSucceeds());
+  int unlock = 0;
+  ASSERT_THAT(ioctl(sibling_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+  // `TIOCGPTPEER` does not require search permission on the parent directory of `ptmx`.
+  {
+    fbl::unique_fd dev_fd(open(dev_dir.c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(dev_fd.get(), SyscallSucceeds());
+    ASSERT_THAT(chmod(dev_dir.c_str(), 0000), SyscallSucceeds());
+    auto restore_mode = fit::defer([&] { chmod(dev_dir.c_str(), 0755); });
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534));
+      EXPECT_THAT(faccessat(dev_fd.get(), "pts", X_OK, 0), SyscallFailsWithErrno(EACCES));
+      fbl::unique_fd peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+      ASSERT_THAT(peer.get(), SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // Opening a single-file bind mount of a non-`devpts` `/dev/ptmx` node fails with `ENOENT` even
+  // when a sibling `pts` mount exists next to the bind target.
+  {
+    ASSERT_SUCCESS(MakeDir("file_bind_target"));
+    ASSERT_SUCCESS(MakeDir("file_bind_target/pts"));
+    auto target_pts = TestPath("file_bind_target/pts");
+    ASSERT_THAT(mount(pts_dir.c_str(), target_pts.c_str(), nullptr, MS_BIND, nullptr),
+                SyscallSucceeds());
+    auto cleanup_target_pts = fit::defer([&] { umount2(target_pts.c_str(), MNT_DETACH); });
+    auto file_bind = TestPath("file_bind_target/ptmx");
+    {
+      fbl::unique_fd placeholder = MakeFile("file_bind_target/ptmx");
+      ASSERT_THAT(placeholder.get(), SyscallSucceeds());
+    }
+    ASSERT_THAT(mount(ptmx_path.c_str(), file_bind.c_str(), nullptr, MS_BIND, nullptr),
+                SyscallSucceeds());
+    auto cleanup_file_bind = fit::defer([&] { umount2(file_bind.c_str(), MNT_DETACH); });
+    fbl::unique_fd bind_ptmx_open(open(file_bind.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(bind_ptmx_open.get(), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(umount2(file_bind.c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_file_bind.cancel();
+    ASSERT_THAT(umount2(target_pts.c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_target_pts.cancel();
+  }
+
+  // Renaming a directory holding `ptmx` and `pts` outside a directory bind mount's root prevents
+  // `TIOCGPTPEER` from escaping the bind root and returns `ENOENT`.
+  {
+    ASSERT_SUCCESS(MakeDir("dev/sub"));
+    ASSERT_SUCCESS(MakeDir("dev/sub/box"));
+    ASSERT_THAT(mknod(TestPath("dev/sub/box/ptmx").c_str(), S_IFCHR | 0666, makedev(5, 2)),
+                SyscallSucceeds());
+    ASSERT_SUCCESS(MakeDir("dev/sub/box/pts"));
+    auto box_pts = TestPath("dev/sub/box/pts");
+    ASSERT_THAT(mount(pts_dir.c_str(), box_pts.c_str(), nullptr, MS_BIND, nullptr),
+                SyscallSucceeds());
+    auto cleanup_box_pts = fit::defer([&] {
+      umount2(TestPath("dev/sub/box/pts").c_str(), MNT_DETACH);
+      umount2(TestPath("dev/escaped_box/pts").c_str(), MNT_DETACH);
+    });
+    ASSERT_SUCCESS(MakeDir("dev/bind_sub"));
+    auto bind_sub = TestPath("dev/bind_sub");
+    ASSERT_THAT(
+        mount(TestPath("dev/sub").c_str(), bind_sub.c_str(), nullptr, MS_BIND | MS_REC, nullptr),
+        SyscallSucceeds());
+    auto cleanup_bind_sub = fit::defer([&] { umount2(bind_sub.c_str(), MNT_DETACH); });
+    fbl::unique_fd bound_ptmx(open((bind_sub + "/box/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(bound_ptmx.get(), SyscallSucceeds());
+    ASSERT_THAT(ioctl(bound_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    {
+      fbl::unique_fd peer(ioctl(bound_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+      ASSERT_THAT(peer.get(), SyscallSucceeds());
+    }
+    ASSERT_THAT(rename(TestPath("dev/sub/box").c_str(), TestPath("dev/escaped_box").c_str()),
+                SyscallSucceeds());
+    fbl::unique_fd unexpected_peer(ioctl(bound_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(umount2(bind_sub.c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_bind_sub.cancel();
+    ASSERT_THAT(umount2(TestPath("dev/escaped_box/pts").c_str(), MNT_DETACH), SyscallSucceeds());
+    cleanup_box_pts.cancel();
+  }
+
+  // Move the same `devpts` superblock to `dev/real_pts` and remove `dev/pts`.
+  ASSERT_SUCCESS(MakeDir("dev/real_pts"));
+  auto real_pts_dir = TestPath("dev/real_pts");
+  ASSERT_THAT(mount(pts_dir.c_str(), real_pts_dir.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  ASSERT_THAT(rmdir(pts_dir.c_str()), SyscallSucceeds());
+
+  // Missing sibling `pts` returns `ENOENT`.
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENOENT));
+  }
+  {
+    fbl::unique_fd missing_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(missing_open.get(), SyscallFailsWithErrno(ENOENT));
+  }
+
+  // Unmounted sibling directory `pts` is rejected with `ENODEV`.
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  {
+    fbl::unique_fd unmounted_dir_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unmounted_dir_open.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  ASSERT_THAT(rmdir(pts_dir.c_str()), SyscallSucceeds());
+
+  // Symlink sibling `pts` pointing to the same `devpts` mount is not followed and returns `ENODEV`.
+  ASSERT_THAT(symlink("real_pts", pts_dir.c_str()), SyscallSucceeds());
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  {
+    fbl::unique_fd symlink_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(symlink_open.get(), SyscallFailsWithErrno(ENODEV));
+  }
+
+  ASSERT_THAT(unlink(pts_dir.c_str()), SyscallSucceeds());
+
+  // Non-root single-file `devpts` bind mount at `pts` is rejected with `ENODEV`.
+  {
+    fbl::unique_fd placeholder = MakeFile("dev/pts");
+    ASSERT_THAT(placeholder.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount((real_pts_dir + "/ptmx").c_str(), pts_dir.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_file_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
+  {
+    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  {
+    fbl::unique_fd non_root_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(non_root_open.get(), SyscallFailsWithErrno(ENODEV));
+  }
+  ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_file_pts.cancel();
+  ASSERT_THAT(unlink(pts_dir.c_str()), SyscallSucceeds());
+  ASSERT_THAT(umount2(real_pts_dir.c_str(), 0), SyscallSucceeds());
+  sibling_ptmx.reset();
+  ASSERT_THAT(umount2(dev_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_dev.cancel();
+}
+
 TEST_F(MountTest, NoDev) {
   ASSERT_SUCCESS(MakeDir("a"));
   auto dir = TestPath("a");

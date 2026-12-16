@@ -1879,6 +1879,21 @@ impl NamespaceNode {
         self.lookup_children(current_task, context, &[basename])
     }
 
+    /// Looks up an already-cached direct child named `basename` under `self` without enforcing
+    /// directory search (`EXEC`) permission, consulting the underlying filesystem, or following
+    /// symlinks, entering any mount stacked on that child.
+    ///
+    /// Returns `None` if `basename` is not currently present in `self`'s child cache (including
+    /// reserved names `.` and `..`, when `self` is not a directory, or when `self` is no longer a
+    /// descendant of its mount root).
+    pub fn lookup_cached_child(&self, basename: &FsStr) -> Option<NamespaceNode> {
+        if self.mount.as_ref().is_some_and(|mount| !self.entry.is_descendant_of(&mount.root)) {
+            return None;
+        }
+        let entry = self.entry.lookup_cached_child(basename)?;
+        Some(self.with_new_entry(entry).enter_mount())
+    }
+
     /// Traverse down to `child`, a child of this node that was already looked up, e.g. with
     /// `DirEntry::component_lookup` or `open_create_node`.
     ///
@@ -4361,6 +4376,100 @@ mod test {
             })
             .expect("for_each_mount");
             assert_eq!(visited, 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_lookup_cached_child() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let sub_entry = root_fs.root().create_dir(&current_task, "sub".into()).unwrap();
+            sub_entry.create_dir(&current_task, "mnt".into()).unwrap();
+            let bind_root_entry = sub_entry.create_dir(&current_task, "bind_root".into()).unwrap();
+            let nested_entry = bind_root_entry.create_dir(&current_task, "nested".into()).unwrap();
+            nested_entry.create_dir(&current_task, "leaf".into()).unwrap();
+
+            let ns = Namespace::new(root_fs);
+            let sub_node = lookup(&current_task, &ns.root(), "sub");
+            let file_node = sub_node
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .unwrap();
+
+            // Entering stacked mounts returns the top mount's root via cached child lookup.
+            let mnt_fs2 = TmpFs::new_fs(&kernel);
+            let _ = mount_tmpfs(&current_task, &sub_node, "mnt");
+            let _ = mount_at(&current_task, &sub_node, "mnt", WhatToMount::Fs(mnt_fs2.clone()));
+            let cached_mnt = sub_node.lookup_cached_child("mnt".into()).unwrap();
+            assert!(Arc::ptr_eq(&cached_mnt.entry, mnt_fs2.root()));
+
+            // Symlink children are returned without following the link target.
+            let symlink_node =
+                sub_node.create_symlink(&current_task, "mnt_link".into(), "mnt".into()).unwrap();
+            let cached_symlink = sub_node.lookup_cached_child("mnt_link".into()).unwrap();
+            assert!(Arc::ptr_eq(&cached_symlink.entry, &symlink_node.entry));
+
+            // Reserved names, missing entries, and non-directories return `None`.
+            for name in [".", "..", "missing"] {
+                assert!(sub_node.lookup_cached_child(name.into()).is_none());
+            }
+            assert!(file_node.lookup_cached_child("anything".into()).is_none());
+
+            // Uncached on-disk entries (`CacheMode::Uncached`) return `None` once not pinned.
+            let ops = DropCachesTestFs::default();
+            let uncached_fs = FileSystem::new(
+                &kernel,
+                CacheMode::Uncached,
+                ops.clone(),
+                FileSystemOptions::default(),
+            )
+            .unwrap();
+            let root_ino = uncached_fs.allocate_ino();
+            uncached_fs.create_root(root_ino, ops);
+            ns.root()
+                .create_node(&current_task, "uncached".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .unwrap()
+                .mount(WhatToMount::Fs(uncached_fs), MountpointFlags::empty())
+                .unwrap();
+            let uncached_root = lookup(&current_task, &ns.root(), "uncached");
+            assert!(uncached_root.lookup_cached_child("cached_file".into()).is_none());
+            let pinned = lookup(&current_task, &uncached_root, "cached_file");
+            assert!(uncached_root.lookup_cached_child("cached_file".into()).is_some());
+            drop(pinned);
+            assert!(uncached_root.lookup_cached_child("cached_file".into()).is_none());
+
+            // Detached file bind mount walking `parent()` above its mount root returns `None`.
+            ns.root()
+                .create_node(&current_task, "bind_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .unwrap();
+            let mounted_bind_file =
+                mount_at(&current_task, &ns.root(), "bind_file", WhatToMount::Bind(file_node));
+            mounted_bind_file.unmount(UnmountFlags::DETACH).unwrap();
+            let detached_parent = mounted_bind_file.parent().unwrap();
+            assert!(detached_parent.lookup_cached_child("mnt".into()).is_none());
+
+            // Escaped subdirectory inside a directory bind mount returns `None`.
+            ns.root().entry.create_dir(&current_task, "bind_dir".into()).unwrap();
+            let src_bind_root = lookup(&current_task, &sub_node, "bind_root");
+            let _ = mount_at(
+                &current_task,
+                &ns.root(),
+                "bind_dir",
+                WhatToMount::Bind(src_bind_root.clone()),
+            );
+            let escaped_nested = lookup(&current_task, &ns.root(), "bind_dir/nested");
+            assert!(escaped_nested.lookup_cached_child("leaf".into()).is_some());
+            NamespaceNode::rename(
+                &current_task,
+                &src_bind_root,
+                "nested".into(),
+                &ns.root(),
+                "escaped_nested".into(),
+                RenameFlags::empty(),
+            )
+            .unwrap();
+            assert!(escaped_nested.lookup_cached_child("leaf".into()).is_none());
         })
         .await;
     }
