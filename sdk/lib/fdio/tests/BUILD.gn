@@ -238,6 +238,13 @@ if (is_fuchsia) {
   }
 }
 if (is_fuchsia) {
+  executable("failed-fd-child") {
+    testonly = true
+    sources = [ "fdio_failed_fd_child.cc" ]
+    deps = [ "//sdk/lib/fdio" ]
+  }
+}
+if (is_fuchsia) {
   executable("hello-world") {
     testonly = true
     sources = [ "hello.cc" ]
@@ -292,6 +299,7 @@ fuchsia_test_component("fdio-zxtest-component") {
     ":chroot-child",
     ":cwd-child",
     ":echo-args",
+    ":failed-fd-child",
     ":fdio-test_packaged_bin",
     ":hello-world",
     ":no-startup-cwd-child",
