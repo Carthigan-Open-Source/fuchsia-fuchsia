@@ -989,9 +989,11 @@ fn mount_acl_tracking_fs(
         "acl_tracking",
     )
     .expect("new_with_io failed");
+    let use_remote_ids = remotefs.use_remote_ids();
     let fs = FileSystem::new(kernel, CacheMode::Uncached, remotefs, FileSystemOptions::default())
         .expect("FileSystem::new failed");
-    fs.create_root_with_info(node_id, root_node, info);
+    let root_ino = if use_remote_ids { node_id } else { fs.allocate_ino() };
+    fs.create_root_with_info(root_ino, root_node, info);
     let root = Namespace::new(fs.clone()).root();
     (fs, root)
 }
