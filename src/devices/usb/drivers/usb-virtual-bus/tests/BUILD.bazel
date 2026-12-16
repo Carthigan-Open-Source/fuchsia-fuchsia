@@ -3,7 +3,9 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -24,4 +26,50 @@ fidl_library(
         "//src/starnix/modules/usbfs:__pkg__",
     ],
     deps = ["//zircon/vdso/zx"],
+)
+
+fx_cc_test_binary(
+    name = "usb-virtual-bus-test-bin",
+    srcs = ["usb-virtual-bus-test.cc"],
+    gn_output_name = "usb-virtual-bus-test",
+    deps = [
+        ":fuchsia.hardware.usb.virtualbustest_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# Transitively #includes headers from visibility-restricted target
+# //sdk/banjo/fuchsia.hardware.usb.bus:fuchsia.hardware.usb.bus_banjo_cpp.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "usb-virtual-bus-unit-test-bin",
+    srcs = ["usb-virtual-bus-unit-test.cc"],
+    gn_output_name = "usb-virtual-bus-unit-test",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.dci:fuchsia.hardware.usb.dci_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_cpp_testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/usb/drivers/usb-virtual-bus:common",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-virtual-bus-unit-test",
+    # Negative test cases with errors.
+    max_log_severity = "ERROR",
+    unit_tests = [":usb-virtual-bus-unit-test-bin"],
 )
