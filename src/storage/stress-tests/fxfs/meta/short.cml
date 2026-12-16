@@ -9,8 +9,12 @@
     program: {
         binary: "bin/fs_stressor",
         args: [
-            // Run a 100 operations. This should fit in the CQ/CI time limits.
+            // Run 200 operations. This should fit in the CQ/CI time limits.
             "--num-operations",
+            "200",
+
+            // Trigger deletions frequently enough to run concurrently during short tests
+            "--deletion-delay-ms",
             "100",
 
             // Use a smaller ramdisk for short tests

@@ -45,6 +45,10 @@ pub struct Args {
     #[argh(option, short = 'd')]
     disconnect_secs: Option<u64>,
 
+    /// delay between deletion actor runs (in milliseconds)
+    #[argh(option, default = "5000")]
+    deletion_delay_ms: u64,
+
     /// if set, the test runs for this time limit before exiting successfully.
     #[argh(option, short = 't')]
     time_limit_secs: Option<u64>,

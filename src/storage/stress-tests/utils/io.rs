@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 use fidl_fuchsia_io as fio;
-use fuchsia_fs::directory::*;
-use fuchsia_fs::file::*;
+use fuchsia_fs::directory::clone;
+pub use fuchsia_fs::directory::{DirEntry, DirentKind};
+use fuchsia_fs::file::{ReadError, WriteError, read, read_num_bytes, write};
 use fuchsia_fs::node::OpenError;
 use log::debug;
 use std::path::Path;
@@ -110,7 +111,7 @@ impl Directory {
     // Sync a directory
     pub async fn sync_directory(&self) -> Result<(), Status> {
         match self.proxy.sync().await {
-            Ok(_) => Ok(()),
+            Ok(result) => result.map_err(Status::err_from_raw),
             Err(e) => {
                 if e.is_closed() {
                     Err(Status::PEER_CLOSED)
@@ -121,13 +122,26 @@ impl Directory {
         }
     }
 
-    // Delete a file from the directory
+    // Delete a file or empty directory from the directory
     pub async fn remove(&self, filename: &str) -> Result<(), Status> {
-        match self.proxy.unlink(filename, &fio::UnlinkOptions::default()).await {
-            Ok(result) => Status::ok(match result {
-                Ok(()) => 0,
-                Err(status) => status,
-            }),
+        self.unlink(filename, &fio::UnlinkOptions::default()).await
+    }
+
+    // Delete an empty subdirectory from the directory
+    pub async fn remove_dir(&self, filename: &str) -> Result<(), Status> {
+        self.unlink(
+            filename,
+            &fio::UnlinkOptions {
+                flags: Some(fio::UnlinkFlags::MUST_BE_DIRECTORY),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn unlink(&self, filename: &str, options: &fio::UnlinkOptions) -> Result<(), Status> {
+        match self.proxy.unlink(filename, options).await {
+            Ok(result) => result.map_err(Status::err_from_raw),
             Err(e) => {
                 if e.is_closed() {
                     Err(Status::PEER_CLOSED)
@@ -147,20 +161,20 @@ impl Directory {
         dst_name: &str,
     ) -> Result<(), Status> {
         let dst_token = match dst_parent.proxy.deprecated_get_token().await {
-            Ok((_raw_status_code, Some(handle))) => Ok(handle),
-            Ok((_raw_status_code, None)) => {
-                panic!("No handle");
+            Ok((raw_status_code, handle)) => {
+                Status::ok(raw_status_code)?;
+                handle.expect("No handle returned with ZX_OK")
             }
             Err(e) => {
                 if e.is_closed() {
-                    Err(Status::PEER_CLOSED)
+                    return Err(Status::PEER_CLOSED);
                 } else {
                     panic!("Unexpected FIDL error during rename: {}", e);
                 }
             }
-        }?;
+        };
         match self.proxy.rename(src_name, Event::from(dst_token), dst_name).await {
-            Ok(_) => Ok(()),
+            Ok(result) => result.map_err(Status::err_from_raw),
             Err(e) => {
                 if e.is_closed() {
                     Err(Status::PEER_CLOSED)
@@ -171,10 +185,10 @@ impl Directory {
         }
     }
 
-    // Return a list of filenames in the directory
-    pub async fn entries(&self) -> Result<Vec<String>, Status> {
+    // Return a list of directory entries (name + kind) in the directory
+    pub async fn dir_entries(&self) -> Result<Vec<DirEntry>, Status> {
         match fuchsia_fs::directory::readdir(&self.proxy).await {
-            Ok(entries) => Ok(entries.iter().map(|entry| entry.name.clone()).collect()),
+            Ok(entries) => Ok(entries),
             Err(fuchsia_fs::directory::EnumerateError::Fidl(_, e)) => {
                 if e.is_closed() {
                     Err(Status::PEER_CLOSED)
@@ -182,11 +196,17 @@ impl Directory {
                     panic!("Unexpected FIDL error reading dirents: {}", e);
                 }
             }
-            Err(fuchsia_fs::directory::EnumerateError::ReadDirents(s)) => Err(s),
+            Err(fuchsia_fs::directory::EnumerateError::ReadDirents(s))
+            | Err(fuchsia_fs::directory::EnumerateError::Rewind(s)) => Err(s),
             Err(e) => {
                 panic!("Unexpected error reading dirents: {}", e);
             }
         }
+    }
+
+    // Return a list of filenames in the directory
+    pub async fn entries(&self) -> Result<Vec<String>, Status> {
+        Ok(self.dir_entries().await?.into_iter().map(|entry| entry.name).collect())
     }
 }
 
@@ -256,7 +276,7 @@ impl File {
                 if e.is_closed() {
                     Err(Status::PEER_CLOSED)
                 } else {
-                    panic!("Unexpected FIDL error during size_on_disk: {}", e)
+                    panic!("Unexpected FIDL error during uncompressed_size: {}", e)
                 }
             }
         }
@@ -304,6 +324,20 @@ impl File {
                     Err(Status::PEER_CLOSED)
                 } else {
                     panic!("Unexpected FIDL error during seek: {}", e);
+                }
+            }
+        }
+    }
+
+    // Flush file data and metadata to disk
+    pub async fn sync(&self) -> Result<(), Status> {
+        match self.proxy.sync().await {
+            Ok(result) => result.map_err(Status::err_from_raw),
+            Err(e) => {
+                if e.is_closed() {
+                    Err(Status::PEER_CLOSED)
+                } else {
+                    panic!("Unexpected FIDL error during sync: {}", e);
                 }
             }
         }

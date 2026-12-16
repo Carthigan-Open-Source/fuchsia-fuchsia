@@ -102,7 +102,11 @@ impl FileFactory {
             UncompressedSize::Exact(size_bytes) => size_bytes,
             UncompressedSize::InRange(min, max) => self.rng.random_range(min..max),
         };
+        self.generate_bytes_with_size(size_bytes)
+    }
 
+    /// Generate `size_bytes` of data using this factory's RNG and compressibility setting.
+    pub fn generate_bytes_with_size(&mut self, size_bytes: u64) -> Vec<u8> {
         match self.compressibility {
             Compressibility::Compressible => {
                 generate_compressible_data_bytes(&mut self.rng, size_bytes)
