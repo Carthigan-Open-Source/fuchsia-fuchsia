@@ -10,7 +10,7 @@ use diagnostics_log_encoding::encode::{Encoder, EncoderOpts};
 use diagnostics_log_encoding::{Argument, Record};
 use diagnostics_log_types::Severity;
 use fidl_fuchsia_diagnostics::StreamMode;
-use fuchsia_async::SendExecutorBuilder;
+use fuchsia_async::LocalExecutor;
 use fuchsia_criterion::FuchsiaCriterion;
 use fuchsia_criterion::criterion::{self, Criterion};
 use std::convert::{TryFrom, TryInto};
@@ -49,7 +49,7 @@ fn get_component_identity() -> Arc<ComponentIdentity> {
 
 fn bench_fill(b: &mut criterion::Bencher<'_>, size: usize) {
     // SharedBuffer needs an executor even though we don't use it in the benchmark.
-    let _executor = SendExecutorBuilder::new().build();
+    let _executor = LocalExecutor::default();
     let buffer = Arc::new(SharedBuffer::new(
         create_ring_buffer(RING_BUFFER_SIZE),
         Box::new(|_| {}),
@@ -74,7 +74,7 @@ struct IterateArgs {
 }
 
 fn bench_iterate_concurrent(b: &mut criterion::Bencher<'_>, args: IterateArgs) {
-    let mut executor = SendExecutorBuilder::new().build();
+    let mut executor = LocalExecutor::default();
     let done = Arc::new(AtomicBool::new(false));
     // Messages take up a a little less than 200 bytes in the buffer.
     let buffer = Arc::new(SharedBuffer::new(
@@ -114,7 +114,7 @@ fn bench_iterate_concurrent(b: &mut criterion::Bencher<'_>, args: IterateArgs) {
     // measure how long it takes to read |size| entries from the list
     b.iter(|| {
         let mut cursor = Box::pin(buffer.cursor(StreamMode::SnapshotThenSubscribe, Vec::new()));
-        executor.run(async move {
+        executor.run_singlethreaded(async move {
             let mut items_read = 0;
             while items_read < args.size {
                 std::future::poll_fn(|cx| {
