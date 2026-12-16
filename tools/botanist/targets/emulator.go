@@ -430,7 +430,9 @@ func (t *Emulator) Start(ctx context.Context, args []string, pbPath string, isBo
 		closeNetProxy()
 		if err != nil {
 			logger.Debugf(ctx, "processes using 'qemu' interface:\n%s", strings.Join(processesUsingQEMUInterface(), "\n"))
+			// LINT.IfChange(emulator_invocation_error)
 			err = fmt.Errorf("%s invocation error: %w", t.binary, err)
+			// LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:emulator_invocation_error)
 		}
 		t.c <- err
 	}()

@@ -1227,3 +1227,73 @@ func TestDriverHostPanicCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestEmulatorInvocationErrorCheck(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %s", err)
+	}
+
+	const (
+		tuntapCheckName         = "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/The_Tun/Tap_interface_'qemu'_exists,_but_it's_in_use_by_another_process"
+		invocationExitCheckName = "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/invocation_error:_exit_status"
+	)
+
+	for _, tc := range []struct {
+		name         string
+		log          string
+		failure      bool
+		wantName     string
+		wantCategory runtests.FailureCategory
+	}{
+		{
+			name: "tuntap_in_use precedes invocation error exit status",
+			log: "The Tun/Tap interface 'qemu' exists, but it's in use by another process.\n" +
+				"2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: target fuchsia-5254-1234-1234 failed: qemu-system-x86_64 invocation error: exit status 1\n",
+			failure:      true,
+			wantName:     tuntapCheckName,
+			wantCategory: runtests.CategoryInfra,
+		},
+		{
+			name:         "exit status invocation error precedes botanist failed",
+			log:          "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: target fuchsia-5254-1234-1234 failed: qemu-system-x86_64 invocation error: exit status 1\n",
+			failure:      true,
+			wantName:     invocationExitCheckName,
+			wantCategory: runtests.CategoryInfraOrSystem,
+		},
+		{
+			name:    "skips when task passed",
+			log:     "qemu-system-x86_64 invocation error: exit status 1\n",
+			failure: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			to := TestingOutputs{
+				SwarmingOutput: []byte(tc.log),
+				SwarmingSummary: &SwarmingTaskSummary{
+					Results: &SwarmingRpcsTaskResult{
+						TaskId:  "abc",
+						State:   "COMPLETED",
+						Failure: tc.failure,
+					},
+				},
+			}
+			got, fm, err := RunChecks(checks, &to, "")
+			if err != nil {
+				t.Fatalf("RunChecks() failed: %v", err)
+			}
+			if tc.wantName == "" {
+				if len(got) != 0 {
+					t.Errorf("RunChecks() returned %d results, want 0: %+v", len(got), got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Name != tc.wantName {
+				t.Fatalf("RunChecks() = %+v, want single check %q", got, tc.wantName)
+			}
+			if fm.Category != tc.wantCategory {
+				t.Errorf("failure_mode.Category = %q, want %q", fm.Category, tc.wantCategory)
+			}
+		})
+	}
+}
