@@ -7,17 +7,9 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
-    "fx_test_component",
 )
-load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
-load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
-load(
-    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
-    "DRIVER_TEST_REALM_COMPONENTS",
-    "DRIVER_TEST_REALM_RESOURCES",
-)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -65,47 +57,4 @@ ctf_fx_package(
     name = "fuchsia-hwinfo-tests",
     testonly = True,
     components = [":default"],
-)
-
-fx_component_manifest(
-    name = "test-root_manifest",
-    testonly = True,
-    component_name = "test-root",
-    includes = [
-        "//sdk/lib/driver_test_realm:meta/client.shard.cml",
-        "//sdk/lib/inspect:offer.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    manifest = "meta/test-root.cml",
-)
-
-# `//sdk/lib/driver_test_realm:static` is a GN umbrella group bundling
-# `:client_includes` with `:driver_test_realm` components. In Bazel, those
-# components and resources are added directly to `fuchsia-hwinfo-tests-package`
-# via `driver_test_realm_deps.bzl`.
-fx_test_component(
-    name = "test-root",
-    compiled_manifest = ":test-root_manifest",
-    test_type = "ctf",
-    deps = ["//sdk/lib/driver_test_realm:static"],
-)
-
-# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Starlark
-# constants that bazel2gn cannot expand into GN labels. The GN copy stays
-# above the sentinel in BUILD.gn and gets DriverTestRealm transitively via
-# `//sdk/lib/driver_test_realm:static`.
-# @bazel2gn:skip
-fx_package(
-    name = "fuchsia-hwinfo-tests-package",
-    testonly = True,
-    components = DRIVER_TEST_REALM_COMPONENTS,
-    resources = DRIVER_TEST_REALM_RESOURCES,
-    subpackages = [":fuchsia-hwinfo-tests"],
-    test_components = [":test-root"],
-)
-
-fx_test(
-    name = "fuchsia-hwinfo-tests-package_test",
-    max_log_severity = "ERROR",
-    package = ":fuchsia-hwinfo-tests-package",
 )

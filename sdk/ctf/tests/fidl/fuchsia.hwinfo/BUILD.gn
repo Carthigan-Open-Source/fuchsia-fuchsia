@@ -17,9 +17,6 @@ group("ctf-tests") {
   deps = [ ":fuchsia-hwinfo-tests_archive" ]
 }
 
-# Hand-written GN copy of `test-root` and `fuchsia-hwinfo-tests-package`
-# because the Bazel `fx_package` uses DriverTestRealm Starlark lists that
-# bazel2gn cannot expand.
 fuchsia_test_component("test-root") {
   manifest = "meta/test-root.cml"
   test_type = "ctf"
@@ -27,7 +24,6 @@ fuchsia_test_component("test-root") {
 }
 
 fuchsia_test_package("fuchsia-hwinfo-tests-package") {
-  package_name = "fuchsia-hwinfo-tests-package-gn"
   test_components = [ ":test-root" ]
   subpackages = [ ":fuchsia-hwinfo-tests" ]
   test_specs = {
