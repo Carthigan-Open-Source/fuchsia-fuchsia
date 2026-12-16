@@ -69,6 +69,52 @@
 
 namespace test_helper {
 
+// Returns true when running in a test environment required to provide root and full Linux
+// capabilities (configured via TEST_REQUIRE_PRIVILEGES=1 on Starnix, Machina, or an opting-in host
+// run).
+bool IsPrivilegedTestEnvironment();
+
+namespace internal {
+
+class SkipOrFail {
+ public:
+  SkipOrFail(const char *file, int line, const char *prefix)
+      : file_(file), line_(line), prefix_(prefix) {}
+
+  // NOLINTNEXTLINE(misc-unconventional-assign-operator)
+  void operator=(const ::testing::Message &extra_msg) const;
+
+ private:
+  const char *file_;
+  int line_;
+  const char *prefix_;
+};
+
+}  // namespace internal
+}  // namespace test_helper
+
+// Evaluates a privilege precondition (`cond`, bool-convertible or AssertionResult, e.g.
+// `test_helper::HasSysAdmin()`, `test_helper::HasCapabilities({...})`, `getuid() == 0`).
+// Fails loudly in privileged test environments (TEST_REQUIRE_PRIVILEGES=1) and skips only on
+// unprivileged host Linux.
+//
+// Like GTEST_SKIP() and FAIL(), this returns early from the enclosing void function, so it should
+// be checked at the top level of a test body or SetUp() before forking children.
+#define SKIP_UNLESS_PRIVILEGED(cond)                                                            \
+  switch (0)                                                                                    \
+  case 0:                                                                                       \
+  default:                                                                                      \
+    if (const ::testing::AssertionResult starnix_skip_ar_ = ::testing::AssertionResult((cond))) \
+      ;                                                                                         \
+    else                                                                                        \
+      return ::test_helper::internal::SkipOrFail(__FILE__, __LINE__,                            \
+                                                 starnix_skip_ar_.message()[0] != '\0'          \
+                                                     ? starnix_skip_ar_.message()               \
+                                                     : "Precondition not met: " #cond) =        \
+                 ::testing::Message()
+
+namespace test_helper {
+
 struct ForkResult {
   pid_t subprocess_id;
   int subprocess_exit_status;

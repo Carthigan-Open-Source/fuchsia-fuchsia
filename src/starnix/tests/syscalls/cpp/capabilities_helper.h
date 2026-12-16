@@ -9,6 +9,7 @@
 #include <sys/types.h>
 
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,14 @@ bool HasCapabilityAmbient(int cap);
 
 // Checks whether a capability is in the thread's bounding set.
 bool HasCapabilityBounding(int cap);
+
+// Returns AssertionSuccess if all `caps` are in the thread's effective capability set, or an
+// AssertionFailure naming the missing capabilities.
+[[nodiscard]] ::testing::AssertionResult HasCapabilities(std::initializer_list<int> caps);
+
+// Returns AssertionSuccess if all `caps` are in the thread's permitted capability set, or an
+// AssertionFailure naming the missing capabilities.
+[[nodiscard]] ::testing::AssertionResult HasPermittedCapabilities(std::initializer_list<int> caps);
 
 // Removes a capability from the thread's effective set.
 void UnsetCapabilityEffective(int cap);

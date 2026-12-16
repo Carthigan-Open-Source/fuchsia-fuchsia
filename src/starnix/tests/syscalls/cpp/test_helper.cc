@@ -865,6 +865,31 @@ bool IsStarnix() {
   return uname(&buf) == 0 && strstr(buf.release, "starnix") != nullptr;
 }
 
+bool IsPrivilegedTestEnvironment() {
+  const char *val = getenv("TEST_REQUIRE_PRIVILEGES");
+  return val != nullptr && std::string_view(val) == "1";
+}
+
+namespace internal {
+
+// NOLINTNEXTLINE(misc-unconventional-assign-operator)
+void SkipOrFail::operator=(const ::testing::Message &extra_msg) const {
+  const std::string extra = extra_msg.GetString();
+  std::string msg(prefix_);
+  if (!extra.empty()) {
+    msg.append(": ");
+    msg.append(extra);
+  }
+  if (IsPrivilegedTestEnvironment()) {
+    msg.append(" (privileged test runner requires precondition)");
+    GTEST_MESSAGE_AT_(file_, line_, msg.c_str(), ::testing::TestPartResult::kFatalFailure);
+  } else {
+    GTEST_MESSAGE_AT_(file_, line_, msg.c_str(), ::testing::TestPartResult::kSkip);
+  }
+}
+
+}  // namespace internal
+
 bool IsKernelVersionAtLeast(int min_major, int min_minor) {
   struct utsname buf;
   int major, minor;
