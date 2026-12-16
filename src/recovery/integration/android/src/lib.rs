@@ -483,9 +483,15 @@ impl TestEnvBuilder {
         builder
             .add_route(
                 Route::new()
+                    .capability(Capability::configuration(
+                        "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+                    ))
                     .capability(Capability::configuration("fuchsia.recovery.DisplayRotation"))
                     .capability(Capability::configuration(
                         "fuchsia.recovery.android.VerticalMargin",
+                    ))
+                    .capability(Capability::configuration(
+                        "fuchsia.system-updater.ConcurrentBlobFetches",
                     ))
                     .from(Ref::void())
                     .to(&system_recovery),

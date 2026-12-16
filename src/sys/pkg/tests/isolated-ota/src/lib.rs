@@ -326,7 +326,15 @@ impl TestExecutor<TestResult> for IsolatedOtaTestExecutor {
                             .optional(),
                     )
                     .capability(
+                        Capability::configuration("fuchsia.pkgcache.BlobFetchConcurrencyLimit")
+                            .optional(),
+                    )
+                    .capability(
                         Capability::configuration("fuchsia.pkgcache.UseDriverBlobPaging")
+                            .optional(),
+                    )
+                    .capability(
+                        Capability::configuration("fuchsia.system-updater.ConcurrentBlobFetches")
                             .optional(),
                     )
                     .from(Ref::void())

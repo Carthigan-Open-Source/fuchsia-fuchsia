@@ -71,6 +71,7 @@
         },
         {
             config: [
+                "fuchsia.system-updater.ConcurrentBlobFetches",
                 "fuchsia.system-updater.ExcessiveUpdateDurationSeconds",
                 "fuchsia.system-updater.ManifestPublicKeys",
             ],
@@ -80,7 +81,6 @@
         },
         {
             config: [
-                "fuchsia.system-updater.ConcurrentBlobFetches",
                 "fuchsia.system-updater.ConcurrentPackageResolves",
                 "fuchsia.system-updater.VerifyExistingBlobs",
             ],

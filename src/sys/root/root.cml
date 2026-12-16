@@ -80,6 +80,7 @@
                 "fuchsia.device.BootItemInterfaceForNodeName",
                 "fuchsia.driver.index.StopOnIdleTimeoutMillis",
                 "fuchsia.network.PrimaryInterface",
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
                 "fuchsia.sysmem.ContiguousGuardPagesUnused",
                 "fuchsia.sysmem.EagerCommitNonCpuGfx",
                 "fuchsia.sysmem.FixedContiguousMemorySize",

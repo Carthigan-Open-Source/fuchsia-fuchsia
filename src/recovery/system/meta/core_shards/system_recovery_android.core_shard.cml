@@ -73,10 +73,12 @@
         },
         {
             config: [
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
                 "fuchsia.pkgcache.UseDriverBlobPaging",
                 "fuchsia.recovery.android.TouchScreenEnabled",
                 "fuchsia.recovery.android.VerticalMargin",
                 "fuchsia.recovery.DisplayRotation",
+                "fuchsia.system-updater.ConcurrentBlobFetches",
                 "fuchsia.system-updater.ManifestPublicKeys",
             ],
             from: "parent",
