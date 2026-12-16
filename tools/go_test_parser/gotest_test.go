@@ -5,6 +5,9 @@
 package go_test_parser
 
 import (
+	"context"
+	"errors"
+	"os/exec"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -187,4 +190,119 @@ created by testing.(*T).Run
 		},
 	}
 	testCaseCmp(t, stdout, want)
+}
+
+func TestParseWithLifecycle(t *testing.T) {
+	runExit := func(script string) error {
+		return exec.Command("sh", "-c", script).Run()
+	}
+
+	const (
+		passOut    = "=== RUN   TestPass\n--- PASS: TestPass (0.01s)\n"
+		failOut    = "=== RUN   TestPass\n--- PASS: TestPass (0.01s)\n=== RUN   TestFail\n--- FAIL: TestFail (0.01s)\n"
+		timeoutOut = "=== RUN   TestHang\npanic: test timed out after 1s\n"
+	)
+
+	for _, tc := range []struct {
+		name         string
+		stdout       string
+		runErr       error
+		wantSetup    *bool
+		wantTeardown *bool
+		wantExitCode *int
+	}{
+		{
+			name:         "passed",
+			stdout:       passOut,
+			runErr:       nil,
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(0),
+		},
+		{
+			name:         "exit 1 with failed case",
+			stdout:       failOut,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "exit 1 with only passing cases",
+			stdout:       passOut,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "exit 1 with no cases",
+			stdout:       "",
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "exit 2 with failed case leaves teardown unknown",
+			stdout:       failOut,
+			runErr:       runExit("exit 2"),
+			wantSetup:    new(true),
+			wantTeardown: nil,
+			wantExitCode: new(2),
+		},
+		{
+			name:         "exit 2 on -test.timeout panic leaves teardown unknown",
+			stdout:       timeoutOut,
+			runErr:       runExit("exit 2"),
+			wantSetup:    new(true),
+			wantTeardown: nil,
+			wantExitCode: new(2),
+		},
+		{
+			name:         "exit 2 with only passing cases blames teardown",
+			stdout:       passOut,
+			runErr:       runExit("exit 2"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(2),
+		},
+		{
+			name:         "exit 2 with no cases blames setup",
+			stdout:       "",
+			runErr:       runExit("exit 2"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(2),
+		},
+		{
+			name:         "context canceled after cases",
+			stdout:       passOut,
+			runErr:       context.Canceled,
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: nil,
+		},
+		{
+			name:         "spawn failure",
+			stdout:       "",
+			runErr:       errors.New("exec: not found"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseWithLifecycle([]byte(tc.stdout), tc.runErr)
+			if diff := cmp.Diff(got.SetupSucceeded, tc.wantSetup); diff != "" {
+				t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(got.TeardownSucceeded, tc.wantTeardown); diff != "" {
+				t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(got.ExitCode, tc.wantExitCode); diff != "" {
+				t.Errorf("unexpected ExitCode (-got +want):\n%s", diff)
+			}
+		})
+	}
 }

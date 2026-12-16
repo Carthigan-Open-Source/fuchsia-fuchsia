@@ -1910,3 +1910,113 @@ func TestRunTestOnceCanceledDuringSetupTest(t *testing.T) {
 		t.Errorf("runTestOnce() result = %v, want nil on parent context cancellation", result)
 	}
 }
+
+func TestRunTestOnceBareHostTestLifecycle(t *testing.T) {
+	const gtestPass = "[==========] Running 1 test from 1 test suite.\n[       OK ] Suite.Case (1 ms)\n"
+	const gtestFail = "[==========] Running 1 test from 1 test suite.\n[  FAILED  ] Suite.Case (1 ms)\n"
+
+	for _, tc := range []struct {
+		name         string
+		script       string
+		skipExitCode int
+		wantSetup    *bool
+		wantTeardown *bool
+		wantExitCode *int
+	}{
+		{
+			name:         "passing bare gtest/zxtest host test",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nexit 0\n", gtestPass),
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(0),
+		},
+		{
+			name:         "bare host test crashes after passing cases (e.g. exit 139)",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nexit 139\n", gtestPass),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(139),
+		},
+		{
+			name:         "bare gtest host test with failed case (exit 1)",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nexit 1\n", gtestFail),
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "bare zxtest host test with failed case (exit 255)",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nexit 255\n", gtestFail),
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(255),
+		},
+		{
+			name:         "bare host test exits 1 with all cases passing",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nexit 1\n", gtestPass),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "single-case bare host test (no parsed cases) leaves lifecycle unset",
+			script:       "#!/bin/sh\necho 'plain failure'\nexit 1\n",
+			wantSetup:    nil,
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+		{
+			name:         "skipped bare host test leaves lifecycle unset",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nexit 77\n", gtestPass),
+			skipExitCode: 77,
+			wantSetup:    nil,
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+		{
+			name:         "test writing summary file keeps its own lifecycle untouched",
+			script:       fmt.Sprintf("#!/bin/sh\nprintf %q\nprintf '{\"cases\":[{\"display_name\":\"Suite.Case\",\"status\":\"PASS\"}],\"setup_succeeded\":true}' > \"$TEST_OUTPUT_SUMMARY_PATH\"\nexit 1\n", gtestPass),
+			wantSetup:    new(true),
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			scriptPath := filepath.Join(tmpDir, "test.sh")
+			if err := os.WriteFile(scriptPath, []byte(tc.script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tester, err := NewSubprocessTester(SubprocessTesterOptions{
+				Dir:       tmpDir,
+				Env:       os.Environ(),
+				OutputDir: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			test := testsharder.Test{
+				Test: build.Test{
+					Name:                tc.name,
+					Path:                "test.sh",
+					OS:                  "linux",
+					SkippedTestExitCode: tc.skipExitCode,
+				},
+				Runs: 1,
+			}
+			result, err := runTestOnce(t.Context(), test, tester, t.TempDir(), 0, true)
+			if err != nil {
+				t.Fatalf("runTestOnce() unexpected error: %s", err)
+			}
+			if diff := cmp.Diff(result.SetupSucceeded, tc.wantSetup); diff != "" {
+				t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(result.TeardownSucceeded, tc.wantTeardown); diff != "" {
+				t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(result.ExitCode, tc.wantExitCode); diff != "" {
+				t.Errorf("unexpected ExitCode (-got +want):\n%s", diff)
+			}
+		})
+	}
+}

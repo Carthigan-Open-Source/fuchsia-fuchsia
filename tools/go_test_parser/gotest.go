@@ -8,11 +8,17 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
 )
+
+// goAbortExitCode is Go's hardcoded exit(2) for panics and -test.timeout
+// (runtime/panic.go, testing/testing.go; not exported by stdlib).
+// TODO(https://fxbug.dev/589730644): Share framework exit codes across parsers.
+const goAbortExitCode = 2
 
 var (
 	goTestPreamblePattern = regexp.MustCompile(`^=== RUN\s+(.[^/]*)(?:/?)(.*?)$`)
@@ -32,6 +38,22 @@ func Parse(stdout []byte) []runtests.TestCaseResult {
 		cases = []runtests.TestCaseResult{}
 	}
 	return cases
+}
+
+// ParseWithLifecycle parses stdout from a go test program and populates
+// SetupSucceeded, TeardownSucceeded, and ExitCode from runErr.
+func ParseWithLifecycle(stdout []byte, runErr error) runtests.TestResult {
+	result := runtests.TestResult{Cases: Parse(stdout)}
+	result.SetLifecycleFromRunError(runErr, 1)
+	// Go exits 2 on unrecovered panics or -test.timeout without running
+	// TestMain teardown. When a test case failed, leave teardown unknown so we
+	// neither mask a teardown panic as passing nor blame teardown for a
+	// mid-case panic/timeout.
+	if result.ExitCode != nil && *result.ExitCode == goAbortExitCode &&
+		slices.ContainsFunc(result.Cases, func(c runtests.TestCaseResult) bool { return runtests.IsFailure(c.Status) }) {
+		result.SetLifecycle(runtests.LifecycleInterruptedInCase)
+	}
+	return result
 }
 
 func parseGoTest(lines [][]byte) []runtests.TestCaseResult {

@@ -420,6 +420,59 @@ func TestSubprocessTester(t *testing.T) {
 		})
 	}
 
+	t.Run("clears parser lifecycle outcomes on skipped_test_exit_code", func(t *testing.T) {
+		var summaryPath string
+		runner := &fakeCmdRunner{
+			runErrs: []error{exit77Err},
+			onRun: func(context.Context) {
+				summary := runtests.TestResult{
+					Cases:             []runtests.TestCaseResult{{DisplayName: "Suite.Skipped", Status: runtests.TestSkipped}},
+					SetupSucceeded:    new(true),
+					TeardownSucceeded: new(false),
+					ExitCode:          new(77),
+				}
+				b, err := json.Marshal(summary)
+				if err != nil {
+					t.Errorf("json.Marshal(summary) failed: %s", err)
+					return
+				}
+				if err := os.WriteFile(summaryPath, b, 0o600); err != nil {
+					t.Errorf("os.WriteFile(%q) failed: %s", summaryPath, err)
+				}
+			},
+		}
+		oldNewRunner := newRunner
+		t.Cleanup(func() {
+			newRunner = oldNewRunner
+		})
+		newRunner = func(dir string, env []string) cmdRunner {
+			summaryPath = envLookup(env, constants.TestOutputSummaryPathEnvKey)
+			return runner
+		}
+
+		tester := SubprocessTester{
+			localOutputDir: tmpDir,
+			testRuns:       make(map[string]subprocessTestRun),
+		}
+		outDir := filepath.Join(tmpDir, "skipped_with_summary")
+		test := testsharder.Test{
+			Test: build.Test{Path: "uninstrumented_test", SkippedTestExitCode: 77},
+		}
+		testResult, err := tester.Test(context.Background(), test, io.Discard, io.Discard, outDir)
+		if err != nil {
+			t.Fatalf("tester.Test got unexpected error: %s", err)
+		}
+		if testResult.Status != runtests.TestSkipped {
+			t.Errorf("Status = %v, want %v", testResult.Status, runtests.TestSkipped)
+		}
+		if testResult.SetupSucceeded != nil || testResult.TeardownSucceeded != nil {
+			t.Errorf("got SetupSucceeded=%v, TeardownSucceeded=%v, want nil, nil", testResult.SetupSucceeded, testResult.TeardownSucceeded)
+		}
+		if len(testResult.Cases) != 1 || testResult.Cases[0].DisplayName != "Suite.Skipped" {
+			t.Errorf("unexpected Cases: %+v", testResult.Cases)
+		}
+	})
+
 	t.Run("power cycles target on exit code 40 in ProcessResult", func(t *testing.T) {
 		exit40Err := exec.Command("sh", "-c", "exit 40").Run()
 		t.Setenv(botanistconstants.NodenameEnvKey, "device-nodename")
@@ -566,6 +619,30 @@ func TestSubprocessTester(t *testing.T) {
 		if !foundWritableUSBMount {
 			t.Errorf("expected writable --bindmount %s in nsjail command, got %v", wantUSBMount, runner.lastCmd)
 		}
+	})
+
+	t.Run("concurrent setTestRun and getTestRun are race-free", func(t *testing.T) {
+		tester := &SubprocessTester{}
+		test := testsharder.Test{Test: build.Test{Path: "concurrent_test"}}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for i := range 100 {
+					tester.setTestRun(test, subprocessTestRun{
+						populateBareLifecycle: i%2 == 0,
+					})
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range 100 {
+					_ = tester.getTestRun(test)
+				}
+			}()
+		}
+		wg.Wait()
 	})
 }
 
@@ -2685,9 +2762,11 @@ func TestProcessTestResult(t *testing.T) {
 	runResultData := ffxutil.TestRunResult{
 		Suites: []ffxutil.SuiteResult{
 			{
-				Outcome:     ffxutil.TestFailed,
-				Name:        "fuchsia-pkg://foo#meta/bar.cm",
-				ArtifactDir: "suite_artifacts",
+				Outcome:           ffxutil.TestFailed,
+				Name:              "fuchsia-pkg://foo#meta/bar.cm",
+				ArtifactDir:       "suite_artifacts",
+				SetupSucceeded:    new(true),
+				TeardownSucceeded: new(false),
 				Cases: []ffxutil.CaseResult{
 					{
 						Outcome:     ffxutil.TestFailed,
@@ -2756,6 +2835,13 @@ func TestProcessTestResult(t *testing.T) {
 
 	if testDetails.Status != runtests.TestFailure {
 		t.Errorf("got test status %v, want %v", testDetails.Status, runtests.TestFailure)
+	}
+
+	if diff := cmp.Diff(testDetails.SetupSucceeded, new(true)); diff != "" {
+		t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(testDetails.TeardownSucceeded, new(false)); diff != "" {
+		t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
 	}
 
 	if len(testDetails.Cases) != 3 {

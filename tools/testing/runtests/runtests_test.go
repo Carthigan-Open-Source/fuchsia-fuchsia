@@ -5,7 +5,10 @@
 package runtests
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -424,6 +427,191 @@ func TestCaseNamesForRunner(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantCases, gotCases); diff != "" {
 				t.Errorf("case names mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSetLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		outcome      LifecycleOutcome
+		wantSetup    *bool
+		wantTeardown *bool
+	}{
+		{
+			name:         "unobserved",
+			outcome:      LifecycleUnobserved,
+			wantSetup:    nil,
+			wantTeardown: nil,
+		},
+		{
+			name:         "setup failed",
+			outcome:      LifecycleSetupFailed,
+			wantSetup:    new(false),
+			wantTeardown: nil,
+		},
+		{
+			name:         "interrupted in case",
+			outcome:      LifecycleInterruptedInCase,
+			wantSetup:    new(true),
+			wantTeardown: nil,
+		},
+		{
+			name:         "teardown failed",
+			outcome:      LifecycleTeardownFailed,
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+		},
+		{
+			name:         "completed",
+			outcome:      LifecycleCompleted,
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Start with pre-populated fields to verify SetLifecycle always
+			// overwrites both flags rather than leaving stale values.
+			r := TestResult{SetupSucceeded: new(true), TeardownSucceeded: new(true)}
+			r.SetLifecycle(tc.outcome)
+			if diff := cmp.Diff(r.SetupSucceeded, tc.wantSetup); diff != "" {
+				t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(r.TeardownSucceeded, tc.wantTeardown); diff != "" {
+				t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSetLifecycleFromRunError(t *testing.T) {
+	runExit := func(script string) error {
+		return exec.Command("sh", "-c", script).Run()
+	}
+
+	for _, tc := range []struct {
+		name          string
+		runErr        error
+		failExitCodes []int
+		cases         []TestCaseResult
+		wantSetup     *bool
+		wantTeardown  *bool
+		wantExitCode  *int
+	}{
+		{
+			name:          "passed",
+			runErr:        nil,
+			failExitCodes: []int{101},
+			wantSetup:     new(true),
+			wantTeardown:  new(true),
+			wantExitCode:  new(0),
+		},
+		{
+			name:          "test failure exit code with a failed test case",
+			runErr:        runExit("exit 101"),
+			failExitCodes: []int{101},
+			cases:         []TestCaseResult{{CaseName: "pass", Status: TestSuccess}, {CaseName: "fail", Status: TestFailure}},
+			wantSetup:     new(true),
+			wantTeardown:  new(true),
+			wantExitCode:  new(101),
+		},
+		{
+			name:          "secondary failure exit code (e.g. zxtest exit 255) with a failed test case",
+			runErr:        runExit("exit 255"),
+			failExitCodes: []int{1, 255},
+			cases:         []TestCaseResult{{CaseName: "fail", Status: TestFailure}},
+			wantSetup:     new(true),
+			wantTeardown:  new(true),
+			wantExitCode:  new(255),
+		},
+		{
+			name:          "secondary failure exit code with only passed test cases",
+			runErr:        runExit("exit 255"),
+			failExitCodes: []int{1, 255},
+			cases:         []TestCaseResult{{CaseName: "pass", Status: TestSuccess}},
+			wantSetup:     new(true),
+			wantTeardown:  new(false),
+			wantExitCode:  new(255),
+		},
+		{
+			name:          "test failure exit code with only passed test cases",
+			runErr:        runExit("exit 101"),
+			failExitCodes: []int{101},
+			cases:         []TestCaseResult{{CaseName: "pass", Status: TestSuccess}, {CaseName: "skip", Status: TestSkipped}},
+			wantSetup:     new(true),
+			wantTeardown:  new(false),
+			wantExitCode:  new(101),
+		},
+		{
+			name:          "test failure exit code without test cases",
+			runErr:        runExit("exit 101"),
+			failExitCodes: []int{101},
+			wantSetup:     new(false),
+			wantExitCode:  new(101),
+		},
+		{
+			name:          "unexpected exit code after cases",
+			runErr:        runExit("exit 139"),
+			failExitCodes: []int{101},
+			cases:         []TestCaseResult{{CaseName: "pass", Status: TestSuccess}},
+			wantSetup:     new(true),
+			wantTeardown:  new(false),
+			wantExitCode:  new(139),
+		},
+		{
+			name:          "unexpected exit code without cases",
+			runErr:        runExit("exit 127"),
+			failExitCodes: []int{101},
+			wantSetup:     new(false),
+			wantExitCode:  new(127),
+		},
+		{
+			name:          "terminated by a signal after cases",
+			runErr:        runExit("kill -SEGV $$"),
+			failExitCodes: []int{101},
+			cases:         []TestCaseResult{{CaseName: "pass", Status: TestSuccess}},
+			wantSetup:     new(true),
+			wantTeardown:  new(false),
+		},
+		{
+			name:          "terminated by a signal without cases",
+			runErr:        runExit("kill -SEGV $$"),
+			failExitCodes: []int{101},
+			wantSetup:     new(false),
+		},
+		{
+			name:          "interrupted after cases",
+			runErr:        fmt.Errorf("running test: %w", context.Canceled),
+			failExitCodes: []int{101},
+			cases:         []TestCaseResult{{CaseName: "pass", Status: TestSuccess}},
+			wantSetup:     new(true),
+			wantTeardown:  new(false),
+		},
+		{
+			name:          "interrupted without cases",
+			runErr:        fmt.Errorf("running test: %w", context.Canceled),
+			failExitCodes: []int{101},
+			wantSetup:     new(false),
+		},
+		{
+			name:          "failed to start",
+			runErr:        exec.Command("/nonexistent/test/binary").Run(),
+			failExitCodes: []int{101},
+			wantSetup:     new(false),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := TestResult{Cases: tc.cases}
+			r.SetLifecycleFromRunError(tc.runErr, tc.failExitCodes...)
+			if diff := cmp.Diff(r.SetupSucceeded, tc.wantSetup); diff != "" {
+				t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(r.TeardownSucceeded, tc.wantTeardown); diff != "" {
+				t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(r.ExitCode, tc.wantExitCode); diff != "" {
+				t.Errorf("unexpected ExitCode (-got +want):\n%s", diff)
 			}
 		})
 	}

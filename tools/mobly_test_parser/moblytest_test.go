@@ -5,6 +5,9 @@
 package mobly_test_parser
 
 import (
+	"context"
+	"errors"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -578,8 +581,7 @@ Type: MoblyDriverTimeout
 	testCaseCmp(t, stdout, want)
 }
 
-func TestParseMoblyTestSetupClassFailure(t *testing.T) {
-	stdout := `
+const moblySetupClassFailureOutput = `
 Running [InfraDriver]
 ======== Mobly config content ========
 MoblyParams:
@@ -666,6 +668,7 @@ Type: Summary
 ...
 `
 
+func TestParseMoblyTestSetupClassFailure(t *testing.T) {
 	want := []runtests.TestCaseResult{
 		{
 			DisplayName:   "AdbThroughputTest.setup_class",
@@ -678,7 +681,7 @@ Type: Summary
 		},
 	}
 
-	testCaseCmp(t, stdout, want)
+	testCaseCmp(t, moblySetupClassFailureOutput, want)
 }
 
 func TestParseMoblyTestErrorNoSummary(t *testing.T) {
@@ -814,4 +817,272 @@ Requested Tests:
 	}
 
 	testCaseCmp(t, stdout, want)
+}
+
+func TestParseWithLifecycle(t *testing.T) {
+	runExit := func(script string) error {
+		return exec.Command("sh", "-c", script).Run()
+	}
+
+	const (
+		header             = "[=====MOBLY RESULTS=====]\n"
+		testNameList       = "---\nRequested Tests:\n- test_pass\nType: TestNameList\n...\n"
+		twoTestsNameList   = "---\nRequested Tests:\n- test_pass\n- test_hang\nType: TestNameList\n...\n"
+		passRecord         = "---\nResult: PASS\nTest Class: Suite\nTest Name: test_pass\nType: Record\n...\n"
+		failRecord         = "---\nResult: FAIL\nTest Class: Suite\nTest Name: test_fail\nType: Record\n...\n"
+		abortRecord        = "---\nResult: FAIL\nTermination Signal Type: TestAbortAll\nTest Class: Suite\nTest Name: test_abort\nType: Record\n...\n"
+		skippedAbortRecord = "---\nResult: SKIP\nTermination Signal Type: TestAbortAll\nTest Class: Suite\nTest Name: test_pass\nType: Record\n...\n"
+		preRunError        = "---\nResult: ERROR\nTest Class: Suite\nTest Name: pre_run\nType: Record\n...\n"
+		teardownClassError = "---\nResult: ERROR\nTest Class: Suite\nTest Name: teardown_class\nType: Record\n...\n"
+		cleanUpError       = "---\nResult: ERROR\nTest Class: Suite\nTest Name: clean_up\nType: Record\n...\n"
+		summary            = "---\nType: Summary\n...\n"
+		timeout            = "---\nDetails: Test timed out.\nType: MoblyDriverTimeout\n...\n"
+	)
+
+	for _, tc := range []struct {
+		name         string
+		stdout       string
+		runErr       error
+		wantSetup    *bool
+		wantTeardown *bool
+		wantExitCode *int
+	}{
+		{
+			name:         "passed",
+			stdout:       header + passRecord + summary,
+			runErr:       nil,
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(0),
+		},
+		{
+			name:         "test case failure",
+			stdout:       header + failRecord + summary,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "exit 1 with only passing cases",
+			stdout:       header + passRecord + summary,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "driver timeout mid-case",
+			stdout:       header + abortRecord + summary + timeout,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "driver timeout mid-case under context cancellation",
+			stdout:       header + abortRecord + summary + timeout,
+			runErr:       context.Canceled,
+			wantSetup:    new(true),
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+		{
+			name:         "driver timeout SIGKILL mid-case after earlier passing case",
+			stdout:       header + twoTestsNameList + passRecord + timeout,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "driver timeout SIGKILL in teardown after all requested tests finished",
+			stdout:       header + testNameList + passRecord + timeout,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "driver timeout SIGKILL before any test case with requested tests",
+			stdout:       header + twoTestsNameList + timeout,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "driver timeout outside cases after failed case",
+			stdout:       header + failRecord + timeout,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "driver timeout before any test case",
+			stdout:       header + timeout,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "exit 40 (EXIT_ABORT_ALL) after failed case",
+			stdout:       header + abortRecord + summary,
+			runErr:       runExit("exit 40"),
+			wantSetup:    new(true),
+			wantTeardown: new(true),
+			wantExitCode: new(40),
+		},
+		{
+			name:         "exit 40 (EXIT_ABORT_ALL) in setup_class without record",
+			stdout:       header + summary,
+			runErr:       runExit("exit 40"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(40),
+		},
+		{
+			name:         "exit 40 (EXIT_ABORT_ALL) in teardown_class after passing cases",
+			stdout:       header + passRecord + summary,
+			runErr:       runExit("exit 40"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(40),
+		},
+		{
+			name:         "crash before any test case (TestparserError)",
+			stdout:       "Traceback (most recent call last):\nImportError: boom\n",
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "crash after test case without summary (TestparserError)",
+			stdout:       header + failRecord,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "unexpected exit code",
+			stdout:       header + failRecord + summary,
+			runErr:       runExit("exit 139"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(139),
+		},
+		{
+			name:         "unexpected exit code without cases",
+			stdout:       "",
+			runErr:       runExit("exit 127"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(127),
+		},
+		{
+			name:         "killed by signal",
+			stdout:       header + passRecord,
+			runErr:       runExit("kill -TERM $$"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: nil,
+		},
+		{
+			name:         "killed by signal without cases",
+			stdout:       "",
+			runErr:       runExit("kill -TERM $$"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+		{
+			name:         "context canceled",
+			stdout:       header + passRecord,
+			runErr:       context.Canceled,
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: nil,
+		},
+		{
+			name:         "context canceled without cases",
+			stdout:       "",
+			runErr:       context.Canceled,
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+		{
+			name:         "failed to start",
+			stdout:       "",
+			runErr:       errors.New("exec: not found"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: nil,
+		},
+		{
+			name:         "setup_class error (AdbThroughputTest)",
+			stdout:       moblySetupClassFailureOutput,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "pre_run error",
+			stdout:       header + preRunError + summary,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+		{
+			name:         "teardown_class error",
+			stdout:       header + passRecord + teardownClassError + summary,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(1),
+		},
+		{
+			name:         "setup_class abort followed by cascading teardown_class error",
+			stdout:       header + testNameList + skippedAbortRecord + teardownClassError + summary,
+			runErr:       runExit("exit 40"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(40),
+		},
+		{
+			name:         "clean_up error regardless of exit code",
+			stdout:       header + passRecord + cleanUpError + summary,
+			runErr:       nil,
+			wantSetup:    new(true),
+			wantTeardown: new(false),
+			wantExitCode: new(0),
+		},
+		{
+			name:         "exit 1 with summary and no cases",
+			stdout:       header + summary,
+			runErr:       runExit("exit 1"),
+			wantSetup:    new(false),
+			wantTeardown: nil,
+			wantExitCode: new(1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseWithLifecycle([]byte(tc.stdout), tc.runErr)
+			if diff := cmp.Diff(got.SetupSucceeded, tc.wantSetup); diff != "" {
+				t.Errorf("unexpected SetupSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(got.TeardownSucceeded, tc.wantTeardown); diff != "" {
+				t.Errorf("unexpected TeardownSucceeded (-got +want):\n%s", diff)
+			}
+			if diff := cmp.Diff(got.ExitCode, tc.wantExitCode); diff != "" {
+				t.Errorf("unexpected ExitCode (-got +want):\n%s", diff)
+			}
+		})
+	}
 }

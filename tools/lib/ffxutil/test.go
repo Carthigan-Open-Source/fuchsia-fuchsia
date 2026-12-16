@@ -95,6 +95,8 @@ type SuiteResult struct {
 	Artifacts            map[string]ArtifactMetadata `json:"artifacts"`
 	ArtifactDir          string                      `json:"artifact_dir"`
 	Runner               string                      `json:"runner,omitempty"`
+	SetupSucceeded       *bool                       `json:"setup_succeeded,omitempty"`
+	TeardownSucceeded    *bool                       `json:"teardown_succeeded,omitempty"`
 }
 
 // ArtifactMetadata is metadata tied to an artifact.

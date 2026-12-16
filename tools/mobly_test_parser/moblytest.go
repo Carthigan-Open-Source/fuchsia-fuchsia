@@ -6,10 +6,12 @@ package mobly_test_parser
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"regexp"
 	"time"
 
@@ -29,6 +31,8 @@ const (
 	moblyTestNameListType   = "TestNameList"
 	moblySummaryType        = "Summary"
 	moblyTestAbortAllSignal = "TestAbortAll"
+	// EXIT_ABORT_ALL from //third_party/mobly/src/mobly/test_runner.py.
+	moblyAbortAllExitCode = 40
 )
 
 var (
@@ -63,21 +67,93 @@ func matchYAMLHeader(lines [][]byte) [][]byte {
 	return nil
 }
 
+type moblyOutcome int
+
+const (
+	moblyOutcomeAllPassed      moblyOutcome = iota // Summary seen, all real cases passed/skipped.
+	moblyOutcomeCaseFailure                        // Summary seen, at least one real case failed.
+	moblyOutcomeNoCases                            // No real cases ran (crash before tests or empty summary).
+	moblyOutcomeIncomplete                         // Missing summary after cases, or timeout outside cases.
+	moblyOutcomeTimedOutInCase                     // MoblyDriverTimeout with an aborted case.
+	moblyOutcomeSetupFailed                        // pre_run or setup_class failed.
+	moblyOutcomeTeardownFailed                     // teardown_class or clean_up failed.
+)
+
 // Parse takes stdout from a mobly test program and returns structured results.
 // If no structured results were identified, an empty slice is returned.
 func Parse(stdout []byte) []runtests.TestCaseResult {
-	lines := bytes.Split(stdout, []byte{'\n'})
-	cases := parseMoblyTest(lines)
-
-	// Ensure that an empty set of cases is serialized to JSON as an empty
-	// array, not as null.
-	if cases == nil {
-		cases = []runtests.TestCaseResult{}
-	}
+	cases, _ := parseMoblyTest(bytes.Split(stdout, []byte{'\n'}))
 	return cases
 }
 
-func parseMoblyTest(lines [][]byte) []runtests.TestCaseResult {
+// ParseWithLifecycle parses stdout from a Mobly test program and sets
+// SetupSucceeded, TeardownSucceeded and ExitCode from runErr.
+//
+// An uncaught exception in driver.teardown() after the Mobly YAML summary has
+// already been printed still exits 1 and cannot be distinguished from a normal
+// test failure when an earlier test case also failed (https://fxbug.dev/42070748).
+func ParseWithLifecycle(stdout []byte, runErr error) runtests.TestResult {
+	cases, outcome := parseMoblyTest(bytes.Split(stdout, []byte{'\n'}))
+	result := runtests.TestResult{Cases: cases}
+
+	var exitErr *exec.ExitError
+	if runErr == nil {
+		result.ExitCode = new(0)
+	} else if errors.As(runErr, &exitErr) {
+		if code := exitErr.ExitCode(); code >= 0 {
+			result.ExitCode = &code
+		}
+	}
+
+	result.SetLifecycle(outcome.lifecycle(runErr, exitErr))
+	return result
+}
+
+func (o moblyOutcome) lifecycle(runErr error, exitErr *exec.ExitError) runtests.LifecycleOutcome {
+	// Class-level Mobly stage failures determine lifecycle regardless of exit code.
+	switch o {
+	case moblyOutcomeSetupFailed:
+		return runtests.LifecycleSetupFailed
+	case moblyOutcomeTeardownFailed:
+		return runtests.LifecycleTeardownFailed
+	}
+
+	if runErr == nil {
+		return runtests.LifecycleCompleted
+	}
+	if o == moblyOutcomeNoCases {
+		return runtests.LifecycleSetupFailed
+	}
+
+	switch {
+	case errors.Is(runErr, context.Canceled), errors.Is(runErr, context.DeadlineExceeded):
+		if o == moblyOutcomeTimedOutInCase {
+			return runtests.LifecycleInterruptedInCase
+		}
+		return runtests.LifecycleTeardownFailed
+	case exitErr == nil:
+		// Failed to start the binary.
+		return runtests.LifecycleSetupFailed
+	case exitErr.ExitCode() != 1 && exitErr.ExitCode() != moblyAbortAllExitCode:
+		// Killed by a signal (-1) or exited with an unexpected code.
+		return runtests.LifecycleTeardownFailed
+	}
+
+	// Exit code 1 or 40 (EXIT_ABORT_ALL): Mobly uses these for test failures,
+	// TestAbortAll signals, driver timeouts, and uncaught exceptions.
+	switch o {
+	case moblyOutcomeCaseFailure:
+		return runtests.LifecycleCompleted
+	case moblyOutcomeTimedOutInCase:
+		return runtests.LifecycleInterruptedInCase
+	case moblyOutcomeAllPassed, moblyOutcomeIncomplete:
+		return runtests.LifecycleTeardownFailed
+	default:
+		panic(fmt.Sprintf("unexpected moblyOutcome: %d", o))
+	}
+}
+
+func parseMoblyTest(lines [][]byte) ([]runtests.TestCaseResult, moblyOutcome) {
 	var res []runtests.TestCaseResult
 
 	// Find YAML header and decode YAML document.
@@ -90,6 +166,10 @@ func parseMoblyTest(lines [][]byte) []runtests.TestCaseResult {
 	// presence means that the Mobly test ran to completion.
 	summarySeen := false
 	timeoutSeen := false
+	hasFailedCase := false
+	classSetupFailed := false
+	classTeardownFailed := false
+	nonStageCases := 0
 	var timeoutDetails string
 	var abortedCaseIndices []int
 	var firstTestClass string
@@ -162,7 +242,20 @@ func parseMoblyTest(lines [][]byte) []runtests.TestCaseResult {
 
 		var failureReasonStruct *runtests.FailureReason
 		if runtests.IsFailure(status) {
+			hasFailedCase = true
 			failureReasonStruct = runtests.FailureReasonFromMessage(failureReason)
+		}
+		switch tc.TestName {
+		case "pre_run", "setup_class":
+			if runtests.IsFailure(status) {
+				classSetupFailed = true
+			}
+		case "teardown_class", "clean_up":
+			if runtests.IsFailure(status) {
+				classTeardownFailed = true
+			}
+		default:
+			nonStageCases++
 		}
 
 		res = append(res, runtests.TestCaseResult{
@@ -176,6 +269,8 @@ func parseMoblyTest(lines [][]byte) []runtests.TestCaseResult {
 		})
 	}
 
+	realCases := len(res)
+	var nextTest string
 	if timeoutSeen {
 		reason := timeoutDetails
 		if reason == "" {
@@ -189,7 +284,6 @@ func parseMoblyTest(lines [][]byte) []runtests.TestCaseResult {
 				)
 			}
 		} else {
-			var nextTest string
 			for _, name := range requestedTests {
 				if !executedTests[name] {
 					nextTest = name
@@ -231,5 +325,32 @@ func parseMoblyTest(lines [][]byte) []runtests.TestCaseResult {
 			Format:    "Mobly",
 		})
 	}
-	return res
+	// Ensure that an empty set of cases is serialized to JSON as an empty
+	// array, not as null.
+	if res == nil {
+		res = []runtests.TestCaseResult{}
+	}
+
+	var outcome moblyOutcome
+	switch {
+	case classSetupFailed:
+		outcome = moblyOutcomeSetupFailed
+	case classTeardownFailed && len(requestedTests) > 0 && nonStageCases == 0:
+		// setup_class aborted (e.g. TestAbortClass/TestAbortAll) without a
+		// setup_class record and teardown_class then failed on uninitialized state.
+		outcome = moblyOutcomeSetupFailed
+	case classTeardownFailed:
+		outcome = moblyOutcomeTeardownFailed
+	case timeoutSeen && (len(abortedCaseIndices) > 0 || (realCases > 0 && !summarySeen && nextTest != "")):
+		outcome = moblyOutcomeTimedOutInCase
+	case realCases == 0:
+		outcome = moblyOutcomeNoCases
+	case timeoutSeen, !summarySeen:
+		outcome = moblyOutcomeIncomplete
+	case hasFailedCase:
+		outcome = moblyOutcomeCaseFailure
+	default:
+		outcome = moblyOutcomeAllPassed
+	}
+	return res, outcome
 }

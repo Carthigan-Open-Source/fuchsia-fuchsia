@@ -13,6 +13,7 @@ go_library(
     srcs = [
         "data_sinks.go",
         "output.go",
+        "parser.go",
         "runtests.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/testing/runtests",
@@ -24,9 +25,11 @@ go_library(
         "//tools/build",
         "//tools/integration/testsharder:metadata",
         "//tools/lib/iomisc",
+        "//tools/lib/jsonutil",
         "//tools/lib/logger",
         "//tools/lib/osmisc",
         "//tools/lib/retry",
+        "//tools/lib/subprocess",
         "//tools/net/sshutil",
     ],
 )
@@ -35,9 +38,13 @@ host_go_test(
     name = "runtests_tests",
     srcs = [
         "data_sinks_test.go",
+        "parser_test.go",
         "runtests_test.go",
     ],
     embed = [":runtests"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
+    deps = [
+        "//third_party/golibs:github.com/google/go-cmp/cmp",
+        "//tools/lib/jsonutil",
+    ],
 )

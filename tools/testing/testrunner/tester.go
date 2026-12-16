@@ -133,8 +133,10 @@ func BaseTestResultFromTest(test testsharder.Test) *runtests.TestDetails {
 }
 
 type subprocessTestRun struct {
-	profileRelDir   string
-	needsPowerCycle bool
+	profileRelDir         string
+	needsPowerCycle       bool
+	populateBareLifecycle bool
+	bareRunErr            error
 }
 
 // SubprocessTester executes tests in local subprocesses.
@@ -143,6 +145,7 @@ type SubprocessTester struct {
 	dir               string
 	localOutputDir    string
 	sProps            *sandboxingProps
+	testRunsMu        sync.Mutex
 	testRuns          map[string]subprocessTestRun
 	target            targets.FuchsiaTarget
 	ffx               FFXInstance
@@ -218,14 +221,39 @@ func (t *SubprocessTester) SetupTest(ctx context.Context, test testsharder.Test)
 }
 
 func (t *SubprocessTester) setTestRun(test testsharder.Test, run subprocessTestRun) {
+	t.testRunsMu.Lock()
+	defer t.testRunsMu.Unlock()
+	if t.testRuns == nil {
+		t.testRuns = make(map[string]subprocessTestRun)
+	}
 	t.testRuns[test.Path] = run
 }
 
 func (t *SubprocessTester) getTestRun(test testsharder.Test) subprocessTestRun {
+	t.testRunsMu.Lock()
+	defer t.testRunsMu.Unlock()
 	return t.testRuns[test.Path]
 }
 
+// populateBareLifecycle derives SetupSucceeded, TeardownSucceeded, and ExitCode
+// for tests run directly by SubprocessTester without writing
+// TEST_OUTPUT_SUMMARY_PATH (for example, bare C++ gtest/zxtest host tests),
+// once testparser.Parse has populated result.Cases. Tests with no parsed cases
+// are left untouched because resultdb reports them directly under the "single"
+// scheme and setting SetupSucceeded=false would exclude normal single-case host
+// test failures from flake exoneration.
+func (t *SubprocessTester) populateBareLifecycle(test testsharder.Test, result *runtests.TestDetails) {
+	run := t.getTestRun(test)
+	if !run.populateBareLifecycle || len(result.Cases) == 0 || result.Status == runtests.TestSkipped {
+		return
+	}
+	// Bare C++ host tests use exit code 1 (GoogleTest) or 255 (-1 in zxtest)
+	// for normal test case failures.
+	result.SetLifecycleFromRunError(run.bareRunErr, 1, 255)
+}
+
 func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdout io.Writer, stderr io.Writer, outDir string) (*runtests.TestDetails, error) {
+	t.setTestRun(test, subprocessTestRun{})
 	testResult := BaseTestResultFromTest(test)
 	if test.Path == "" {
 		testResult.FailureReason = runtests.FailureReasonFromMessage(fmt.Sprintf("test %q has no `path` set", test.Name))
@@ -530,10 +558,6 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 	// execute the power cycle in ProcessResult so it runs outside the per-test
 	// timeout and grace period budget.
 	needsPowerCycle := againstDevice() && os.Getenv(constants.DMCPathEnvKey) != "" && errors.As(err, &exitErr) && exitErr.ExitCode() == 40
-	t.setTestRun(test, subprocessTestRun{
-		profileRelDir:   profileRelDir,
-		needsPowerCycle: needsPowerCycle,
-	})
 	if err == nil {
 		testResult.Status = runtests.TestSuccess
 	} else if errors.Is(err, context.DeadlineExceeded) {
@@ -545,22 +569,36 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 		testResult.FailureReason = runtests.FailureReasonFromMessage(err.Error())
 	}
 
-	if bytes, err := os.ReadFile(testOutputSummaryPath); !os.IsNotExist(err) {
-		if err != nil {
-			return testResult, fmt.Errorf("failed to read test case summary: %s", err)
-		} else {
-			var resultDetails runtests.TestResult
-			if err := json.Unmarshal(bytes, &resultDetails); err != nil {
-				return testResult, fmt.Errorf("failed to unmarshal case results: %s", err)
-			} else {
-				if resultDetails.FailureReason == nil {
-					resultDetails.FailureReason = testResult.FailureReason
-				}
-				testResult.TestResult = resultDetails
-			}
-		}
+	testRun := subprocessTestRun{
+		profileRelDir:   profileRelDir,
+		needsPowerCycle: needsPowerCycle,
 	}
-
+	bytes, readErr := os.ReadFile(testOutputSummaryPath)
+	if os.IsNotExist(readErr) {
+		testRun.populateBareLifecycle = testResult.Status != runtests.TestSkipped
+		testRun.bareRunErr = err
+		t.setTestRun(test, testRun)
+		return testResult, nil
+	}
+	t.setTestRun(test, testRun)
+	if readErr != nil {
+		return testResult, fmt.Errorf("failed to read test case summary: %s", readErr)
+	}
+	var resultDetails runtests.TestResult
+	if unmarshalErr := json.Unmarshal(bytes, &resultDetails); unmarshalErr != nil {
+		return testResult, fmt.Errorf("failed to unmarshal case results: %s", unmarshalErr)
+	}
+	if resultDetails.FailureReason == nil {
+		resultDetails.FailureReason = testResult.FailureReason
+	}
+	if testResult.Status == runtests.TestSkipped {
+		// A test parser does not know about SkippedTestExitCode and
+		// reports a non-zero exit as a setup/teardown failure. Clear
+		// those outcomes so resultdb does not synthesize a FAILED
+		// *fixture for a skipped test.
+		resultDetails.SetLifecycle(runtests.LifecycleUnobserved)
+	}
+	testResult.TestResult = resultDetails
 	return testResult, nil
 }
 
@@ -1209,6 +1247,8 @@ func processTestResult(runResult *ffxutil.TestRunResult, test testsharder.Test, 
 		testResult.Status = runtests.TestFailure
 	}
 	testResult.FailureReason = failureReason(testResult.Status, test.Timeout)
+	testResult.SetupSucceeded = suiteResult.SetupSucceeded
+	testResult.TeardownSucceeded = suiteResult.TeardownSucceeded
 	testResult.Tags = append(testResult.Tags, build.TestTag{Key: "test_outcome", Value: suiteResult.Outcome})
 	testResult.Runner = suiteResult.Runner
 

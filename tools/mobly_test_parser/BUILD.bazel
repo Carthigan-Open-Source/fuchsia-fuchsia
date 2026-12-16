@@ -39,8 +39,6 @@ go_binary_host_tool(
     visibility = ["//:__subpackages__"],
     deps = [
         ":mobly_test_parser_lib",
-        "//tools/lib/jsonutil",
-        "//tools/lib/subprocess",
         "//tools/testing/runtests",
         "//tools/testing/testrunner:constants",
     ],

@@ -36,6 +36,18 @@ type Runner struct {
 	// Env is the environment of the subprocess, following the usual convention of a list of
 	// strings of the form "<environment variable name>=<value>".
 	Env []string
+
+	// CleanupGracePeriod is the time to wait for a subprocess to exit after
+	// sending SIGTERM before escalating to SIGKILL. If <= 0, defaults to
+	// cleanupGracePeriod (10s).
+	CleanupGracePeriod time.Duration
+}
+
+func (r *Runner) cleanupGracePeriod() time.Duration {
+	if r.CleanupGracePeriod > 0 {
+		return r.CleanupGracePeriod
+	}
+	return cleanupGracePeriod
 }
 
 // RunOptions represents all the optional fields that may be passed into Run().
@@ -141,7 +153,7 @@ func (r *Runner) RunCommand(ctx context.Context, cmd *exec.Cmd) error {
 		return err
 	}
 
-	return WaitForCmd(ctx, cmd)
+	return waitForCmd(ctx, cmd, r.cleanupGracePeriod())
 }
 
 // procInfo contains information about a process and its children.
@@ -328,6 +340,10 @@ func logRunningProcesses(ctx context.Context) {
 // WaitForCmd waits for the command to finish and sends a SIGTERM and SIGKILL
 // if the command doesn't complete on its own.
 func WaitForCmd(ctx context.Context, cmd *exec.Cmd) error {
+	return waitForCmd(ctx, cmd, cleanupGracePeriod)
+}
+
+func waitForCmd(ctx context.Context, cmd *exec.Cmd, gracePeriod time.Duration) error {
 	errs := make(chan error)
 
 	go func() {
@@ -366,7 +382,7 @@ func WaitForCmd(ctx context.Context, cmd *exec.Cmd) error {
 			if pgidSet {
 				killProcess(ctx, cmd, pgidSet)
 			}
-		case <-clock.After(ctx, cleanupGracePeriod):
+		case <-clock.After(ctx, gracePeriod):
 			killProcess(ctx, cmd, pgidSet)
 			// Wait for the subprocess to complete after killing it.
 			<-errs
