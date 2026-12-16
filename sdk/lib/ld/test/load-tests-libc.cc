@@ -76,11 +76,6 @@ TYPED_TEST(LdLoadLibcTests, LibcNoopTest) {
 #include "libc-noop-test-needed.inc"
   });
 
-  // The legacy musl dynamic linker sends Config() unconditionally in
-  // early_init() even when no dependencies are requested (e.g. in coverage or
-  // profile variants where libc-noop-test-needed.inc is empty).
-  this->LdsvcExpectConfigAlways();
-
   ASSERT_NO_FATAL_FAILURE(this->Load("libc-noop-test"));
 
   EXPECT_EQ(this->Run(), 0);
