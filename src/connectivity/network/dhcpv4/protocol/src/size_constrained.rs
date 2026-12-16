@@ -44,7 +44,8 @@ impl<const LOWER_BOUND_ON_NUMBER_OF_ELEMENTS: usize, const UPPER_BOUND_ON_SIZE_I
 ///
 /// If `inner` is a Vec<U>, its size in bytes (as defined by
 /// `SizeOfContents::size_of_contents_in_bytes`) must be at most
-/// `UPPER_BOUND_ON_SIZE_IN_BYTES`.
+/// `UPPER_BOUND_ON_SIZE_IN_BYTES`. If `inner` is a String, its byte length
+/// must be at most `UPPER_BOUND_ON_SIZE_IN_BYTES`.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct AtMostBytes<const UPPER_BOUND_ON_SIZE_IN_BYTES: usize, T> {
     inner: T,
@@ -56,6 +57,19 @@ impl<const UPPER_BOUND_ON_SIZE_IN_BYTES: usize, T> TryFrom<Vec<T>>
     type Error = (Error, Vec<T>);
     fn try_from(value: Vec<T>) -> Result<Self, Self::Error> {
         if value.size_of_contents_in_bytes() <= UPPER_BOUND_ON_SIZE_IN_BYTES {
+            Ok(AtMostBytes { inner: value })
+        } else {
+            Err((Error::SizeConstraintViolated, value))
+        }
+    }
+}
+
+impl<const UPPER_BOUND_ON_SIZE_IN_BYTES: usize> TryFrom<String>
+    for AtMostBytes<UPPER_BOUND_ON_SIZE_IN_BYTES, String>
+{
+    type Error = (Error, String);
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() <= UPPER_BOUND_ON_SIZE_IN_BYTES {
             Ok(AtMostBytes { inner: value })
         } else {
             Err((Error::SizeConstraintViolated, value))
@@ -88,6 +102,47 @@ impl<const M: usize, const N: usize, T> From<AtLeast<M, AtMostBytes<N, Vec<T>>>>
     fn from(value: AtLeast<M, AtMostBytes<N, Vec<T>>>) -> Self {
         let AtLeast { inner: AtMostBytes { inner } } = value;
         inner
+    }
+}
+
+impl<const N: usize> From<AtMostBytes<N, String>> for String {
+    fn from(value: AtMostBytes<N, String>) -> Self {
+        let AtMostBytes { inner } = value;
+        inner
+    }
+}
+
+impl<const N: usize> Deref for AtMostBytes<N, String> {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        let Self { inner } = self;
+        inner
+    }
+}
+
+impl<const N: usize> AsRef<str> for AtMostBytes<N, String> {
+    fn as_ref(&self) -> &str {
+        self.deref()
+    }
+}
+
+pub(crate) mod serde_string {
+    use super::AtMostBytes;
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    pub(crate) fn serialize<const N: usize, S: Serializer>(
+        value: &AtMostBytes<N, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, const N: usize, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AtMostBytes<N, String>, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        AtMostBytes::try_from(s).map_err(|(err, _)| serde::de::Error::custom(err))
     }
 }
 
@@ -249,5 +304,35 @@ mod tests {
             AtLeast::<1, AtMostBytes<{ U8_MAX_AS_USIZE }, _>>::try_from(Vec::<u8>::new()),
             Err((Error::SizeConstraintViolated, Vec::new()))
         )
+    }
+
+    // Regression test for https://fxbug.dev/587976737.
+    #[test]
+    fn string_size_constraints() {
+        let empty = String::new();
+        assert_eq!(
+            AtMostBytes::<{ U8_MAX_AS_USIZE }, String>::try_from(empty.clone()),
+            Ok(AtMostBytes { inner: empty })
+        );
+
+        let max_len = "a".repeat(U8_MAX_AS_USIZE);
+        assert_eq!(
+            AtMostBytes::<{ U8_MAX_AS_USIZE }, String>::try_from(max_len.clone()),
+            Ok(AtMostBytes { inner: max_len })
+        );
+
+        let too_long = "a".repeat(U8_MAX_AS_USIZE + 1);
+        assert_eq!(
+            AtMostBytes::<{ U8_MAX_AS_USIZE }, String>::try_from(too_long.clone()),
+            Err((Error::SizeConstraintViolated, too_long))
+        );
+
+        // Multi-byte UTF-8 characters are checked by byte length, not char count.
+        let multibyte_too_long = "é".repeat(128);
+        assert_eq!(multibyte_too_long.len(), 256);
+        assert_eq!(
+            AtMostBytes::<{ U8_MAX_AS_USIZE }, String>::try_from(multibyte_too_long.clone()),
+            Err((Error::SizeConstraintViolated, multibyte_too_long))
+        );
     }
 }

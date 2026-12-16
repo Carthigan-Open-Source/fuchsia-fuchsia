@@ -454,7 +454,9 @@ fn collect_common_fields<T: Copy>(
             DhcpOption::ServerIdentifier(value) => {
                 builder.server_identifier(*value)?;
             }
-            DhcpOption::Message(message) => builder.message(message.clone()).ignore_unused_result(),
+            DhcpOption::Message(message) => {
+                builder.message(String::from(message.clone())).ignore_unused_result()
+            }
             DhcpOption::RenewalTimeValue(value) => {
                 builder.renewal_time_value_secs(*value).ignore_unused_result()
             }
@@ -1331,8 +1333,12 @@ mod test {
                 .chain(
                     include_duplicate_option
                         .then_some([
-                            dhcp_protocol::DhcpOption::DomainName("example.com".to_owned()),
-                            dhcp_protocol::DhcpOption::DomainName("example.com".to_owned()),
+                            dhcp_protocol::DhcpOption::DomainName(
+                                "example.com".to_owned().try_into().unwrap(),
+                            ),
+                            dhcp_protocol::DhcpOption::DomainName(
+                                "example.com".to_owned().try_into().unwrap(),
+                            ),
                         ])
                         .into_iter()
                         .flatten(),
@@ -1402,7 +1408,7 @@ mod test {
             ip_address_lease_time_secs: Some(LEASE_LENGTH_SECS_NONZERO),
             parameters: vec![
                 dhcp_protocol::DhcpOption::SubnetMask(TEST_SUBNET_MASK),
-                dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())
+                dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned().try_into().unwrap())
             ],
             renewal_time_value_secs: None,
             rebinding_time_value_secs: None,
@@ -1427,7 +1433,7 @@ mod test {
         ip_address_lease_time_secs: Some(LEASE_LENGTH_SECS_NONZERO),
         parameters: vec![
             dhcp_protocol::DhcpOption::SubnetMask(TEST_SUBNET_MASK),
-            dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())
+            dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned().try_into().unwrap())
         ],
         renewal_time_value_secs: None,
         rebinding_time_value_secs: None,
@@ -1456,7 +1462,7 @@ mod test {
         ip_address_lease_time_secs: Some(LEASE_LENGTH_SECS_NONZERO),
         parameters: vec![
             dhcp_protocol::DhcpOption::SubnetMask(TEST_SUBNET_MASK),
-            dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())
+            dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned().try_into().unwrap())
         ],
         renewal_time_value_secs: Some(RENEWAL_TIME_SECS),
         rebinding_time_value_secs: Some(REBINDING_TIME_SECS),
@@ -1500,7 +1506,7 @@ mod test {
         ip_address_lease_time_secs: None,
         parameters: vec![
             dhcp_protocol::DhcpOption::SubnetMask(TEST_SUBNET_MASK),
-            dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())
+            dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned().try_into().unwrap())
         ],
         renewal_time_value_secs: None,
         rebinding_time_value_secs: None,
@@ -1661,7 +1667,7 @@ mod test {
             ip_address_lease_time_secs: Some(LEASE_LENGTH_SECS_NONZERO),
             parameters: vec![
                 dhcp_protocol::DhcpOption::SubnetMask(TEST_SUBNET_MASK),
-                dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())
+                dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned().try_into().unwrap())
             ],
             renewal_time_value_secs: Some(RENEWAL_TIME_SECS),
             rebinding_time_value_secs: Some(REBINDING_TIME_SECS),
@@ -1690,7 +1696,7 @@ mod test {
             ip_address_lease_time_secs: Some(LEASE_LENGTH_SECS_NONZERO),
             parameters: vec![
                 dhcp_protocol::DhcpOption::SubnetMask(TEST_SUBNET_MASK),
-                dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())
+                dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned().try_into().unwrap())
             ],
             renewal_time_value_secs: None,
             rebinding_time_value_secs: None,
@@ -1737,19 +1743,18 @@ mod test {
                 .chain(lease_length_secs.map(DhcpOption::IpAddressLeaseTime))
                 .chain(renewal_time_secs.map(DhcpOption::RenewalTimeValue))
                 .chain(rebinding_time_secs.map(DhcpOption::RebindingTimeValue))
-                .chain(message.map(DhcpOption::Message))
+                .chain(message.map(|m| DhcpOption::Message(m.try_into().unwrap())))
                 // Include a parameter that the client didn't request so that we can
                 // assert that the client ignored it.
                 .chain(std::iter::once(dhcp_protocol::DhcpOption::InterfaceMtu(1)))
                 // Include a parameter that the client did request so that we can
                 // check that it's included in the acquired parameters map.
                 .chain(std::iter::once(dhcp_protocol::DhcpOption::DomainName(
-                    DOMAIN_NAME.to_owned(),
+                    DOMAIN_NAME.to_owned().try_into().unwrap(),
                 )))
-                .chain(
-                    include_duplicate_option
-                        .then_some(dhcp_protocol::DhcpOption::DomainName(DOMAIN_NAME.to_owned())),
-                )
+                .chain(include_duplicate_option.then_some(dhcp_protocol::DhcpOption::DomainName(
+                    DOMAIN_NAME.to_owned().try_into().unwrap(),
+                )))
                 .chain(
                     include_illegal_option
                         // It's illegal for the DHCP server to provide the

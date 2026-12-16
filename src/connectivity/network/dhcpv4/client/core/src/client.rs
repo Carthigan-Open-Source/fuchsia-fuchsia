@@ -3585,7 +3585,7 @@ mod test {
                 dhcp_protocol::MessageType::DHCPNAK,
             ),
             dhcp_protocol::DhcpOption::ServerIdentifier(SERVER_IP),
-            dhcp_protocol::DhcpOption::Message(NAK_MESSAGE.to_owned()),
+            dhcp_protocol::DhcpOption::Message(NAK_MESSAGE.to_owned().try_into().unwrap()),
         ]
         .into_iter()
         .chain(test_parameter_values())
@@ -4629,7 +4629,7 @@ mod test {
                 dhcp_protocol::MessageType::DHCPNAK,
             ),
             dhcp_protocol::DhcpOption::ServerIdentifier(SERVER_IP),
-            dhcp_protocol::DhcpOption::Message(NAK_MESSAGE.to_owned()),
+            dhcp_protocol::DhcpOption::Message(NAK_MESSAGE.to_owned().try_into().unwrap()),
         ]
         .into_iter()
         .chain(test_parameter_values())
@@ -5036,7 +5036,7 @@ mod test {
                 dhcp_protocol::MessageType::DHCPNAK,
             ),
             dhcp_protocol::DhcpOption::ServerIdentifier(OTHER_SERVER_IP),
-            dhcp_protocol::DhcpOption::Message(NAK_MESSAGE.to_owned()),
+            dhcp_protocol::DhcpOption::Message(NAK_MESSAGE.to_owned().try_into().unwrap()),
         ]
         .into_iter()
         .chain(test_parameter_values())
