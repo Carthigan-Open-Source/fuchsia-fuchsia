@@ -218,7 +218,11 @@ display::EngineInfo DisplayEngine::CompleteCoordinatorConnection() {
                                   kSupportedPixelFormats);
   }
 
-  return kEngineInfo;
+  return display::EngineInfo({
+      .max_layer_count = kEngineInfo.max_layer_count(),
+      .max_connected_display_count = kEngineInfo.max_connected_display_count(),
+      .is_capture_supported = structured_config_.enable_capture(),
+  });
 }
 
 zx::result<> DisplayEngine::ImportBufferCollection(
@@ -788,6 +792,10 @@ zx::result<> DisplayEngine::SetBufferCollectionConstraints(
   auto constraints = fuchsia_sysmem2::wire::BufferCollectionConstraints::Builder(arena);
   const char* buffer_name;
   if (image_buffer_usage.tiling_type() == display::ImageTilingType::kCapture) {
+    if (!structured_config_.enable_capture()) {
+      fdf::warn("Display capture is disabled by configuration");
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
+    }
     constraints.usage(fuchsia_sysmem2::wire::BufferUsage::Builder(arena)
                           .cpu(fuchsia_sysmem2::wire::kCpuUsageReadOften |
                                fuchsia_sysmem2::wire::kCpuUsageWriteOften)
@@ -953,6 +961,10 @@ zx::result<> DisplayEngine::SetDisplayPowerMode(display::DisplayId display_id,
 
 zx::result<display::DriverCaptureImageId> DisplayEngine::ImportImageForCapture(
     display::DriverBufferCollectionId buffer_collection_id, uint32_t buffer_index) {
+  if (!structured_config_.enable_capture()) {
+    fdf::warn("Display capture is disabled by configuration");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
   if (buffer_collections_.find(buffer_collection_id) == buffer_collections_.end()) {
     fdf::error("Failed to import capture image on collection {}: buffer collection doesn't exist",
                buffer_collection_id.value());
@@ -1086,6 +1098,10 @@ zx::result<display::DriverCaptureImageId> DisplayEngine::ImportImageForCapture(
 }
 
 zx::result<> DisplayEngine::StartCapture(display::DriverCaptureImageId capture_image_id) {
+  if (!structured_config_.enable_capture()) {
+    fdf::warn("Display capture is disabled by configuration");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
   fbl::AutoLock lock(&capture_mutex_);
   if (current_capture_target_image_id_ != display::kInvalidDriverCaptureImageId) {
     fdf::error("Failed to start capture while another capture is in progress");
@@ -1131,6 +1147,10 @@ zx::result<> DisplayEngine::StartCapture(display::DriverCaptureImageId capture_i
 }
 
 zx::result<> DisplayEngine::ReleaseCapture(display::DriverCaptureImageId capture_image_id) {
+  if (!structured_config_.enable_capture()) {
+    fdf::warn("Display capture is disabled by configuration");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
   fbl::AutoLock lock(&capture_mutex_);
   if (capture_image_id != display::kInvalidDriverCaptureImageId &&
       capture_image_id == current_capture_target_image_id_) {
@@ -1440,7 +1460,7 @@ zx_status_t DisplayEngine::Initialize() {
     vsync_receiver_ = std::move(vsync_receiver_result).value();
   }
 
-  {
+  if (structured_config_.enable_capture()) {
     zx::result<std::unique_ptr<Capture>> capture_result = Capture::Create(
         pdev_.client_end(), fit::bind_member<&DisplayEngine::OnCaptureComplete>(this));
     if (capture_result.is_error()) {
@@ -1448,6 +1468,8 @@ zx_status_t DisplayEngine::Initialize() {
       return capture_result.error_value();
     }
     capture_ = std::move(capture_result).value();
+  } else {
+    fdf::info("Display capture is disabled by configuration");
   }
 
   if (vout_->SupportsHotplugDetection()) {

@@ -553,8 +553,10 @@ class FakeSysmemTest : public testing::Test {
     zx::result<> start_result = driver_test_.StartDriver();
     ASSERT_OK(start_result);
 
+    structured_config::Config config;
+    config.enable_capture() = true;
     display_engine_ = std::make_unique<DisplayEngine>(driver_test_.driver()->incoming_namespace(),
-                                                      &engine_events_, structured_config::Config());
+                                                      &engine_events_, config);
     ASSERT_EQ(display_engine_->GetCommonProtocolsAndResources(), ZX_OK);
 
     display_engine_->SetFormatSupportCheck([](auto) { return true; });
@@ -1790,6 +1792,38 @@ TEST_F(AfbcAndCaptureEngineTest, BootloaderCanvasReleasedOnDeinitializeBeforeFir
   }
   display_engine_->Deinitialize();
   EXPECT_EQ(release_count(), 1u);
+}
+
+TEST_F(FakeSysmemTest, CaptureDisabledByConfig) {
+  display_engine_.reset();
+  structured_config::Config config;
+  config.enable_capture() = false;
+  display_engine_ = std::make_unique<DisplayEngine>(driver_test_.driver()->incoming_namespace(),
+                                                    &engine_events_, config);
+  ASSERT_EQ(display_engine_->GetCommonProtocolsAndResources(), ZX_OK);
+  display_engine_->SetFormatSupportCheck([](auto) { return true; });
+
+  const display::EngineInfo engine_info = display_engine_->CompleteCoordinatorConnection();
+  EXPECT_FALSE(engine_info.is_capture_supported());
+
+  constexpr display::DriverBufferCollectionId kBufferCollectionId(42);
+  auto [token_client, token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  EXPECT_OK(display_engine_->ImportBufferCollection(kBufferCollectionId, std::move(token_client)));
+
+  static constexpr display::ImageBufferUsage kCaptureUsage({
+      .tiling_type = display::ImageTilingType::kCapture,
+  });
+  EXPECT_STATUS(display_engine_->SetBufferCollectionConstraints(kCaptureUsage, kBufferCollectionId),
+                ZX_ERR_NOT_SUPPORTED);
+  EXPECT_STATUS(display_engine_->ImportImageForCapture(kBufferCollectionId, /*buffer_index=*/0),
+                ZX_ERR_NOT_SUPPORTED);
+  EXPECT_STATUS(display_engine_->StartCapture(display::DriverCaptureImageId(1)),
+                ZX_ERR_NOT_SUPPORTED);
+  EXPECT_STATUS(display_engine_->ReleaseCapture(display::DriverCaptureImageId(1)),
+                ZX_ERR_NOT_SUPPORTED);
+
+  EXPECT_OK(display_engine_->ReleaseBufferCollection(kBufferCollectionId));
 }
 
 }  // namespace
