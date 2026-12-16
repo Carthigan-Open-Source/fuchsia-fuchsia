@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//zircon/system/ulib/hwreg:hwreg_asm_header.bzl", "hwreg_asm_header")
+load(":hwreg_asm_header_test.bzl", "hwreg_asm_header_analysis_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "gen_helper",
+    testonly = True,
+    srcs = ["gen_helper.cc"],
+    hdrs = ["gen_helper.h"],
+)
+
+hwreg_asm_header(
+    name = "nested_regs",
+    testonly = True,
+    srcs = [
+        "custom_inc/helper_inc.h",
+        "nested_gen.cc",
+    ],
+    defines = ["TEST_TOOL_DEFINE=4"],
+    includes = ["custom_inc"],
+    output_name = "sub/nested_regs.h",
+    deps = [":gen_helper"],
+)
+
+hwreg_asm_header(
+    name = "flat_regs",
+    srcs = ["flat_gen.cc"],
+    output_name = "flat_regs.h",
+)
+
+fx_cc_library(
+    name = "asm_consumer_lib",
+    testonly = True,
+    srcs = [
+        "consumer.cc",
+        "consumer-asm.S",
+    ],
+    hdrs = ["consumer.h"],
+    deps = [
+        ":flat_regs",
+        ":nested_regs",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "consumer_host_test_bin",
+    srcs = ["consumer_host_test.cc"],
+    tags = ["manual"],
+    deps = [":asm_consumer_lib"],
+)
+
+host_test(
+    name = "consumer_host_test",
+    binary = ":consumer_host_test_bin",
+)
+
+hwreg_asm_header_analysis_test(
+    name = "nested_regs_analysis_test",
+    expected_header = "nested_regs.gen/sub/nested_regs.h",
+    expected_target_name = "nested_regs",
+    target_under_test = ":nested_regs",
+)
+
+hwreg_asm_header_analysis_test(
+    name = "flat_regs_analysis_test",
+    expected_header = "flat_regs.gen/flat_regs.h",
+    expected_target_name = "flat_regs",
+    target_under_test = ":flat_regs",
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":flat_regs_analysis_test",
+        ":nested_regs_analysis_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":asm_consumer_lib",
+        ":flat_regs",
+        ":nested_regs",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

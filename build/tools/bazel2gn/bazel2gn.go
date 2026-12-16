@@ -433,6 +433,10 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if err := validateSanitizerExtraOptions(expr); err != nil {
 			return nil, err
 		}
+	case "hwreg_asm_header":
+		if err := validateHwregAsmHeader(expr, rawAttrs); err != nil {
+			return nil, err
+		}
 	case "resource", "fuchsia_package_resource", "icu_resource", "resource_group", "fuchsia_package_resource_group", "resource_tree", "fuchsia_package_resource_collection":
 		if err := prepareResourceCall(expr, &gnTemplateName, pkgPath, hasPkgPath); err != nil {
 			return nil, err

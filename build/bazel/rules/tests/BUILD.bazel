@@ -103,6 +103,8 @@ filegroup(
         "//build/bazel/rules/go/tests:build_only_tests",
         # Tests `power_config()`.
         "//tools/power_config/build/tests:build_only_tests",
+        # Tests `hwreg_asm_header()`.
+        "//build/bazel/rules/tests/hwreg_asm_header:build_only_tests",
         # Not yet built elsewhere.
         "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
@@ -197,6 +199,7 @@ filegroup(
         "//build/bazel/rules/rust/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
+        "//build/bazel/rules/tests/hwreg_asm_header:build_only_tests",
         "//build/beads/verifications:beads_host_binaries",
         "//build/config/sanitizers/tests:analysis_tests",
         "//build/rbe:type_checked_scripts",
@@ -329,6 +332,7 @@ test_suite(
         "//build/bazel/rules/fuzzing/tests:analysis_tests",
         "//build/bazel/rules/go/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
+        "//build/bazel/rules/tests/hwreg_asm_header:analysis_tests",
         "//tools/power_config/build/tests:analysis_tests",
     ],
 )

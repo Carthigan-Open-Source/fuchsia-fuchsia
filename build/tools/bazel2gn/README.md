@@ -1042,6 +1042,18 @@ non-empty `tags` to gate the target on active toolchain variants. Conversion fai
 when `variant_tags` is omitted, empty, or not a list literal, or when `features`
 is set; use `# @bazel2gn:skip` and write the GN copy by hand instead.
 
+#### `hwreg_asm_header()`
+
+`hwreg_asm_header()` (from `//zircon/system/ulib/hwreg:hwreg_asm_header.bzl`)
+maps to GN `hwreg_asm_header()` (from
+`//zircon/system/ulib/hwreg/hwreg_asm_header.gni`). It converts `srcs` to
+`sources` and `includes` to `include_dirs`, and passes `defines`, `deps`,
+`output_name`, `testonly`, and `visibility` through. `copts`, `build_flags`,
+`disable_build_flags`, `exclude_toolchain_tags`, `disable_instrumentation`, and
+`target_compatible_with` are rejected, because GN `hwreg_asm_header()` has no
+`configs` default and needs its host tool and default-toolchain action in every
+toolchain; use `# @bazel2gn:skip` and write the GN copy by hand if needed.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while
