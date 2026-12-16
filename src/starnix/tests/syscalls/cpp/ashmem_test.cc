@@ -14,14 +14,20 @@
 #include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <linux/aio_abi.h>
 #include <linux/capability.h>
 
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
@@ -449,6 +455,343 @@ TEST_F(AshmemTest, MapPrivate) {
   EXPECT_TRUE(addr != MAP_FAILED && addr != nullptr);
 
   ASSERT_THAT(munmap(addr, kMapSize), SyscallSucceeds());
+}
+
+TEST_F(AshmemTest, MapPrivateAnonymousWithMapShared) {
+  // Shared-then-private: MAP_PRIVATE on /dev/ashmem is always anonymous and zero-filled on
+  // Linux, so it sees zeroes rather than prior MAP_SHARED writes, and writes in
+  // either mapping stay isolated.
+  {
+    auto fd = CreateRegion(nullptr, PAGE_SIZE);
+    auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+    constexpr char kInitial[] = "shared-initial";
+    constexpr char kPrivateWrite[] = "private-write";
+    constexpr char kSharedUpdate[] = "shared-update";
+    memcpy(shared.mapping(), kInitial, sizeof(kInitial));
+
+    auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+    char zeroes[sizeof(kInitial)] = {};
+    EXPECT_EQ(memcmp(priv.mapping(), zeroes, sizeof(zeroes)), 0);
+
+    memcpy(priv.mapping(), kPrivateWrite, sizeof(kPrivateWrite));
+    EXPECT_STREQ(static_cast<const char *>(shared.mapping()), kInitial);
+
+    char read_buf[sizeof(kInitial) + 1] = {};
+    ASSERT_THAT(pread(fd.get(), read_buf, sizeof(kInitial), 0),
+                SyscallSucceedsWithValue(sizeof(kInitial)));
+    EXPECT_STREQ(read_buf, kInitial);
+
+    memcpy(shared.mapping(), kSharedUpdate, sizeof(kSharedUpdate));
+    EXPECT_STREQ(static_cast<const char *>(priv.mapping()), kPrivateWrite);
+  }
+
+  // Private-then-shared: anonymous private mapping stays isolated from a later shared mapping.
+  {
+    auto fd = CreateRegion(nullptr, PAGE_SIZE);
+    auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+    constexpr char kPrivateOnly[] = "private-only";
+    constexpr char kSharedAfter[] = "shared-after";
+    memcpy(priv.mapping(), kPrivateOnly, sizeof(kPrivateOnly));
+
+    auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+    char zeroes[sizeof(kPrivateOnly)] = {};
+    EXPECT_EQ(memcmp(shared.mapping(), zeroes, sizeof(zeroes)), 0);
+
+    memcpy(shared.mapping(), kSharedAfter, sizeof(kSharedAfter));
+    EXPECT_STREQ(static_cast<const char *>(priv.mapping()), kPrivateOnly);
+
+    char read_buf[sizeof(kSharedAfter) + 1] = {};
+    ASSERT_THAT(pread(fd.get(), read_buf, sizeof(kSharedAfter), 0),
+                SyscallSucceedsWithValue(sizeof(kSharedAfter)));
+    EXPECT_STREQ(read_buf, kSharedAfter);
+  }
+}
+
+TEST_F(AshmemTest, MapPrivatePostMapFdOperations) {
+  char name[] = "priv_ops";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  constexpr char kPrivateData[] = "private-data";
+  memcpy(priv.mapping(), kPrivateData, sizeof(kPrivateData));
+
+  // Region size and name are immutable once mapped, including after unshared MAP_PRIVATE.
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, 2 * PAGE_SIZE), SyscallFailsWithErrno(EINVAL));
+  char new_name[] = "renamed";
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_SET_NAME, new_name), SyscallFailsWithErrno(EINVAL));
+
+  // Pin / unpin / purge succeed before any lazy backing VMO allocation.
+  ashmem_pin pin = {.offset = 0, .len = static_cast<uint32_t>(PAGE_SIZE)};
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_GET_PIN_STATUS, &pin),
+              SyscallSucceedsWithValue(ASHMEM_IS_PINNED));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_PURGE_ALL_CACHES, nullptr),
+              SyscallSucceedsWithValue(ASHMEM_IS_PINNED));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_UNPIN, &pin), SyscallSucceedsWithValue(ASHMEM_IS_UNPINNED));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_GET_PIN_STATUS, &pin),
+              SyscallSucceedsWithValue(ASHMEM_IS_UNPINNED));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_PURGE_ALL_CACHES, nullptr),
+              SyscallSucceedsWithValue(ASHMEM_IS_UNPINNED));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_PIN, &pin), SyscallSucceedsWithValue(ASHMEM_WAS_PURGED));
+
+  // lseek() and read() succeed; read() sees zeroed backing memory, not private writes.
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(PAGE_SIZE));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  char read_buf[sizeof(kPrivateData)];
+  memset(read_buf, 0xff, sizeof(read_buf));
+  ASSERT_THAT(read(fd.get(), read_buf, sizeof(read_buf)),
+              SyscallSucceedsWithValue(sizeof(read_buf)));
+  char zeroes[sizeof(kPrivateData)] = {};
+  EXPECT_EQ(memcmp(read_buf, zeroes, sizeof(zeroes)), 0);
+  EXPECT_STREQ(static_cast<const char *>(priv.mapping()), kPrivateData);
+}
+
+// `read()` on a region that has only been mapped with `MAP_PRIVATE` returns zeros up to the exact
+// (possibly non-page-aligned) region size, without over-reading into trailing bytes or later
+// iovecs.
+TEST_F(AshmemTest, MapPrivateReadIsBoundedByRegionSize) {
+  const size_t region_size = PAGE_SIZE + 17;
+  auto fd = CreateRegion(nullptr, region_size);
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+
+  // Zero-length read returns 0 and leaves the destination buffer untouched.
+  char sentinel = 0x5a;
+  EXPECT_THAT(pread(fd.get(), &sentinel, 0, 0), SyscallSucceedsWithValue(0));
+  EXPECT_EQ(sentinel, 0x5a);
+
+  // Full read with `count` much larger than `region_size` (spanning multiple 4 KiB chunks) returns
+  // exactly `region_size` zero bytes and leaves trailing bytes untouched.
+  const size_t huge_buf_size = 16 * 1024 * 1024;
+  auto huge_buf =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(huge_buf_size));
+  char *huge_bytes = static_cast<char *>(huge_buf.mapping());
+  const size_t check_len = 2 * PAGE_SIZE;
+  memset(huge_bytes, 0xff, check_len);
+  ASSERT_THAT(pread(fd.get(), huge_bytes, huge_buf_size, 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(region_size)));
+  std::string_view zeroed(huge_bytes, region_size);
+  EXPECT_EQ(zeroed.find_first_not_of('\0'), std::string_view::npos);
+  for (size_t i = region_size; i < check_len; ++i) {
+    ASSERT_EQ(static_cast<unsigned char>(huge_bytes[i]), 0xffu) << "byte " << i;
+  }
+
+  // `offset == region_size` and `offset > region_size` return 0.
+  char tail_buf[16];
+  memset(tail_buf, 0xff, sizeof(tail_buf));
+  EXPECT_THAT(pread(fd.get(), tail_buf, sizeof(tail_buf), static_cast<off_t>(region_size)),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(fd.get(), tail_buf, sizeof(tail_buf), static_cast<off_t>(2 * region_size)),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(static_cast<unsigned char>(tail_buf[0]), 0xffu);
+
+  // Multi-iovec `preadv` where `iov[0]` exactly covers the remaining bytes leaves `iov[1]`
+  // untouched.
+  constexpr size_t kRemaining = 17;
+  char iov0_buf[kRemaining];
+  char iov1_buf[32];
+  memset(iov0_buf, 0xff, sizeof(iov0_buf));
+  memset(iov1_buf, 0xaa, sizeof(iov1_buf));
+  struct iovec iov[2] = {
+      {.iov_base = iov0_buf, .iov_len = sizeof(iov0_buf)},
+      {.iov_base = iov1_buf, .iov_len = sizeof(iov1_buf)},
+  };
+  ASSERT_THAT(preadv(fd.get(), iov, 2, static_cast<off_t>(region_size - kRemaining)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kRemaining)));
+  std::string_view iov0_view(iov0_buf, sizeof(iov0_buf));
+  EXPECT_EQ(iov0_view.find_first_not_of('\0'), std::string_view::npos);
+  for (size_t i = 0; i < sizeof(iov1_buf); ++i) {
+    ASSERT_EQ(static_cast<unsigned char>(iov1_buf[i]), 0xaau) << "iov1 byte " << i;
+  }
+}
+
+// A `MAP_PRIVATE` ashmem mapping created while `PROT_EXEC` is cleared from the
+// protection mask cannot later be made executable via `mprotect()`, even with `READ_IMPLIES_EXEC`.
+TEST_F(AshmemTest, MapPrivateNoExecMaskBlocksMprotectExec) {
+  int orig_pers = personality(0xffffffff);
+  ASSERT_NE(orig_pers, -1);
+  auto restore = fit::defer([orig_pers]() { personality(orig_pers); });
+
+  auto noexec_fd = CreateRegion(nullptr, PAGE_SIZE);
+  ASSERT_THAT(ioctl(noexec_fd.get(), ASHMEM_SET_PROT_MASK, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+
+  auto noexec_mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_NONE, MAP_PRIVATE, noexec_fd.get(), 0));
+
+  EXPECT_THAT(mprotect(noexec_mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+              SyscallFailsWithErrno(EACCES));
+
+  ASSERT_NE(personality(orig_pers | READ_IMPLIES_EXEC), -1);
+  ASSERT_THAT(mprotect(noexec_mapping.mapping(), PAGE_SIZE, PROT_READ), SyscallSucceeds());
+  EXPECT_EQ(MappingPerms(noexec_mapping.mapping()), "r--p");
+  EXPECT_THAT(mprotect(noexec_mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+              SyscallFailsWithErrno(EACCES));
+
+  ASSERT_NE(personality(orig_pers), -1);
+  auto exec_fd = CreateRegion(nullptr, PAGE_SIZE);
+  auto exec_mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, MAP_PRIVATE, exec_fd.get(), 0));
+  ASSERT_THAT(mprotect(exec_mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+              SyscallSucceeds());
+  EXPECT_EQ(MappingPerms(exec_mapping.mapping()), "r-xp");
+}
+
+// If the first `MAP_SHARED` fails inside `mm::map_memory()`, the ashmem region must remain
+// unmapped without pinning a backing VMO to the old size, so `ASHMEM_SET_SIZE` can grow it.
+TEST_F(AshmemTest, FailedFirstMapSharedAllowsSetSizeResize) {
+  auto fd = CreateRegion(nullptr, PAGE_SIZE);
+
+  auto blocker = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_THAT(test_helper::ScopedMMap::MMap(blocker.mapping(), PAGE_SIZE, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED | MAP_FIXED_NOREPLACE, fd.get(), 0),
+              SyscallResultIsErrno(EEXIST));
+
+  const size_t new_size = 2 * PAGE_SIZE;
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, new_size), SyscallSucceeds());
+
+  auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+  constexpr char kPage2Data[] = "page2-ok";
+  memcpy(static_cast<char *>(shared.mapping()) + PAGE_SIZE, kPage2Data, sizeof(kPage2Data));
+
+  ASSERT_THAT(lseek(fd.get(), static_cast<off_t>(PAGE_SIZE), SEEK_SET),
+              SyscallSucceedsWithValue(static_cast<off_t>(PAGE_SIZE)));
+  char read_buf[sizeof(kPage2Data) + 1] = {};
+  ASSERT_THAT(read(fd.get(), read_buf, sizeof(kPage2Data)),
+              SyscallSucceedsWithValue(sizeof(kPage2Data)));
+  EXPECT_STREQ(read_buf, kPage2Data);
+}
+
+#if defined(__LP64__)
+// A `MAP_PRIVATE` ashmem mapping rejects `offset + mapping_size` overflow identically to
+// `MAP_SHARED`. On 32-bit targets `mmap2` takes a 32-bit page offset, so `offset * PAGE_SIZE`
+// cannot overflow 64-bit `u64`.
+TEST_F(AshmemTest, MapPrivateOffsetOverflow) {
+  const off_t kOverflowOffset = -static_cast<off_t>(PAGE_SIZE);
+
+  auto shared_fd = CreateRegion(nullptr, 2 * PAGE_SIZE);
+  auto shared = test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE,
+                                              MAP_SHARED, shared_fd.get(), kOverflowOffset);
+  ASSERT_THAT(shared, SyscallResultIsErrno(::testing::AnyOf(ENOMEM, EOVERFLOW)));
+  const int expected_errno = shared.error_value();
+
+  auto private_fd = CreateRegion(nullptr, 2 * PAGE_SIZE);
+  for (size_t length : {static_cast<size_t>(PAGE_SIZE), size_t{1}}) {
+    SCOPED_TRACE(::testing::Message() << "length=" << length);
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                                              private_fd.get(), kOverflowOffset),
+                SyscallResultIsErrno(expected_errno));
+  }
+}
+#endif  // defined(__LP64__)
+
+// `MAP_PRIVATE` ashmem mappings are private anonymous memory, so `MADV_DONTNEED` discards their
+// pages and they read as zeros afterwards.
+TEST_F(AshmemTest, MapPrivateMadviseDontNeedZeroes) {
+  auto fd = CreateRegion(nullptr, PAGE_SIZE);
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  memset(priv.mapping(), 0xa5, PAGE_SIZE);
+
+  ASSERT_THAT(madvise(priv.mapping(), PAGE_SIZE, MADV_DONTNEED), SyscallSucceeds());
+
+  std::string_view contents(static_cast<const char *>(priv.mapping()), PAGE_SIZE);
+  EXPECT_EQ(contents.find_first_not_of('\0'), std::string_view::npos);
+}
+
+// `MADV_FREE` is only valid on private anonymous memory, which `MAP_PRIVATE` ashmem mappings are.
+TEST_F(AshmemTest, MapPrivateMadviseFree) {
+  auto fd = CreateRegion(nullptr, PAGE_SIZE);
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  memset(priv.mapping(), 0xa5, PAGE_SIZE);
+
+  EXPECT_THAT(madvise(priv.mapping(), PAGE_SIZE, MADV_FREE), SyscallSucceeds());
+}
+
+// Reads `field_name` from `path` (in the format of `/proc/<pid>/status`) until it is at least
+// `min_kb`, and returns the last value read. Memory stats can be served from a short-lived cache,
+// so a single read may not reflect pages that were just faulted in.
+std::optional<size_t> PollFieldUntilAtLeastKb(const std::string &path, std::string_view field_name,
+                                              size_t min_kb) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  std::optional<size_t> value;
+  do {
+    value = test_helper::GetStatusFieldInKb(path, field_name);
+    if (!value.has_value() || *value >= min_kb) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return value;
+}
+
+// The resident pages of a `MAP_PRIVATE` ashmem mapping are counted as anonymous memory in
+// `/proc/self/status` and `/proc/self/smaps_rollup`.
+TEST_F(AshmemTest, MapPrivateCountsAsAnonymousRss) {
+  const size_t size = 256 * PAGE_SIZE;
+  const size_t size_kb = size / 1024;
+  auto fd = CreateRegion(nullptr, size);
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+
+  auto rss_anon_before = test_helper::GetStatusFieldInKb("/proc/self/status", "RssAnon");
+  ASSERT_TRUE(rss_anon_before.has_value());
+  auto anonymous_before = test_helper::GetStatusFieldInKb("/proc/self/smaps_rollup", "Anonymous");
+  ASSERT_TRUE(anonymous_before.has_value());
+
+  memset(priv.mapping(), 0xa5, size);
+
+  // Only require half of the mapping, to tolerate unrelated changes in the anonymous memory of the
+  // test process between the reads.
+  auto rss_anon_after =
+      PollFieldUntilAtLeastKb("/proc/self/status", "RssAnon", *rss_anon_before + size_kb / 2);
+  ASSERT_TRUE(rss_anon_after.has_value());
+  EXPECT_GE(*rss_anon_after, *rss_anon_before + size_kb / 2);
+  auto anonymous_after = PollFieldUntilAtLeastKb("/proc/self/smaps_rollup", "Anonymous",
+                                                 *anonymous_before + size_kb / 2);
+  ASSERT_TRUE(anonymous_after.has_value());
+  EXPECT_GE(*anonymous_after, *anonymous_before + size_kb / 2);
+}
+
+// Mapping an ashmem region with `MAP_FIXED` over the mapping of an AIO context replaces that
+// mapping, as for any other mapping.
+TEST_F(AshmemTest, MapFixedOverAioContextMapping) {
+  for (int flags : {MAP_PRIVATE, MAP_SHARED}) {
+    SCOPED_TRACE(::testing::Message() << "flags=" << flags);
+    aio_context_t ctx = 0;
+    if (syscall(SYS_io_setup, 1, &ctx) != 0) {
+      if (!test_helper::IsStarnix() && errno == ENOSYS) {
+        GTEST_SKIP() << "io_setup is not supported on this kernel.";
+      }
+      FAIL() << "io_setup failed: " << strerror(errno);
+    }
+    auto cleanup_aio = fit::defer([&] { syscall(SYS_io_destroy, ctx); });
+
+    // The AIO context id is the address of its mapping.
+    std::ifstream maps_file("/proc/self/maps");
+    std::stringstream maps;
+    maps << maps_file.rdbuf();
+    auto aio_mapping = test_helper::find_memory_mapping(static_cast<uintptr_t>(ctx), maps.str());
+    ASSERT_TRUE(aio_mapping.has_value());
+    ASSERT_EQ(aio_mapping->start, static_cast<uintptr_t>(ctx));
+    const size_t size = aio_mapping->end - aio_mapping->start;
+
+    auto fd = CreateRegion(nullptr, size);
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(reinterpret_cast<void *>(aio_mapping->start), size,
+                                      PROT_READ | PROT_WRITE, flags | MAP_FIXED, fd.get(), 0));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(mapping.mapping()), aio_mapping->start);
+    EXPECT_EQ(MappingPerms(mapping.mapping()), flags == MAP_SHARED ? "rw-s" : "rw-p");
+
+    // The region is mapped, so file operations on it are allowed.
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(static_cast<off_t>(size)));
+  }
 }
 
 // No fileops are allowed until after the region has been mapped
@@ -1414,19 +1757,21 @@ TEST_F(AshmemTest, PrivateMappingDoesNotMutateSharedAshmem) {
   constexpr char kInitial[] = "initial";
   memcpy(shared.mapping(), kInitial, sizeof(kInitial));
 
-  // Direct `MAP_PRIVATE | PROT_READ | PROT_WRITE` writes must not mutate the shared region.
+  // Direct `MAP_PRIVATE | PROT_READ | PROT_WRITE` on `/dev/ashmem` is always anonymous on Linux,
+  // so it starts zero-filled and does not mutate the shared region.
   auto priv_rw = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
       nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
-  EXPECT_STREQ(static_cast<const char *>(priv_rw.mapping()), kInitial);
+  EXPECT_EQ(static_cast<const char *>(priv_rw.mapping())[0], '\0');
   constexpr char kPrivateRw[] = "private-rw";
   memcpy(priv_rw.mapping(), kPrivateRw, sizeof(kPrivateRw));
   EXPECT_STREQ(static_cast<const char *>(priv_rw.mapping()), kPrivateRw);
   EXPECT_STREQ(static_cast<const char *>(shared.mapping()), kInitial);
 
-  // `MAP_PRIVATE | PROT_READ` upgraded via `mprotect(PROT_WRITE)` must also stay private.
+  // `MAP_PRIVATE | PROT_READ` upgraded via `mprotect(PROT_WRITE)` also starts zero-filled and
+  // stays private.
   auto priv_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(
       test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd.get(), 0));
-  EXPECT_STREQ(static_cast<const char *>(priv_ro.mapping()), kInitial);
+  EXPECT_EQ(static_cast<const char *>(priv_ro.mapping())[0], '\0');
   ASSERT_THAT(mprotect(priv_ro.mapping(), PAGE_SIZE, PROT_READ | PROT_WRITE), SyscallSucceeds());
   constexpr char kPrivateMprotect[] = "private-mprotect";
   memcpy(priv_ro.mapping(), kPrivateMprotect, sizeof(kPrivateMprotect));
@@ -1500,6 +1845,28 @@ TEST_F(AshmemTest, NoexecMountForbidsExecAndOmitsMayExec) {
     EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
                 SyscallFailsWithErrno(EACCES));
   }
+}
+
+// A `MAP_PRIVATE` ashmem mapping (mapped before any `MAP_SHARED` mapping initializes the
+// backing region) with `PROT_WRITE` and `PROT_EXEC` cleared from the protection mask must also omit
+// `mw` and `me` in `/proc/self/smaps` and reject `mprotect()` upgrades with `EACCES`.
+TEST_F(AshmemTest, UnsharedMapPrivateCannotBypassProtMask) {
+  char name[] = "unshared_private_prot_mask";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_PROT_MASK, PROT_READ), SyscallSucceeds());
+
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd.get(), 0));
+
+  auto smaps_entry = FindSmapsEntry(mapping.mapping());
+  ASSERT_NE(smaps_entry, std::nullopt);
+  EXPECT_FALSE(smaps_entry->ContainsFlag("mw"));
+  EXPECT_FALSE(smaps_entry->ContainsFlag("me"));
+
+  EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+              SyscallFailsWithErrno(EACCES));
 }
 
 }  // namespace

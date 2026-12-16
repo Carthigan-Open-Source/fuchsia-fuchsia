@@ -131,6 +131,12 @@ impl Mapping {
         if self.flags.contains(MappingFlags::NO_MAY_READ) {
             access -= Access::READ;
         }
+        if self.flags.contains(MappingFlags::NO_MAY_WRITE) {
+            access -= Access::WRITE;
+        }
+        if self.flags.contains(MappingFlags::NO_MAY_EXEC) {
+            access -= Access::EXEC;
+        }
         if let MappingBacking::Memory(backing) = &self.backing {
             // Skip `Vvar`: it is always read-only kernel data, and its backing may be a
             // `MemoryMappedClock`, where `get_rights()` performs an uncached `basic_info()`
@@ -624,10 +630,18 @@ bitflags! {
         /// the backing Zircon handle retains `zx::Rights::READ` (required by Zircon for writable
         /// or executable mappings).
         const NO_MAY_READ       = 1 << 14;
-        const LOCKED            = 1 << 15;
-        const UFFD              = 1 << 16;
-        const UFFD_MISSING      = 1 << 17;
-        const MAPPED_IN_VMAR    = 1 << 18;
+        /// Disallows granting `PROT_WRITE` on this mapping (clears `mw` / `VM_MAYWRITE`) even
+        /// when backed by private anonymous memory (for example, `MAP_PRIVATE` ashmem with
+        /// `PROT_WRITE` cleared from the protection mask).
+        const NO_MAY_WRITE      = 1 << 15;
+        /// Disallows granting `PROT_EXEC` on this mapping (clears `me` / `VM_MAYEXEC`) even when
+        /// backed by private anonymous memory (for example, `MAP_PRIVATE` ashmem with `PROT_EXEC`
+        /// cleared from the protection mask or on a `noexec` mount).
+        const NO_MAY_EXEC       = 1 << 16;
+        const LOCKED            = 1 << 17;
+        const UFFD              = 1 << 18;
+        const UFFD_MISSING      = 1 << 19;
+        const MAPPED_IN_VMAR    = 1 << 20;
     }
 }
 
@@ -652,6 +666,8 @@ const_assert_eq!(
 );
 const_assert_eq!(MappingFlags::DONTDUMP.bits(), MappingOptions::DONTDUMP.bits() << 3);
 const_assert_eq!(MappingFlags::NO_MAY_READ.bits(), MappingOptions::NO_MAY_READ.bits() << 3);
+const_assert_eq!(MappingFlags::NO_MAY_WRITE.bits(), MappingOptions::NO_MAY_WRITE.bits() << 3);
+const_assert_eq!(MappingFlags::NO_MAY_EXEC.bits(), MappingOptions::NO_MAY_EXEC.bits() << 3);
 
 /// `MappingOptions` that only affect how a mapping is created. They have no corresponding
 /// `MappingFlags` bit and are dropped when converting between the two.
@@ -673,6 +689,8 @@ const_assert_eq!(
         | MappingFlags::LAZY_PRIVATE_FILE.bits()
         | MappingFlags::DONTDUMP.bits()
         | MappingFlags::NO_MAY_READ.bits()
+        | MappingFlags::NO_MAY_WRITE.bits()
+        | MappingFlags::NO_MAY_EXEC.bits()
 );
 
 impl MappingFlags {

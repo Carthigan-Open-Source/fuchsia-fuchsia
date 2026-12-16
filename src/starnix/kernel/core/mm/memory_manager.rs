@@ -162,7 +162,9 @@ bitflags! {
       const LAZY_PRIVATE_FILE = 1 << 9;
       const DONTDUMP          = 1 << 10;
       const NO_MAY_READ       = 1 << 11;
-      const POPULATE          = 1 << 12;
+      const NO_MAY_WRITE      = 1 << 12;
+      const NO_MAY_EXEC       = 1 << 13;
+      const POPULATE          = 1 << 14;
     }
 }
 
@@ -1146,9 +1148,13 @@ impl MemoryManagerState {
             return error!(EPERM);
         }
         if flags.contains(MappingFlags::WRITE)
-            && !flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
-            && !memory.get_rights().contains(zx::Rights::WRITE)
+            && (flags.contains(MappingFlags::NO_MAY_WRITE)
+                || (!flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
+                    && !memory.get_rights().contains(zx::Rights::WRITE)))
         {
+            return error!(EPERM);
+        }
+        if flags.contains(MappingFlags::EXEC) && flags.contains(MappingFlags::NO_MAY_EXEC) {
             return error!(EPERM);
         }
         let mut backing = MappingBackingMemory::new(mapped_addr, memory, memory_offset);
@@ -1202,7 +1208,10 @@ impl MemoryManagerState {
 
         let flags = MappingFlags::from_access_flags_and_options(prot_flags, options);
         let selected_addr = self.select_address(addr, length, flags)?;
-        if flags.contains(MappingFlags::READ) && flags.contains(MappingFlags::NO_MAY_READ) {
+        if (flags.contains(MappingFlags::READ) && flags.contains(MappingFlags::NO_MAY_READ))
+            || (flags.contains(MappingFlags::WRITE) && flags.contains(MappingFlags::NO_MAY_WRITE))
+            || (flags.contains(MappingFlags::EXEC) && flags.contains(MappingFlags::NO_MAY_EXEC))
+        {
             return error!(EPERM);
         }
         let mapped_addr = selected_addr.addr();
@@ -2837,9 +2846,7 @@ impl MemoryManagerState {
                 MadviseReadOnlyAdvice::Normal
                 | MadviseReadOnlyAdvice::Random
                 | MadviseReadOnlyAdvice::Sequential => unreachable!(),
-                MadviseReadOnlyAdvice::DontNeed
-                    if !mapping.flags().contains(MappingFlags::ANONYMOUS) =>
-                {
+                MadviseReadOnlyAdvice::DontNeed if !mapping.private_anonymous() => {
                     // Note, we cannot simply implemented MADV_DONTNEED with
                     // zx::VmoOp::DONT_NEED because they have different
                     // semantics.
@@ -2883,9 +2890,7 @@ impl MemoryManagerState {
                     track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_POPULATE_READ");
                     return error!(EINVAL);
                 }
-                MadviseReadOnlyAdvice::Free
-                    if !mapping.flags().contains(MappingFlags::ANONYMOUS) =>
-                {
+                MadviseReadOnlyAdvice::Free if !mapping.private_anonymous() => {
                     track_stub!(
                         TODO("https://fxbug.dev/411748419"),
                         "MADV_FREE with file-backed mapping"
@@ -7369,6 +7374,7 @@ impl MemoryManager {
         struct MappingSummary {
             range: Range<UserAddress>,
             flags: MappingFlags,
+            private_anonymous: bool,
             is_file: bool,
         }
         let mm_mappings: Vec<_> = state
@@ -7377,6 +7383,7 @@ impl MemoryManager {
             .map(|(range, mapping)| MappingSummary {
                 range: range.clone(),
                 flags: mapping.flags(),
+                private_anonymous: mapping.private_anonymous(),
                 is_file: mapping.name().is_file(),
             })
             .collect();
@@ -7417,7 +7424,7 @@ impl MemoryManager {
 
                 if mm_mapping.flags.contains(MappingFlags::SHARED) {
                     stats.rss_shared += zx_details.committed_bytes;
-                } else if mm_mapping.flags.contains(MappingFlags::ANONYMOUS) {
+                } else if mm_mapping.private_anonymous {
                     stats.rss_anonymous += zx_details.committed_bytes;
                 } else if mm_mapping.is_file {
                     stats.rss_file += zx_details.committed_bytes;
@@ -12647,6 +12654,93 @@ mod tests {
                     "{label}: expected READ_IMPLIES_EXEC mprotect(PROT_READ) to fail with EACCES"
                 );
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_map_memory_no_may_write_and_no_may_exec_reject_and_mprotect() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let memory = Arc::new(MemoryObject::from(
+                zx::Vmo::create(page_size as u64)
+                    .unwrap()
+                    .replace_as_executable(&VMEX_RESOURCE)
+                    .unwrap(),
+            ));
+
+            // Initial `PROT_WRITE` with `NO_MAY_WRITE` and `PROT_EXEC` with `NO_MAY_EXEC` fail
+            // with `EPERM` across `map_memory`, private anonymous, and shared anonymous mappings.
+            for (prot, opt) in [
+                (ProtectionFlags::WRITE, MappingOptions::NO_MAY_WRITE),
+                (ProtectionFlags::READ | ProtectionFlags::WRITE, MappingOptions::NO_MAY_WRITE),
+                (ProtectionFlags::EXEC, MappingOptions::NO_MAY_EXEC),
+                (ProtectionFlags::READ | ProtectionFlags::EXEC, MappingOptions::NO_MAY_EXEC),
+            ] {
+                assert_eq!(
+                    mm.map_memory(
+                        DesiredAddress::Any,
+                        memory.clone(),
+                        0,
+                        page_size,
+                        prot,
+                        MappingOptions::SHARED | opt,
+                        MappingName::None,
+                    ),
+                    error!(EPERM),
+                );
+                assert_eq!(
+                    mm.map_anonymous(DesiredAddress::Any, page_size, prot, opt, MappingName::None),
+                    error!(EPERM),
+                );
+                assert_eq!(
+                    mm.map_anonymous(
+                        DesiredAddress::Any,
+                        page_size,
+                        prot,
+                        MappingOptions::SHARED | opt,
+                        MappingName::None,
+                    ),
+                    error!(EPERM),
+                );
+            }
+
+            // Private anonymous `PROT_READ` with `NO_MAY_WRITE | NO_MAY_EXEC` succeeds, clears
+            // `may_write()` / `may_exec()`, and rejects `mprotect` upgrades with `EACCES`.
+            let anon_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::NO_MAY_WRITE | MappingOptions::NO_MAY_EXEC,
+                    MappingName::None,
+                )
+                .unwrap();
+            {
+                let state = mm.state.read();
+                let mapping = state.mappings.get(anon_addr).unwrap().1;
+                assert!(!mapping.may_write());
+                assert!(!mapping.may_exec());
+            }
+            assert_eq!(
+                mm.protect(
+                    &current_task,
+                    anon_addr,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES),
+            );
+            assert_eq!(
+                mm.protect(
+                    &current_task,
+                    anon_addr,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES),
+            );
         })
         .await;
     }

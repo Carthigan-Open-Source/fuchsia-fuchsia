@@ -9,7 +9,6 @@ use linux_uapi::{
     ASHMEM_IS_PINNED, ASHMEM_IS_UNPINNED, ASHMEM_NOT_PURGED, ASHMEM_PIN, ASHMEM_PURGE_ALL_CACHES,
     ASHMEM_SET_NAME, ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE, ASHMEM_UNPIN, ASHMEM_WAS_PURGED,
 };
-use once_cell::sync::OnceCell;
 use range_map::RangeMap;
 use starnix_core::device::DeviceOps;
 use starnix_core::mm::memory::MemoryObject;
@@ -49,16 +48,45 @@ pub struct AshmemDevice {
 }
 
 pub struct Ashmem {
-    memory: OnceCell<Arc<MemoryObject>>,
     state: LockDepMutex<AshmemState, AshmemStateLock>,
 }
 
 struct AshmemState {
+    memory: Option<Arc<MemoryObject>>,
     size: usize,
     name: CString,
     prot_flags: ProtectionFlags,
     unpinned: RangeMap<u32, bool>,
     id: u32,
+    is_mapped: bool,
+    is_shared_mapped: bool,
+    /// Counts of `mmap()` calls that passed validation and are calling into the memory manager
+    /// without holding the state lock. Size and name must not change while any `mmap()` is in
+    /// progress, and speculative `memory` is only cleared if no shared mapping exists or is in
+    /// progress.
+    private_mmaps_in_progress: usize,
+    shared_mmaps_in_progress: usize,
+}
+
+impl AshmemState {
+    fn create_memory(&self) -> Result<Arc<MemoryObject>, Errno> {
+        // Round up to page boundary
+        let size_paged_aligned = round_up_to_increment(self.size, *PAGE_SIZE as usize)?;
+        let vmo = zx::Vmo::create(size_paged_aligned as u64)
+            .map_err(|_| errno!(ENOMEM))?
+            // The region may be mapped with `PROT_EXEC`, which the protection mask allows
+            // by default.
+            .replace_as_executable(&VMEX_RESOURCE)
+            .map_err(|_| errno!(ENOMEM))?;
+        let memory = MemoryObject::from(vmo).with_zx_name(b"starnix:ashmem");
+        Ok(Arc::new(memory))
+    }
+
+    /// Returns whether the region is mapped, or is in the process of being mapped by a concurrent
+    /// `mmap()` call.
+    fn is_mapped_or_mapping(&self) -> bool {
+        self.is_mapped || self.private_mmaps_in_progress > 0 || self.shared_mmaps_in_progress > 0
+    }
 }
 
 impl AshmemDevice {
@@ -83,22 +111,19 @@ impl DeviceOps for AshmemDevice {
 impl Ashmem {
     fn new(id: u32) -> Ashmem {
         let state = AshmemState {
+            memory: None,
             size: 0,
             name: ASHMEM_NAME_DEF.to_owned(),
             prot_flags: ProtectionFlags::ACCESS_FLAGS,
             unpinned: RangeMap::<u32, bool>::default(),
             id: id,
+            is_mapped: false,
+            is_shared_mapped: false,
+            private_mmaps_in_progress: 0,
+            shared_mmaps_in_progress: 0,
         };
 
-        Ashmem { memory: OnceCell::new(), state: state.into() }
-    }
-
-    fn memory(&self) -> Result<&Arc<MemoryObject>, Errno> {
-        self.memory.get().ok_or_else(|| errno!(EINVAL))
-    }
-
-    fn is_mapped(&self) -> bool {
-        self.memory.get().is_some()
+        Ashmem { state: state.into() }
     }
 }
 
@@ -116,10 +141,13 @@ impl FileOps for Ashmem {
         current_offset: off_t,
         target: SeekTarget,
     ) -> Result<off_t, Errno> {
-        if !self.is_mapped() {
-            return error!(EBADF);
-        }
-        let eof_offset = self.state.lock().size;
+        let eof_offset = {
+            let state = self.state.lock();
+            if !state.is_mapped {
+                return error!(EBADF);
+            }
+            state.size
+        };
         default_seek(current_offset, target, || Ok(eof_offset.try_into().unwrap()))
     }
 
@@ -130,22 +158,35 @@ impl FileOps for Ashmem {
         offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let memory = self.memory().map_err(|_| errno!(EBADF))?;
-        let file_length = self.state.lock().size;
-        let actual = {
-            let want_read = data.available();
-            if offset < file_length {
-                let to_read =
-                    if file_length < offset + want_read { file_length - offset } else { want_read };
-                let buf =
-                    memory.read_to_vec(offset as u64, to_read as u64).map_err(|_| errno!(EIO))?;
-                data.write_all(&buf[..])?;
-                to_read
-            } else {
-                0
+        let (memory, file_length) = {
+            let state = self.state.lock();
+            if !state.is_mapped {
+                return error!(EBADF);
             }
+            (state.memory.clone(), state.size)
         };
-        Ok(actual)
+        if offset >= file_length {
+            return Ok(0);
+        }
+        let to_read = std::cmp::min(data.available(), file_length - offset);
+        if to_read == 0 {
+            return Ok(0);
+        }
+        let Some(memory) = memory else {
+            // Write zeros from a fixed page rather than `write_each()`, which allocates a buffer
+            // sized to the caller's iovec rather than `to_read`.
+            const ZEROS: [u8; 4096] = [0; 4096];
+            let mut remaining = to_read;
+            while remaining > 0 {
+                let count = remaining.min(ZEROS.len());
+                data.write_all(&ZEROS[..count])?;
+                remaining -= count;
+            }
+            return Ok(to_read);
+        };
+        let buf = memory.read_to_vec(offset as u64, to_read as u64).map_err(|_| errno!(EIO))?;
+        data.write_all(&buf[..])?;
+        Ok(to_read)
     }
 
     fn write(
@@ -168,58 +209,89 @@ impl FileOps for Ashmem {
         prot_flags: ProtectionFlags,
         mut mapping_options: MappingOptions,
     ) -> Result<UserAddress, Errno> {
-        let state = self.state.lock();
-        let size_paged_aligned = round_up_to_increment(state.size, *PAGE_SIZE as usize)?;
+        let is_shared = mapping_options.contains(MappingOptions::SHARED);
 
-        // Filter protections
-        if !state.prot_flags.contains(prot_flags) {
-            return error!(EINVAL);
-        }
-        // Filter size
-        if size_paged_aligned < length {
-            return error!(EINVAL);
-        }
+        // Validate the request and reserve the region with the state lock held, then release the
+        // lock before calling into the memory manager: mapping over existing mappings (e.g. with
+        // `MAP_FIXED`) drops them, which can acquire other locks or block (e.g. when dropping the
+        // mapping of an `AioContext`).
+        let (name, shared_memory, allow_write, allow_exec) = {
+            let mut state = self.state.lock();
+            let size_paged_aligned = round_up_to_increment(state.size, *PAGE_SIZE as usize)?;
 
-        let memory = self.memory.get_or_try_init(|| {
+            // Filter protections
+            if !state.prot_flags.contains(prot_flags) {
+                return error!(EINVAL);
+            }
+            // Filter size
+            if size_paged_aligned < length {
+                return error!(EINVAL);
+            }
+
             if size_paged_aligned == 0 {
                 return error!(EINVAL);
             }
-            // Round up to page boundary
-            let vmo = zx::Vmo::create(size_paged_aligned as u64)
-                .map_err(|_| errno!(ENOMEM))?
-                // The region may be mapped with `PROT_EXEC`, which the protection mask allows
-                // by default.
-                .replace_as_executable(&VMEX_RESOURCE)
-                .map_err(|_| errno!(ENOMEM))?;
-            let memory = MemoryObject::from(vmo).with_zx_name(b"starnix:ashmem");
-            Ok(Arc::new(memory))
-        })?;
 
-        let is_shared = mapping_options.contains(MappingOptions::SHARED);
-        let allow_read = state.prot_flags.contains(ProtectionFlags::READ);
-        let allow_write =
-            state.prot_flags.contains(ProtectionFlags::WRITE) && (!is_shared || file.can_write());
-        let allow_exec = state.prot_flags.contains(ProtectionFlags::EXEC) && file.can_exec();
+            let allow_read = state.prot_flags.contains(ProtectionFlags::READ);
+            let allow_write = state.prot_flags.contains(ProtectionFlags::WRITE)
+                && (!is_shared || file.can_write());
+            let allow_exec = state.prot_flags.contains(ProtectionFlags::EXEC) && file.can_exec();
 
-        if !allow_read {
-            // Retain `zx::Rights::READ` on the VMO handle because Zircon requires it for writable
-            // or executable mappings, and enforce `!VM_MAYREAD` via `MappingOptions::NO_MAY_READ`.
-            mapping_options |= MappingOptions::NO_MAY_READ;
-        }
+            if !allow_read {
+                // Retain `zx::Rights::READ` on the VMO handle because Zircon requires it for
+                // writable or executable mappings, and enforce `!VM_MAYREAD` via
+                // `MappingOptions::NO_MAY_READ`.
+                mapping_options |= MappingOptions::NO_MAY_READ;
+            }
 
-        let memory = if !is_shared && allow_write {
-            // Writable `MAP_PRIVATE` ashmem mappings use a copy-on-write child so private writes
-            // do not mutate the shared ashmem region.
-            let child = memory
-                .create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, memory.get_size())
-                .map_err(|_| errno!(ENOMEM))?;
-            let child = if allow_exec {
-                child.replace_as_executable(&VMEX_RESOURCE).map_err(|_| errno!(ENOMEM))?
+            if memory_offset % *PAGE_SIZE != 0 {
+                return error!(EINVAL);
+            }
+            let mapping_size =
+                round_up_to_increment(length, *PAGE_SIZE as usize).map_err(|_| errno!(ENOMEM))?;
+            memory_offset.checked_add(mapping_size as u64).ok_or_else(|| errno!(ENOMEM))?;
+
+            let shared_memory = if is_shared {
+                // Concurrent `MAP_SHARED` calls must map the same memory, so store it before
+                // releasing the lock. It is discarded below if no shared mapping succeeds.
+                let memory = match &state.memory {
+                    Some(memory) => memory.clone(),
+                    None => {
+                        let memory = state.create_memory()?;
+                        state.memory = Some(memory.clone());
+                        memory
+                    }
+                };
+                state.shared_mmaps_in_progress += 1;
+                Some(memory)
             } else {
-                child
+                // On Linux, `MAP_PRIVATE` ashmem mappings are always anonymous and zero-filled,
+                // regardless of whether `state.memory` already exists, avoiding an ashmem VMO
+                // pair. Preserve `!PROT_READ` / `!PROT_WRITE` / `!PROT_EXEC` restrictions without
+                // setting `MappingOptions::ANONYMOUS`.
+                state.private_mmaps_in_progress += 1;
+                None
             };
-            Arc::new(child)
-        } else {
+
+            (
+                MappingName::Ashmem(state.name.as_bytes().into()),
+                shared_memory,
+                allow_write,
+                allow_exec,
+            )
+        };
+
+        let result = (|| {
+            let mm = current_task.mm()?;
+            let Some(shared_memory) = shared_memory else {
+                if !allow_write {
+                    mapping_options |= MappingOptions::NO_MAY_WRITE;
+                }
+                if !allow_exec {
+                    mapping_options |= MappingOptions::NO_MAY_EXEC;
+                }
+                return mm.map_anonymous(addr, length, prot_flags, mapping_options, name);
+            };
             // Strip rights disallowed by the protection mask or open/mount mode so the mapping
             // cannot later gain them via `mprotect()`.
             let mut rights_to_strip = zx::Rights::empty();
@@ -229,25 +301,33 @@ impl FileOps for Ashmem {
             if !allow_exec {
                 rights_to_strip |= zx::Rights::EXECUTE;
             }
-            if rights_to_strip.is_empty() {
-                memory.clone()
+            let memory = if rights_to_strip.is_empty() {
+                shared_memory
             } else {
-                let rights = memory.get_rights() - rights_to_strip;
-                Arc::new(memory.duplicate_handle(rights).map_err(|_| errno!(ENOMEM))?)
+                let rights = shared_memory.get_rights() - rights_to_strip;
+                Arc::new(shared_memory.duplicate_handle(rights).map_err(|_| errno!(ENOMEM))?)
+            };
+            mm.map_memory(addr, memory, memory_offset, length, prot_flags, mapping_options, name)
+        })();
+
+        let mut state = self.state.lock();
+        if is_shared {
+            state.shared_mmaps_in_progress -= 1;
+            if result.is_ok() {
+                state.is_mapped = true;
+                state.is_shared_mapped = true;
+            } else if !state.is_shared_mapped && state.shared_mmaps_in_progress == 0 {
+                // No `MAP_SHARED` succeeded or is still in progress: drop the speculative VMO
+                // (even if a `MAP_PRIVATE` mapping already exists or succeeded concurrently).
+                state.memory = None;
             }
-        };
-
-        let mapped_addr = current_task.mm()?.map_memory(
-            addr,
-            memory,
-            memory_offset,
-            length,
-            prot_flags,
-            mapping_options,
-            MappingName::Ashmem(state.name.as_bytes().into()),
-        )?;
-
-        Ok(mapped_addr)
+        } else {
+            state.private_mmaps_in_progress -= 1;
+            if result.is_ok() {
+                state.is_mapped = true;
+            }
+        }
+        result
     }
 
     fn ioctl(
@@ -261,7 +341,7 @@ impl FileOps for Ashmem {
             ASHMEM_SET_SIZE => {
                 let mut state = self.state.lock();
 
-                if self.is_mapped() {
+                if state.is_mapped_or_mapping() {
                     return error!(EINVAL);
                 }
                 state.size = arg.into();
@@ -271,7 +351,7 @@ impl FileOps for Ashmem {
             ASHMEM_SET_NAME => {
                 let mut state = self.state.lock();
 
-                if self.is_mapped() {
+                if state.is_mapped_or_mapping() {
                     return error!(EINVAL);
                 }
                 let name = current_task
@@ -310,7 +390,7 @@ impl FileOps for Ashmem {
             ASHMEM_PIN | ASHMEM_UNPIN | ASHMEM_GET_PIN_STATUS => {
                 let mut state = self.state.lock();
 
-                if !self.is_mapped() {
+                if !state.is_mapped {
                     return error!(EINVAL);
                 }
 
@@ -357,15 +437,20 @@ impl FileOps for Ashmem {
             }
             ASHMEM_PURGE_ALL_CACHES => {
                 let mut state = self.state.lock();
-                let memory = self.memory.get().ok_or_else(|| errno!(EINVAL))?;
+                if !state.is_mapped {
+                    return error!(EINVAL);
+                }
 
                 if state.unpinned.is_empty() {
                     return Ok(ASHMEM_IS_PINNED.into());
                 }
+                let memory = state.memory.clone();
                 let unpinned: Vec<_> = state.unpinned.iter().map(|(k, _)| k.clone()).collect();
                 for range in unpinned.into_iter() {
-                    let (lo, hi) = (range.start as u64, range.end as u64);
-                    memory.op_range(zx::VmoOp::ZERO, lo, hi - lo).unwrap_or(());
+                    if let Some(ref memory) = memory {
+                        let (lo, hi) = (range.start as u64, range.end as u64);
+                        memory.op_range(zx::VmoOp::ZERO, lo, hi - lo).unwrap_or(());
+                    }
 
                     // This method has must_use but we don't actually need to do any explicit
                     // cleanup.
