@@ -42,6 +42,10 @@ set -euo pipefail
 #    group the target newly depends on re-exports those configs as
 #    all_dependent_configs. GN forwards public_configs to dependents only
 #    through public_deps (bazel2gn emits Rust deps as private GN deps).
+#    Terminal non-library targets (executables, tests, drivers, components,
+#    packages, bind rules) are exempt: they have no downstream compilation or
+#    library-linking dependents and their Bazel/bazel2gn rules always emit
+#    `deps` rather than `public_deps`.
 # 4. dep_label_removed (info): any other dependency that no target of the
 #    package depends on anymore (e.g. an unused test_deps entry).
 # 5. unexpected_rust_dep_added (error): a migrated Rust target adds an external
@@ -126,6 +130,40 @@ GN_TEST_TEMPLATES = GN_TEST_PACKAGE_TEMPLATES | {
     "test",
     "cc_test_executable",
     "bootfs_test",
+}
+# Terminal non-library GN templates that have no downstream C++/Rust compilation
+# or linking dependents and whose Bazel/bazel2gn rules always emit `deps`
+# rather than `public_deps`.
+NO_PUBLIC_FORWARDING_TEMPLATES = GN_TEST_TEMPLATES | {
+    "executable",
+    "vulkan_executable",
+    "vulkan_test",
+    "icu_executable",
+    "cpp_fuzzer",
+    "fuchsia_library_fuzzer",
+    "host_library_fuzzer",
+    "fuchsia_cc_driver",
+    "fuchsia_cc_dso",
+    "rustc_binary",
+    "icu_rustc_binary",
+    "rustc_fuzzer",
+    "ffx_tool",
+    "go_binary",
+    "python_binary",
+    "renamed_binary",
+    "icu_renamed_binary",
+    "fuchsia_component",
+    "fuchsia_test_component_with_expectations",
+    "fuchsia_component_manifest",
+    "fuchsia_component_manifest_with_expectations",
+    "fuchsia_fuzzer_component",
+    "fuchsia_driver_component",
+    "icu_fuchsia_component",
+    "fuchsia_package",
+    "fuchsia_driver_package",
+    "fuchsia_fuzzer_package",
+    "icu_fuchsia_package",
+    "driver_bind_rules",
 }
 SENTINEL = re.compile(r"^##\s*BAZEL2GN SENTINEL|#LOCAL_BAZEL_BUILD_SENTINEL", re.M)
 GN_TARGET = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"]+)"\s*\)\s*\{')
@@ -2624,32 +2662,43 @@ for pkg in sorted(candidate_dirs):
                     "`# @bazel2gn:skip` Bazel test) and say so in the CoderReport summary.",
                 )
 
-        for label in sorted(old_deps.get("public_deps", set()) & new_all):
-            if label in new_public or any(h in new_public and fwd for h, fwd in reached.get(label, ())):
-                continue
-            info, _ = resolve(label)
-            if not info or not info["public_configs"] or info["public_configs"] <= adc:
-                continue
-            via = sorted({h for h, _ in reached.get(label, ())})
-            file, line = locate(pkg, with_hops([label]), new_file, new_targets[cmp_name]["line"])
-            _emit(
-                findings,
-                "public_dep_forwarding_lost",
-                "ERROR",
-                file,
-                line,
-                f"`{label}` was a `public_deps` edge of {target_desc} and is now reached only through private "
-                "edges"
-                + (f" (via {', '.join(f'`{h}`' for h in via)})" if via else "")
-                + f", but it has public_configs {', '.join(f'`{c}`' for c in sorted(info['public_configs']))}. "
-                f"GN forwards those to the dependents of `{name}` only through `public_deps` (or when a dependency "
-                f"re-exports them as `all_dependent_configs`), so GN tests and binaries in other packages that use "
-                f"`{name}` lose them (e.g. link flags, giving undefined symbols; include dirs).",
-                "For C/C++ targets, list it in `deps` rather than `implementation_deps` in BUILD.bazel (bazel2gn "
-                "emits those as GN `public_deps`)."
-                if not rust
-                else rust_forwarding_remedy(label, info["public_configs"], pkg),
-            )
+        new_tmpl = new_targets[cmp_name]["tmpl"]
+        if not (
+            tmpl in NO_PUBLIC_FORWARDING_TEMPLATES
+            and new_tmpl in NO_PUBLIC_FORWARDING_TEMPLATES
+        ):
+            for label in sorted(old_deps.get("public_deps", set()) & new_all):
+                if label in new_public or any(
+                    h in new_public and fwd for h, fwd in reached.get(label, ())
+                ):
+                    continue
+                info, _ = resolve(label)
+                if not info or not info["public_configs"] or info["public_configs"] <= adc:
+                    continue
+                via = sorted({h for h, _ in reached.get(label, ())})
+                file, line = locate(
+                    pkg, with_hops([label]), new_file, new_targets[cmp_name]["line"]
+                )
+                _emit(
+                    findings,
+                    "public_dep_forwarding_lost",
+                    "ERROR",
+                    file,
+                    line,
+                    f"`{label}` was a `public_deps` edge of {target_desc} and is now reached only "
+                    "through private edges"
+                    + (f" (via {', '.join(f'`{h}`' for h in via)})" if via else "")
+                    + f", but it has public_configs "
+                    f"{', '.join(f'`{c}`' for c in sorted(info['public_configs']))}. "
+                    f"GN forwards those to the dependents of `{name}` only through `public_deps` "
+                    "(or when a dependency re-exports them as `all_dependent_configs`), so GN "
+                    f"tests and binaries in other packages that use `{name}` lose them (e.g. "
+                    "link flags, giving undefined symbols; include dirs).",
+                    "For C/C++ targets, list it in `deps` rather than `implementation_deps` in "
+                    "BUILD.bazel (bazel2gn emits those as GN `public_deps`)."
+                    if not rust
+                    else rust_forwarding_remedy(label, info["public_configs"], pkg),
+                )
 
     # Also check BUILD.bazel for static library dependencies substituted for a GN shared_library
     # (for example when masked in BUILD.gn by `# @bazel2gn:path_overwrite:`).
