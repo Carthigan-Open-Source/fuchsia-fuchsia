@@ -1109,7 +1109,10 @@ pub fn sys_seccomp(
             if flags != 0 || args != UserAddress::NULL {
                 return error!(EINVAL);
             }
-            current_task.set_seccomp_state(SeccompStateValue::Strict)?;
+            // Hold the thread group write lock to serialize mode transitions against
+            // `SECCOMP_FILTER_FLAG_TSYNC` from sibling threads.
+            let tg_state = current_task.thread_group().write();
+            current_task.write().set_seccomp_strict(&tg_state)?;
             Ok(().into())
         }
         SECCOMP_SET_MODE_FILTER => {
@@ -1457,6 +1460,7 @@ pub fn sys_vhangup(current_task: &CurrentTask) -> Result<(), Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use starnix_core::task::{SeccompFilter, SeccompFilterContainer};
     use starnix_core::testing::{
         AutoReleasableTask, create_task, map_memory, spawn_kernel_and_run,
     };
@@ -1465,8 +1469,9 @@ mod tests {
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, CAP_SYS_PTRACE, Credentials, SecureBits};
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::uapi::{kcmp_type_KCMP_SYSVSEM, kcmp_type_KCMP_TYPES, kcmp_type_KCMP_VM};
+    use starnix_uapi::{BPF_K, BPF_RET, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SECCOMP_RET_ALLOW};
     use std::ffi::CString;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[::fuchsia::test]
     async fn test_prctl_set_vma_anon_name() {
@@ -2576,6 +2581,108 @@ mod tests {
             );
             assert!(Arc::ptr_eq(&current_task.fs(), &unpriv_child.fs()));
             assert_eq!(current_task.files().id(), unpriv_child.files().id());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seccomp_strict_serializes_with_tsync() {
+        spawn_kernel_and_run(async |current_task| {
+            current_task.write().enable_no_new_privs();
+            let mut sibling = current_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            let tg = current_task.thread_group();
+            let sibling_task = Arc::clone(&sibling.task);
+
+            let allow_all = vec![sock_filter {
+                code: (BPF_RET | BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            }];
+            let filter =
+                Arc::new(SeccompFilter::from_cbpf(&allow_all, 1, false, None).expect("from_cbpf"));
+
+            // Hold `thread_group().write()` on another thread to simulate an in-flight TSYNC
+            // updating `sibling` to `UserDefined` before releasing the lock.
+            let main_thread = fuchsia_runtime::with_thread_self(|thread| {
+                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+            });
+            let entering_strict = AtomicBool::new(false);
+            let strict_done = AtomicBool::new(false);
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (strict_res, blocked_on_lock, tsync_res) = std::thread::scope(|s| {
+                let holder = s.spawn(|| {
+                    let tg_guard = tg.write();
+                    locked_tx.send(()).unwrap();
+
+                    // Wait until the main thread has returned from `locked_rx.recv()` and is
+                    // entering `sys_seccomp`, then wait until it blocks on `tg.write()` (or
+                    // completes without blocking, if a regression drops the lock).
+                    while !entering_strict.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    while !strict_done.load(Ordering::Acquire)
+                        && main_thread.info().unwrap().state
+                            != zx::ThreadState::Blocked(zx::ThreadBlockType::Futex)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    let blocked_on_lock = !strict_done.load(Ordering::Acquire);
+
+                    let mut filters = SeccompFilterContainer::default();
+                    filters.add_filter(filter, 1).expect("add_filter");
+                    let mut sibling_guard = sibling_task.write();
+                    sibling_guard.enable_no_new_privs();
+                    sibling_guard.seccomp_filters = filters;
+                    let tsync_res = sibling_guard.set_seccomp_user_defined(&tg_guard);
+                    drop(sibling_guard);
+                    drop(tg_guard);
+                    (blocked_on_lock, tsync_res)
+                });
+
+                locked_rx.recv().unwrap();
+                entering_strict.store(true, Ordering::Release);
+                let strict_res =
+                    sys_seccomp(&mut sibling, SECCOMP_SET_MODE_STRICT, 0, UserAddress::NULL);
+                strict_done.store(true, Ordering::Release);
+
+                let (blocked_on_lock, tsync_res) = holder.join().unwrap();
+                (strict_res, blocked_on_lock, tsync_res)
+            });
+
+            assert!(
+                blocked_on_lock,
+                "sys_seccomp(SECCOMP_SET_MODE_STRICT) must block on thread_group().write()"
+            );
+            tsync_res.expect("simulated TSYNC must succeed while holding thread_group write lock");
+            assert_eq!(strict_res, error!(EINVAL));
+            assert_eq!(sibling.seccomp_filter_state.get(), SeccompStateValue::UserDefined);
+            assert!(sibling.seccomp_filter_state.is_syscall_always_allowed(0));
+
+            // Remove the filtered sibling from the thread group before testing strict-mode
+            // rejection so its filter cannot mask `strict_sibling`.
+            drop(sibling);
+
+            let mut strict_sibling = current_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            assert_eq!(
+                sys_seccomp(&mut strict_sibling, SECCOMP_SET_MODE_STRICT, 0, UserAddress::NULL),
+                Ok(SUCCESS),
+            );
+            assert_eq!(
+                current_task.add_seccomp_filter(
+                    allow_all.clone(),
+                    SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
+                ),
+                error!(ESRCH),
+            );
+            assert_eq!(
+                current_task.add_seccomp_filter(allow_all, SECCOMP_FILTER_FLAG_TSYNC),
+                Ok(strict_sibling.tid.id.into()),
+            );
+            assert_eq!(strict_sibling.seccomp_filter_state.get(), SeccompStateValue::Strict);
+            assert!(!strict_sibling.seccomp_filter_state.is_syscall_always_allowed(0));
         })
         .await;
     }

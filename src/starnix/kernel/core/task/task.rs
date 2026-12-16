@@ -14,8 +14,8 @@ use crate::task::tracing::ZirconIdentity;
 use crate::task::{
     AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentTask, EventHandler,
     ExitStatus, Kernel, NormalPriority, Pid, SchedulerState, SeccompFilterContainer, SeccompState,
-    SeccompStateValue, TaskRunningState, ThreadGroup, ThreadGroupStateRef, ThreadState,
-    UtsNamespaceHandle, WaitCanceler, Waiter, ZombieProcess, ZombieState,
+    SeccompStateValue, TaskRunningState, ThreadGroup, ThreadGroupStateRef, ThreadGroupWriteGuard,
+    ThreadState, UtsNamespaceHandle, WaitCanceler, Waiter, ZombieProcess, ZombieState,
 };
 use crate::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::{FdTable, FsContext, FsString, SharedFdTable, SharedFsContext};
@@ -667,6 +667,34 @@ impl TaskMutableState<Base = Task> {
 
     pub fn set_spawned(&mut self) {
         self.set_flags(TaskFlags::SPAWNED, true);
+    }
+
+    /// Transitions this task to [`SeccompStateValue::Strict`].
+    ///
+    /// `tg_guard` must be the write guard for this task's thread group so mode transitions are
+    /// serialized against `SECCOMP_FILTER_FLAG_TSYNC` from sibling threads. Returns `EINVAL` if
+    /// the task is already in [`SeccompStateValue::UserDefined`].
+    pub fn set_seccomp_strict(
+        &mut self,
+        tg_guard: &ThreadGroupWriteGuard<'_>,
+    ) -> Result<(), Errno> {
+        debug_assert!(std::ptr::eq(self.base.thread_group().as_ref(), tg_guard.base));
+        self.base.seccomp_filter_state.set_strict(&*self)
+    }
+
+    /// Transitions this task to [`SeccompStateValue::UserDefined`] and publishes
+    /// `self.seccomp_filters.always_allow`.
+    ///
+    /// `tg_guard` must be the write guard for this task's thread group so filter updates are
+    /// serialized against concurrent `SECCOMP_SET_MODE_STRICT` and `SECCOMP_FILTER_FLAG_TSYNC`
+    /// calls. Returns `EINVAL` without modifying `always_allow` if the task is already in
+    /// [`SeccompStateValue::Strict`].
+    pub fn set_seccomp_user_defined(
+        &mut self,
+        tg_guard: &ThreadGroupWriteGuard<'_>,
+    ) -> Result<(), Errno> {
+        debug_assert!(std::ptr::eq(self.base.thread_group().as_ref(), tg_guard.base));
+        self.base.seccomp_filter_state.set_user_defined(&self.seccomp_filters.always_allow, &*self)
     }
 
     /// Transitions the task out of any stop state, notifies signal waiters, and thaws it so it can
@@ -1671,10 +1699,6 @@ impl Task {
         true
     }
 
-    pub fn set_seccomp_state(&self, state: SeccompStateValue) -> Result<(), Errno> {
-        self.seccomp_filter_state.set(&state)
-    }
-
     /// Copies `no_new_privs`, seccomp filters, and seccomp filter state from `src`.
     ///
     /// `self` must be a newly created task whose seccomp state is still `SeccompStateValue::None`.
@@ -1695,13 +1719,20 @@ impl Task {
         if no_new_privs {
             dst_state.enable_no_new_privs();
         }
-        if seccomp_state_value == SeccompStateValue::UserDefined {
-            self.seccomp_filter_state.set_always_allow(&seccomp_filters.always_allow);
-        }
         dst_state.seccomp_filters = seccomp_filters;
-        self.seccomp_filter_state
-            .set(&seccomp_state_value)
-            .expect("newly created task starts in SeccompStateValue::None");
+        match seccomp_state_value {
+            SeccompStateValue::None => {}
+            SeccompStateValue::Strict => {
+                self.seccomp_filter_state
+                    .set_strict(&dst_state)
+                    .expect("newly created task starts in SeccompStateValue::None");
+            }
+            SeccompStateValue::UserDefined => {
+                self.seccomp_filter_state
+                    .set_user_defined(&dst_state.seccomp_filters.always_allow, &dst_state)
+                    .expect("newly created task starts in SeccompStateValue::None");
+            }
+        }
     }
 
     pub fn state_code(&self) -> TaskStateCode {

@@ -1692,16 +1692,13 @@ impl CurrentTask {
 
                 other_task_state.enable_no_new_privs();
                 other_task_state.seccomp_filters = filters.clone();
-                task.seccomp_filter_state.set_always_allow(&filters.always_allow);
-                task.set_seccomp_state(SeccompStateValue::UserDefined)?;
+                other_task_state.set_seccomp_user_defined(&state)?;
             }
         } else {
             let mut task_state = self.task.write();
 
             task_state.seccomp_filters.add_filter(new_filter, code.len() as u16)?;
-            let always_allow = task_state.seccomp_filters.always_allow;
-            self.seccomp_filter_state.set_always_allow(&always_allow);
-            self.set_seccomp_state(SeccompStateValue::UserDefined)?;
+            task_state.set_seccomp_user_defined(&state)?;
         }
 
         if let Some(fd) = maybe_fd { Ok(fd.into()) } else { Ok(().into()) }
@@ -3471,6 +3468,56 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seccomp_tsync_rejects_strict_sibling_without_corrupting_always_allow() {
+        spawn_kernel_and_run(async move |current_task| {
+            current_task.write().enable_no_new_privs();
+            let sibling = current_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+
+            {
+                let tg_state = sibling.thread_group().write();
+                sibling.write().set_seccomp_strict(&tg_state).expect("set strict mode");
+            }
+
+            let allow_all = vec![sock_filter {
+                code: (BPF_RET | BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            }];
+            assert_eq!(
+                current_task.add_seccomp_filter(
+                    allow_all.clone(),
+                    SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
+                ),
+                error!(ESRCH),
+            );
+            assert_eq!(
+                current_task.add_seccomp_filter(allow_all, SECCOMP_FILTER_FLAG_TSYNC),
+                Ok(sibling.tid.id.into()),
+            );
+            assert_eq!(sibling.seccomp_filter_state.get(), SeccompStateValue::Strict);
+            assert!(!sibling.seccomp_filter_state.is_syscall_always_allowed(0));
+            assert_eq!(current_task.seccomp_filter_state.get(), SeccompStateValue::None);
+        })
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[::fuchsia::test]
+    #[should_panic(expected = "does not belong to the instance being updated")]
+    async fn test_seccomp_state_mismatched_guard_panics() {
+        // Run the panicking call on the test thread so `#[should_panic]` catches it rather than
+        // aborting a spawned task thread.
+        let (kernel, task) = spawn_kernel_and_run(async move |current_task| {
+            (current_task.kernel().clone(), current_task.task.clone())
+        })
+        .await;
+        let system_guard = kernel.kthreads.system_task().write();
+        let _ = task.seccomp_filter_state.set_strict(&system_guard);
     }
 
     #[::fuchsia::test]

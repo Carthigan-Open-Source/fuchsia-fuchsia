@@ -5,7 +5,8 @@
 use crate::mm::MemoryAccessorExt;
 use crate::signals::{SignalDetail, SignalInfo, send_standard_signal};
 use crate::task::{
-    CurrentTask, EventHandler, ExitStatus, Kernel, Task, WaitCanceler, WaitQueue, Waiter,
+    CurrentTask, EventHandler, ExitStatus, Kernel, Task, TaskMutableState, WaitCanceler, WaitQueue,
+    Waiter,
 };
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
 use crate::vfs::{
@@ -22,7 +23,7 @@ use ebpf::{
 use ebpf_api::SECCOMP_CBPF_CONFIG;
 use linux_uapi::AUDIT_SECCOMP;
 use starnix_logging::{log_warn, track_stub};
-use starnix_sync::{LockDepMutex, SeccompNotifierLock};
+use starnix_sync::{LockDepMutex, LockGuarded, SeccompNotifierLock, WriteProof};
 use starnix_syscalls::decls::Syscall;
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_uapi::errors::Errno;
@@ -486,17 +487,11 @@ pub enum SeccompStateValue {
 #[derive(Default)]
 pub struct SeccompState {
     // This AtomicU8 corresponds to a SeccompStateValue.
-    filter_state: AtomicU8,
-    always_allow: [AtomicU64; NATIVE_ALWAYS_ALLOW_WORDS],
+    filter_state: LockGuarded<AtomicU8, TaskMutableState>,
+    always_allow: [LockGuarded<AtomicU64, TaskMutableState>; NATIVE_ALWAYS_ALLOW_WORDS],
 }
 
 impl SeccompState {
-    pub fn set_always_allow(&self, mask: &[u64; NATIVE_ALWAYS_ALLOW_WORDS]) {
-        for i in 0..NATIVE_ALWAYS_ALLOW_WORDS {
-            self.always_allow[i].store(mask[i], Ordering::Relaxed);
-        }
-    }
-
     #[inline]
     pub fn is_syscall_always_allowed(&self, nr: u64) -> bool {
         if nr >= NATIVE_ALWAYS_ALLOW_SYSCALLS as u64 {
@@ -519,37 +514,48 @@ impl SeccompState {
         Self::from_u8(self.filter_state.load(Ordering::Acquire))
     }
 
-    pub fn set(&self, state: &SeccompStateValue) -> Result<(), Errno> {
-        loop {
-            let seccomp_filter_status = self.get();
-            if seccomp_filter_status == *state {
-                // The state never changes once it leaves `None`, so storing the same value again
-                // is harmless. The `Release` store publishes any `always_allow` updates made
-                // before this call (e.g. when installing another filter on a task that is already
-                // `UserDefined`) to threads that observe it through the `Acquire` load in `get`.
-                self.filter_state.store(*state as u8, Ordering::Release);
-                return Ok(());
+    /// Transitions to [`SeccompStateValue::Strict`] if currently [`SeccompStateValue::None`] or
+    /// already [`SeccompStateValue::Strict`]. Returns `EINVAL` if already in
+    /// [`SeccompStateValue::UserDefined`].
+    pub(super) fn set_strict(
+        &self,
+        guard: &impl WriteProof<TaskMutableState>,
+    ) -> Result<(), Errno> {
+        let filter_state = self.filter_state.write(guard);
+        match Self::from_u8(filter_state.load(Ordering::Relaxed)) {
+            SeccompStateValue::None | SeccompStateValue::Strict => {
+                debug_assert!(
+                    self.always_allow.iter().all(|word| word.load(Ordering::Relaxed) == 0)
+                );
+                filter_state.store(SeccompStateValue::Strict as u8, Ordering::Release);
+                Ok(())
             }
-            if seccomp_filter_status != SeccompStateValue::None {
-                return error!(EINVAL);
-            }
+            SeccompStateValue::UserDefined => error!(EINVAL),
+        }
+    }
 
-            if *state != SeccompStateValue::UserDefined {
-                self.set_always_allow(&[0u64; NATIVE_ALWAYS_ALLOW_WORDS]);
+    /// Transitions to [`SeccompStateValue::UserDefined`] and updates the fast-path `always_allow`
+    /// bitmap if currently [`SeccompStateValue::None`] or [`SeccompStateValue::UserDefined`].
+    /// Returns `EINVAL` without modifying `always_allow` if already in
+    /// [`SeccompStateValue::Strict`].
+    pub(super) fn set_user_defined(
+        &self,
+        always_allow: &[u64; NATIVE_ALWAYS_ALLOW_WORDS],
+        guard: &impl WriteProof<TaskMutableState>,
+    ) -> Result<(), Errno> {
+        let filter_state = self.filter_state.write(guard);
+        match Self::from_u8(filter_state.load(Ordering::Relaxed)) {
+            SeccompStateValue::None | SeccompStateValue::UserDefined => {
+                for (dst, &src) in self.always_allow.iter().zip(always_allow.iter()) {
+                    dst.write(guard).store(src, Ordering::Relaxed);
+                }
+                // The `Release` store publishes the `always_allow` updates made above (including
+                // when installing another filter on a task that is already `UserDefined`) to
+                // threads that observe it through the `Acquire` load in `get`.
+                filter_state.store(SeccompStateValue::UserDefined as u8, Ordering::Release);
+                Ok(())
             }
-
-            if self
-                .filter_state
-                .compare_exchange(
-                    seccomp_filter_status as u8,
-                    *state as u8,
-                    Ordering::Release,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Ok(());
-            }
+            SeccompStateValue::Strict => error!(EINVAL),
         }
     }
 
@@ -1347,23 +1353,40 @@ mod test {
             .expect("filter2"),
         );
 
-        let mut container = SeccompFilterContainer::default();
-        container.add_filter(filter1, 4).expect("add filter1");
-        container.add_filter(filter2, 4).expect("add filter2");
+        struct TestWriteProof;
+        impl WriteProof<TaskMutableState> for TestWriteProof {}
 
+        let mut container = SeccompFilterContainer::default();
         let state = SeccompState::default();
-        state.set_always_allow(&container.always_allow);
-        state.set(&SeccompStateValue::UserDefined).expect("set UserDefined");
+
+        container.add_filter(filter1, 4).expect("add filter1");
+        state.set_user_defined(&container.always_allow, &TestWriteProof).expect("set UserDefined");
+        assert!(!state.is_syscall_always_allowed(10));
+        assert!(state.is_syscall_always_allowed(20));
+        assert!(state.is_syscall_always_allowed(30));
+
+        container.add_filter(filter2, 4).expect("add filter2");
+        state
+            .set_user_defined(&container.always_allow, &TestWriteProof)
+            .expect("update UserDefined");
 
         assert!(!state.is_syscall_always_allowed(10));
         assert!(!state.is_syscall_always_allowed(20));
         assert!(state.is_syscall_always_allowed(30));
         assert!(!state.is_syscall_always_allowed(NATIVE_ALWAYS_ALLOW_SYSCALLS as u64));
+        assert_eq!(state.set_strict(&TestWriteProof), error!(EINVAL));
+        assert_eq!(state.get(), SeccompStateValue::UserDefined);
+        assert!(state.is_syscall_always_allowed(30));
 
-        // Transitioning a fresh state to Strict clears any pre-populated mask.
+        // Transitioning to Strict rejects subsequent UserDefined updates without modifying
+        // `always_allow`.
         let strict_state = SeccompState::default();
-        strict_state.set_always_allow(&[u64::MAX; NATIVE_ALWAYS_ALLOW_WORDS]);
-        strict_state.set(&SeccompStateValue::Strict).expect("set Strict");
+        strict_state.set_strict(&TestWriteProof).expect("set Strict");
+        assert_eq!(
+            strict_state.set_user_defined(&[u64::MAX; NATIVE_ALWAYS_ALLOW_WORDS], &TestWriteProof),
+            error!(EINVAL)
+        );
+        assert_eq!(strict_state.get(), SeccompStateValue::Strict);
         assert!(!strict_state.is_syscall_always_allowed(30));
     }
 
