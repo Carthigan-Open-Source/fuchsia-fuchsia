@@ -33,7 +33,6 @@ use fidl_fuchsia_starnix_binder as fbinder;
 use fidl_fuchsia_unknown as funknown;
 use fs_args::MountParams;
 use fuchsia_runtime::UtcInstant;
-use linux_uapi::SYNC_IOC_MAGIC;
 use smallvec::{SmallVec, smallvec};
 use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
@@ -51,8 +50,8 @@ use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    __kernel_fsid_t, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio, fsverity_descriptor,
-    mode, off_t, statfs,
+    __kernel_fsid_t, SYNC_IOC_MERGE, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio,
+    fsverity_descriptor, mode, off_t, statfs,
 };
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -208,8 +207,6 @@ impl<I: 'static> RemoteFs<I> {
 
 const REMOTE_FS_MAGIC: u32 = u32::from_be_bytes(*b"f.io");
 const DYNAMIC_FS_BYTES_PER_INODE_FALLBACK: u64 = 16384; // 16 KiB
-const SYNC_IOC_FILE_INFO: u8 = 4;
-const SYNC_IOC_MERGE: u8 = 3;
 
 impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
@@ -2746,6 +2743,11 @@ impl RemoteCounter {
     pub fn koid(&self) -> zx::Koid {
         *self.koid.get_or_init(|| self.counter.koid().unwrap())
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_koid(&self) -> bool {
+        self.koid.get().is_some()
+    }
 }
 
 impl FileOps for RemoteCounter {
@@ -2779,16 +2781,12 @@ impl FileOps for RemoteCounter {
         request: u32,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let ioctl_type = (request >> 8) as u8;
-        let ioctl_number = request as u8;
-        if ioctl_type == SYNC_IOC_MAGIC
-            && (ioctl_number == SYNC_IOC_FILE_INFO || ioctl_number == SYNC_IOC_MERGE)
-        {
+        if SyncFile::supports_ioctl(request) {
             let mut sync_points = Vec::with_capacity(1);
             let counter = self.duplicate_handle()?;
             // For other calls than SYNC_IOC_MERGE, the koid is never used, so we construct it
             // without fetching it, saving a Zircon syscall.
-            let sp = if ioctl_number == SYNC_IOC_MERGE {
+            let sp = if request == SYNC_IOC_MERGE {
                 SyncPoint::with_koid(Timeline::Hwc, counter.into(), self.koid())
             } else {
                 SyncPoint::new(Timeline::Hwc, counter.into())
@@ -2799,7 +2797,7 @@ impl FileOps for RemoteCounter {
             return sync_file.ioctl(file, current_task, request, arg);
         }
 
-        error!(EINVAL)
+        error!(ENOTTY)
     }
 }
 
