@@ -187,13 +187,6 @@
         {
             directory: "dev-class",
             from: "parent",
-            as: "dev-light",
-            to: "#session-manager",
-            subdir: "light",
-        },
-        {
-            directory: "dev-class",
-            from: "parent",
             as: "dev-class-radar",
             to: "#session-manager",
             subdir: "radar",
