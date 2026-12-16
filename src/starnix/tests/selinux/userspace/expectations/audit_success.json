@@ -1777,13 +1777,13 @@
         {
             "name": "NetlinkSocketTests/NetlinkSocketTest.CheckNetlinkMsgPermission/NETLINK_ROUTE__RTM_GETLINK__0x5__test_socket_netlink_no_nlmsg_t",
             "audit_expectations": [
-                "avc:  denied  { nlmsg_readpriv } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_netlink_no_nlmsg_t:s0 tclass=netlink_route_socket permissive=0"
+                "avc:  denied  { nlmsg_read } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_netlink_no_nlmsg_t:s0 tclass=netlink_route_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkSocketTests/NetlinkSocketTest.CheckNetlinkMsgPermission/NETLINK_ROUTE__RTM_GETNEIGH__0x301__test_socket_netlink_no_nlmsg_t",
             "audit_expectations": [
-                "avc:  denied  { nlmsg_getneigh } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_netlink_no_nlmsg_t:s0 tclass=netlink_route_socket permissive=0"
+                "avc:  denied  { nlmsg_read } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_netlink_no_nlmsg_t:s0 tclass=netlink_route_socket permissive=0"
             ]
         },
         {
