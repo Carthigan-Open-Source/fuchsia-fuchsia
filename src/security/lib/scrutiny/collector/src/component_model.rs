@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use base64::engine::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cm_config::RuntimeConfig;
-use cm_fidl_analyzer::component_model::{DynamicConfig, ModelBuilderForAnalyzer};
+use cm_fidl_analyzer::component_model::{
+    BuildAnalyzerModelError, DynamicConfig, ModelBuilderForAnalyzer, SubpackageCatalog,
+};
 use cm_rust::{CapabilityTypeName, ComponentDecl, FidlIntoNative};
 use cm_types::{Name, Url};
 use config_encoder::ConfigFields;
@@ -17,7 +19,9 @@ use fidl_fuchsia_component_internal_common as component_internal;
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use log::{error, info, warn};
 use moniker::Moniker;
-use scrutiny_collection::core::{Components, CoreDataDeps, ManifestData, Manifests};
+use scrutiny_collection::core::{
+    Components, CoreDataDeps, ManifestData, Manifests, Packages, Subpackages,
+};
 use scrutiny_collection::model::DataModel;
 use scrutiny_collection::v2_component_model::V2ComponentModel;
 use scrutiny_collection::zbi::Zbi;
@@ -81,6 +85,24 @@ impl V2ComponentModelDataCollector {
         Self {}
     }
 
+    fn decode_config_fields(
+        decl: &ComponentDecl,
+        cvf_bytes: &Option<Vec<u8>>,
+    ) -> Result<Option<ConfigFields>> {
+        if let Some(schema) = &decl.config {
+            if let Some(cvf_bytes) = cvf_bytes.as_ref() {
+                let values_data = unpersist::<fdecl::ConfigValuesData>(cvf_bytes)
+                    .context("decoding config values")?
+                    .fidl_into_native();
+                // TODO(https://fxbug.dev/42077231) collect static parent overrides
+                let resolved = ConfigFields::resolve(schema, values_data, None)
+                    .context("resolving configuration")?;
+                return Ok(Some(resolved));
+            }
+        }
+        Ok(None)
+    }
+
     fn get_decls(
         &self,
         model: &Arc<DataModel>,
@@ -112,23 +134,7 @@ impl V2ComponentModelDataCollector {
                     match result {
                         Ok(decl) => {
                             let decl: cm_rust::ComponentDecl = decl.fidl_into_native();
-                            let config = if let Some(schema) = &decl.config {
-                                if let Some(cvf_bytes) = cvf_bytes.as_ref() {
-                                    let values_data =
-                                        unpersist::<fdecl::ConfigValuesData>(cvf_bytes)
-                                            .context("decoding config values")?
-                                            .fidl_into_native();
-                                    // TODO(https://fxbug.dev/42077231) collect static parent overrides
-                                    let resolved = ConfigFields::resolve(schema, values_data, None)
-                                        .context("resolving configuration")?;
-                                    Some(resolved)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-
+                            let config = Self::decode_config_fields(&decl, cvf_bytes)?;
                             decls.insert(url, (decl, config));
                         }
                         Err(err) => {
@@ -149,6 +155,64 @@ impl V2ComponentModelDataCollector {
             }
         }
         Ok(decls)
+    }
+
+    fn get_subpackage_catalog(
+        &self,
+        model: &Arc<DataModel>,
+        zbi: &Zbi,
+    ) -> Result<SubpackageCatalog> {
+        let packages =
+            model.get::<Packages>().context("Unable to retrieve packages from the model")?;
+        let subpackages =
+            model.get::<Subpackages>().context("Unable to retrieve subpackages from the model")?;
+
+        let mut catalog = SubpackageCatalog::default();
+        for pkg in packages.entries.iter() {
+            if !pkg.subpackages.is_empty() {
+                catalog.subpackages_by_hash.insert(pkg.merkle, pkg.subpackages.clone());
+            }
+        }
+        for (&merkle, subpkg_map) in subpackages.bootfs_package_subpackages.iter() {
+            if !subpkg_map.is_empty() {
+                catalog.subpackages_by_hash.insert(merkle, subpkg_map.clone());
+            }
+        }
+        if let Some(bootfs_pkgs) = &zbi.bootfs_packages.bootfs_pkgs {
+            for ((name, _variant), merkle) in bootfs_pkgs {
+                catalog.bootfs_package_hashes.insert(name.to_string(), *merkle);
+            }
+        }
+
+        for (&merkle, subpkg) in subpackages.entries.iter() {
+            if !subpkg.subpackages.is_empty() {
+                catalog.subpackages_by_hash.insert(merkle, subpkg.subpackages.clone());
+            }
+            for (resource, manifest_data) in subpkg.manifests.iter() {
+                let raw_bytes =
+                    BASE64_STANDARD.decode(&manifest_data.cm_base64).with_context(|| {
+                        format!(
+                            "Unable to decode base64 v2 manifest `{}` in subpackage {}",
+                            resource, merkle
+                        )
+                    })?;
+                let decl: cm_rust::ComponentDecl = unpersist::<fdecl::Component>(&raw_bytes)
+                    .with_context(|| {
+                        format!("Manifest `{}` in subpackage {} is corrupted", resource, merkle)
+                    })?
+                    .fidl_into_native();
+                let config = Self::decode_config_fields(&decl, &manifest_data.cvf_bytes)
+                    .with_context(|| {
+                        format!(
+                            "Failed to decode structured config for `{}` in subpackage {}",
+                            resource, merkle
+                        )
+                    })?;
+                catalog.subpackage_decls.insert((merkle, resource.clone()), (decl, config));
+            }
+        }
+
+        Ok(catalog)
     }
 
     fn get_runtime_config(&self, config_path: &str, zbi: &Zbi) -> Result<RuntimeConfig> {
@@ -241,11 +305,13 @@ impl V2ComponentModelDataCollector {
     }
 
     pub fn collect(&self, model: Arc<DataModel>) -> Result<()> {
-        let builder = ModelBuilderForAnalyzer::new(DEFAULT_ROOT_URL.clone());
-
         let decls_by_url = self.get_decls(&model)?;
 
         let zbi = &model.get::<Zbi>().context("Unable to find the zbi model.")?;
+        let subpackage_catalog = self.get_subpackage_catalog(&model, &zbi)?;
+        let builder = ModelBuilderForAnalyzer::new(DEFAULT_ROOT_URL.clone())
+            .with_subpackages(subpackage_catalog);
+
         let runtime_config = self.get_runtime_config(DEFAULT_CONFIG_PATH, &zbi).context(
             format!("Unable to get the runtime config at path {:?}", DEFAULT_CONFIG_PATH),
         )?;
@@ -268,8 +334,25 @@ impl V2ComponentModelDataCollector {
             Arc::new(component_id_index),
         );
 
+        let mut fatal_resolution_errors = Vec::new();
         for err in build_result.errors.iter() {
             warn!(err:%; "V2ComponentModelDataCollector");
+            if matches!(
+                err.downcast_ref::<BuildAnalyzerModelError>(),
+                Some(
+                    BuildAnalyzerModelError::SubpackageNotFound(_, _, _)
+                        | BuildAnalyzerModelError::SubpackageComponentDeclNotFound(_, _, _, _)
+                        | BuildAnalyzerModelError::MalformedUrl(_, _)
+                )
+            ) {
+                fatal_resolution_errors.push(err.to_string());
+            }
+        }
+        if !fatal_resolution_errors.is_empty() {
+            return Err(anyhow!(
+                "Failed to resolve component(s) while building v2 component model:\n  {}",
+                fatal_resolution_errors.join("\n  ")
+            ));
         }
 
         match build_result.model {

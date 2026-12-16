@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::component_instance::{ComponentInstanceForAnalyzer, TopInstanceForAnalyzer};
+use crate::component_instance::{
+    ComponentInstanceForAnalyzer, PackageOrigin, TopInstanceForAnalyzer,
+};
 use crate::route::{TargetDecl, VerifyRouteResult};
 use crate::{PkgUrlMatch, match_absolute_component_urls};
 use anyhow::{Context, Result, anyhow};
@@ -17,11 +19,13 @@ use cm_rust::{
 use cm_types::{IterablePath, Name, Url};
 use config_encoder::ConfigFields;
 use fidl_fuchsia_component_decl_common as fdecl;
+use fuchsia_merkle::Hash;
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
+use fuchsia_url::{PackageName, RelativeComponentUrl, RelativePackageUrl};
 use futures::FutureExt;
 use moniker::{ChildName, ExtendedMoniker, Moniker};
 use router_error::{Explain, RouterError};
-use routing::component_instance::{ComponentInstanceInterface, ExtendedInstanceInterface};
+use routing::component_instance::ComponentInstanceInterface;
 use routing::error::{ComponentInstanceError, RoutingError};
 use routing::policy::{GlobalPolicyChecker, PolicyError};
 use routing::{
@@ -62,6 +66,14 @@ pub enum BuildAnalyzerModelError {
 
     #[error("dynamic component at {0} with url {1} is not part of a collection")]
     DynamicComponentWithoutCollection(String, String),
+
+    #[error("subpackage `{0}` requested by child `{1}` at node `{2}` not found in parent package")]
+    SubpackageNotFound(String, String, String),
+
+    #[error(
+        "no component declaration found for resource `{0}` in subpackage `{1}` (hash `{2}`) requested by node `{3}`"
+    )]
+    SubpackageComponentDeclNotFound(String, String, String, String),
 }
 
 /// Errors that a `ComponentModelForAnalyzer` may detect in the component graph.
@@ -108,9 +120,42 @@ impl From<AnalyzerModelError> for ExtendedMoniker {
     }
 }
 
+/// Content-addressed subpackage metadata used by `ModelBuilderForAnalyzer` to
+/// resolve RFC-0154 relative subpackage URLs (`<subpkg>#<resource>`) within
+/// the resolving parent package's scope rather than a global URL namespace.
+#[derive(Clone, Debug, Default)]
+pub struct SubpackageCatalog {
+    /// Maps a package's `meta.far` merkle root hash to its declared
+    /// `meta/fuchsia.pkg/subpackages` table (`subpackage-local name -> hash`).
+    /// Includes both top-level packages and nested subpackages.
+    pub subpackages_by_hash: HashMap<Hash, HashMap<RelativePackageUrl, Hash>>,
+    /// Maps top-level `fuchsia-boot:///<name>` package names (from
+    /// `bootfs_packages`) to their `meta.far` merkle root hashes.
+    pub bootfs_package_hashes: HashMap<String, Hash>,
+    /// Component declarations (and optional resolved structured configs)
+    /// inside each subpackage, keyed by `(subpackage meta.far hash, resource path)`.
+    pub subpackage_decls: HashMap<(Hash, String), (ComponentDecl, Option<ConfigFields>)>,
+}
+
+/// Resolution context carried down the component tree during model building so
+/// relative URLs resolve strictly within the declaring component's package.
+#[derive(Clone, Debug)]
+struct PackageContext {
+    origin: PackageOrigin,
+    ancestor_absolute_url: Url,
+}
+
+struct ResolvedChild<'a> {
+    url: Url,
+    decl: &'a ComponentDecl,
+    config: &'a Option<ConfigFields>,
+    pkg_ctx: PackageContext,
+}
+
 /// Builds a `ComponentModelForAnalyzer` from a set of component manifests.
 pub struct ModelBuilderForAnalyzer {
     default_root_url: Url,
+    subpackages: SubpackageCatalog,
 }
 
 /// The type returned by `ModelBuilderForAnalyzer::build()`. May contain some
@@ -136,7 +181,12 @@ pub type DynamicDictionaryConfig = HashMap<Moniker, HashMap<Name, Vec<(Capabilit
 
 impl ModelBuilderForAnalyzer {
     pub fn new(default_root_url: Url) -> Self {
-        Self { default_root_url }
+        Self { default_root_url, subpackages: SubpackageCatalog::default() }
+    }
+
+    pub fn with_subpackages(mut self, subpackages: SubpackageCatalog) -> Self {
+        self.subpackages = subpackages;
+        self
     }
 
     fn load_dynamic_components(
@@ -222,18 +272,23 @@ impl ModelBuilderForAnalyzer {
 
         // If `root_url` matches a `ComponentDecl` in `decls_by_url`, construct the root
         // instance and then recursively add child instances to the model.
-        match Self::get_decl_by_url(&decls_by_url, root_url) {
+        match Self::get_decl_with_url_by_url(&decls_by_url, root_url) {
             Err(err) => {
                 result.errors.push(err.context("Failed to parse root URL as fuchsia package URL"));
             }
             Ok(None) => {
                 result.errors.push(anyhow!("Failed to locate root component with URL: {root_url}"));
             }
-            Ok(Some((root_decl, root_config))) => {
+            Ok(Some((matched_root_url, (root_decl, root_config)))) => {
+                let root_origin =
+                    PackageOrigin::TopLevel(self.extract_top_level_pkg_hash(matched_root_url));
+                let root_pkg_ctx =
+                    PackageContext { origin: root_origin, ancestor_absolute_url: root_url.clone() };
                 let root_instance = ComponentInstanceForAnalyzer::new_root(
                     root_decl.clone(),
                     root_config.clone(),
                     root_url.clone(),
+                    root_origin,
                     Arc::clone(&model.top_instance),
                     Arc::clone(&runtime_config),
                     model.policy_checker.clone(),
@@ -241,8 +296,9 @@ impl ModelBuilderForAnalyzer {
                     Arc::clone(&dynamic_dictionaries),
                 );
 
-                Self::add_descendants(
+                self.add_descendants(
                     &root_instance,
+                    &root_pkg_ctx,
                     &decls_by_url,
                     &dynamic_components,
                     &dynamic_dictionaries,
@@ -263,7 +319,9 @@ impl ModelBuilderForAnalyzer {
     // in the `children` map of its parent, including children denoted in
     // `dynamic_components`.
     fn add_descendants(
+        &self,
         instance: &Arc<ComponentInstanceForAnalyzer>,
+        instance_pkg_ctx: &PackageContext,
         decls_by_url: &HashMap<Url, (ComponentDecl, Option<ConfigFields>)>,
         dynamic_components: &HashMap<Moniker, Vec<Child>>,
         dynamic_dictionaries: &Arc<DynamicDictionaryConfig>,
@@ -273,23 +331,14 @@ impl ModelBuilderForAnalyzer {
         let mut children = vec![];
         for child_decl in instance.decl.children.iter() {
             let child_moniker = ChildName::new(child_decl.name.clone(), None);
-            match Self::get_absolute_child_url(&child_decl.url, instance) {
-                Ok(url) => {
-                    children.push(Child {
-                        child_moniker,
-                        url,
-                        environment: child_decl.environment.clone(),
-                    });
-                }
-                Err(err) => {
-                    result.errors.push(anyhow!(err));
-                }
-            }
+            children.push(Child {
+                child_moniker,
+                url: child_decl.url.clone(),
+                environment: child_decl.environment.clone(),
+            });
         }
         if let Some(dynamic_children) = dynamic_components.get(instance.moniker()) {
-            children.append(
-                &mut dynamic_children.iter().map(|dynamic_child| dynamic_child.clone()).collect(),
-            );
+            children.extend(dynamic_children.iter().cloned());
         }
 
         for child in children.iter() {
@@ -301,25 +350,30 @@ impl ModelBuilderForAnalyzer {
                 continue;
             }
 
-            match Self::get_decl_by_url(decls_by_url, &child.url)
-                .context("Failed to parse absolute child URL")
-            {
+            match self.resolve_child(child, instance, instance_pkg_ctx, decls_by_url) {
                 Err(err) => {
                     result.errors.push(err);
                 }
-                Ok(Some((child_component_decl, child_config))) => {
+                Ok(resolved) => {
+                    let resolved_child = Child {
+                        child_moniker: child.child_moniker.clone(),
+                        url: resolved.url,
+                        environment: child.environment.clone(),
+                    };
                     match ComponentInstanceForAnalyzer::new_for_child(
-                        child,
-                        child_component_decl.clone(),
-                        child_config.clone(),
+                        &resolved_child,
+                        resolved.decl.clone(),
+                        resolved.config.clone(),
+                        resolved.pkg_ctx.origin,
                         Arc::clone(instance),
                         model.policy_checker.clone(),
                         Arc::clone(&model.component_id_index),
-                        Arc::clone(&dynamic_dictionaries),
+                        Arc::clone(dynamic_dictionaries),
                     ) {
                         Ok(child_instance) => {
-                            Self::add_descendants(
+                            self.add_descendants(
                                 &child_instance,
+                                &resolved.pkg_ctx,
                                 decls_by_url,
                                 dynamic_components,
                                 dynamic_dictionaries,
@@ -341,54 +395,267 @@ impl ModelBuilderForAnalyzer {
                         }
                     }
                 }
-                Ok(None) => {
-                    result.errors.push(anyhow!(BuildAnalyzerModelError::ComponentDeclNotFound(
-                        child.url.to_string(),
-                        instance.moniker().to_string(),
-                    )));
-                }
             }
         }
     }
 
-    // Given a component instance and the url `child_url` of a child of that instance,
-    // returns an absolute url for the child.
-    fn get_absolute_child_url(
-        child_url: &Url,
-        instance: &Arc<ComponentInstanceForAnalyzer>,
-    ) -> Result<Url, BuildAnalyzerModelError> {
-        let child_url = child_url.as_str();
-        let err = BuildAnalyzerModelError::MalformedUrl(
-            instance.url().to_string(),
-            instance.moniker().to_string(),
-        );
-
-        let url = match url::Url::parse(child_url) {
-            Ok(u) => u,
-            Err(url::ParseError::RelativeUrlWithoutBase) => {
-                let absolute_prefix = match instance.url().is_relative() {
-                    true => find_first_absolute_ancestor_url(instance).map_err(|_| err.clone())?,
-                    false => instance.url().clone(),
-                };
-                let absolute_prefix =
-                    url::Url::parse(absolute_prefix.as_str()).map_err(|_| err.clone())?;
-                absolute_prefix
-                    .join(child_url)
-                    .expect("failed to join child URL to absolute prefix")
+    fn extract_top_level_pkg_hash(&self, matched_url: &Url) -> Option<Hash> {
+        match matched_url.scheme().as_deref() {
+            Some("fuchsia-pkg") => {
+                AbsoluteComponentUrl::parse(matched_url.as_str()).ok().and_then(|u| u.hash())
             }
-            _ => return Err(err),
-        };
-        Url::new(url.as_str()).map_err(|_| err.clone())
+            Some("fuchsia-boot") => {
+                fuchsia_url::boot::AbsoluteComponentUrl::parse(matched_url.as_str()).ok().and_then(
+                    |u| {
+                        u.path()
+                            .as_ref()
+                            .and_then(|p| self.subpackages.bootfs_package_hashes.get(p.as_ref()))
+                            .copied()
+                    },
+                )
+            }
+            _ => None,
+        }
     }
 
+    fn replace_url_fragment(
+        base_url: &Url,
+        fragment_url: &str,
+        parent: &Arc<ComponentInstanceForAnalyzer>,
+    ) -> Result<Url, BuildAnalyzerModelError> {
+        let err = || {
+            BuildAnalyzerModelError::MalformedUrl(
+                parent.url().to_string(),
+                parent.moniker().to_string(),
+            )
+        };
+        let parsed_base = url::Url::parse(base_url.as_str()).map_err(|_| err())?;
+        let joined = parsed_base.join(fragment_url).map_err(|_| err())?;
+        Url::new(joined.as_str()).map_err(|_| err())
+    }
+
+    fn make_subpackage_display_url(
+        ancestor_absolute_url: &Url,
+        subpkg_name: &RelativePackageUrl,
+        subpkg_hash: Hash,
+        resource: &fuchsia_url::Resource,
+        parent: &Arc<ComponentInstanceForAnalyzer>,
+    ) -> Result<Url, BuildAnalyzerModelError> {
+        let err = || {
+            BuildAnalyzerModelError::MalformedUrl(
+                ancestor_absolute_url.to_string(),
+                parent.moniker().to_string(),
+            )
+        };
+        if let Ok(pkg_url) = AbsoluteComponentUrl::parse(ancestor_absolute_url.as_str()) {
+            let subpkg_url = AbsoluteComponentUrl::new(
+                pkg_url.repository().clone(),
+                PackageName::from(subpkg_name.clone()),
+                None,
+                Some(subpkg_hash),
+                resource.as_ref().to_string(),
+            )
+            .map_err(|_| err())?;
+            return Url::new(subpkg_url.to_string()).map_err(|_| err());
+        }
+        let scheme = ancestor_absolute_url.scheme().ok_or_else(err)?;
+        let formatted = format!(
+            "{}:///{}?hash={}#{}",
+            scheme,
+            subpkg_name,
+            subpkg_hash,
+            resource.percent_encode(),
+        );
+        Url::new(formatted).map_err(|_| err())
+    }
+
+    fn resolve_child<'a>(
+        &'a self,
+        child: &Child,
+        parent: &Arc<ComponentInstanceForAnalyzer>,
+        parent_pkg_ctx: &PackageContext,
+        decls_by_url: &'a HashMap<Url, (ComponentDecl, Option<ConfigFields>)>,
+    ) -> Result<ResolvedChild<'a>> {
+        let child_url_str = child.url.as_str();
+        match url::Url::parse(child_url_str) {
+            Ok(_) => match Self::get_decl_with_url_by_url(decls_by_url, &child.url)
+                .context("Failed to parse absolute child URL")?
+            {
+                Some((matched_url, (decl, config))) => {
+                    let pkg_hash = self.extract_top_level_pkg_hash(matched_url);
+                    let pkg_ctx = PackageContext {
+                        origin: PackageOrigin::TopLevel(pkg_hash),
+                        ancestor_absolute_url: child.url.clone(),
+                    };
+                    Ok(ResolvedChild { url: child.url.clone(), decl, config, pkg_ctx })
+                }
+                None => Err(anyhow!(BuildAnalyzerModelError::ComponentDeclNotFound(
+                    child.url.to_string(),
+                    parent.moniker().to_string(),
+                ))),
+            },
+            Err(url::ParseError::RelativeUrlWithoutBase) => {
+                if child_url_str.starts_with('#') {
+                    match parent_pkg_ctx.origin {
+                        PackageOrigin::Subpackage(parent_subpkg_hash) => {
+                            // Validate and percent-decode `#<fragment>` with the same
+                            // `RelativeComponentUrl` rules used for `<subpackage>#<resource>`.
+                            let resource =
+                                RelativeComponentUrl::parse(&format!("subpackage{child_url_str}"))
+                                    .map_err(|_| {
+                                        BuildAnalyzerModelError::MalformedUrl(
+                                            child.url.to_string(),
+                                            parent.moniker().to_string(),
+                                        )
+                                    })?
+                                    .resource()
+                                    .clone();
+                            let resolved_url = Self::replace_url_fragment(
+                                &parent_pkg_ctx.ancestor_absolute_url,
+                                &format!("#{}", resource.percent_encode()),
+                                parent,
+                            )?;
+                            match self
+                                .subpackages
+                                .subpackage_decls
+                                .get(&(parent_subpkg_hash, resource.as_ref().to_string()))
+                            {
+                                Some((decl, config)) => Ok(ResolvedChild {
+                                    url: resolved_url.clone(),
+                                    decl,
+                                    config,
+                                    pkg_ctx: PackageContext {
+                                        origin: PackageOrigin::Subpackage(parent_subpkg_hash),
+                                        ancestor_absolute_url: resolved_url,
+                                    },
+                                }),
+                                None => Err(anyhow!(
+                                    BuildAnalyzerModelError::SubpackageComponentDeclNotFound(
+                                        resource.as_ref().to_string(),
+                                        parent_pkg_ctx.ancestor_absolute_url.to_string(),
+                                        parent_subpkg_hash.to_string(),
+                                        parent.moniker().to_string(),
+                                    )
+                                )),
+                            }
+                        }
+                        PackageOrigin::TopLevel(parent_pkg_hash) => {
+                            let resolved_url = Self::replace_url_fragment(
+                                &parent_pkg_ctx.ancestor_absolute_url,
+                                child_url_str,
+                                parent,
+                            )?;
+                            match Self::get_decl_with_url_by_url(decls_by_url, &resolved_url)
+                                .context("Failed to parse absolute child URL")?
+                            {
+                                Some((matched_url, (decl, config))) => {
+                                    let pkg_hash = self
+                                        .extract_top_level_pkg_hash(matched_url)
+                                        .or(parent_pkg_hash);
+                                    Ok(ResolvedChild {
+                                        url: resolved_url.clone(),
+                                        decl,
+                                        config,
+                                        pkg_ctx: PackageContext {
+                                            origin: PackageOrigin::TopLevel(pkg_hash),
+                                            ancestor_absolute_url: resolved_url,
+                                        },
+                                    })
+                                }
+                                None => {
+                                    Err(anyhow!(BuildAnalyzerModelError::ComponentDeclNotFound(
+                                        resolved_url.to_string(),
+                                        parent.moniker().to_string(),
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // RFC-0154 relative subpackage URL (`<subpackage>#<resource>`).
+                    // Never fall back to `url::Url::join` or global `decls_by_url`.
+                    let rel_url = RelativeComponentUrl::parse(child_url_str).map_err(|_| {
+                        BuildAnalyzerModelError::MalformedUrl(
+                            child.url.to_string(),
+                            parent.moniker().to_string(),
+                        )
+                    })?;
+                    let parent_hash = match parent_pkg_ctx.origin {
+                        PackageOrigin::TopLevel(Some(h)) | PackageOrigin::Subpackage(h) => h,
+                        PackageOrigin::TopLevel(None) => {
+                            return Err(anyhow!(BuildAnalyzerModelError::SubpackageNotFound(
+                                rel_url.package_url().to_string(),
+                                child.child_moniker.to_string(),
+                                parent.moniker().to_string(),
+                            )));
+                        }
+                    };
+                    let subpkg_hash = self
+                        .subpackages
+                        .subpackages_by_hash
+                        .get(&parent_hash)
+                        .and_then(|map| map.get(rel_url.package_url()))
+                        .copied()
+                        .ok_or_else(|| {
+                            BuildAnalyzerModelError::SubpackageNotFound(
+                                rel_url.package_url().to_string(),
+                                child.child_moniker.to_string(),
+                                parent.moniker().to_string(),
+                            )
+                        })?;
+                    let (decl, config) = self
+                        .subpackages
+                        .subpackage_decls
+                        .get(&(subpkg_hash, rel_url.resource().as_ref().to_string()))
+                        .ok_or_else(|| {
+                            BuildAnalyzerModelError::SubpackageComponentDeclNotFound(
+                                rel_url.resource().to_string(),
+                                rel_url.package_url().to_string(),
+                                subpkg_hash.to_string(),
+                                parent.moniker().to_string(),
+                            )
+                        })?;
+                    let display_url = Self::make_subpackage_display_url(
+                        &parent_pkg_ctx.ancestor_absolute_url,
+                        rel_url.package_url(),
+                        subpkg_hash,
+                        rel_url.resource(),
+                        parent,
+                    )?;
+                    Ok(ResolvedChild {
+                        url: display_url.clone(),
+                        decl,
+                        config,
+                        pkg_ctx: PackageContext {
+                            origin: PackageOrigin::Subpackage(subpkg_hash),
+                            ancestor_absolute_url: display_url,
+                        },
+                    })
+                }
+            }
+            Err(_) => Err(anyhow!(BuildAnalyzerModelError::MalformedUrl(
+                child.url.to_string(),
+                parent.moniker().to_string(),
+            ))),
+        }
+    }
+
+    #[cfg(test)]
     fn get_decl_by_url<'a>(
         decls_by_url: &'a HashMap<Url, (ComponentDecl, Option<ConfigFields>)>,
         url: &Url,
     ) -> Result<Option<&'a (ComponentDecl, Option<ConfigFields>)>> {
+        Ok(Self::get_decl_with_url_by_url(decls_by_url, url)?.map(|(_, decl)| decl))
+    }
+
+    fn get_decl_with_url_by_url<'a>(
+        decls_by_url: &'a HashMap<Url, (ComponentDecl, Option<ConfigFields>)>,
+        url: &Url,
+    ) -> Result<Option<(&'a Url, &'a (ComponentDecl, Option<ConfigFields>))>> {
         // Non-`fuchsia-pkg` URLs are not matched with nuance: they must precisely match an entry
         // in `decls_by_url`.
         if url.scheme().expect("all urls are absolute") != "fuchsia-pkg" {
-            return Ok(decls_by_url.get(url));
+            return Ok(decls_by_url.get_key_value(url));
         }
 
         let fuchsia_component_url = AbsoluteComponentUrl::parse(url.as_str())
@@ -423,7 +690,7 @@ impl ModelBuilderForAnalyzer {
             if decl_url_matches[0].1 == PkgUrlMatch::WeakMatch {
                 log::warn!("Weak component URL match: {} matches {}", url, decl_url_matches[0].0);
             }
-            return Ok(decls_by_url.get(decl_url_matches[0].0));
+            return Ok(decls_by_url.get_key_value(decl_url_matches[0].0));
         } else {
             let strong_decl_url_matches = decl_url_matches
                 .iter()
@@ -439,7 +706,7 @@ impl ModelBuilderForAnalyzer {
                     url,
                     decl_url_matches[0].0
                 );
-                return Ok(decls_by_url.get(decl_url_matches[0].0));
+                return Ok(decls_by_url.get_key_value(decl_url_matches[0].0));
             } else {
                 if strong_decl_url_matches.len() > 1 {
                     log::error!(
@@ -448,29 +715,7 @@ impl ModelBuilderForAnalyzer {
                         strong_decl_url_matches[0]
                     );
                 }
-                return Ok(decls_by_url.get(strong_decl_url_matches[0]));
-            }
-        }
-    }
-}
-
-fn find_first_absolute_ancestor_url(
-    component: &Arc<ComponentInstanceForAnalyzer>,
-) -> Result<Url, ComponentInstanceError> {
-    let mut parent = component.try_get_parent()?;
-    loop {
-        match parent {
-            ExtendedInstanceInterface::Component(parent_component) => {
-                if !parent_component.url().is_relative() {
-                    return Ok(parent_component.url().clone());
-                }
-                parent = parent_component.try_get_parent()?;
-            }
-            ExtendedInstanceInterface::AboveRoot(_) => {
-                return Err(ComponentInstanceError::NoAbsoluteUrl {
-                    url: component.url().to_string(),
-                    moniker: component.moniker().clone(),
-                });
+                return Ok(decls_by_url.get_key_value(strong_decl_url_matches[0]));
             }
         }
     }
@@ -1947,6 +2192,380 @@ mod tests {
                 policy: "eager_startup".to_owned(),
                 moniker: Moniker::try_from(["core", "unlisted"]).unwrap(),
             }
+        );
+    }
+
+    #[fuchsia::test]
+    fn build_model_with_unpinned_parent_and_subpackage() {
+        let root_url = Url::new("fuchsia-boot:///root#meta/root.cm").unwrap();
+        let parent_unpinned_url =
+            Url::new("fuchsia-pkg://fuchsia.com/parent#meta/parent.cm").unwrap();
+        let parent_hash = Hash::from([0x11; 32]);
+        let parent_pinned_url = Url::new(format!(
+            "fuchsia-pkg://fuchsia.com/parent/0?hash={parent_hash}#meta/parent.cm"
+        ))
+        .unwrap();
+        let helper_hash = Hash::from([0x22; 32]);
+
+        let root_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("parent").url(parent_unpinned_url.as_str()))
+            .build();
+        let parent_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("helper").url("helper#meta/helper.cm"))
+            .build();
+        let helper_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::protocol()
+                    .name("fuchsia.example.Helper")
+                    .path("/svc/fuchsia.example.Helper")
+                    .source(cm_rust::UseSource::Parent),
+            )
+            .build();
+
+        let decls_by_url = hashmap! {
+            root_url.clone() => (root_decl, None),
+            parent_pinned_url => (parent_decl, None),
+        };
+        let subpackages = SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                parent_hash => hashmap! {
+                    "helper".parse::<RelativePackageUrl>().unwrap() => helper_hash,
+                },
+            },
+            bootfs_package_hashes: HashMap::new(),
+            subpackage_decls: hashmap! {
+                (helper_hash, "meta/helper.cm".to_string()) => (helper_decl.clone(), None),
+            },
+        };
+
+        let build_result =
+            ModelBuilderForAnalyzer::new(root_url).with_subpackages(subpackages).build(
+                decls_by_url,
+                Arc::new(RuntimeConfig::default()),
+                Arc::new(component_id_index::Index::default()),
+            );
+        assert!(build_result.errors.is_empty(), "unexpected errors: {:?}", build_result.errors);
+        let model = build_result.model.expect("model built");
+        assert_eq!(model.len(), 3);
+
+        let parent_instance =
+            model.get_instance(&Moniker::parse_str("parent").unwrap()).expect("parent instance");
+        assert_eq!(parent_instance.url(), &parent_unpinned_url);
+        assert_eq!(parent_instance.package_origin(), PackageOrigin::TopLevel(Some(parent_hash)));
+
+        let helper_instance = model
+            .get_instance(&Moniker::parse_str("parent/helper").unwrap())
+            .expect("helper instance");
+        assert_eq!(helper_instance.package_origin(), PackageOrigin::Subpackage(helper_hash));
+        assert_eq!(
+            helper_instance.url().as_str(),
+            format!("fuchsia-pkg://fuchsia.com/helper?hash={helper_hash}#meta/helper.cm")
+        );
+        assert_eq!(helper_instance.decl_for_testing(), &helper_decl);
+    }
+
+    #[fuchsia::test]
+    fn build_model_subpackage_alias_collision_and_fail_closed() {
+        let root_url = Url::new("fuchsia-boot:///root#meta/root.cm").unwrap();
+        let pkg_a_hash = Hash::from([0x1a; 32]);
+        let pkg_b_hash = Hash::from([0x1b; 32]);
+        let pkg_c_hash = Hash::from([0x1c; 32]);
+        let top_helper_hash = Hash::from([0x99; 32]);
+        let sub_a_hash = Hash::from([0x2a; 32]);
+        let sub_b_hash = Hash::from([0x2b; 32]);
+
+        let root_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("a").url("fuchsia-pkg://fuchsia.com/pkg-a#meta/a.cm"))
+            .child(ChildBuilder::new().name("b").url("fuchsia-pkg://fuchsia.com/pkg-b#meta/b.cm"))
+            .child(ChildBuilder::new().name("c").url("fuchsia-pkg://fuchsia.com/pkg-c#meta/c.cm"))
+            .build();
+        let parent_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("child").url("helper#meta/helper.cm"))
+            .build();
+        let sub_a_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::protocol()
+                    .name("fuchsia.test.OnlyA")
+                    .path("/svc/fuchsia.test.OnlyA")
+                    .source(cm_rust::UseSource::Parent),
+            )
+            .build();
+        let sub_b_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::protocol()
+                    .name("fuchsia.test.OnlyB")
+                    .path("/svc/fuchsia.test.OnlyB")
+                    .source(cm_rust::UseSource::Parent),
+            )
+            .build();
+        let top_helper_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::protocol()
+                    .name("fuchsia.test.TopLevel")
+                    .path("/svc/fuchsia.test.TopLevel")
+                    .source(cm_rust::UseSource::Parent),
+            )
+            .build();
+
+        let decls_by_url = hashmap! {
+            root_url.clone() => (root_decl, None),
+            Url::new(format!("fuchsia-pkg://fuchsia.com/pkg-a/0?hash={pkg_a_hash}#meta/a.cm")).unwrap() => (parent_decl.clone(), None),
+            Url::new(format!("fuchsia-pkg://fuchsia.com/pkg-b/0?hash={pkg_b_hash}#meta/b.cm")).unwrap() => (parent_decl.clone(), None),
+            Url::new(format!("fuchsia-pkg://fuchsia.com/pkg-c/0?hash={pkg_c_hash}#meta/c.cm")).unwrap() => (parent_decl, None),
+            // Top-level package sharing the alias name `helper` must never shadow or rescue a missing subpackage.
+            Url::new(format!("fuchsia-pkg://fuchsia.com/helper/0?hash={top_helper_hash}#meta/helper.cm")).unwrap() => (top_helper_decl, None),
+        };
+        let subpackages = SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                pkg_a_hash => hashmap! {
+                    "helper".parse::<RelativePackageUrl>().unwrap() => sub_a_hash,
+                },
+                pkg_b_hash => hashmap! {
+                    "helper".parse::<RelativePackageUrl>().unwrap() => sub_b_hash,
+                },
+                // pkg_c intentionally does NOT declare `helper` as a subpackage.
+            },
+            bootfs_package_hashes: HashMap::new(),
+            subpackage_decls: hashmap! {
+                (sub_a_hash, "meta/helper.cm".to_string()) => (sub_a_decl.clone(), None),
+                (sub_b_hash, "meta/helper.cm".to_string()) => (sub_b_decl.clone(), None),
+            },
+        };
+
+        let build_result =
+            ModelBuilderForAnalyzer::new(root_url).with_subpackages(subpackages).build(
+                decls_by_url,
+                Arc::new(RuntimeConfig::default()),
+                Arc::new(component_id_index::Index::default()),
+            );
+
+        // Exactly one error: `c/child` failed closed with `SubpackageNotFound` rather than
+        // falling back to top-level `fuchsia-pkg://fuchsia.com/helper`.
+        assert_eq!(build_result.errors.len(), 1, "errors: {:?}", build_result.errors);
+        assert_matches!(
+            build_result.errors[0].downcast_ref::<BuildAnalyzerModelError>(),
+            Some(BuildAnalyzerModelError::SubpackageNotFound(subpkg, child, parent))
+                if subpkg == "helper" && child == "child" && parent == "c"
+        );
+
+        let model = build_result.model.expect("model built");
+        let a_child = model.get_instance(&Moniker::parse_str("a/child").unwrap()).unwrap();
+        let b_child = model.get_instance(&Moniker::parse_str("b/child").unwrap()).unwrap();
+        assert_eq!(a_child.package_origin(), PackageOrigin::Subpackage(sub_a_hash));
+        assert_eq!(a_child.decl_for_testing(), &sub_a_decl);
+        assert_eq!(b_child.package_origin(), PackageOrigin::Subpackage(sub_b_hash));
+        assert_eq!(b_child.decl_for_testing(), &sub_b_decl);
+        assert!(model.get_instance(&Moniker::parse_str("c/child").unwrap()).is_err());
+    }
+
+    #[fuchsia::test]
+    fn build_model_nested_subpackage_and_fragment_sibling() {
+        let root_url = Url::new("fuchsia-boot:///root#meta/root.cm").unwrap();
+        let parent_hash = Hash::from([0x31; 32]);
+        let outer_hash = Hash::from([0x32; 32]);
+        let inner_hash = Hash::from([0x33; 32]);
+
+        let root_decl = ComponentDeclBuilder::new()
+            .child(
+                ChildBuilder::new()
+                    .name("parent")
+                    .url("fuchsia-pkg://fuchsia.com/parent#meta/parent.cm"),
+            )
+            .build();
+        let parent_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("outer").url("outer#meta/outer.cm"))
+            .build();
+        let outer_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("sibling").url("#meta/sibling.cm"))
+            .child(ChildBuilder::new().name("inner").url("inner#meta/inner.cm"))
+            .child(ChildBuilder::new().name("missing").url("#meta/missing.cm"))
+            .build();
+        let sibling_decl = ComponentDeclBuilder::new().build();
+        let inner_decl = ComponentDeclBuilder::new().build();
+
+        let decls_by_url = hashmap! {
+            root_url.clone() => (root_decl, None),
+            Url::new(format!("fuchsia-pkg://fuchsia.com/parent/0?hash={parent_hash}#meta/parent.cm")).unwrap() => (parent_decl, None),
+        };
+        let subpackages = SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                parent_hash => hashmap! {
+                    "outer".parse::<RelativePackageUrl>().unwrap() => outer_hash,
+                },
+                outer_hash => hashmap! {
+                    "inner".parse::<RelativePackageUrl>().unwrap() => inner_hash,
+                },
+            },
+            bootfs_package_hashes: HashMap::new(),
+            subpackage_decls: hashmap! {
+                (outer_hash, "meta/outer.cm".to_string()) => (outer_decl, None),
+                (outer_hash, "meta/sibling.cm".to_string()) => (sibling_decl, None),
+                (inner_hash, "meta/inner.cm".to_string()) => (inner_decl, None),
+            },
+        };
+
+        let build_result =
+            ModelBuilderForAnalyzer::new(root_url).with_subpackages(subpackages).build(
+                decls_by_url,
+                Arc::new(RuntimeConfig::default()),
+                Arc::new(component_id_index::Index::default()),
+            );
+        assert_eq!(build_result.errors.len(), 1, "errors: {:?}", build_result.errors);
+        assert_matches!(
+            build_result.errors[0].downcast_ref::<BuildAnalyzerModelError>(),
+            Some(BuildAnalyzerModelError::SubpackageComponentDeclNotFound(resource, _, hash, parent))
+                if resource == "meta/missing.cm"
+                    && hash == &outer_hash.to_string()
+                    && parent == "parent/outer"
+        );
+
+        let model = build_result.model.expect("model built");
+        let sibling =
+            model.get_instance(&Moniker::parse_str("parent/outer/sibling").unwrap()).unwrap();
+        assert_eq!(sibling.package_origin(), PackageOrigin::Subpackage(outer_hash));
+        assert_eq!(
+            sibling.url().as_str(),
+            format!("fuchsia-pkg://fuchsia.com/outer?hash={outer_hash}#meta/sibling.cm")
+        );
+
+        let inner = model.get_instance(&Moniker::parse_str("parent/outer/inner").unwrap()).unwrap();
+        assert_eq!(inner.package_origin(), PackageOrigin::Subpackage(inner_hash));
+        assert_eq!(
+            inner.url().as_str(),
+            format!("fuchsia-pkg://fuchsia.com/inner?hash={inner_hash}#meta/inner.cm")
+        );
+    }
+
+    #[fuchsia::test]
+    async fn build_model_bootfs_subpackage_preserves_scheme_and_resolver() {
+        let root_url = Url::new("fuchsia-boot:///boot-pkg#meta/root.cm").unwrap();
+        let boot_pkg_hash = Hash::from([0x41; 32]);
+        let sub_hash = Hash::from([0x42; 32]);
+
+        let root_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("sub").url("sub#meta/sub.cm"))
+            .build();
+        let sub_decl = ComponentDeclBuilder::new().build();
+
+        let decls_by_url = hashmap! {
+            root_url.clone() => (root_decl, None),
+        };
+        let subpackages = SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                boot_pkg_hash => hashmap! {
+                    "sub".parse::<RelativePackageUrl>().unwrap() => sub_hash,
+                },
+            },
+            bootfs_package_hashes: hashmap! {
+                "boot-pkg".to_string() => boot_pkg_hash,
+            },
+            subpackage_decls: hashmap! {
+                (sub_hash, "meta/sub.cm".to_string()) => (sub_decl, None),
+            },
+        };
+
+        let mut config = RuntimeConfig::default();
+        config.builtin_boot_resolver = component_internal::BuiltinBootResolver::Boot;
+        config.builtin_capabilities =
+            vec![cm_rust::CapabilityDecl::Resolver(cm_rust::ResolverDecl {
+                name: BOOT_SCHEME.parse().unwrap(),
+                source_path: None,
+            })];
+
+        let build_result = ModelBuilderForAnalyzer::new(root_url)
+            .with_subpackages(subpackages)
+            .build(decls_by_url, Arc::new(config), Arc::new(component_id_index::Index::default()));
+        assert!(build_result.errors.is_empty(), "unexpected errors: {:?}", build_result.errors);
+        let model = build_result.model.expect("model built");
+        let sub = model.get_instance(&Moniker::parse_str("sub").unwrap()).unwrap();
+        assert_eq!(sub.package_origin(), PackageOrigin::Subpackage(sub_hash));
+        assert_eq!(sub.url().as_str(), format!("fuchsia-boot:///sub?hash={sub_hash}#meta/sub.cm"));
+
+        let resolver_result = model.check_resolver(&sub).await;
+        assert_eq!(resolver_result.error, None);
+    }
+
+    #[fuchsia::test]
+    fn build_model_subpackage_fragment_percent_decoding_and_validation() {
+        let root_url = Url::new("fuchsia-boot:///root#meta/root.cm").unwrap();
+        let parent_hash = Hash::from([0x51; 32]);
+        let outer_hash = Hash::from([0x52; 32]);
+
+        let root_decl = ComponentDeclBuilder::new()
+            .child(
+                ChildBuilder::new()
+                    .name("parent")
+                    .url("fuchsia-pkg://fuchsia.com/parent#meta/parent.cm"),
+            )
+            .build();
+        let parent_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("outer").url("outer#meta/outer.cm"))
+            .build();
+        let outer_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("encoded").url("#meta/sib%20ling.cm"))
+            .child(ChildBuilder::new().name("bare_hash").url("#"))
+            .child(ChildBuilder::new().name("dotdot").url("#meta/../escape.cm"))
+            .child(ChildBuilder::new().name("bad_subpkg").url("bad subpkg#meta/c.cm"))
+            .build();
+        let sibling_decl = ComponentDeclBuilder::new().build();
+
+        let decls_by_url = hashmap! {
+            root_url.clone() => (root_decl, None),
+            Url::new(format!("fuchsia-pkg://fuchsia.com/parent/0?hash={parent_hash}#meta/parent.cm")).unwrap() => (parent_decl, None),
+        };
+        let subpackages = SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                parent_hash => hashmap! {
+                    "outer".parse::<RelativePackageUrl>().unwrap() => outer_hash,
+                },
+            },
+            bootfs_package_hashes: HashMap::new(),
+            subpackage_decls: hashmap! {
+                (outer_hash, "meta/outer.cm".to_string()) => (outer_decl, None),
+                (outer_hash, "meta/sib ling.cm".to_string()) => (sibling_decl, None),
+            },
+        };
+
+        let build_result =
+            ModelBuilderForAnalyzer::new(root_url).with_subpackages(subpackages).build(
+                decls_by_url,
+                Arc::new(RuntimeConfig::default()),
+                Arc::new(component_id_index::Index::default()),
+            );
+
+        // Percent-encoded `#meta/sib%20ling.cm` decodes to `"meta/sib ling.cm"`.
+        let model = build_result.model.expect("model built");
+        let encoded =
+            model.get_instance(&Moniker::parse_str("parent/outer/encoded").unwrap()).unwrap();
+        assert_eq!(encoded.package_origin(), PackageOrigin::Subpackage(outer_hash));
+        assert_eq!(
+            encoded.url().as_str(),
+            format!("fuchsia-pkg://fuchsia.com/outer?hash={outer_hash}#meta/sib%20ling.cm")
+        );
+
+        // Bare `#`, `#meta/../escape.cm`, and `bad subpkg#meta/c.cm` all produce MalformedUrl.
+        assert_eq!(build_result.errors.len(), 3, "errors: {:?}", build_result.errors);
+        let malformed_urls: Vec<String> = build_result
+            .errors
+            .iter()
+            .map(|err| match err.downcast_ref::<BuildAnalyzerModelError>() {
+                Some(BuildAnalyzerModelError::MalformedUrl(url, parent)) => {
+                    assert_eq!(parent, "parent/outer");
+                    url.clone()
+                }
+                other => panic!("expected MalformedUrl, got {:?}", other),
+            })
+            .collect();
+        assert!(malformed_urls.contains(&"#".to_string()), "got: {:?}", malformed_urls);
+        assert!(
+            malformed_urls.contains(&"#meta/../escape.cm".to_string()),
+            "got: {:?}",
+            malformed_urls
+        );
+        assert!(
+            malformed_urls.contains(&"bad subpkg#meta/c.cm".to_string()),
+            "got: {:?}",
+            malformed_urls
         );
     }
 }

@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Error, Result, anyhow};
 use capability_source::CapabilitySource;
-use cm_fidl_analyzer::component_instance::ComponentInstanceForAnalyzer;
+use cm_fidl_analyzer::component_instance::{ComponentInstanceForAnalyzer, PackageOrigin};
 use cm_fidl_analyzer::component_model::{AnalyzerModelError, ComponentModelForAnalyzer};
 use cm_fidl_analyzer::route::VerifyRouteResult;
 use cm_fidl_analyzer::{PkgUrlMatch, match_absolute_component_urls};
@@ -13,7 +13,7 @@ use cm_types::{HandleType, Name, Path, Url};
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use futures::FutureExt;
 use moniker::Moniker;
-use routing::component_instance::ComponentInstanceInterface;
+use routing::component_instance::{ComponentInstanceInterface, ExtendedInstanceInterface};
 use scrutiny_collection::core::{Component, ComponentSource, Components};
 use scrutiny_collection::model::DataModel;
 use scrutiny_collection::v2_component_model::V2ComponentModel;
@@ -467,16 +467,37 @@ fn check_pkg_source(
         .get_instance(moniker)
         .map_err(|_e| RouteSourceError::MonikerNotFoundInTree(moniker.clone()))?;
 
-    let parsed_instance_pkg_url = AbsoluteComponentUrl::parse(instance.url().as_str()).ok();
+    // Subpackage components inherit trust provenance from the nearest
+    // top-level resolving superpackage along their actual resolution chain,
+    // rather than from a single global source on the shared subpackage hash.
+    let mut pkg_instance = instance;
+    while matches!(pkg_instance.package_origin(), PackageOrigin::Subpackage(_)) {
+        match pkg_instance.try_get_parent() {
+            Ok(ExtendedInstanceInterface::Component(parent)) => {
+                pkg_instance = parent;
+            }
+            Ok(ExtendedInstanceInterface::AboveRoot(_)) | Err(_) => {
+                return Err(RouteSourceError::ComponentInstanceLookupByUrlFailed(
+                    pkg_instance.url().to_string(),
+                ));
+            }
+        }
+    }
+
+    let parsed_instance_pkg_url = AbsoluteComponentUrl::parse(pkg_instance.url().as_str()).ok();
     let matches: Vec<&Component> = components
         .iter()
         .filter(|component| {
-            match_component_url(instance.url(), parsed_instance_pkg_url.as_ref(), &component.url)
+            match_component_url(
+                pkg_instance.url(),
+                parsed_instance_pkg_url.as_ref(),
+                &component.url,
+            )
         })
         .collect();
     if matches.len() == 0 {
         return Err(RouteSourceError::ComponentInstanceLookupByUrlFailed(
-            instance.url().to_string(),
+            pkg_instance.url().to_string(),
         ));
     }
     if matches.len() > 1 {
@@ -2556,6 +2577,284 @@ mod tests {
         assert!(
             err.to_string().starts_with(DUPLICATE_TARGET_INSTANCE),
             "unexpected error: {err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_subpackage_provenance_follows_resolution_chain() -> Result<()> {
+        let trusted_hash = Hash::from([0x11; HASH_SIZE]);
+        let bootfs_hash = Hash::from([0x12; HASH_SIZE]);
+        let untrusted_hash = Hash::from([0x13; HASH_SIZE]);
+        let untrusted_other_hash = Hash::from([0x14; HASH_SIZE]);
+        let sub_hash = Hash::from([0x22; HASH_SIZE]);
+        let nested_hash = Hash::from([0x33; HASH_SIZE]);
+
+        let trusted_unpinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/trusted#meta/trusted.cm")).unwrap();
+        let trusted_pinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/trusted/0?hash={trusted_hash}#meta/trusted.cm"))
+                .unwrap();
+        let bootfs_url = Url::new("fuchsia-boot:///boot-pkg#meta/boot.cm").unwrap();
+        let untrusted_unpinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/untrusted#meta/untrusted.cm")).unwrap();
+        let untrusted_pinned_url = Url::new(format!(
+            "{TEST_URL_PREFIX}/untrusted/0?hash={untrusted_hash}#meta/untrusted.cm"
+        ))
+        .unwrap();
+        let untrusted_other_unpinned_url =
+            Url::new(format!("{TEST_URL_PREFIX}/untrusted-other#meta/untrusted_other.cm")).unwrap();
+        let untrusted_other_pinned_url = Url::new(format!(
+            "{TEST_URL_PREFIX}/untrusted-other/0?hash={untrusted_other_hash}#meta/untrusted_other.cm"
+        ))
+        .unwrap();
+
+        let root_decl = ComponentDeclBuilder::new()
+            .program(ProgramDecl {
+                runner: Some("some_runner".parse().unwrap()),
+                ..ProgramDecl::default()
+            })
+            .capability(
+                CapabilityBuilder::directory()
+                    .name("root_dir")
+                    .path("/data/to/user")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("root_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Self_)
+                    .target_static_child("trusted")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("root_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Self_)
+                    .target_static_child("bootfs")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("root_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Self_)
+                    .target_static_child("untrusted")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("trusted").url(trusted_unpinned_url.as_str()))
+            .child(ChildBuilder::new().name("bootfs").url(bootfs_url.as_str()))
+            .child(ChildBuilder::new().name("untrusted").url(untrusted_unpinned_url.as_str()))
+            .build();
+
+        let trusted_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("sub")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("host")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("sub").url("subpkg#meta/sub.cm"))
+            .child(ChildBuilder::new().name("host").url("subpkg#meta/host.cm"))
+            .build();
+        let single_sub_parent_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("sub")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("sub").url("subpkg#meta/sub.cm"))
+            .build();
+        let untrusted_other_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("nested")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("nested").url("nested#meta/nested.cm"))
+            .build();
+
+        let sub_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::directory()
+                    .name("routed_dir")
+                    .path("/data/routed")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("nested")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(ChildBuilder::new().name("nested").url("nested#meta/nested.cm"))
+            .build();
+        let host_decl = ComponentDeclBuilder::new()
+            .offer(
+                OfferBuilder::directory()
+                    .name("routed_dir")
+                    .target_name("routed_dir")
+                    .source(OfferSource::Parent)
+                    .target_static_child("untrusted_abs")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .child(
+                ChildBuilder::new()
+                    .name("untrusted_abs")
+                    .url(untrusted_other_unpinned_url.as_str()),
+            )
+            .build();
+        let nested_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::directory()
+                    .name("routed_dir")
+                    .path("/data/routed")
+                    .rights(fio::Operations::CONNECT),
+            )
+            .build();
+
+        let decls = hashmap! {
+            DEFAULT_ROOT_URL.clone() => (root_decl, None),
+            trusted_pinned_url.clone() => (trusted_decl, None),
+            bootfs_url.clone() => (single_sub_parent_decl.clone(), None),
+            untrusted_pinned_url.clone() => (single_sub_parent_decl, None),
+            untrusted_other_pinned_url.clone() => (untrusted_other_decl, None),
+        };
+        let subpkg_catalog = cm_fidl_analyzer::component_model::SubpackageCatalog {
+            subpackages_by_hash: hashmap! {
+                trusted_hash => hashmap! {
+                    "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+                },
+                bootfs_hash => hashmap! {
+                    "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+                },
+                untrusted_hash => hashmap! {
+                    "subpkg".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => sub_hash,
+                },
+                untrusted_other_hash => hashmap! {
+                    "nested".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => nested_hash,
+                },
+                sub_hash => hashmap! {
+                    "nested".parse::<fuchsia_url::RelativePackageUrl>().unwrap() => nested_hash,
+                },
+            },
+            bootfs_package_hashes: hashmap! {
+                "boot-pkg".to_string() => bootfs_hash,
+            },
+            subpackage_decls: hashmap! {
+                (sub_hash, "meta/sub.cm".to_string()) => (sub_decl, None),
+                (sub_hash, "meta/host.cm".to_string()) => (host_decl, None),
+                (nested_hash, "meta/nested.cm".to_string()) => (nested_decl, None),
+            },
+        };
+        let build_result = ModelBuilderForAnalyzer::new(DEFAULT_ROOT_URL.clone())
+            .with_subpackages(subpkg_catalog)
+            .build(
+                decls,
+                Arc::new(RuntimeConfig::default()),
+                Arc::new(component_id_index::Index::default()),
+            );
+        assert!(build_result.errors.is_empty(), "errors: {:?}", build_result.errors);
+        let component_model = build_result.model.unwrap();
+
+        let components = vec![
+            create_component(&DEFAULT_ROOT_URL, ComponentSource::ZbiBootfs),
+            create_component(&trusted_pinned_url, ComponentSource::StaticPackage(trusted_hash)),
+            create_component(&bootfs_url, ComponentSource::ZbiBootfs),
+            create_component(&untrusted_pinned_url, ComponentSource::Package(untrusted_hash)),
+            create_component(
+                &untrusted_other_pinned_url,
+                ComponentSource::Package(untrusted_other_hash),
+            ),
+        ];
+
+        let make_spec = |moniker: &str| {
+            RouteSourcesEntry::Component(RouteSourcesSpec {
+                target_node_path: Moniker::parse_str(moniker).unwrap(),
+                routes_to_skip: vec![],
+                routes_to_verify: vec![RouteMatch {
+                    target: UseSpec {
+                        type_name: CapabilityTypeName::Directory,
+                        path: Some(Path::from_str("/data/routed").unwrap()),
+                        name: None,
+                        source_name: None,
+                        numbered_handle: None,
+                    },
+                    source: SourceSpec {
+                        moniker: Moniker::root(),
+                        capability: SourceDeclSpec { name: "root_dir".parse().unwrap() },
+                    },
+                }],
+            })
+        };
+
+        let config = RouteSourcesConfig {
+            component_routes: vec![
+                make_spec("trusted/sub"),
+                make_spec("trusted/sub/nested"),
+                make_spec("bootfs/sub"),
+                make_spec("bootfs/sub/nested"),
+                make_spec("untrusted/sub"),
+                make_spec("untrusted/sub/nested"),
+                make_spec("trusted/host/untrusted_abs/nested"),
+            ],
+        };
+
+        let res = ok_unwrap!(RouteSourcesController::run(&component_model, &components, &config));
+
+        // Subpackages resolved under StaticPackage and ZbiBootfs superpackages pass.
+        assert!(res["trusted/sub"][0].result.is_ok());
+        assert!(res["trusted/sub/nested"][0].result.is_ok());
+        assert!(res["bootfs/sub"][0].result.is_ok());
+        assert!(res["bootfs/sub/nested"][0].result.is_ok());
+
+        // The exact same subpackage hashes resolved under an untrusted Package
+        // superpackage fail closed - sharing a hash with StaticPackage/ZbiBootfs
+        // must not launder trust provenance.
+        assert_eq!(
+            res["untrusted/sub"][0].result,
+            Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                Moniker::parse_str("untrusted/sub").unwrap(),
+                ComponentSource::Package(untrusted_hash),
+            ))
+        );
+        assert_eq!(
+            res["untrusted/sub/nested"][0].result,
+            Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                Moniker::parse_str("untrusted/sub/nested").unwrap(),
+                ComponentSource::Package(untrusted_hash),
+            ))
+        );
+
+        // Walking parents must stop at the nearest TopLevel resolving superpackage
+        // (`untrusted_abs`), not inherit trust from an enclosing StaticPackage.
+        assert_eq!(
+            res["trusted/host/untrusted_abs/nested"][0].result,
+            Err(RouteSourceError::UsingCapabilityFromUntrustedSource(
+                Moniker::parse_str("trusted/host/untrusted_abs/nested").unwrap(),
+                ComponentSource::Package(untrusted_other_hash),
+            ))
         );
 
         Ok(())
