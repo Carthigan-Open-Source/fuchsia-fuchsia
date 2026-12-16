@@ -39,6 +39,21 @@ const uint64_t kOrdinal_ClosedTarget_OnEventNoPayload = 5685716274827179686lu;
 const uint64_t kOrdinal_ClosedTarget_OnEventStructPayload = 5253669518495638118lu;
 const uint64_t kOrdinal_ClosedTarget_OnEventTablePayload = 8251567748156745542lu;
 const uint64_t kOrdinal_ClosedTarget_OnEventUnionPayload = 7621842152112557728lu;
+const uint64_t kOrdinal_ClosedTarget_ReceivePlainHandle = 3564022222829953061lu;
+const uint64_t kOrdinal_ClosedTarget_ReceiveSignalableEvent = 4259284122103632364lu;
+const uint64_t kOrdinal_ClosedTarget_SendTransferableSignalableEvent = 1749472811812335018lu;
+const uint64_t kOrdinal_ClosedTarget_OnEventSignalableEvent = 6841320530388712585lu;
+const uint64_t kOrdinal_ClosedTarget_SendByteVector = 3671723939602967828lu;
+const uint64_t kOrdinal_ClosedTarget_SendHandleVector = 1002350775131483323lu;
+const uint64_t kOrdinal_ClosedTarget_ReceiveByteVector = 7216358155934154361lu;
+const uint64_t kOrdinal_ClosedTarget_ReceiveHandleVector = 6984916917859509772lu;
+const uint64_t kOrdinal_ClosedTarget_SendByteAndHandleVectors = 3477960785497013949lu;
+const uint64_t kOrdinal_ClosedTarget_ReceiveByteAndHandleVectors = 8721932302783271197lu;
+const uint64_t kOrdinal_ClosedTarget_OpenChild = 8184998777246252159lu;
+const uint64_t kOrdinal_ChildTarget_Echo = 7464368422984764809lu;
+const uint64_t kOrdinal_AjarTarget_StrictTwoWay = 7152027404298261936lu;
+const uint64_t kOrdinal_AjarTarget_StrictEvent = 5948782815676535383lu;
+const uint64_t kOrdinal_AjarTarget_FlexibleEvent = 9160733696188897607lu;
 const uint64_t kOrdinal_OpenTarget_StrictOneWay = 7904024199254697828lu;
 const uint64_t kOrdinal_OpenTarget_FlexibleOneWay = 1119507890521778684lu;
 const uint64_t kOrdinal_OpenTarget_StrictTwoWay = 995098632483095874lu;
@@ -51,6 +66,9 @@ const uint64_t kOrdinal_OpenTarget_FlexibleTwoWayErr = 7932048879253591162lu;
 const uint64_t kOrdinal_OpenTarget_FlexibleTwoWayFieldsErr = 1029425766479692362lu;
 const uint64_t kOrdinal_OpenTarget_StrictEvent = 3110049402570307488lu;
 const uint64_t kOrdinal_OpenTarget_FlexibleEvent = 5824395118547404952lu;
+
+// Epitaph ordinal
+const uint64_t kOrdinalEpitaph = 0xfffffffffffffffflu;
 
 // A fake ordinal that's unknown to the server
 const uint64_t kOrdinalFakeUnknownMethod = 0x10ff10ff10ff10fflu;

@@ -155,6 +155,28 @@ OPEN_SERVER_TEST(64, StrictTwoWayErrorSyntaxNonEmptyResponse) {
   ASSERT_OK(client_end().read_and_check(bytes));
 }
 
+// The server should reply to a strict fallible two-way method (error).
+OPEN_SERVER_TEST(172, StrictTwoWayErrorSyntaxErrorResponse) {
+  Bytes bytes = {
+      Header{.txid = kTwoWayTxid, .ordinal = kOrdinal_OpenTarget_StrictTwoWayErr},
+      union_ordinal(kResultUnionDomainError),
+      inline_envelope(int32(60602293)),
+  };
+  ASSERT_OK(client_end().write(bytes));
+  ASSERT_OK(client_end().read_and_check(bytes));
+}
+
+// The server should reply to a strict fallible two-way method (nonempty, error).
+OPEN_SERVER_TEST(173, StrictTwoWayErrorSyntaxNonEmptyErrorResponse) {
+  Bytes bytes = {
+      Header{.txid = kTwoWayTxid, .ordinal = kOrdinal_OpenTarget_StrictTwoWayFieldsErr},
+      union_ordinal(kResultUnionDomainError),
+      inline_envelope(int32(60602293)),
+  };
+  ASSERT_OK(client_end().write(bytes));
+  ASSERT_OK(client_end().read_and_check(bytes));
+}
+
 // The server should reply to a flexible two-way method.
 OPEN_SERVER_TEST(42, FlexibleTwoWayResponse) {
   Header header = {
@@ -444,6 +466,154 @@ CLOSED_SERVER_TEST(62, UnknownFlexibleTwoWayClosedProtocol) {
   };
   ASSERT_OK(client_end().write(request));
   ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kUnexpectedMessage);
+}
+
+// The ajar server should send a strict event.
+AJAR_SERVER_TEST(167, AjarTargetSendStrictEvent) {
+  Bytes expected_event = Header{.txid = 0, .ordinal = kOrdinal_AjarTarget_StrictEvent};
+  ASSERT_RESULT_OK(runner()->SendAjarTargetStrictEvent());
+  ASSERT_OK(client_end().read_and_check(expected_event));
+}
+
+// The ajar server should send a flexible event.
+AJAR_SERVER_TEST(168, AjarTargetSendFlexibleEvent) {
+  Bytes expected_event = Header{
+      .txid = 0,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_AjarTarget_FlexibleEvent,
+  };
+  ASSERT_RESULT_OK(runner()->SendAjarTargetFlexibleEvent());
+  ASSERT_OK(client_end().read_and_check(expected_event));
+}
+
+// The ajar server should receive a known strict one-way method.
+AJAR_SERVER_TEST(169, AjarTargetReceiveStrictOneWay) {
+  Bytes request = Header{.txid = 0, .ordinal = kOrdinal_AjarTarget_StrictOneWay};
+  ASSERT_OK(client_end().write(request));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedAjarTargetStrictOneWay);
+}
+
+// The ajar server should reply to a known strict two-way method.
+AJAR_SERVER_TEST(170, AjarTargetStrictTwoWayResponse) {
+  Bytes bytes = Header{.txid = kTwoWayTxid, .ordinal = kOrdinal_AjarTarget_StrictTwoWay};
+  ASSERT_OK(client_end().write(bytes));
+  ASSERT_OK(client_end().read_and_check(bytes));
+}
+
+// The ajar server should close handles in an unknown flexible one-way method request.
+AJAR_SERVER_TEST(171, UnknownFlexibleOneWayHandleAjarProtocol) {
+  zx::eventpair event1, event2;
+  ASSERT_OK(zx::eventpair::create(0, &event1, &event2));
+
+  Message request = {
+      Bytes{
+          Header{
+              .txid = 0,
+              .dynamic_flags = kDynamicFlagsFlexible,
+              .ordinal = kOrdinalFakeUnknownMethod,
+          },
+          {handle_present(), padding(4)},
+      },
+      Handles{
+          {.handle = event1.release(), .type = ZX_OBJ_TYPE_EVENTPAIR},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedUnknownMethod);
+  auto info = std::get<fidl_serversuite::UnknownMethodInfo>(runner_event_payload());
+  ASSERT_EQ(info.ordinal(), kOrdinalFakeUnknownMethod);
+  ASSERT_EQ(info.unknown_method_type(), fidl_serversuite::UnknownMethodType::kOneWay);
+  ASSERT_OK(event2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+}
+
+// A closed server should still dispatch a known method even if the request has
+// the flexible dynamic flag set, and reply with strict dynamic flags.
+CLOSED_SERVER_TEST(174, ClosedTargetKnownMethodWithFlexibleFlag) {
+  Bytes request = Header{
+      .txid = kTwoWayTxid,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinal_ClosedTarget_TwoWayNoPayload,
+  };
+  Bytes expected_response = Header{
+      .txid = kTwoWayTxid,
+      .ordinal = kOrdinal_ClosedTarget_TwoWayNoPayload,
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_OK(client_end().read_and_check(expected_response));
+}
+
+// The open server should close handles when tearing down on an unknown strict
+// one-way method.
+OPEN_SERVER_TEST(175, UnknownStrictOneWayHandleOpenProtocol) {
+  zx::eventpair event1, event2;
+  ASSERT_OK(zx::eventpair::create(0, &event1, &event2));
+
+  Message request = {
+      Bytes{
+          Header{.txid = 0, .ordinal = kOrdinalFakeUnknownMethod},
+          {handle_present(), padding(4)},
+      },
+      Handles{
+          {.handle = event1.release(), .type = ZX_OBJ_TYPE_EVENTPAIR},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kUnexpectedMessage);
+  ASSERT_OK(event2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
+}
+
+// The open server should close handles when tearing down on an unknown strict
+// two-way method.
+OPEN_SERVER_TEST(176, UnknownStrictTwoWayHandleOpenProtocol) {
+  zx::eventpair event1, event2;
+  ASSERT_OK(zx::eventpair::create(0, &event1, &event2));
+
+  Message request = {
+      Bytes{
+          Header{.txid = kTwoWayTxid, .ordinal = kOrdinalFakeUnknownMethod},
+          {handle_present(), padding(4)},
+      },
+      Handles{
+          {.handle = event1.release(), .type = ZX_OBJ_TYPE_EVENTPAIR},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kUnexpectedMessage);
+  ASSERT_OK(event2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
+}
+
+// RFC-0138 requires the server to close all handles from an unknown flexible
+// two-way request BEFORE sending the UNKNOWN_METHOD reply.
+OPEN_SERVER_TEST(177, UnknownFlexibleTwoWayClosesHandlesBeforeReply) {
+  zx::eventpair event1, event2;
+  ASSERT_OK(zx::eventpair::create(0, &event1, &event2));
+
+  Header header = {
+      .txid = kTwoWayTxid,
+      .dynamic_flags = kDynamicFlagsFlexible,
+      .ordinal = kOrdinalFakeUnknownMethod,
+  };
+  Message request = {
+      Bytes{header, handle_present(), padding(4)},
+      Handles{{.handle = event1.release(), .type = ZX_OBJ_TYPE_EVENTPAIR}},
+  };
+  ExpectedMessage expected_response = {
+      Bytes{
+          header,
+          union_ordinal(kResultUnionFrameworkError),
+          inline_envelope(framework_err_unknown_method()),
+      },
+      ExpectedHandles{},
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_OK(client_end().read_and_check(expected_response));
+  // Verify the handle is ALREADY closed by the time the UNKNOWN_METHOD reply is read,
+  // before waiting for OnReceivedUnknownMethod.
+  ASSERT_OK(event2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedUnknownMethod);
+  auto info = std::get<fidl_serversuite::UnknownMethodInfo>(runner_event_payload());
+  ASSERT_EQ(info.ordinal(), kOrdinalFakeUnknownMethod);
+  ASSERT_EQ(info.unknown_method_type(), fidl_serversuite::UnknownMethodType::kTwoWay);
 }
 
 }  // namespace

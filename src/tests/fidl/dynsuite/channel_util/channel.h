@@ -6,6 +6,7 @@
 #define SRC_TESTS_FIDL_DYNSUITE_CHANNEL_UTIL_CHANNEL_H_
 
 #include <lib/zx/channel.h>
+#include <lib/zx/handle.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <lib/zx/vmo.h>
@@ -14,6 +15,7 @@
 #include <zircon/types.h>
 
 #include <utility>
+#include <vector>
 
 #include "src/tests/fidl/dynsuite/channel_util/bytes.h"
 
@@ -60,6 +62,29 @@ struct ExpectedMessage {
       : bytes(std::move(bytes)), handles(std::move(handles)) {}
 };
 
+// A raw message read from a channel, owning its received handles.
+struct ReceivedMessage {
+  std::vector<uint8_t> bytes;
+  std::vector<zx_handle_info_t> handles;
+
+  ReceivedMessage() = default;
+  ~ReceivedMessage();
+
+  ReceivedMessage(ReceivedMessage&& other) noexcept;
+  ReceivedMessage& operator=(ReceivedMessage&& other) noexcept;
+
+  ReceivedMessage(const ReceivedMessage&) = delete;
+  ReceivedMessage& operator=(const ReceivedMessage&) = delete;
+
+  // Extracts handles[i].handle into an owned zx::handle and sets
+  // handles[i].handle to ZX_HANDLE_INVALID.
+  zx::handle take_handle(size_t i);
+
+  // Returns the txid from the FIDL message header. Asserts that bytes.size() >=
+  // sizeof(fidl_message_header_t).
+  zx_txid_t txid() const;
+};
+
 // Timeout to use when waiting for a signal on a channel.
 const zx::duration kWaitTimeout = zx::sec(10);
 
@@ -69,16 +94,24 @@ class Channel {
   explicit Channel(zx::channel channel) : channel_(std::move(channel)) {}
 
   zx_status_t write(const Message& message);
+  zx_status_t write_unaligned(const Message& message);
 
   zx_status_t wait_for_signal(zx_signals_t signal) {
-    ZX_ASSERT_MSG(__builtin_popcount(signal) == 1, "wait_for_signal expects exactly 1 signal");
-    return channel_.wait_one(signal, zx::deadline_after(kWaitTimeout), nullptr);
+    return wait_for_signal_with_timeout(signal, kWaitTimeout);
+  }
+
+  zx_status_t wait_for_signal_with_timeout(zx_signals_t signal, zx::duration timeout) {
+    ZX_ASSERT_MSG(__builtin_popcount(signal) == 1,
+                  "wait_for_signal_with_timeout expects exactly 1 signal");
+    return channel_.wait_one(signal, zx::deadline_after(timeout), nullptr);
   }
 
   bool is_signal_present(zx_signals_t signal) {
     ZX_ASSERT_MSG(__builtin_popcount(signal) == 1, "is_signal_present expects exactly 1 signal");
     return ZX_OK == channel_.wait_one(signal, zx::time::infinite_past(), nullptr);
   }
+
+  zx::result<ReceivedMessage> read_raw();
 
   zx_status_t read_and_check(const ExpectedMessage& expected) {
     return read_and_check_impl("read_and_check", expected, nullptr);
@@ -92,6 +125,8 @@ class Channel {
   void reset() { channel_.reset(); }
 
  private:
+  zx_status_t write_impl(const Message& message, bool check_alignment);
+  zx::result<ReceivedMessage> read_raw_impl(const char* log_prefix);
   zx_status_t read_and_check_impl(const char* log_prefix, const ExpectedMessage& expected,
                                   zx_txid_t* out_unknown_txid);
 

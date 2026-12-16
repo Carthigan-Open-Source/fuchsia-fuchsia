@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include <fidl/fidl.serversuite/cpp/common_types.h>
+#include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
 #include <lib/zx/port.h>
 
 #include "src/lib/testing/predicates/status.h"
@@ -178,6 +180,148 @@ CLOSED_SERVER_TEST(23, ServerSendsTooFewRights) {
       },
   };
   ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kWriteFailure);
+}
+
+// The server should tear down with DECODE_FAILURE and close all handles when
+// the client sends more handles than the schema expects.
+CLOSED_SERVER_TEST(140, ClientSendsTooManyHandles) {
+  zx::eventpair ep1a, ep1b, ep2a, ep2b;
+  ASSERT_OK(zx::eventpair::create(0, &ep1a, &ep1b));
+  ASSERT_OK(zx::eventpair::create(0, &ep2a, &ep2b));
+
+  Message request = {
+      Bytes{
+          Header{.txid = kTwoWayTxid, .ordinal = kOrdinal_ClosedTarget_GetHandleRights},
+          {handle_present(), padding(4)},
+      },
+      Handles{
+          {.handle = ep1a.release(), .type = ZX_OBJ_TYPE_EVENTPAIR},
+          {.handle = ep2a.release(), .type = ZX_OBJ_TYPE_EVENTPAIR},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kDecodeFailure);
+  ASSERT_OK(ep1b.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
+  ASSERT_OK(ep2b.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
+}
+
+// The server should tear down with WRITE_FAILURE when it tries to reply with a
+// handle that lacks ZX_RIGHT_TRANSFER.
+CLOSED_SERVER_TEST(141, ServerSendsHandleMissingTransferRight) {
+  Bytes request = Header{
+      .txid = kTwoWayTxid,
+      .ordinal = kOrdinal_ClosedTarget_CreateEventWithoutTransferRight,
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kWriteFailure);
+}
+
+// The server should tear down when a one-way request contains the wrong handle type.
+CLOSED_SERVER_TEST(142, OneWayClientSendsWrongHandleType) {
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  Message request = {
+      Bytes{
+          Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OneWaySignalableEvent},
+          {handle_present(), padding(4)},
+      },
+      Handles{
+          {.handle = port.release(), .type = ZX_OBJ_TYPE_PORT},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kDecodeFailure);
+}
+
+// When a one-way request handle has too many rights, the rights should be reduced.
+CLOSED_SERVER_TEST(143, OneWayClientSendsTooManyRights) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  zx_info_handle_basic_t info;
+  ASSERT_OK(event.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(info.rights, ZX_DEFAULT_EVENT_RIGHTS);
+
+  Message request = {
+      Bytes{
+          Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OneWaySignalableEvent},
+          {handle_present(), padding(4)},
+      },
+      Handles{{.handle = event.release(), .type = ZX_OBJ_TYPE_EVENT}},
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnReceivedClosedTargetOneWay);
+  auto payload = std::get<fidl_serversuite::OneWayPayload>(runner_event_payload());
+  ASSERT_EQ(payload.Which(), fidl_serversuite::OneWayPayload::Tag::kRights);
+  ASSERT_EQ(payload.rights().value(), ZX_RIGHT_SIGNAL);
+}
+
+// The server should tear down when a one-way request handle has too few rights.
+CLOSED_SERVER_TEST(144, OneWayClientSendsTooFewRights) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  zx::event reduced_rights_event;
+  ASSERT_OK(event.replace(ZX_RIGHT_TRANSFER, &reduced_rights_event));
+
+  Message request = {
+      Bytes{
+          Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OneWaySignalableEvent},
+          {handle_present(), padding(4)},
+      },
+      Handles{
+          {.handle = reduced_rights_event.release(), .type = ZX_OBJ_TYPE_EVENT},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kDecodeFailure);
+}
+
+// The server should tear down when it tries to send an event with the wrong handle type.
+CLOSED_SERVER_TEST(145, EventSendsWrongHandleType) {
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  ASSERT_RESULT_OK(
+      runner()->SendClosedTargetTransferableSignalableEvent({zx::handle(port.release())}));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kWriteFailure);
+}
+
+// When the server sends an event handle with too many rights, the rights should be reduced.
+CLOSED_SERVER_TEST(146, EventSendsTooManyRights) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  zx_info_handle_basic_t info;
+  ASSERT_OK(event.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(ZX_DEFAULT_EVENT_RIGHTS, info.rights);
+
+  ExpectedMessage expected_event = {
+      Bytes{
+          Header{.txid = 0, .ordinal = kOrdinal_ClosedTarget_OnEventTransferableSignalableEvent},
+          {handle_present(), padding(4)},
+      },
+      ExpectedHandles{{
+          .koid = info.koid,
+          .type = ZX_OBJ_TYPE_EVENT,
+          .rights = ZX_RIGHT_SIGNAL | ZX_RIGHT_TRANSFER,
+      }},
+  };
+  ASSERT_RESULT_OK(
+      runner()->SendClosedTargetTransferableSignalableEvent({zx::handle(event.release())}));
+  ASSERT_OK(client_end().read_and_check(expected_event));
+}
+
+// The server should tear down when it tries to send an event handle with too few rights.
+CLOSED_SERVER_TEST(147, EventSendsTooFewRights) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  zx::event reduced_rights_event;
+  ASSERT_OK(event.replace(ZX_RIGHT_TRANSFER, &reduced_rights_event));
+
+  ASSERT_RESULT_OK(runner()->SendClosedTargetTransferableSignalableEvent(
+      {zx::handle(reduced_rights_event.release())}));
   ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kWriteFailure);
 }
 

@@ -61,8 +61,11 @@ namespace server_suite {
   X(OnTeardown)                            \
   X(OnReceivedUnknownMethod)               \
   X(OnReceivedClosedTargetOneWayNoPayload) \
+  X(OnReceivedClosedTargetOneWay)          \
+  X(OnReceivedAjarTargetStrictOneWay)      \
   X(OnReceivedOpenTargetStrictOneWay)      \
-  X(OnReceivedOpenTargetFlexibleOneWay)
+  X(OnReceivedOpenTargetFlexibleOneWay)    \
+  X(OnReceivedDeferredTwoWay)
 
 // Enum of events on the Runner protocol.
 enum struct RunnerEvent : uint8_t {
@@ -72,8 +75,9 @@ enum struct RunnerEvent : uint8_t {
 };
 
 // Variant of payload types for RunnerEvent.
-using RunnerEventPayload = std::variant<std::monostate, fidl_serversuite::TeardownReason,
-                                        fidl_serversuite::UnknownMethodInfo>;
+using RunnerEventPayload =
+    std::variant<std::monostate, fidl_serversuite::TeardownReason,
+                 fidl_serversuite::UnknownMethodInfo, fidl_serversuite::OneWayPayload, uint32_t>;
 
 // Asserts that the harness receives the given RunnerEvent.
 #define ASSERT_RUNNER_EVENT(expected_event)     \
@@ -102,6 +106,17 @@ using RunnerEventPayload = std::variant<std::monostate, fidl_serversuite::Teardo
       return;                                      \
   }
 
+// Like ASSERT_SERVER_TEARDOWN, but accepts any reason in the expected_reasons
+// bitmask (used when client_end is already closed and either PEER_CLOSED or
+// VOLUNTARY_SHUTDOWN may win the race).
+#define ASSERT_SERVER_TEARDOWN_ANY(expected_reasons)   \
+  {                                                    \
+    SCOPED_TRACE("ASSERT_SERVER_TEARDOWN_ANY failed"); \
+    AssertServerTeardownAnyImpl(expected_reasons);     \
+    if (HasFatalFailure())                             \
+      return;                                          \
+  }
+
 // The test fixture used by the SERVER_TEST macros.
 class ServerTest : public testing::Test {
  public:
@@ -124,6 +139,7 @@ class ServerTest : public testing::Test {
   uint64_t runner_version() { return runner_version_.value(); }
   void AssertRunnerEventImpl(RunnerEvent expected_event);
   void AssertServerTeardownImpl(fidl_serversuite::TeardownReason expected_reason);
+  void AssertServerTeardownAnyImpl(fidl_serversuite::TeardownReason expected_reasons);
 
  private:
   fidl_serversuite::Test test_;

@@ -7,8 +7,12 @@
 
 #include <fidl/fidl.clientsuite/cpp/fidl.h>
 #include <lib/fidl/cpp/wire/status.h>
+#include <zircon/errors.h>
 
 namespace clienttest_util {
+
+// Returns true if |status| represents a successful operation (and not a ZX_OK epitaph).
+inline bool IsOk(const fidl::Status& status) { return status.ok() && !status.is_peer_closed(); }
 
 inline fidl_clientsuite::FidlErrorKind ClassifyError(const fidl::Status& status) {
   ZX_ASSERT(!status.ok());
@@ -19,9 +23,14 @@ inline fidl_clientsuite::FidlErrorKind ClassifyError(const fidl::Status& status)
   switch (reason) {
     case fidl::Reason::kUnbind:
     case fidl::Reason::kClose:
+    case fidl::Reason::kPendingTwoWayCallPreventsUnbind:
     case fidl::Reason::kDispatcherError:
-    case fidl::Reason::kTransportError:
     case fidl::Reason::kEncodeError:
+      return fidl_clientsuite::FidlErrorKind::kOtherError;
+    case fidl::Reason::kTransportError:
+      if (status.status() == ZX_ERR_BUFFER_TOO_SMALL) {
+        return fidl_clientsuite::FidlErrorKind::kDecodingError;
+      }
       return fidl_clientsuite::FidlErrorKind::kOtherError;
     case fidl::Reason::kUnexpectedMessage:
       if (status.lossy_description() == ::fidl::internal::kErrorInvalidHeader) {
@@ -39,6 +48,17 @@ inline fidl_clientsuite::FidlErrorKind ClassifyError(const fidl::Status& status)
       ZX_PANIC("clienttest_util::ClassifyError is missing a case for this error: %s",
                description.c_str());
   }
+}
+
+// Classifies a non-ok |fidl::Status| (or a ZX_OK epitaph, where |is_peer_closed()| is true
+// while |ok()| is also true) into any Natural or Wire ResultClassification / EventReport union
+// providing |WithFidlError| and |WithEpitaph|.
+template <typename Classification>
+inline Classification ClassifyErrorOrEpitaph(const fidl::Status& status) {
+  if (status.is_peer_closed() && status.status() != ZX_ERR_PEER_CLOSED) {
+    return Classification::WithEpitaph(status.status());
+  }
+  return Classification::WithFidlError(ClassifyError(status));
 }
 
 }  // namespace clienttest_util

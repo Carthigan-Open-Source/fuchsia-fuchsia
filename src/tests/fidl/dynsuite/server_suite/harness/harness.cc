@@ -109,11 +109,23 @@ class RunnerEventHandler : public fidl::SyncEventHandler<fidl_serversuite::Runne
   void OnReceivedClosedTargetOneWayNoPayload() override {
     event_ = RunnerEvent::kOnReceivedClosedTargetOneWayNoPayload;
   }
+  void OnReceivedClosedTargetOneWay(fidl_serversuite::OneWayPayload& payload) override {
+    event_ = RunnerEvent::kOnReceivedClosedTargetOneWay;
+    payload_ = payload;
+  }
+  void OnReceivedAjarTargetStrictOneWay() override {
+    event_ = RunnerEvent::kOnReceivedAjarTargetStrictOneWay;
+  }
   void OnReceivedOpenTargetStrictOneWay() override {
     event_ = RunnerEvent::kOnReceivedOpenTargetStrictOneWay;
   }
   void OnReceivedOpenTargetFlexibleOneWay() override {
     event_ = RunnerEvent::kOnReceivedOpenTargetFlexibleOneWay;
+  }
+  void OnReceivedDeferredTwoWay(
+      fidl_serversuite::RunnerOnReceivedDeferredTwoWayRequest& request) override {
+    event_ = RunnerEvent::kOnReceivedDeferredTwoWay;
+    payload_ = request.id();
   }
 
   RunnerEventPayload payload_;
@@ -155,6 +167,27 @@ void ServerTest::AssertServerTeardownImpl(fidl_serversuite::TeardownReason expec
   if (!(actual_reason & expected_reason)) {
     FAIL() << "ASSERT_SERVER_TEARDOWN:\n  Expected teardown reason: "
            << fidl::ostream::Formatted(expected_reason)
+           << "\n  Actual teardown reason: " << fidl::ostream::Formatted(actual_reason);
+  }
+}
+
+void ServerTest::AssertServerTeardownAnyImpl(fidl_serversuite::TeardownReason expected_reasons) {
+  ASSERT_NE(static_cast<uint32_t>(expected_reasons), 0u)
+      << "ASSERT_SERVER_TEARDOWN_ANY: expected_reasons must not be empty";
+  ASSERT_FALSE(asserted_teardown_) << "Called ASSERT_SERVER_TEARDOWN more than once?";
+  asserted_teardown_ = true;
+  if (client_end_.get().is_valid()) {
+    ASSERT_OK(client_end_.wait_for_signal(ZX_CHANNEL_PEER_CLOSED))
+        << "ASSERT_SERVER_TEARDOWN_ANY: Failed waiting for the target channel to close";
+    ASSERT_FALSE(client_end_.is_signal_present(ZX_CHANNEL_READABLE))
+        << "ASSERT_SERVER_TEARDOWN_ANY: Target channel is unexpectedly readable at the end of the "
+           "test";
+  }
+  ASSERT_RUNNER_EVENT(RunnerEvent::kOnTeardown);
+  auto actual_reason = std::get<fidl_serversuite::TeardownReason>(runner_event_payload_);
+  if (!(actual_reason & expected_reasons)) {
+    FAIL() << "ASSERT_SERVER_TEARDOWN_ANY:\n  Expected teardown reasons: "
+           << fidl::ostream::Formatted(expected_reasons)
            << "\n  Actual teardown reason: " << fidl::ostream::Formatted(actual_reason);
   }
 }

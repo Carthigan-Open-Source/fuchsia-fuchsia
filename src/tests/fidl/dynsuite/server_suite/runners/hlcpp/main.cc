@@ -10,6 +10,7 @@
 #include <lib/async/default.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fidl/cpp/binding.h>
+#include <lib/fidl/cpp/binding_set.h>
 #include <lib/fidl/cpp/event_sender.h>
 #include <lib/fidl/cpp/synchronous_interface_ptr.h>
 #include <lib/fit/function.h>
@@ -21,6 +22,7 @@
 
 #include <iostream>
 #include <set>
+#include <unordered_map>
 #include <variant>
 
 namespace {
@@ -28,16 +30,36 @@ namespace {
 const std::set<fidl::serversuite::Test> kDisabledTests = {
     // This is for testing the test disabling functionality itself.
     fidl::serversuite::Test::IGNORE_DISABLED,
-    // TODO(https://fxbug.dev/42083300): Should close the channel when replying fails.
+    // TODO(https://fxbug.dev/42083300): Should close the channel when replying or
+    // sending an event fails.
     fidl::serversuite::Test::SERVER_SENDS_WRONG_HANDLE_TYPE,
     fidl::serversuite::Test::SERVER_SENDS_TOO_FEW_RIGHTS,
     fidl::serversuite::Test::RESPONSE_EXCEEDS_BYTE_LIMIT,
     fidl::serversuite::Test::RESPONSE_EXCEEDS_HANDLE_LIMIT,
-    fidl::serversuite::Test::SERVER_SENDS_WRONG_HANDLE_TYPE,
-    // TODO(https://fxbug.dev/42082198): Should validate the header even when there's no payload.
+    fidl::serversuite::Test::SERVER_SENDS_HANDLE_MISSING_TRANSFER_RIGHT,
+    fidl::serversuite::Test::EVENT_SENDS_WRONG_HANDLE_TYPE,
+    fidl::serversuite::Test::EVENT_SENDS_TOO_FEW_RIGHTS,
+    fidl::serversuite::Test::EVENT_EXCEEDS_BYTE_LIMIT,
+    fidl::serversuite::Test::EVENT_EXCEEDS_HANDLE_LIMIT,
+    // TODO(https://fxbug.dev/42082198): Should validate the V2 wire format header
+    // even when there's no payload or the method is unknown flexible.
     fidl::serversuite::Test::V1_TWO_WAY_NO_PAYLOAD,
-    // TODO(fxubg.dev/133377): Server should not be allowed to receive epitaphs.
+    fidl::serversuite::Test::V1_ONE_WAY_NO_PAYLOAD,
+    fidl::serversuite::Test::V1_UNKNOWN_FLEXIBLE_TWO_WAY,
+    // HLCPPIncomingMessage::has_only_header() checks byte count == 16 without
+    // verifying handle count == 0.
+    fidl::serversuite::Test::ONE_WAY_NO_PAYLOAD_EXTRA_HANDLE,
+    fidl::serversuite::Test::TWO_WAY_NO_PAYLOAD_EXTRA_HANDLE,
+    // TODO(https://fxbug.dev/42082231): Server should not be allowed to receive epitaphs.
     fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_INVALID,
+    fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_WITH_NON_ZERO_TXID,
+    fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_FLEXIBLE_OPEN_PROTOCOL,
+    fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_FLEXIBLE_AJAR_PROTOCOL,
+    fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_FLEXIBLE_TWO_WAY_OPEN_PROTOCOL,
+    // HLCPP re-encodes unknown flexible union data instead of failing encode.
+    fidl::serversuite::Test::REENCODE_UNKNOWN_FLEXIBLE_UNION_FAILS,
+    // HLCPP reply callbacks do not tear down the server channel when dropped without replying.
+    fidl::serversuite::Test::DROP_COMPLETER_WITHOUT_REPLYING,
 };
 
 fidl::serversuite::TeardownReason GetTeardownReason(zx_status_t error) {
@@ -51,7 +73,10 @@ fidl::serversuite::TeardownReason GetTeardownReason(zx_status_t error) {
              fidl::serversuite::TeardownReason::INCOMPATIBLE_FORMAT |
              fidl::serversuite::TeardownReason::UNEXPECTED_MESSAGE;
     case ZX_ERR_NOT_SUPPORTED:
-      return fidl::serversuite::TeardownReason::UNEXPECTED_MESSAGE;
+      // HLCPP returns ZX_ERR_NOT_SUPPORTED for both unknown ordinals and
+      // unexpected body bytes on empty-payload methods.
+      return fidl::serversuite::TeardownReason::UNEXPECTED_MESSAGE |
+             fidl::serversuite::TeardownReason::DECODE_FAILURE;
     case ZX_ERR_PROTOCOL_NOT_SUPPORTED:
       return fidl::serversuite::TeardownReason::INCOMPATIBLE_FORMAT;
     default:
@@ -59,6 +84,11 @@ fidl::serversuite::TeardownReason GetTeardownReason(zx_status_t error) {
                zx_status_get_string(error));
   }
 }
+
+class ChildTargetServer : public fidl::serversuite::ChildTarget {
+ public:
+  void Echo(int32_t v, EchoCallback callback) override { callback(v); }
+};
 
 template <typename Protocol>
 class TargetServer : public Protocol {
@@ -72,8 +102,11 @@ class TargetServer : public Protocol {
     binding_.set_error_handler(fit::bind_member(this, &TargetServer::OnUnbound));
   }
 
+  virtual void OnTargetUnbound() {}
+
   void OnUnbound(zx_status_t error_expected_under_test) {
     FX_LOGST(INFO, tag_) << "Target completed: " << zx_status_get_string(error_expected_under_test);
+    OnTargetUnbound();
     auto reason = GetTeardownReason(error_expected_under_test);
     FX_LOGST(INFO, tag_) << "Sending OnTeardown event: 0x" << std::hex
                          << static_cast<uint32_t>(reason) << std::dec;
@@ -89,9 +122,67 @@ class ClosedTargetServer : public TargetServer<fidl::serversuite::ClosedTarget> 
  public:
   using TargetServer::TargetServer;
 
+  void OnTargetUnbound() override { deferred_callbacks_.clear(); }
+
+  void CompleteDeferredTwoWay(uint32_t id) {
+    auto node = deferred_callbacks_.extract(id);
+    ZX_ASSERT(!node.empty());
+    node.mapped()(id);
+  }
+
+  void DropDeferredTwoWay(uint32_t id) {
+    size_t erased = deferred_callbacks_.erase(id);
+    ZX_ASSERT(erased == 1);
+  }
+
   void OneWayNoPayload() override {
     FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWayNoPayload";
     runner_event_sender_.OnReceivedClosedTargetOneWayNoPayload();
+  }
+
+  void OneWayStructPayload(int8_t v) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWayStructPayload";
+    runner_event_sender_.OnReceivedClosedTargetOneWay(
+        fidl::serversuite::OneWayPayload::WithStructV(std::move(v)));
+  }
+
+  void OneWayTablePayload(fidl::serversuite::TablePayload request) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWayTablePayload";
+    ZX_ASSERT(request.has_v());
+    int8_t v = request.v();
+    runner_event_sender_.OnReceivedClosedTargetOneWay(
+        fidl::serversuite::OneWayPayload::WithTableV(std::move(v)));
+  }
+
+  void OneWayUnionPayload(fidl::serversuite::UnionPayload request) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWayUnionPayload";
+    ZX_ASSERT(request.is_v());
+    int8_t v = request.v();
+    runner_event_sender_.OnReceivedClosedTargetOneWay(
+        fidl::serversuite::OneWayPayload::WithUnionV(std::move(v)));
+  }
+
+  void OneWaySignalableEvent(zx::event event) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWaySignalableEvent";
+    zx_info_handle_basic_t info;
+    ZX_ASSERT(ZX_OK == event.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+    uint32_t rights = info.rights;
+    runner_event_sender_.OnReceivedClosedTargetOneWay(
+        fidl::serversuite::OneWayPayload::WithRights(std::move(rights)));
+  }
+
+  void OneWayByteVector(std::vector<uint8_t> vec) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWayByteVector";
+    uint32_t count = static_cast<uint32_t>(vec.size());
+    runner_event_sender_.OnReceivedClosedTargetOneWay(
+        fidl::serversuite::OneWayPayload::WithCount(std::move(count)));
+  }
+
+  void OneWayHandleVector(std::vector<zx::event> vec) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OneWayHandleVector";
+    uint32_t count = static_cast<uint32_t>(vec.size());
+    runner_event_sender_.OnReceivedClosedTargetOneWay(
+        fidl::serversuite::OneWayPayload::WithCount(std::move(count)));
   }
 
   void TwoWayNoPayload(TwoWayNoPayloadCallback callback) override {
@@ -104,20 +195,20 @@ class ClosedTargetServer : public TargetServer<fidl::serversuite::ClosedTarget> 
     callback(v);
   }
 
-  void TwoWayTablePayload(::fidl::serversuite::ClosedTargetTwoWayTablePayloadRequest request,
+  void TwoWayTablePayload(::fidl::serversuite::TablePayload request,
                           TwoWayTablePayloadCallback callback) override {
     FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: TwoWayTablePayload";
-    fidl::serversuite::ClosedTargetTwoWayTablePayloadResponse response;
-    response.set_v(request.v());
+    fidl::serversuite::TablePayload response;
+    if (request.has_v()) {
+      response.set_v(request.v());
+    }
     callback(std::move(response));
   }
 
-  void TwoWayUnionPayload(::fidl::serversuite::ClosedTargetTwoWayUnionPayloadRequest request,
+  void TwoWayUnionPayload(::fidl::serversuite::UnionPayload request,
                           TwoWayUnionPayloadCallback callback) override {
     FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: TwoWayUnionPayload";
-    fidl::serversuite::ClosedTargetTwoWayUnionPayloadResponse response;
-    response.set_v(request.v());
-    callback(std::move(response));
+    callback(std::move(request));
   }
 
   void TwoWayResult(::fidl::serversuite::ClosedTargetTwoWayResultRequest request,
@@ -158,6 +249,14 @@ class ClosedTargetServer : public TargetServer<fidl::serversuite::ClosedTarget> 
     callback(zx::event(handle.release()));
   }
 
+  void CreateEventWithoutTransferRight(CreateEventWithoutTransferRightCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: CreateEventWithoutTransferRight";
+    zx::event event, stripped;
+    ZX_ASSERT(ZX_OK == zx::event::create(0, &event));
+    ZX_ASSERT(ZX_OK == event.replace(ZX_RIGHT_SIGNAL, &stripped));
+    callback(std::move(stripped));
+  }
+
   void ByteVectorSize(std::vector<uint8_t> vec, ByteVectorSizeCallback callback) override {
     FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: ByteVectorSize";
     callback(static_cast<uint32_t>(vec.size()));
@@ -182,11 +281,55 @@ class ClosedTargetServer : public TargetServer<fidl::serversuite::ClosedTarget> 
     }
     callback(std::move(handles));
   }
+
+  void ByteAndHandleVectorSize(std::vector<uint8_t> bytes, std::vector<zx::event> handles,
+                               ByteAndHandleVectorSizeCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: ByteAndHandleVectorSize";
+    callback(static_cast<uint32_t>(bytes.size()), static_cast<uint32_t>(handles.size()));
+  }
+
+  void CreateNByteAndHandleVector(uint32_t num_bytes, uint32_t num_handles,
+                                  CreateNByteAndHandleVectorCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: CreateNByteAndHandleVector";
+    std::vector<uint8_t> bytes(num_bytes);
+    std::vector<zx::event> handles(num_handles);
+    for (auto& handle : handles) {
+      ZX_ASSERT(ZX_OK == zx::event::create(0, &handle));
+    }
+    callback(std::move(bytes), std::move(handles));
+  }
+
+  void DeferredTwoWay(uint32_t id, DeferredTwoWayCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: DeferredTwoWay(" << id << ")";
+    auto [it, inserted] = deferred_callbacks_.emplace(id, std::move(callback));
+    ZX_ASSERT(inserted);
+    runner_event_sender_.OnReceivedDeferredTwoWay(id);
+  }
+
+  void OpenChild(fidl::InterfaceRequest<fidl::serversuite::ChildTarget> server_end) override {
+    FX_LOGST(INFO, tag_) << "Handling ClosedTarget request: OpenChild";
+    child_bindings_.AddBinding(&child_impl_, std::move(server_end), binding_.dispatcher());
+  }
+
+ private:
+  std::unordered_map<uint32_t, DeferredTwoWayCallback> deferred_callbacks_;
+  ChildTargetServer child_impl_;
+  fidl::BindingSet<fidl::serversuite::ChildTarget> child_bindings_;
 };
 
 class AjarTargetServer : public TargetServer<fidl::serversuite::AjarTarget> {
  public:
   using TargetServer::TargetServer;
+
+  void StrictOneWay() override {
+    FX_LOGST(INFO, tag_) << "Handling AjarTarget request: StrictOneWay";
+    runner_event_sender_.OnReceivedAjarTargetStrictOneWay();
+  }
+
+  void StrictTwoWay(StrictTwoWayCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling AjarTarget request: StrictTwoWay";
+    callback();
+  }
 
  protected:
   void handle_unknown_method(uint64_t ordinal) override {
@@ -345,19 +488,125 @@ class RunnerServer : public fidl::serversuite::Runner {
 
   void ShutdownWithEpitaph(int32_t epitaph_status, ShutdownWithEpitaphCallback callback) override {
     FX_LOGST(INFO, tag_) << "Handling Runner request: ShutdownWithEpitaph";
+    zx_status_t status = ZX_ERR_BAD_STATE;
     if (auto* target = std::get_if<ClosedTargetServer>(&target_)) {
-      target->binding_.Close(epitaph_status);
+      status = target->binding_.Close(epitaph_status);
+      if (status == ZX_OK) {
+        target->OnTargetUnbound();
+      }
     } else if (auto* target = std::get_if<AjarTargetServer>(&target_)) {
-      target->binding_.Close(epitaph_status);
+      status = target->binding_.Close(epitaph_status);
     } else if (auto* target = std::get_if<OpenTargetServer>(&target_)) {
-      target->binding_.Close(epitaph_status);
+      status = target->binding_.Close(epitaph_status);
     } else {
       ZX_PANIC("the target is not set");
     }
-    // HLCPP does not call the error handler when close server manually,
-    // so we need to send the OnTeardown event for it here.
-    FX_LOGST(INFO, tag_) << "Sending OnTeardown event: VOLUNTARY_SHUTDOWN";
-    binding_.events().OnTeardown(fidl::serversuite::TeardownReason::VOLUNTARY_SHUTDOWN);
+    if (status == ZX_OK) {
+      // HLCPP does not call the error handler when closing the server manually,
+      // so we need to send the OnTeardown event for it here.
+      FX_LOGST(INFO, tag_) << "Sending OnTeardown event: VOLUNTARY_SHUTDOWN";
+      binding_.events().OnTeardown(fidl::serversuite::TeardownReason::VOLUNTARY_SHUTDOWN);
+    } else {
+      // When Close() returns ZX_ERR_PEER_CLOSED, HLCPP leaves the binding bound
+      // so OnUnbound will deliver OnTeardown(PEER_CLOSED); when it returns
+      // ZX_ERR_BAD_STATE, the binding already tore down and sent OnTeardown.
+      ZX_ASSERT_MSG(status == ZX_ERR_PEER_CLOSED || status == ZX_ERR_BAD_STATE,
+                    "Unexpected Close() status: %s", zx_status_get_string(status));
+    }
+    callback();
+  }
+
+  void CloseWithoutEpitaph(CloseWithoutEpitaphCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: CloseWithoutEpitaph";
+    bool was_bound = false;
+    if (auto* target = std::get_if<ClosedTargetServer>(&target_)) {
+      was_bound = target->binding_.is_bound();
+      target->OnTargetUnbound();
+      target->binding_.Unbind();
+    } else if (auto* target = std::get_if<AjarTargetServer>(&target_)) {
+      was_bound = target->binding_.is_bound();
+      target->binding_.Unbind();
+    } else if (auto* target = std::get_if<OpenTargetServer>(&target_)) {
+      was_bound = target->binding_.is_bound();
+      target->binding_.Unbind();
+    } else {
+      ZX_PANIC("the target is not set");
+    }
+    if (was_bound) {
+      // HLCPP does not call the error handler when unbinding the server manually,
+      // so we need to send the OnTeardown event for it here.
+      FX_LOGST(INFO, tag_) << "Sending OnTeardown event: VOLUNTARY_SHUTDOWN";
+      binding_.events().OnTeardown(fidl::serversuite::TeardownReason::VOLUNTARY_SHUTDOWN);
+    }
+    callback();
+  }
+
+  void SendClosedTargetNoPayloadEvent(SendClosedTargetNoPayloadEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetNoPayloadEvent";
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventNoPayload();
+    callback();
+  }
+
+  void SendClosedTargetStructPayloadEvent(
+      int8_t v, SendClosedTargetStructPayloadEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetStructPayloadEvent";
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventStructPayload(v);
+    callback();
+  }
+
+  void SendClosedTargetTablePayloadEvent(
+      int8_t v, SendClosedTargetTablePayloadEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetTablePayloadEvent";
+    fidl::serversuite::TablePayload payload;
+    payload.set_v(v);
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventTablePayload(std::move(payload));
+    callback();
+  }
+
+  void SendClosedTargetUnionPayloadEvent(
+      int8_t v, SendClosedTargetUnionPayloadEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetUnionPayloadEvent";
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventUnionPayload(
+        fidl::serversuite::UnionPayload::WithV(std::move(v)));
+    callback();
+  }
+
+  void SendClosedTargetTransferableSignalableEvent(
+      zx::handle handle, SendClosedTargetTransferableSignalableEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetTransferableSignalableEvent";
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventTransferableSignalableEvent(
+        zx::event(handle.release()));
+    callback();
+  }
+
+  void SendClosedTargetByteVectorEvent(uint32_t n,
+                                       SendClosedTargetByteVectorEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetByteVectorEvent";
+    std::vector<uint8_t> bytes(n);
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventByteVector(std::move(bytes));
+    callback();
+  }
+
+  void SendClosedTargetHandleVectorEvent(
+      uint32_t n, SendClosedTargetHandleVectorEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendClosedTargetHandleVectorEvent";
+    std::vector<zx::event> handles(n);
+    for (auto& handle : handles) {
+      ZX_ASSERT(ZX_OK == zx::event::create(0, &handle));
+    }
+    std::get<ClosedTargetServer>(target_).binding_.events().OnEventHandleVector(std::move(handles));
+    callback();
+  }
+
+  void SendAjarTargetStrictEvent(SendAjarTargetStrictEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendAjarTargetStrictEvent";
+    std::get<AjarTargetServer>(target_).binding_.events().StrictEvent();
+    callback();
+  }
+
+  void SendAjarTargetFlexibleEvent(SendAjarTargetFlexibleEventCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: SendAjarTargetFlexibleEvent";
+    std::get<AjarTargetServer>(target_).binding_.events().FlexibleEvent();
     callback();
   }
 
@@ -370,6 +619,18 @@ class RunnerServer : public fidl::serversuite::Runner {
   void SendOpenTargetFlexibleEvent(SendOpenTargetFlexibleEventCallback callback) override {
     FX_LOGST(INFO, tag_) << "Handling Runner request: SendOpenTargetFlexibleEvent";
     std::get<OpenTargetServer>(target_).binding_.events().FlexibleEvent();
+    callback();
+  }
+
+  void CompleteDeferredTwoWay(uint32_t id, CompleteDeferredTwoWayCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: CompleteDeferredTwoWay(" << id << ")";
+    std::get<ClosedTargetServer>(target_).CompleteDeferredTwoWay(id);
+    callback();
+  }
+
+  void DropDeferredTwoWay(uint32_t id, DropDeferredTwoWayCallback callback) override {
+    FX_LOGST(INFO, tag_) << "Handling Runner request: DropDeferredTwoWay(" << id << ")";
+    std::get<ClosedTargetServer>(target_).DropDeferredTwoWay(id);
     callback();
   }
 

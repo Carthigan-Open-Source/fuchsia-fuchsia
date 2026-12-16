@@ -26,6 +26,10 @@ void ClientTest::SetUp() {
     return;
   }
 
+  // Cache bindings properties up front so calling IsSync() mid-test never
+  // blocks on single-threaded sync runners while a target call is in flight.
+  (void)GetBindingsProperties();
+
   ASSERT_OK(zx::channel::create(0, &client_, &server_.get()));
 }
 
@@ -130,6 +134,108 @@ std::shared_ptr<OpenTargetEventReporter> ClientTest::ReceiveOpenEvents() {
   }
 
   return reporter;
+}
+
+ClientTest::ClosedSession ClientTest::CreateClosedSession(bool with_reporter) {
+  auto session_endpoints = fidl::CreateEndpoints<fidl_clientsuite::ClosedClientSession>();
+  EXPECT_TRUE(session_endpoints.is_ok())
+      << "harness failed to create session endpoints: " << session_endpoints.status_string();
+  if (!session_endpoints.is_ok()) {
+    return {};
+  }
+
+  std::shared_ptr<ClosedTargetEventReporter> reporter;
+  fidl::ClientEnd<fidl_clientsuite::ClosedTargetEventReporter> reporter_client;
+  if (with_reporter) {
+    auto reporter_endpoints = fidl::CreateEndpoints<fidl_clientsuite::ClosedTargetEventReporter>();
+    EXPECT_TRUE(reporter_endpoints.is_ok())
+        << "harness failed to create reporter endpoints: " << reporter_endpoints.status_string();
+    if (!reporter_endpoints.is_ok()) {
+      return {};
+    }
+    reporter = std::make_shared<ClosedTargetEventReporter>();
+    closed_target_reporter_binding_ =
+        fidl::BindServer(dispatcher(), std::move(reporter_endpoints->server), reporter,
+                         [](auto*, fidl::UnbindInfo info, auto) {
+                           EXPECT_TRUE(info.is_dispatcher_shutdown() || info.is_user_initiated() ||
+                                       info.is_peer_closed())
+                               << "ClosedTargetEventReporter unbound with error: " << info;
+                         });
+    reporter_client = std::move(reporter_endpoints->client);
+  }
+
+  auto result = WaitFor(runner()->CreateClosedClientSession({{
+      .target = TakeClosedClient(),
+      .reporter = std::move(reporter_client),
+      .session = std::move(session_endpoints->server),
+  }}));
+  EXPECT_TRUE(result.is_ok()) << "Runner.CreateClosedClientSession call failed: "
+                              << result.error_value();
+  if (!result.is_ok()) {
+    return {};
+  }
+
+  return ClosedSession{
+      .client = fidl::Client<fidl_clientsuite::ClosedClientSession>(
+          std::move(session_endpoints->client), dispatcher()),
+      .reporter = std::move(reporter),
+  };
+}
+
+ClientTest::OpenSession ClientTest::CreateOpenSession(bool with_reporter) {
+  auto session_endpoints = fidl::CreateEndpoints<fidl_clientsuite::OpenClientSession>();
+  EXPECT_TRUE(session_endpoints.is_ok())
+      << "harness failed to create session endpoints: " << session_endpoints.status_string();
+  if (!session_endpoints.is_ok()) {
+    return {};
+  }
+
+  std::shared_ptr<OpenTargetEventReporter> reporter;
+  fidl::ClientEnd<fidl_clientsuite::OpenTargetEventReporter> reporter_client;
+  if (with_reporter) {
+    auto reporter_endpoints = fidl::CreateEndpoints<fidl_clientsuite::OpenTargetEventReporter>();
+    EXPECT_TRUE(reporter_endpoints.is_ok())
+        << "harness failed to create reporter endpoints: " << reporter_endpoints.status_string();
+    if (!reporter_endpoints.is_ok()) {
+      return {};
+    }
+    reporter = std::make_shared<OpenTargetEventReporter>();
+    open_target_reporter_binding_ =
+        fidl::BindServer(dispatcher(), std::move(reporter_endpoints->server), reporter,
+                         [](auto*, fidl::UnbindInfo info, auto) {
+                           EXPECT_TRUE(info.is_dispatcher_shutdown() || info.is_user_initiated() ||
+                                       info.is_peer_closed())
+                               << "OpenTargetEventReporter unbound with error: " << info;
+                         });
+    reporter_client = std::move(reporter_endpoints->client);
+  }
+
+  auto result = WaitFor(runner()->CreateOpenClientSession({{
+      .target = TakeOpenClient(),
+      .reporter = std::move(reporter_client),
+      .session = std::move(session_endpoints->server),
+  }}));
+  EXPECT_TRUE(result.is_ok()) << "Runner.CreateOpenClientSession call failed: "
+                              << result.error_value();
+  if (!result.is_ok()) {
+    return {};
+  }
+
+  return OpenSession{
+      .client = fidl::Client<fidl_clientsuite::OpenClientSession>(
+          std::move(session_endpoints->client), dispatcher()),
+      .reporter = std::move(reporter),
+  };
+}
+
+const fidl_clientsuite::BindingsProperties& ClientTest::GetBindingsProperties() {
+  if (!bindings_properties_.has_value()) {
+    auto result = WaitFor(runner()->GetBindingsProperties());
+    ZX_ASSERT_MSG(result.is_ok(), "Runner.GetBindingsProperties failed: %s",
+                  result.error_value().FormatDescription().c_str());
+    bindings_properties_ = std::move(result.value());
+  }
+  return *bindings_properties_;
 }
 
 }  // namespace client_suite

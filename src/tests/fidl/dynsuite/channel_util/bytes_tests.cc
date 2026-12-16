@@ -162,4 +162,47 @@ TEST(Bytes, InlineEnvelopeWithHandle) {
   ASSERT_EQ(expected, inline_envelope({0xfe, 0xdc, 0xba, 0x98}, true));
 }
 
+TEST(Bytes, EpitaphMessage) {
+  Bytes expected_ok = {
+      0x00, 0x00, 0x00, 0x00,  // txid = 0
+      0x02, 0x00, 0x00, 0x01,  // v2 at_rest_flags, strict dynamic_flags, magic = 1
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,  // ordinal = kFidlOrdinalEpitaph
+      0x00, 0x00, 0x00, 0x00,                          // status = ZX_OK (0)
+      0x00, 0x00, 0x00, 0x00,                          // padding
+  };
+  ASSERT_EQ(expected_ok, epitaph_message(ZX_OK));
+
+  Bytes expected_peer_closed = {
+      0x00, 0x00, 0x00, 0x00,  // txid = 0
+      0x02, 0x00, 0x00, 0x01,  // v2 at_rest_flags, strict dynamic_flags, magic = 1
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,  // ordinal = kFidlOrdinalEpitaph
+      0xe8, 0xff, 0xff, 0xff,                          // status = ZX_ERR_PEER_CLOSED (-24)
+      0x00, 0x00, 0x00, 0x00,                          // padding
+  };
+  ASSERT_EQ(expected_peer_closed, epitaph_message(ZX_ERR_PEER_CLOSED));
+
+  Bytes expected_app_error = {
+      0x00, 0x00, 0x00, 0x00,  // txid = 0
+      0x02, 0x00, 0x00, 0x01,  // v2 at_rest_flags, strict dynamic_flags, magic = 1
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,  // ordinal = kFidlOrdinalEpitaph
+      0xc8, 0x01, 0x00, 0x00,                          // status = 456 (0x000001c8)
+      0x00, 0x00, 0x00, 0x00,                          // padding
+  };
+  ASSERT_EQ(expected_app_error, epitaph_message(456));
+}
+
+TEST(Bytes, HighBitTwoWayTxid) {
+  ASSERT_EQ(kHighBitTwoWayTxid, 0x80000001u);
+  ASSERT_NE(kHighBitTwoWayTxid & 0x80000000u, 0u);
+
+  Bytes header = Header{.txid = kHighBitTwoWayTxid, .ordinal = 1};
+  Bytes expected = {
+      0x01, 0x00, 0x00, 0x80,  // txid = 0x80000001 (little-endian)
+      0x02, 0x00, 0x00, 0x01,  // v2 at_rest_flags, strict dynamic_flags, magic = 1
+      0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // ordinal = 1
+  };
+  ASSERT_EQ(expected, header);
+  ASSERT_EQ(header.txid(), kHighBitTwoWayTxid);
+}
+
 }  // namespace channel_util
