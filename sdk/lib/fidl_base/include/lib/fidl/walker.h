@@ -100,9 +100,8 @@ enum Result { kContinue, kExit };
       case Status::kConstraintViolationError:                 \
         if (VisitorImpl::kContinueAfterConstraintViolation) { \
           return Result::kContinue;                           \
-        } else {                                              \
-          return Result::kExit;                               \
         }                                                     \
+        return Result::kExit;                                 \
       case Status::kMemoryError:                              \
         return Result::kExit;                                 \
     }                                                         \
@@ -607,6 +606,12 @@ Result Walker<VisitorImpl, WireFormatVersion>::WalkUnion(
   }
   if (unlikely(payload_type == nullptr && coded_union->strictness == kFidlStrictness_Strict)) {
     visitor_->OnError("strict union has unknown ordinal");
+    FIDL_STATUS_GUARD(Status::kConstraintViolationError);
+  }
+  // Reject UINT32_MAX, which HLCPP reserves as Tag::Invalid (leaving union storage
+  // unconstructed).
+  if (unlikely(fidl_union->tag == std::numeric_limits<uint32_t>::max())) {
+    visitor_->OnError("union has invalid ordinal");
     FIDL_STATUS_GUARD(Status::kConstraintViolationError);
   }
 

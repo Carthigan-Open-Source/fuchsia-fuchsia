@@ -74,5 +74,46 @@ TEST(Union, UnionContainingEmptyStruct) {
   EXPECT_TRUE(u.is_empty());
 }
 
+TEST(Union, DecodeRejectsInvalidTagOrdinal) {
+  using test::misc::SampleUnion;
+  constexpr auto kV2 = internal::WireFormatVersion::kV2;
+
+  // Known ordinal 1 with inline int32 payload 42.
+  SampleUnion known =
+      test::util::DecodedBytes<SampleUnion>({0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a,
+                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00});
+  EXPECT_FALSE(known.has_invalid_tag());
+  EXPECT_EQ(known.Which(), SampleUnion::Tag::kI);
+  EXPECT_EQ(known.i(), 42);
+
+  // Unknown ordinal 999 with inline payload.
+  SampleUnion unknown =
+      test::util::DecodedBytes<SampleUnion>({0xe7, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                                             0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x00});
+  EXPECT_FALSE(unknown.has_invalid_tag());
+  EXPECT_EQ(unknown.Which(), SampleUnion::Tag::kUnknown);
+  EXPECT_EQ(unknown.Ordinal(), 999u);
+  ASSERT_NE(unknown.UnknownBytes(), nullptr);
+  EXPECT_EQ(*unknown.UnknownBytes(), (std::vector<uint8_t>{0x01, 0x02, 0x03, 0x04}));
+
+  // Unknown 64-bit ordinal 0x100000001 with inline payload.
+  SampleUnion unknown_64bit =
+      test::util::DecodedBytes<SampleUnion>({0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                                             0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x00});
+  EXPECT_FALSE(unknown_64bit.has_invalid_tag());
+  EXPECT_EQ(unknown_64bit.Which(), SampleUnion::Tag::kUnknown);
+  EXPECT_EQ(unknown_64bit.Ordinal(), 0x100000001ull);
+
+  // Ordinal 0xffffffff collides with Tag::Invalid and is rejected (inline and out-of-line).
+  test::util::CheckDecodeFailure<SampleUnion>(kV2,
+                                              {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01,
+                                               0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x00},
+                                              {}, ZX_ERR_INVALID_ARGS);
+  test::util::CheckDecodeFailure<SampleUnion>(
+      kV2, {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+      {}, ZX_ERR_INVALID_ARGS);
+}
+
 }  // namespace
 }  // namespace fidl
