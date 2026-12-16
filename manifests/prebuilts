@@ -581,7 +581,7 @@
     <package name="pigweed/ghish/${platform}"
              path="prebuilt/tools/ghish"
              platforms="linux-amd64"
-             version="git_revision:2c9895a75e954be1d4415a16cab442fa1f87ce40"/>
+             version="git_revision:37a0c790d04186750004d2b90f59e7e8a4801864"/>
 
     <!-- debugger test data, the "large_test_data" is optional  -->
     <package name="fuchsia/test_data/debug/sample_core"
