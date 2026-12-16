@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "ffx_config_test",
+    srcs = ["config_test.py"],
+    main = "config_test.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # config_test.py and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/honeydew"],
+)
+
+host_py_test(
+    name = "ffx_impl_test",
+    srcs = ["ffx_impl_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+        "//third_party/parameterized",
+    ],
+)
+
+host_py_test(
+    name = "ffx_with_monitor_test",
+    srcs = ["ffx_with_monitor_test.py"],
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # ffx_with_monitor_test.py and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/parameterized",
+    ],
+)
