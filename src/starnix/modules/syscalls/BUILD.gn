@@ -34,14 +34,19 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("syscalls") {
   sources = [
+    "aio.rs",
+    "eventfd.rs",
     "lib.rs",
     "misc.rs",
     "mm.rs",
+    "pidfd.rs",
     "reboot.rs",
     "sched.rs",
     "signals.rs",
+    "splice.rs",
     "task.rs",
     "time.rs",
+    "xattr.rs",
   ]
   crate_name = "starnix_modules_syscalls"
   source_root = "lib.rs"
@@ -74,14 +79,19 @@ rustc_library("syscalls") {
 
 rustc_test("syscalls_test") {
   sources = [
+    "aio.rs",
+    "eventfd.rs",
     "lib.rs",
     "misc.rs",
     "mm.rs",
+    "pidfd.rs",
     "reboot.rs",
     "sched.rs",
     "signals.rs",
+    "splice.rs",
     "task.rs",
     "time.rs",
+    "xattr.rs",
   ]
   source_root = "lib.rs"
   edition = "2024"

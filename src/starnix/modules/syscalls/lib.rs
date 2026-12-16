@@ -4,10 +4,15 @@
 
 #![recursion_limit = "512"]
 
+pub mod aio;
+pub mod eventfd;
 pub mod misc;
 pub mod mm;
+pub mod pidfd;
 pub mod reboot;
 pub mod sched;
 pub mod signals;
+pub mod splice;
 pub mod task;
 pub mod time;
+pub mod xattr;

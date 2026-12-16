@@ -9,17 +9,14 @@ use crate::task::{
     confirm_fs_syscall_trace_if,
 };
 use crate::time::{TimeSpecPtr, TimeValPtr};
-use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
-use crate::vfs::eventfd::{EventFdType, new_eventfd};
-use crate::vfs::pidfd::new_pidfd;
 use crate::vfs::pipe::{PipeFileObject, new_pipe};
 use crate::vfs::{
     AccessCheck, DirectoryMode, DirentSink64, EpollFileObject, FallocMode, FdFlags, FdNumber,
-    FileAsyncOwner, FileHandle, FileSystemOptions, FlockOperation, FsContext, FsStr, FsString,
-    LookupContext, Mount, NamespaceNode, PathWithReachability, RecordLockCommand, RenameFlags,
-    SeekTarget, StatxFlags, SymlinkMode, SymlinkTarget, TargetFdNumber, TimeUpdateType, UnlinkKind,
-    ValueOrSize, WhatToMount, XattrOp, checked_add_offset_and_length, new_memfd, splice,
+    FileAsyncOwner, FileHandle, FileSystemOptions, FlockOperation, FsContext, FsStr, LookupContext,
+    Mount, NamespaceNode, PathWithReachability, RecordLockCommand, RenameFlags, SeekTarget,
+    StatxFlags, SymlinkMode, SymlinkTarget, TargetFdNumber, TimeUpdateType, UnlinkKind,
+    WhatToMount, checked_add_offset_and_length, new_memfd,
 };
 use fs_args::MountParams;
 use fuchsia_rcu::RcuReadScope;
@@ -33,12 +30,10 @@ use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::arc_key::PtrKey;
 use starnix_uapi::auth::{
     CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, CAP_SYS_ADMIN, Capabilities, Credentials,
-    PTRACE_MODE_ATTACH_REALCREDS, SecureBits,
+    SecureBits,
 };
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{
-    EFAULT, EINTR, ENAMETOOLONG, ENOTSUP, ETIMEDOUT, Errno, ErrnoResultExt,
-};
+use starnix_uapi::errors::{EFAULT, EINTR, ENAMETOOLONG, ETIMEDOUT, Errno, ErrnoResultExt};
 use starnix_uapi::file_lease::FileLeaseType;
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
@@ -54,18 +49,16 @@ use starnix_uapi::user_value::UserValue;
 use starnix_uapi::vfs::{EpollEvent, FdEvents, ResolveFlags};
 use starnix_uapi::{
     __kernel_fd_set, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
-    AT_SYMLINK_NOFOLLOW, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EFD_CLOEXEC, EFD_NONBLOCK,
-    EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, F_ADD_SEALS,
-    F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL, F_GETLEASE, F_GETLK, F_GETLK64,
-    F_GETOWN, F_GETOWN_EX, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETFD, F_SETFL, F_SETLEASE,
-    F_SETLK, F_SETLK64, F_SETLKW, F_SETLKW64, F_SETOWN, F_SETOWN_EX, F_SETSIG, FIOCLEX, FIONCLEX,
-    MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC, MFD_HUGE_MASK, MFD_HUGE_SHIFT, MFD_HUGETLB,
-    MFD_NOEXEC_SEAL, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_NOTIFICATION_PIPE, O_PATH, O_TMPFILE,
-    PIDFD_NONBLOCK, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND,
-    POLLWRNORM, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
-    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, RWF_SUPPORTED, XATTR_CREATE, XATTR_NAME_MAX,
-    XATTR_REPLACE, XATTR_SIZE_MAX, aio_context_t, errno, error, io_event, iocb, off_t, pid_t,
-    pollfd, pselect6_sigmask, sigset_t, statx, timespec, uapi, uid_t,
+    AT_SYMLINK_NOFOLLOW, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EPOLL_CLOEXEC, EPOLL_CTL_ADD,
+    EPOLL_CTL_DEL, EPOLL_CTL_MOD, F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD,
+    F_GETFL, F_GETLEASE, F_GETLK, F_GETLK64, F_GETOWN, F_GETOWN_EX, F_OFD_GETLK, F_OFD_SETLK,
+    F_OFD_SETLKW, F_SETFD, F_SETFL, F_SETLEASE, F_SETLK, F_SETLK64, F_SETLKW, F_SETLKW64, F_SETOWN,
+    F_SETOWN_EX, F_SETSIG, FIOCLEX, FIONCLEX, MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC,
+    MFD_HUGE_MASK, MFD_HUGE_SHIFT, MFD_HUGETLB, MFD_NOEXEC_SEAL, O_CLOEXEC, O_CREAT, O_NOFOLLOW,
+    O_NOTIFICATION_PIPE, O_PATH, O_TMPFILE, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND,
+    POLLRDNORM, POLLWRBAND, POLLWRNORM, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL,
+    POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, RWF_SUPPORTED, errno, error,
+    iocb, off_t, pollfd, pselect6_sigmask, sigset_t, statx, timespec, uapi, uid_t,
 };
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
@@ -505,16 +498,6 @@ pub fn sys_statfs(
     user_buf: StatFsPtr,
 ) -> Result<(), Errno> {
     statfs(current_task, user_path, user_buf)
-}
-
-pub fn sys_sendfile(
-    current_task: &CurrentTask,
-    out_fd: FdNumber,
-    in_fd: FdNumber,
-    user_offset: OffsetPtr,
-    count: i32,
-) -> Result<usize, Errno> {
-    splice::sendfile(current_task, out_fd, in_fd, user_offset, count)
 }
 
 /// A convenient wrapper for Task::open_file_at.
@@ -1217,238 +1200,6 @@ pub fn sys_fchownat(
     Ok(())
 }
 
-fn read_xattr_name(current_task: &CurrentTask, name_addr: UserCString) -> Result<FsString, Errno> {
-    let name = current_task
-        .read_c_string_to_vec(name_addr, XATTR_NAME_MAX as usize + 1)
-        .map_err(|e| if e == ENAMETOOLONG { errno!(ERANGE) } else { e })?;
-    if name.is_empty() {
-        return error!(ERANGE);
-    }
-    Ok(name)
-}
-
-fn do_getxattr(
-    current_task: &CurrentTask,
-    node: &NamespaceNode,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let name = read_xattr_name(current_task, name_addr)?;
-    let value = match node.entry.node.get_xattr(current_task, &node.mount, name.as_ref(), size)? {
-        ValueOrSize::Size(s) => return Ok(s),
-        ValueOrSize::Value(v) => v,
-    };
-    if size == 0 {
-        return Ok(value.len());
-    }
-    if size < value.len() {
-        return error!(ERANGE);
-    }
-    current_task.write_memory(value_addr, &value)
-}
-
-pub fn sys_getxattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::default())?;
-    do_getxattr(current_task, &node, name_addr, value_addr, size)
-}
-
-pub fn sys_fgetxattr(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    do_getxattr(current_task, &file.name, name_addr, value_addr, size)
-}
-
-pub fn sys_lgetxattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::no_follow())?;
-    do_getxattr(current_task, &node, name_addr, value_addr, size)
-}
-
-fn do_setxattr(
-    current_task: &CurrentTask,
-    node: &NamespaceNode,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-    flags: u32,
-) -> Result<(), Errno> {
-    if size > XATTR_SIZE_MAX as usize {
-        return error!(E2BIG);
-    }
-
-    let op = match flags {
-        0 => XattrOp::Set,
-        XATTR_CREATE => XattrOp::Create,
-        XATTR_REPLACE => XattrOp::Replace,
-        _ => return error!(EINVAL),
-    };
-    let name = read_xattr_name(current_task, name_addr)?;
-    let value = current_task.read_memory_to_vec(value_addr, size)?;
-    node.entry.node.set_xattr(current_task, &node.mount, name.as_ref(), &value, op)
-}
-
-pub fn sys_fsetxattr(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-    flags: u32,
-) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    do_setxattr(current_task, &file.name, name_addr, value_addr, size, flags)
-}
-
-pub fn sys_lsetxattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-    flags: u32,
-) -> Result<(), Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::no_follow())?;
-    do_setxattr(current_task, &node, name_addr, value_addr, size, flags)
-}
-
-pub fn sys_setxattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    name_addr: UserCString,
-    value_addr: UserAddress,
-    size: usize,
-    flags: u32,
-) -> Result<(), Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::default())?;
-    do_setxattr(current_task, &node, name_addr, value_addr, size, flags)
-}
-
-fn do_removexattr(
-    current_task: &CurrentTask,
-    node: &NamespaceNode,
-    name_addr: UserCString,
-) -> Result<(), Errno> {
-    let name = read_xattr_name(current_task, name_addr)?;
-    node.entry.node.remove_xattr(current_task, &node.mount, name.as_ref())
-}
-
-pub fn sys_removexattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    name_addr: UserCString,
-) -> Result<(), Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::default())?;
-    do_removexattr(current_task, &node, name_addr)
-}
-
-pub fn sys_lremovexattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    name_addr: UserCString,
-) -> Result<(), Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::no_follow())?;
-    do_removexattr(current_task, &node, name_addr)
-}
-
-pub fn sys_fremovexattr(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    name_addr: UserCString,
-) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    do_removexattr(current_task, &file.name, name_addr)
-}
-
-fn do_listxattr(
-    current_task: &CurrentTask,
-    node: &NamespaceNode,
-    list_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let security_xattr = security::fs_node_listsecurity(current_task, &node.entry.node);
-    let xattrs = match node.entry.node.list_xattrs(current_task, size) {
-        Ok(ValueOrSize::Size(s)) => return Ok(s + security_xattr.map_or(0, |s| s.len() + 1)),
-        Ok(ValueOrSize::Value(mut v)) => {
-            if let Some(security_value) = security_xattr {
-                if !v.contains(&security_value) {
-                    v.push(security_value);
-                }
-            }
-            v
-        }
-        Err(e) => {
-            if e.code != ENOTSUP || security_xattr.is_none() {
-                return Err(e);
-            }
-            vec![security_xattr.unwrap()]
-        }
-    };
-
-    let mut list = vec![];
-    for name in xattrs.iter() {
-        list.extend_from_slice(name);
-        list.push(b'\0');
-    }
-    if size == 0 {
-        return Ok(list.len());
-    }
-    if size < list.len() {
-        return error!(ERANGE);
-    }
-    current_task.write_memory(list_addr, &list)
-}
-
-pub fn sys_listxattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    list_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::default())?;
-    do_listxattr(current_task, &node, list_addr, size)
-}
-
-pub fn sys_llistxattr(
-    current_task: &CurrentTask,
-    path_addr: UserCString,
-    list_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let node = lookup_at(current_task, FdNumber::AT_FDCWD, path_addr, LookupFlags::no_follow())?;
-    do_listxattr(current_task, &node, list_addr, size)
-}
-
-pub fn sys_flistxattr(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    list_addr: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    do_listxattr(current_task, &file.name, list_addr, size)
-}
-
 pub fn sys_getcwd(
     current_task: &CurrentTask,
     buf: UserAddress,
@@ -1915,61 +1666,7 @@ pub fn sys_pivot_root(
     Ok(())
 }
 
-pub fn sys_eventfd2(current_task: &CurrentTask, value: u32, flags: u32) -> Result<FdNumber, Errno> {
-    if flags & !(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE) != 0 {
-        return error!(EINVAL);
-    }
-    let blocking = (flags & EFD_NONBLOCK) == 0;
-    let eventfd_type =
-        if (flags & EFD_SEMAPHORE) == 0 { EventFdType::Counter } else { EventFdType::Semaphore };
-    let file = new_eventfd(current_task, value, eventfd_type, blocking);
-    let fd_flags = if flags & EFD_CLOEXEC != 0 { FdFlags::CLOEXEC } else { FdFlags::empty() };
-    let fd = current_task.add_file(file, fd_flags)?;
-    Ok(fd)
-}
-
-pub fn sys_pidfd_open(
-    current_task: &CurrentTask,
-    pid: pid_t,
-    flags: u32,
-) -> Result<FdNumber, Errno> {
-    if flags & !PIDFD_NONBLOCK != 0 {
-        return error!(EINVAL);
-    }
-    if pid <= 0 {
-        return error!(EINVAL);
-    }
-
-    let blocking = (flags & PIDFD_NONBLOCK) == 0;
-    let open_flags = if blocking { OpenFlags::empty() } else { OpenFlags::NONBLOCK };
-
-    let pid_entry = current_task.kernel().pids.get(pid)?;
-    let file = new_pidfd(current_task, pid_entry, open_flags)?;
-    current_task.add_file(file, FdFlags::CLOEXEC)
-}
-
-pub fn sys_pidfd_getfd(
-    current_task: &CurrentTask,
-    pidfd: FdNumber,
-    targetfd: FdNumber,
-    flags: u32,
-) -> Result<FdNumber, Errno> {
-    if flags != 0 {
-        return error!(EINVAL);
-    }
-
-    let file = current_task.get_file(pidfd)?;
-    let tg = file.as_pid()?.get_thread_group()?;
-    let task = tg.read().get_running_task_with_files()?;
-
-    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &task)?;
-
-    let target_file = task.files()?.get(targetfd)?;
-    security::file_receive(current_task, &target_file)?;
-    current_task.add_file(target_file, FdFlags::CLOEXEC)
-}
-
-fn deadline_after_timespec(
+pub fn deadline_after_timespec(
     current_task: &CurrentTask,
     user_timespec: TimeSpecPtr,
 ) -> Result<zx::MonotonicInstant, Errno> {
@@ -2906,50 +2603,6 @@ pub fn sys_utimensat(
     Ok(())
 }
 
-pub fn sys_splice(
-    current_task: &CurrentTask,
-    fd_in: FdNumber,
-    off_in: OffsetPtr,
-    fd_out: FdNumber,
-    off_out: OffsetPtr,
-    len: usize,
-    flags: u32,
-) -> Result<usize, Errno> {
-    splice::splice(current_task, fd_in, off_in, fd_out, off_out, len, flags)
-}
-
-pub fn sys_vmsplice(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-    flags: u32,
-) -> Result<usize, Errno> {
-    splice::vmsplice(current_task, fd, iovec_addr, iovec_count, flags)
-}
-
-pub fn sys_copy_file_range(
-    current_task: &CurrentTask,
-    fd_in: FdNumber,
-    off_in: OffsetPtr,
-    fd_out: FdNumber,
-    off_out: OffsetPtr,
-    len: usize,
-    flags: u32,
-) -> Result<usize, Errno> {
-    splice::copy_file_range(current_task, fd_in, off_in, fd_out, off_out, len, flags)
-}
-
-pub fn sys_tee(
-    current_task: &CurrentTask,
-    fd_in: FdNumber,
-    fd_out: FdNumber,
-    len: usize,
-    flags: u32,
-) -> Result<usize, Errno> {
-    splice::tee(current_task, fd_in, fd_out, len, flags)
-}
-
 pub fn sys_readahead(
     current_task: &CurrentTask,
     fd: FdNumber,
@@ -2962,113 +2615,6 @@ pub fn sys_readahead(
     // but GVisor tests require `readahead()` to fail in this case.
     let offset: usize = offset.try_into().map_err(|_| errno!(EINVAL))?;
     file.readahead(current_task, offset, length)
-}
-
-pub fn sys_io_setup(
-    current_task: &CurrentTask,
-    user_nr_events: UserValue<u32>,
-    user_ctx_idp: UserRef<uapi::aio_context_t>,
-) -> Result<(), Errno> {
-    // From https://man7.org/linux/man-pages/man2/io_setup.2.html:
-    //
-    //   EINVAL ctx_idp is not initialized, or the specified nr_events
-    //   exceeds internal limits.  nr_events should be greater than
-    //   0.
-    //
-    // TODO: Determine what "internal limits" means.
-    let max_operations =
-        user_nr_events.validate(0..(i32::MAX as u32)).ok_or_else(|| errno!(EINVAL))? as usize;
-    if current_task.read_object(user_ctx_idp)? != 0 {
-        return error!(EINVAL);
-    }
-    let ctx_id = AioContext::create(current_task, max_operations)?;
-    current_task.write_object(user_ctx_idp, &ctx_id).map_err(|e| {
-        let _ = current_task
-            .mm()
-            .expect("previous sys_io_setup code verified mm exists")
-            .destroy_aio_context(ctx_id.into());
-        e
-    })?;
-    Ok(())
-}
-
-pub fn sys_io_submit(
-    current_task: &CurrentTask,
-    ctx_id: aio_context_t,
-    user_nr: UserValue<i32>,
-    mut iocb_addrs: IocbPtrPtr,
-) -> Result<i32, Errno> {
-    let nr = user_nr.validate(0..i32::MAX).ok_or_else(|| errno!(EINVAL))?;
-    if nr == 0 {
-        return Ok(0);
-    }
-    let ctx = current_task.mm()?.get_aio_context(ctx_id.into()).ok_or_else(|| errno!(EINVAL))?;
-
-    // `iocbpp` is an array of addresses to iocb's.
-    let mut num_submitted: i32 = 0;
-    loop {
-        let iocb_ref = current_task.read_object(iocb_addrs)?;
-        let control_block = current_task.read_object(iocb_ref)?;
-
-        match (num_submitted, ctx.submit(current_task, control_block, iocb_ref)) {
-            (0, Err(e)) => return Err(e),
-            (_, Err(_)) => break,
-            (_, Ok(())) => {
-                num_submitted += 1;
-                if num_submitted == nr {
-                    break;
-                }
-            }
-        };
-
-        iocb_addrs = iocb_addrs.next()?;
-    }
-
-    Ok(num_submitted)
-}
-
-pub fn sys_io_getevents(
-    current_task: &CurrentTask,
-    ctx_id: aio_context_t,
-    min_nr: i64,
-    nr: i64,
-    events_ref: UserRef<io_event>,
-    user_timeout: TimeSpecPtr,
-) -> Result<i32, Errno> {
-    if min_nr < 0 || min_nr > nr || nr < 0 {
-        return error!(EINVAL);
-    }
-    let min_results = min_nr as usize;
-    let max_results = nr as usize;
-    let deadline = deadline_after_timespec(current_task, user_timeout)?;
-
-    let ctx = current_task.mm()?.get_aio_context(ctx_id.into()).ok_or_else(|| errno!(EINVAL))?;
-    let events = ctx.get_events(current_task, min_results, max_results, deadline)?;
-    current_task.write_objects(events_ref, &events)?;
-
-    Ok(events.len() as i32)
-}
-
-pub fn sys_io_cancel(
-    current_task: &CurrentTask,
-    ctx_id: aio_context_t,
-    user_iocb: IocbPtr,
-    _result: UserRef<io_event>,
-) -> Result<(), Errno> {
-    let iocb = current_task.read_object(user_iocb)?;
-    let ctx = current_task.mm()?.get_aio_context(ctx_id.into()).ok_or_else(|| errno!(EINVAL))?;
-
-    ctx.cancel(current_task, iocb, user_iocb)?;
-    // TODO: Correctly handle return. If the operation is successfully canceled, the event should be copied into the memory pointed to by result without being placed into the completion queue.
-    track_stub!(TODO("https://fxbug.dev/297433877"), "io_cancel");
-    Ok(())
-}
-
-pub fn sys_io_destroy(current_task: &CurrentTask, ctx_id: aio_context_t) -> Result<(), Errno> {
-    let aio_context = current_task.mm()?.destroy_aio_context(ctx_id.into())?;
-    aio_context.destroy();
-    std::mem::drop(aio_context);
-    Ok(())
 }
 
 #[cfg(test)]
