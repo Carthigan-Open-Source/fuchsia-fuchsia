@@ -62,6 +62,9 @@ an IfThisThenThat directive, or contains a malformed `LINT.IfChange` or
 cannot be submitted until the finding is resolved. See
 [Opting out](#opting-out).
 
+IfThisThenThat is also enforced locally by `fx lint` (for example,
+`fx lint --only=ifttt`).
+
 ##### Example
 
 Unlike other presubmit checks which operate independently, IFTTT checks need to
@@ -114,8 +117,8 @@ Block to be changed.
 ```
 
 IfThisThenThat supports absolute file paths (those that start with `/`), and
-relative paths (those that do not start with `/`). Use `//` to reference the
-checkout's top directory.
+relative paths (those that do not start with `/`). Use `/` or `//` to reference
+the repository root.
 
 Multiple file paths are possible in `LINT.IfChange()` as long as they are
 comma-separated. Whitespace and multi-line definitions are supported, e.g.:
@@ -163,7 +166,8 @@ The finding also appears on the **Checks** tab:
 ##### Opting out {:#opting-out}
 
 To opt out of the IfThisThenThat check for a specific change, include
-`NO_IFTTT=<reason>` in the commit message.
+`NO_IFTTT=<reason>` in the commit message's git trailer block or in its own
+paragraph after a blank line.
 
 {% dynamic if user.is_googler %}
 
