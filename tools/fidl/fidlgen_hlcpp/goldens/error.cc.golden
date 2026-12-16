@@ -207,6 +207,8 @@ void Example_foo_Result::Decode(::fidl::Decoder* _decoder, Example_foo_Result* v
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::error::Example_foo_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }

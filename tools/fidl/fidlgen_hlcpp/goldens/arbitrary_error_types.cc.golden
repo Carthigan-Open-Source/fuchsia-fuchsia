@@ -164,6 +164,8 @@ void UnionError::Decode(::fidl::Decoder* _decoder, UnionError* value, size_t off
       ::fidl::Decode(_decoder, &value->message_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::arbitraryerrortypes::UnionError::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -204,6 +206,7 @@ UnionError& UnionError::set_message(::std::string value) {
 }
 UnionError& UnionError::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::arbitraryerrortypes::UnionError::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -487,6 +490,8 @@ void Example_MethodWithUnionError_Result::Decode(::fidl::Decoder* _decoder, Exam
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::arbitraryerrortypes::Example_MethodWithUnionError_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -777,6 +782,8 @@ void Example_MethodWithStructError_Result::Decode(::fidl::Decoder* _decoder, Exa
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::arbitraryerrortypes::Example_MethodWithStructError_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }

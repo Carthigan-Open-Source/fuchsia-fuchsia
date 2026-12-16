@@ -194,6 +194,8 @@ void SerializableUnion::Decode(::fidl::Decoder* _decoder, SerializableUnion* val
       ::fidl::Decode(_decoder, &value->unused_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::serializable::SerializableUnion::Tag::Invalid):
+      break;
     default: {
       break;
     }

@@ -401,6 +401,8 @@ void Union::Decode(::fidl::Decoder* _decoder, Union* value, size_t offset) {
       ::fidl::Decode(_decoder, &value->renamed_y_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::versions::Union::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.bytes.resize(unknown_info.num_bytes);
@@ -441,6 +443,7 @@ Union& Union::set_renamed_y(uint32_t value) {
 }
 Union& Union::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::versions::Union::Tag::kUnknown);
   unknown_data_.bytes = std::move(bytes);
   unknown_data_.handles = std::move(handles);
   return *this;

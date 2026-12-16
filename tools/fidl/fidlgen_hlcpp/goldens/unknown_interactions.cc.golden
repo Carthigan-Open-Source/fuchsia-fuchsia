@@ -149,6 +149,8 @@ void UnknownInteractionsProtocolStrictTwoWayUnionResponse::Decode(::fidl::Decode
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocolStrictTwoWayUnionResponse::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -181,6 +183,7 @@ UnknownInteractionsProtocolStrictTwoWayUnionResponse& UnknownInteractionsProtoco
 }
 UnknownInteractionsProtocolStrictTwoWayUnionResponse& UnknownInteractionsProtocolStrictTwoWayUnionResponse::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsProtocolStrictTwoWayUnionResponse::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -510,6 +513,8 @@ void UnknownInteractionsProtocol_StrictTwoWayErr_Result::Decode(::fidl::Decoder*
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_StrictTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -744,6 +749,8 @@ void UnknownInteractionsProtocol_StrictTwoWayFieldsErr_Result::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_StrictTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -920,6 +927,8 @@ void UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response::Decode(::fidl::D
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -952,6 +961,7 @@ UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsPr
 }
 UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -1125,6 +1135,8 @@ void UnknownInteractionsProtocol_StrictTwoWayUnionErr_Result::Decode(::fidl::Dec
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_StrictTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1457,6 +1469,8 @@ void UnknownInteractionsProtocol_StrictTwoWayTableErr_Result::Decode(::fidl::Dec
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_StrictTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1691,6 +1705,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWay_Result::Decode(::fidl::Decoder* 
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWay_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1925,6 +1941,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayFields_Result::Decode(::fidl::Dec
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayFields_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2101,6 +2119,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2133,6 +2153,7 @@ UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response& UnknownInteractionsPro
 }
 UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response& UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -2306,6 +2327,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnion_Result::Decode(::fidl::Deco
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayUnion_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2638,6 +2661,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTable_Result::Decode(::fidl::Deco
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayTable_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2910,6 +2935,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayErr_Result::Decode(::fidl::Decode
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -3195,6 +3222,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayFieldsErr_Result::Decode(::fidl::
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -3384,6 +3413,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response::Decode(::fidl:
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -3416,6 +3447,7 @@ UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response& UnknownInteractions
 }
 UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response& UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -3627,6 +3659,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Result::Decode(::fidl::D
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -4010,6 +4044,8 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Result::Decode(::fidl::D
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -4228,6 +4264,8 @@ void UnknownInteractionsProtocolStrictEventUnionRequest::Decode(::fidl::Decoder*
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocolStrictEventUnionRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -4260,6 +4298,7 @@ UnknownInteractionsProtocolStrictEventUnionRequest& UnknownInteractionsProtocolS
 }
 UnknownInteractionsProtocolStrictEventUnionRequest& UnknownInteractionsProtocolStrictEventUnionRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsProtocolStrictEventUnionRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -4560,6 +4599,8 @@ void UnknownInteractionsProtocolFlexibleEventUnionRequest::Decode(::fidl::Decode
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsProtocolFlexibleEventUnionRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -4592,6 +4633,7 @@ UnknownInteractionsProtocolFlexibleEventUnionRequest& UnknownInteractionsProtoco
 }
 UnknownInteractionsProtocolFlexibleEventUnionRequest& UnknownInteractionsProtocolFlexibleEventUnionRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsProtocolFlexibleEventUnionRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -4892,6 +4934,8 @@ void UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -4924,6 +4968,7 @@ UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse& UnknownInteractionsAja
 }
 UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse& UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -5253,6 +5298,8 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayErr_Result::Decode(::fidl::Deco
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocol_StrictTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -5487,6 +5534,8 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayFieldsErr_Result::Decode(::fidl
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocol_StrictTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -5663,6 +5712,8 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response::Decode(::fid
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -5695,6 +5746,7 @@ UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response& UnknownInteractio
 }
 UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -5868,6 +5920,8 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Result::Decode(::fidl:
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -6200,6 +6254,8 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Result::Decode(::fidl:
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -6405,6 +6461,8 @@ void UnknownInteractionsAjarProtocolStrictEventUnionRequest::Decode(::fidl::Deco
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocolStrictEventUnionRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -6437,6 +6495,7 @@ UnknownInteractionsAjarProtocolStrictEventUnionRequest& UnknownInteractionsAjarP
 }
 UnknownInteractionsAjarProtocolStrictEventUnionRequest& UnknownInteractionsAjarProtocolStrictEventUnionRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsAjarProtocolStrictEventUnionRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -6737,6 +6796,8 @@ void UnknownInteractionsAjarProtocolFlexibleEventUnionRequest::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarProtocolFlexibleEventUnionRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -6769,6 +6830,7 @@ UnknownInteractionsAjarProtocolFlexibleEventUnionRequest& UnknownInteractionsAja
 }
 UnknownInteractionsAjarProtocolFlexibleEventUnionRequest& UnknownInteractionsAjarProtocolFlexibleEventUnionRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsAjarProtocolFlexibleEventUnionRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -7069,6 +7131,8 @@ void UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse::Decode(::fidl::
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -7101,6 +7165,7 @@ UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse& UnknownInteractionsC
 }
 UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse& UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -7430,6 +7495,8 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayErr_Result::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocol_StrictTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -7664,6 +7731,8 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayFieldsErr_Result::Decode(::fi
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocol_StrictTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -7840,6 +7909,8 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response::Decode(::f
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -7872,6 +7943,7 @@ UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response& UnknownInteract
 }
 UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -8045,6 +8117,8 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Result::Decode(::fid
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -8377,6 +8451,8 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Result::Decode(::fid
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -8582,6 +8658,8 @@ void UnknownInteractionsClosedProtocolStrictEventUnionRequest::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedProtocolStrictEventUnionRequest::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -8614,6 +8692,7 @@ UnknownInteractionsClosedProtocolStrictEventUnionRequest& UnknownInteractionsClo
 }
 UnknownInteractionsClosedProtocolStrictEventUnionRequest& UnknownInteractionsClosedProtocolStrictEventUnionRequest::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsClosedProtocolStrictEventUnionRequest::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -8914,6 +8993,8 @@ void UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse::Decode(::fidl::
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -8946,6 +9027,7 @@ UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse& UnknownInteractionsD
 }
 UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse& UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -9275,6 +9357,8 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayErr_Result::Decode(::fidl::De
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_StrictTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -9509,6 +9593,8 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayFieldsErr_Result::Decode(::fi
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_StrictTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -9685,6 +9771,8 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response::Decode(::f
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -9717,6 +9805,7 @@ UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response& UnknownInteract
 }
 UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -9890,6 +9979,8 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Result::Decode(::fid
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -10222,6 +10313,8 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Result::Decode(::fid
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -10456,6 +10549,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWay_Result::Decode(::fidl::Dec
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWay_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -10690,6 +10785,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayFields_Result::Decode(::fid
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayFields_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -10866,6 +10963,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response::Decode(::fi
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -10898,6 +10997,7 @@ UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response& UnknownInteracti
 }
 UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response& UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -11071,6 +11171,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Result::Decode(::fidl
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -11403,6 +11505,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Result::Decode(::fidl
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -11675,6 +11779,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayErr_Result::Decode(::fidl::
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -11960,6 +12066,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayFieldsErr_Result::Decode(::
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -12149,6 +12257,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response::Decode(:
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -12181,6 +12291,7 @@ UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response& UnknownIntera
 }
 UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response& UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -12392,6 +12503,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Result::Decode(::f
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -12775,6 +12888,8 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Result::Decode(::f
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -12993,6 +13108,8 @@ void UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse::Decode(::fi
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -13025,6 +13142,7 @@ UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse& UnknownInteracti
 }
 UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse& UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -13354,6 +13472,8 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayErr_Result::Decode(::fidl
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarDriverProtocol_StrictTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -13588,6 +13708,8 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayFieldsErr_Result::Decode(
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarDriverProtocol_StrictTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -13764,6 +13886,8 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response::Decode
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -13796,6 +13920,7 @@ UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response& UnknownInte
 }
 UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -13969,6 +14094,8 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Result::Decode(:
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -14301,6 +14428,8 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Result::Decode(:
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -14506,6 +14635,8 @@ void UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse::Decode(::
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -14538,6 +14669,7 @@ UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse& UnknownInterac
 }
 UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse& UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -14867,6 +14999,8 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayErr_Result::Decode(::fi
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedDriverProtocol_StrictTwoWayErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -15101,6 +15235,8 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayFieldsErr_Result::Decod
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedDriverProtocol_StrictTwoWayFieldsErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -15277,6 +15413,8 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response::Deco
       ::fidl::Decode(_decoder, &value->some_field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -15309,6 +15447,7 @@ UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response& UnknownIn
 }
 UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response& UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::unknowninteractions::UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -15482,6 +15621,8 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Result::Decode
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -15814,6 +15955,8 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Result::Decode
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::unknowninteractions::UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }

@@ -820,6 +820,8 @@ void StatusUnion::Decode(::fidl::Decoder* _decoder, StatusUnion* value, size_t o
       ::fidl::Decode(_decoder, &value->status_vector_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::StatusUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -870,6 +872,7 @@ StatusUnion& StatusUnion::set_status_vector(::std::vector<int32_t> value) {
 }
 StatusUnion& StatusUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::zxtypes::StatusUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -1110,6 +1113,8 @@ void StatusUnionAlias::Decode(::fidl::Decoder* _decoder, StatusUnionAlias* value
       ::fidl::Decode(_decoder, &value->status_vector_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::StatusUnionAlias::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -1160,6 +1165,7 @@ StatusUnionAlias& StatusUnionAlias::set_status_vector(::std::vector<int32_t> val
 }
 StatusUnionAlias& StatusUnionAlias::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::zxtypes::StatusUnionAlias::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -1441,6 +1447,8 @@ void StatusProtocol_A_Result::Decode(::fidl::Decoder* _decoder, StatusProtocol_A
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::StatusProtocol_A_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1755,6 +1763,8 @@ void StatusProtocol_B_Result::Decode(::fidl::Decoder* _decoder, StatusProtocol_B
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::StatusProtocol_B_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2644,6 +2654,8 @@ void ResultUnion::Decode(::fidl::Decoder* _decoder, ResultUnion* value, size_t o
       ::fidl::Decode(_decoder, &value->result_vector_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::ResultUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2694,6 +2706,7 @@ ResultUnion& ResultUnion::set_result_vector(::std::vector<int32_t> value) {
 }
 ResultUnion& ResultUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::zxtypes::ResultUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -2934,6 +2947,8 @@ void ResultUnionAlias::Decode(::fidl::Decoder* _decoder, ResultUnionAlias* value
       ::fidl::Decode(_decoder, &value->result_vector_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::ResultUnionAlias::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2984,6 +2999,7 @@ ResultUnionAlias& ResultUnionAlias::set_result_vector(::std::vector<int32_t> val
 }
 ResultUnionAlias& ResultUnionAlias::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::zxtypes::ResultUnionAlias::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -3265,6 +3281,8 @@ void ResultProtocol_A_Result::Decode(::fidl::Decoder* _decoder, ResultProtocol_A
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::ResultProtocol_A_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -3579,6 +3597,8 @@ void ResultProtocol_B_Result::Decode(::fidl::Decoder* _decoder, ResultProtocol_B
       ::fidl::Decode(_decoder, &value->framework_err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::zxtypes::ResultProtocol_B_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }

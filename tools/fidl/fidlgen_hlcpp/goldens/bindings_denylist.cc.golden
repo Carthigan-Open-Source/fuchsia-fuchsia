@@ -207,6 +207,8 @@ void DenyEachBinding_OnlyDenyDart_Result::Decode(::fidl::Decoder* _decoder, Deny
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::bindingsdenylist::DenyEachBinding_OnlyDenyDart_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -469,6 +471,8 @@ void DenyEachBinding_OnlyDenyPython_Result::Decode(::fidl::Decoder* _decoder, De
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::bindingsdenylist::DenyEachBinding_OnlyDenyPython_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -731,6 +735,8 @@ void DenyEachBinding_OnlyDenyRust_Result::Decode(::fidl::Decoder* _decoder, Deny
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::bindingsdenylist::DenyEachBinding_OnlyDenyRust_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -993,6 +999,8 @@ void DenyEachBinding_OnlyDenySyzkaller_Result::Decode(::fidl::Decoder* _decoder,
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::bindingsdenylist::DenyEachBinding_OnlyDenySyzkaller_Result::Tag::Invalid):
+      break;
     default: {
       break;
     }

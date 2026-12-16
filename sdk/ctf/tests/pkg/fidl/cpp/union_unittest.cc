@@ -4,7 +4,10 @@
 
 #include <fidl/test/misc/cpp/fidl.h>
 #include <lib/fidl/cpp/comparison.h>
+#include <lib/fidl/cpp/decoder.h>
 
+#include <cstring>
+#include <new>
 #include <vector>
 
 #include <zxtest/zxtest.h>
@@ -114,6 +117,67 @@ TEST(Union, DecodeRejectsInvalidTagOrdinal) {
             0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
       {}, ZX_ERR_INVALID_ARGS);
 }
+
+TEST(Union, DecodeInvalidTagDirectlyLeavesStorageUntouched) {
+  using test::misc::SampleUnion;
+
+  alignas(FIDL_ALIGNMENT) uint8_t bytes[] = {
+      0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+      0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x00,
+  };
+  HLCPPIncomingBody body(BytePart(bytes, sizeof(bytes), sizeof(bytes)), HandleInfoPart());
+  Decoder decoder(std::move(body));
+
+  alignas(SampleUnion) uint8_t storage[sizeof(SampleUnion)];
+  std::memset(storage, 0x5a, sizeof(storage));
+  auto* fresh = new (storage) SampleUnion();
+  uint8_t before[sizeof(SampleUnion)];
+  std::memcpy(before, storage, sizeof(storage));
+
+  SampleUnion::Decode(&decoder, fresh, 0);
+  EXPECT_EQ(0, std::memcmp(before, storage, sizeof(storage)));
+  EXPECT_TRUE(fresh->has_invalid_tag());
+  EXPECT_EQ(fresh->Which(), SampleUnion::Tag::Invalid);
+  EXPECT_EQ(fresh->UnknownBytes(), nullptr);
+  fresh->~SampleUnion();
+
+  SampleUnion reused_known = SampleUnion::WithI(42);
+  SampleUnion::Decode(&decoder, &reused_known, 0);
+  EXPECT_TRUE(reused_known.has_invalid_tag());
+  EXPECT_EQ(reused_known.Which(), SampleUnion::Tag::Invalid);
+  EXPECT_EQ(reused_known.UnknownBytes(), nullptr);
+
+  SampleUnion reused_unknown;
+  reused_unknown.SetUnknownData(999u, {0xaa, 0xbb, 0xcc, 0xdd});
+  SampleUnion::Decode(&decoder, &reused_unknown, 0);
+  EXPECT_TRUE(reused_unknown.has_invalid_tag());
+  EXPECT_EQ(reused_unknown.Which(), SampleUnion::Tag::Invalid);
+  EXPECT_EQ(reused_unknown.UnknownBytes(), nullptr);
+}
+
+#ifdef __Fuchsia__
+TEST(Union, SetUnknownDataRejectsInvalidTag) {
+  using test::misc::SampleUnion;
+
+  // Pass an empty vector so no heap allocation happens before ZX_ASSERT traps;
+  // zxtest::ASSERT_DEATH exits the crashing thread without unwinding stack frames,
+  // which would otherwise leak a temporary buffer under LeakSanitizer.
+  ASSERT_DEATH([]() {
+    SampleUnion u;
+    u.SetUnknownData(static_cast<fidl_union_tag_t>(SampleUnion::Tag::Invalid), {});
+  });
+}
+
+TEST(Union, SetUnknownDataRejectsKnownTag) {
+  using test::misc::SampleUnion;
+
+  // Pass an empty vector so no heap allocation happens before ZX_ASSERT traps.
+  ASSERT_DEATH([]() {
+    SampleUnion u;
+    u.SetUnknownData(static_cast<fidl_union_tag_t>(SampleUnion::Tag::kI), {});
+  });
+}
+#endif  // __Fuchsia__
 
 }  // namespace
 }  // namespace fidl

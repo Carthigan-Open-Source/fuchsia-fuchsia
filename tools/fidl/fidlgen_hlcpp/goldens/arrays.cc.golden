@@ -452,6 +452,8 @@ void UnionSmallArray::Decode(::fidl::Decoder* _decoder, UnionSmallArray* value, 
       ::fidl::Decode(_decoder, &value->a_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::arrays::UnionSmallArray::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -605,6 +607,8 @@ void UnionLargeArray::Decode(::fidl::Decoder* _decoder, UnionLargeArray* value, 
       ::fidl::Decode(_decoder, &value->a_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::arrays::UnionLargeArray::Tag::Invalid):
+      break;
     default: {
       break;
     }

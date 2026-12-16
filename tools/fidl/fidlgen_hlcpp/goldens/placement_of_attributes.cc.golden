@@ -292,6 +292,8 @@ void ExampleUnion::Decode(::fidl::Decoder* _decoder, ExampleUnion* value, size_t
       ::fidl::Decode(_decoder, &value->variant_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::placementofattributes::ExampleUnion::Tag::Invalid):
+      break;
     default: {
       break;
     }

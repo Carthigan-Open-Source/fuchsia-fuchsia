@@ -148,6 +148,8 @@ void StrictUnion::Decode(::fidl::Decoder* _decoder, StrictUnion* value, size_t o
       ::fidl::Decode(_decoder, &value->Field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::doccomments::StrictUnion::Tag::Invalid):
+      break;
     default: {
       break;
     }
@@ -308,6 +310,8 @@ void FlexibleUnion::Decode(::fidl::Decoder* _decoder, FlexibleUnion* value, size
       ::fidl::Decode(_decoder, &value->Field_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::doccomments::FlexibleUnion::Tag::Invalid):
+      break;
     default: {
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -339,6 +343,7 @@ FlexibleUnion& FlexibleUnion::set_Field(int32_t value) {
 }
 FlexibleUnion& FlexibleUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::doccomments::FlexibleUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }

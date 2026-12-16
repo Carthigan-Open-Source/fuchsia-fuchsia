@@ -211,6 +211,8 @@ void PizzaOrPasta::Decode(::fidl::Decoder* _decoder, PizzaOrPasta* value, size_t
       ::fidl::Decode(_decoder, &value->pasta_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::PizzaOrPasta::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -422,6 +424,8 @@ void ExplicitPizzaOrPasta::Decode(::fidl::Decoder* _decoder, ExplicitPizzaOrPast
       ::fidl::Decode(_decoder, &value->pasta_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::ExplicitPizzaOrPasta::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -646,6 +650,8 @@ void FlexiblePizzaOrPasta::Decode(::fidl::Decoder* _decoder, FlexiblePizzaOrPast
       ::fidl::Decode(_decoder, &value->pasta_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::FlexiblePizzaOrPasta::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -688,6 +694,7 @@ FlexiblePizzaOrPasta& FlexiblePizzaOrPasta::set_pasta(::test::union_::Pasta valu
 }
 FlexiblePizzaOrPasta& FlexiblePizzaOrPasta::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::FlexiblePizzaOrPasta::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -872,6 +879,8 @@ void StrictPizzaOrPasta::Decode(::fidl::Decoder* _decoder, StrictPizzaOrPasta* v
       ::fidl::Decode(_decoder, &value->pasta_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::StrictPizzaOrPasta::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1121,6 +1130,8 @@ void Union::Decode(::fidl::Decoder* _decoder, Union* value, size_t offset) {
       ::fidl::Decode(_decoder, &value->VectorStringAlsoNeedsConstructor_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::Union::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1396,6 +1407,8 @@ void FlexibleUnion::Decode(::fidl::Decoder* _decoder, FlexibleUnion* value, size
       ::fidl::Decode(_decoder, &value->VectorStringAlsoNeedsConstructor_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::FlexibleUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -1446,6 +1459,7 @@ FlexibleUnion& FlexibleUnion::set_VectorStringAlsoNeedsConstructor(::std::vector
 }
 FlexibleUnion& FlexibleUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::FlexibleUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -1673,6 +1687,8 @@ void StrictUnion::Decode(::fidl::Decoder* _decoder, StrictUnion* value, size_t o
       ::fidl::Decode(_decoder, &value->VectorStringAlsoNeedsConstructor_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::StrictUnion::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1851,6 +1867,8 @@ void FieldCollision::Decode(::fidl::Decoder* _decoder, FieldCollision* value, si
       ::fidl::Decode(_decoder, &value->field_collision_tag_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::FieldCollision::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2041,6 +2059,8 @@ void ExplicitUnion::Decode(::fidl::Decoder* _decoder, ExplicitUnion* value, size
       ::fidl::Decode(_decoder, &value->StringNeedsConstructor_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::ExplicitUnion::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2242,6 +2262,8 @@ void ReverseOrdinalUnion::Decode(::fidl::Decoder* _decoder, ReverseOrdinalUnion*
       ::fidl::Decode(_decoder, &value->second_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::ReverseOrdinalUnion::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2487,6 +2509,8 @@ void FlexibleFoo::Decode(::fidl::Decoder* _decoder, FlexibleFoo* value, size_t o
       ::fidl::Decode(_decoder, &value->i_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::FlexibleFoo::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2528,6 +2552,7 @@ FlexibleFoo& FlexibleFoo::set_i(int32_t value) {
 }
 FlexibleFoo& FlexibleFoo::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::FlexibleFoo::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -2707,6 +2732,8 @@ void StrictFoo::Decode(::fidl::Decoder* _decoder, StrictFoo* value, size_t offse
       ::fidl::Decode(_decoder, &value->i_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::StrictFoo::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2925,6 +2952,8 @@ void ExplicitFoo::Decode(::fidl::Decoder* _decoder, ExplicitFoo* value, size_t o
       ::fidl::Decode(_decoder, &value->s_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::ExplicitFoo::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -2966,6 +2995,7 @@ ExplicitFoo& ExplicitFoo::set_s(::std::string value) {
 }
 ExplicitFoo& ExplicitFoo::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::ExplicitFoo::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -3145,6 +3175,8 @@ void ExplicitStrictFoo::Decode(::fidl::Decoder* _decoder, ExplicitStrictFoo* val
       ::fidl::Decode(_decoder, &value->s_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::ExplicitStrictFoo::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -3359,6 +3391,8 @@ void OlderSimpleUnion::Decode(::fidl::Decoder* _decoder, OlderSimpleUnion* value
       ::fidl::Decode(_decoder, &value->f_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::OlderSimpleUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -3399,6 +3433,7 @@ OlderSimpleUnion& OlderSimpleUnion::set_f(float value) {
 }
 OlderSimpleUnion& OlderSimpleUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::OlderSimpleUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -3632,6 +3667,8 @@ void NewerSimpleUnion::Decode(::fidl::Decoder* _decoder, NewerSimpleUnion* value
       ::fidl::Decode(_decoder, &value->v_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::NewerSimpleUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -3682,6 +3719,7 @@ NewerSimpleUnion& NewerSimpleUnion::set_v(::std::vector<::std::string> value) {
 }
 NewerSimpleUnion& NewerSimpleUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::NewerSimpleUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -3905,6 +3943,8 @@ void StrictSimpleUnion::Decode(::fidl::Decoder* _decoder, StrictSimpleUnion* val
       ::fidl::Decode(_decoder, &value->s_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::StrictSimpleUnion::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -4127,6 +4167,8 @@ void UnionContainingEmptyStruct::Decode(::fidl::Decoder* _decoder, UnionContaini
       ::fidl::Decode(_decoder, &value->empty_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::UnionContainingEmptyStruct::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -4160,6 +4202,7 @@ UnionContainingEmptyStruct& UnionContainingEmptyStruct::set_empty(::test::union_
 }
 UnionContainingEmptyStruct& UnionContainingEmptyStruct::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::UnionContainingEmptyStruct::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -4296,6 +4339,8 @@ void StrictBoundedUnion::Decode(::fidl::Decoder* _decoder, StrictBoundedUnion* v
       ::fidl::Decode(_decoder, &value->v_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::StrictBoundedUnion::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -4584,6 +4629,8 @@ void ExplicitFlexibleUnion::Decode(::fidl::Decoder* _decoder, ExplicitFlexibleUn
       ::fidl::Decode(_decoder, &value->f_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::ExplicitFlexibleUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -4624,6 +4671,7 @@ ExplicitFlexibleUnion& ExplicitFlexibleUnion::set_f(float value) {
 }
 ExplicitFlexibleUnion& ExplicitFlexibleUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::ExplicitFlexibleUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -4812,6 +4860,8 @@ void UnionWithAttributes::Decode(::fidl::Decoder* _decoder, UnionWithAttributes*
       ::fidl::Decode(_decoder, &value->x_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::union_::UnionWithAttributes::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -4844,6 +4894,7 @@ UnionWithAttributes& UnionWithAttributes::set_x(int64_t value) {
 }
 UnionWithAttributes& UnionWithAttributes::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::UnionWithAttributes::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -4960,6 +5011,7 @@ zx_status_t EmptyFlexibleUnion::Clone(EmptyFlexibleUnion* result) const {
 }
 EmptyFlexibleUnion& EmptyFlexibleUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::union_::EmptyFlexibleUnion::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }

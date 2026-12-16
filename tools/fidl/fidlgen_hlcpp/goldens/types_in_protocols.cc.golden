@@ -217,6 +217,8 @@ void Union::Decode(::fidl::Decoder* _decoder, Union* value, size_t offset) {
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Union::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
@@ -249,6 +251,7 @@ Union& Union::set_b(bool value) {
 }
 Union& Union::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::typesinprotocols::Union::Tag::kUnknown);
   unknown_data_ = std::move(bytes);
   return *this;
 }
@@ -483,6 +486,8 @@ void ResourceUnion::Decode(::fidl::Decoder* _decoder, ResourceUnion* value, size
       ::fidl::Decode(_decoder, &value->b_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::ResourceUnion::Tag::Invalid):
+      break;
     default: {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.bytes.resize(unknown_info.num_bytes);
@@ -516,6 +521,7 @@ ResourceUnion& ResourceUnion::set_b(bool value) {
 }
 ResourceUnion& ResourceUnion::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles) {
   EnsureStorageInitialized(ordinal);
+  ZX_ASSERT(Which() == ::test::typesinprotocols::ResourceUnion::Tag::kUnknown);
   unknown_data_.bytes = std::move(bytes);
   unknown_data_.handles = std::move(handles);
   return *this;
@@ -1436,6 +1442,8 @@ void Protocol_ErrorBasic_Result::Decode(::fidl::Decoder* _decoder, Protocol_Erro
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorBasic_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1641,6 +1649,8 @@ void Protocol_ErrorCompound_Result::Decode(::fidl::Decoder* _decoder, Protocol_E
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorCompound_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -1846,6 +1856,8 @@ void Protocol_ErrorArrayBasic_Result::Decode(::fidl::Decoder* _decoder, Protocol
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorArrayBasic_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2051,6 +2063,8 @@ void Protocol_ErrorArrayCompound_Result::Decode(::fidl::Decoder* _decoder, Proto
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorArrayCompound_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2256,6 +2270,8 @@ void Protocol_ErrorVectorBasic_Result::Decode(::fidl::Decoder* _decoder, Protoco
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorVectorBasic_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2461,6 +2477,8 @@ void Protocol_ErrorVectorCompound_Result::Decode(::fidl::Decoder* _decoder, Prot
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorVectorCompound_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2666,6 +2684,8 @@ void Protocol_ErrorVectorOptional_Result::Decode(::fidl::Decoder* _decoder, Prot
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorVectorOptional_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -2871,6 +2891,8 @@ void Protocol_ErrorArrayVectorNested_Result::Decode(::fidl::Decoder* _decoder, P
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorArrayVectorNested_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
@@ -3078,6 +3100,8 @@ void Protocol_ErrorResource_Result::Decode(::fidl::Decoder* _decoder, Protocol_E
       ::fidl::Decode(_decoder, &value->err_, value_offset);
       break;
     }
+    case static_cast<fidl_union_tag_t>(::test::typesinprotocols::Protocol_ErrorResource_Result::Tag::Invalid):
+      break;
     default: {
   break;
     }
