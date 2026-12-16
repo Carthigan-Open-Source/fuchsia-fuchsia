@@ -1605,7 +1605,7 @@ impl DirEntry {
         // Renaming a file updates its ctime.
         renamed.node.update_ctime();
 
-        let mode = renamed.node.info().mode;
+        let mode = renamed.node.file_type();
         if let Some(hook) =
             current_task.kernel().expando.peek::<Arc<dyn inotify_hook::NotifyHook>>()
         {
@@ -1871,7 +1871,7 @@ impl DirEntry {
     }
 
     fn notify_watchers(&self, event_mask: InotifyMask, is_dead: bool) {
-        let mode = self.node.cached_file_mode();
+        let mode = self.node.file_type();
         self.notify_parent(event_mask, mode, is_dead);
         if self.node.has_inotify_watchers() {
             self.node.notify(event_mask, 0, Default::default(), mode, is_dead);
@@ -1880,7 +1880,7 @@ impl DirEntry {
 
     /// Notifies parents about creation, and notifies current node about link_count change.
     fn notify_creation(&self) {
-        let mode = self.node.info().mode;
+        let mode = self.node.file_type();
         if Arc::strong_count(&self.node) > 1 {
             // Notify about link change only if there is already a hardlink.
             self.node.notify(InotifyMask::ATTRIB, 0, Default::default(), mode, false);
@@ -1892,7 +1892,7 @@ impl DirEntry {
     /// last hardlink, and drops the DirEntryHandle kept by Inotify.
     /// Parent is also notified about deletion.
     fn notify_deletion(&self) {
-        let mode = self.node.info().mode;
+        let mode = self.node.file_type();
         if !mode.is_dir() {
             // Linux notifies link count change for non-directories.
             self.node.notify(InotifyMask::ATTRIB, 0, Default::default(), mode, false);

@@ -1066,9 +1066,7 @@ impl StarnixNodeConnection {
                     return error!(EINVAL);
                 }
                 let requested_fmt = requested_mode.fmt();
-                if requested_fmt != FileMode::EMPTY
-                    && requested_fmt != file.node().cached_file_mode().fmt()
-                {
+                if requested_fmt != FileMode::EMPTY && requested_fmt != file.node().file_type() {
                     return error!(EINVAL);
                 }
                 Some(requested_mode & FileMode::PERMISSIONS)

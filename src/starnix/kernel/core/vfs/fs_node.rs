@@ -64,7 +64,7 @@ use starnix_uapi::{
     XATTR_USER_PREFIX, errno, error, fsverity_descriptor, gid_t, ino_t, statx, statx_timestamp,
     timespec, uapi, uid_t,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,10 +160,9 @@ pub struct FsNode {
     /// [`FileSystem::timestamp_policy`] at node creation and immutable thereafter.
     timestamp_policy: TimestampPolicy,
 
-    /// Copy of `info.mode` that can be read without taking the `info` lock. Every path that
-    /// changes `info.mode` must update it through `sync_cached_mode`. Used for lock-free file type
-    /// checks.
-    cached_mode: AtomicU32,
+    /// Immutable file type (`FileMode::IFMT`) captured from `info.mode` at node creation.
+    /// Used for lock-free file type checks.
+    file_type: FileMode,
 
     /// The FsNodeOps for this FsNode.
     ///
@@ -930,6 +929,10 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// File systems that keep the FsNodeInfo up-to-date do not need to
     /// override this function.
     ///
+    /// Implementations must preserve `info.mode.fmt()` (`FileMode::IFMT`) after
+    /// node creation; violating this triggers a debug assertion in
+    /// [`FsNode::fetch_and_refresh_info_with_flags`].
+    ///
     /// Return a read guard for the updated information.
     fn fetch_and_refresh_info<'a>(
         &self,
@@ -1546,8 +1549,8 @@ impl FsNode {
             }
         }
 
-        let is_blk = info.mode.is_blk();
-        let cached_mode = AtomicU32::new(info.mode.bits());
+        let file_type = info.mode.fmt();
+        let is_blk = file_type.is_blk();
         let fs_lockdep_type = fs.fs_lockdep_type();
         let info_lock = match fs_lockdep_type {
             FsLockDepType::Normal => DynamicLockDepRwLock::new::<FsNodeInfoLevel>(info),
@@ -1568,7 +1571,7 @@ impl FsNode {
             ino,
             flags: flags.into(),
             timestamp_policy: fs.timestamp_policy(),
-            cached_mode,
+            file_type,
             ops,
             fs: Arc::downgrade(fs),
             info: info_lock,
@@ -2807,7 +2810,9 @@ impl FsNode {
     /// # Panics
     ///
     /// Panics if `mutator` modifies `info.time_status_change`, which is managed by this method
-    /// (updated locally only when `!self.fs_manages_timestamps()`).
+    /// (updated locally only when `!self.fs_manages_timestamps()`). In debug builds, also panics
+    /// if `mutator` changes `info.mode.fmt()` (`FileMode::IFMT`), which is immutable after node
+    /// creation.
     ///
     /// # Errors
     ///
@@ -2856,8 +2861,10 @@ impl FsNode {
 
         self.check_no_exec_seal(info.mode, new_info.mode)?;
 
-        // `mutator`s should not update the attribute change time, which is managed by this API.
+        // `mutator`s should not update the attribute change time, which is managed by this API,
+        // or the file type (`FileMode::IFMT`), which is immutable after node creation.
         assert_eq!(info.time_status_change, new_info.time_status_change);
+        debug_assert_eq!(self.file_type, new_info.mode.fmt());
         let requested_attrs = requested.difference(FsNodeAttrFlags::FORCE);
         if *info == new_info && requested_attrs.is_empty() {
             debug_assert!(!kill_priv);
@@ -2937,7 +2944,6 @@ impl FsNode {
         } else {
             self.update_has_no_privileges(&info);
         }
-        self.sync_cached_mode(info.mode);
         Ok(())
     }
 
@@ -3078,60 +3084,45 @@ impl FsNode {
         });
     }
 
-    /// Returns the lock-free copy of `info.mode` maintained by `sync_cached_mode`.
-    ///
-    /// Callers outside the `info` lock should rely only on the immutable `FileMode::IFMT`
-    /// file-type bits. Permission and set-ID bits in this cache are unsynchronized and may be
-    /// unrefreshed, so callers inspecting them must go through `info()` or
-    /// `fetch_and_refresh_info()`.
+    /// Returns the immutable file type (`FileMode::IFMT`) of this node without taking `info`.
     #[inline]
-    pub(super) fn cached_file_mode(&self) -> FileMode {
-        FileMode::from_bits(self.cached_mode.load(Ordering::Relaxed))
-    }
-
-    /// Updates the lock-free copy of the mode. `update_info` and `update_attributes` call this
-    /// already; `FsNodeOps` that write `info` directly must call it with the new `info.mode`.
-    #[inline]
-    pub fn sync_cached_mode(&self, mode: FileMode) {
-        let bits = mode.bits();
-        if self.cached_mode.load(Ordering::Relaxed) != bits {
-            self.cached_mode.store(bits, Ordering::Relaxed);
-        }
+    pub(super) fn file_type(&self) -> FileMode {
+        self.file_type
     }
 
     /// Whether this node is a regular file.
     pub fn is_reg(&self) -> bool {
-        self.cached_file_mode().is_reg()
+        self.file_type.is_reg()
     }
 
     /// Whether this node is a block device.
     pub fn is_blk(&self) -> bool {
-        self.cached_file_mode().is_blk()
+        self.file_type.is_blk()
     }
 
     /// Whether this node is a directory.
     pub fn is_dir(&self) -> bool {
-        self.cached_file_mode().is_dir()
+        self.file_type.is_dir()
     }
 
     /// Whether this node is a socket.
     pub fn is_sock(&self) -> bool {
-        self.cached_file_mode().is_sock()
+        self.file_type.is_sock()
     }
 
     /// Whether this node is a FIFO.
     pub fn is_fifo(&self) -> bool {
-        self.cached_file_mode().is_fifo()
+        self.file_type.is_fifo()
     }
 
     /// Whether this node is a symbolic link.
     pub fn is_lnk(&self) -> bool {
-        self.cached_file_mode().is_lnk()
+        self.file_type.is_lnk()
     }
 
     /// Whether this node is a special file (device, FIFO, or socket).
     pub fn is_special(&self) -> bool {
-        self.cached_file_mode().is_special()
+        self.file_type.is_special()
     }
 
     pub fn dev(&self) -> DeviceId {
@@ -3501,10 +3492,16 @@ impl FsNode {
     ) -> Result<LockDepReadGuard<'_, FsNodeInfo>, Errno> {
         let info = self.ops().fetch_and_refresh_info(self, current_task, &self.info, flags)?;
         self.update_has_no_privileges(&info);
-        self.sync_cached_mode(info.mode);
+        debug_assert_eq!(self.file_type, info.mode.fmt());
         Ok(info)
     }
 
+    /// Updates this node's [`FsNodeInfo`] while holding the `info` write lock.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, panics if `mutator` changes `info.mode.fmt()` (`FileMode::IFMT`), which
+    /// is immutable after node creation.
     pub fn update_info<F, T>(&self, mutator: F) -> T
     where
         F: FnOnce(&mut LockDepWriteGuard<'_, FsNodeInfo>) -> T,
@@ -3512,7 +3509,7 @@ impl FsNode {
         let mut info = self.info.write();
         let result = mutator(&mut info);
         self.update_has_no_privileges(&info);
-        self.sync_cached_mode(info.mode);
+        debug_assert_eq!(self.file_type, info.mode.fmt());
         result
     }
 
@@ -3972,7 +3969,7 @@ mod tests {
     };
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use zerocopy::IntoBytes;
 
     fn make_v2_file_cap(cap: Capabilities) -> vfs_cap_data {
@@ -4020,13 +4017,14 @@ mod tests {
             let created = current_task
                 .fs()
                 .root()
-                .create_node(&current_task, "zero".into(), FileMode::IFCHR, DeviceId::ZERO)
+                .create_node(&current_task, "sock".into(), mode!(IFSOCK, 0o600), DeviceId::NONE)
                 .expect("create_node");
             let node = &created.entry.node;
-            assert!(!node.is_sock());
+            assert_eq!(node.file_type(), FileMode::IFSOCK);
+            assert!(node.is_sock());
             assert!(!node.is_reg());
             node.update_info(|info| {
-                info.mode = FileMode::IFSOCK;
+                info.chmod(FileMode::from_bits(0o640));
                 info.size = 1;
                 info.blocks = 2;
                 info.blksize = 4;
@@ -4038,11 +4036,9 @@ mod tests {
                 info.time_modify = UtcInstant::from_nanos(3);
                 info.rdev = DeviceId::new(13, 13);
             });
-            assert!(node.is_sock());
-            assert!(!node.is_reg());
             let stat = node.stat(&current_task).expect("stat");
 
-            assert_eq!(stat.st_mode, FileMode::IFSOCK.bits());
+            assert_eq!(stat.st_mode, mode!(IFSOCK, 0o640).bits());
             assert_eq!(stat.st_size, 1);
             assert_eq!(stat.st_blksize, 4);
             assert_eq!(stat.st_blocks, 2);
@@ -4058,9 +4054,8 @@ mod tests {
             assert_eq!(stat.st_rdev, DeviceId::new(13, 13).bits());
 
             node.chmod(&current_task, &created.mount, FileMode::from_bits(0o755)).expect("chmod");
-            assert_eq!(node.cached_file_mode(), FileMode::IFSOCK | FileMode::from_bits(0o755));
-            assert!(node.is_sock());
-            assert!(!node.is_reg());
+            assert_eq!(node.info().mode, mode!(IFSOCK, 0o755));
+            assert_eq!(node.file_type(), FileMode::IFSOCK);
         })
         .await;
     }
@@ -6267,7 +6262,6 @@ mod tests {
             assert_eq!(info.uid, 1000);
             assert_eq!(info.gid, 1000);
             assert_eq!(info.mode, mode!(IFREG, 0o644));
-            assert_eq!(fixture.node.cached_file_mode(), mode!(IFREG, 0o644));
             assert_eq!(info.time_access, initial_atime);
             assert_eq!(info.time_modify, initial_mtime);
             assert_eq!(info.time_status_change, initial_ctime);

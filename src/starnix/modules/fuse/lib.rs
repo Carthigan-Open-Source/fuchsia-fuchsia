@@ -635,13 +635,12 @@ impl FuseNode {
         info: &DynamicLockDepRwLock<FsNodeInfo>,
         audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
-        let info = self.refresh_expired_node_attributes(node, current_task, info)?;
+        let info = self.refresh_expired_node_attributes(current_task, info)?;
         node.default_check_access_impl(current_task, permission_flags, reason, info, audit_context)
     }
 
     fn refresh_expired_node_attributes<'a>(
         &self,
-        node: &FsNode,
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
@@ -670,12 +669,11 @@ impl FuseNode {
         }
 
         // Force a refresh of cached attributes.
-        self.fetch_and_refresh_info_impl(node, current_task, info)
+        self.fetch_and_refresh_info_impl(current_task, info)
     }
 
     fn fetch_and_refresh_info_impl<'a>(
         &self,
-        node: &FsNode,
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
@@ -693,7 +691,6 @@ impl FuseNode {
             attr,
             attr_valid_to_duration(attr_valid, attr_valid_nsec),
         )?;
-        node.sync_cached_mode(info.mode);
         Ok(LockDepWriteGuard::downgrade(info))
     }
 
@@ -1679,7 +1676,7 @@ impl FsNodeOps for FuseNode {
                 if !now || security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
                     return Ok(());
                 }
-                let node_uid = self.refresh_expired_node_attributes(node, current_task, info)?.uid;
+                let node_uid = self.refresh_expired_node_attributes(current_task, info)?.uid;
                 if current_task.current_creds().fsuid == node_uid {
                     return Ok(());
                 }
@@ -2001,7 +1998,7 @@ impl FsNodeOps for FuseNode {
 
     fn fetch_and_refresh_info<'a>(
         &self,
-        node: &FsNode,
+        _node: &FsNode,
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
@@ -2019,7 +2016,7 @@ impl FsNodeOps for FuseNode {
         // NOTE: Do not be tempted to always refresh information here; sadly, there are CTS tests
         // that rely on this only updating attributes if they have expired, and this matches what
         // Linux appears to do.
-        self.refresh_expired_node_attributes(node, current_task, info)
+        self.refresh_expired_node_attributes(current_task, info)
     }
 
     fn update_attributes(
