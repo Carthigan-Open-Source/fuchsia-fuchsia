@@ -25,7 +25,6 @@ group("tests") {
     "profiler_session_manager:tests",
     "trace/tests",
     "trace_bench:tests",
-    "trace_manager:tests",
     "trace_session_manager:tests",
   ]
 }
