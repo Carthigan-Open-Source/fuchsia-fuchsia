@@ -202,6 +202,13 @@ Do NOT use _\[<span style="color:red">SHAC error</span>\]_:
 
   * There are rare exceptions for integrating third-party libraries.
 
+* Main-repository labels (`//...`) targeting directories in `//third_party` that
+  are registered as repositories in `//build/bazel/toplevel.MODULE.bazel`.
+
+  * Use the registered `@<repo>` label instead (for example, `@zlib` rather than
+    `//third_party/zlib`) so Bazel does not build the same project under two
+    different repositories.
+
 ### Prefer literal strings for labels {:#prefer-literal-strings}
 
 Following the official guide's

@@ -11,5 +11,12 @@ exports_files([
     "templates/template.host_test_wrapper.sh",
 ])
 
+# Exported for the hermetic `bazel_registered_repository_labels` shac test,
+# which dynamically parses repository registrations from this file.
+exports_files(
+    ["toplevel.MODULE.bazel"],
+    visibility = ["//scripts/shac/bazel_lint/checks/tests:__pkg__"],
+)
+
 # Expose current build configuration's info through a CurrentPlatformInfo provider.
 define_current_platform_info(name = "current_platform")

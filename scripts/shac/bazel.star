@@ -603,6 +603,15 @@ _bazel_package_default_visibility = _make_bazel_lint_check(
     applies_to_globs = _BUILD_FILES,
 )
 
+# Reports an error when main-repository `//...` labels target directories
+# registered as repositories in `//build/bazel/toplevel.MODULE.bazel`.
+# TODO(https://fxbug.dev/594851349): Switch to "all" once rolled out.
+_bazel_registered_repository_labels = _make_bazel_lint_check(
+    "bazel_registered_repository_labels",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
+)
+
 # Reports an error when Fuchsia Bazel SDK repository paths or `bazel_sdk`
 # label paths are used in platform code.
 # TODO(https://fxbug.dev/595339522): Remove `subrepo_enforcement` (reverting to
@@ -772,6 +781,7 @@ def register_bazel_checks():
     shac.register_check(_bazel_no_test_suite_rollups)
     shac.register_check(_bazel_no_undiscovered_test_targets)
     shac.register_check(_bazel_package_default_visibility)
+    shac.register_check(_bazel_registered_repository_labels)
     shac.register_check(_bazel_repository_paths)
     shac.register_check(_bazel_target_visibility)
     shac.register_check(_bazel_test_visibility)
