@@ -1049,7 +1049,10 @@ mod tests {
     use fidl::endpoints::RequestStream as _;
     use fidl_fuchsia_storage_block as block;
     use fuchsia_async as fasync;
-    use futures::future::{AbortHandle, Abortable, TryFutureExt as _};
+    use futures::channel::oneshot;
+    use futures::future::{
+        AbortHandle, Abortable, Either, FutureExt as _, Shared, TryFutureExt as _,
+    };
     use futures::join;
     use futures::stream::StreamExt as _;
     use futures::stream::futures_unordered::FuturesUnordered;
@@ -1057,7 +1060,7 @@ mod tests {
     use std::borrow::Cow;
     use std::num::NonZero;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const RAMDISK_BLOCK_SIZE: u64 = 1024;
     const RAMDISK_BLOCK_COUNT: u64 = 1024;
@@ -1168,20 +1171,113 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_cancelled_reads() {
-        let (_ramdisk, _block_proxy, block_client) = make_ramdisk().await;
+        const TOTAL_READS: usize = 1024;
+        const COMPLETE_READS: usize = 500;
+
+        struct BlockingReadInterface {
+            read_count: AtomicUsize,
+            blocked_tx: fuchsia_sync::Mutex<Option<oneshot::Sender<()>>>,
+            release_rx: Shared<oneshot::Receiver<()>>,
+        }
+
+        impl block_server::async_interface::Interface for BlockingReadInterface {
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Partition(PartitionInfo {
+                    device_flags: fidl_fuchsia_storage_block::DeviceFlag::empty(),
+                    max_transfer_blocks: None,
+                    start_block_offset: None,
+                    block_count: RAMDISK_BLOCK_COUNT,
+                    type_guid: [0; 16],
+                    instance_guid: [0; 16],
+                    name: "blocking-read".to_string(),
+                    ..Default::default()
+                }))
+            }
+
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: Option<NonZero<u64>>,
+            ) -> Result<(), zx::Status> {
+                if self.read_count.fetch_add(1, Ordering::Relaxed) >= COMPLETE_READS {
+                    if let Some(tx) = self.blocked_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self.release_rx.clone().await;
+                }
+                Ok(())
+            }
+
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: Option<NonZero<u64>>,
+            ) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+
+            async fn flush(&self, _trace_flow_id: Option<NonZero<u64>>) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: Option<NonZero<u64>>,
+            ) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+        }
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<block::BlockMarker>();
+        let (blocked_tx, blocked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let interface = Arc::new(BlockingReadInterface {
+            read_count: AtomicUsize::new(0),
+            blocked_tx: fuchsia_sync::Mutex::new(Some(blocked_tx)),
+            release_rx: release_rx.shared(),
+        });
+
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            let block_server = BlockServer::new(RAMDISK_BLOCK_SIZE as u32, interface);
+            let _ = block_server.handle_requests(stream.cast_stream()).await;
+        });
+
+        let block_client = RemoteBlockClient::new(proxy).await.expect("new failed");
         let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
+
         // SAFETY: Test code, only attach once, no other mappings.
         let vmo_id = unsafe { block_client.attach_vmo(&vmo) }.await.expect("attach_vmo failed");
         {
             let mut reads = FuturesUnordered::new();
-            for _ in 0..1024 {
+            for _ in 0..TOTAL_READS {
                 reads.push(
                     block_client.read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0),
                 );
             }
-            // Read the first 500 results and then dump the rest.
-            for _ in 0..500 {
-                reads.next().await;
+
+            // Drain the fast reads and wait until at least one blocked read is in flight
+            // on the server so dropping `reads` always cancels a pending request.
+            for _ in 0..COMPLETE_READS {
+                assert_eq!(reads.next().await, Some(Ok(())));
+            }
+            match futures::future::select(reads.next(), blocked_rx).await {
+                Either::Left((res, _)) => {
+                    panic!("blocked read unexpectedly completed: {res:?}");
+                }
+                Either::Right((res, _)) => {
+                    res.expect("server dropped before blocking a read");
+                }
             }
         }
 
@@ -1193,6 +1289,10 @@ mod tests {
             Err(zx::Status::CANCELED)
         );
         assert_eq!(block_client.detach_vmo(vmo_id).await, Err(zx::Status::CANCELED));
+
+        drop(release_tx);
+        drop(block_client);
+        scope.cancel().await;
     }
 
     #[fuchsia::test]
