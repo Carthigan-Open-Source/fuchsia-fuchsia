@@ -168,6 +168,7 @@ struct InspectProperties {
   inspect::UintProperty max_transfer_bytes;  // Set once by the init thread.
   inspect::UintProperty logical_unit_count;  // Set once by the init thread.
   inspect::StringProperty reference_clock;   // Set once by the init thread.
+  inspect::BoolProperty barrier_supported;   // Set once by the init thread.
   inspect::UintProperty power_condition;     // Updated whenever power state changes.
   inspect::UintProperty link_state;          // Updated whenever power state changes.
   // Version

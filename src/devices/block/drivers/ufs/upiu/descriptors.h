@@ -7,6 +7,7 @@
 
 #include <endian.h>
 
+#include <cstddef>
 #include <utility>
 
 #include "query_request.h"
@@ -80,6 +81,8 @@ struct DeviceDescriptor {
   uint32_t dNumSharedWriteBoosterBufferAllocUnits;
 } __PACKED;
 static_assert(sizeof(DeviceDescriptor) == 89, "DeviceDescriptor struct must be 89 bytes");
+static_assert(offsetof(DeviceDescriptor, dExtendedUfsFeaturesSupport) == 0x4F,
+              "dExtendedUfsFeaturesSupport must be at offset 0x4F");
 
 // Accessing the bits inside DeviceDescriptor::dExtendedUfsFeaturesSupport causes an unaligned
 // access error, so we need to copy it to a separate struct and access it.
@@ -97,6 +100,8 @@ struct ExtendedUfsFeaturesSupport {
   DEF_SUBBIT(value, 8, writebooster_support);
   DEF_SUBBIT(value, 9, performance_throttling_support);
   DEF_SUBBIT(value, 10, advanced_rpmb_support);
+  // UFS 4.0 (JESD220F) section 14.1.4.2, Table 14.4; UFS 4.1 (JESD220G) section 14.1.5.2,
+  // Table 14.4. Indicates support for the BARRIER command (sections 11.3.29 and 13.4.19).
   DEF_SUBBIT(value, 14, barrier_support);
   DEF_SUBBIT(value, 15, clear_error_history_functionality_support);
   DEF_SUBBIT(value, 16, ext_iid_support);

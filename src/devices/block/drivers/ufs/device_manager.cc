@@ -104,7 +104,12 @@ zx::result<> DeviceManager::DeviceInit() {
   return zx::ok();
 }
 
-zx::result<> DeviceManager::GetControllerDescriptor() {
+ExtendedUfsFeaturesSupport DeviceManager::GetExtendedUfsFeaturesSupport() const {
+  // Copy to host byte order because DeviceDescriptor is packed and big-endian on the wire.
+  return ExtendedUfsFeaturesSupport{betoh32(device_descriptor_.dExtendedUfsFeaturesSupport)};
+}
+
+zx::result<> DeviceManager::GetControllerDescriptor(inspect::Node &controller_node) {
   auto device_descriptor = ReadDescriptor<DeviceDescriptor>(DescriptorType::kDevice);
   if (device_descriptor.is_error()) {
     return device_descriptor.take_error();
@@ -118,6 +123,14 @@ zx::result<> DeviceManager::GetControllerDescriptor() {
             version.minor_version_number(), version.version_suffix());
 
   fdf::info("{} enabled LUNs found", device_descriptor_.bNumberLU);
+
+  // UFS 4.0 (JESD220F) section 14.1.4.2, Table 14.4; UFS 4.1 (JESD220G) section 14.1.5.2,
+  // Table 14.4. Query BARRIER command support (sections 11.3.29 and 13.4.19) for Inspect only;
+  // do not advertise BARRIER_SUPPORT to the block layer or issue BARRIER commands.
+  const bool is_barrier_supported = GetExtendedUfsFeaturesSupport().barrier_support();
+  properties_.barrier_supported =
+      controller_node.CreateBool("barrier_supported", is_barrier_supported);
+  fdf::info("UFS BARRIER command {}", is_barrier_supported ? "supported" : "not supported");
 
   auto geometry_descriptor = ReadDescriptor<GeometryDescriptor>(DescriptorType::kGeometry);
   if (geometry_descriptor.is_error()) {
@@ -441,11 +454,7 @@ zx::result<BackgroundOpStatus> DeviceManager::GetBackgroundOpStatus() {
 }
 
 zx::result<> DeviceManager::ConfigureWriteBooster(inspect::Node &wb_node) {
-  // Copy to access the unaligned value.
-  const ExtendedUfsFeaturesSupport kExtendedUfsFeaturesSupport{
-      betoh32(device_descriptor_.dExtendedUfsFeaturesSupport)};
-
-  if (!kExtendedUfsFeaturesSupport.writebooster_support()) {
+  if (!GetExtendedUfsFeaturesSupport().writebooster_support()) {
     return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 

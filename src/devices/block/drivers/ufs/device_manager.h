@@ -150,7 +150,8 @@ class DeviceManager {
   zx::result<> SendLinkStartUp() TA_EXCL(power_lock_);
   zx::result<> DeviceInit();
   zx::result<uint32_t> GetBootLunEnabled();
-  zx::result<> GetControllerDescriptor();
+  zx::result<> GetControllerDescriptor(inspect::Node &controller_node);
+  bool IsBarrierSupported() const { return GetExtendedUfsFeaturesSupport().barrier_support(); }
   zx::result<UnitDescriptor> ReadUnitDescriptor(uint8_t lun);
   zx::result<RpmbUnitDescriptor> ReadRpmbUnitDescriptor();
 
@@ -250,6 +251,7 @@ class DeviceManager {
   DeviceQuirks GetDeviceQuirks() const {
     return DeviceQuirks::FromManufacturerId(betoh16(device_descriptor_.wManufacturerID));
   }
+  ExtendedUfsFeaturesSupport GetExtendedUfsFeaturesSupport() const;
   bool NeedsUniproTimingQuirks() const;
 
   zx::result<uint32_t> ReadAttribute(Attributes attribute, uint8_t index = 0);

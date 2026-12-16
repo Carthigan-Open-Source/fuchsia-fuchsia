@@ -171,6 +171,10 @@ TEST_F(InitTest, Inspect) {
       controller->node().get_property<inspect::StringPropertyValue>("reference_clock");
   ASSERT_NE(reference_clock, nullptr);
   EXPECT_EQ(reference_clock->value(), "38.4 MHz");
+  auto barrier_supported =
+      controller->node().get_property<inspect::BoolPropertyValue>("barrier_supported");
+  ASSERT_NE(barrier_supported, nullptr);
+  EXPECT_FALSE(barrier_supported->value());
 
   const auto* attributes = controller->GetByPath({"attributes"});
   ASSERT_NE(attributes, nullptr);
@@ -284,6 +288,49 @@ TEST_F(InitTest, WriteBoosterBufferLifeTime) {
   mock_device_.SetAttribute(Attributes::bWBBufferLifeTimeEst, kExceededWriteBoosterBufferLifeTime);
   ASSERT_NO_FATAL_FAILURE(StartDriver());
   ASSERT_FALSE(dut_->GetDeviceManager().IsWriteBoosterEnabled());
+}
+
+TEST_F(InitTest, BarrierSupported) {
+  // Set only bit 14 (Barrier) in dExtendedUFSFeaturesSupport (big-endian on wire, offset 0x4F).
+  ExtendedUfsFeaturesSupport ext_feature_support{};
+  ext_feature_support.set_barrier_support(true);
+  ASSERT_EQ(ext_feature_support.value, 1u << 14);
+  mock_device_.GetDeviceDesc().dExtendedUfsFeaturesSupport = htobe32(ext_feature_support.value);
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  EXPECT_TRUE(dut_->GetDeviceManager().IsBarrierSupported());
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* controller = hierarchy.value().GetByPath({"ufs", "controller"});
+  ASSERT_NE(controller, nullptr);
+  const auto* barrier_supported =
+      controller->node().get_property<inspect::BoolPropertyValue>("barrier_supported");
+  ASSERT_NE(barrier_supported, nullptr);
+  EXPECT_TRUE(barrier_supported->value());
+}
+
+TEST_F(InitTest, BarrierNotSupported) {
+  // Set every bit except bit 14 so any wrong bit position or endianness mismatch fails.
+  ExtendedUfsFeaturesSupport ext_feature_support{};
+  ext_feature_support.value = ~0u;
+  ext_feature_support.set_barrier_support(false);
+  ASSERT_EQ(ext_feature_support.value, ~(1u << 14));
+  mock_device_.GetDeviceDesc().dExtendedUfsFeaturesSupport = htobe32(ext_feature_support.value);
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  EXPECT_FALSE(dut_->GetDeviceManager().IsBarrierSupported());
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* controller = hierarchy.value().GetByPath({"ufs", "controller"});
+  ASSERT_NE(controller, nullptr);
+  const auto* barrier_supported =
+      controller->node().get_property<inspect::BoolPropertyValue>("barrier_supported");
+  ASSERT_NE(barrier_supported, nullptr);
+  EXPECT_FALSE(barrier_supported->value());
 }
 
 TEST_F(InitTest, PowerOnWriteProtectEnable) {

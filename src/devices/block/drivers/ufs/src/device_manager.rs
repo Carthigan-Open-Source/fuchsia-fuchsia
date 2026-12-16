@@ -308,6 +308,13 @@ impl DeviceManager {
         self.lun_scan_count
     }
 
+    /// Returns whether the device reports `BARRIER` command support in
+    /// `dExtendedUFSFeaturesSupport` bit 14 (UFS 4.0 section 14.1.4.2, Table 14.4;
+    /// UFS 4.1 section 14.1.5.2, Table 14.4; command in sections 11.3.29 and 13.4.19).
+    pub fn is_barrier_supported(&self) -> bool {
+        self.device_descriptor.supports_barrier()
+    }
+
     /// Sends `req`, waits at most `timeout` for the response, and maps a non-zero Query Response to
     /// `IoError`.
     async fn send_checked_query_with_timeout<M: Mmio>(
@@ -543,14 +550,20 @@ impl DeviceManager {
         processor: &TransferRequestProcessor<M>,
     ) -> Result<(), UfsError> {
         let device: DeviceDescriptor = self.read_descriptor(processor, 0).await?;
+        // UFS 4.0 (JESD220F) section 14.1.4.2, Table 14.4; UFS 4.1 (JESD220G) section 14.1.5.2,
+        // Table 14.4. Record BARRIER command support (sections 11.3.29 and 13.4.19) in Inspect for
+        // diagnostics without advertising BARRIER_SUPPORT to the block layer.
+        let barrier_supported = device.supports_barrier();
         info!(
             number_lu = device.number_lu,
             boot_enable = device.boot_enable,
             spec_version = device.spec_version.get(),
-            manufacturer_id = device.manufacturer_id.get();
+            manufacturer_id = device.manufacturer_id.get(),
+            barrier_supported;
             "DeviceDescriptor read"
         );
         self.device_descriptor = device;
+        self.inspect.barrier_supported.set(barrier_supported);
 
         let geometry: GeometryDescriptor = self.read_descriptor(processor, 0).await?;
         info!(
@@ -1275,9 +1288,9 @@ mod tests {
     use super::*;
     use crate::UfsError;
     use crate::constants::{
-        COMMAND_TIMEOUT, GOOGLE_UFSHCI_MANUFACTURER_ID, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
-        PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE,
-        SAMSUNG_MANUFACTURER_ID,
+        COMMAND_TIMEOUT, EXTENDED_FEATURE_BARRIER, GOOGLE_UFSHCI_MANUFACTURER_ID,
+        PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
+        PA_MAXRXHSGEAR, PA_PWRMODE, SAMSUNG_MANUFACTURER_ID,
     };
     use crate::descriptors::DescriptorType;
     use crate::query::{QueryOpcode, QueryUpiu};
@@ -2626,6 +2639,78 @@ mod tests {
         assert_eq!(result, Err(UfsError::InvalidParameter));
         assert_eq!(device_manager.lun_scan_count(), 0);
         hardware.join().unwrap();
+    }
+
+    async fn read_descriptors_with_extended_features(
+        extended_features: u32,
+        initial_inspect_value: bool,
+    ) -> (DeviceManager, inspect::Inspector) {
+        let (mmio_vmo, processor) = create_test_processor();
+        let device_desc = DeviceDescriptor {
+            length: mem::size_of::<DeviceDescriptor>() as u8,
+            descriptor_idn: DescriptorType::Device as u8,
+            extended_ufs_features_support: U32::new(extended_features),
+            ..Default::default()
+        };
+        let device_bytes = device_desc.as_bytes().to_vec();
+        assert_eq!(&device_bytes[0x4F..0x53], &extended_features.to_be_bytes());
+        let geometry_bytes = GeometryDescriptor {
+            length: mem::size_of::<GeometryDescriptor>() as u8,
+            descriptor_idn: DescriptorType::Geometry as u8,
+            max_number_lu: 0,
+            ..Default::default()
+        }
+        .as_bytes()
+        .to_vec();
+        let hardware = answer_queries(fake_utp(&mmio_vmo, &processor), 2, move |response| {
+            let descriptor = if response.idn == DescriptorType::Device as u8 {
+                &device_bytes
+            } else {
+                &geometry_bytes
+            };
+            response.command_data[..descriptor.len()].copy_from_slice(descriptor);
+            response.length = U16::new(descriptor.len() as u16);
+        });
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        device_manager.init_inspect(&ufs_node);
+        device_manager.inspect().barrier_supported.set(initial_inspect_value);
+        inspector.root().record(ufs_node);
+
+        device_manager.read_descriptors(&processor).await.expect("read_descriptors failed");
+        hardware.join().unwrap();
+        (device_manager, inspector)
+    }
+
+    #[fuchsia::test]
+    async fn test_read_descriptors_records_barrier_supported_when_bit_set() {
+        assert_eq!(EXTENDED_FEATURE_BARRIER, 1 << 14);
+        let (device_manager, inspector) =
+            read_descriptors_with_extended_features(EXTENDED_FEATURE_BARRIER, false).await;
+        assert!(device_manager.is_barrier_supported());
+        assert_data_tree!(inspector, root: contains {
+            ufs: contains {
+                controller: contains {
+                    barrier_supported: true,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_read_descriptors_records_barrier_supported_when_bit_clear() {
+        let (device_manager, inspector) =
+            read_descriptors_with_extended_features(!EXTENDED_FEATURE_BARRIER, true).await;
+        assert!(!device_manager.is_barrier_supported());
+        assert_data_tree!(inspector, root: contains {
+            ufs: contains {
+                controller: contains {
+                    barrier_supported: false,
+                },
+            },
+        });
     }
 
     #[fuchsia::test]
