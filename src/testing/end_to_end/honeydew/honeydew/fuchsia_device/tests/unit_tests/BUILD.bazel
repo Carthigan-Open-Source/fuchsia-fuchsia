@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "fuchsia_device_test",
+    srcs = ["fuchsia_device_test.py"],
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing division-by-zero
+    # Pyrefly errors in fuchsia_device_test.py and remove "no-pyrefly". GN
+    # still type checks this test with mypy.
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = [
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_python",
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_python",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_python",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_python",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_python",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+        "//third_party/parameterized",
+    ],
+)
