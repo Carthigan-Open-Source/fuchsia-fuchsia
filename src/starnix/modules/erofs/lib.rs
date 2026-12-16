@@ -37,10 +37,10 @@ use starnix_core::vfs::{
     CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType, DirentSink, FileObject,
     FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeFlags,
     FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, MemoryRegularFile, SeekTarget,
-    SymlinkTarget, ValueOrSize, default_seek, emit_dotdot, fileops_impl_directory,
+    SpecialNode, SymlinkTarget, ValueOrSize, default_seek, emit_dotdot, fileops_impl_directory,
     fileops_impl_noop_sync, fs_node_impl_dir_readonly, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
-use starnix_logging::{impossible_error, log_error, log_info, log_warn};
+use starnix_logging::{impossible_error, log_error, log_info, log_warn, track_stub};
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::FileMode;
@@ -115,14 +115,36 @@ impl FileSystemOps for ErofsFileSystem {
     }
 }
 
+/// Validates an on-disk EROFS `i_mode` value and converts it into a Starnix [`FileMode`].
+///
+/// Rejects inodes whose `FileMode::IFMT` bits are empty or do not match one of the seven POSIX
+/// file types so Starnix never constructs an [`FsNode`] with an invalid mode.
+fn validate_file_mode(raw_mode: u16) -> Result<FileMode, Errno> {
+    let mode = FileMode::from_bits(raw_mode.into());
+    match mode.fmt() {
+        FileMode::IFREG
+        | FileMode::IFDIR
+        | FileMode::IFLNK
+        | FileMode::IFCHR
+        | FileMode::IFBLK
+        | FileMode::IFIFO
+        | FileMode::IFSOCK => Ok(mode),
+        _ => error!(EIO),
+    }
+}
+
 /// Converts on-disk EROFS inode metadata (`NodeInner`) into Starnix's `FsNodeInfo`.
-fn fs_node_info(node: &NodeInner, block_size: u64) -> FsNodeInfo {
+fn fs_node_info(node: &NodeInner, block_size: u64) -> Result<FsNodeInfo, Errno> {
+    let mode = validate_file_mode(node.mode())?;
+    if mode.is_chr() || mode.is_blk() {
+        track_stub!(TODO("https://fxbug.dev/597366501"), "erofs device node rdev");
+    }
     // EROFS only stores a single timestamp (mtime / build time) per inode, so all three POSIX
     // timestamps are initialized to `mtime_ns`.
     let time = UtcInstant::from_nanos(node.mtime_ns() as i64);
     let storage_size = node.storage_size(block_size);
-    FsNodeInfo {
-        mode: FileMode::from_bits(node.mode().into()),
+    Ok(FsNodeInfo {
+        mode,
         link_count: node.link_count() as usize,
         uid: node.uid(),
         gid: node.gid(),
@@ -134,7 +156,7 @@ fn fs_node_info(node: &NodeInner, block_size: u64) -> FsNodeInfo {
         time_access: time,
         time_modify: time,
         ..Default::default()
-    }
+    })
 }
 
 /// Reads a single extended attribute `name` from `erofs_node`, mapping a missing attribute to
@@ -200,13 +222,21 @@ impl FsNodeOps for ErofsDirectory {
         // directly as Starnix inode numbers (`ino_t`).
         let nid = child_node.nid() as ino_t;
         fs.get_or_create_node(nid, || {
-            let info = fs_node_info(&child_node, fs_ops.fs.block_size());
+            let info = fs_node_info(&child_node, fs_ops.fs.block_size())?;
             let ops: Box<dyn FsNodeOps> = match child_node {
-                Node::Directory(dir) => Box::new(ErofsDirectory { node: dir }),
-                Node::File(file) => Box::new(ErofsFile { node: file, memory: OnceLock::new() }),
-                Node::Symlink(symlink) => {
+                Node::Directory(dir) if info.mode.is_dir() => {
+                    Box::new(ErofsDirectory { node: dir })
+                }
+                Node::File(file) if info.mode.is_reg() => {
+                    Box::new(ErofsFile { node: file, memory: OnceLock::new() })
+                }
+                Node::File(file) if info.mode.is_special() => {
+                    Box::new(ErofsSpecialNode { node: file })
+                }
+                Node::Symlink(symlink) if info.mode.is_lnk() => {
                     Box::new(ErofsSymlink { node: symlink, target: OnceLock::new() })
                 }
+                _ => return error!(EIO),
             };
             Ok(FsNode::new_uncached(nid, ops, &fs, info, FsNodeFlags::empty()))
         })
@@ -331,6 +361,44 @@ impl FsNodeOps for ErofsFile {
             self.memory.get().unwrap().clone()
         };
         Ok(Box::new(MemoryRegularFile::new(memory)))
+    }
+
+    fn get_xattr(
+        &self,
+        node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        _max_size: usize,
+    ) -> Result<ValueOrSize<Box<[u8]>>, Errno> {
+        get_node_xattr(node, &self.node, name)
+    }
+
+    fn list_xattrs(
+        &self,
+        node: &FsNode,
+        _current_task: &CurrentTask,
+        _max_size: usize,
+    ) -> Result<ValueOrSize<Vec<FsString>>, Errno> {
+        list_node_xattrs(node, &self.node)
+    }
+}
+
+/// `FsNodeOps` implementation for an EROFS special inode (FIFO, character/block device, or
+/// socket).
+struct ErofsSpecialNode {
+    node: FileNode,
+}
+
+impl FsNodeOps for ErofsSpecialNode {
+    fs_node_impl_not_dir!();
+
+    fn create_file_ops(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        SpecialNode.create_file_ops(node, current_task, flags)
     }
 
     fn get_xattr(
@@ -487,7 +555,10 @@ pub fn new_fs(
                         Arc::new(ErofsFilesystem::new(reader).map_err(|e| errno!(EINVAL, e))?);
                     let root_node = erofs_fs.root_node();
                     let root_nid = root_node.nid() as ino_t;
-                    let root_info = fs_node_info(&root_node, erofs_fs.block_size());
+                    let root_info = fs_node_info(&root_node, erofs_fs.block_size())?;
+                    if !root_info.mode.is_dir() {
+                        return error!(EIO);
+                    }
                     let fs_ops = ErofsFileSystem { fs: erofs_fs, mapper };
                     let fs = FileSystem::new(
                         kernel,
@@ -548,15 +619,26 @@ pub fn new_fs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erofs::ErofsError;
+    use erofs::format::{DIRENT_SIZE, EROFS_MAGIC, INODE_SLOT_SIZE, SUPERBLOCK_OFFSET};
     use fidl_fuchsia_storage_mapping::FileSessionRequest;
     use futures::TryStreamExt as _;
     use starnix_core::testing::spawn_kernel_and_run;
-    use starnix_core::vfs::buffers::VecOutputBuffer;
+    use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use starnix_core::vfs::{LookupContext, Namespace, NamespaceNode, SymlinkMode, WhatToMount};
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    const SYNTHETIC_BLOCK_SIZE: usize = 4096;
+    const SYNTHETIC_BLOCK_SIZE_BITS: u8 = 12;
+    const SYNTHETIC_META_BLOCK: u32 = 1;
+    const SYNTHETIC_DIR_DATA_BLOCK: u32 = 2;
+    const SYNTHETIC_TOTAL_BLOCKS: u32 = 3;
+    const SYNTHETIC_ROOT_NID: u64 = 0;
+    const SYNTHETIC_SUPERBLOCK_SIZE: usize = 128;
+    const SYNTHETIC_SPECIAL_NODE_SIZE: u32 = 16;
 
     struct TestDirentSink {
         offset: off_t,
@@ -630,9 +712,32 @@ mod tests {
         session_closed_tx: Option<mpsc::SyncSender<()>>,
     ) -> FileSystemHandle {
         let erofs_bytes = std::fs::read(image_path).expect("read erofs image");
-        let expected_file1 = std::fs::read("/pkg/data/simple/file1").expect("read file1");
-        let expected_photosynthesis =
-            std::fs::read("/pkg/data/simple/photosynthesis").expect("read photosynthesis");
+        create_test_erofs_fs_from_bytes(
+            current_task,
+            &erofs_bytes,
+            create_vmo_count,
+            fail_create_vmo,
+            session_closed_tx,
+            FileSystemOptions::default(),
+        )
+    }
+
+    fn create_test_erofs_fs_from_bytes(
+        current_task: &CurrentTask,
+        erofs_bytes: &[u8],
+        create_vmo_count: Arc<AtomicUsize>,
+        fail_create_vmo: bool,
+        session_closed_tx: Option<mpsc::SyncSender<()>>,
+        options: FileSystemOptions,
+    ) -> FileSystemHandle {
+        let (expected_file1, expected_photosynthesis) = if fail_create_vmo {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                std::fs::read("/pkg/data/simple/file1").expect("read file1"),
+                std::fs::read("/pkg/data/simple/photosynthesis").expect("read photosynthesis"),
+            )
+        };
 
         let (session, server_end) = fidl::endpoints::create_sync_proxy::<FileSessionMarker>();
         std::thread::spawn(move || {
@@ -670,22 +775,18 @@ mod tests {
         let mapper = VolumeMapper::new(session, 4096);
 
         let vmo = zx::Vmo::create(erofs_bytes.len() as u64).unwrap();
-        vmo.write(&erofs_bytes, 0).unwrap();
+        vmo.write(erofs_bytes, 0).unwrap();
         let reader = Arc::new(VmoReader::new(Arc::new(vmo)).unwrap());
         let erofs_fs = Arc::new(ErofsFilesystem::new(reader).unwrap());
 
         let kernel = current_task.kernel();
         let root_node = erofs_fs.root_node();
         let root_nid = root_node.nid() as ino_t;
-        let root_info = fs_node_info(&root_node, erofs_fs.block_size());
+        let root_info = fs_node_info(&root_node, erofs_fs.block_size()).expect("root fs_node_info");
         let fs_ops = ErofsFileSystem { fs: erofs_fs, mapper };
-        let fs = FileSystem::new(
-            kernel,
-            CacheMode::Cached(kernel.fs_cache_config()),
-            fs_ops,
-            FileSystemOptions::default(),
-        )
-        .expect("FileSystem::new");
+        let fs =
+            FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), fs_ops, options)
+                .expect("FileSystem::new");
         fs.create_root_with_info(root_nid, ErofsDirectory { node: root_node }, root_info);
         fs
     }
@@ -1072,6 +1173,333 @@ mod tests {
             closed_rx2
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("FileSession should close after last file on detached mount drops");
+        })
+        .await;
+    }
+
+    /// Writes a compact EROFS inode (`erofs::format::InodeCompact`, 32 bytes) into `slot`.
+    fn write_compact_inode(
+        slot: &mut [u8],
+        mode: u16,
+        link_count: u16,
+        size: u32,
+        block_addr: u32,
+        ino: u32,
+    ) {
+        assert_eq!(slot.len(), INODE_SLOT_SIZE as usize);
+        slot.fill(0);
+        // `format` = 0 (compact inode, FlatPlain layout), `xattr_icount` = 0.
+        slot[4..6].copy_from_slice(&mode.to_le_bytes());
+        slot[6..8].copy_from_slice(&link_count.to_le_bytes());
+        slot[8..12].copy_from_slice(&size.to_le_bytes());
+        slot[16..20].copy_from_slice(&block_addr.to_le_bytes());
+        slot[20..24].copy_from_slice(&ino.to_le_bytes());
+    }
+
+    struct SyntheticChild<'a> {
+        name: &'a str,
+        file_type: FileType,
+        mode: u16,
+        size: u32,
+    }
+
+    impl<'a> SyntheticChild<'a> {
+        const fn new(name: &'a str, file_type: FileType, mode: u16) -> Self {
+            Self { name, file_type, mode, size: 0 }
+        }
+
+        const fn with_size(name: &'a str, file_type: FileType, mode: u16, size: u32) -> Self {
+            Self { name, file_type, mode, size }
+        }
+    }
+
+    /// Builds a minimal 3-block EROFS image containing a root directory (`nid = 0`) and one
+    /// compact child inode per entry in `children`.
+    fn build_synthetic_erofs_image(children: &[SyntheticChild<'_>]) -> Vec<u8> {
+        let mut image = vec![0u8; SYNTHETIC_TOTAL_BLOCKS as usize * SYNTHETIC_BLOCK_SIZE];
+        let meta_offset = SYNTHETIC_META_BLOCK as usize * SYNTHETIC_BLOCK_SIZE;
+        let dir_data_offset = SYNTHETIC_DIR_DATA_BLOCK as usize * SYNTHETIC_BLOCK_SIZE;
+        let inode_slot_size = INODE_SLOT_SIZE as usize;
+
+        // Build sorted directory entries including `"."` and `".."`, since `ErofsFilesystem::lookup`
+        // binary-searches directory blocks by name.
+        let mut dirents: Vec<(&str, u64, FileType)> = Vec::with_capacity(children.len() + 2);
+        dirents.push((".", SYNTHETIC_ROOT_NID, FileType::Dir));
+        dirents.push(("..", SYNTHETIC_ROOT_NID, FileType::Dir));
+
+        for (index, child) in children.iter().enumerate() {
+            let nid = (index + 1) as u64;
+            let ino = (index + 2) as u32;
+            let slot_start = meta_offset + nid as usize * inode_slot_size;
+            write_compact_inode(
+                &mut image[slot_start..slot_start + inode_slot_size],
+                child.mode,
+                1,
+                child.size,
+                0,
+                ino,
+            );
+            dirents.push((child.name, nid, child.file_type));
+        }
+        dirents.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+
+        // Write packed dirents and filenames into the root directory data block.
+        let dir_block = &mut image[dir_data_offset..dir_data_offset + SYNTHETIC_BLOCK_SIZE];
+        let mut name_offset = dirents.len() * DIRENT_SIZE;
+        for (index, &(name, nid, file_type)) in dirents.iter().enumerate() {
+            let dirent_start = index * DIRENT_SIZE;
+            dir_block[dirent_start..dirent_start + 8].copy_from_slice(&nid.to_le_bytes());
+            dir_block[dirent_start + 8..dirent_start + 10]
+                .copy_from_slice(&(name_offset as u16).to_le_bytes());
+            dir_block[dirent_start + 10] = file_type as u8;
+            dir_block[dirent_start + 11] = 0;
+
+            let name_bytes = name.as_bytes();
+            dir_block[name_offset..name_offset + name_bytes.len()].copy_from_slice(name_bytes);
+            name_offset += name_bytes.len();
+        }
+
+        // Write the root directory compact inode at `nid = 0`.
+        write_compact_inode(
+            &mut image[meta_offset..meta_offset + inode_slot_size],
+            (FileMode::IFDIR | FileMode::from_bits(0o755)).bits() as u16,
+            2,
+            name_offset as u32,
+            SYNTHETIC_DIR_DATA_BLOCK,
+            1,
+        );
+
+        // Write the EROFS superblock at `SUPERBLOCK_OFFSET`.
+        let superblock_start = SUPERBLOCK_OFFSET as usize;
+        let superblock = &mut image[superblock_start..superblock_start + SYNTHETIC_SUPERBLOCK_SIZE];
+        superblock[0..4].copy_from_slice(&EROFS_MAGIC.to_le_bytes());
+        superblock[12] = SYNTHETIC_BLOCK_SIZE_BITS;
+        superblock[14..16].copy_from_slice(&(SYNTHETIC_ROOT_NID as u16).to_le_bytes());
+        superblock[16..24].copy_from_slice(&((children.len() as u64) + 1).to_le_bytes());
+        superblock[36..40].copy_from_slice(&SYNTHETIC_TOTAL_BLOCKS.to_le_bytes());
+        superblock[40..44].copy_from_slice(&SYNTHETIC_META_BLOCK.to_le_bytes());
+
+        image
+    }
+
+    fn mount_synthetic_erofs(
+        current_task: &CurrentTask,
+        erofs_bytes: &[u8],
+        create_vmo_count: Arc<AtomicUsize>,
+    ) -> (FileSystemHandle, Arc<Namespace>) {
+        let fs = create_test_erofs_fs_from_bytes(
+            current_task,
+            erofs_bytes,
+            create_vmo_count,
+            true,
+            None,
+            FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() },
+        );
+        let ns = Namespace::new(fs.clone());
+        (fs, ns)
+    }
+
+    #[::fuchsia::test]
+    fn test_validate_file_mode_and_fs_node_info() {
+        // Zero S_IFMT (e.g. `0x01a4` = 0o000644) and invalid S_IFMT values (e.g. `0x31a4`) must
+        // be rejected with EIO.
+        assert_eq!(validate_file_mode(0x0000), error!(EIO));
+        assert_eq!(validate_file_mode(0x01a4), error!(EIO));
+        assert_eq!(validate_file_mode(0x31a4), error!(EIO));
+        for invalid_ifmt in
+            [0x0000u16, 0x3000, 0x5000, 0x7000, 0x9000, 0xb000, 0xd000, 0xe000, 0xf000]
+        {
+            assert_eq!(validate_file_mode(invalid_ifmt | 0o644), error!(EIO));
+        }
+
+        // All seven POSIX file types must be accepted with their permission bits preserved.
+        let valid_types = [
+            FileMode::IFREG,
+            FileMode::IFDIR,
+            FileMode::IFLNK,
+            FileMode::IFCHR,
+            FileMode::IFBLK,
+            FileMode::IFIFO,
+            FileMode::IFSOCK,
+        ];
+        for file_type in valid_types {
+            for perms in [0o644u16, 0o7777] {
+                let raw = (file_type.bits() as u16) | perms;
+                assert_eq!(validate_file_mode(raw), Ok(FileMode::from_bits(raw.into())));
+            }
+        }
+
+        // Verify `fs_node_info` directly against parsed `NodeInner` instances from a synthetic
+        // image (including both all valid POSIX types and malformed `0x01a4` / `0x31a4` inodes).
+        let children = [
+            SyntheticChild::new("reg", FileType::RegFile, 0o100644),
+            SyntheticChild::new("dir", FileType::Dir, 0o040755),
+            SyntheticChild::new("lnk", FileType::Symlink, 0o120777),
+            SyntheticChild::new("chr", FileType::ChrDev, 0o020644),
+            SyntheticChild::new("blk", FileType::BlkDev, 0o060644),
+            SyntheticChild::new("fifo", FileType::Fifo, 0o010644),
+            SyntheticChild::new("sock", FileType::Sock, 0o140644),
+            SyntheticChild::new("zero_ifmt", FileType::Unknown, 0x01a4),
+            SyntheticChild::new("invalid_ifmt", FileType::Unknown, 0x31a4),
+        ];
+        let image = build_synthetic_erofs_image(&children);
+        let vmo = zx::Vmo::create(image.len() as u64).expect("create vmo");
+        vmo.write(&image, 0).expect("write vmo");
+        let reader = Arc::new(VmoReader::new(Arc::new(vmo)).expect("VmoReader::new"));
+        let erofs_fs = ErofsFilesystem::new(reader).expect("ErofsFilesystem::new");
+
+        for (index, child) in children[..7].iter().enumerate() {
+            let node = erofs_fs.node((index + 1) as u64).expect("parse valid node");
+            let info =
+                fs_node_info(&node, erofs_fs.block_size()).expect("fs_node_info on valid node");
+            assert_eq!(info.mode, FileMode::from_bits(child.mode.into()));
+        }
+
+        // If the `erofs` crate returns a node with zero or invalid `S_IFMT`, `fs_node_info` must
+        // reject it with EIO; if the parser rejects it first, `node()` returns a parse error.
+        for bad_nid in [8u64, 9u64] {
+            match erofs_fs.node(bad_nid) {
+                Ok(node) => {
+                    assert_eq!(fs_node_info(&node, erofs_fs.block_size()).map(|_| ()), error!(EIO));
+                }
+                Err(ErofsError::Parse(_)) => {}
+                Err(err) => panic!("unexpected error reading bad_nid {bad_nid}: {err:?}"),
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_lookup_invalid_ifmt_returns_eio() {
+        spawn_kernel_and_run(async move |current_task| {
+            let image = build_synthetic_erofs_image(&[
+                SyntheticChild::new("invalid_ifmt", FileType::RegFile, 0x31a4),
+                SyntheticChild::new("valid_reg", FileType::RegFile, 0o100644),
+                SyntheticChild::new("zero_ifmt", FileType::Unknown, 0x01a4),
+                SyntheticChild::new("zero_ifmt_reg_dirent", FileType::RegFile, 0x01a4),
+            ]);
+            let (_fs, ns) =
+                mount_synthetic_erofs(current_task, &image, Arc::new(AtomicUsize::new(0)));
+            let root = ns.root();
+
+            let valid_entry = lookup_node(current_task, &root, b"valid_reg");
+            assert_eq!(valid_entry.entry.node.info().mode, FileMode::from_bits(0o100644));
+
+            for bad_name in [b"zero_ifmt".as_slice(), b"zero_ifmt_reg_dirent", b"invalid_ifmt"] {
+                let mut context = LookupContext::new(SymlinkMode::NoFollow);
+                assert_eq!(
+                    root.lookup_child(current_task, &mut context, bad_name.into()).unwrap_err(),
+                    errno!(EIO),
+                    "expected EIO looking up {:?}",
+                    std::str::from_utf8(bad_name)
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_lookup_and_open_special_nodes() {
+        spawn_kernel_and_run(async move |current_task| {
+            // Give special nodes a non-zero on-disk size so `VolumeMapper` would invoke
+            // `FileSession.CreateVmo` (rather than short-circuiting `size == 0`) if they were
+            // erroneously routed through `ErofsFile`.
+            let image = build_synthetic_erofs_image(&[
+                SyntheticChild::with_size(
+                    "blk",
+                    FileType::BlkDev,
+                    0o060644,
+                    SYNTHETIC_SPECIAL_NODE_SIZE,
+                ),
+                SyntheticChild::with_size(
+                    "chr",
+                    FileType::ChrDev,
+                    0o020644,
+                    SYNTHETIC_SPECIAL_NODE_SIZE,
+                ),
+                SyntheticChild::with_size(
+                    "fifo",
+                    FileType::Fifo,
+                    0o010644,
+                    SYNTHETIC_SPECIAL_NODE_SIZE,
+                ),
+                SyntheticChild::with_size(
+                    "sock",
+                    FileType::Sock,
+                    0o140644,
+                    SYNTHETIC_SPECIAL_NODE_SIZE,
+                ),
+            ]);
+            let create_vmo_count = Arc::new(AtomicUsize::new(0));
+            let (_fs, ns) = mount_synthetic_erofs(current_task, &image, create_vmo_count.clone());
+            let root = ns.root();
+
+            // FIFO node should use `ErofsSpecialNode` (`SpecialNode::create_file_ops` / `Pipe`)
+            // rather than creating a `MemoryRegularFile` VMO, and should support xattr queries.
+            let fifo_entry = lookup_node(current_task, &root, b"fifo");
+            assert!(fifo_entry.entry.node.info().mode.is_fifo());
+            let fifo_node = &fifo_entry.entry.node;
+            assert!(fifo_node.ops().list_xattrs(fifo_node, current_task, usize::MAX).is_ok());
+            assert_eq!(
+                fifo_node
+                    .ops()
+                    .get_xattr(fifo_node, current_task, "user.missing".into(), usize::MAX)
+                    .unwrap_err(),
+                errno!(ENODATA)
+            );
+            let reader = fifo_entry
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::NONBLOCK)
+                .expect("open fifo reader");
+            let writer = fifo_entry
+                .open(current_task, OpenFlags::WRONLY | OpenFlags::NONBLOCK)
+                .expect("open fifo writer");
+            let mut input = VecInputBuffer::new(b"hello");
+            assert_eq!(writer.write(current_task, &mut input).expect("write fifo"), 5);
+            let mut output = VecOutputBuffer::new(16);
+            assert_eq!(reader.read(current_task, &mut output).expect("read fifo"), 5);
+            assert_eq!(output.data(), b"hello");
+
+            // Socket node cannot be opened (`ENXIO`) and must not create a VMO.
+            let sock_entry = lookup_node(current_task, &root, b"sock");
+            assert!(sock_entry.entry.node.info().mode.is_sock());
+            assert_eq!(
+                sock_entry.open(current_task, OpenFlags::RDONLY).unwrap_err(),
+                errno!(ENXIO)
+            );
+
+            // Character and block device nodes retain their POSIX modes, support xattr queries,
+            // and route `open` to `open_device` (`ENODEV` for unregistered `DeviceId::NONE`)
+            // rather than `ErofsFile` or `SpecialNode`'s FIFO path.
+            let chr_entry = lookup_node(current_task, &root, b"chr");
+            assert!(chr_entry.entry.node.info().mode.is_chr());
+            assert!(
+                chr_entry
+                    .entry
+                    .node
+                    .ops()
+                    .list_xattrs(&chr_entry.entry.node, current_task, usize::MAX)
+                    .is_ok()
+            );
+            assert_eq!(
+                chr_entry.open(current_task, OpenFlags::RDONLY).unwrap_err(),
+                errno!(ENODEV)
+            );
+
+            let blk_entry = lookup_node(current_task, &root, b"blk");
+            assert!(blk_entry.entry.node.info().mode.is_blk());
+            assert!(
+                blk_entry
+                    .entry
+                    .node
+                    .ops()
+                    .list_xattrs(&blk_entry.entry.node, current_task, usize::MAX)
+                    .is_ok()
+            );
+            assert_eq!(
+                blk_entry.open(current_task, OpenFlags::RDONLY).unwrap_err(),
+                errno!(ENODEV)
+            );
+
+            assert_eq!(create_vmo_count.load(Ordering::Relaxed), 0);
         })
         .await;
     }
