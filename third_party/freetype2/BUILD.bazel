@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""BUILD file for the @freetype2 repository."""
+"""BUILD file for the @freetype repository."""
 
 load("@@//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("@@//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
@@ -375,7 +375,7 @@ _COMMON_DEFINES = [
 ]
 
 fx_cc_shared_library(
-    name = "freetype2",
+    name = "freetype",
     srcs = _SRCS,
     hdrs = _HDRS,
     build_flags = [":freetype_warnings"],
@@ -390,6 +390,10 @@ fx_cc_shared_library(
         "'FT_EXPORT_VAR(x)=extern __attribute__(( visibility( \"default\" ) )) x'",
         "FT_CONFIG_OPTION_USE_PNG",
     ],
+    # Keep the shared library filename and DT_SONAME consistent with
+    # `//third_party/freetype2:freetype2` in `BUILD.gn` (`libfreetype2.so`).
+    # TODO(https://fxbug.dev/460538634): Remove once the `BUILD.gn` file is removed.
+    shared_lib_name = "libfreetype2.so",
     target_compatible_with = ["@platforms//os:fuchsia"],
     textual_hdrs = _TEXTUAL_HDRS,
     visibility = ["@//src/fonts:__subpackages__"],
@@ -397,7 +401,7 @@ fx_cc_shared_library(
 
 # TODO(https://fxbug.dev/42111830): Remove workaround for Rust host_toolchain
 fx_cc_library(
-    name = "freetype2_for_rust_host",
+    name = "freetype_for_rust_host",
     srcs = _SRCS,
     hdrs = _HDRS,
     # Unlike BUILD.gn, no `-fPIC` build_flags target is needed here: Bazel's

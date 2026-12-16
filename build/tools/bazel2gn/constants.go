@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"strings"
 
 	"go.starlark.net/syntax"
 )
@@ -1002,6 +1003,50 @@ var thirdPartyBazelRepos = func() map[string]string {
 	}
 	return m
 }()
+
+// thirdPartyBazelRepoRoots maps Bazel third-party repository prefixes
+// (e.g., "@freetype", "@com_google_googletest") to their GN root directory
+// (e.g., "//third_party/freetype2", "//third_party/googletest"), derived from
+// thirdPartyBazelRepos.
+//
+// Bare repo keys (e.g., "@freetype": "//third_party/freetype2") are used
+// directly. For repos that only have root-package target entries
+// ("@repo//:target"), a root is derived only when all such entries map to the
+// same GN directory.
+var thirdPartyBazelRepoRoots = deriveThirdPartyBazelRepoRoots(thirdPartyBazelRepos)
+
+func deriveThirdPartyBazelRepoRoots(targetMap map[string]string) map[string]string {
+	roots := make(map[string]string)
+	inferred := make(map[string]string)
+	ambiguous := make(map[string]bool)
+
+	for bazelLabel, gnTarget := range targetMap {
+		if !strings.HasPrefix(bazelLabel, "@") {
+			continue
+		}
+		gnDir, _, _ := strings.Cut(gnTarget, ":")
+		if !strings.Contains(bazelLabel, "//") && !strings.Contains(bazelLabel, ":") {
+			roots[bazelLabel] = gnDir
+			continue
+		}
+		repo, rest, hasDoubleSlash := strings.Cut(bazelLabel, "//")
+		if !hasDoubleSlash || !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		if prev, ok := inferred[repo]; ok && prev != gnDir {
+			ambiguous[repo] = true
+		} else {
+			inferred[repo] = gnDir
+		}
+	}
+
+	for repo, gnDir := range inferred {
+		if _, hasExplicit := roots[repo]; !hasExplicit && !ambiguous[repo] {
+			roots[repo] = gnDir
+		}
+	}
+	return roots
+}
 
 // coptToConfig maps from Bazel copt values to configs to use in GN.
 var coptToConfig = map[string]string{

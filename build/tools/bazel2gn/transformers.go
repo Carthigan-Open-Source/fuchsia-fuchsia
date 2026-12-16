@@ -12,6 +12,8 @@ import (
 	"go.starlark.net/syntax"
 )
 
+const unknownBazelRepoWarning = "# BAZEL2GN_WARNING: Unknown Bazel repository name"
+
 // transformer is a function type that can be used by `exprToGN` to apply
 // special transformations to expression nodes before conversion.
 //
@@ -36,6 +38,31 @@ func bazelVisibilityToGN(expr syntax.Expr) (syntax.Expr, error) {
 	if raw, ok := overwrittenRaw(lit); ok {
 		lit.Raw = raw
 		return lit, nil
+	}
+	if strings.Contains(lit.Raw, unknownBazelRepoWarning) {
+		return lit, nil
+	}
+	// Rewrite mapped external-repository visibility labels (e.g.,
+	// "@freetype//:__pkg__") to their GN root directory before converting
+	// Bazel visibility suffixes below.
+	raw := strings.Trim(lit.Raw, `"`)
+	if gnVis, ok := thirdPartyBazelRepos[raw]; ok {
+		lit.Raw = fmt.Sprintf(`"%s"`, gnVis)
+		return lit, nil
+	}
+	if strings.HasPrefix(raw, "@") {
+		repo, rest, hasSlash := strings.Cut(raw, "//")
+		gnRoot, mapped := thirdPartyBazelRepoRoots[repo]
+		if !hasSlash || !mapped || rest == "" {
+			fmt.Fprintf(os.Stderr, "WARNING: unable to translate Bazel label %s to GN\n", raw)
+			lit.Raw = fmt.Sprintf(`"%s" %s`, raw, unknownBazelRepoWarning)
+			return lit, nil
+		}
+		if strings.HasPrefix(rest, ":") {
+			lit.Raw = fmt.Sprintf(`"%s%s"`, gnRoot, rest)
+		} else {
+			lit.Raw = fmt.Sprintf(`"%s/%s"`, gnRoot, rest)
+		}
 	}
 	switch {
 	case lit.Raw == `"//visibility:public"`:
@@ -99,7 +126,7 @@ func bazelDepToGN(expr syntax.Expr) (syntax.Expr, error) {
 
 	if strings.HasPrefix(rawDep, "@") {
 		fmt.Fprintf(os.Stderr, "WARNING: unable to translate Bazel label %s to GN\n", rawDep)
-		lit.Raw = fmt.Sprintf(`"%s" # BAZEL2GN_WARNING: Unknown Bazel repository name`, rawDep)
+		lit.Raw = fmt.Sprintf(`"%s" %s`, rawDep, unknownBazelRepoWarning)
 		return lit, nil
 	}
 

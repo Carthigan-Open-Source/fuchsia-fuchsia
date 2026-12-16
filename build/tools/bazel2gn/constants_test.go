@@ -84,3 +84,27 @@ func TestMustMergeMapsPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestDeriveThirdPartyBazelRepoRoots(t *testing.T) {
+	got := deriveThirdPartyBazelRepoRoots(map[string]string{
+		"//third_party/foo:bar":           "//third_party/foo/src:bar",
+		"@freetype":                       "//third_party/freetype2",
+		"@freetype//:freetype":            "//third_party/freetype2",
+		"@freetype//:freetype_for_rust":   "//third_party/freetype2:freetype2_for_rust",
+		"@com_google_googletest//:gtest":  "//third_party/googletest:gtest",
+		"@com_google_googletest//:gmock":  "//third_party/googletest:gmock",
+		"@cobalt//:buckets_config":        "//third_party/cobalt/src/lib/client/cpp:buckets_config",
+		"@cobalt//:cobalt_registry_proto": "//third_party/cobalt/src/registry:cobalt_registry_proto",
+		"@subpkg_only//nested:target":     "//third_party/subpkg_only/nested:target",
+		"@explicit_wins":                  "//third_party/explicit",
+		"@explicit_wins//:other_dir":      "//third_party/other:other_dir",
+	})
+	want := map[string]string{
+		"@freetype":              "//third_party/freetype2",
+		"@com_google_googletest": "//third_party/googletest",
+		"@explicit_wins":         "//third_party/explicit",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("deriveThirdPartyBazelRepoRoots() diff (-want, +got):\n%s", diff)
+	}
+}

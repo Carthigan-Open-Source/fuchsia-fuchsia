@@ -103,8 +103,7 @@ fx_cc_library(
         "//src/ui/examples/simplest_sysmem:__pkg__",
         "//src/ui/scenic/lib/image-compression:__subpackages__",
         "//src/ui/testing/util:__pkg__",
-        "//third_party/freetype2:__pkg__",
-        "@freetype2//:__pkg__",  # @bazel2gn:skip
+        "@freetype//:__pkg__",
     ],
     deps = ["//third_party/zlib"],
     alwayslink = True,

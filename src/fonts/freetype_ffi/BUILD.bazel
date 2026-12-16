@@ -11,9 +11,9 @@ rustc_library(
     srcs = ["src/lib.rs"],
     edition = "2024",
     link_deps = select({
-        "@platforms//os:fuchsia": ["@freetype2"],
+        "@platforms//os:fuchsia": ["@freetype"],
         # TODO(https://fxbug.dev/42111830): Remove workaround for Rust host_toolchain
-        "//conditions:default": ["@freetype2//:freetype2_for_rust_host"],
+        "//conditions:default": ["@freetype//:freetype_for_rust_host"],
     }),
     visibility = ["//src/fonts/font_info:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:libc"],

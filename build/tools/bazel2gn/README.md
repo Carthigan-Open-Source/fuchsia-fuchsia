@@ -1330,14 +1330,17 @@ The currently supported transformers are:
 (e.g., `@com_google_googletest//:gtest`, `@com_googletest_gtest//:gtest`,
 `@zlib//:zlib`) and root-package third-party target labels (e.g., `//:glm`) to
 their equivalent GN labels (e.g., `//third_party/googletest:gtest`,
-`//third_party/zlib`, `//third_party/glm`).
+`//third_party/zlib`, `//third_party/glm`). It also translates
+external-repository `visibility` labels (e.g., `@freetype//:__pkg__` to
+`//third_party/freetype2:*`) using exact mappings or unambiguous GN repository
+roots derived from `third_party_target_map.json`.
 
 The mapping between Bazel target labels and GN labels is defined in
 [third_party_target_map.json](./third_party_target_map.json).
 
-If `bazel2gn` encounters an external repository dependency (starting with `@`)
-that is not defined in `third_party_target_map.json` and has no manual overwrite
-directive:
+If `bazel2gn` encounters an external repository dependency or `visibility`
+label (starting with `@`) that cannot be translated via
+`third_party_target_map.json` and has no manual overwrite directive:
 
 1.  It prints a warning to `stderr`: `WARNING: unable to translate Bazel label
     <label> to GN`
