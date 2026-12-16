@@ -14,8 +14,8 @@ use fidl_next_protocol::{ProtocolError, Transport};
 
 use crate::{
     Client, ClientDispatcher, DispatchClientMessage, DispatchLocalClientMessage,
-    DispatchLocalServerMessage, DispatchServerMessage, Executor, HasExecutor, HasTransport,
-    IgnoreEvents, LocalExecutor, Server, ServerDispatcher,
+    DispatchLocalServerMessage, DispatchServerMessage, ErasedIgnoreEvents, Executor, HasExecutor,
+    HasTransport, IgnoreEvents, LocalExecutor, Server, ServerDispatcher,
 };
 
 /// An adapter that allows a non-local handler to be run on a local executor.
@@ -446,8 +446,9 @@ impl<P, T: Transport> ClientEnd<P, T> {
         P: DispatchClientMessage<IgnoreEvents, T>,
         T: HasExecutor + 'static,
     {
-        let executor = self.executor();
-        Self::spawn_full_on(self, &executor)
+        let (client, handle) =
+            self.into_untyped().__internal_spawn_erased_client(ErasedIgnoreEvents::new::<P>());
+        (Client::from_untyped(client), handle)
     }
 
     /// Spawns a dispatcher for the given client end on the default executor for
@@ -460,8 +461,7 @@ impl<P, T: Transport> ClientEnd<P, T> {
         P: DispatchClientMessage<IgnoreEvents, T>,
         T: HasExecutor + 'static,
     {
-        let executor = self.executor();
-        Self::spawn_on(self, &executor)
+        Self::spawn_full(self).0
     }
 
     // -------------------------------------------------------------------------
