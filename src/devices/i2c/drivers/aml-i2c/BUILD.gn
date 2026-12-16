@@ -3,8 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_test_package.gni")
-import("//build/bazel/drivers/bazel_driver_package.gni")
-import("//build/bazel/wrappers.gni")
 import("//build/bind/bind.gni")
 import("//build/drivers/dml.gni")
 
@@ -34,16 +32,5 @@ group("tests") {
   deps = [
     ":aml-i2c-dml_manifest",
     ":aml-i2c-test",
-  ]
-}
-
-bazel_driver_package("bazel_package") {
-  bazel_target = "//src/devices/i2c/drivers/aml-i2c:aml-i2c"
-  package_name = "aml-i2c"
-  inputs = [
-    "aml-i2c.cc",
-    "aml-i2c.h",
-    "aml-i2c-regs.h",
-    "meta/aml-i2c.dml",
   ]
 }

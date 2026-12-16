@@ -3,21 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_test_package.gni")
-import("//build/bazel/drivers/bazel_driver_package.gni")
 import("//build/bind/bind.gni")
 import("//build/drivers/dml.gni")
-
-bazel_driver_package("bazel_package") {
-  bazel_target = "//src/devices/gpio/drivers/aml-gpio:aml-gpio"
-  package_name = "aml-gpio"
-  inputs = [
-    "//src/devices/gpio/drivers/gpio/meta/gpio.dml",
-    "aml-gpio.cc",
-    "aml-gpio.h",
-    "meta/aml-gpio.dml",
-    "s905d2-blocks.h",
-  ]
-}
 
 fuchsia_driver_dml("aml-gpio-dml") {
   dml = "meta/aml-gpio.dml"
