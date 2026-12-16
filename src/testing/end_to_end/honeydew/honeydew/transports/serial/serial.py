@@ -97,16 +97,16 @@ class Serial(transport.Transport):
         Args:
             size: The number of bytes to read.
             timeout: Maximum time in seconds to wait for the read (including
-                connecting to the serial socket). Must not be NaN. Defaults to
-                1.0 second. If None or positive infinity, no time limit is
-                applied. Non-positive values fail immediately.
+                connecting to the serial socket). Must be positive and not NaN.
+                Defaults to 1.0 second. If None or positive infinity, no time
+                limit is applied.
 
         Returns:
             The bytes decoded into a utf-8 string.
 
         Raises:
-            HoneydewTimeoutError: If reading from the serial port times out or
-                `timeout` is `<= 0`.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            HoneydewTimeoutError: If reading from the serial port times out.
             SerialError: In case of other failure.
         """
         validated_timeout = common.validate_timeout_arg(timeout=timeout)

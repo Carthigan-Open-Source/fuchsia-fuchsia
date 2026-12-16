@@ -162,11 +162,11 @@ class FuchsiaController(transport.Transport):
 
         Args:
             timeout: Maximum time in seconds to wait for the connection. Must
-                not be NaN. If None (default) or positive infinity, waits
-                indefinitely. Non-positive values fail immediately.
+                be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
 
         Raises:
-            HoneydewTimeoutError: If `timeout` is `<= 0`.
+            ValueError: If `timeout` is NaN or `<= 0`.
             FuchsiaControllerConnectionError: If the connection check fails or
                 times out.
         """

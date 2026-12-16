@@ -251,23 +251,13 @@ class AdbTests(unittest.TestCase):
         self.adb_obj._adb_server = mock_server
         self.assertEqual(self.adb_obj.server_host_port, ("127.0.0.1", 54321))
 
-    def test_validate_timeout(self) -> None:
-        """Test _validate_timeout normalizes valid inputs and raises AdbTimeoutError/ValueError."""
-        self.assertIsNone(adb._validate_timeout(None))
-        self.assertIsNone(adb._validate_timeout(float("inf")))
-        self.assertEqual(adb._validate_timeout(15.0), 15.0)
-        for bad_timeout in (0.0, -1.0, float("-inf")):
-            with self.subTest(timeout=bad_timeout):
-                with self.assertRaises(adb_errors.AdbTimeoutError) as ctx:
-                    adb._validate_timeout(bad_timeout)
-                self.assertIsInstance(
-                    ctx.exception, errors.HoneydewTimeoutError
-                )
-                self.assertIsInstance(ctx.exception, adb_errors.AdbError)
-                # Not the built-in TimeoutError, which is an OSError.
-                self.assertNotIsInstance(ctx.exception, OSError)
-        with self.assertRaises(ValueError):
-            adb._validate_timeout(float("nan"))
+    def test_adb_timeout_error_hierarchy(self) -> None:
+        """Test AdbTimeoutError inherits from HoneydewTimeoutError and AdbError, not OSError."""
+        err = adb_errors.AdbTimeoutError("timed out")
+        self.assertIsInstance(err, errors.HoneydewTimeoutError)
+        self.assertIsInstance(err, adb_errors.AdbError)
+        # Not the built-in TimeoutError, which is an OSError.
+        self.assertNotIsInstance(err, OSError)
 
     @mock.patch.object(adb, "time", autospec=True)
     def test_restart_server(self, mock_time: mock.Mock) -> None:
@@ -359,7 +349,7 @@ class AdbTests(unittest.TestCase):
         ) as mock_check_connection:
             self.adb_obj.restart_server()
             self.adb_obj.restart_server(timeout=None)
-            with self.assertRaises(adb_errors.AdbTimeoutError):
+            with self.assertRaises(ValueError):
                 self.adb_obj.restart_server(timeout=0.0)
         mock_check_connection.assert_not_called()
         self.mock_usb.before_disconnect.assert_not_called()
@@ -439,7 +429,7 @@ class AdbTests(unittest.TestCase):
                     self.adb_obj, "_cache_adbd_pid", autospec=True
                 ) as mock_cache_adbd_pid,
             ):
-                with self.assertRaises(adb_errors.AdbTimeoutError):
+                with self.assertRaises(ValueError):
                     self.adb_obj.restart_server(timeout=0.0)
             self.mock_usb.before_disconnect.assert_not_called()
             mock_server.reset_restart_count.assert_not_called()
@@ -983,7 +973,7 @@ class AdbTests(unittest.TestCase):
         """Test on_device_boot fails fast on non-positive timeout without mutating cached state."""
         self.adb_obj._is_root = True
         self.adb_obj._cached_adbd_pid = "3333"
-        with self.assertRaises(adb_errors.AdbTimeoutError):
+        with self.assertRaises(ValueError):
             self.adb_obj.on_device_boot(timeout=0.0)
         self.assertTrue(self.adb_obj._is_root)
         self.assertEqual(self.adb_obj._cached_adbd_pid, "3333")
@@ -1028,7 +1018,7 @@ class AdbTests(unittest.TestCase):
         for serial in (_SERIAL_NUMBER, _TCP_SERIAL_NUMBER):
             self.adb_obj._serial_number = serial
             with self.subTest(serial=serial):
-                with self.assertRaises(adb_errors.AdbTimeoutError):
+                with self.assertRaises(ValueError):
                     self.adb_obj.check_connection(timeout=0.0)
             mock_connect_tcp.assert_not_called()
             mock_run.assert_not_called()
@@ -1397,9 +1387,9 @@ class AdbTests(unittest.TestCase):
     def test_connect_tcp_non_positive_timeout_raises(
         self, mock_host_shell_run: mock.Mock
     ) -> None:
-        """Test _connect_tcp raises AdbTimeoutError immediately when timeout <= 0."""
+        """Test _connect_tcp raises ValueError immediately when timeout <= 0."""
         self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
-        with self.assertRaises(adb_errors.AdbTimeoutError):
+        with self.assertRaises(ValueError):
             self.adb_obj._connect_tcp(timeout=0.0)
         mock_host_shell_run.assert_not_called()
 
@@ -2132,7 +2122,7 @@ class AdbTests(unittest.TestCase):
         mock_server.port.return_value = 12345
         self.adb_obj._adb_server = mock_server
 
-        with self.assertRaises(adb_errors.AdbTimeoutError):
+        with self.assertRaises(ValueError):
             self.adb_obj.run(
                 ["shell", "echo", "hi"],
                 timeout=0.0,
@@ -3676,7 +3666,7 @@ class AdbTests(unittest.TestCase):
         for method_name in ("root", "unroot"):
             with self.subTest(method=method_name):
                 self.mock_usb.reset_mock()
-                with self.assertRaises(adb_errors.AdbTimeoutError):
+                with self.assertRaises(ValueError):
                     getattr(self.adb_obj, method_name)(timeout=0.0)
                 self.mock_usb.before_disconnect.assert_not_called()
                 self.mock_usb.after_connect.assert_not_called()
@@ -4521,11 +4511,9 @@ class AdbAndroidReadyTests(unittest.TestCase):
         )
         mock_sleep.assert_not_called()
 
-    def test_wait_for_android_ready_no_time_left(self) -> None:
-        """Verifies nothing is run without any time left."""
-        with self.assertRaisesRegex(
-            errors.HoneydewTimeoutError, "No time left"
-        ):
+    def test_wait_for_android_ready_non_positive_timeout_raises(self) -> None:
+        """Verifies non-positive timeout raises ValueError without side effects."""
+        with self.assertRaises(ValueError):
             self.adb_obj._wait_for_android_ready(timeout=0.0)
         self.mock_wait_for_device.assert_not_called()
         self.mock_getprop.assert_not_called()

@@ -92,7 +92,7 @@ class SerialTests(unittest.TestCase):
         self, mock_socket: mock.Mock, mock_multiprocessing: mock.Mock
     ) -> None:
         """Test case for serial.Serial.read() failing fast before liveness check."""
-        with self.assertRaises(honeydew_errors.HoneydewTimeoutError):
+        with self.assertRaises(ValueError):
             self.serial_obj.read(timeout=0)
 
         mock_socket.socket.assert_not_called()

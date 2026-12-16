@@ -596,15 +596,6 @@ class FuchsiaControllerTests(unittest.TestCase):
         )
         self.assertIs(type(mock_target_wait.call_args.kwargs["timeout"]), int)
 
-    @parameterized.expand(
-        (
-            ("zero_int", 0),
-            ("zero_float", 0.0),
-            ("negative_int", -1),
-            ("negative_float", -0.5),
-            ("negative_infinity", -math.inf),
-        )
-    )
     @mock.patch.object(
         multiprocessing,
         "Process",
@@ -617,37 +608,13 @@ class FuchsiaControllerTests(unittest.TestCase):
     )
     def test_check_connection_non_positive_timeout_fails_fast(
         self,
-        _name: str,
-        timeout: float,
         mock_target_wait: mock.Mock,
         mock_process: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaController.check_connection() failing fast when timeout <= 0."""
-        with self.assertRaises(errors.HoneydewTimeoutError):
-            self.fuchsia_controller_obj_with_device_ip.check_connection(
-                timeout=timeout
-            )
-
-        mock_target_wait.assert_not_called()
-        mock_process.assert_not_called()
-
-    @mock.patch.object(
-        multiprocessing,
-        "Process",
-        autospec=True,
-    )
-    @mock.patch.object(
-        fuchsia_controller.Context,
-        "target_wait",
-        autospec=True,
-    )
-    def test_check_connection_nan_timeout_raises_value_error(
-        self, mock_target_wait: mock.Mock, mock_process: mock.Mock
-    ) -> None:
-        """Testcase for FuchsiaController.check_connection() rejecting NaN timeout."""
         with self.assertRaises(ValueError):
             self.fuchsia_controller_obj_with_device_ip.check_connection(
-                timeout=math.nan
+                timeout=0
             )
 
         mock_target_wait.assert_not_called()

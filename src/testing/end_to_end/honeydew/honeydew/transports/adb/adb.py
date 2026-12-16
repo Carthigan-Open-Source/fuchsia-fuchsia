@@ -295,14 +295,6 @@ def _parse_is_root_uid(device_name: str, output: str) -> bool:
         ) from err
 
 
-def _validate_timeout(timeout: float | None) -> float | None:
-    """Validates `timeout` via `common.validate_timeout_arg()`, raising `AdbTimeoutError` on `<= 0`."""
-    try:
-        return common.validate_timeout_arg(timeout=timeout)
-    except errors.HoneydewTimeoutError as err:
-        raise adb_errors.AdbTimeoutError(str(err)) from err
-
-
 class _AdbRootContextManager(
     contextlib.AbstractContextManager[None],
     contextlib.AbstractAsyncContextManager[None],
@@ -558,15 +550,14 @@ class Adb(transport.Transport):
                 remote adbd PID caching (capped at
                 `_CACHE_ADBD_PID_TIMEOUT_SECS`). Defaults to
                 `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS`. If None or positive
-                infinity, no time limit is applied. Must not be NaN.
-                Non-positive values fail immediately before restarting the
-                server. Note that `usb.before_disconnect()`, stopping/starting
+                infinity, no time limit is applied. Must be positive and not
+                NaN. Note that `usb.before_disconnect()`, stopping/starting
                 the host server process, and `usb.after_connect()` are not
                 individually bounded by this timeout.
 
         Raises:
-            AdbTimeoutError: If `timeout` is `<= 0`, or the timeout budget
-                expires before reconnecting.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            AdbTimeoutError: If the timeout budget expires before reconnecting.
             AdbServerError: If the restarted server fails to become ready.
             AdbUnauthorizedError: If the device is unauthorized for ADB
                 connections after the restart.
@@ -575,7 +566,7 @@ class Adb(transport.Transport):
             UsbError: If re-establishing the device connection fails after
                 the restart.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         if self._adb_server is None:
             _LOGGER.info(
                 "No isolated ADB server was started for %s during "
@@ -631,20 +622,19 @@ class Adb(transport.Transport):
             timeout: Maximum time in seconds to wait for each connection
                 attempt in `check_connection()`. Defaults to
                 `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS`. If None or positive
-                infinity, no time limit is applied. Must not be NaN.
-                Non-positive values fail immediately. Best-effort caching of
-                the remote adbd PID is capped separately at
-                `min(timeout, _CACHE_ADBD_PID_TIMEOUT_SECS)` (or
+                infinity, no time limit is applied. Must be positive and not
+                NaN. Best-effort caching of the remote adbd PID is capped
+                separately at `min(timeout, _CACHE_ADBD_PID_TIMEOUT_SECS)` (or
                 `_CACHE_ADBD_PID_TIMEOUT_SECS` when `timeout` is None or
                 positive infinity).
 
         Raises:
-            AdbTimeoutError: If `timeout` is `<= 0`.
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized for ADB
                 connections.
             AdbConnectionError: If ADB fails to reconnect to the device.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         with self._root_lock:
             self._is_root = False
             self._rooted_by_context = False
@@ -845,17 +835,19 @@ class Adb(transport.Transport):
 
         Args:
             timeout: Maximum time in seconds to wait for `adb connect` to
-                succeed. Defaults to 10.0 seconds.
+                succeed. Defaults to 10.0 seconds. If None or positive
+                infinity, no time limit is applied. Must be positive and not
+                NaN.
             poll_interval: Interval in seconds between `adb connect` attempts.
                 Defaults to 1.0 second.
 
         Raises:
-            adb_errors.AdbTimeoutError: If `timeout` is `<= 0`.
+            ValueError: If `timeout` is NaN or `<= 0`.
             adb_errors.AdbUnauthorizedError: If the device is unauthorized for
                 ADB connections.
             adb_errors.AdbConnectionError: If connecting fails or times out.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         _LOGGER.info(
             "Connecting ADB over TCP to %s (%s)...",
             self._device_name,
@@ -1200,20 +1192,21 @@ class Adb(transport.Transport):
                 `wait-for-device` (including retries) and Android readiness
                 checks when `wait_for_android_ready` is True. Defaults to
                 `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS`. If None or positive
-                infinity, no time limit is applied. Must not be NaN.
-                Non-positive values fail immediately.
+                infinity, no time limit is applied. Must be positive and not
+                NaN.
             attempts: Maximum number of attempts to run the `wait-for-device`
                 command. Defaults to the instance's configured default attempts.
             wait_for_android_ready: Whether to also wait for Android to finish
                 booting and be ready for use. Defaults to False.
 
         Raises:
-            AdbTimeoutError: If `timeout` is `<= 0`, or `wait_for_android_ready`
-                is True and Android is not ready within `timeout`.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            AdbTimeoutError: If `wait_for_android_ready` is True and Android is
+                not ready within `timeout`.
             AdbUnauthorizedError: If the device is unauthorized for ADB connections.
             AdbConnectionError: If ADB fails to connect to the device.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         if wait_for_android_ready:
             self._wait_for_android_ready(
                 timeout=resolved_timeout, attempts=attempts
@@ -1232,17 +1225,17 @@ class Adb(transport.Transport):
             timeout: Maximum amount of time in seconds to wait for each
                 connection attempt. Defaults to
                 `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS`. If None or positive
-                infinity, no time limit is applied. Must not be NaN.
-                Non-positive values fail immediately.
+                infinity, no time limit is applied. Must be positive and not
+                NaN.
             attempts: Maximum number of attempts to run the `wait-for-device`
                 command. Defaults to the instance's configured default attempts.
 
         Raises:
-            AdbTimeoutError: If `timeout` is `<= 0`.
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized for ADB connections.
             AdbConnectionError: If ADB fails to connect to the device.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         # When called from inside `_recover_adb_server()` (via
         # `self._usb.after_connect()` -> `health_check()` -> `check_connection()`),
         # force a single attempt so a failed `wait-for-device` does not
@@ -1348,26 +1341,19 @@ class Adb(transport.Transport):
 
         Args:
             timeout: Maximum time in seconds, or None / positive infinity for
-                an unbounded wait. Must not be NaN; non-positive values fail
-                immediately.
+                an unbounded wait. Must be positive and not NaN.
             attempts: Maximum number of attempts to run the `wait-for-device`
                 command. Defaults to the instance's configured default attempts.
             poll_interval: Interval in seconds between polling attempts.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized for ADB
                 connections.
             AdbConnectionError: If ADB fails to connect to the device.
-            AdbTimeoutError: If `timeout` is not positive, or Android is not
-                ready within `timeout`.
+            AdbTimeoutError: If Android is not ready within `timeout`.
         """
-        try:
-            resolved_timeout = _validate_timeout(timeout)
-        except adb_errors.AdbTimeoutError as err:
-            raise adb_errors.AdbTimeoutError(
-                f"No time left to wait for Android on {self._device_name} to "
-                "be ready."
-            ) from err
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         deadline: float | None = (
             None
             if resolved_timeout is None
@@ -1548,7 +1534,7 @@ class Adb(transport.Transport):
             timeout: Maximum amount of time in seconds to wait for each command attempt to finish.
                 Defaults to None (no time limit), which is recommended to avoid flakiness
                 on slow or overloaded test environments. Positive infinity also disables
-                the time limit. Must not be NaN. Non-positive values fail immediately.
+                the time limit. Must be positive and not NaN.
                 Only pass a timeout when explicitly required or for commands expected to
                 fail fast.
             include_serial: Whether to include '-s <serial_number>' in the command.
@@ -1563,12 +1549,13 @@ class Adb(transport.Transport):
             The combined stdout and stderr of the command.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             adb_errors.AdbUnauthorizedError: If the device is unauthorized for ADB commands.
-            adb_errors.AdbTimeoutError: If `timeout` is `<= 0` or the command times out.
+            adb_errors.AdbTimeoutError: If the command times out.
             adb_errors.AdbCommandError: If the command fails.
         """
         attempts = self._attempts if attempts is None else attempts
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         if resolved_timeout is not None:
             _LOGGER.info(
                 "Timeout of %ss per attempt is set for ADB command '%s'. "
@@ -1709,6 +1696,7 @@ class Adb(transport.Transport):
             True if `ro.debuggable` is 1, False otherwise.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized.
             AdbCommandError: If the property cannot be read.
             AdbTimeoutError: If reading the property times out.
@@ -1736,6 +1724,7 @@ class Adb(transport.Transport):
             True if adbd runs as root (UID 0), False otherwise.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized.
             AdbCommandError: If the query fails twice or returns a non-integer.
             AdbTimeoutError: If the check times out.
@@ -1913,21 +1902,22 @@ class Adb(transport.Transport):
         Args:
             timeout: Maximum amount of time in seconds to wait for the command to finish.
                 If None (default) or positive infinity, no time limit is applied.
-                Must not be NaN. Non-positive values fail immediately.
+                Must be positive and not NaN.
             attempts: Maximum number of times to run the command. Defaults to
                 the instance's configured default attempts. Neither the command
                 nor `wait-for-device` goes through `run()`'s ADB server
                 recovery, which would kill the restarting adbd.
 
         Raises:
-            AdbTimeoutError: If `timeout` is `<= 0` or the command times out.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            AdbTimeoutError: If the command times out.
             AdbUnauthorizedError: If the device is unauthorized for ADB
                 connections.
             AdbCommandError: If the command fails, or adbd is not running as
                 root afterwards (e.g. on a production build).
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         _LOGGER.info("Enabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
         # `adb root` restarts the on-device adbd, which closes its FunctionFS
@@ -2002,21 +1992,22 @@ class Adb(transport.Transport):
         Args:
             timeout: Maximum amount of time in seconds to wait for the command to finish.
                 If None (default) or positive infinity, no time limit is applied.
-                Must not be NaN. Non-positive values fail immediately.
+                Must be positive and not NaN.
             attempts: Maximum number of times to run the command. Defaults to
                 the instance's configured default attempts. Neither the command
                 nor `wait-for-device` goes through `run()`'s ADB server
                 recovery, which would kill the restarting adbd.
 
         Raises:
-            AdbTimeoutError: If `timeout` is `<= 0` or the command times out.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            AdbTimeoutError: If the command times out.
             AdbUnauthorizedError: If the device is unauthorized for ADB
                 connections.
             AdbCommandError: If the command fails, or adbd still runs as root
                 afterwards.
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
-        resolved_timeout = _validate_timeout(timeout)
+        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
         _LOGGER.info("Disabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
         # `adb unroot` restarts the on-device adbd, which closes its FunctionFS
@@ -2109,6 +2100,7 @@ class Adb(transport.Transport):
                 instance's configured default attempts.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized.
             AdbTimeoutError: If the command times out.
             AdbCommandError: If the command fails.
@@ -2144,6 +2136,7 @@ class Adb(transport.Transport):
             The value of the property stripped of whitespace.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbUnauthorizedError: If the device is unauthorized.
             AdbTimeoutError: If the command times out.
             AdbCommandError: If the command fails.
@@ -2192,6 +2185,7 @@ class Adb(transport.Transport):
             The output of the `adb forward` command.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbCommandError: If the command fails, including when the local
                 socket is already bound.
             AdbTimeoutError: If the command times out.
@@ -2234,6 +2228,7 @@ class Adb(transport.Transport):
             The output of the `adb reverse` command.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             AdbCommandError: If the command fails.
             AdbTimeoutError: If the command times out.
         """

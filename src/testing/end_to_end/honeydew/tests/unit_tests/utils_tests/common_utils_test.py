@@ -483,19 +483,15 @@ class CommonUtilsTests(unittest.IsolatedAsyncioTestCase):
             ("negative_int", -1),
             ("negative_float", -0.5),
             ("negative_inf", -math.inf),
+            ("nan", math.nan),
         )
     )
-    def test_validate_timeout_arg_non_positive_raises_timeout(
+    def test_validate_timeout_arg_invalid_timeout_raises_value_error(
         self, _name: str, timeout: float
     ) -> None:
-        """Test case for common.validate_timeout_arg() failing fast on <= 0."""
-        with self.assertRaises(errors.HoneydewTimeoutError):
-            common.validate_timeout_arg(timeout=timeout)
-
-    def test_validate_timeout_arg_nan_raises_value_error(self) -> None:
-        """Test case for common.validate_timeout_arg() rejecting NaN."""
+        """Test case for common.validate_timeout_arg() rejecting <= 0 and NaN."""
         with self.assertRaises(ValueError):
-            common.validate_timeout_arg(timeout=math.nan)
+            common.validate_timeout_arg(timeout=timeout)
 
     @parameterized.expand(
         (
