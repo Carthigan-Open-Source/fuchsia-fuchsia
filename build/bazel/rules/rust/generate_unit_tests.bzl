@@ -67,7 +67,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/ffx/lib/metrics": True,
     "src/developer/ffx/lib/netext": True,
     "src/developer/ffx/lib/port_picker": True,
-    "src/developer/ffx/lib/profiler": True,
     "src/developer/ffx/lib/rcs": True,
     "src/developer/ffx/lib/safe_string": True,
     "src/developer/ffx/lib/ssh": True,

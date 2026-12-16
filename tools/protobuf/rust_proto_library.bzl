@@ -12,6 +12,7 @@ template.
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
 visibility([
+    "//src/developer/ffx/lib/profiler/...",
     "//src/memory/lib/pprof/...",
     "//src/memory/sampler/...",
     "//src/starnix/modules/perfetto_consumer/lib/perfetto/...",
