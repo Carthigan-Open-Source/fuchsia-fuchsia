@@ -8,7 +8,22 @@
 use crate::{ArgType, Argument, Header, RawSeverity, Record, Value, constants, zx};
 use std::borrow::Cow;
 use thiserror::Error;
-use zerocopy::FromBytes;
+use zerocopy::little_endian::{U16, U32};
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+
+/// Fixed 20-byte prefix of a raw Android FXT record's payload: `(pid, uid)` followed by the
+/// 11-byte Android `/dev/socket/logdw` header and 1-byte priority.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct AndroidRawHeader {
+    pid: U32,
+    uid: U32,
+    lid: u8,
+    tid: U16,
+    sec: U32,
+    nsec: U32,
+    _priority: u8,
+}
 
 /// Extracts the basic information of a log message: timestamp and severity.
 pub fn basic_info(buf: &[u8]) -> Result<(zx::BootInstant, RawSeverity), ParseError> {
@@ -48,6 +63,10 @@ pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, &[u8]), ParseError> {
         return Err(ParseError::ValueOutOfValidRange);
     };
 
+    if header.is_android_raw() {
+        return parse_android_raw_record(header, timestamp, arguments_buffer, remaining);
+    }
+
     let mut arguments = vec![];
     let mut state = ParseState::Initial;
     while !arguments_buffer.is_empty() {
@@ -56,6 +75,51 @@ pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, &[u8]), ParseError> {
         arguments.push(argument);
     }
 
+    Ok((
+        Record {
+            timestamp: zx::BootInstant::from_nanos(timestamp),
+            severity: header.severity(),
+            arguments,
+        },
+        remaining,
+    ))
+}
+
+fn parse_android_raw_record<'a>(
+    header: Header,
+    timestamp: i64,
+    arguments_buffer: &'a [u8],
+    remaining: &'a [u8],
+) -> Result<(Record<'a>, &'a [u8]), ParseError> {
+    let pad_len = usize::from(header.android_pad_len());
+    let Some(unpadded_len) = arguments_buffer.len().checked_sub(pad_len) else {
+        return Err(ParseError::ValueOutOfValidRange);
+    };
+    let Ok((raw_header, rest)) =
+        AndroidRawHeader::read_from_prefix(&arguments_buffer[..unpadded_len])
+    else {
+        return Err(ParseError::ValueOutOfValidRange);
+    };
+    let tag_end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let tag = String::from_utf8_lossy(&rest[..tag_end]);
+    let message_bytes = if tag_end < rest.len() {
+        let after_tag = &rest[tag_end + 1..];
+        let msg_end = after_tag.iter().position(|&b| b == 0).unwrap_or(after_tag.len());
+        &after_tag[..msg_end]
+    } else {
+        &[]
+    };
+    let message = String::from_utf8_lossy(message_bytes);
+    let arguments = vec![
+        Argument::pid(zx::Koid::from_raw(u64::from(raw_header.pid.get()))),
+        Argument::tid(zx::Koid::from_raw(u64::from(raw_header.tid.get()))),
+        Argument::other(constants::ANDROID_LID, u64::from(raw_header.lid)),
+        Argument::other(constants::ANDROID_UID, u64::from(raw_header.uid.get())),
+        Argument::other(constants::ANDROID_SEC, u64::from(raw_header.sec.get())),
+        Argument::other(constants::ANDROID_NSEC, u64::from(raw_header.nsec.get())),
+        Argument::tag(tag),
+        Argument::message(message),
+    ];
     Ok((
         Record {
             timestamp: zx::BootInstant::from_nanos(timestamp),
@@ -77,7 +141,10 @@ enum ParseState {
     InArguments,
 }
 
-/// Parses an argument
+/// Parses a single FXT argument.
+///
+/// Callers decoding full FXT log records should prefer [`parse_record`] (or check
+/// [`Header::is_android_raw`] first), as raw Android records do not use FXT argument encoding.
 pub fn parse_argument(buf: &[u8]) -> Result<(Argument<'_>, &[u8]), ParseError> {
     parse_argument_internal(buf, &mut ParseState::Initial)
 }

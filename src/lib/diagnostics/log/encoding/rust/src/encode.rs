@@ -917,6 +917,12 @@ pub fn add_dropped_count(message: &mut Vec<u8>, count: u64) -> bool {
         return false;
     }
 
+    if let Ok((header, _)) = Header::read_from_prefix(message)
+        && header.is_android_raw()
+    {
+        return false;
+    }
+
     // See if the message already has a dropped argument.
     let mut argument = &mut message[16..];
     while !argument.is_empty() {
