@@ -75,7 +75,6 @@ THREAD_SAFETY_CFLAGS = [
     # TODO(https://fxbug.dev/42085252): Clang is catching instances of these in the kernel and drivers.
     # Temporarily disable them for now to facilitate the roll then come back and
     # fix them.
-    "-Wno-unknown-warning-option",
     "-Wno-thread-safety-reference-return",
 ]
 # LINT.ThenChange(//build/config/BUILD.gn:thread_safety_annotations)
