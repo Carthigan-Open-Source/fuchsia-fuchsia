@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(unit_tests)
+host_py_test(
+    name = "unit_tests",
+    testonly = True,
+    srcs = ["unit_tests.py"],
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing implicit-any-lambda
+    # Pyrefly errors in unit_tests.py and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_python",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_python",
+        "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_python",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:unit_tests)
