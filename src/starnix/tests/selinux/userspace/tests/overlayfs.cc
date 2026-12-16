@@ -758,6 +758,79 @@ TEST_F(OverlayFsTest, UtimensatNowChecksMounterWriteNotSetattr) {
   }));
 }
 
+// Verify that `utimensat(..., nullptr, 0)` on non-owner upper files audits both caller and mounter
+// `CAP_FOWNER` checks before enforcing mounter `file { write }` (not `setattr`), and on lower-only
+// files enforces mounter `file { write }` without copying up on denial.
+// Regression test for https://fxbug.dev/592580871.
+TEST_F(OverlayFsTest, UtimensatNowNonOwnerOnLowerAndUpper) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/upper_other_owner", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/upper_other_owner").c_str(), 0666), SyscallSucceeds());
+  ASSERT_THAT(chown((upper_ + "/upper_other_owner").c_str(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(upper_ + "/upper_other_owner",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_owner", "lower_data"));
+  ASSERT_THAT(chmod((lower_ + "/lower_owner").c_str(), 0666), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(lower_ + "/lower_owner", "test_u:object_r:test_overlayfs_file_t:s0"),
+              SyscallResultIsOk());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_no_write", "lower_data"));
+  ASSERT_THAT(chmod((lower_ + "/lower_no_write").c_str(), 0666), SyscallSucceeds());
+  ASSERT_THAT(chown((lower_ + "/lower_no_write").c_str(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(lower_ + "/lower_no_write",
+                       "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"),
+              SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/upper_other_owner").c_str(), nullptr, 0),
+                SyscallSucceeds());
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_owner").c_str(), nullptr, 0),
+                SyscallSucceeds());
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_no_write").c_str(), nullptr, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  EXPECT_TRUE(files::IsFile(upper_ + "/lower_owner"));
+  EXPECT_FALSE(files::IsFile(upper_ + "/lower_no_write"));
+}
+
+// Verify that explicit-timestamp `utimensat` on lower-only files enforces the mounter's
+// `file { setattr }` permission before copy-up: it copies up when allowed and fails with `EACCES`
+// without copying up when denied.
+// Regression test for https://fxbug.dev/592580871.
+TEST_F(OverlayFsTest, UtimensatExplicitOnLowerOnly) {
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_allowed", "lower_data"));
+  ASSERT_THAT(SetLabel(lower_ + "/lower_allowed", "test_u:object_r:test_overlayfs_file_t:s0"),
+              SyscallResultIsOk());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_no_setattr", "lower_data"));
+  ASSERT_THAT(SetLabel(lower_ + "/lower_no_setattr",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+
+  const struct timespec explicit_times[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 2000, .tv_nsec = 0},
+  };
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_allowed").c_str(), explicit_times, 0),
+                SyscallSucceeds());
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_no_setattr").c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  EXPECT_TRUE(files::IsFile(upper_ + "/lower_allowed"));
+  EXPECT_FALSE(files::IsFile(upper_ + "/lower_no_setattr"));
+}
+
 // Verify that under enforcing SELinux, when both caller and mounter have full file permissions,
 // `getxattr(2)`/`fgetxattr(2)`/`setxattr(2)`/`fsetxattr(2)`/`removexattr(2)`/`fremovexattr(2)`
 // succeed on lower and upper files and copy-up preserves the lower ACL.

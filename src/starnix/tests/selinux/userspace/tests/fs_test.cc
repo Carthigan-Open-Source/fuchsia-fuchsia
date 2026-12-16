@@ -13,6 +13,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <initializer_list>
 #include <utility>
 
 #include <fbl/unique_fd.h>
@@ -29,6 +30,24 @@ extern std::string GetTestPolicyName() { return "fs_policy"; }
 namespace {
 constexpr char kDirLabel[] = "test_u:object_r:test_fs_readdir_dir_t:s0";
 constexpr char kSendfileSrcLabel[] = "test_u:object_r:test_fs_sendfile_src_t:s0";
+
+// Runs `action` in a forked child that drops `caps_to_drop` before transitioning to `label`
+// (avoiding `process { getcap }` denials from reading capabilities in a restricted domain).
+template <typename T>
+::testing::AssertionResult RunSubprocessAsWithoutCaps(std::string_view label,
+                                                      std::initializer_list<int> caps_to_drop,
+                                                      T action) {
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.RunInForkedProcess([&] {
+    for (int cap : caps_to_drop) {
+      test_helper::UnsetCapability(cap);
+    }
+    ASSERT_THAT(WriteTaskAttr("current", label), SyscallResultIsOk());
+    action();
+  });
+  return fork_helper.WaitForChildren();
+}
 
 TEST(FsTest, ReaddirAllowed) {
   // Create a directory with the specific label.
@@ -659,6 +678,63 @@ TEST(FsTest, UtimensatExplicitAndSingleNowRequiresSetattrNotWrite) {
                   SyscallFailsWithErrno(EACCES));
     }
   }));
+}
+
+// Verify non-owner `utimensat(..., nullptr, 0)` check ordering and AVC auditing across writable
+// and read-only modes, held vs. dropped capabilities, and permissive mode (no duplicate `write`
+// AVC).
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, UtimensatNowNonOwnerOrderingAndAuditing) {
+  auto writable_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(writable_file.is_valid());
+  ASSERT_THAT(fchmod(writable_file.fd(), 0666), SyscallSucceeds());
+  ASSERT_THAT(fchown(writable_file.fd(), 1, 1), SyscallSucceeds());
+
+  auto readonly_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(readonly_file.is_valid());
+  ASSERT_THAT(fchmod(readonly_file.fd(), 0444), SyscallSucceeds());
+  ASSERT_THAT(fchown(readonly_file.fd(), 1, 1), SyscallSucceeds());
+
+  {
+    auto enforcing = ScopedEnforcement::SetEnforcing();
+
+    // Writable file with `CAP_FOWNER` held (denied by SELinux): falls back to DAC write, then
+    // enforces SELinux `file { write }`.
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+      EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0), SyscallSucceeds());
+    }));
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+      EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0),
+                  SyscallFailsWithErrno(EACCES));
+    }));
+
+    // Writable file with `CAP_FOWNER` dropped: fails with `EACCES` and emits only `file { write }`.
+    EXPECT_TRUE(RunSubprocessAsWithoutCaps(
+        "test_u:test_r:test_fs_test_setattr_only_t:s0", {CAP_FOWNER}, [&] {
+          EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0),
+                      SyscallFailsWithErrno(EACCES));
+        }));
+
+    // Read-only file (`0444`): DAC fails before SELinux `file { write }` (no AVC when capabilities
+    // are dropped; `fowner` then `dac_override` without `file { write }` when held).
+    EXPECT_TRUE(RunSubprocessAsWithoutCaps(
+        "test_u:test_r:test_fs_no_write_t:s0", {CAP_FOWNER, CAP_DAC_OVERRIDE}, [&] {
+          EXPECT_THAT(utimensat(AT_FDCWD, readonly_file.name().c_str(), nullptr, 0),
+                      SyscallFailsWithErrno(EACCES));
+        }));
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_no_write_t:s0", [&] {
+      EXPECT_THAT(utimensat(AT_FDCWD, readonly_file.name().c_str(), nullptr, 0),
+                  SyscallFailsWithErrno(EACCES));
+    }));
+  }
+
+  // Permissive mode: non-owner with `CAP_FOWNER` dropped emits a single `file { write }` AVC.
+  auto permissive = ScopedEnforcement::SetPermissive();
+  EXPECT_TRUE(
+      RunSubprocessAsWithoutCaps("test_u:test_r:test_fs_test_setattr_only_t:s0", {CAP_FOWNER}, [&] {
+        EXPECT_THAT(utimensat(AT_FDCWD, writable_file.name().c_str(), nullptr, 0),
+                    SyscallSucceeds());
+      }));
 }
 
 // Verify that renaming a directory across parent directories checks `reparent` on the moving

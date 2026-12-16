@@ -1665,21 +1665,19 @@ impl FsNodeOps for FuseNode {
                 );
             }
             CheckAccessReason::ChangeTimestamps { now } => {
-                // Without `default_permissions`, discretionary ownership checks for explicit
-                // timestamp updates (`!now`) are delegated to the FUSE daemon after
-                // `FsNode::update_attributes` enforces `setattr`. When setting both
-                // timestamps to the current time (`now`), match
-                // `FsNode::default_check_access_impl`: skip the write access check here when the
-                // caller is the owner or holds `CAP_FOWNER` (`FsNode::update_attributes`
-                // subsequently enforces `write` via `security::check_fs_node_setattr_access`), and
-                // enforce `write` MAC permission otherwise.
-                if !now || security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
-                    return Ok(());
+                // Without `default_permissions`, discretionary ownership/write checks for
+                // timestamp updates are delegated to the FUSE daemon, while SELinux `setattr` (for
+                // `!now`) or `write` (for `now`) is enforced by `FsNode::update_attributes`. For
+                // current-time updates (`now`), still check ownership and audited `CAP_FOWNER`
+                // after refreshing expired node attributes to match Linux's capability audit
+                // behavior.
+                if now {
+                    let node_uid = self.refresh_expired_node_attributes(current_task, info)?.uid;
+                    if current_task.current_creds().fsuid != node_uid {
+                        let _ = security::check_task_capable(current_task, CAP_FOWNER);
+                    }
                 }
-                let node_uid = self.refresh_expired_node_attributes(current_task, info)?.uid;
-                if current_task.current_creds().fsuid == node_uid {
-                    return Ok(());
-                }
+                return Ok(());
             }
             CheckAccessReason::InternalPermissionChecks => {
                 // Per FUSE's mount options, the kernel does not perform discretionary file access

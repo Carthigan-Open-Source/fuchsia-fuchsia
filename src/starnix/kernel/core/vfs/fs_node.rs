@@ -696,9 +696,8 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     ///
     /// Implementations that override this method instead of delegating to
     /// [`FsNode::default_check_access_impl`] must still enforce mandatory access control via
-    /// [`security::fs_node_permission`] (except when bypassing it for owner/`CAP_FOWNER` or
-    /// explicit-timestamp `CheckAccessReason::ChangeTimestamps` checks, where
-    /// [`FsNode::update_attributes`] enforces [`security::check_fs_node_setattr_access`]).
+    /// [`security::fs_node_permission`] (except for `CheckAccessReason::ChangeTimestamps` checks,
+    /// where [`FsNode::update_attributes`] enforces [`security::check_fs_node_setattr_access`]).
     fn check_access(
         &self,
         node: &FsNode,
@@ -2573,29 +2572,36 @@ impl FsNode {
         let (snapshot, cached_acl) = self.capture_access_snapshot(&info, needs_acl);
         std::mem::drop(info);
         if let CheckAccessReason::ChangeTimestamps { now } = reason {
-            // To set the timestamps to the current time the caller must either have write access to
-            // the file, be the file owner, or hold the CAP_DAC_OVERRIDE or CAP_FOWNER capability.
-            // To set the timestamps to other values the caller must either be the file owner or hold
-            // the CAP_FOWNER capability.
+            // To set the timestamps to the current time the caller must either be the file owner,
+            // hold `CAP_FOWNER`, or have discretionary write access (including `CAP_DAC_OVERRIDE`);
+            // SELinux `write` is enforced once by `FsNode::update_attributes` via
+            // `check_fs_node_setattr_access`.
+            // To set the timestamps to other values the caller must either be the file owner or
+            // hold `CAP_FOWNER`.
             if fsuid == snapshot.uid {
                 return Ok(());
             }
-            if now {
-                if security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
-                    return Ok(());
-                }
-            } else {
-                security::check_task_capable(current_task, CAP_FOWNER)?;
+            let cap_result = security::check_task_capable(current_task, CAP_FOWNER);
+            if cap_result.is_ok() || !now {
+                return cap_result;
+            }
+            let (snapshot, acl) =
+                self.resolve_access_posix_acl(current_task, snapshot, cached_acl, needs_acl)?;
+            if fsuid == snapshot.uid {
                 return Ok(());
             }
+            return check_access(
+                self,
+                current_task,
+                permission_flags,
+                snapshot.uid,
+                snapshot.gid,
+                snapshot.mode,
+                acl.as_deref(),
+            );
         }
         let (snapshot, acl) =
             self.resolve_access_posix_acl(current_task, snapshot, cached_acl, needs_acl)?;
-        if matches!(reason, CheckAccessReason::ChangeTimestamps { now: true })
-            && fsuid == snapshot.uid
-        {
-            return Ok(());
-        }
         check_access(
             self,
             current_task,

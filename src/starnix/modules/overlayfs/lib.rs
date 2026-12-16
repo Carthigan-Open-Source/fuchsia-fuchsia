@@ -693,8 +693,8 @@ impl FsNodeOps for OverlayNodeOps {
     ) -> Result<(), Errno> {
         node.default_check_access_impl(current_task, access, reason, info.read(), audit_context)?;
 
-        self.node.as_mounter(current_task, || {
-            if let Some(entry) = self.node.upper.get() {
+        if let Some(entry) = self.node.upper.get() {
+            return self.node.as_mounter(current_task, || {
                 entry.entry.node.check_access(
                     current_task,
                     entry.mount(),
@@ -702,39 +702,47 @@ impl FsNodeOps for OverlayNodeOps {
                     reason,
                     audit_context,
                 )
-            } else {
-                let entry = self.node.lower.as_ref().expect("Either upper or lower node is set");
-                let lower_node = &entry.entry.node;
+            });
+        }
 
-                // If the lower node is a regular file, directory or symlink then opening it for
-                // write access will cause it to be copied-up, so the mounter only requires read
-                // access to the underlying node.
-                //
-                // If the lower node is "special" (i.e. a device, FIFO or socket) then writes will
-                // affect the underlying resource, so to avoid privilege escalation via overlays,
-                // the mounter is still required to have write access to the node. This works
-                // even if the lower filesystem is readonly because special nodes remain writable
-                // in that case (though they may not be modified or unlinked, which would require
-                // actually writing to the filesystem).
-                let mut access = access;
-                if access.contains(PermissionFlags::WRITE) && !lower_node.info().mode.is_special() {
-                    // Verify that the mounter will be able to write to copy-up the node.
-                    // TODO: https://fxbug.dev/403260093 - Fix this to also verify discretionary
-                    // write access to the mounter, while correctly taking into account the
-                    // `context=` mount option (if any) for the mandatory write access check.
-                    security::fs_node_permission(
-                        current_task,
-                        node,
-                        PermissionFlags::WRITE,
-                        audit_context,
-                    )?;
+        if matches!(reason, CheckAccessReason::ChangeTimestamps { .. }) {
+            // For lower-only nodes, defer mounter `setattr`/`write` enforcement to
+            // `OverlayNodeOps::check_setattr_access` before copy-up.
+            return Ok(());
+        }
 
-                    access |= PermissionFlags::READ;
-                    access &= !(PermissionFlags::WRITE | PermissionFlags::APPEND);
-                }
+        self.node.as_mounter(current_task, || {
+            let entry = self.node.lower.as_ref().expect("Either upper or lower node is set");
+            let lower_node = &entry.entry.node;
 
-                lower_node.check_access(current_task, &entry.mount, access, reason, audit_context)
+            // If the lower node is a regular file, directory or symlink then opening it for
+            // write access will cause it to be copied-up, so the mounter only requires read
+            // access to the underlying node.
+            //
+            // If the lower node is "special" (i.e. a device, FIFO or socket) then writes will
+            // affect the underlying resource, so to avoid privilege escalation via overlays,
+            // the mounter is still required to have write access to the node. This works
+            // even if the lower filesystem is readonly because special nodes remain writable
+            // in that case (though they may not be modified or unlinked, which would require
+            // actually writing to the filesystem).
+            let mut access = access;
+            if access.contains(PermissionFlags::WRITE) && !lower_node.info().mode.is_special() {
+                // Verify that the mounter will be able to write to copy-up the node.
+                // TODO: https://fxbug.dev/403260093 - Fix this to also verify discretionary
+                // write access to the mounter, while correctly taking into account the
+                // `context=` mount option (if any) for the mandatory write access check.
+                security::fs_node_permission(
+                    current_task,
+                    node,
+                    PermissionFlags::WRITE,
+                    audit_context,
+                )?;
+
+                access |= PermissionFlags::READ;
+                access &= !(PermissionFlags::WRITE | PermissionFlags::APPEND);
             }
+
+            lower_node.check_access(current_task, &entry.mount, access, reason, audit_context)
         })
     }
 
