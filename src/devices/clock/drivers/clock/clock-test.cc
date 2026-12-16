@@ -43,6 +43,25 @@ template <typename FidlMethod>
   return ::testing::AssertionSuccess();
 }
 
+// Whether a FIDL call succeeded at the transport level and returned `expected_error`.
+template <typename FidlMethod>
+::testing::AssertionResult CallError(const fidl::WireResult<FidlMethod>& result,
+                                     zx_status_t expected_error) {
+  if (!result.ok()) {
+    return ::testing::AssertionFailure() << result.FormatDescription();
+  }
+  if (!result->is_error()) {
+    return ::testing::AssertionFailure()
+           << "expected error " << zx_status_get_string(expected_error) << ", got success";
+  }
+  if (result->error_value() != expected_error) {
+    return ::testing::AssertionFailure()
+           << "expected error " << zx_status_get_string(expected_error) << ", got "
+           << zx_status_get_string(result->error_value());
+  }
+  return ::testing::AssertionSuccess();
+}
+
 class GenericMetadataServer final : public fidl::WireServer<fuchsia_driver_metadata::Metadata> {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& outgoing, async_dispatcher_t* dispatcher,
@@ -78,12 +97,21 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
     // The number of successful `Enable` / `Disable` calls.
     uint32_t enable_calls = 0;
     uint32_t disable_calls = 0;
+    // Refcounted enable balance in the fake clock impl: incremented on successful `Enable`,
+    // unchanged on failed `Disable`, and decremented on successful `Disable` (gating hardware when
+    // it reaches 0).
+    uint32_t enable_count = 0;
     // The reply to `IsEnabled`, or `ZX_ERR_NOT_SUPPORTED` if unset.
     std::optional<bool> is_enabled_reply;
     // The reply to `QuerySupportedRate`, or `ZX_ERR_NOT_SUPPORTED` if unset.
     std::optional<uint64_t> supported_rate_reply;
     // The reply to `GetNumInputs`, or `ZX_ERR_NOT_SUPPORTED` if unset.
     std::optional<uint32_t> num_inputs_reply;
+    // Status returned by `Enable` / `Disable`. Non-OK simulates a failed hardware transition.
+    zx_status_t enable_status = ZX_OK;
+    zx_status_t disable_status = ZX_OK;
+    // Number of `Disable` calls allowed to succeed before returning `disable_status`.
+    uint32_t disable_successes_before_error = 0;
   };
 
   fuchsia_hardware_clockimpl::Service::InstanceHandler GetInstanceHandler() {
@@ -104,6 +132,13 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
 
   void set_num_inputs_reply(uint32_t id, uint32_t n) { clocks_.at(id).num_inputs_reply.emplace(n); }
 
+  void set_enable_status(uint32_t id, zx_status_t status) { clocks_.at(id).enable_status = status; }
+
+  void set_disable_status(uint32_t id, zx_status_t status, uint32_t after_successes = 0) {
+    clocks_.at(id).disable_status = status;
+    clocks_.at(id).disable_successes_before_error = after_successes;
+  }
+
   void set_hold_enable_calls(bool hold) { hold_enable_calls_ = hold; }
   void set_hold_disable_calls(bool hold) { hold_disable_calls_ = hold; }
   size_t pending_enable_count() const { return pending_enables_.size(); }
@@ -122,8 +157,7 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
       pending.completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    clocks_[pending.id].enabled.emplace(true);
-    clocks_[pending.id].enable_calls++;
+    ApplyEnableSuccess(pending.id);
     pending.completer.buffer(arena).ReplySuccess();
   }
 
@@ -133,6 +167,11 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
     pending_disables_.pop_front();
     fdf::Arena arena('CLOC');
     if (status != ZX_OK) {
+      if (pending.id < clocks_.size()) {
+        // Simulate hardware gating despite the returned error (for example, a lost reply or
+        // timeout) while leaving the clock impl's enable count unchanged.
+        clocks_[pending.id].enabled.emplace(false);
+      }
       pending.completer.buffer(arena).ReplyError(status);
       return;
     }
@@ -140,12 +179,27 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
       pending.completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    clocks_[pending.id].enabled.emplace(false);
-    clocks_[pending.id].disable_calls++;
+    ApplyDisableSuccess(pending.id);
     pending.completer.buffer(arena).ReplySuccess();
   }
 
  private:
+  void ApplyEnableSuccess(uint32_t id) {
+    clocks_[id].enabled.emplace(true);
+    clocks_[id].enable_calls++;
+    clocks_[id].enable_count++;
+  }
+
+  void ApplyDisableSuccess(uint32_t id) {
+    if (clocks_[id].enable_count > 0) {
+      clocks_[id].enable_count--;
+    }
+    if (clocks_[id].enable_count == 0) {
+      clocks_[id].enabled.emplace(false);
+    }
+    clocks_[id].disable_calls++;
+  }
+
   struct PendingEnable {
     uint32_t id;
     EnableCompleter::Async completer;
@@ -170,8 +224,11 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
       completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    clocks_[request->id].enabled.emplace(true);
-    clocks_[request->id].enable_calls++;
+    if (clocks_[request->id].enable_status != ZX_OK) {
+      completer.buffer(arena).ReplyError(clocks_[request->id].enable_status);
+      return;
+    }
+    ApplyEnableSuccess(request->id);
     completer.buffer(arena).ReplySuccess();
   }
 
@@ -186,8 +243,18 @@ class FakeClockImpl : public fdf::WireServer<fuchsia_hardware_clockimpl::ClockIm
       completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    clocks_[request->id].enabled.emplace(false);
-    clocks_[request->id].disable_calls++;
+    if (clocks_[request->id].disable_status != ZX_OK) {
+      if (clocks_[request->id].disable_successes_before_error > 0) {
+        clocks_[request->id].disable_successes_before_error--;
+      } else {
+        // Simulate hardware gating despite the returned error (for example, a lost reply or
+        // timeout) while leaving the clock impl's enable count unchanged.
+        clocks_[request->id].enabled.emplace(false);
+        completer.buffer(arena).ReplyError(clocks_[request->id].disable_status);
+        return;
+      }
+    }
+    ApplyDisableSuccess(request->id);
     completer.buffer(arena).ReplySuccess();
   }
 
@@ -560,12 +627,15 @@ class ClockTest : public ::testing::Test {
   }
 
  protected:
-  void StopAndDestroyDriver() {
+  void StopDriver() {
     if (!stopped_) {
       stopped_ = true;
       ASSERT_OK(driver_test_.StopDriver());
-      driver_test_.ShutdownAndDestroyDriver();
     }
+  }
+  void StopAndDestroyDriver() {
+    StopDriver();
+    driver_test_.ShutdownAndDestroyDriver();
   }
   void StartDriver(fuchsia_hardware_clockimpl::InitMetadata clock_init_metadata,
                    fuchsia_hardware_clockimpl::ClockIdsMetadata clock_ids_metadata,
@@ -641,6 +711,13 @@ class ClockTest : public ::testing::Test {
     while (driver_test_.RunInDriverContext<size_t>([clock_id](ClockDriver& driver) {
       return driver.PendingVoteOpsForTesting(clock_id);
     }) < count) {
+      zx::nanosleep(zx::deadline_after(zx::msec(1)));
+    }
+  }
+
+  void WaitForNoActiveVoteOps(uint32_t clock_id) {
+    while (driver_test_.RunInDriverContext<bool>(
+        [clock_id](ClockDriver& driver) { return driver.HasActiveVoteOpsForTesting(clock_id); })) {
       zx::nanosleep(zx::deadline_after(zx::msec(1)));
     }
   }
@@ -1369,7 +1446,8 @@ TEST_F(ClockTest, ReleaseLeftoversSerializedWithInFlightVoteOps) {
   }
 
   // Orphan clock-2-1, fail ReleaseLeftovers's hardware Disable, and verify the orphan is
-  // preserved and a queued Enable on clock-2-1 unblocks and reclaims it without toggling hardware.
+  // preserved and a queued Enable on clock-2-1 unblocks, reclaims it, and sends Enable again
+  // because hardware state is unknown after the failed Disable.
   clock_b = {};
   WaitForVotes(2, [](const auto& votes) { return votes.orphan_count() == 1; });
 
@@ -1393,7 +1471,7 @@ TEST_F(ClockTest, ReleaseLeftoversSerializedWithInFlightVoteOps) {
   driver_test().runtime().ResetQuit();
 
   EXPECT_EQ(reclaim_status, ZX_OK);
-  EXPECT_EQ(GetClock(2).enable_calls, 2u);
+  EXPECT_EQ(GetClock(2).enable_calls, 3u);
   EXPECT_EQ(GetClock(2).disable_calls, 1u);
   EXPECT_TRUE(GetClock(2).enabled.value_or(false));
   {
@@ -1463,6 +1541,303 @@ TEST_F(ClockTest, StopQuiescesInFlightQueuedAndDebugConnections) {
   EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
                 [](Environment& env) { return env.clock_impl().pending_disable_count(); }),
             1u);
+}
+
+TEST_F(ClockTest, FailedDisableThenEnableSendsEnableAgainAndBalancesClaims) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // A failed Disable keeps the consumer's vote, but hardware may have gated.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  ASSERT_TRUE(CallError(clock->Disable(), ZX_ERR_TIMED_OUT));
+  EXPECT_EQ(GetClock(1).disable_calls, 0u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  // Subsequent Enable on the same connection must send ClockImpl.Enable again despite the retained
+  // vote.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 2u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // A second Enable must not send another ClockImpl.Enable because recovery cleared
+  // hardware_state_unknown.
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 2u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // Final Disable must balance the extra ClockImpl.Enable claim so refcounted impls reach 0.
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 0u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+}
+
+TEST_F(ClockTest, FailedDisableThenSharedConsumerEnableSendsEnableAgain) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 2, .node_id = 1}},
+                            ClockNode{{.clock_id = 2, .node_id = 3}}}));
+
+  fidl::WireSyncClient clock_a = ConnectClock("clock-2-0");
+  fidl::WireSyncClient clock_b = ConnectClock("clock-2-1");
+
+  ASSERT_TRUE(CallOk(clock_a->Enable()));
+  EXPECT_EQ(GetClock(2).enable_calls, 1u);
+  EXPECT_EQ(GetClock(2).enable_count, 1u);
+
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(2, ZX_ERR_TIMED_OUT); });
+  ASSERT_TRUE(CallError(clock_a->Disable(), ZX_ERR_TIMED_OUT));
+  EXPECT_FALSE(GetClock(2).enabled.value_or(true));
+
+  // Consumer B sharing the same clock_id must send ClockImpl.Enable again even though A's vote is
+  // still on.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(2, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock_b->Enable()));
+  EXPECT_EQ(GetClock(2).enable_calls, 2u);
+  EXPECT_EQ(GetClock(2).enable_count, 2u);
+  EXPECT_TRUE(GetClock(2).enabled.value_or(false));
+
+  // A's retry drops only A's vote while B holds the clock on.
+  ASSERT_TRUE(CallOk(clock_a->Disable()));
+  EXPECT_EQ(GetClock(2).disable_calls, 0u);
+  EXPECT_TRUE(GetClock(2).enabled.value_or(false));
+
+  // B's disable turns hardware off and drains the extra enable claim.
+  ASSERT_TRUE(CallOk(clock_b->Disable()));
+  EXPECT_EQ(GetClock(2).disable_calls, 2u);
+  EXPECT_EQ(GetClock(2).enable_count, 0u);
+  EXPECT_FALSE(GetClock(2).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(2).empty());
+}
+
+TEST_F(ClockTest, FailedDisableWhileDrainingAndRepeatedRecoveryBalancesClaims) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // First Disable fails while no extra enable claim exists.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  ASSERT_TRUE(CallError(clock->Disable(), ZX_ERR_TIMED_OUT));
+  EXPECT_EQ(GetClock(1).disable_calls, 0u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  // First recovery Enable sends ClockImpl.Enable again, creating one extra enable claim.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 2u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // Second Disable fails inside the drain loop while an extra enable claim exists. It must keep
+  // the extra claim intact and mark hardware_state_unknown again.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  ASSERT_TRUE(CallError(clock->Disable(), ZX_ERR_TIMED_OUT));
+  EXPECT_EQ(GetClock(1).disable_calls, 0u);
+  EXPECT_EQ(GetClock(1).enable_count, 2u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  // Second recovery Enable sends ClockImpl.Enable again, creating a second extra enable claim.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 3u);
+  EXPECT_EQ(GetClock(1).enable_count, 3u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  // Final Disable must drain both extra claims plus the base claim, returning the fake impl to 0.
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 3u);
+  EXPECT_EQ(GetClock(1).disable_calls, 3u);
+  EXPECT_EQ(GetClock(1).enable_count, 0u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+}
+
+TEST_F(ClockTest, FailedBaseDisableAfterDrainKeepsDrainedClaimDecremented) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+
+  // Create one extra enable claim via a failed Disable followed by a recovery Enable.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  ASSERT_TRUE(CallError(clock->Disable(), ZX_ERR_TIMED_OUT));
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 2u);
+
+  // Draining the extra claim succeeds (first Disable), then the base Disable fails (second
+  // Disable). The already-drained claim must stay decremented.
+  ConfigureClockImpl([](FakeClockImpl& impl) {
+    impl.set_disable_status(1, ZX_ERR_TIMED_OUT, /*after_successes=*/1);
+  });
+  ASSERT_TRUE(CallError(clock->Disable(), ZX_ERR_TIMED_OUT));
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+  EXPECT_FALSE(GetVoteEntries(1).empty());
+
+  // Retrying Disable must send only the base Disable, bringing total disables to 2.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 0u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+}
+
+TEST_F(ClockTest, FailedDisableThenFailedEnableKeepsUnknownStateForLaterRetry) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  fidl::WireSyncClient clock = ConnectClock("clock-1");
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  ASSERT_TRUE(CallError(clock->Disable(), ZX_ERR_TIMED_OUT));
+
+  // A failed Enable must leave hardware_state_unknown set so a later Enable retries.
+  ConfigureClockImpl([](FakeClockImpl& impl) {
+    impl.set_disable_status(1, ZX_OK);
+    impl.set_enable_status(1, ZX_ERR_IO);
+  });
+  ASSERT_TRUE(CallError(clock->Enable(), ZX_ERR_IO));
+  EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_enable_status(1, ZX_OK); });
+  ASSERT_TRUE(CallOk(clock->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+
+  ASSERT_TRUE(CallOk(clock->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 2u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(1).empty());
+}
+
+TEST_F(ClockTest, FailedDisableOnReleasePathsMarksHardwareStateUnknown) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}, ClockNode{{.clock_id = 2}}}));
+
+  // Case 1: Debug connection close (`kReleaseOnClose`) fails `ClockImpl.Disable`.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  {
+    fidl::WireSyncClient debug = ConnectDebug("clock-1");
+    ASSERT_TRUE(CallOk(debug->Enable()));
+    EXPECT_EQ(GetClock(1).enable_calls, 1u);
+  }
+  WaitForVotes(1, [](const auto& votes) { return votes.orphan_count() == 1; });
+  WaitForNoActiveVoteOps(1);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  fidl::WireSyncClient debug_reclaim = ConnectDebug("clock-1");
+  ASSERT_TRUE(CallOk(debug_reclaim->Enable()));
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
+  ASSERT_TRUE(CallOk(debug_reclaim->Disable()));
+  EXPECT_EQ(GetClock(1).disable_calls, 2u);
+  EXPECT_FALSE(GetClock(1).enabled.value_or(true));
+
+  // Case 2: Orphan release via `NodeStartTracker` (`ReleaseLeftovers`) fails `ClockImpl.Disable`.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(2, ZX_ERR_TIMED_OUT); });
+  {
+    fidl::WireSyncClient clock = ConnectClock("clock-2");
+    ASSERT_TRUE(CallOk(clock->Enable()));
+    EXPECT_EQ(GetClock(2).enable_calls, 1u);
+  }
+  WaitForVotes(2, [](const auto& votes) { return votes.orphan_count() == 1; });
+  driver_test().RunInDriverContext([](ClockDriver& driver) {
+    driver.start_tracker().ForceTrigger("clock-2", zx::clock::get_monotonic());
+  });
+  WaitForNoActiveVoteOps(2);
+  EXPECT_EQ(GetClock(2).disable_calls, 0u);
+  EXPECT_FALSE(GetClock(2).enabled.value_or(true));
+
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(2, ZX_OK); });
+  fidl::WireSyncClient clock_reclaim = ConnectClock("clock-2");
+  ASSERT_TRUE(CallOk(clock_reclaim->Enable()));
+  EXPECT_EQ(GetClock(2).enable_calls, 2u);
+  EXPECT_TRUE(GetClock(2).enabled.value_or(false));
+  ASSERT_TRUE(CallOk(clock_reclaim->Disable()));
+  EXPECT_EQ(GetClock(2).disable_calls, 2u);
+  EXPECT_FALSE(GetClock(2).enabled.value_or(true));
+  EXPECT_TRUE(GetVoteEntries(2).empty());
+}
+
+TEST_F(ClockTest, StopDuringDrainExtraClaimsSkipsBaseDisable) {
+  StartDriver({}, ClockIds({ClockNode{{.clock_id = 1}}}));
+
+  fidl::WireClient clock = ConnectClockAsync("clock-1");
+  auto wait_for_result = [&](auto&& thenable) {
+    std::optional<zx_status_t> status;
+    std::move(thenable).ThenExactlyOnce([&](auto& result) {
+      EXPECT_OK(result.status());
+      status = result.ok() ? (result->is_ok() ? ZX_OK : result->error_value()) : result.status();
+      driver_test().runtime().Quit();
+    });
+    driver_test().runtime().Run();
+    driver_test().runtime().ResetQuit();
+    return status;
+  };
+
+  // Create one extra enable claim via a failed Disable followed by a recovery Enable.
+  ASSERT_EQ(wait_for_result(clock->Enable()), ZX_OK);
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_ERR_TIMED_OUT); });
+  ASSERT_EQ(wait_for_result(clock->Disable()), ZX_ERR_TIMED_OUT);
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_disable_status(1, ZX_OK); });
+  ASSERT_EQ(wait_for_result(clock->Enable()), ZX_OK);
+  EXPECT_EQ(GetClock(1).enable_calls, 2u);
+  EXPECT_EQ(GetClock(1).enable_count, 2u);
+
+  // Hold ClockImpl.Disable so DrainExtraClaimsAndDisable pauses after sending the extra-claim
+  // Disable.
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.set_hold_disable_calls(true); });
+
+  std::optional<zx_status_t> disable_status;
+  clock->Disable().ThenExactlyOnce([&](auto& result) { disable_status = result.status(); });
+  WaitForPendingDisables(1);
+
+  // Stop the driver (setting shutting_down and unbinding client connections) while keeping the
+  // driver dispatcher alive so the held ClockImpl.Disable reply runs on it.
+  StopDriver();
+  driver_test().runtime().RunUntil([&] { return disable_status.has_value(); });
+  EXPECT_EQ(disable_status, ZX_ERR_PEER_CLOSED);
+
+  ConfigureClockImpl([](FakeClockImpl& impl) { impl.CompleteNextDisable(ZX_OK); });
+  while (driver_test().RunInDriverContext<bool>([](ClockDriver& driver) {
+    return driver.HasActiveVoteOpsForTesting(1);
+  }) && driver_test().RunInEnvironmentTypeContext<size_t>([](Environment& env) {
+    return env.clock_impl().pending_disable_count();
+  }) == 0u) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+
+  // DrainExtraClaimsAndDisable must see shutting_down and skip the base ClockImpl.Disable.
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](ClockDriver& driver) { return driver.HasActiveVoteOpsForTesting(1); }));
+  EXPECT_EQ(GetClock(1).disable_calls, 1u);
+  EXPECT_EQ(GetClock(1).enable_count, 1u);
+  EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                [](Environment& env) { return env.clock_impl().pending_disable_count(); }),
+            0u);
+
+  driver_test().ShutdownAndDestroyDriver();
 }
 
 class ImmediateStartNodeServer final : public fidl::WireServer<fuchsia_driver_framework::Node> {

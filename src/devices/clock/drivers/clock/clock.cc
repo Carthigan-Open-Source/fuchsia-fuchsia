@@ -95,6 +95,35 @@ fuchsia_hardware_clockimpl::ClockIdsMetadata ConvertMetadata(
   return {{.clock_nodes = std::move(clock_nodes)}};
 }
 
+template <typename Callback>
+void SendHardwareTransition(fdf::WireClient<fuchsia_hardware_clockimpl::ClockImpl>& clock_impl,
+                            uint32_t id, bool enabled, Callback callback) {
+  auto handle_result = [id, enabled, callback = std::move(callback)](auto& result) mutable {
+    if (!result.ok()) {
+      if (!result.error().is_dispatcher_shutdown()) {
+        fdf::error("Failed to send {} request to clock {}: {}", enabled ? "Enable" : "Disable", id,
+                   result.status_string());
+      }
+      callback(result.status());
+      return;
+    }
+    if (result->is_error()) {
+      fdf::error("Failed to {} clock {}: {}", enabled ? "enable" : "disable", id,
+                 zx_status_get_string(result->error_value()));
+      callback(result->error_value());
+      return;
+    }
+    callback(ZX_OK);
+  };
+
+  fdf::Arena arena{'CLOC'};
+  if (enabled) {
+    clock_impl.buffer(arena)->Enable(id).Then(std::move(handle_result));
+  } else {
+    clock_impl.buffer(arena)->Disable(id).Then(std::move(handle_result));
+  }
+}
+
 }  // namespace
 
 void ClockVoteState::Enqueue(fit::closure op) {
@@ -253,71 +282,62 @@ void ClockDevice::ReleaseLeftovers(zx::time_monotonic arm_time) {
   });
 }
 
+void ClockDevice::DrainExtraClaimsAndDisable(fit::callback<void(zx_status_t)> finish) {
+  if (vote_state_.shutting_down) {
+    finish(ZX_ERR_CANCELED);
+    return;
+  }
+  // Drain any extra `ClockImpl.Enable` claims issued while the aggregate was already on to
+  // recover from `hardware_state_unknown`, before releasing the base aggregate claim, so
+  // refcounted clock impls return to refcount 0.
+  const bool draining_extra = vote_state_.extra_enable_claims > 0;
+  SendHardwareTransition(
+      clock_impl_, id_, /*enabled=*/false,
+      [this, draining_extra, finish = std::move(finish)](zx_status_t status) mutable {
+        if (status != ZX_OK) {
+          finish(status);
+          return;
+        }
+        if (draining_extra) {
+          vote_state_.extra_enable_claims--;
+          DrainExtraClaimsAndDisable(std::move(finish));
+          return;
+        }
+        finish(ZX_OK);
+      });
+}
+
 void ClockDevice::SetHardwareEnabled(bool enabled, fit::callback<void(zx_status_t)> callback) {
   vote_state_.BeginTransition();
-  fdf::Arena arena{'CLOC'};
   auto finish = [this, enabled, callback = std::move(callback)](zx_status_t status) mutable {
     if (status == ZX_OK) {
+      vote_state_.hardware_state_unknown = false;
       inspect_enable_buffer_->AddEntry(enabled, GetCurrentMsec());
+    } else if (!enabled && !vote_state_.shutting_down) {
+      vote_state_.hardware_state_unknown = true;
     }
     callback(status);
     vote_state_.EndTransition();
   };
 
-  if (enabled) {
-    clock_impl_.buffer(arena)->Enable(id_).Then(
-        [this, finish = std::move(finish)](
-            fdf::WireUnownedResult<fuchsia_hardware_clockimpl::ClockImpl::Enable>& result) mutable {
-          if (!result.ok()) {
-            if (!result.error().is_dispatcher_shutdown()) {
-              fdf::error("Failed to send Enable request to clock {}: {}", id_,
-                         result.status_string());
-            }
-            finish(result.status());
-            return;
-          }
-          if (result->is_error()) {
-            fdf::error("Failed to enable clock {}: {}", id_,
-                       zx_status_get_string(result->error_value()));
-            finish(result->error_value());
-            return;
-          }
-          finish(ZX_OK);
-        });
-  } else {
-    clock_impl_.buffer(arena)->Disable(id_).Then(
-        [this, finish = std::move(finish)](
-            fdf::WireUnownedResult<fuchsia_hardware_clockimpl::ClockImpl::Disable>&
-                result) mutable {
-          if (!result.ok()) {
-            if (!result.error().is_dispatcher_shutdown()) {
-              fdf::error("Failed to send Disable request to clock {}: {}", id_,
-                         result.status_string());
-            }
-            finish(result.status());
-            return;
-          }
-          if (result->is_error()) {
-            fdf::error("Failed to disable clock {}: {}", id_,
-                       zx_status_get_string(result->error_value()));
-            finish(result->error_value());
-            return;
-          }
-          finish(ZX_OK);
-        });
+  if (!enabled && vote_state_.extra_enable_claims > 0) {
+    DrainExtraClaimsAndDisable(std::move(finish));
+    return;
   }
+  SendHardwareTransition(clock_impl_, id_, enabled, std::move(finish));
 }
 
 void ClockDevice::Enable(const fdf_resource_vote::Vote& vote,
                          ClockServer::EnableCompleter::Sync& completer) {
   vote_state_.Enqueue([this, &vote, completer = completer.ToAsync()]() mutable {
     fdf_resource_vote::Plan<bool> plan = vote_state_.votes.PrepareEnable(vote);
-    if (!plan.changed()) {
+    const bool recover_unknown = !plan.changed() && vote_state_.hardware_state_unknown;
+    if (!plan.changed() && !recover_unknown) {
       vote_state_.votes.Commit(std::move(plan));
       completer.ReplySuccess();
       return;
     }
-    SetHardwareEnabled(true, [this, plan = std::move(plan),
+    SetHardwareEnabled(true, [this, recover_unknown, plan = std::move(plan),
                               completer = std::move(completer)](zx_status_t status) mutable {
       if (status != ZX_OK) {
         vote_state_.votes.Abandon(std::move(plan));
@@ -325,6 +345,9 @@ void ClockDevice::Enable(const fdf_resource_vote::Vote& vote,
           completer.ReplyError(status);
         }
         return;
+      }
+      if (recover_unknown) {
+        vote_state_.extra_enable_claims++;
       }
       vote_state_.votes.Commit(std::move(plan));
       if (!vote_state_.shutting_down) {
