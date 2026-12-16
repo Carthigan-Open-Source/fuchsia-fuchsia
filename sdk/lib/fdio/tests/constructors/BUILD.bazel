@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# bazel2gn does not translate genrule; GN keeps link_output_rspfile("fdio-rspfile")
+# and toolchain_utils_action("no-static-ctor") above the sentinel.
+# @bazel2gn:skip
+genrule(
+    name = "no-static-ctor",
+    testonly = True,
+    srcs = ["//sdk/lib/fdio"],
+    outs = ["no-static-ctor.stamp"],
+    cmd = " ".join([
+        "$(execpath no-static-ctor.sh)",
+        "$(execpath @prebuilt_clang//:bin/llvm-readelf)",
+        "$(execpath //sdk/lib/fdio)",
+        "$@",
+        "/dev/null",
+    ]) + select({
+        # Known constructor on arm `init_have_lse_atomics` from libclang_rt.builtins.
+        "@platforms//cpu:arm64": " 1",
+        "//conditions:default": " 0",
+    }),
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tools = [
+        "no-static-ctor.sh",
+        "@prebuilt_clang//:bin/llvm-readelf",
+    ],
+)
+
+# This bogus test is necessary to have the verification run in the variant
+# toolchain.
+# Fuchsia-only: depends on //sdk/lib/fdio (via :no-static-ctor) and //src/sys/testing/elftest.
+# TODO(https://fxbug.dev/570694755): Verify whether fdio-constructor should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_test_binary(
+    name = "fdio-constructor",
+    srcs = ["bogus-test.cc"],
+    aspect_hints = ["//src/sys/testing/elftest"],
+    # fdio must not have any static constructors, because its code must work
+    # before static constructors have run.  Some compiler instrumentation
+    # modes generate static constructors that are harmless and superfluous, so
+    # don't check those builds.  Note that it's important that this be in deps
+    # here rather than in the group() above, because this will be evaluated
+    # after variant selection has chosen which build to actually test.
+    data = select({
+        "//build/bazel/config/variant_features:instrumented_false": [":no-static-ctor"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "fdio-constructor-test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "fdio-constructor-unittest-package",
+    unit_tests = [":fdio-constructor"],
+)
