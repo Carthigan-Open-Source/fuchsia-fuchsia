@@ -78,6 +78,11 @@ bindings that conflict with other interface-pinning state on the socket:
 - For an IPv6 socket, the scope ID associated with its local or remote address.
 - For bound and connected sockets, conflicts in the socket map are re-evaluated.
 - For connected sockets, route reachability is re-evaluated.
+- When an unbound TCP listener receives a SYN on one interface whose 4-tuple
+  matches an existing TCP connection bound via `SO_BINDTODEVICE` to a different
+  interface, Netstack3 drops the SYN instead of creating an unbound pending
+  connection that would shadow the device-bound connection (whereas Linux
+  creates the unbound connection and can end up conflating sockets).
 
 ### `IP_MULTICAST_IF`
 

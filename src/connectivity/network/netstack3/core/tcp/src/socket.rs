@@ -6041,7 +6041,10 @@ mod tests {
         BaseTransportIpContext, HopLimits, IpTransportContext, LocalDeliveryPacketInfo,
         PmtuDstAddr, PmtuSrcAddr,
     };
-    use packet::{Buf, BufferMut, NestablePacketBuilder as _, ParseBuffer as _, Serializer as _};
+    use packet::{
+        Buf, BufferMut, NestablePacketBuilder as _, ParsablePacket as _, ParseBuffer as _,
+        Serializer as _,
+    };
     use packet_formats::icmp::{
         IcmpDestUnreachable, Icmpv4DestUnreachableCode, Icmpv4ParameterProblemCode,
         Icmpv4TimeExceededCode, Icmpv6DestUnreachableCode, Icmpv6ParameterProblemCode,
@@ -12355,5 +12358,251 @@ mod tests {
                 assert_eq!(final_rcv_cap, EXPLICIT_BUF_SIZE, "receive DRS must be disabled");
             }
         }
+    }
+
+    fn deliver_tcp_segment<I: TcpTestIpExt>(
+        ctx: &mut TcpCtx<MultipleDevicesId>,
+        device: MultipleDevicesId,
+        seq: SeqNum,
+        ack: Option<SeqNum>,
+        control: Control,
+        early_demux: Option<
+            I::DemuxSocketId<
+                FakeWeakDeviceId<MultipleDevicesId>,
+                TcpBindingsCtx<MultipleDevicesId>,
+            >,
+        >,
+    ) where
+        TcpCoreCtx<MultipleDevicesId, TcpBindingsCtx<MultipleDevicesId>>: TcpContext<I, TcpBindingsCtx<MultipleDevicesId>>
+            + TcpContext<I::OtherVersion, TcpBindingsCtx<MultipleDevicesId>>,
+    {
+        let TestAddrs { local_ip, remote_ip, local_mac: _, remote_mac: _, subnet: _ } =
+            I::TEST_ADDRS;
+        let mut builder = TcpSegmentBuilder::new(
+            *remote_ip,
+            *local_ip,
+            PORT_2,
+            PORT_1,
+            seq.into(),
+            ack.map(Into::into),
+            u16::MAX,
+        );
+        match control {
+            Control::SYN => builder.syn(true),
+            Control::FIN => builder.fin(true),
+            Control::RST => builder.rst(true),
+        }
+        let seg = builder
+            .wrap_body(Buf::new(vec![], ..))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap()
+            .into_inner();
+        let TcpCtx { core_ctx, bindings_ctx } = ctx;
+        <TcpIpTransportContext as IpTransportContext<I, _, _>>::receive_ip_packet(
+            core_ctx,
+            bindings_ctx,
+            &device,
+            I::recv_src_addr(*remote_ip),
+            local_ip,
+            seg,
+            &mut LocalDeliveryPacketInfo::default(),
+            early_demux,
+        )
+        .expect("segment delivery should succeed");
+    }
+
+    fn create_defunct_time_wait_socket<I: TcpTestIpExt>(
+        ctx: &mut TcpCtx<MultipleDevicesId>,
+        device: MultipleDevicesId,
+    ) -> (
+        WeakTcpSocketId<I, FakeWeakDeviceId<MultipleDevicesId>, TcpBindingsCtx<MultipleDevicesId>>,
+        ConnAddr<ConnIpAddr<I::Addr, NonZeroU16, NonZeroU16>, FakeWeakDeviceId<MultipleDevicesId>>,
+    )
+    where
+        TcpCoreCtx<MultipleDevicesId, TcpBindingsCtx<MultipleDevicesId>>: TcpContext<
+                I,
+                TcpBindingsCtx<MultipleDevicesId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<MultipleDevicesId>>,
+    {
+        let TestAddrs { local_ip, remote_ip, local_mac: _, remote_mac: _, subnet: _ } =
+            I::TEST_ADDRS;
+        let mut api = ctx.tcp_api::<I>();
+        let sock =
+            TestSocketConfig::IpWithDev(device, TestIp::A).create_and_bind(&mut api, PORT_1, true);
+        api.connect(&sock, Some(ZonedAddr::Unzoned(remote_ip)), PORT_2).expect("connect");
+
+        let frames = ctx.core_ctx.ip_socket_ctx.take_frames();
+        let frame = assert_matches!(&frames[..], [(_meta, frame)] => frame);
+        let iss = SeqNum::new(
+            TcpSegment::parse(&mut &frame[..], TcpParseArgs::new(*local_ip, *remote_ip))
+                .expect("valid SYN")
+                .seq_num(),
+        );
+
+        // Complete handshake, close locally, and deliver peer FIN-ACK to enter TIME-WAIT.
+        deliver_tcp_segment::<I>(ctx, device, SeqNum::new(100), Some(iss + 1), Control::SYN, None);
+        let _: Vec<_> = ctx.core_ctx.ip_socket_ctx.take_frames();
+        let weak_sock = sock.downgrade();
+        ctx.tcp_api::<I>().close(sock);
+        let _: Vec<_> = ctx.core_ctx.ip_socket_ctx.take_frames();
+        deliver_tcp_segment::<I>(ctx, device, SeqNum::new(101), Some(iss + 2), Control::FIN, None);
+        let _: Vec<_> = ctx.core_ctx.ip_socket_ctx.take_frames();
+
+        let tw_addr = assert_matches!(
+            &weak_sock.upgrade().unwrap().get().deref().socket_state,
+            TcpSocketStateInner::Connected { conn, timer: _ } => {
+                let (conn, addr) = assert_this_stack_conn::<
+                    I,
+                    _,
+                    TcpCoreCtx<MultipleDevicesId, TcpBindingsCtx<MultipleDevicesId>>,
+                >(conn, &I::converter());
+                assert_matches!(conn.state, State::TimeWait(_));
+                addr.clone()
+            }
+        );
+        (weak_sock, tw_addr)
+    }
+
+    // Incoming SYN on another device is dropped without panicking or looping
+    // when a listener's pending connection would shadow a device-bound socket.
+    // Regression test for https://fxbug.dev/587976981.
+    #[ip_test(I)]
+    #[test_case(false; "without_time_wait_reuse")]
+    #[test_case(true; "with_time_wait_reuse")]
+    fn listener_insert_conflict_other_device_drops_syn<I: TcpTestIpExt>(with_time_wait_reuse: bool)
+    where
+        TcpCoreCtx<MultipleDevicesId, TcpBindingsCtx<MultipleDevicesId>>: TcpContext<
+                I,
+                TcpBindingsCtx<MultipleDevicesId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<MultipleDevicesId>>,
+    {
+        set_logger_for_test();
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new_multiple_devices());
+
+        let weak_tw = with_time_wait_reuse.then(|| {
+            let (weak_tw, _addr) =
+                create_defunct_time_wait_socket::<I>(&mut ctx, MultipleDevicesId::B);
+            weak_tw
+        });
+
+        let mut api = ctx.tcp_api::<I>();
+        let conn = TestSocketConfig::IpWithDev(MultipleDevicesId::A, TestIp::A)
+            .create_and_bind(&mut api, PORT_1, true);
+        api.connect(&conn, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_2)
+            .expect("connect");
+        let listener = TestSocketConfig::IpOnly(TestIp::A).create_and_bind(&mut api, PORT_1, true);
+        api.listen(&listener, NonZeroUsize::new(5).unwrap()).expect("listen");
+        let _: Vec<_> = ctx.core_ctx.ip_socket_ctx.take_frames();
+
+        deliver_tcp_segment::<I>(
+            &mut ctx,
+            MultipleDevicesId::B,
+            SeqNum::new(200),
+            None,
+            Control::SYN,
+            None,
+        );
+
+        assert_eq!(listener.counters().failed_connection_attempts.get(), 1);
+        assert_matches!(
+            &listener.get().deref().socket_state,
+            TcpSocketStateInner::Listener(Listener {
+                addr: _,
+                backlog: _,
+                accept_queue,
+                buffer_sizes: _,
+            }) => {
+                assert_eq!(accept_queue.ready_len(), 0);
+                assert_eq!(accept_queue.pending_len(), 0);
+            }
+        );
+        if let Some(weak_tw) = weak_tw {
+            assert_eq!(weak_tw.upgrade(), None);
+        }
+        assert_eq!(conn.counters().syns_received.get(), 0);
+        assert_matches!(&ctx.core_ctx.ip_socket_ctx.take_frames()[..], []);
+    }
+
+    // Incoming SYN retries lookup when a listener's pending connection
+    // conflicts with a connection reachable on the incoming device.
+    // Regression test for https://fxbug.dev/587976981.
+    #[ip_test(I)]
+    #[test_case(
+        TestSocketConfig::IpWithDev(MultipleDevicesId::A, TestIp::A),
+        TestSocketConfig::IpOnly(TestIp::A);
+        "would_shadow_existing"
+    )]
+    #[test_case(
+        TestSocketConfig::IpOnly(TestIp::A),
+        TestSocketConfig::IpWithDev(MultipleDevicesId::A, TestIp::A);
+        "shadow_addr_exists"
+    )]
+    fn listener_insert_conflict_same_device_retries_lookup<I: TcpTestIpExt>(
+        conn_config: TestSocketConfig,
+        listener_config: TestSocketConfig,
+    ) where
+        TcpCoreCtx<MultipleDevicesId, TcpBindingsCtx<MultipleDevicesId>>: TcpContext<
+                I,
+                TcpBindingsCtx<MultipleDevicesId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<MultipleDevicesId>>,
+    {
+        set_logger_for_test();
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new_multiple_devices());
+
+        // Remove a defunct TIME-WAIT socket from the demux table and pass it as
+        // the early-demux socket so demuxing skips the initial connection
+        // lookup and reaches the listener, simulating a concurrent connection
+        // insertion race.
+        let (weak_tw, tw_addr) =
+            create_defunct_time_wait_socket::<I>(&mut ctx, MultipleDevicesId::A);
+        let tw_demux_id = I::into_demux_socket_id(weak_tw.upgrade().unwrap());
+        TcpDemuxContext::<I, _, _>::with_demux_mut(
+            &mut ctx.core_ctx,
+            |DemuxState { socketmap }| {
+                socketmap
+                    .conns_mut()
+                    .remove(&tw_demux_id, &tw_addr)
+                    .expect("remove TIME-WAIT socket");
+            },
+        );
+
+        let mut api = ctx.tcp_api::<I>();
+        let conn = conn_config.create_and_bind(&mut api, PORT_1, true);
+        api.connect(&conn, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_2)
+            .expect("connect");
+        let listener = listener_config.create_and_bind(&mut api, PORT_1, true);
+        api.listen(&listener, NonZeroUsize::new(5).unwrap()).expect("listen");
+        let _: Vec<_> = ctx.core_ctx.ip_socket_ctx.take_frames();
+
+        deliver_tcp_segment::<I>(
+            &mut ctx,
+            MultipleDevicesId::A,
+            SeqNum::new(200),
+            None,
+            Control::SYN,
+            Some(tw_demux_id),
+        );
+
+        assert_eq!(listener.counters().failed_connection_attempts.get(), 1);
+        assert_matches!(
+            &listener.get().deref().socket_state,
+            TcpSocketStateInner::Listener(Listener {
+                addr: _,
+                backlog: _,
+                accept_queue,
+                buffer_sizes: _,
+            }) => {
+                assert_eq!(accept_queue.ready_len(), 0);
+                assert_eq!(accept_queue.pending_len(), 0);
+            }
+        );
+        assert_eq!(weak_tw.upgrade(), None);
+        assert_eq!(conn.counters().syns_received.get(), 1);
     }
 }
