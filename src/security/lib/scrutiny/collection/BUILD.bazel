@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "collection",
+    srcs = [
+        "src/additional_boot_args.rs",
+        "src/collection.rs",
+        "src/core.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "src/model.rs",
+        "src/model_config.rs",
+        "src/ota_verification.rs",
+        "src/static_packages.rs",
+        "src/v2_component_model.rs",
+        "src/zbi.rs",
+    ],
+    crate_name = "scrutiny_collection",
+    edition = "2024",
+    link_deps = ["//src/lib/chunked-compression"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/ffx/plugins/scrutiny/verify:__pkg__",
+        "//src/security/lib/scrutiny:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/assembly/partitions_config",
+        "//src/lib/assembly/product_bundle",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/fuchsia-url",
+        "//src/security/lib/scrutiny/utils",
+        "//src/storage/lib/delivery_blob",
+        "//src/sys/lib/cm_types",
+        "//src/sys/pkg/lib/fuchsia-merkle",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:camino",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//tools/lib/cm_fidl_analyzer",
+    ],
+)
+
+host_rustc_test(
+    name = "collection_test",
+    crate = ":collection",
+    # Preserve the GN unit test output name so generic :collection_test does not collide in root_out_dir.
+    crate_name = "scrutiny_collection_lib_test",
+)
