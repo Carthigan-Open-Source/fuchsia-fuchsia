@@ -17,6 +17,12 @@ impl ExecutableMemory {
     /// Maps a pre-compiled executable VMO read+execute into the current process's root VMAR and
     /// flushes the data and instruction caches.
     pub(crate) fn from_vmo(compiled_vmo: zx::Vmo) -> Result<Self, EbpfError> {
+        if compiled_vmo.is_invalid() {
+            return Err(EbpfError::ProgramLinkError(format!(
+                "Failed to get JIT VMO size: {:?}",
+                zx::Status::BAD_HANDLE
+            )));
+        }
         let vmo_size = compiled_vmo.get_size().map_err(|s| {
             EbpfError::ProgramLinkError(format!("Failed to get JIT VMO size: {s:?}"))
         })?;
