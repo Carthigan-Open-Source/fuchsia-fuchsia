@@ -16,12 +16,23 @@
 //! | (32 bytes)    | (circular byte storage)      |
 //! +---------------+------------------------------+
 //! ```
+//!
+//! Records inside the usable payload are framed with a canonical unsigned LEB128 varint length
+//! prefix of 1 to [`MAX_VARINT_BYTES`] bytes (up to [`MAX_RECORD_SIZE`] bytes per record),
+//! followed by the record payload bytes. Zero-length records are allowed and are encoded as a
+//! single `0x00` varint byte followed by zero payload bytes (for example, an all-default proto3
+//! message). Both the varint length prefix and the record payload may wrap around from the end of
+//! the usable payload back to offset `0`.
 
 #![forbid(unsafe_code)]
 
-// TODO(https://fxbug.dev/573704688): Remove once the varint, reader, and writer modules are added.
+// TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
 #[allow(dead_code)]
 pub(crate) mod circular;
 mod error;
+// TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
+#[allow(dead_code)]
+pub(crate) mod varint;
 
 pub use error::{ReadError, WriteError};
+pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};

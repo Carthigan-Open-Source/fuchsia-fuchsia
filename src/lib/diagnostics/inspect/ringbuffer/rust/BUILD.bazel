@@ -23,6 +23,7 @@ rustc_library(
         "src/circular/mod.rs",
         "src/error.rs",
         "src/lib.rs",
+        "src/varint.rs",
     ],
     crate_name = "inspect_ringbuffer",
     edition = "2024",

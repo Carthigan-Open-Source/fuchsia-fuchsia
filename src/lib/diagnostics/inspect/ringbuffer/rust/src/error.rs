@@ -9,6 +9,20 @@ pub enum ReadError {
     #[error("circular access at offset {offset} with length {length} exceeds capacity {capacity}")]
     OffsetOutOfBounds { offset: u32, length: u32, capacity: u32 },
 
+    /// A varint length prefix ended before reaching a terminating byte (MSB `0`).
+    #[error("truncated LEB128 varint length prefix")]
+    TruncatedVarint,
+
+    /// A multi-byte varint length prefix (within the 4-byte limit) unnecessarily used more bytes
+    /// than required to encode its value, as evidenced by its final (most-significant) byte being
+    /// `0x00` (for example, `[0x85, 0x00]` instead of `[0x05]`).
+    #[error("non-canonical (overlong) LEB128 varint length prefix")]
+    NonCanonicalVarint,
+
+    /// A varint length prefix exceeded the [`crate::MAX_VARINT_BYTES`] (4-byte) limit.
+    #[error("LEB128 varint length prefix exceeds maximum 4-byte width")]
+    VarintTooLong,
+
     /// Checked offset or length arithmetic overflowed.
     #[error("arithmetic overflow while computing ring buffer bounds")]
     ArithmeticOverflow,

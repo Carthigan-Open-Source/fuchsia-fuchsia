@@ -55,6 +55,7 @@ rustc_library("inspect-ringbuffer") {
     "src/circular/mod.rs",
     "src/error.rs",
     "src/lib.rs",
+    "src/varint.rs",
   ]
   crate_name = "inspect_ringbuffer"
   edition = "2024"
@@ -71,6 +72,7 @@ rustc_test("inspect_ringbuffer_test") {
     "src/circular/mod.rs",
     "src/error.rs",
     "src/lib.rs",
+    "src/varint.rs",
   ]
   edition = "2024"
   deps = [ "//third_party/rust_crates:thiserror" ] + [
