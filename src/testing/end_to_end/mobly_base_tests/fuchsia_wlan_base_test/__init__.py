@@ -26,7 +26,12 @@ from openwrt_access_point import OpenWrtAP
 INTERFACE_TIMEOUT = 30
 
 # Default attenuation in dB for attenuator-equipped testbeds.
-DEFAULT_ATTENUATION = 15
+# OpenWrt testbeds have higher baseline signal strength than legacy Whirlwind
+# testbeds and need more attenuation to avoid 2.4 GHz receiver saturation,
+# while Whirlwind testbeds need less attenuation to sustain 5 GHz 80 MHz TX
+# PHY rates.
+DEFAULT_ATTENUATION_OPENWRT = 15
+DEFAULT_ATTENUATION_WHIRLWIND = 5
 
 
 class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
@@ -76,8 +81,13 @@ class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
 
     def reset_attenuators(self) -> None:
         """Resets all attenuators to the default attenuation."""
+        default_attenuation = (
+            DEFAULT_ATTENUATION_OPENWRT
+            if self.openwrt_ap is not None
+            else DEFAULT_ATTENUATION_WHIRLWIND
+        )
         for attn in self.attenuators:
-            attn.set_atten(DEFAULT_ATTENUATION)
+            attn.set_atten(default_attenuation)
 
     async def setup_test(self) -> None:
         await super().setup_test()
