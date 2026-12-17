@@ -1,3 +1,0 @@
-"""Fake pico-sdk workspace for the Fuchsia platform build."""
-
-workspace(name = "pick-sdk")

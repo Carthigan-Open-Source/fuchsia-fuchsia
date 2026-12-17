@@ -433,10 +433,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "third_party/pigweed/repositories.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "tools/bazel-docgen/testdata/foo.bzl",
             "bug": "https://fxbug.dev/570203009"
         },

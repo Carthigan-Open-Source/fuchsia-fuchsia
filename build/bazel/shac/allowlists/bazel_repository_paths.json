@@ -420,14 +420,6 @@
             ]
         },
         {
-            "path": "third_party/pigweed/backends/pw_log/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "log_sink",
-                "syslog"
-            ]
-        },
-        {
             "path": "tools/create/goldens/my-driver-cpp/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

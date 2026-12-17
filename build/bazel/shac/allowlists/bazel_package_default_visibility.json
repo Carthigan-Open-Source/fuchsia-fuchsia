@@ -58,26 +58,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "third_party/pigweed/backends/pw_function/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "third_party/pigweed/backends/pw_log/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "third_party/pigweed/bazel/freertos/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "third_party/pigweed/bazel/hal_driver/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "third_party/pigweed/bazel/pico-sdk/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "bug": "https://fxbug.dev/570203009",
             "comment": "Update `fx update-rustc-third-party` to not use package default_visibility.",
             "path_prefix": "third_party/rust_crates/ask2patch/"
