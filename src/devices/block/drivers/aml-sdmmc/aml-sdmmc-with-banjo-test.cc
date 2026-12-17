@@ -102,9 +102,6 @@ class TestAmlSdmmcWithBanjo : public AmlSdmmcWithBanjo {
       zx_vmo_write(pinned_vmos[1].vmo.get(), aml_sdmmc_tuning_blk_pattern_4bit,
                    pinned_vmos[1].offset, sizeof(aml_sdmmc_tuning_blk_pattern_4bit));
     }
-    for (auto& pinned_vmo : pinned_vmos) {
-      zx_handle_close(pinned_vmo.vmo.get());
-    }
 
     if (request_index_ < request_results_.size() && request_results_[request_index_] == 0) {
       // Indicate a receive CRC error.
@@ -800,10 +797,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmosBlockMode) {
   for (uint32_t i = 0; i < std::size(vmos); i++) {
     ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmos[i]));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo = vmos[i].get(),
-            },
+        .buffer = {
+            .vmo = vmos[i].get(),
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
         .offset = i * 16,
         .size = 32 * (i + 2),
@@ -865,10 +861,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmosNotBlockSizeMultiple) {
   for (uint32_t i = 0; i < std::size(vmos); i++) {
     ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmos[i]));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo = vmos[i].get(),
-            },
+        .buffer = {
+            .vmo = vmos[i].get(),
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
         .offset = 0,
         .size = 32 * (i + 2),
@@ -902,10 +897,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmosByteMode) {
   for (uint32_t i = 0; i < std::size(vmos); i++) {
     ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmos[i]));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo = vmos[i].get(),
-            },
+        .buffer = {
+            .vmo = vmos[i].get(),
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
         .offset = i * 4,
         .size = 50,
@@ -965,10 +959,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmoByteModeMultiBlock) {
   ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = vmo.get(),
-          },
+      .buffer = {
+          .vmo = vmo.get(),
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
       .offset = 0,
       .size = 400,
@@ -1027,10 +1020,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmoOffsetNotAligned) {
   ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = vmo.get(),
-          },
+      .buffer = {
+          .vmo = vmo.get(),
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
       .offset = 3,
       .size = 64,
@@ -1062,10 +1054,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmoSingleBufferMultipleDescriptors) {
   ASSERT_OK(zx::vmo::create(pages * zx_system_get_page_size(), 0, &vmo));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = vmo.get(),
-          },
+      .buffer = {
+          .vmo = vmo.get(),
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
       .offset = 16,
       .size = 32 * 513,
@@ -1127,10 +1118,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmoSingleBufferNotPageAligned) {
   ASSERT_OK(zx::vmo::create(pages * zx_system_get_page_size(), 0, &vmo));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = vmo.get(),
-          },
+      .buffer = {
+          .vmo = vmo.get(),
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
       .offset = 16,
       .size = 32 * 513,
@@ -1162,10 +1152,9 @@ TEST_F(AmlSdmmcWithBanjoTest, UnownedVmoSingleBufferPageAligned) {
   ASSERT_OK(zx::vmo::create(pages * zx_system_get_page_size(), 0, &vmo));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = vmo.get(),
-          },
+      .buffer = {
+          .vmo = vmo.get(),
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
       .offset = 32,
       .size = 32 * 513,
@@ -1228,10 +1217,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmosBlockMode) {
     ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
     EXPECT_OK(dut_->SdmmcRegisterVmo(i, 0, std::move(vmo), i * 64, 512, SDMMC_VMO_RIGHT_WRITE));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo_id = i,
-            },
+        .buffer = {
+            .vmo_id = i,
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_ID,
         .offset = i * 16,
         .size = 32 * (i + 2),
@@ -1306,10 +1294,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmosNotBlockSizeMultiple) {
     ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
     EXPECT_OK(dut_->SdmmcRegisterVmo(i, 0, std::move(vmo), i * 64, 512, SDMMC_VMO_RIGHT_WRITE));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo_id = i,
-            },
+        .buffer = {
+            .vmo_id = i,
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_ID,
         .offset = 0,
         .size = 32 * (i + 2),
@@ -1344,10 +1331,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmosByteMode) {
     ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
     EXPECT_OK(dut_->SdmmcRegisterVmo(i, 0, std::move(vmo), i * 64, 512, SDMMC_VMO_RIGHT_WRITE));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo_id = i,
-            },
+        .buffer = {
+            .vmo_id = i,
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_ID,
         .offset = i * 4,
         .size = 50,
@@ -1408,10 +1394,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmoByteModeMultiBlock) {
   EXPECT_OK(dut_->SdmmcRegisterVmo(1, 0, std::move(vmo), 0, 512, SDMMC_VMO_RIGHT_WRITE));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo_id = 1,
-          },
+      .buffer = {
+          .vmo_id = 1,
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_ID,
       .offset = 0,
       .size = 400,
@@ -1471,10 +1456,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmoOffsetNotAligned) {
   EXPECT_OK(dut_->SdmmcRegisterVmo(1, 0, std::move(vmo), 2, 512, SDMMC_VMO_RIGHT_WRITE));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo_id = 1,
-          },
+      .buffer = {
+          .vmo_id = 1,
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_ID,
       .offset = 32,
       .size = 64,
@@ -1508,10 +1492,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmoSingleBufferMultipleDescriptors) {
                                    SDMMC_VMO_RIGHT_WRITE));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo_id = 1,
-          },
+      .buffer = {
+          .vmo_id = 1,
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_ID,
       .offset = 8,
       .size = 32 * 513,
@@ -1576,10 +1559,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmoSingleBufferNotPageAligned) {
                                    SDMMC_VMO_RIGHT_WRITE));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = 1,
-          },
+      .buffer = {
+          .vmo = 1,
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_ID,
       .offset = 8,
       .size = 32 * 513,
@@ -1613,10 +1595,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmoSingleBufferPageAligned) {
       1, 0, std::move(vmo), 16, (pages * zx_system_get_page_size()) - 16, SDMMC_VMO_RIGHT_WRITE));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = 1,
-          },
+      .buffer = {
+          .vmo = 1,
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_ID,
       .offset = 16,
       .size = 32 * 513,
@@ -1679,10 +1660,9 @@ TEST_F(AmlSdmmcWithBanjoTest, OwnedVmoWritePastEnd) {
   EXPECT_OK(dut_->SdmmcRegisterVmo(1, 0, std::move(vmo), 32, 32 * 384, SDMMC_VMO_RIGHT_WRITE));
 
   sdmmc_buffer_region_t buffer = {
-      .buffer =
-          {
-              .vmo = 1,
-          },
+      .buffer = {
+          .vmo = 1,
+      },
       .type = SDMMC_BUFFER_TYPE_VMO_ID,
       .offset = 32,
       .size = 32 * 383,
@@ -1797,19 +1777,17 @@ TEST_F(AmlSdmmcWithBanjoTest, RequestWithOwnedAndUnownedVmos) {
 
     EXPECT_OK(dut_->SdmmcRegisterVmo(i, 0, std::move(vmo), i * 64, 512, SDMMC_VMO_RIGHT_WRITE));
     buffers[i * 2] = {
-        .buffer =
-            {
-                .vmo_id = i,
-            },
+        .buffer = {
+            .vmo_id = i,
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_ID,
         .offset = i * 16,
         .size = 32 * (i + 2),
     };
     buffers[(i * 2) + 1] = {
-        .buffer =
-            {
-                .vmo = vmos[i].get(),
-            },
+        .buffer = {
+            .vmo = vmos[i].get(),
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_HANDLE,
         .offset = i * 16,
         .size = 32 * (i + 2),
@@ -1990,10 +1968,9 @@ TEST_F(AmlSdmmcWithBanjoTest, WriteToReadOnlyVmo) {
     const uint32_t vmo_rights = SDMMC_VMO_RIGHT_READ | (i == 5 ? 0 : SDMMC_VMO_RIGHT_WRITE);
     EXPECT_OK(dut_->SdmmcRegisterVmo(i, 0, std::move(vmo), i * 64, 512, vmo_rights));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo_id = i,
-            },
+        .buffer = {
+            .vmo_id = i,
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_ID,
         .offset = 0,
         .size = 32 * (i + 2),
@@ -2027,10 +2004,9 @@ TEST_F(AmlSdmmcWithBanjoTest, ReadFromWriteOnlyVmo) {
     const uint32_t vmo_rights = SDMMC_VMO_RIGHT_WRITE | (i == 5 ? 0 : SDMMC_VMO_RIGHT_READ);
     EXPECT_OK(dut_->SdmmcRegisterVmo(i, 0, std::move(vmo), i * 64, 512, vmo_rights));
     buffers[i] = {
-        .buffer =
-            {
-                .vmo_id = i,
-            },
+        .buffer = {
+            .vmo_id = i,
+        },
         .type = SDMMC_BUFFER_TYPE_VMO_ID,
         .offset = 0,
         .size = 32 * (i + 2),
