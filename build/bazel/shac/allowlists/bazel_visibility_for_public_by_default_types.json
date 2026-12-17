@@ -47,10 +47,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/toolchains/clang/prebuilt_clang.BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/toolchains/rust/rust.BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
