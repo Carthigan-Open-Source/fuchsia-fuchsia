@@ -122,7 +122,6 @@ group("kernel_args_forwarder") {
 
 group("bootstrap") {
   deps = [
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
     "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
