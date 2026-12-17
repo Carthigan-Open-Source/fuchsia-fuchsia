@@ -129,6 +129,10 @@ group("unit_tests") {
   }
 }
 
+bazel_test_suite("cpu_load_functional_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/cpu_load/tests/functional_tests:cpu_load_test" ]
+}
+
 # Honeydew functional tests
 group("functional_tests") {
   testonly = true
@@ -138,11 +142,11 @@ group("functional_tests") {
     public_deps += [
       ":bazel_functional_tests",
       ":bazel_hello_fuchsia_functional_tests",
+      ":cpu_load_functional_tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
-      "honeydew/affordances/cpu_load/tests/functional_tests:tests",
       "honeydew/affordances/drivers/charger/tests/functional_tests:tests",
       "honeydew/affordances/hello_world/tests/functional_tests:tests",
       "honeydew/affordances/location/tests:functional_tests($host_toolchain)",

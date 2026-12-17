@@ -82,7 +82,7 @@ group_with_no_dir_target_deps("core_x64_unstable_tests") {
     "examples:bazel_exoneration_failing_test",
     "honeydew:bazel_hello_fuchsia_functional_tests",
     "honeydew:component_test",
-    "honeydew/honeydew/affordances/cpu_load/tests/functional_tests:cpu_load_test($host_toolchain)",
+    "honeydew:cpu_load_functional_tests",
   ]
 }
 
