@@ -142,8 +142,8 @@ async fn main() -> Result<(), Error> {
                 ControlFlow::Continue(())
             }
         }
-        Some(OutgoingDirectoryMsg::AddServiceInstance(service_name, instance_name, directory)) => {
-            fs.dir("svc").dir(service_name).add_remote(instance_name, directory);
+        Some(OutgoingDirectoryMsg::AddService(service_name, directory)) => {
+            fs.dir("svc").add_remote(service_name, directory);
             ControlFlow::Continue(())
         }
         None => ControlFlow::Break(()),

@@ -185,10 +185,14 @@ class Devnode {
   const std::optional<fbl::String> name_;
   PathServer path_server_;
 
-  // If service_name_ is valid, it means that there is a service advertised, and should be removed
-  // upon destruction of this devnode.
-  std::optional<std::string> service_path_;
-  std::optional<std::string> service_name_;
+  struct ServiceInfo {
+    std::string service_name;
+    std::string instance_name;
+  };
+
+  // If service_info_ is populated, a service instance is advertised and should be removed upon
+  // destruction of this devnode.
+  std::optional<ServiceInfo> service_info_;
 };
 
 class PseudoDir : public fs::PseudoDir {
