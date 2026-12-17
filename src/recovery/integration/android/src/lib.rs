@@ -909,8 +909,18 @@ async fn test_wipe_data() {
 }
 
 #[fuchsia::test]
-async fn test_wipe_data_failure_returns_to_menu() {
-    let mut env = TestEnvBuilder::new().recovery_args("--wipe_data\n").build().await;
+async fn test_manual_wipe_data_failure_returns_to_menu() {
+    let mut env = TestEnvBuilder::new().build().await;
+
+    // Select "Wipe data/factory reset" (index 4 in MAIN_MENU), then "Factory data reset"
+    // (index 1 in WIPE_DATA_MENU).
+    for _ in 0..4 {
+        env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    }
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
     match env.wait_for_factory_reset_request().await {
         FactoryResetRequest::Reset { responder } => {
             responder.send(zx::sys::ZX_ERR_INTERNAL).unwrap();
@@ -920,12 +930,74 @@ async fn test_wipe_data_failure_returns_to_menu() {
     env.flush_recovery_executor().await;
     assert!(env.reboot_receiver.try_recv().is_err());
 
-    // `TaskDone` restores the visible main menu at "Reboot system now".
+    // `TaskDone` restores the main menu with cursor still at "Wipe data/factory reset" (index 4);
+    // select "Reboot to bootloader" (index 1) rather than "Reboot system now" so a 5-second
+    // `WipeFailedReboot` fallback cannot satisfy this assertion.
+    for _ in 0..3 {
+        env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    }
     env.press_button(finput::ConsumerControlButton::Power).await;
 
     let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::RebootToBootloader));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+async fn assert_wipe_failure_reboots_after_delay(env: &mut TestEnv) {
+    let fake_clock = env.fake_clock_control();
+    fake_clock.pause().await.expect("pause fake clock");
+
+    match env.wait_for_factory_reset_request().await {
+        FactoryResetRequest::Reset { responder } => {
+            responder.send(zx::sys::ZX_ERR_INTERNAL).unwrap();
+        }
+    }
+    env.wait_for_factory_reset_closed().await;
+    env.flush_recovery_executor().await;
+
+    // Advance 4 seconds: error screen should still be displayed without rebooting.
+    fake_clock
+        .advance(&ftesting::Increment::Determined(
+            zx::MonotonicDuration::from_seconds(4).into_nanos(),
+        ))
+        .await
+        .expect("advance fidl")
+        .expect("advance 4 seconds");
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Advance past 5 seconds: recovery automatically reboots.
+    fast_forward_fake_clock(&fake_clock).await;
+    let reboot_options = env.wait_for_reboot().await;
     assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
     assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_automated_wipe_data_failure_reboots_after_delay() {
+    let mut env =
+        TestEnvBuilder::new().recovery_args("--wipe_data\n").use_fake_clock().build().await;
+    assert_wipe_failure_reboots_after_delay(&mut env).await;
+}
+
+#[fuchsia::test]
+async fn test_prompt_and_wipe_data_failure_reboots_after_delay() {
+    // The test realm mounts no `system-recovery-config`, so `--locale=` verifies the flag is
+    // accepted and falls back cleanly while exercising the prompted-wipe reboot delay.
+    let mut env = TestEnvBuilder::new()
+        .recovery_args("--prompt_and_wipe_data\n--reason=RescueParty\n--locale=ar-EG-u-nu-latn\n")
+        .use_fake_clock()
+        .build()
+        .await;
+
+    // Select "Factory data reset" (index 1 in PROMPT_WIPE_DATA_MENU), then confirm (index 1 in
+    // WIPE_DATA_MENU).
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    assert_wipe_failure_reboots_after_delay(&mut env).await;
 }
 
 #[fuchsia::test]
