@@ -6,6 +6,7 @@ mod netlink_ioctl;
 #[allow(clippy::module_inception)]
 mod socket;
 mod socket_backed_by_zxio;
+mod socket_domain_registry;
 mod socket_file;
 mod socket_fs;
 mod socket_generic_netlink;
@@ -20,6 +21,7 @@ pub mod syscalls;
 pub use netlink_ioctl::IfReqPtr;
 pub use socket::*;
 pub use socket_backed_by_zxio::*;
+pub use socket_domain_registry::*;
 pub use socket_file::*;
 pub use socket_fs::*;
 pub use socket_generic_netlink::*;

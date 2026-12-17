@@ -219,6 +219,7 @@ rustc_library(
         "vfs/socket/netlink_ioctl.rs",
         "vfs/socket/socket.rs",
         "vfs/socket/socket_backed_by_zxio.rs",
+        "vfs/socket/socket_domain_registry.rs",
         "vfs/socket/socket_file.rs",
         "vfs/socket/socket_fs.rs",
         "vfs/socket/socket_generic_netlink/messages.rs",

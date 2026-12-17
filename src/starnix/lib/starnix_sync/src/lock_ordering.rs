@@ -491,6 +491,7 @@ lock_ordering! {
     Terminal(ServiceWatcherInnerLock),
     Terminal(ShmemRegistryObjectsLock),
     Terminal(SignalActionsLock),
+    Terminal(SocketDomainRegistryLock),
     Terminal(SocketStateLock),
     Terminal(StackCleanerRegistryLock),
     Terminal(StarnixKernelWakeLeaseLock),

@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use super::{
-    QipcrtrSocket, SocketAddress, SocketBpfState, SocketDomain, SocketFile, SocketMessageFlags,
-    SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket, VsockSocket, ZxioBackedSocket,
-    new_netlink_socket,
+    QipcrtrSocket, SocketAddress, SocketBpfState, SocketDomain, SocketDomainRegistry, SocketFile,
+    SocketMessageFlags, SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket, VsockSocket,
+    ZxioBackedSocket, new_netlink_socket,
 };
 use crate::mm::MemoryAccessorExt;
 use crate::security;
@@ -306,29 +306,36 @@ fn create_socket_ops(
     socket_type: SocketType,
     protocol: SocketProtocol,
 ) -> Result<Box<dyn SocketOps>, Errno> {
+    match (domain, socket_type) {
+        // Follow Linux, and require CAP_NET_RAW to create raw and packet sockets.
+        // See https://man7.org/linux/man-pages/man7/raw.7.html and
+        // https://man7.org/linux/man-pages/man7/packet.7.html.
+        (SocketDomain::Inet | SocketDomain::Inet6, SocketType::Raw) | (SocketDomain::Packet, _) => {
+            security::check_task_capable(current_task, CAP_NET_RAW)?;
+        }
+        // Require CAP_NET_ADMIN to create key management sockets.
+        // See the "Deny capability { net_admin }" case in
+        // https://github.com/SELinuxProject/selinux-testsuite/blob/main/tests/key_socket/test.
+        (SocketDomain::Key, _) => {
+            security::check_task_capable(current_task, CAP_NET_ADMIN)?;
+        }
+        _ => {}
+    }
+
+    if let Some(registry) = current_task.kernel().expando.peek::<SocketDomainRegistry>()
+        && let Some(ops) = registry.create(current_task, domain, socket_type, protocol)
+    {
+        return ops;
+    }
+
     match domain {
         SocketDomain::Unix => Ok(Box::new(UnixSocket::new(socket_type))),
         SocketDomain::Vsock => Ok(Box::new(VsockSocket::new(socket_type))),
-        SocketDomain::Inet | SocketDomain::Inet6 => {
-            // Follow Linux, and require CAP_NET_RAW to create raw sockets.
-            // See https://man7.org/linux/man-pages/man7/raw.7.html.
-            if socket_type == SocketType::Raw {
-                security::check_task_capable(current_task, CAP_NET_RAW)?;
-            }
+        SocketDomain::Inet | SocketDomain::Inet6 | SocketDomain::Packet => {
             Ok(Box::new(ZxioBackedSocket::new(current_task, domain, socket_type, protocol)?))
         }
         SocketDomain::Netlink => new_netlink_socket(current_task.kernel(), socket_type, protocol),
-        SocketDomain::Packet => {
-            // Follow Linux, and require CAP_NET_RAW to create packet sockets.
-            // See https://man7.org/linux/man-pages/man7/packet.7.html.
-            security::check_task_capable(current_task, CAP_NET_RAW)?;
-            Ok(Box::new(ZxioBackedSocket::new(current_task, domain, socket_type, protocol)?))
-        }
         SocketDomain::Key => {
-            // Require CAP_NET_ADMIN to create key management sockets.
-            // See the "Deny capability { net_admin }" case in
-            // https://github.com/SELinuxProject/selinux-testsuite/blob/main/tests/key_socket/test.
-            security::check_task_capable(current_task, CAP_NET_ADMIN)?;
             track_stub!(
                 TODO("https://fxbug.dev/323365389"),
                 "Returning a UnixSocket instead of a KeySocket"
