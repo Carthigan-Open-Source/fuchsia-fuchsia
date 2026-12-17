@@ -39,7 +39,6 @@ source_set("fidl_txn_header") {
   visibility = [
     ":*",
     "//sdk/lib/ld:*",
-    "//zircon/system/ulib/ldmsg/*",
   ]
   public_deps = [ "//src/zircon/lib/zircon:headers" ]
 }

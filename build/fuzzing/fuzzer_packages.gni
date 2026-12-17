@@ -65,7 +65,6 @@ core_common_fuzzer_base_packages = [
   "//zircon/system/ulib/affine/test:affine-fuzzers-pkg_package",
   "//zircon/system/ulib/bitmap/rust:bitmap-rust-fuzzers_package",
   "//zircon/system/ulib/bitmap/test:bitmap-fuzzers_package",
-  "//zircon/system/ulib/ldmsg/test:ldmsg-fuzzers_package",
   "//zircon/system/ulib/trace-reader/test:trace-reader-fuzzer_package",
 ]
 

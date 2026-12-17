@@ -98,10 +98,10 @@ and wire).
     precludes const global/static variables whose initializer contains non-NULL
     pointer values, which rules out many libraries including FIDL bindings. This
     will be addressed by [https://fxbug.dev/42072759](https://fxbug.dev/42072759).
-  * [ldmsg]: used by the C library to load libraries during process startup. It
-    cannot use full-fledged FIDL bindings due to
-    [sanitizer ABI requirements][sanitizer-abi]. This will be addressed by
-    [https://fxbug.dev/42072830](https://fxbug.dev/42072830).
+  * [fuchsia-ldsvc]: used by the dynamic linker and C library to load libraries
+    during process startup and `dlopen`. It cannot use full-fledged FIDL
+    bindings due to basic-ABI and sanitizer constraints. This will be addressed
+    by [https://fxbug.dev/42072830](https://fxbug.dev/42072830).
   * [libc sanitizers/debugdata][debugdata]: the sanitizer support libraries
     themselves cannot use functions built with sanitizers. This will be
     addressed by [https://fxbug.dev/42072760](https://fxbug.dev/42072760).
@@ -134,14 +134,13 @@ Add coverage to:
 [fidlgen-lib]: /tools/fidl/lib/fidlgen
 [fidlgen-tests]: /tools/fidl/lib/fidlgentest
 [fidlmerge]: /tools/fidl/fidlmerge
+[fuchsia-ldsvc]: /sdk/lib/ld/fuchsia-ldsvc.cc
 [gidl]: /tools/fidl/gidl
-[ldmsg]: /zircon/system/ulib/ldmsg/ldmsg.c
 [lexicon]: /docs/reference/fidl/language/lexicon.md
 [cpp-allocators]: /docs/development/languages/fidl/tutorials/cpp/topics/wire-memory-ownership.md
 [measure-tape]: /tools/fidl/measure-tape
 [RELRO]: https://www.redhat.com/en/blog/hardening-elf-binaries-using-relocation-read-only-relro
 [rust-example]: /examples/fidl/rust/fidl_crates/src/main.rs
-[sanitizer-abi]: /zircon/system/ulib/ldmsg/BUILD.gn
 [summarize]: /tools/fidl/fidl_api_summarize/
 [server suite]: /src/tests/fidl/dynsuite/server_suite/
 [span-tests]: /tools/fidl/fidlc/tests/span_tests.cc
