@@ -4,10 +4,9 @@
 
 #![warn(unsafe_op_in_unsafe_fn)]
 
-use fuchsia_rcu::subtle::{RcuPtr, RcuPtrRef};
-use fuchsia_rcu::{RcuDroppable, RcuReadScope, rcu_drop};
-
 use crate::rcu_intrusive_list::{Link, RcuIntrusiveList, RcuIntrusiveListCursor, RcuListAdapter};
+use fuchsia_rcu::subtle::{RcuPtr, RcuPtrRef, rcu_drop_box};
+use fuchsia_rcu::{RcuDroppable, RcuReadScope};
 
 /// An `RcuList` is a doubly-linked list that supports concurrent access via
 /// read-copy-update (RCU) synchronization.
@@ -105,8 +104,16 @@ impl<T: RcuDroppable + Sync, A: RcuListAdapter<T>> RcuList<T, A> {
     /// Requires external synchronization to exclude concurrent writers.
     pub unsafe fn clear(&self) {
         let scope = RcuReadScope::new();
-        // SAFETY: Our caller promises to exclude concurrent writers.
-        unsafe { self.list.clear(&scope, deferred_dealloc) };
+        // SAFETY: Our caller promises to exclude concurrent writers. Each node visited by
+        // `list.clear` was allocated by `alloc` (`Box::into_raw`), has been unlinked from
+        // `self.list` so it is no longer reachable by new RCU readers, has any remaining accesses
+        // limited to shared references guarded by an `RcuReadScope` entered before this call, and
+        // is reclaimed once here.
+        unsafe {
+            self.list.clear(&scope, |node| {
+                rcu_drop_box(node.as_mut_ptr());
+            });
+        }
     }
 
     #[cfg(test)]
@@ -131,24 +138,12 @@ impl<T: RcuDroppable + Sync, A: RcuListAdapter<T>> RcuList<T, A> {
 
 /// Allocates a new node.
 ///
-/// The node must be deallocated using `deferred_dealloc`.
+/// The node must be deallocated using `rcu_drop_box`.
 fn alloc<T>(scope: &RcuReadScope, data: T) -> RcuPtrRef<'_, T> {
     let ptr = Box::into_raw(Box::new(data));
-    // SAFETY: All nodes must be deallocated using `deferred_dealloc`, which defers their
-    // deallocation until all in-flight read operations have completed.
+    // SAFETY: All nodes must be deallocated using `rcu_drop_box`, which defers their deallocation
+    // until all in-flight read operations have completed.
     unsafe { RcuPtrRef::new(scope, ptr) }
-}
-
-/// Deallocates a node once all in-flight read operations have completed.
-///
-/// The node must have been allocated using `alloc`.
-fn deferred_dealloc<T>(node: RcuPtrRef<'_, T>)
-where
-    T: RcuDroppable + Sync,
-{
-    // SAFETY: The node was allocated using `alloc`.
-    let value = unsafe { Box::from_raw(node.as_mut_ptr()) };
-    rcu_drop(value);
 }
 
 pub struct RcuListCursor<'a, T: RcuDroppable + Sync, A: RcuListAdapter<T>> {
@@ -169,23 +164,33 @@ impl<'a, T: RcuDroppable + Sync, A: RcuListAdapter<T>> RcuListCursor<'a, T, A> {
     /// Removes the element at the current cursor position.
     ///
     /// After calling `remove`, the cursor will be positioned at the next element in the list.
+    /// If the cursor is at the end of the list, this is a no-op and returns a null `RcuPtrRef`.
     ///
     /// Concurrent readers may continue to see this entry in the list until the RCU state machine
     /// has made sufficient progress to ensure that no concurrent readers are holding read guards.
     ///
     /// # Safety
     ///
-    /// Requires external synchronization to exclude concurrent writers.
+    /// - Requires external synchronization to exclude concurrent writers.
+    /// - The cursor's current element (if any) must still be attached to this list (not already
+    ///   removed via another cursor, `clear`, or `split_off`).
     pub unsafe fn remove(&mut self) -> RcuPtrRef<'a, T> {
+        // SAFETY: Our caller promises to exclude concurrent writers and that the cursor's current
+        // element (if any) is still attached to this list.
         let removed = unsafe { self.cursor.remove() };
-        deferred_dealloc(removed);
+        // SAFETY: If non-null, `removed` was allocated by `alloc` (`Box::into_raw`), was unlinked
+        // from this list above so it is no longer reachable by new RCU readers, has any remaining
+        // accesses limited to shared references guarded by an `RcuReadScope` entered before this
+        // call, and is reclaimed once here because the element was still attached before removal.
+        unsafe { rcu_drop_box(removed.as_mut_ptr()) };
         removed
     }
 }
 
 impl<T: RcuDroppable + Sync, A: RcuListAdapter<T>> Drop for RcuList<T, A> {
     fn drop(&mut self) {
-        // SAFETY: The list is being dropped, so there are no concurrent readers.
+        // SAFETY: Exclusive `&mut self` excludes concurrent writers, and `clear` defers node
+        // reclamation until all active read scopes end.
         unsafe { self.clear() };
     }
 }
