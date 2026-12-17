@@ -25,6 +25,7 @@ build_flags(
             'STORAGE_VOLUME_IMAGE_ADAPTER_TEST_IMAGE_PATH="adapter_test_images/"',
         ],
     }),
+    visibility = ["//src/storage/volume_image/utils:__pkg__"],
 )
 # LINT.ThenChange(//src/storage/volume_image/adapter/BUILD.gn:test-image-path)
 
@@ -131,6 +132,7 @@ host_test_data_files(
     ],
     dest_dir = "adapter_test_images",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/storage/volume_image/utils:__pkg__"],
 )
 
 # Kept as hand-written compiled_action/generated_file targets above the
