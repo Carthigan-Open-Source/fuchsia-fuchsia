@@ -305,6 +305,7 @@ source_set("util") {
   visibility = [
     ":*",
     "//sdk/lib/fdio/tests:*",
+    "//src/connectivity/network/tests/tproxy:*",
   ]
   public_deps = [
     "//sdk/lib/fit",

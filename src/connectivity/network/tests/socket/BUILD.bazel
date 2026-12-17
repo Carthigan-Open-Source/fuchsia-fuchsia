@@ -23,7 +23,10 @@ fx_cc_library(
         ],
         "//conditions:default": [],
     }),
-    visibility = ["//sdk/lib/fdio/tests:__pkg__"],
+    visibility = [
+        "//sdk/lib/fdio/tests:__pkg__",
+        "//src/connectivity/network/tests/tproxy:__pkg__",
+    ],
     deps = [
         "//sdk/lib/fit",
         "//src/connectivity/network/tests:os",
