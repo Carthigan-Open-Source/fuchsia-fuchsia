@@ -513,11 +513,16 @@ impl TemperatureInput {
 
     /// Converts temperature to thermal load as a function of temperature, onset temperature,
     /// and reboot temperature.
+    ///
+    /// Checks `reboot_temperature` before `onset_temperature` so `onset_temperature ==
+    /// reboot_temperature` yields `ThermalLoad(100)` at the threshold without dividing by zero.
     fn temperature_to_thermal_load(&self, temperature: Celsius) -> ThermalLoad {
-        if temperature < self.onset_temperature || temperature.0.is_nan() {
+        if temperature.0.is_nan() {
             ThermalLoad(0)
-        } else if temperature > self.reboot_temperature {
+        } else if temperature >= self.reboot_temperature {
             ThermalLoad(100)
+        } else if temperature < self.onset_temperature {
+            ThermalLoad(0)
         } else {
             ThermalLoad(
                 ((temperature - self.onset_temperature).0
@@ -1217,6 +1222,109 @@ mod tests {
 
         // The system_shutdown_node mock verifies that the SystemShutdown message is sent by the
         // ThermalLoadDriver
+    }
+
+    #[fuchsia::test]
+    fn test_temperature_to_thermal_load() {
+        let equal_threshold_input = TemperatureInput::new(&TemperatureInputConfig {
+            temperature_handler_node: create_dummy_node(),
+            onset_temperature: Celsius(115.0),
+            reboot_temperature: Celsius(115.0),
+            poll_interval: Seconds(1.0),
+            polls_per_history_entry: 0,
+            num_history_entries: 0,
+            filter_time_constant: Seconds(0.0),
+            log_for_test: false,
+        });
+        assert_eq!(
+            equal_threshold_input.temperature_to_thermal_load(Celsius(114.9)),
+            ThermalLoad(0)
+        );
+        assert_eq!(
+            equal_threshold_input.temperature_to_thermal_load(Celsius(115.0)),
+            ThermalLoad(100)
+        );
+        assert_eq!(
+            equal_threshold_input.temperature_to_thermal_load(Celsius(115.1)),
+            ThermalLoad(100)
+        );
+        assert_eq!(
+            equal_threshold_input.temperature_to_thermal_load(Celsius(f64::NAN)),
+            ThermalLoad(0)
+        );
+
+        let range_input = TemperatureInput::new(&TemperatureInputConfig {
+            temperature_handler_node: create_dummy_node(),
+            onset_temperature: Celsius(40.0),
+            reboot_temperature: Celsius(50.0),
+            poll_interval: Seconds(1.0),
+            polls_per_history_entry: 0,
+            num_history_entries: 0,
+            filter_time_constant: Seconds(0.0),
+            log_for_test: false,
+        });
+        assert_eq!(range_input.temperature_to_thermal_load(Celsius(39.0)), ThermalLoad(0));
+        assert_eq!(range_input.temperature_to_thermal_load(Celsius(40.0)), ThermalLoad(0));
+        assert_eq!(range_input.temperature_to_thermal_load(Celsius(45.0)), ThermalLoad(50));
+        assert_eq!(range_input.temperature_to_thermal_load(Celsius(50.0)), ThermalLoad(100));
+        assert_eq!(range_input.temperature_to_thermal_load(Celsius(51.0)), ThermalLoad(100));
+        assert_eq!(range_input.temperature_to_thermal_load(Celsius(f64::NAN)), ThermalLoad(0));
+    }
+
+    /// Tests that a failsafe-only ThermalLoadDriver with `onset_temperature == reboot_temperature`,
+    /// no low-pass filter, and no notify nodes stays idle below the threshold and initiates
+    /// shutdown when the temperature equals `reboot_temperature`.
+    #[fuchsia::test]
+    fn test_trigger_shutdown_equal_onset_and_reboot() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+
+        let mut mock_maker = MockNodeMaker::new();
+        let mock_platform_metrics = mock_maker.make("mock_platform_metrics", vec![]);
+        let mock_temperature_handler = mock_maker.make("temperature_handler", vec![]);
+        let mock_system_shutdown = mock_maker.make("mock_system_shutdown_node", vec![]);
+
+        expect_get_sensor_name(&mock_temperature_handler, "fake_driver");
+        expect_read_temperature(&mock_temperature_handler, 114.0);
+
+        let build_future = ThermalLoadDriverBuilder {
+            temperature_input_configs: vec![TemperatureInputConfig {
+                temperature_handler_node: mock_temperature_handler.clone(),
+                onset_temperature: Celsius(115.0),
+                reboot_temperature: Celsius(115.0),
+                poll_interval: Seconds(1.0),
+                polls_per_history_entry: 0,
+                num_history_entries: 0,
+                filter_time_constant: Seconds(0.0),
+                log_for_test: false,
+            }],
+            system_shutdown_node: mock_system_shutdown.clone(),
+            platform_metrics_node: mock_platform_metrics.clone(),
+            thermal_load_notify_nodes: vec![],
+            inspector: None,
+        }
+        .build();
+
+        futures::pin_mut!(build_future);
+        let node = match executor.run_until_stalled(&mut build_future) {
+            Ready(result) => result.unwrap(),
+            _ => panic!("ThermalLoadDriver not built"),
+        };
+
+        let mut node_runner = NodeTestRunner::new(executor, node, vec![mock_temperature_handler]);
+
+        // Below threshold: no metric or shutdown message is expected.
+        node_runner.iterate_with_temperature_inputs(&[114.9]);
+
+        // At threshold: shutdown must trigger immediately without 0.0 / 0.0 saturating to load 0.
+        mock_platform_metrics.add_msg_response_pair((
+            msg_eq!(LogPlatformMetric(PlatformMetric::ThrottlingResultShutdown)),
+            msg_ok_return!(LogPlatformMetric),
+        ));
+        mock_system_shutdown.add_msg_response_pair((
+            msg_eq!(HighTemperatureShutdown),
+            msg_ok_return!(SystemShutdown),
+        ));
+        node_runner.iterate_with_temperature_inputs(&[115.0]);
     }
 
     /// Tests that the expected Inspect properties are present.
