@@ -344,6 +344,7 @@ fn create_child_node(
     mode: FileMode,
     dev: DeviceId,
     owner: FsCred,
+    link_count: usize,
 ) -> Result<FsNodeHandle, Errno> {
     let ops: Box<dyn FsNodeOps> = match mode.fmt() {
         FileMode::IFREG => {
@@ -365,6 +366,7 @@ fn create_child_node(
     };
     let mut info = FsNodeInfo::new(mode, owner);
     info.rdev = dev;
+    info.link_count = link_count;
     // blksize is PAGE_SIZE for in memory node.
     info.blksize = *PAGE_SIZE as usize;
     let child = parent.fs().create_node_and_allocate_node_id(ops, info);
@@ -419,7 +421,7 @@ impl FsNodeOps for TmpFsDirectory {
         dev: DeviceId,
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
-        let child = create_child_node(current_task, node, mode, dev, owner)?;
+        let child = create_child_node(current_task, node, mode, dev, owner, 1)?;
         self.child_count.fetch_add(1, Ordering::Release);
         Ok(child)
     }
@@ -445,7 +447,8 @@ impl FsNodeOps for TmpFsDirectory {
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
         assert!(mode.is_reg());
-        create_child_node(current_task, node, mode, DeviceId::NONE, owner)
+        // Unnamed temporary files are not linked into any directory until linked explicitly.
+        create_child_node(current_task, node, mode, DeviceId::NONE, owner, 0)
     }
 
     fn link(
@@ -1170,6 +1173,38 @@ mod test {
                 assert_eq!(got, ValueOrSize::Value(acl_bytes.clone().into_boxed_slice()));
                 assert_eq!(node.entry.node.info().mode.bits() & 0o777, 0o640);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_tmpfile_link_count() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let tmpfile = root
+                .create_tmpfile(current_task, mode!(IFREG, 0o600), OpenFlags::RDWR)
+                .expect("create_tmpfile");
+            assert_eq!(tmpfile.entry.node.info().link_count, 0);
+
+            root.link(current_task, "linked".into(), &tmpfile).expect("link tmpfile");
+            assert_eq!(tmpfile.entry.node.info().link_count, 1);
+
+            root.unlink(
+                current_task,
+                "linked".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink tmpfile");
+            assert_eq!(tmpfile.entry.node.info().link_count, 0);
+
+            let regular = root
+                .create_node(current_task, "regular".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create_node");
+            assert_eq!(regular.entry.node.info().link_count, 1);
         })
         .await;
     }

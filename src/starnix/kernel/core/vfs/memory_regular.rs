@@ -2211,4 +2211,15 @@ mod test {
         })
         .await;
     }
+
+    #[::fuchsia::test]
+    async fn memory_regular_node_memfd_initial_link_count_is_zero() {
+        spawn_kernel_and_run(async |current_task| {
+            let memfd =
+                new_memfd(current_task, b"nlink_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            assert_eq!(memfd.node().info().link_count, 0);
+        })
+        .await;
+    }
 }
