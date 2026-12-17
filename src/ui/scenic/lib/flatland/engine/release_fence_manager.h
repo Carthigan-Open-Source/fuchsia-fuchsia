@@ -123,6 +123,12 @@ class ReleaseFenceManager final {
   // as usual.
   void MarkAllFramesPresented(zx::time_monotonic timestamp);
 
+  // Clears `direct_scanout_on_screen_` and signals any carried-forward skip-frame
+  // release fences without marking an active display's in-flight frames presented.
+  // Used when a direct-scanout display goes dark or disconnects while another
+  // non-direct-scanout display remains active.
+  void ClearDirectScanoutOnScreen(zx::time_monotonic timestamp);
+
   // For testing.  Return the number of frame records currently held by the manager.
   size_t frame_record_count() const { return frame_records_.size(); }
 

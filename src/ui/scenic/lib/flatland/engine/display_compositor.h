@@ -104,6 +104,17 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
       display::Display* display, DisplayInfo info, uint32_t num_render_targets,
       fuchsia_sysmem2::BufferCollectionInfo* out_collection_info = nullptr);
 
+  // Unregisters a disconnected display, releasing its coordinator layers, wait events, render
+  // target collections/images, vsync callback, and pending config references.
+  //
+  // Preconditions:
+  // - Must be called from the main thread.
+  // - Callers must invoke this only after the display has disconnected (via
+  //   `CoordinatorListener/OnDisplaysChanged()`); calling `DestroyLayer()` on a still-connected
+  //   display closes the coordinator channel with `ZX_ERR_BAD_STATE`.
+  // - Unknown `display_id` values are treated as a no-op.
+  void RemoveDisplay(display::DisplayId display_id);
+
   // Values needed to adjust the color of the framebuffer as a postprocessing effect.
   // Only called from the main thread.
   void SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
@@ -120,11 +131,11 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
   // - `ZX_ERR_NOT_SUPPORTED` if the driver or hardware cannot do `mode`
   // - `ZX_ERR_INTERNAL` for any other failure.
   //
-  // On `kOff`, frames applied before this call will never be acknowledged by a vsync, so
-  // their release fences are signaled and their frame-presented callbacks invoked now;
-  // then a solid black config is committed, so that the panel shows black rather than the
-  // last frame when it is powered on again. The dropped configs and flushed fences are
-  // shared by all displays.
+  // On `kOff`, frames applied to `display_id` before this call will never be acknowledged by a
+  // vsync from `display_id`, so `display_id` is retired from pending configs (signaling fences
+  // once no other display still depends on those frames) and a solid black config is committed
+  // for `display_id`. If all displays are dark, all remaining frames in `ReleaseFenceManager` are
+  // marked presented immediately.
   //
   // Only called from the main thread.
   zx_status_t SetDisplayPowerMode(display::DisplayId display_id,
@@ -201,6 +212,25 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
     // True after `SetDisplayPowerMode(kOff)` succeeded for this display, until another mode
     // succeeds. While true, a vsync for an unknown config stamp is expected (see `OnVsync()`).
     bool is_dark = false;
+
+    // The latest `ConfigStamp` acknowledged by a VSync for this display.
+    std::optional<display::WireConfigStamp> last_presented_config_stamp;
+
+    // Registered `Display::AddVsyncCallback()` handle and weak pointer to the display so
+    // `RemoveDisplay()` can unregister cleanly without risking UAF if the `Display` was already
+    // destroyed.
+    fxl::WeakPtr<display::Display> display;
+    std::optional<display::Display::VsyncCallbackId> vsync_callback_id;
+
+    // True when this display currently holds client direct-scanout image buffers on screen.
+    bool has_direct_scanout_content = false;
+
+    // Per-display hardware color conversion state machine.
+    ColorConversionStateMachine cc_state_machine;
+
+    // Monotonic generation stamped on `AddDisplay()` so late-completing render-target allocations
+    // from a removed display are released even if the same `DisplayId` is re-added.
+    uint64_t add_generation = 0;
   };
 
   struct DirectToDisplayResult {
@@ -254,9 +284,14 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
 
   display::WireConfigStamp NextConfigStamp();
   void RecordPendingConfig(display::WireConfigStamp config_stamp, uint64_t frame_number,
-                           uint64_t trace_flow_id);
+                           uint64_t trace_flow_id,
+                           std::vector<display::DisplayId> rendered_displays);
+  void RetirePendingConfigsForDisplay(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                      std::optional<display::WireConfigStamp> up_to_stamp);
 
-  zx::result<display::WireConfigStamp> ApplyConfig(uint64_t frame_number, uint64_t trace_flow_id);
+  zx::result<display::WireConfigStamp> ApplyConfig(
+      uint64_t frame_number, uint64_t trace_flow_id,
+      std::vector<display::DisplayId> rendered_displays);
 
   bool ImportBufferCollectionToDisplayCoordinator(
       allocation::GlobalBufferCollectionId identifier,
@@ -269,6 +304,8 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
   // to apply.
   bool MaybeSetPendingDisplayMode(const display::DisplayId& display_id);
   void ClearAllPendingDisplayModes(std::span<const RenderData> render_data_list);
+
+  void ReleaseRenderTargets(const std::vector<allocation::ImageMetadata>& targets);
 
   // References the coordinator to keep it alive. Use `display_coordinator_` instead.
   std::shared_ptr<display::CoordinatorProxy> display_coordinator_shared_ptr_;
@@ -288,25 +325,29 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
     display::WireConfigStamp config_stamp;
     uint64_t frame_number;
     uint64_t trace_flow_id;
+    // Displays included in this committed config that have not yet acknowledged it.
+    std::vector<display::DisplayId> remaining_displays;
   };
 
   // The next `ConfigStamp` value used in an `ApplyConfig()` or `CommitValidatedConfig()` call.
   display::WireConfigStamp next_config_stamp_{1};
 
-  // A queue storing all display frame configurations that are applied but not yet shown on the
-  // display device.
+  // The highest `ConfigStamp` successfully committed to the display coordinator by this
+  // compositor.
+  display::WireConfigStamp last_committed_config_stamp_{
+      fuchsia_hardware_display::wire::kInvalidConfigStampValue};
+
+  // A queue storing all display frame configurations that are applied but not yet shown on all
+  // target display devices.
   std::deque<ApplyConfigInfo> pending_apply_configs_;
 
   // The last frame number passed to `RenderFrame()` or `SkipFrame()`, used to assert that the
   // frame number is strictly increasing.
   std::optional<uint64_t> last_frame_number_;
 
-  // Stores the `ConfigStamp` information of the latest frame shown on the display. If no frame
-  // has been presented, its value will be `nullopt`.
-  std::optional<display::WireConfigStamp> last_presented_config_stamp_ = std::nullopt;
-
   fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
-  ColorConversionStateMachine cc_state_machine_;
+  std::optional<ColorConversionData> color_conversion_data_;
+  uint64_t next_display_add_generation_ = 1;
   async_dispatcher_t* const main_dispatcher_;
   const DisplayCompositorConfig config_;
 };

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "src/lib/fxl/macros.h"
+#include "src/lib/fxl/memory/weak_ptr.h"
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/scheduling/vsync_timing.h"
 
@@ -106,6 +107,8 @@ class Display {
   // Called by `DisplayManager`, non-test users of `Display` should probably not call this.
   void OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_config_stamp);
 
+  fxl::WeakPtr<Display> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
+
  protected:
   std::shared_ptr<scheduling::VsyncTiming> vsync_timing_;
 
@@ -129,6 +132,8 @@ class Display {
   std::vector<fuchsia_images2::PixelFormat> pixel_formats_;
 
   bool claimed_ = false;
+
+  fxl::WeakPtrFactory<Display> weak_factory_{this};
 
   FXL_DISALLOW_COPY_AND_ASSIGN(Display);
 };

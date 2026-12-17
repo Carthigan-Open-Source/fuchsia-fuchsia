@@ -341,11 +341,20 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
   }
 
   void SendOnVsyncEvent(display::WireConfigStamp stamp) {
-    SendOnVsyncEventAt(stamp, zx::time_monotonic());
+    SendOnVsyncEvent(display::DisplayId(1), stamp);
+  }
+
+  void SendOnVsyncEvent(display::DisplayId display_id, display::WireConfigStamp stamp) {
+    SendOnVsyncEventAt(display_id, stamp, zx::time_monotonic());
   }
 
   void SendOnVsyncEventAt(display::WireConfigStamp stamp, zx::time_monotonic timestamp) {
-    display_compositor_->OnVsync(display::DisplayId(1), timestamp, stamp);
+    SendOnVsyncEventAt(display::DisplayId(1), stamp, timestamp);
+  }
+
+  void SendOnVsyncEventAt(display::DisplayId display_id, display::WireConfigStamp stamp,
+                          zx::time_monotonic timestamp) {
+    display_compositor_->OnVsync(display_id, timestamp, stamp);
   }
 
   std::deque<DisplayCompositor::ApplyConfigInfo> GetPendingApplyConfigs() {
@@ -1601,8 +1610,7 @@ TEST_F(DisplayCompositorTest, GoingDarkFlushesPendingConfigsAndStagesBlack) {
   EXPECT_TRUE(utils::IsEventSignalled(release_fence_copy, ZX_EVENT_SIGNALED));
   EXPECT_TRUE(frame_1_callback_fired);
   EXPECT_TRUE(frame_2_callback_fired);
-  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
-  EXPECT_EQ(GetPendingApplyConfigs().front().frame_number, 2u);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
 
   ExpectDisplayCleanup();
 }
@@ -1666,12 +1674,11 @@ TEST_F(DisplayCompositorTest, LateVsyncAfterGoingDarkIsIgnored) {
   EXPECT_TRUE(utils::IsEventSignalled(release_fence_copy, ZX_EVENT_SIGNALED));
   EXPECT_TRUE(frame_1_callback_fired);
   EXPECT_TRUE(frame_2_callback_fired);
-  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
-  EXPECT_EQ(GetPendingApplyConfigs().front().frame_number, 2u);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
 
   static constexpr display::WireConfigStamp kConfigStamp1(1);
   SendOnVsyncEvent(kConfigStamp1);
-  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
 
   static constexpr display::WireConfigStamp kConfigStamp3(3);
   SendOnVsyncEvent(kConfigStamp3);
@@ -1776,7 +1783,7 @@ TEST_F(DisplayCompositorTest, DozeModesKeepDisplayingContent) {
                 kDisplayId, fuchsia_hardware_display_types::PowerMode::kOff),
             ZX_OK);
   EXPECT_TRUE(display_compositor_->IsDisplayDark(kDisplayId));
-  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
 
   // 3. `kDozeSuspend`
   ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kDozeSuspend, ZX_OK);
@@ -1784,7 +1791,7 @@ TEST_F(DisplayCompositorTest, DozeModesKeepDisplayingContent) {
                 kDisplayId, fuchsia_hardware_display_types::PowerMode::kDozeSuspend),
             ZX_OK);
   EXPECT_FALSE(display_compositor_->IsDisplayDark(kDisplayId));
-  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
 
   ExpectDisplayCleanup();
 }
@@ -4818,6 +4825,954 @@ TEST_F(DisplayCompositorTest, RenderScheduledFrameWithVerboseLogging) {
 
   ExpectDisplayCleanup();
 #endif
+}
+
+TEST_F(DisplayCompositorTest, MultiDisplayOnVsyncDirectToDisplayAndHeadOfLineOrdering) {
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).Times(2);
+  display_compositor_->AddDisplay(&display1, kDisplayInfo, /*num_vmos=*/0, nullptr);
+  display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0, nullptr);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(3).WillRepeatedly(Return());
+
+  auto stub1 = StubClientImage::MakeDisplayReady();
+  auto stub2 = StubClientImage::MakeDisplayReady();
+  std::array d1_layers = {MakeImageLayer(stub1.image.get())};
+  std::array d2_layers = {MakeImageLayer(stub2.image.get())};
+  std::array<RenderData, 2> two_display_data = {{
+      {.display_id = kDisplayId1, .layers = d1_layers},
+      {.display_id = kDisplayId2, .layers = d2_layers},
+  }};
+
+  // Frame 1's release fences signal immediately (no previous frame is on screen); frame 2's
+  // release fences retire frame 1's buffers once frame 2 is presented on both displays.
+  zx::event frame2_release_fence = utils::CreateEvent();
+  zx::event frame2_release_fence_copy;
+  ASSERT_EQ(frame2_release_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame2_release_fence_copy),
+            ZX_OK);
+  std::vector<zx::event> frame2_fences;
+  frame2_fences.push_back(std::move(frame2_release_fence));
+
+  bool frame1_presented = false;
+  bool frame2_presented = false;
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), two_display_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame1_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), two_display_data, std::move(frame2_fences), {}, {},
+                [&](const scheduling::Timestamps&) { frame2_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 2u);
+
+  // Unknown display VSync is ignored without altering pending configs.
+  SendOnVsyncEvent(display::DisplayId(99), display::WireConfigStamp(2));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 2u);
+
+  // Uncommitted future stamp is rejected.
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(99));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 2u);
+
+  // Head-of-line ordering: display 2 acknowledging stamp 2 before display 1 acknowledges stamp 1
+  // leaves both frames pending with callbacks and release fences unsignaled.
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(2));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 2u);
+  EXPECT_FALSE(frame1_presented);
+  EXPECT_FALSE(frame2_presented);
+  EXPECT_FALSE(utils::IsEventSignalled(frame2_release_fence_copy, ZX_EVENT_SIGNALED));
+
+  // Repeated and older stamps on display 2 early-exit monotonically.
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(2));
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(1));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 2u);
+
+  // Display 1 acknowledging stamp 1 retires frame 1 only.
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(1));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_TRUE(frame1_presented);
+  EXPECT_FALSE(frame2_presented);
+  EXPECT_FALSE(utils::IsEventSignalled(frame2_release_fence_copy, ZX_EVENT_SIGNALED));
+
+  // Display 1 acknowledging stamp 2 is not dropped by display 2's `last_presented_config_stamp`
+  // and retires frame 2, signaling frame 2's release fence.
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(2));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(frame2_presented);
+  EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fence_copy, ZX_EVENT_SIGNALED));
+
+  // Subset-display frame 3 (stamp 3) rendered for display 1 only.
+  bool frame3_presented = false;
+  std::array<RenderData, 1> d1_only_data = {{
+      {.display_id = kDisplayId1, .layers = d1_layers},
+  }};
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                3, zx::time_monotonic(3), d1_only_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame3_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+
+  // Display 1 retires and erases stamp 3; display 2 subsequently reporting stamp 3 is accepted
+  // cleanly without error.
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(3));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(frame3_presented);
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(3));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+
+  for (uint64_t i = 1; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, MultiDisplayOnVsyncGpuComposition) {
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).Times(2);
+  display_compositor_->AddDisplay(&display1, kDisplayInfo, /*num_vmos=*/0, nullptr);
+  display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0, nullptr);
+
+  AddSyntheticRenderTarget(kDisplayId1,
+                           {.collection_id = allocation::GenerateUniqueBufferCollectionId(),
+                            .identifier = allocation::GenerateUniqueImageId(),
+                            .vmo_index = 0,
+                            .width = kResolution.x,
+                            .height = kResolution.y});
+  AddSyntheticRenderTarget(kDisplayId2,
+                           {.collection_id = allocation::GenerateUniqueBufferCollectionId(),
+                            .identifier = allocation::GenerateUniqueImageId(),
+                            .vmo_index = 0,
+                            .width = kResolution.x,
+                            .height = kResolution.y});
+
+  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillRepeatedly(Return(false));
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .Times(2)
+      .WillRepeatedly(
+          testing::Invoke([](const allocation::ImageMetadata&, std::span<const ResolvedLayer>,
+                             const Renderer::RenderArgs& render_args) {
+            for (const auto& fence : render_args.release_fences) {
+              fence.signal(0, ZX_EVENT_SIGNALED);
+            }
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+
+  std::array<RenderData, 2> two_display_data = {{
+      {.display_id = kDisplayId1, .layers = {}},
+      {.display_id = kDisplayId2, .layers = {}},
+  }};
+  bool presented = false;
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), two_display_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { presented = true; },
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(1));
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_FALSE(presented);
+
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(1));
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(presented);
+
+  ClearSyntheticRenderTargets(kDisplayId1);
+  ClearSyntheticRenderTargets(kDisplayId2);
+  for (uint64_t i = 1; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, MultiDisplaySetDisplayPowerModePartialAndWakeWhileOtherDark) {
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).Times(2);
+  display_compositor_->AddDisplay(&display1, kDisplayInfo, /*num_vmos=*/0, nullptr);
+  display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0, nullptr);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillRepeatedly(Return());
+
+  auto stub1 = StubClientImage::MakeDisplayReady();
+  auto stub2 = StubClientImage::MakeDisplayReady();
+  std::array d1_layers = {MakeImageLayer(stub1.image.get())};
+  std::array d2_layers = {MakeImageLayer(stub2.image.get())};
+  std::array<RenderData, 2> two_display_data = {{
+      {.display_id = kDisplayId1, .layers = d1_layers},
+      {.display_id = kDisplayId2, .layers = d2_layers},
+  }};
+
+  // Frame 1 (stamp 1) on both displays.
+  bool frame1_presented = false;
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), two_display_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame1_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+
+  // Power off display 1 (commits unqueued black config stamp 2). Frame 1 stays pending for display
+  // 2 with callback unsignaled.
+  FlushCoordinatorLoop();
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId1, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+  EXPECT_TRUE(display_compositor_->IsDisplayDark(kDisplayId1));
+  EXPECT_FALSE(display_compositor_->IsDisplayDark(kDisplayId2));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_FALSE(frame1_presented);
+
+  // Display 2 reporting the newer black-config stamp 2 retires frame 1 cleanly.
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(2));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(frame1_presented);
+
+  // Frame 2 (stamp 3) renders on display 2 while display 1 is dark.
+  bool frame2_presented = false;
+  std::array<RenderData, 1> d2_only_data = {{
+      {.display_id = kDisplayId2, .layers = d2_layers},
+  }};
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), d2_only_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame2_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+
+  // Power off display 2 (all displays dark, commits black config stamp 4 directly). Pending
+  // configs are flushed and empty.
+  FlushCoordinatorLoop();
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId2, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+  EXPECT_TRUE(display_compositor_->IsDisplayDark(kDisplayId2));
+  EXPECT_TRUE(frame2_presented);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+
+  // Wake display 1 while display 2 stays dark; display 1 must render and retire frame 3 (stamp 5)
+  // without being blocked behind display 2.
+  FlushCoordinatorLoop();
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOn, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId1, fuchsia_hardware_display_types::PowerMode::kOn),
+            ZX_OK);
+  EXPECT_FALSE(display_compositor_->IsDisplayDark(kDisplayId1));
+  EXPECT_TRUE(display_compositor_->IsDisplayDark(kDisplayId2));
+
+  bool frame3_presented = false;
+  std::array<RenderData, 1> d1_only_data = {{
+      {.display_id = kDisplayId1, .layers = d1_layers},
+  }};
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                3, zx::time_monotonic(3), d1_only_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame3_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_FALSE(frame3_presented);
+
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(5));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(frame3_presented);
+
+  for (uint64_t i = 1; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, SetDisplayPowerModeBlackConfigFailurePreservesUpdatedDisplayMode) {
+  const display::DisplayId kDisplayId(1);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
+                           kMaxDisplayLayersCount);
+
+  AddDisplayWithExpectations(&display, kDisplayInfo);
+
+  // Reject `CheckConfig()` during power-off so committing the black config fails.
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kUnsupportedConfig);
+      }))
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+  EXPECT_TRUE(display_compositor_->IsDisplayDark(kDisplayId));
+
+  // Waking and rendering the next frame must still send `SetDisplayMode()` because
+  // `updated_display_mode` was preserved when the black config failed.
+  FlushCoordinatorLoop();
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOn, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId, fuchsia_hardware_display_types::PowerMode::kOn),
+            ZX_OK);
+
+  auto stub = StubClientImage::MakeDisplayReady();
+  std::array layers = {MakeImageLayer(stub.image.get())};
+  std::array<RenderData, 1> data = {{
+      {.display_id = kDisplayId, .layers = layers},
+  }};
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+
+  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1), data, {}, {}, {},
+                                             [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+
+  for (uint64_t i = 1; i <= kMaxDisplayLayersCount + 1; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+}
+
+TEST_F(DisplayCompositorTest,
+       MultiDisplayPowerOffDirectScanoutBesideUnrenderedDisplaySignalsSkipFrameImmediately) {
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).Times(2);
+  display_compositor_->AddDisplay(&display1, kDisplayInfo, /*num_vmos=*/0, nullptr);
+  display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0, nullptr);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillRepeatedly(Return());
+
+  auto stub1 = StubClientImage::MakeDisplayReady();
+  std::array d1_layers = {MakeImageLayer(stub1.image.get())};
+  std::array<RenderData, 1> d1_only_data = {{
+      {.display_id = kDisplayId1, .layers = d1_layers},
+  }};
+  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1), d1_only_data, {}, {}, {},
+                                             [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(1));
+
+  // Power off display 1 while display 2 remains active and unrendered. No active display holds
+  // direct-scanout content, so `SkipFrame()` must signal release fences immediately.
+  FlushCoordinatorLoop();
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId1, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+
+  zx::event skip_fence = utils::CreateEvent();
+  zx::event skip_fence_copy;
+  ASSERT_EQ(skip_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &skip_fence_copy), ZX_OK);
+  std::vector<zx::event> skip_fences;
+  skip_fences.push_back(std::move(skip_fence));
+  bool skip_callback = false;
+  display_compositor_->SkipFrame(2, std::move(skip_fences), {}, {},
+                                 [&](const scheduling::Timestamps&) { skip_callback = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(skip_callback);
+  EXPECT_TRUE(utils::IsEventSignalled(skip_fence_copy, ZX_EVENT_SIGNALED));
+
+  for (uint64_t i = 1; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, RemoveDisplayCleanupAndPendingRetirement) {
+  std::unique_ptr<FakeRenderTargetSysmem> fake_rt_sysmem;
+  auto [sysmem_client_end, sysmem_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
+  {
+    libsync::Completion bound;
+    async::PostTask(display_coordinator_loop_.dispatcher(),
+                    [&, server_end = std::move(sysmem_server_end)]() mutable {
+                      fake_rt_sysmem = std::make_unique<FakeRenderTargetSysmem>(
+                          display_coordinator_loop_.dispatcher());
+                      fake_rt_sysmem->Bind(std::move(server_end));
+                      bound.Signal();
+                    });
+    bound.Wait();
+  }
+  fidl::WireClient<fuchsia_sysmem2::Allocator> fake_sysmem_client(std::move(sysmem_client_end),
+                                                                  dispatcher());
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
+      dispatcher(), coordinator_proxy_, renderer_, std::move(fake_sysmem_client), image_importer_,
+      DisplayCompositorConfig{});
+
+  // Removing an unknown display is a no-op.
+  display_compositor_->RemoveDisplay(display::DisplayId(999));
+
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
+      .Times(2)
+      .WillRepeatedly(Return(kPixelFormat));
+  EXPECT_CALL(*renderer_, SupportsRenderInProtected()).WillOnce(Return(true));
+  EXPECT_CALL(*renderer_, ImportBufferCollection(_, _, _, BufferCollectionUsage::kRenderTarget, _))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_display_coordinator_, ImportBufferCollection(_, _))
+      .Times(2)
+      .WillRepeatedly(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest*,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, SetBufferCollectionConstraints(_, _))
+      .Times(2)
+      .WillRepeatedly(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
+      .Times(2)
+      .WillRepeatedly(
+          testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                             MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, ImportEvent(_, _)).Times(1).WillOnce(Return());
+
+  EXPECT_TRUE(RunPromise(display_compositor_->AddDisplay(&display1, kDisplayInfo, /*num_vmos=*/1,
+                                                         /*out_info=*/nullptr)));
+  EXPECT_TRUE(RunPromise(display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0,
+                                                         /*out_info=*/nullptr)));
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillRepeatedly(Return());
+
+  // Frame 1: display 1 renders a direct-scanout image, display 2 renders an empty scene.
+  auto stub1 = StubClientImage::MakeDisplayReady();
+  std::array d1_layers = {MakeImageLayer(stub1.image.get())};
+  std::array<RenderData, 2> two_display_data = {{
+      {.display_id = kDisplayId1, .layers = d1_layers},
+      {.display_id = kDisplayId2, .layers = {}},
+  }};
+  bool frame1_presented = false;
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), two_display_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame1_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+
+  // Removing display 1 cleans up its layers, wait event, and both normal & protected render
+  // targets on coordinator and renderer, while leaving frame 1 pending on display 2.
+  FlushCoordinatorLoop();
+  for (uint64_t i = 1; i <= kMaxDisplayLayersCount + 1; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseEvent(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(_)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseBufferCollection(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(_, BufferCollectionUsage::kRenderTarget))
+      .Times(2)
+      .WillRepeatedly(Return());
+
+  display_compositor_->RemoveDisplay(kDisplayId1);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId1, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_ERR_NOT_FOUND);
+  EXPECT_FALSE(display_compositor_->IsDisplayDark(kDisplayId1));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_FALSE(frame1_presented);
+
+  // Display 2 VSync now retires frame 1.
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(1));
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(frame1_presented);
+
+  // Frame 2: direct-scanout image on display 2 (the sole remaining display), then remove display 2
+  // before VSync. Pending configs and ReleaseFenceManager must flush immediately, and a subsequent
+  // `SkipFrame()` must signal release fences immediately.
+  auto stub2 = StubClientImage::MakeDisplayReady();
+  std::array d2_layers = {MakeImageLayer(stub2.image.get())};
+  std::array<RenderData, 1> d2_only_data = {{
+      {.display_id = kDisplayId2, .layers = d2_layers},
+  }};
+  bool frame2_presented = false;
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), d2_only_data, {}, {}, {},
+                [&](const scheduling::Timestamps&) { frame2_presented = true; }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+
+  FlushCoordinatorLoop();
+  for (uint64_t i = kMaxDisplayLayersCount + 2; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  display_compositor_->RemoveDisplay(kDisplayId2);
+  EXPECT_EQ(GetPendingApplyConfigs().size(), 0u);
+  EXPECT_TRUE(frame2_presented);
+
+  zx::event skip_fence = utils::CreateEvent();
+  zx::event skip_fence_copy;
+  ASSERT_EQ(skip_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &skip_fence_copy), ZX_OK);
+  std::vector<zx::event> skip_fences;
+  skip_fences.push_back(std::move(skip_fence));
+  bool skip_callback = false;
+  display_compositor_->SkipFrame(3, std::move(skip_fences), {}, {},
+                                 [&](const scheduling::Timestamps&) { skip_callback = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(skip_callback);
+  EXPECT_TRUE(utils::IsEventSignalled(skip_fence_copy, ZX_EVENT_SIGNALED));
+
+  // `~DisplayCompositor()` must not double-destroy already removed displays.
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_.reset();
+  FlushCoordinatorLoop();
+
+  libsync::Completion destroyed;
+  async::PostTask(display_coordinator_loop_.dispatcher(), [&]() {
+    fake_rt_sysmem.reset();
+    destroyed.Signal();
+  });
+  destroyed.Wait();
+}
+
+TEST_F(DisplayCompositorTest,
+       RemoveDisplayDuringInFlightAddDisplayReleasesLateTargetsWithoutWaitEvents) {
+  std::unique_ptr<FakeRenderTargetSysmem> fake_rt_sysmem;
+  auto [sysmem_client_end, sysmem_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
+  {
+    libsync::Completion bound;
+    async::PostTask(display_coordinator_loop_.dispatcher(),
+                    [&, server_end = std::move(sysmem_server_end)]() mutable {
+                      fake_rt_sysmem = std::make_unique<FakeRenderTargetSysmem>(
+                          display_coordinator_loop_.dispatcher());
+                      fake_rt_sysmem->Bind(std::move(server_end));
+                      bound.Signal();
+                    });
+    bound.Wait();
+  }
+  fidl::WireClient<fuchsia_sysmem2::Allocator> fake_sysmem_client(std::move(sysmem_client_end),
+                                                                  dispatcher());
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
+      dispatcher(), coordinator_proxy_, renderer_, std::move(fake_sysmem_client), image_importer_,
+      DisplayCompositorConfig{});
+
+  const display::DisplayId kDisplayId(1);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
+                           kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).WillOnce(Return(kPixelFormat));
+  EXPECT_CALL(*renderer_, SupportsRenderInProtected()).WillOnce(Return(true));
+
+  fpromise::bridge<> normal_bridge;
+  fpromise::bridge<> protected_bridge;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(_, _, _, BufferCollectionUsage::kRenderTarget, _))
+      .WillOnce(testing::Invoke(
+          [&](allocation::GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+              fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>, BufferCollectionUsage,
+              std::optional<fuchsia_math::SizeU>) { return normal_bridge.consumer.promise(); }))
+      .WillOnce(testing::Invoke(
+          [&](allocation::GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+              fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>, BufferCollectionUsage,
+              std::optional<fuchsia_math::SizeU>) { return protected_bridge.consumer.promise(); }));
+
+  auto add_promise =
+      display_compositor_->AddDisplay(&display, kDisplayInfo, /*num_vmos=*/1, nullptr);
+
+  // Remove the display before the sysmem / renderer import promises resolve.
+  FlushCoordinatorLoop();
+  for (uint64_t i = 1; i <= kMaxDisplayLayersCount + 1; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  display_compositor_->RemoveDisplay(kDisplayId);
+
+  // When the in-flight promises complete, the late-allocated images and collections must be
+  // released immediately on both coordinator and renderer without importing wait events.
+  EXPECT_CALL(*mock_display_coordinator_, ImportBufferCollection(_, _))
+      .Times(2)
+      .WillRepeatedly(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest*,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, SetBufferCollectionConstraints(_, _))
+      .Times(2)
+      .WillRepeatedly(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
+      .Times(2)
+      .WillRepeatedly(
+          testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                             MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, ImportEvent(_, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(_)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseBufferCollection(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(_, BufferCollectionUsage::kRenderTarget))
+      .Times(2)
+      .WillRepeatedly(Return());
+
+  normal_bridge.completer.complete_ok();
+  protected_bridge.completer.complete_ok();
+  EXPECT_TRUE(RunPromise(std::move(add_promise)));
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_.reset();
+  FlushCoordinatorLoop();
+
+  libsync::Completion destroyed;
+  async::PostTask(display_coordinator_loop_.dispatcher(), [&]() {
+    fake_rt_sysmem.reset();
+    destroyed.Signal();
+  });
+  destroyed.Wait();
+}
+
+TEST_F(DisplayCompositorTest, PerDisplayColorConversionStateMachine) {
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).Times(2);
+  display_compositor_->AddDisplay(&display1, kDisplayInfo, /*num_vmos=*/0, nullptr);
+  display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0, nullptr);
+
+  AddSyntheticRenderTarget(kDisplayId1,
+                           {.collection_id = allocation::GenerateUniqueBufferCollectionId(),
+                            .identifier = allocation::GenerateUniqueImageId(),
+                            .vmo_index = 0,
+                            .width = kResolution.x,
+                            .height = kResolution.y});
+  AddSyntheticRenderTarget(kDisplayId2,
+                           {.collection_id = allocation::GenerateUniqueBufferCollectionId(),
+                            .identifier = allocation::GenerateUniqueImageId(),
+                            .vmo_index = 0,
+                            .width = kResolution.x,
+                            .height = kResolution.y});
+
+  const fidl::Array<float, 9> kCoeffs = {0.5f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+  const fidl::Array<float, 3> kPreoffsets = {0.1f, 0.f, 0.f};
+  const fidl::Array<float, 3> kPostoffsets = {0.f, 0.f, 0.f};
+  EXPECT_CALL(*renderer_, SetColorConversionValues(_, _, _)).Times(1).WillOnce(Return());
+  display_compositor_->SetColorConversionValues(kCoeffs, kPreoffsets, kPostoffsets);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillRepeatedly(Return());
+
+  auto stub1 = StubClientImage::MakeDisplayReady();
+  auto stub2 = StubClientImage::MakeDisplayReady();
+  std::array d1_layers = {MakeImageLayer(stub1.image.get())};
+  std::array d2_layers = {MakeImageLayer(stub2.image.get())};
+
+  // Frame 1: direct-to-display on display 1 applies hardware CC on display 1 only.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetDisplayColorConversion(
+          MatchRequestField(SetDisplayColorConversion, display_id, Eq(kDisplayId1.ToFidl())), _))
+      .Times(1)
+      .WillOnce(Return());
+  std::array<RenderData, 1> d1_only = {{{.display_id = kDisplayId1, .layers = d1_layers}}};
+  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1), d1_only, {}, {}, {},
+                                             [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+
+  // Frame 2: direct-to-display on display 2 must still apply hardware CC on display 2.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetDisplayColorConversion(
+          MatchRequestField(SetDisplayColorConversion, display_id, Eq(kDisplayId2.ToFidl())), _))
+      .Times(1)
+      .WillOnce(Return());
+  std::array<RenderData, 1> d2_only = {{{.display_id = kDisplayId2, .layers = d2_layers}}};
+  EXPECT_EQ(display_compositor_->RenderFrame(2, zx::time_monotonic(2), d2_only, {}, {}, {},
+                                             [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+
+  // Frame 3: updating CC values and falling back to GPU composition on both displays must clear
+  // the previously applied hardware CC on BOTH displays.
+  const fidl::Array<float, 9> kUpdatedCoeffs = {0.25f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+  EXPECT_CALL(*renderer_, SetColorConversionValues(_, _, _)).Times(1).WillOnce(Return());
+  display_compositor_->SetColorConversionValues(kUpdatedCoeffs, kPreoffsets, kPostoffsets);
+  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillRepeatedly(Return(false));
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetDisplayColorConversion(
+          MatchRequestField(SetDisplayColorConversion, display_id, Eq(kDisplayId1.ToFidl())), _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetDisplayColorConversion(
+          MatchRequestField(SetDisplayColorConversion, display_id, Eq(kDisplayId2.ToFidl())), _))
+      .Times(1)
+      .WillOnce(Return());
+  std::array<RenderData, 2> both_displays = {{
+      {.display_id = kDisplayId1, .layers = {}},
+      {.display_id = kDisplayId2, .layers = {}},
+  }};
+  EXPECT_EQ(
+      display_compositor_->RenderFrame(
+          3, zx::time_monotonic(3), both_displays, {}, {}, {}, [](const scheduling::Timestamps&) {},
+          DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+      DisplayCompositor::RenderFrameResult::kGpuComposition);
+
+  ClearSyntheticRenderTargets(kDisplayId1);
+  ClearSyntheticRenderTargets(kDisplayId2);
+  for (uint64_t i = 1; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
 }
 
 }  // namespace flatland::test

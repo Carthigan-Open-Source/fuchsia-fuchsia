@@ -174,6 +174,11 @@ void MockDisplayCoordinator::DestroyLayer(
   layer_states_.erase(layer_id);
 }
 
+void MockDisplayCoordinator::RemoveDisplay(WireDisplayId display_id) {
+  draft_display_layers_.erase(display_id.value);
+  applied_display_layers_.erase(display_id.value);
+}
+
 void MockDisplayCoordinator::SetDisplayMode(
     fuchsia_hardware_display::wire::CoordinatorSetDisplayModeRequest* request,
     SetDisplayModeCompleter::Sync& completer) {

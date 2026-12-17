@@ -193,49 +193,60 @@ TEST(CheckConfigCache, SmokeTest) {
   const DisplayEquivalence display321{.layers = {layer3, layer2, layer1},
                                       .display_mode = empty_display.display_mode};
 
+  const ConfigEquivalence config1{.displays = {{DisplayId(1), display1}}};
+  const ConfigEquivalence config2{.displays = {{DisplayId(1), display2}}};
+  const ConfigEquivalence config12{
+      .displays = {{DisplayId(1), display12}, {DisplayId(2), display3}}};
+  const ConfigEquivalence config21{
+      .displays = {{DisplayId(1), display21}, {DisplayId(2), display3}}};
+  const ConfigEquivalence config123{
+      .displays = {{DisplayId(1), display123}, {DisplayId(2), display1}}};
+  const ConfigEquivalence config321{
+      .displays = {{DisplayId(1), display321}, {DisplayId(2), display2}}};
+
   CheckConfigCache cache(3);
-  cache.Put(display1, true);
+  cache.Put(config1, true);
   EXPECT_EQ(cache.size(), 1U);
-  ASSERT_TRUE(cache.Get(display1).has_value());
-  EXPECT_EQ(cache.Get(display1).value(), true);
-  EXPECT_FALSE(cache.Get(display2).has_value());   // not yet added
-  EXPECT_FALSE(cache.Get(display12).has_value());  // not yet added
+  ASSERT_TRUE(cache.Get(config1).has_value());
+  EXPECT_EQ(cache.Get(config1).value(), true);
+  EXPECT_FALSE(cache.Get(config2).has_value());   // not yet added
+  EXPECT_FALSE(cache.Get(config12).has_value());  // not yet added
 
-  cache.Put(display2, false);
+  cache.Put(config2, false);
   EXPECT_EQ(cache.size(), 2U);
-  ASSERT_TRUE(cache.Get(display2).has_value());
-  EXPECT_EQ(cache.Get(display2).value(), false);
-  EXPECT_FALSE(cache.Get(display12).has_value());  // not yet added
+  ASSERT_TRUE(cache.Get(config2).has_value());
+  EXPECT_EQ(cache.Get(config2).value(), false);
+  EXPECT_FALSE(cache.Get(config12).has_value());  // not yet added
 
-  cache.Put(display12, true);
+  cache.Put(config12, true);
   EXPECT_EQ(cache.size(), 3U);
-  ASSERT_TRUE(cache.Get(display12).has_value());
-  EXPECT_EQ(cache.Get(display12).value(), true);
-  EXPECT_FALSE(cache.Get(display21).has_value());  // not yet added
+  ASSERT_TRUE(cache.Get(config12).has_value());
+  EXPECT_EQ(cache.Get(config12).value(), true);
+  EXPECT_FALSE(cache.Get(config21).has_value());  // not yet added
 
-  cache.Put(display21, false);
+  cache.Put(config21, false);
   EXPECT_EQ(cache.size(), 3U);
-  ASSERT_TRUE(cache.Get(display21).has_value());
-  EXPECT_EQ(cache.Get(display21).value(), false);
-  EXPECT_FALSE(cache.Get(display1).has_value());  // evicted
+  ASSERT_TRUE(cache.Get(config21).has_value());
+  EXPECT_EQ(cache.Get(config21).value(), false);
+  EXPECT_FALSE(cache.Get(config1).has_value());  // evicted
 
-  cache.Put(display123, true);
-  ASSERT_TRUE(cache.Get(display123).has_value());
-  EXPECT_EQ(cache.Get(display123).value(), true);
-  EXPECT_FALSE(cache.Get(display2).has_value());  // evicted
-  EXPECT_TRUE(cache.Get(display12).has_value());  // not evicted
-  EXPECT_TRUE(cache.Get(display21).has_value());  // not evicted
+  cache.Put(config123, true);
+  ASSERT_TRUE(cache.Get(config123).has_value());
+  EXPECT_EQ(cache.Get(config123).value(), true);
+  EXPECT_FALSE(cache.Get(config2).has_value());  // evicted
+  EXPECT_TRUE(cache.Get(config12).has_value());  // not evicted
+  EXPECT_TRUE(cache.Get(config21).has_value());  // not evicted
 
-  // Because the last ones we checked were `display12` and `display21`, `display123` is now the LRU.
-  cache.Put(display321, false);
-  ASSERT_TRUE(cache.Get(display321).has_value());
-  EXPECT_EQ(cache.Get(display321).value(), false);
+  // Because the last ones we checked were `config12` and `config21`, `config123` is now the LRU.
+  cache.Put(config321, false);
+  ASSERT_TRUE(cache.Get(config321).has_value());
+  EXPECT_EQ(cache.Get(config321).value(), false);
   // Go through all expected state.
-  EXPECT_FALSE(cache.Get(display1).has_value());    // evicted, as we knew
-  EXPECT_FALSE(cache.Get(display2).has_value());    // evicted, as we knew
-  EXPECT_TRUE(cache.Get(display12).has_value());    // not evicted
-  EXPECT_TRUE(cache.Get(display21).has_value());    // not evicted
-  EXPECT_FALSE(cache.Get(display123).has_value());  // evicted by most recent put
+  EXPECT_FALSE(cache.Get(config1).has_value());    // evicted, as we knew
+  EXPECT_FALSE(cache.Get(config2).has_value());    // evicted, as we knew
+  EXPECT_TRUE(cache.Get(config12).has_value());    // not evicted
+  EXPECT_TRUE(cache.Get(config21).has_value());    // not evicted
+  EXPECT_FALSE(cache.Get(config123).has_value());  // evicted by most recent put
 }
 
 }  // namespace

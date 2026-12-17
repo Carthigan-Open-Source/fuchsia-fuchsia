@@ -748,13 +748,12 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerColor) {
   const std::array<float, 4> kColorBgra = {0.1f, 0.2f, 0.3f, 0.4f};
   const WireColor kWireColor = {
       .format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
-      .bytes =
-          {
-              static_cast<uint8_t>(kColorBgra[0] * 255.f),  // Blue
-              static_cast<uint8_t>(kColorBgra[1] * 255.f),  // Green
-              static_cast<uint8_t>(kColorBgra[2] * 255.f),  // Red
-              static_cast<uint8_t>(kColorBgra[3] * 255.f),  // Alpha
-          },
+      .bytes = {
+          static_cast<uint8_t>(kColorBgra[0] * 255.f),  // Blue
+          static_cast<uint8_t>(kColorBgra[1] * 255.f),  // Green
+          static_cast<uint8_t>(kColorBgra[2] * 255.f),  // Red
+          static_cast<uint8_t>(kColorBgra[3] * 255.f),  // Alpha
+      },
   };
 
   const Rectangle kDestFrame({.x = 10, .y = 20, .width = 100, .height = 200});
@@ -809,13 +808,12 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerColor) {
   const std::array<float, 4> kColorRgba = {0.5f, 0.6f, 0.7f, 0.8f};
   const WireColor kWireColor2 = {
       .format = fuchsia_images2::wire::PixelFormat::kR8G8B8A8,
-      .bytes =
-          {
-              static_cast<uint8_t>(kColorRgba[0] * 255.f),  // Red
-              static_cast<uint8_t>(kColorRgba[1] * 255.f),  // Green
-              static_cast<uint8_t>(kColorRgba[2] * 255.f),  // Blue
-              static_cast<uint8_t>(kColorRgba[3] * 255.f),  // Alpha
-          },
+      .bytes = {
+          static_cast<uint8_t>(kColorRgba[0] * 255.f),  // Red
+          static_cast<uint8_t>(kColorRgba[1] * 255.f),  // Green
+          static_cast<uint8_t>(kColorRgba[2] * 255.f),  // Blue
+          static_cast<uint8_t>(kColorRgba[3] * 255.f),  // Alpha
+      },
   };
 
   const Rectangle kDestFrame2({.x = 30, .y = 40, .width = 150, .height = 250});
@@ -1104,13 +1102,12 @@ TEST_F(CoordinatorProxyTest, ApplyConfig_CheckConfigCache) {
     const std::array<float, 4> kColorBgra = {0.1f, 0.2f, 0.3f, 0.4f};
     const WireColor kWireColor = {
         .format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
-        .bytes =
-            {
-                static_cast<uint8_t>(kColorBgra[0] * 255.f),  // Blue
-                static_cast<uint8_t>(kColorBgra[1] * 255.f),  // Green
-                static_cast<uint8_t>(kColorBgra[2] * 255.f),  // Red
-                static_cast<uint8_t>(kColorBgra[3] * 255.f),  // Alpha
-            },
+        .bytes = {
+            static_cast<uint8_t>(kColorBgra[0] * 255.f),  // Blue
+            static_cast<uint8_t>(kColorBgra[1] * 255.f),  // Green
+            static_cast<uint8_t>(kColorBgra[2] * 255.f),  // Red
+            static_cast<uint8_t>(kColorBgra[3] * 255.f),  // Alpha
+        },
     };
 
     const Rectangle kDestFrame({.x = 10, .y = 20, .width = 100, .height = 200});
@@ -2365,6 +2362,340 @@ TEST_F(CoordinatorProxyTest, NotifyExpectedPresentForwardsImmediatelyAndPreserve
   PingMockDisplayCoordinator();
   EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 1u);
   EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 1u);
+}
+
+TEST_F(CoordinatorProxyTest, MultiDisplayModesLayersAndCheckConfigCache) {
+  const DisplayId kOuterDisplay(1);
+  const DisplayId kInnerDisplay(2);
+
+  const DisplayMode kOuterMode({
+      .active_area = Extent2({.width = 1080, .height = 2342}),
+      .refresh_rate_millihertz = 120'000,
+      .mode_flags = 0,
+  });
+  const DisplayMode kInnerMode({
+      .active_area = Extent2({.width = 2152, .height = 2076}),
+      .refresh_rate_millihertz = 60'000,
+      .mode_flags = 0,
+  });
+  const WireColor kOuterColor = {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+                                 .bytes = {1, 2, 3, 255}};
+  const WireColor kInnerColor = {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+                                 .bytes = {4, 5, 6, 255}};
+
+  std::vector<std::pair<uint64_t, uint32_t>> mode_calls;
+  mock_coordinator_->set_display_mode_fn([&](WireDisplayId display_id, WireDisplayMode mode) {
+    mode_calls.emplace_back(display_id.value, mode.active_area.width);
+  });
+  std::vector<std::pair<uint64_t, size_t>> layer_calls;
+  mock_coordinator_->set_set_display_layers_fn(
+      [&](WireDisplayId display_id, fidl::VectorView<WireLayerId> layer_ids) {
+        layer_calls.emplace_back(display_id.value, layer_ids.size());
+      });
+  std::vector<uint64_t> color_calls;
+  mock_coordinator_->set_set_layer_color_config_fn(
+      [&](WireLayerId layer_id, WireColor, fuchsia_math::wire::RectU) {
+        color_calls.push_back(layer_id.value);
+      });
+
+  const LayerId outer_layer = coordinator_proxy_->CreateLayer();
+  const LayerId inner_layer = coordinator_proxy_->CreateLayer();
+
+  coordinator_proxy_->SetDisplayMode(kOuterDisplay, kOuterMode);
+  coordinator_proxy_->SetDisplayMode(kInnerDisplay, kInnerMode);
+  coordinator_proxy_->SetLayerColorConfig(
+      outer_layer, kOuterColor, Rectangle({.x = 0, .y = 0, .width = 1080, .height = 2342}));
+  coordinator_proxy_->SetLayerColorConfig(
+      inner_layer, kInnerColor, Rectangle({.x = 0, .y = 0, .width = 2152, .height = 2076}));
+
+  coordinator_proxy_->SetDisplayLayers(kOuterDisplay, std::span<const LayerId>(&outer_layer, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 1u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+  EXPECT_EQ(mode_calls.size(), 2u);
+  EXPECT_EQ(layer_calls.size(), 1u);
+  EXPECT_EQ(layer_calls[0].first, kOuterDisplay.value());
+  EXPECT_EQ(color_calls.size(), 1u);
+  EXPECT_EQ(color_calls[0], outer_layer.value());
+
+  // Adding layers to the second display emits diffs only for the inner display (no redundant
+  // outer display diffs) and triggers a fresh CheckConfig.
+  mode_calls.clear();
+  layer_calls.clear();
+  color_calls.clear();
+  coordinator_proxy_->SetDisplayLayers(kInnerDisplay, std::span<const LayerId>(&inner_layer, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+  EXPECT_TRUE(mode_calls.empty());
+  ASSERT_EQ(layer_calls.size(), 1u);
+  EXPECT_EQ(layer_calls[0].first, kInnerDisplay.value());
+  ASSERT_EQ(color_calls.size(), 1u);
+  EXPECT_EQ(color_calls[0], inner_layer.value());
+
+  // Re-applying the same two-display configuration hits the cache.
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 3}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 1u);
+
+  // Switching back to outer-only hits the first cached entry, and returning to the two-display
+  // config hits the second cached entry.
+  coordinator_proxy_->SetDisplayLayers(kInnerDisplay, {});
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 4}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 2u);
+
+  coordinator_proxy_->SetDisplayLayers(kInnerDisplay, std::span<const LayerId>(&inner_layer, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 5}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 3u);
+
+  // Swapping identical single-display specs between outer and inner misses cache because DisplayId
+  // is part of ConfigEquivalence.
+  coordinator_proxy_->SetDisplayMode(kInnerDisplay, kOuterMode);
+  coordinator_proxy_->SetLayerColorConfig(
+      inner_layer, kOuterColor, Rectangle({.x = 0, .y = 0, .width = 1080, .height = 2342}));
+  coordinator_proxy_->SetDisplayLayers(kOuterDisplay, {});
+  coordinator_proxy_->SetDisplayLayers(kInnerDisplay, std::span<const LayerId>(&inner_layer, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 6}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 3u);
+
+  // Caching a two-display CheckConfig() failure.
+  mock_coordinator_->set_check_config_fn(
+      [](WireConfigResult* result) { *result = WireConfigResult::kUnsupportedConfig; });
+  coordinator_proxy_->SetDisplayLayers(kOuterDisplay, std::span<const LayerId>(&outer_layer, 1));
+  coordinator_proxy_->SetDisplayLayers(kInnerDisplay, std::span<const LayerId>(&inner_layer, 1));
+  EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 7}).status_value(),
+            ZX_ERR_BAD_STATE);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 4u);
+
+  // Re-trying the same failing two-display layout hits the cached failure without another FIDL
+  // CheckConfig() call.
+  coordinator_proxy_->SetDisplayLayers(kOuterDisplay, std::span<const LayerId>(&outer_layer, 1));
+  coordinator_proxy_->SetDisplayLayers(kInnerDisplay, std::span<const LayerId>(&inner_layer, 1));
+  EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 8}).status_value(),
+            ZX_ERR_BAD_STATE);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 4u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 4u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, MultiDisplayColorConversionAndNotifyExpectedPresent) {
+  const DisplayId kDisplay1(1);
+  const DisplayId kDisplay2(2);
+  const LayerId layer1 = coordinator_proxy_->CreateLayer();
+  const LayerId layer2 = coordinator_proxy_->CreateLayer();
+
+  std::vector<uint64_t> cc_displays;
+  mock_coordinator_->set_display_color_conversion_fn(
+      [&](WireDisplayId display_id, fidl::Array<float, 3>, fidl::Array<float, 9>,
+          fidl::Array<float, 3>) { cc_displays.push_back(display_id.value); });
+
+  const WireColor kBlack = {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+                            .bytes = {0, 0, 0, 255}};
+  coordinator_proxy_->SetLayerColorConfig(layer1, kBlack,
+                                          Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}));
+  coordinator_proxy_->SetLayerColorConfig(layer2, kBlack,
+                                          Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}));
+  coordinator_proxy_->SetDisplayLayers(kDisplay1, std::span<const LayerId>(&layer1, 1));
+  coordinator_proxy_->SetDisplayLayers(kDisplay2, std::span<const LayerId>(&layer2, 1));
+
+  // Set color conversion only on display 2.
+  coordinator_proxy_->SetDisplayColorConversion(kDisplay2, {0.1f, 0.2f, 0.3f},
+                                                {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f},
+                                                {0.f, 0.f, 0.f});
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  ASSERT_EQ(cc_displays.size(), 1u);
+  EXPECT_EQ(cc_displays[0], kDisplay2.value());
+
+  // NotifyExpectedPresent on the second display forwards with kDisplay2.
+  std::optional<WireDisplayId> captured_display;
+  mock_coordinator_->set_notify_expected_present_fn(
+      [&](WireDisplayId id, zx::time_monotonic, zx::duration) { captured_display = id; });
+  coordinator_proxy_->NotifyExpectedPresent(kDisplay2, zx::time_monotonic(123'456),
+                                            zx::nsec(16'666'666));
+  PingMockDisplayCoordinator();
+  ASSERT_TRUE(captured_display.has_value());
+  EXPECT_EQ(captured_display->value, kDisplay2.value());
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, MultiDisplayPrimaryImagesDiscardAndUntouchedSkip) {
+  const DisplayId kDisplayA(1);
+  const DisplayId kDisplayB(2);
+  const Extent2 kExtent({.width = 100, .height = 100});
+  const Rectangle kRect({.x = 0, .y = 0, .width = 100, .height = 100});
+
+  const LayerId layer_a = coordinator_proxy_->CreateLayer();
+  const LayerId layer_b = coordinator_proxy_->CreateLayer();
+
+  const ImageId kImgA(1);
+  const ImageId kImgB(2);
+  ASSERT_TRUE(
+      coordinator_proxy_->ImportImage(kExtent, 0, WireBufferCollectionId{.value = 1}, 0, kImgA)
+          .is_ok());
+  ASSERT_TRUE(
+      coordinator_proxy_->ImportImage(kExtent, 0, WireBufferCollectionId{.value = 1}, 1, kImgB)
+          .is_ok());
+
+  zx::event ev_b;
+  ASSERT_EQ(zx::event::create(0, &ev_b), ZX_OK);
+  const EventId kWaitEventB(10);
+  coordinator_proxy_->ImportEvent(std::move(ev_b), kWaitEventB);
+
+  std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> image_calls;
+  mock_coordinator_->set_set_layer_image_fn(
+      [&](WireLayerId layer_id, WireImageId image_id, WireEventId wait_event_id) {
+        image_calls.emplace_back(layer_id.value, image_id.value, wait_event_id.value);
+      });
+
+  // Exercise two-display ValidateDraftLayout + DiscardValidatedLayout resetting draft state.
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_a, kExtent, 0);
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_a, RotateFlip::kIdentity(), kRect, kRect);
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_b, kExtent, 0);
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_b, RotateFlip::kIdentity(), kRect, kRect);
+  coordinator_proxy_->SetDisplayLayers(kDisplayA, std::span<const LayerId>(&layer_a, 1));
+  coordinator_proxy_->SetDisplayLayers(kDisplayB, std::span<const LayerId>(&layer_b, 1));
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  coordinator_proxy_->DiscardValidatedLayout();
+  PingMockDisplayCoordinator();
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+  EXPECT_TRUE(image_calls.empty());
+
+  // Now validate and commit both displays with display B carrying a GPU wait event.
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_a, kExtent, 0);
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_a, RotateFlip::kIdentity(), kRect, kRect);
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_b, kExtent, 0);
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_b, RotateFlip::kIdentity(), kRect, kRect);
+  coordinator_proxy_->SetDisplayLayers(kDisplayA, std::span<const LayerId>(&layer_a, 1));
+  coordinator_proxy_->SetDisplayLayers(kDisplayB, std::span<const LayerId>(&layer_b, 1));
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  coordinator_proxy_->SetLayerImage(layer_a, kImgA, kInvalidEventId);
+  coordinator_proxy_->SetLayerImage(layer_b, kImgB, kWaitEventB);
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 1});
+  PingMockDisplayCoordinator();
+  ASSERT_EQ(image_calls.size(), 2u);
+  EXPECT_EQ(image_calls[1], std::make_tuple(layer_b.value(), kImgB.value(), kWaitEventB.value()));
+
+  // Committing display A 12 times while leaving display B untouched must NOT resend display B's
+  // layer image or consumed wait_event_id.
+  image_calls.clear();
+  for (uint64_t stamp = 2; stamp <= 13; ++stamp) {
+    ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+    coordinator_proxy_->SetLayerImage(layer_a, kImgA, kInvalidEventId);
+    coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = stamp});
+  }
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(image_calls.size(), 12u);
+  for (const auto& [lid, iid, eid] : image_calls) {
+    EXPECT_EQ(lid, layer_a.value());
+    EXPECT_EQ(iid, kImgA.value());
+    EXPECT_EQ(eid, kInvalidEventId.value());
+  }
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+
+  // Releasing display B's image and detaching display B's layer while committing display A must
+  // NOT abort on display B's unset image or resend a `SetLayerImage2()` for display B.
+  image_calls.clear();
+  coordinator_proxy_->ReleaseImage(kImgB);
+  coordinator_proxy_->SetDisplayLayers(kDisplayB, {});
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  coordinator_proxy_->SetLayerImage(layer_a, kImgA, kInvalidEventId);
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 14});
+  PingMockDisplayCoordinator();
+  ASSERT_EQ(image_calls.size(), 1u);
+  EXPECT_EQ(image_calls[0],
+            std::make_tuple(layer_a.value(), kImgA.value(), kInvalidEventId.value()));
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, RemoveDisplayAllowsDestroyLayerAndHitsSingleDisplayCache) {
+  const DisplayId kDisplay1(1);
+  const DisplayId kDisplay2(2);
+  const WireColor kBlack = {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+                            .bytes = {0, 0, 0, 255}};
+
+  // Unknown DisplayId is a no-op.
+  coordinator_proxy_->RemoveDisplay(DisplayId(999));
+
+  const LayerId layer1 = coordinator_proxy_->CreateLayer();
+  const LayerId layer2 = coordinator_proxy_->CreateLayer();
+  coordinator_proxy_->SetLayerColorConfig(layer1, kBlack,
+                                          Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}));
+  coordinator_proxy_->SetLayerColorConfig(layer2, kBlack,
+                                          Rectangle({.x = 0, .y = 0, .width = 200, .height = 200}));
+
+  // First commit single-display config on display 1 to populate the single-display cache entry.
+  coordinator_proxy_->SetDisplayLayers(kDisplay1, std::span<const LayerId>(&layer1, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 1u);
+
+  // Add display 2 and commit both displays.
+  coordinator_proxy_->SetDisplayLayers(kDisplay2, std::span<const LayerId>(&layer2, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+
+  // Remove display 2 (mirroring hardware removal on the coordinator side): its previously applied
+  // layer can now be destroyed without aborting.
+  mock_coordinator_->RemoveDisplay(kDisplay2.ToFidl());
+  coordinator_proxy_->RemoveDisplay(kDisplay2);
+  coordinator_proxy_->DestroyLayer(layer2);
+  PingMockDisplayCoordinator();
+
+  // Next ApplyConfig emits no diffs for removed display 2 and hits the single-display cache key.
+  std::vector<uint64_t> layer_diff_displays;
+  mock_coordinator_->set_set_display_layers_fn(
+      [&](WireDisplayId id, fidl::VectorView<WireLayerId>) {
+        layer_diff_displays.push_back(id.value);
+      });
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 3}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_TRUE(layer_diff_displays.empty());
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 1u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, MultiDisplayHeuristicsPerDisplayActiveArea) {
+  auto [mock, proxy] = MakeMockDisplayCoordinatorAndCoordinatorProxy({.enable_heuristics = true});
+  const DisplayId kDisplay1(1);
+  const DisplayId kDisplay2(2);
+  const LayerId layer1 = proxy->CreateLayer();
+  const LayerId layer2 = proxy->CreateLayer();
+
+  const Extent2 kExtent1({.width = 100, .height = 100});
+  const Extent2 kExtent2({.width = 200, .height = 200});
+  const DisplayMode kMode1({.active_area = kExtent1, .refresh_rate_millihertz = 60'000});
+  const DisplayMode kMode2({.active_area = kExtent2, .refresh_rate_millihertz = 60'000});
+  const Rectangle kRect100({.x = 0, .y = 0, .width = 100, .height = 100});
+
+  proxy->SetDisplayMode(kDisplay1, kMode1);
+  proxy->SetDisplayMode(kDisplay2, kMode2);
+  // Display 1 image layer is full-screen for its 100x100 active_area, while display 2's image
+  // layer is only 100x100 on its 200x200 active_area -> heuristics must reject without calling
+  // CheckConfig.
+  proxy->SetLayerPrimaryConfig(layer1, kExtent1, /*image_tiling_type=*/0);
+  proxy->SetLayerPrimaryPosition(layer1, RotateFlip::kIdentity(), kRect100, kRect100);
+  proxy->SetLayerPrimaryConfig(layer2, kExtent1, /*image_tiling_type=*/0);
+  proxy->SetLayerPrimaryPosition(layer2, RotateFlip::kIdentity(), kRect100, kRect100);
+  proxy->SetDisplayLayers(kDisplay1, std::span<const LayerId>(&layer1, 1));
+  proxy->SetDisplayLayers(kDisplay2, std::span<const LayerId>(&layer2, 1));
+
+  EXPECT_EQ(proxy->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_ERR_BAD_STATE);
+  PingMockDisplayCoordinator(proxy.get());
+  EXPECT_EQ(proxy->check_config_calls_sent(), 0u);
+  EXPECT_EQ(proxy->check_config_calls_skipped(), 1u);
 }
 
 }  // namespace display::test

@@ -66,8 +66,11 @@ them (for example, to import display images only after the layout passes):
 
 While a layout is validated (`has_validated_layout()`):
 
-- Layout and display-list setters are fatal (`FX_CHECK`), because their diffs
-  were already sent and checked.
+- Layout setters, display-list setters, and `RemoveDisplay()` are fatal
+  (`FX_CHECK`), because their diffs were already sent and checked. Callers must
+  invoke `RemoveDisplay()` only after the display disconnects (via
+  `CoordinatorListener/OnDisplaysChanged()`) and before calling `DestroyLayer()`
+  on any of that display's previously applied layers.
 - Calls that send no layout or display-list diff are allowed: `SetLayerImage()`,
   importing and releasing resources, and `DestroyLayer()` on an undisplayed
   layer. They leave the checked layout unchanged, so the validation still holds.
@@ -78,10 +81,16 @@ While a layout is validated (`has_validated_layout()`):
   asynchronously.
 
 Until [fxb/449807074](https://fxbug.dev/449807074) is fixed, `SetLayerImage2()`
-is resent for every displayed image layer on every commit, even when unchanged,
-because otherwise vsync config stamps can be wrong (see
-`Layer::SendImageDiffToCoordinator()`). `SetLayerImage2()` does not require
-revalidation ([#coordinator-validation](#coordinator-validation)).
+is resent on commit for displayed image layers on displays touched since the
+last commit (via `SetLayerImage()`, `SetDisplayLayers()`, or a layout diff) -
+and for the sole display in single-display mode - even when the image itself is
+unchanged, because otherwise vsync config stamps can be wrong (see
+`Layer::SendImageDiffToCoordinator()`). Untouched displays in multi-display
+mode are skipped (and committed GPU wait events are cleared on accept) so
+committing one display does not re-queue another display's consumed wait event
+or abort after `ReleaseImage()` ([fxb/597947887](https://fxbug.dev/597947887)).
+`SetLayerImage2()` does not require revalidation
+([#coordinator-validation](#coordinator-validation)).
 
 ## Coordinator validation {#coordinator-validation}
 
@@ -202,10 +211,19 @@ blocking [fxb/446042966](https://fxbug.dev/446042966)).
 
 ## Limitations {#limitations}
 
-Only one display is supported (`CheckDisplayId()`). Nothing known rules out
-more, but the equivalence key, draft and applied state, and validation all
-assume one display, and the ramifications (for example, one `CheckConfig()`
-spanning displays, or per-display cache keys) have not been explored.
+Multiple displays are supported via per-`DisplayId` draft/applied state and a
+combined `ConfigEquivalence` cache key (ordered by `DisplayId`).
+
+- `CoordinatorProxy` does not subscribe to
+  `CoordinatorListener/OnDisplaysChanged()`, so callers must call
+  `RemoveDisplay()` after a display disconnects and before destroying its
+  previously applied layers via `DestroyLayer()` (otherwise the removed
+  display's state stays retained and `DestroyLayer()` aborts; automating this
+  would require routing display-lifecycle events from `DisplayManager`).
+- Cached `CheckConfig()` entries referencing a removed `DisplayId` are not
+  eagerly purged; they age out of the bounded LRU without colliding on
+  reconnect because `DisplayId` values are unique within a coordinator
+  connection (`fuchsia.hardware.display.types/DisplayId`).
 
 ## Tracing and Inspect {#metrics}
 

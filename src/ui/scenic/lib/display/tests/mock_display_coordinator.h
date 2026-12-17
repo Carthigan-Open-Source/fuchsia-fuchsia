@@ -236,6 +236,10 @@ class MockDisplayCoordinator
   uint32_t notify_expected_present_count() const { return notify_expected_present_count_; }
   uint32_t illegal_action_count() const { return illegal_action_count_; }
 
+  // Simulates hardware display removal on the coordinator side by dropping any draft and applied
+  // layer lists associated with `display_id`.
+  void RemoveDisplay(WireDisplayId display_id);
+
  private:
   // Callback functions in FIDL order.
   ImportImageFn import_image_fn_;

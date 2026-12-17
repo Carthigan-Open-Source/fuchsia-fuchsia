@@ -448,9 +448,13 @@ void CoordinatorProxy::DestroyLayer(const LayerId& layer_id) {
   FX_CHECK(layers_.contains(layer_id));
   layers_.erase(layer_id);
 
-  // The FIDL API requires that the layer is not in use by an applied/draft state.
-  FX_CHECK(std::ranges::find(applied_display_layers_, layer_id) == applied_display_layers_.end());
-  FX_CHECK(std::ranges::find(draft_display_layers_, layer_id) == draft_display_layers_.end());
+  // The FIDL API requires that the layer is not in use by an applied/draft state on any display.
+  for (const auto& [_, display_state] : displays_) {
+    FX_CHECK(std::ranges::find(display_state.applied_display_layers, layer_id) ==
+             display_state.applied_display_layers.end());
+    FX_CHECK(std::ranges::find(display_state.draft_display_layers, layer_id) ==
+             display_state.draft_display_layers.end());
+  }
 
   const fidl::OneWayStatus status = coordinator_->DestroyLayer(layer_id.ToFidl());
 
@@ -460,10 +464,16 @@ void CoordinatorProxy::DestroyLayer(const LayerId& layer_id) {
 void CoordinatorProxy::SetDisplayMode(const DisplayId& display_id, const DisplayMode& mode) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetDisplayMode";
   FX_CHECK(!has_validated_layout_);
-  CheckDisplayId(display_id);
   IncrementApiCallsReceived();
 
-  draft_display_mode_ = mode;
+  DisplayState& state = GetOrCreateDisplay(display_id);
+  state.draft_display_mode = mode;
+  state.draft_touched = true;
+}
+
+void CoordinatorProxy::RemoveDisplay(const DisplayId& display_id) {
+  FX_CHECK(!has_validated_layout_);
+  displays_.erase(display_id);
 }
 
 void CoordinatorProxy::SetDisplayColorConversion(const DisplayId& display_id,
@@ -472,22 +482,24 @@ void CoordinatorProxy::SetDisplayColorConversion(const DisplayId& display_id,
                                                  const std::array<float, 3>& postoffsets) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetDisplayColorConversion";
   FX_CHECK(!has_validated_layout_);
-  CheckDisplayId(display_id);
   IncrementApiCallsReceived();
 
-  draft_color_conversion_preoffsets_ = preoffsets;
-  draft_color_conversion_coefficients_ = coefficients;
-  draft_color_conversion_postoffsets_ = postoffsets;
+  DisplayState& state = GetOrCreateDisplay(display_id);
+  state.draft_color_conversion_preoffsets = preoffsets;
+  state.draft_color_conversion_coefficients = coefficients;
+  state.draft_color_conversion_postoffsets = postoffsets;
+  state.draft_touched = true;
 }
 
 void CoordinatorProxy::SetDisplayLayers(const DisplayId& display_id,
                                         const std::span<const LayerId>& layer_ids) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetDisplayLayers(layer_count=" << layer_ids.size() << ")";
   FX_CHECK(!has_validated_layout_);
-  CheckDisplayId(display_id);
   IncrementApiCallsReceived();
 
-  draft_display_layers_.assign(layer_ids.begin(), layer_ids.end());
+  DisplayState& state = GetOrCreateDisplay(display_id);
+  state.draft_display_layers.assign(layer_ids.begin(), layer_ids.end());
+  state.draft_touched = true;
 }
 
 void CoordinatorProxy::SetLayerPrimaryConfig(const LayerId& layer_id,
@@ -543,7 +555,7 @@ void CoordinatorProxy::NotifyExpectedPresent(const DisplayId& display_id,
   CP_VERBOSE_LOG << "CoordinatorProxy::NotifyExpectedPresent(display_id=" << display_id.value()
                  << " expected_present_time=" << expected_present_time.get()
                  << " frame_interval=" << frame_interval.get() << ")";
-  CheckDisplayId(display_id);
+  FX_CHECK(display_id != kInvalidDisplayId);
   IncrementApiCallsReceived();
   IncrementApiCallsSent();
 
@@ -586,7 +598,7 @@ zx::result<> CoordinatorProxy::ValidateDraftLayout() {
   }
 
   // If an equivalent equiv is already in `check_config_cache_` we can skip calling the FIDL method.
-  const auto check_config_result = check_config_cache_.Get(temp_display_equivalence_);
+  const auto check_config_result = check_config_cache_.Get(temp_config_equivalence_);
   const bool has_cached_check_config = check_config_result.has_value();
   cache_hit = has_cached_check_config;
 
@@ -681,114 +693,134 @@ internal::Layer& CoordinatorProxy::GetLayer(const LayerId& layer_id) {
   return it->second;
 }
 
-void CoordinatorProxy::CheckDisplayId(const DisplayId& display_id) {
+CoordinatorProxy::DisplayState& CoordinatorProxy::GetOrCreateDisplay(const DisplayId& display_id) {
   FX_CHECK(display_id != kInvalidDisplayId);
-  FX_CHECK(display_id_ == kInvalidDisplayId || display_id_ == display_id)
-      << "New display id=" << display_id.value()
-      << " differs from previously-seen display id=" << display_id_.value();
-  display_id_ = display_id;
+  return displays_[display_id];
 }
 
 void CoordinatorProxy::ResetDraftState() {
   TRACE_DURATION("gfx", "display::CoordinatorProxy::ResetDraftState");
 
-  // Only the layers in the draft display list had their diffs sent; see
+  // Only the layers in a display's draft list had their diffs sent; see
   // `SendLayoutDiffsToCoordinator()`. Every other layer keeps its draft, unsent, until it is
   // displayed. Resetting it here would lose a draft that was never sent, such as a color config set
   // once while the layer is undisplayed.
-  for (const LayerId& layer_id : draft_display_layers_) {
-    GetLayer(layer_id).ResetDraftState();
+  for (auto& [_, state] : displays_) {
+    for (const LayerId& layer_id : state.draft_display_layers) {
+      GetLayer(layer_id).ResetDraftState();
+    }
+    state.draft_display_layers = state.applied_display_layers;
+    state.draft_display_mode = state.applied_display_mode;
+    state.draft_color_conversion_preoffsets = state.applied_color_conversion_preoffsets;
+    state.draft_color_conversion_coefficients = state.applied_color_conversion_coefficients;
+    state.draft_color_conversion_postoffsets = state.applied_color_conversion_postoffsets;
+    state.draft_touched = false;
   }
-
-  draft_display_layers_ = applied_display_layers_;
-  draft_display_mode_ = applied_display_mode_;
-  draft_color_conversion_preoffsets_ = applied_color_conversion_preoffsets_;
-  draft_color_conversion_coefficients_ = applied_color_conversion_coefficients_;
-  draft_color_conversion_postoffsets_ = applied_color_conversion_postoffsets_;
 }
 
 void CoordinatorProxy::AcceptDraftState() {
   TRACE_DURATION("gfx", "display::CoordinatorProxy::AcceptDraftState");
 
-  applied_display_layers_ = draft_display_layers_;
-  applied_display_mode_ = draft_display_mode_;
-  applied_color_conversion_preoffsets_ = draft_color_conversion_preoffsets_;
-  applied_color_conversion_coefficients_ = draft_color_conversion_coefficients_;
-  applied_color_conversion_postoffsets_ = draft_color_conversion_postoffsets_;
+  for (auto& [_, state] : displays_) {
+    state.applied_display_layers = state.draft_display_layers;
+    state.applied_display_mode = state.draft_display_mode;
+    state.applied_color_conversion_preoffsets = state.draft_color_conversion_preoffsets;
+    state.applied_color_conversion_coefficients = state.draft_color_conversion_coefficients;
+    state.applied_color_conversion_postoffsets = state.draft_color_conversion_postoffsets;
+    state.draft_touched = false;
 
-  // Only the displayed layers had their diffs sent; see `SendLayoutDiffsToCoordinator()` and
-  // `SendImageDiffsToCoordinator()`. Every other layer keeps its draft, unsent, until it is
-  // displayed.
-  for (const LayerId& layer_id : applied_display_layers_) {
-    GetLayer(layer_id).AcceptDraftState();
+    // Only the displayed layers had their diffs sent; see `SendLayoutDiffsToCoordinator()` and
+    // `SendImageDiffsToCoordinator()`. Every other layer keeps its draft, unsent, until it is
+    // displayed.
+    for (const LayerId& layer_id : state.applied_display_layers) {
+      GetLayer(layer_id).AcceptDraftState();
+    }
   }
 }
 
 void CoordinatorProxy::SendLayoutDiffsToCoordinator() {
   TRACE_DURATION("gfx", "display::CoordinatorProxy::SendLayoutDiffsToCoordinator");
 
-  // Diffs are sent, and later accepted, only for the layers in the draft display list.  The
-  // Coordinator's `CommitConfig()` applies draft changes only to layers on a display, and
-  // `DiscardConfig()` drops the rest, so this keeps each layer's applied state in this proxy equal
-  // to the Coordinator's committed state.
-  //
-  // Batch the per-layer counts into a single `IncrementApiCallsSent()` call: each call takes the
-  // Inspect `State` mutex and allocates, and the layout/image split would otherwise double the
-  // per-layer calls every frame.
   uint64_t layer_api_calls_sent = 0;
-  for (const LayerId& layer_id : draft_display_layers_) {
-    layer_api_calls_sent += GetLayer(layer_id).SendLayoutDiffsToCoordinator(layer_id, coordinator_);
+  for (auto& [display_id, state] : displays_) {
+    for (const LayerId& layer_id : state.draft_display_layers) {
+      const size_t sent = GetLayer(layer_id).SendLayoutDiffsToCoordinator(layer_id, coordinator_);
+      if (sent > 0) {
+        state.draft_touched = true;
+      }
+      layer_api_calls_sent += sent;
+    }
   }
   if (layer_api_calls_sent > 0) {
     IncrementApiCallsSent(layer_api_calls_sent);
   }
 
-  if (draft_display_layers_ != applied_display_layers_) {
-    IncrementApiCallsSent();
+  for (auto& [display_id, state] : displays_) {
+    if (state.draft_display_layers != state.applied_display_layers) {
+      IncrementApiCallsSent();
 
-    // Safe: see static_asserts in types::IdType<>.
-    auto wire_layer_ids = fidl::VectorView<WireLayerId>::FromExternal(
-        reinterpret_cast<WireLayerId*>(draft_display_layers_.data()), draft_display_layers_.size());
+      // Safe: see static_asserts in types::IdType<>.
+      auto wire_layer_ids = fidl::VectorView<WireLayerId>::FromExternal(
+          reinterpret_cast<WireLayerId*>(state.draft_display_layers.data()),
+          state.draft_display_layers.size());
 
-    const fidl::OneWayStatus status =
-        coordinator_->SetDisplayLayers(display_id_.ToFidl(), wire_layer_ids);
+      const fidl::OneWayStatus status =
+          coordinator_->SetDisplayLayers(display_id.ToFidl(), wire_layer_ids);
 
-    FX_DCHECK(status.ok()) << "Failed to call FIDL SetDisplayLayers method: "
-                           << status.status_string();
-  }
-  if (draft_display_mode_ != applied_display_mode_) {
-    IncrementApiCallsSent();
+      FX_DCHECK(status.ok()) << "Failed to call FIDL SetDisplayLayers method: "
+                             << status.status_string();
+    }
+    if (state.draft_display_mode != state.applied_display_mode) {
+      IncrementApiCallsSent();
 
-    const fidl::OneWayStatus status =
-        coordinator_->SetDisplayMode(display_id_.ToFidl(), draft_display_mode_.ToWire());
+      const fidl::OneWayStatus status =
+          coordinator_->SetDisplayMode(display_id.ToFidl(), state.draft_display_mode.ToWire());
 
-    FX_DCHECK(status.ok()) << "Failed to call FIDL SetDisplayMode method: "
-                           << status.status_string();
-  }
+      FX_DCHECK(status.ok()) << "Failed to call FIDL SetDisplayMode method: "
+                             << status.status_string();
+    }
 
-  if (draft_color_conversion_preoffsets_ != applied_color_conversion_preoffsets_ ||
-      draft_color_conversion_coefficients_ != applied_color_conversion_coefficients_ ||
-      draft_color_conversion_postoffsets_ != applied_color_conversion_postoffsets_) {
-    IncrementApiCallsSent();
+    if (state.draft_color_conversion_preoffsets != state.applied_color_conversion_preoffsets ||
+        state.draft_color_conversion_coefficients != state.applied_color_conversion_coefficients ||
+        state.draft_color_conversion_postoffsets != state.applied_color_conversion_postoffsets) {
+      IncrementApiCallsSent();
 
-    const fidl::OneWayStatus status = coordinator_->SetDisplayColorConversion(
-        display_id_.ToFidl(),
-        utils::ReinterpretStdArrayAsFidlArray(draft_color_conversion_preoffsets_),
-        utils::ReinterpretStdArrayAsFidlArray(draft_color_conversion_coefficients_),
-        utils::ReinterpretStdArrayAsFidlArray(draft_color_conversion_postoffsets_));
+      const fidl::OneWayStatus status = coordinator_->SetDisplayColorConversion(
+          display_id.ToFidl(),
+          utils::ReinterpretStdArrayAsFidlArray(state.draft_color_conversion_preoffsets),
+          utils::ReinterpretStdArrayAsFidlArray(state.draft_color_conversion_coefficients),
+          utils::ReinterpretStdArrayAsFidlArray(state.draft_color_conversion_postoffsets));
 
-    FX_DCHECK(status.ok()) << "Failed to call FIDL SetDisplayColorConversion method: "
-                           << status.status_string();
+      FX_DCHECK(status.ok()) << "Failed to call FIDL SetDisplayColorConversion method: "
+                             << status.status_string();
+    }
   }
 }
 
 void CoordinatorProxy::SendImageDiffsToCoordinator() {
   TRACE_DURATION("gfx", "display::CoordinatorProxy::SendImageDiffsToCoordinator");
 
+  auto is_display_touched = [this](const DisplayState& state) {
+    if (state.draft_touched) {
+      return true;
+    }
+    return std::ranges::any_of(state.draft_display_layers, [this](const LayerId& layer_id) {
+      return GetLayer(layer_id).draft_image_dirty();
+    });
+  };
+
+  const bool resend_untouched_single_display =
+      displays_.size() == 1 && !is_display_touched(displays_.begin()->second);
+
   // Batch per-layer Inspect updates; see `SendLayoutDiffsToCoordinator()`.
   uint64_t layer_api_calls_sent = 0;
-  for (const LayerId& layer_id : draft_display_layers_) {
-    layer_api_calls_sent += GetLayer(layer_id).SendImageDiffToCoordinator(layer_id, coordinator_);
+  for (auto& [_, state] : displays_) {
+    if (!is_display_touched(state) && !resend_untouched_single_display) {
+      continue;
+    }
+    for (const LayerId& layer_id : state.draft_display_layers) {
+      layer_api_calls_sent += GetLayer(layer_id).SendImageDiffToCoordinator(layer_id, coordinator_);
+    }
   }
   if (layer_api_calls_sent > 0) {
     IncrementApiCallsSent(layer_api_calls_sent);
@@ -798,19 +830,23 @@ void CoordinatorProxy::SendImageDiffsToCoordinator() {
 void CoordinatorProxy::UpdateDisplayEquivalence() {
   TRACE_DURATION("gfx", "display::CoordinatorProxy::UpdateDisplayEquivalence");
 
-  // This is the only method allowed to mutate `temp_display_equivalence_`.  It is const everywhere
-  // else.
-  internal::DisplayEquivalence& equiv =
-      const_cast<internal::DisplayEquivalence&>(temp_display_equivalence_);
+  temp_config_equivalence_.displays.clear();
 
-  equiv.layers.clear();
-  for (LayerId& layer_id : draft_display_layers_) {
-    equiv.layers.push_back(GetLayer(layer_id).draft_equiv());
+  for (auto& [display_id, state] : displays_) {
+    if (state.draft_display_layers.empty()) {
+      continue;
+    }
+    internal::DisplayEquivalence equiv;
+    equiv.layers.reserve(state.draft_display_layers.size());
+    for (const LayerId& layer_id : state.draft_display_layers) {
+      equiv.layers.push_back(GetLayer(layer_id).draft_equiv());
+    }
+    equiv.display_mode = state.draft_display_mode;
+    equiv.color_conversion_preoffsets = state.draft_color_conversion_preoffsets;
+    equiv.color_conversion_coefficients = state.draft_color_conversion_coefficients;
+    equiv.color_conversion_postoffsets = state.draft_color_conversion_postoffsets;
+    temp_config_equivalence_.displays.emplace_back(display_id, std::move(equiv));
   }
-  equiv.display_mode = draft_display_mode_;
-  equiv.color_conversion_preoffsets = draft_color_conversion_preoffsets_;
-  equiv.color_conversion_coefficients = draft_color_conversion_coefficients_;
-  equiv.color_conversion_postoffsets = draft_color_conversion_postoffsets_;
 }
 
 void CoordinatorProxy::FidlApplyConfig(const WireConfigStamp& config_stamp) {
@@ -850,7 +886,7 @@ WireConfigResult CoordinatorProxy::FidlCheckConfig() {
 }
 
 void CoordinatorProxy::CacheCheckConfigResult(bool success) {
-  check_config_cache_.Put(temp_display_equivalence_, success);
+  check_config_cache_.Put(temp_config_equivalence_, success);
   inspect_check_config_cache_size_.Set(check_config_cache_.size());
 }
 
@@ -862,23 +898,26 @@ bool CoordinatorProxy::HeuristicsSayThatCheckConfigWouldFail() {
     return false;
   }
 
-  const Extent2& display_extent = temp_display_equivalence_.display_mode.active_area();
-  for (const auto& layer : temp_display_equivalence_.layers) {
-    // Image layer heuristics.
-    if (const display::internal::ImageLayerEquivalence* image_layer =
-            std::get_if<display::internal::ImageLayerEquivalence>(&layer.config)) {
-      // Images must be displayed at the origin and cover the entire screen.
-      // TODO(https://fxbug.dev/446042966): improve equivalences so that we don't need a heuristic.
-      auto& display_destination = image_layer->display_destination;
-      if (display_destination.x() != 0 || display_destination.y() != 0 ||
-          display_destination.width() != display_extent.width() ||
-          display_destination.height() != display_extent.height()) {
-        TRACE_INSTANT("gfx", "scenic_d2d_failed: heuristic: not full-screen", TRACE_SCOPE_THREAD,
-                      "x", TA_INT32(display_destination.x()), "y",
-                      TA_INT32(display_destination.y()), "width",
-                      TA_INT32(display_destination.width()), "height",
-                      TA_INT32(display_destination.height()));
-        return true;
+  for (const auto& [_, display_equiv] : temp_config_equivalence_.displays) {
+    const Extent2& display_extent = display_equiv.display_mode.active_area();
+    for (const auto& layer : display_equiv.layers) {
+      // Image layer heuristics.
+      if (const display::internal::ImageLayerEquivalence* image_layer =
+              std::get_if<display::internal::ImageLayerEquivalence>(&layer.config)) {
+        // Images must be displayed at the origin and cover the entire screen.
+        // TODO(https://fxbug.dev/446042966): improve equivalences so that we don't need a
+        // heuristic.
+        auto& display_destination = image_layer->display_destination;
+        if (display_destination.x() != 0 || display_destination.y() != 0 ||
+            display_destination.width() != display_extent.width() ||
+            display_destination.height() != display_extent.height()) {
+          TRACE_INSTANT("gfx", "scenic_d2d_failed: heuristic: not full-screen", TRACE_SCOPE_THREAD,
+                        "x", TA_INT32(display_destination.x()), "y",
+                        TA_INT32(display_destination.y()), "width",
+                        TA_INT32(display_destination.width()), "height",
+                        TA_INT32(display_destination.height()));
+          return true;
+        }
       }
     }
   }
@@ -909,6 +948,18 @@ std::ostream& operator<<(std::ostream& str, const DisplayEquivalence& e) {
   for (size_t i = 0; i < e.layers.size(); ++i) {
     str << "\n\t\t" << i << ": " << e.layers[i];
   }
+  return str;
+}
+
+std::ostream& operator<<(std::ostream& str, const ConfigEquivalence& e) {
+  str << "ConfigEquivalence[";
+  for (size_t i = 0; i < e.displays.size(); ++i) {
+    if (i > 0) {
+      str << ", ";
+    }
+    str << "display=" << e.displays[i].first.value() << " " << e.displays[i].second;
+  }
+  str << "]";
   return str;
 }
 
