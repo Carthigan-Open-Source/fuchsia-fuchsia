@@ -151,16 +151,12 @@ zx::result<ParentElement> ParentElement::FromFidl(
       if (!fidl_sag.has_value()) {
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      SagElement sag;
       switch (fidl_sag.value()) {
         case fuchsia_hardware_power::SagElement::kExecutionState:
-          sag = SagElement::kExecutionState;
-          break;
-        case fuchsia_hardware_power::SagElement::kApplicationActivity:
-          sag = SagElement::kApplicationActivity;
-          break;
+          return zx::ok(ParentElement::WithSag(SagElement::kExecutionState));
+        default:
+          return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      return zx::ok(ParentElement::WithSag(sag));
     }
     case fuchsia_hardware_power::ParentElement::Tag::kInstanceName: {
       const auto& fidl_instance_name = src.instance_name();
@@ -182,16 +178,12 @@ zx::result<ParentElement> ParentElement::FromFidl(
     const fuchsia_hardware_power::wire::ParentElement& src) {
   switch (src.Which()) {
     case fuchsia_hardware_power::wire::ParentElement::Tag::kSag: {
-      SagElement sag;
       switch (src.sag()) {
         case fuchsia_hardware_power::wire::SagElement::kExecutionState:
-          sag = SagElement::kExecutionState;
-          break;
-        case fuchsia_hardware_power::wire::SagElement::kApplicationActivity:
-          sag = SagElement::kApplicationActivity;
-          break;
+          return zx::ok(ParentElement::WithSag(SagElement::kExecutionState));
+        default:
+          return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      return zx::ok(ParentElement::WithSag(sag));
     }
     case fuchsia_hardware_power::wire::ParentElement::Tag::kInstanceName: {
       return zx::ok(ParentElement::WithInstanceName(std::string{src.instance_name().get()}));
