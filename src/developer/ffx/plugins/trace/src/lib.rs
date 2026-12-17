@@ -19,7 +19,7 @@ use fho::{Deferred, FfxMain, FfxTool, bug, deferred};
 use futures::future::{Future, FutureExt as _};
 use prettytable::format::FormatBuilder;
 use prettytable::{Table, row};
-use safe_string::TermSafe;
+use safe_string::{EscapedMultiline, TermSafe};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Stdin, stdin};
@@ -1016,31 +1016,11 @@ where
         Err(e) => {
             let raw_warning = format!("Warning: Failed to upload trace to GCS: {e:#}");
             if !writer.is_machine() {
-                writer.line(escape_error_lines(&raw_warning))?;
+                writer.line(EscapedMultiline::new(&raw_warning))?;
             }
             Ok((None, Some(raw_warning)))
         }
     }
-}
-
-/// Escapes terminal control characters other than `'\n'` so intentional multi-line guidance (such
-/// as `gcloud auth` remediation steps) keeps its line breaks while ANSI/CR/C0/DEL/C1 sequences are
-/// neutralized.
-///
-/// Note: `'\n'` is passed through unescaped to preserve static multi-line instructions in `upload`.
-fn escape_error_lines(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.chars().any(|c| safe_string::is_control_character(c) && c != '\n') {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 5);
-    for c in s.chars() {
-        if c != '\n' && safe_string::is_control_character(c) {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", c.escape_default()));
-        } else {
-            out.push(c);
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 async fn trace_upload_impl<F, Fut>(
@@ -1079,7 +1059,10 @@ where
             Ok(())
         }
         Err(e) => {
-            ffx_bail!("Failed to upload trace to GCS: {}", escape_error_lines(&format!("{e:#}")));
+            ffx_bail!(
+                "Failed to upload trace to GCS: {}",
+                EscapedMultiline::new(&format!("{e:#}"))
+            );
         }
     }
 }
@@ -3668,15 +3651,14 @@ Triggers:
     #[fuchsia::test]
     async fn test_upload_and_print_escapes_human_and_keeps_raw_warning() {
         let env = ffx_config::test_init().expect("test env");
-        let raw_err = "http err\x1b[31m\r\u{009b}H\nRun `gcloud auth login`\nline3\x07";
-        assert!(matches!(escape_error_lines("clean\nmulti-line"), std::borrow::Cow::Borrowed(_)));
+        let raw_err = "http err\x1b[31m\r\u{009b}H\u{202e}\nRun `gcloud auth login`\nline3\x07";
 
         let human_buf = TestBuffers::default();
         let mut human_writer = Writer::new_test(None, &human_buf);
         let (url, warning) = upload_and_print(
             &env.context,
             Path::new("/tmp/trace.fxt"),
-            Some("bkt\x1b[31m"),
+            Some("bkt\x1b[31m\u{202e}"),
             &mut human_writer,
             |_, _, _| async move { Err(anyhow!("{raw_err}")) },
         )
@@ -3686,18 +3668,17 @@ Triggers:
         assert_eq!(warning, Some(format!("Warning: Failed to upload trace to GCS: {raw_err}")));
         let stdout = human_buf.into_stdout_str();
         assert!(
-            !stdout.chars().any(|c| c.is_control() && c != '\n'),
-            "unexpected control character in human stdout: {stdout:?}"
+            !stdout.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in human stdout: {stdout:?}"
         );
-        assert!(stdout.contains("Uploading trace to gs://bkt\\u{1b}[31m...\n"));
-        assert!(
-            stdout
-                .contains("http err\\u{1b}[31m\\r\\u{9b}H\nRun `gcloud auth login`\nline3\\u{7}\n")
-        );
+        assert!(stdout.contains("Uploading trace to gs://bkt\\u{1b}[31m\\u{202e}...\n"));
+        assert!(stdout.contains(
+            "http err\\u{1b}[31m\\r\\u{9b}H\\u{202e}\nRun `gcloud auth login`\nline3\\u{7}\n"
+        ));
 
         let ok_buf = TestBuffers::default();
         let mut ok_writer = Writer::new_test(None, &ok_buf);
-        let raw_url = "https://example.com/\x1b[31mtrace";
+        let raw_url = "https://example.com/\x1b[31m\u{202e}trace";
         let (ok_url, ok_warning) = upload_and_print(
             &env.context,
             Path::new("/tmp/trace.fxt"),
@@ -3710,8 +3691,8 @@ Triggers:
         assert_eq!(ok_url.as_deref(), Some(raw_url));
         assert!(ok_warning.is_none());
         let ok_stdout = ok_buf.into_stdout_str();
-        assert!(!ok_stdout.chars().any(|c| c.is_control() && c != '\n'));
-        assert!(ok_stdout.contains("  https://example.com/\\u{1b}[31mtrace\n"));
+        assert!(!ok_stdout.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
+        assert!(ok_stdout.contains("  https://example.com/\\u{1b}[31m\\u{202e}trace\n"));
 
         let json_buf = TestBuffers::default();
         let mut json_writer = Writer::new_test(Some(Format::Json), &json_buf);
@@ -3744,13 +3725,15 @@ Triggers:
             trace_path.to_str().unwrap(),
             Some("bkt\x1b[31m"),
             writer,
-            |_, _, _| async move { Err(anyhow!("bad\x1b[2J\x07\nretry\r\u{009b}H")) },
+            |_, _, _| async move { Err(anyhow!("bad\x1b[2J\x07\u{202e}\nretry\r\u{009b}H")) },
         )
         .await
         .unwrap_err();
+        let err_str = err.to_string();
+        assert!(!err_str.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
         assert_eq!(
-            err.to_string(),
-            "Failed to upload trace to GCS: bad\\u{1b}[2J\\u{7}\nretry\\r\\u{9b}H"
+            err_str,
+            "Failed to upload trace to GCS: bad\\u{1b}[2J\\u{7}\\u{202e}\nretry\\r\\u{9b}H"
         );
         assert!(buf.into_stdout_str().contains("gs://bkt\\u{1b}[31m..."));
     }
