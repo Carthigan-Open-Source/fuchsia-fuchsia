@@ -49,12 +49,39 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# 1. Fetch the CIPD package(s) backing all requested paths into a per-invocation
-#    staging root (`-output-dir`) so the source tree (`//prebuilt/`) stays untouched.
-(
-  cd -- "$checkout_root"
-  "$jiri_bin_abs" fetch-package -output-dir "$stage_dir" "$@"
-)
+has_in_source_prebuilt() {
+  local path="$1"
+  if [[ ! -e "$path" ]]; then
+    return 1
+  fi
+  if [[ -d "$path" ]]; then
+    # Treat empty or `.jiri_cache_hash`-only leftover directories (e.g. from
+    # uninstalled or optional packages) as missing so we fall back to `jiri`.
+    local first_entry
+    first_entry="$(find -H "$path" -mindepth 1 -maxdepth 1 ! -name '.jiri_cache_hash' -print -quit 2>/dev/null || true)"
+    if [[ -n "$first_entry" ]]; then
+      return 0
+    fi
+    return 1
+  fi
+  return 0
+}
+
+# 1. Stage paths already present under `${checkout_root}/prebuilt/` directly
+#    without invoking `jiri`; fetch only missing paths into `${stage_dir}`.
+paths_to_fetch=()
+for rel_path in "$@"; do
+  if ! has_in_source_prebuilt "${checkout_root}/${rel_path}"; then
+    paths_to_fetch+=("$rel_path")
+  fi
+done
+
+if [[ ${#paths_to_fetch[@]} -gt 0 ]]; then
+  (
+    cd -- "$checkout_root"
+    "$jiri_bin_abs" fetch-package -output-dir "$stage_dir" "${paths_to_fetch[@]}"
+  )
+fi
 
 # 2. Materialize each path under `gen_root` as a copy with a fresh mtime.
 #
@@ -69,17 +96,20 @@ trap 'exit 143' TERM
 #   without mutating any shared directory mid-build (see
 #   //docs/development/build/ninja_no_op.md).
 for rel_path in "$@"; do
-  staged_path="${stage_dir}/${rel_path}"
-  output_path="${gen_root}/${rel_path}"
-
-  if [[ ! -e "$staged_path" ]]; then
-    echo "Error: '$staged_path' does not exist after running '$jiri_bin fetch-package -output-dir $stage_dir $rel_path'" >&2
-    exit 1
+  if has_in_source_prebuilt "${checkout_root}/${rel_path}"; then
+    src_path="${checkout_root}/${rel_path}"
+  else
+    src_path="${stage_dir}/${rel_path}"
+    if [[ ! -e "$src_path" ]]; then
+      echo "Error: '$src_path' does not exist after running '$jiri_bin fetch-package -output-dir $stage_dir $rel_path'" >&2
+      exit 1
+    fi
   fi
+  output_path="${gen_root}/${rel_path}"
 
   mkdir -p "$(dirname -- "$output_path")"
   copy_path="${stage_dir}/.materialized"
-  cp -RfL "$staged_path" "$copy_path"
+  cp -RfL "$src_path" "$copy_path"
   if [[ -d "$copy_path" ]]; then
     make_dirs_writable "$copy_path"
     find "$copy_path" -name '.jiri_cache_hash' -delete
