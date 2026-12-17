@@ -39,6 +39,14 @@ exports_files(
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],
+    required_package_components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//sdk/lib/driver_test_realm/simple:simple_component",
+        # The default root driver, whose `/dev/sys/test` `simple_component`
+        # waits for. This is the target behind the
+        # `//src/devices/misc/drivers/test-parent` alias, because the check
+        # compares the resolved labels of package components.
+        "//src/devices/misc/drivers/test-parent:test_parent_sys",
+    ],
     visibility = [
         "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
         "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:__pkg__",

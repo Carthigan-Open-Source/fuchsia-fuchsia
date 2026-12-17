@@ -21,6 +21,7 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load(":driver_test_realm_deps.bzl", "DRIVER_TEST_REALM_COMPONENTS")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -347,6 +348,7 @@ exports_files(
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],
+    required_package_components = DRIVER_TEST_REALM_COMPONENTS,
     visibility = [
         "//examples/drivers/driver_test_realm/non_hermetic/cpp:__pkg__",
         "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
