@@ -4,7 +4,7 @@
 
 use errors::{FfxError, IntoExitCode};
 use ffx_config::{ConfigLevel, ConfigSource};
-use fidl_fuchsia_developer_ffx_common::{OpenTargetError, TargetConnectionError};
+use fidl_fuchsia_developer_ffx_common::OpenTargetError;
 use safe_string::TermSafe;
 use traceable_error::TraceableError;
 
@@ -163,8 +163,6 @@ fn format_open_target_error(
 pub const UNSPECIFIED_TARGET_NAME: &str = "[unspecified]";
 /// The default target name if we fail to query the target's name.
 pub const UNKNOWN_TARGET_NAME: &str = "<unknown>";
-pub const BUG_REPORT_URL: &str =
-    "https://issues.fuchsia.dev/issues/new?component=1378294&template=1838957";
 
 /// FfxTargetError is an error type that maps FIDL errors onto to an error type
 /// that can derive |thiserror::Error| for better error messages. These errors should
@@ -186,93 +184,6 @@ pub enum FfxTargetError {
         targets: Vec<String>,
         target_source: Option<TargetSource>,
     },
-
-    #[cfg(not(target_os = "fuchsia"))]
-    #[error("{}", format_target_connection_error(.err, .target, .logs))]
-    TargetConnectionError {
-        err: TargetConnectionError,
-        target: Option<String>,
-        logs: Option<String>,
-    },
-}
-
-fn format_target_connection_error(
-    err: &TargetConnectionError,
-    target: &Option<String>,
-    logs: &Option<String>,
-) -> String {
-    if matches!(err, TargetConnectionError::TargetIncompatible) {
-        return match logs.as_deref() {
-            Some(logs) => format!("{}.", TermSafe::from_str_escaped(logs)),
-            None => format!(
-                "ffx revision {:#X} is not compatible with the target. Unable to determine target ABI revision.",
-                version_history_data::HISTORY
-                    .get_misleading_version_for_ffx()
-                    .abi_revision
-                    .as_u64(),
-            ),
-        };
-    }
-
-    let target_str = target_string(target);
-    match err {
-        TargetConnectionError::PermissionDenied
-        | TargetConnectionError::ConnectionRefused
-        | TargetConnectionError::ConnectionClosedByRemoteHost
-        | TargetConnectionError::UnknownNameOrService
-        | TargetConnectionError::Timeout
-        | TargetConnectionError::KeyVerificationFailure
-        | TargetConnectionError::NoRouteToHost
-        | TargetConnectionError::NetworkUnreachable
-        | TargetConnectionError::InvalidArgument => {
-            let reason = match err {
-                TargetConnectionError::PermissionDenied => "Permission denied",
-                TargetConnectionError::ConnectionRefused => "Connection refused",
-                TargetConnectionError::ConnectionClosedByRemoteHost => {
-                    "Connection closed by remote host"
-                }
-                TargetConnectionError::UnknownNameOrService => "Unknown name or service",
-                TargetConnectionError::Timeout => "Timed out awaiting connection",
-                TargetConnectionError::KeyVerificationFailure => "Key verification failed",
-                TargetConnectionError::NoRouteToHost => "No route to host",
-                TargetConnectionError::NetworkUnreachable => "Network unreachable",
-                TargetConnectionError::InvalidArgument => {
-                    "Invalid argument. Please check the address of the target you are attempting to add"
-                }
-                _ => unreachable!(),
-            };
-            format!("Could not establish SSH connection to the target {target_str}: {reason}.")
-        }
-        TargetConnectionError::UnknownError => {
-            let escaped_logs = logs.as_deref().map(TermSafe::from_str_escaped);
-            let detail = escaped_logs.as_deref().unwrap_or(
-                "As-yet unknown error. Please refer to the logs at `ffx config get log.dir` and look for 'Unknown host-pipe error received'",
-            );
-            format!(
-                "Could not establish SSH connection to the target {target_str}. {detail}. Report the error to the FFX team at {BUG_REPORT_URL}"
-            )
-        }
-        TargetConnectionError::FidlCommunicationError
-        | TargetConnectionError::RcsConnectionError
-        | TargetConnectionError::FailedToKnockService => {
-            let detail = match err {
-                TargetConnectionError::FidlCommunicationError => {
-                    "FIDL communication to the Remote Control Service failed"
-                }
-                TargetConnectionError::RcsConnectionError => {
-                    "the Remote Control Service failed initiating a test connection"
-                }
-                TargetConnectionError::FailedToKnockService => {
-                    "the Remote Control Service test connection was dropped prematurely"
-                }
-                _ => unreachable!(),
-            };
-            format!(
-                "Connection was established to {target_str}, but {detail}. It may help to try running the command again. If this problem persists, please open a bug at {BUG_REPORT_URL}"
-            )
-        }
-        TargetConnectionError::TargetIncompatible => unreachable!(),
-    }
 }
 
 /// Formats an optional target specifier for human-readable error messages.
@@ -292,9 +203,6 @@ impl IntoExitCode for FfxTargetError {
             FfxTargetError::OpenTargetError { err, .. } => {
                 i32::try_from(err.into_primitive()).unwrap_or(1)
             }
-            FfxTargetError::TargetConnectionError { err, .. } => {
-                i32::try_from(err.into_primitive()).unwrap_or(1)
-            }
         }
     }
 }
@@ -306,13 +214,6 @@ impl Into<FfxError> for FfxTargetError {
                 target: target.clone(),
                 exit_code: self.exit_code(),
             },
-            FfxTargetError::TargetConnectionError { ref logs, ref target, .. } => {
-                FfxError::TargetConnectionError {
-                    err: Box::new(self.clone()),
-                    target: target.clone(),
-                    logs: logs.clone(),
-                }
-            }
         }
     }
 }
@@ -325,7 +226,6 @@ impl TraceableError for FfxTargetError {
     fn layer_code(&self) -> String {
         let variant_str = match self {
             Self::OpenTargetError { err, .. } => format!("OpenTargetError({:?})", err),
-            Self::TargetConnectionError { err, .. } => format!("TargetConnectionError({:?})", err),
         };
         format!("target_errors::FfxTargetError::{}", variant_str)
     }
@@ -464,127 +364,17 @@ mod tests {
 
     #[fuchsia::test]
     fn test_traceable_error() {
-        let err = FfxTargetError::TargetConnectionError {
-            err: TargetConnectionError::Timeout,
-            target: Some("test".to_string()),
-            logs: None,
-        };
-        assert_eq!(err.chain_codes().len(), 1);
-        assert_eq!(
-            err.layer_code(),
-            "target_errors::FfxTargetError::TargetConnectionError(Timeout)"
-        );
-
         let open_err = FfxTargetError::OpenTargetError {
             err: OpenTargetError::TargetNotFound,
             target: None,
             targets: vec![],
             target_source: None,
         };
+        assert_eq!(open_err.chain_codes().len(), 1);
         assert_eq!(
             open_err.layer_code(),
             "target_errors::FfxTargetError::OpenTargetError(TargetNotFound)"
         );
-    }
-
-    #[fuchsia::test]
-    fn test_target_connection_error_escapes_control_characters() {
-        let ssh_variants = [
-            (TargetConnectionError::PermissionDenied, "Permission denied."),
-            (TargetConnectionError::ConnectionRefused, "Connection refused."),
-            (
-                TargetConnectionError::ConnectionClosedByRemoteHost,
-                "Connection closed by remote host.",
-            ),
-            (TargetConnectionError::UnknownNameOrService, "Unknown name or service."),
-            (TargetConnectionError::Timeout, "Timed out awaiting connection."),
-            (TargetConnectionError::KeyVerificationFailure, "Key verification failed."),
-            (TargetConnectionError::NoRouteToHost, "No route to host."),
-            (TargetConnectionError::NetworkUnreachable, "Network unreachable."),
-            (
-                TargetConnectionError::InvalidArgument,
-                "Invalid argument. Please check the address of the target you are attempting to add.",
-            ),
-        ];
-        for (variant, expected_suffix) in ssh_variants {
-            let rendered = FfxTargetError::TargetConnectionError {
-                err: variant,
-                target: Some("tgt\x1b[31m".to_string()),
-                logs: None,
-            }
-            .to_string();
-            assert_eq!(
-                rendered,
-                format!(
-                    "Could not establish SSH connection to the target \"tgt\\u{{1b}}[31m\": {expected_suffix}"
-                )
-            );
-        }
-
-        let rcs_variants = [
-            (
-                TargetConnectionError::FidlCommunicationError,
-                "FIDL communication to the Remote Control Service failed",
-            ),
-            (
-                TargetConnectionError::RcsConnectionError,
-                "the Remote Control Service failed initiating a test connection",
-            ),
-            (
-                TargetConnectionError::FailedToKnockService,
-                "the Remote Control Service test connection was dropped prematurely",
-            ),
-        ];
-        for (variant, expected_detail) in rcs_variants {
-            let rendered = FfxTargetError::TargetConnectionError {
-                err: variant,
-                target: Some("tgt\nfake".to_string()),
-                logs: None,
-            }
-            .to_string();
-            assert!(
-                rendered.starts_with(&format!(
-                    "Connection was established to \"tgt\\nfake\", but {expected_detail}."
-                )),
-                "unexpected rendering: {rendered:?}"
-            );
-            assert!(!rendered.chars().any(char::is_control));
-        }
-
-        let conn_err = FfxTargetError::TargetConnectionError {
-            err: TargetConnectionError::UnknownError,
-            target: Some("tgt\x1b[31m".to_string()),
-            logs: Some("ssh err\x1b[2J\nforged\u{009b}H".to_string()),
-        };
-        let rendered = conn_err.to_string();
-        assert!(!rendered.chars().any(char::is_control));
-        assert!(rendered.contains("\"tgt\\u{1b}[31m\""));
-        assert!(rendered.contains("ssh err\\u{1b}[2J\\nforged\\u{9b}H"));
-
-        let unknown_no_logs = FfxTargetError::TargetConnectionError {
-            err: TargetConnectionError::UnknownError,
-            target: Some("tgt".to_string()),
-            logs: None,
-        }
-        .to_string();
-        assert!(unknown_no_logs.contains("As-yet unknown error."));
-
-        let incompat_some = FfxTargetError::TargetConnectionError {
-            err: TargetConnectionError::TargetIncompatible,
-            target: None,
-            logs: Some("abi\x1b[31m\nmismatch".to_string()),
-        }
-        .to_string();
-        assert_eq!(incompat_some, "abi\\u{1b}[31m\\nmismatch.");
-
-        let incompat_none = FfxTargetError::TargetConnectionError {
-            err: TargetConnectionError::TargetIncompatible,
-            target: Some("ignored\x1b[31m".to_string()),
-            logs: None,
-        }
-        .to_string();
-        assert!(incompat_none.contains("is not compatible with the target."));
-        assert!(!incompat_none.chars().any(char::is_control));
     }
 
     #[fuchsia::test]
@@ -646,21 +436,20 @@ mod tests {
     #[fuchsia::test]
     fn test_into_ffx_error_preserves_raw_fields_and_escapes_display() {
         let raw_target = "tgt\x1b[31m".to_string();
-        let raw_logs = "log\x1b[2J\nforged".to_string();
-        let ffx_err: FfxError = FfxTargetError::TargetConnectionError {
-            err: TargetConnectionError::UnknownError,
+        let ffx_err: FfxError = FfxTargetError::OpenTargetError {
+            err: OpenTargetError::TargetNotFound,
             target: Some(raw_target.clone()),
-            logs: Some(raw_logs.clone()),
+            targets: vec![],
+            target_source: None,
         }
         .into();
         let displayed = ffx_err.to_string();
         assert!(!displayed.chars().any(char::is_control));
         assert!(displayed.contains("\"tgt\\u{1b}[31m\""));
-        assert!(displayed.contains("log\\u{1b}[2J\\nforged"));
         match ffx_err {
-            FfxError::TargetConnectionError { target, logs, .. } => {
+            FfxError::OpenTargetError { target, exit_code, .. } => {
                 assert_eq!(target.as_deref(), Some(raw_target.as_str()));
-                assert_eq!(logs.as_deref(), Some(raw_logs.as_str()));
+                assert_eq!(exit_code, 2);
             }
             other => panic!("unexpected FfxError variant: {other:?}"),
         }

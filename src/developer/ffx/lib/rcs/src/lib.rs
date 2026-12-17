@@ -2,21 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::Result;
 use fdomain_client::fidl::{DiscoverableProtocolMarker, Proxy};
-use fdomain_fuchsia_developer_remotecontrol::{
-    ConnectCapabilityError, RemoteControlMarker, RemoteControlProxy,
-};
+use fdomain_fuchsia_developer_remotecontrol::{ConnectCapabilityError, RemoteControlProxy};
 use fdomain_fuchsia_kernel as proto_fuchsia_kernel;
 pub use fdomain_fuchsia_sys2::OpenDirType;
 use fdomain_fuchsia_sys2::{
     ConfigOverrideMarker, ConfigOverrideProxy, LifecycleControllerMarker, LifecycleControllerProxy,
     RealmQueryMarker, RealmQueryProxy, RouteValidatorMarker, RouteValidatorProxy,
 };
-use fidl_fuchsia_developer_ffx_common as ffx;
-use futures::StreamExt;
 use std::time::{Duration, Instant};
-use timeout::timeout;
 
 pub mod toolbox;
 
@@ -48,93 +42,6 @@ pub enum RcsError {
         "Timed out connecting to capability: '{capability}' with moniker: '{moniker}'.\nThis is likely due to a sudden shutdown or disconnect of the target.\nIf you have encountered what you think is a bug, Please report it at https://fxbug.dev/new/ffx+User+Bug\n\nTo diagnose the issue, use `ffx doctor`."
     )]
     TimedOutConnecting { moniker: String, capability: String },
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum KnockRcsError {
-    #[error("FIDL error {0:?}")]
-    FidlError(#[from] fidl::Error),
-    #[error("FDomain error {0:?}")]
-    FDomainError(#[from] fdomain_client::Error),
-    #[error("Connecting to RCS {0:?}")]
-    RcsConnectCapabilityError(ConnectCapabilityError),
-    #[error("Could not knock service from RCS")]
-    FailedToKnock,
-}
-
-/// Attempts to "knock" RCS.
-///
-/// This can be used to verify whether it is up and running, or as a control flow to ensure that
-/// RCS is up and running before continuing time-sensitive operations.
-// TODO(b/339266778): Use non-FIDL error type.
-pub async fn knock_rcs(rcs_proxy: &RemoteControlProxy) -> Result<(), ffx::TargetConnectionError> {
-    knock_rcs_impl(rcs_proxy).await.map_err(|e| match e {
-        KnockRcsError::FidlError(e) => {
-            log::warn!("FIDL error: {:?}", e);
-            ffx::TargetConnectionError::FidlCommunicationError
-        }
-        KnockRcsError::FDomainError(e) => {
-            log::warn!("FDomain error: {:?}", e);
-            ffx::TargetConnectionError::FidlCommunicationError
-        }
-        KnockRcsError::RcsConnectCapabilityError(c) => {
-            log::warn!("RCS failed connecting to itself for knocking: {:?}", c);
-            ffx::TargetConnectionError::RcsConnectionError
-        }
-        KnockRcsError::FailedToKnock => ffx::TargetConnectionError::FailedToKnockService,
-    })
-}
-
-type KnockClientType = fidl::client::Client<fdomain_client::fidl::FDomainResourceDialect>;
-
-async fn connect_to_rcs(
-    rcs_proxy: &RemoteControlProxy,
-    moniker: &str,
-    capability_set: OpenDirType,
-    capability_name: &str,
-) -> Result<KnockClientType, KnockRcsError> {
-    let rcs_client = rcs_proxy.domain();
-    // Try to connect via fuchsia.developer.remotecontrol/RemoteControl.ConnectCapability.
-    let (client, server) = rcs_client.create_channel();
-
-    rcs_proxy
-        .connect_capability(moniker, capability_set, capability_name, server)
-        .await?
-        .map_err(|e| KnockRcsError::RcsConnectCapabilityError(e))?;
-    Ok(KnockClientType::new(client, "knock_client"))
-}
-
-async fn knock_rcs_impl(rcs_proxy: &RemoteControlProxy) -> Result<(), KnockRcsError> {
-    let knock_client = match connect_to_rcs(
-        rcs_proxy,
-        toolbox::MONIKER,
-        OpenDirType::NamespaceDir,
-        &format!("svc/{}", RemoteControlMarker::PROTOCOL_NAME),
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(KnockRcsError::RcsConnectCapabilityError(_)) => {
-            // Fallback to the legacy moniker if toolbox doesn't contain the capability.
-            connect_to_rcs(
-                rcs_proxy,
-                REMOTE_CONTROL_MONIKER,
-                OpenDirType::ExposedDir,
-                RemoteControlMarker::PROTOCOL_NAME,
-            )
-            .await?
-        }
-        Err(e) => return Err(e),
-    };
-
-    let mut event_receiver = knock_client.take_event_receiver();
-    let res = timeout(RCS_KNOCK_TIMEOUT, event_receiver.next()).await;
-    match res {
-        // no events are expected -- the only reason we'll get an event is if
-        // channel closes. So the only valid response here is a timeout.
-        Err(_) => Ok(()),
-        Ok(r) => r.ok_or(KnockRcsError::FailedToKnock).map(drop),
-    }
 }
 
 pub trait ProtocolMarker: fdomain_client::fidl::ProtocolMarker {}

@@ -54,7 +54,6 @@ if (is_host) {
       "//src/developer/ffx/lib/errors:lib",
       "//src/developer/ffx/lib/safe_string:lib",
       "//src/developer/ffx/lib/traceable_error:lib",
-      "//src/lib/versioning/version-history/rust/data",
       "//third_party/rust_crates:thiserror",
     ]
   }
