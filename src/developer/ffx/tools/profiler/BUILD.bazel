@@ -1,0 +1,74 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//src/developer/ffx/build:ffx_tool.bzl", "ffx_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/args.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "ffx_tool_profiler",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/fidl/fuchsia.cpu.profiler:fuchsia.cpu.profiler_rust_fdomain",
+        "//sdk/fidl/fuchsia.test.manager:fuchsia.test.manager_rust_fdomain",
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/errors:lib",
+        "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/profiler",
+        "//src/developer/ffx/lib/target/holders:lib",
+        "//src/developer/ffx/lib/writer:lib",
+        "//src/lib/fdomain/client",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:async-fs",
+        "//third_party/rust_crates/vendor:blocking",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:schemars",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:termion",
+    ],
+)
+
+# LINT.IfChange
+ffx_tool(
+    name = "ffx_profiler",
+    srcs = ["src/main.rs"],
+    binary_name = "ffx-profiler",
+    description = "Interact with the profiling subsystem.",
+    edition = "2024",
+    runtime_test_data = ["//tools/symbolizer:symbolizer_test_data"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/performance/cpu_profiler/tests/end_to_end:__pkg__"],
+    deps = [
+        ":lib",
+        "//src/developer/ffx/lib/fho:lib",
+        "//src/lib/fuchsia-async",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)
+
+host_rustc_test(
+    name = "ffx_tool_profiler_lib_test",
+    crate = ":lib",
+    deps = [
+        "//src/developer/ffx/lib/profiler:perfetto_trace_rust_proto",
+        "//src/lib/fdomain/local",
+        "//src/lib/fuchsia",
+        "//src/performance/lib/fxt/rust",
+        "//third_party/rust_crates/vendor:prost",
+    ],
+)
