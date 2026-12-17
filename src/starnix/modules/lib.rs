@@ -26,6 +26,7 @@ use starnix_core::fs::tmpfs::tmp_fs;
 use starnix_core::task::{Kernel, ThreadLockupDetector};
 use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pipe::register_pipe_fs;
+use starnix_core::vfs::socket::{SocketDomain, SocketDomainRegistry};
 use starnix_cpu_class::register_cpu_devices;
 use starnix_logging::log_error;
 pub use starnix_module_registry::{FnModule, ModuleRegistry, Modules, StarnixModule};
@@ -72,6 +73,7 @@ pub use starnix_modules_remote_block_device::{
 pub use starnix_modules_remote_bundle::RemoteBundle;
 use starnix_modules_rtc::rtc_device_init;
 use starnix_modules_selinuxfs::selinux_fs;
+use starnix_modules_socket_qipcrtr::new_qipcrtr_socket;
 use starnix_modules_system_mode::init_system_mode;
 use starnix_modules_touch_power_policy::TouchPowerPolicyDevice;
 use starnix_modules_tracefs::TraceFs;
@@ -434,6 +436,11 @@ pub fn register_common_file_systems(kernel: &Kernel) {
     registry.register(b"sysfs".into(), FileSystemTypeFlags::empty(), sys_fs);
     registry.register(b"tmpfs".into(), FileSystemTypeFlags::empty(), tmp_fs);
     registry.register_singleton(b"tracefs".into(), FileSystemTypeFlags::empty(), TraceFs::new_fs);
+}
+
+pub fn register_common_socket_domains(kernel: &Kernel) {
+    let registry = kernel.expando.get::<SocketDomainRegistry>();
+    registry.register(SocketDomain::Qipcrtr, new_qipcrtr_socket);
 }
 
 pub fn register_common_syscalls(kernel: &Kernel) {

@@ -2,17 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::task::{
-    CurrentTask, EventHandler, SignalHandler, SignalHandlerInner, WaitCanceler, Waiter,
-};
-use crate::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
-use crate::vfs::socket::{
-    SockOptValue, Socket, SocketAddress, SocketHandle, SocketMessageFlags, SocketOps, SocketPeer,
-    SocketShutdownFlags, SocketType,
-};
 use anyhow::Context;
 use fidl::endpoints::{SynchronousProxy, create_sync_proxy};
 use fidl_fuchsia_hardware_qualcomm_router as fqrtr;
+use starnix_core::task::{
+    CurrentTask, EventHandler, SignalHandler, SignalHandlerInner, WaitCanceler, Waiter,
+};
+use starnix_core::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
+use starnix_core::vfs::socket::{
+    SockOptValue, Socket, SocketAddress, SocketHandle, SocketMessageFlags, SocketOps, SocketPeer,
+    SocketProtocol, SocketShutdownFlags, SocketType,
+};
 use starnix_logging::{log_warn, track_stub};
 use starnix_sync::{LockDepGuard, LockDepMutex, MappedLockDepGuard, QipcrtrSocketInnerLock};
 use starnix_uapi::errors::{Errno, from_status_like_fdio};
@@ -43,16 +43,25 @@ fn connect_to_connector() -> Result<fqrtr::QrtrConnectorSynchronousProxy, anyhow
 }
 
 // From socket(7).
-pub const SEND_BUF_MIN_SIZE: usize = 2048;
-pub const SEND_BUF_MAX_SIZE: usize = 1 << 31;
-pub const SEND_BUF_DEFAULT_SIZE: usize = 2048;
+const SEND_BUF_MIN_SIZE: usize = 2048;
+const SEND_BUF_MAX_SIZE: usize = 1 << 31;
+const SEND_BUF_DEFAULT_SIZE: usize = 2048;
 
 // From socket(7).
-pub const RECV_BUF_MIN_SIZE: usize = 256;
-pub const RECV_BUF_MAX_SIZE: usize = 1 << 31;
-pub const RECV_BUF_DEFAULT_SIZE: usize = 256;
+const RECV_BUF_MIN_SIZE: usize = 256;
+const RECV_BUF_MAX_SIZE: usize = 1 << 31;
+const RECV_BUF_DEFAULT_SIZE: usize = 256;
 
-pub struct QipcrtrSocket {
+/// Factory function for registering `SocketDomain::Qipcrtr` in `SocketDomainRegistry`.
+pub fn new_qipcrtr_socket(
+    _current_task: &CurrentTask,
+    socket_type: SocketType,
+    _protocol: SocketProtocol,
+) -> Result<Box<dyn SocketOps>, Errno> {
+    Ok(Box::new(QipcrtrSocket::new(socket_type)))
+}
+
+struct QipcrtrSocket {
     inner: LockDepMutex<Option<QipcrtrSocketInner>, QipcrtrSocketInnerLock>,
 }
 
@@ -83,7 +92,7 @@ struct QipcrtrSocketInner {
 }
 
 impl QipcrtrSocket {
-    pub fn new(_socket_type: SocketType) -> Self {
+    fn new(_socket_type: SocketType) -> Self {
         Self { inner: Default::default() }
     }
 
@@ -484,11 +493,13 @@ fn qrtr_signals_to_fd_events(signals: zx::Signals) -> FdEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use crate::vfs::socket::{SocketDomain, SocketProtocol, SocketType};
     use fidl::endpoints::create_sync_proxy;
     use futures::StreamExt;
+    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use starnix_core::vfs::socket::{
+        SocketDomain, SocketDomainRegistry, SocketProtocol, SocketType,
+    };
 
     /// Creates a `QipcrtrSocket` with a mock inner state.
     ///
@@ -515,21 +526,22 @@ mod tests {
     #[::fuchsia::test]
     async fn test_qipcrtr_socket_new() {
         spawn_kernel_and_run(async |current_task| {
-            let _kernel = current_task.kernel();
-            // This test just checks basic creation without panic, but for QIPCRTR it tries
-            // to connect to the global service, which might fail in test env if not mocked
-            // correctly or if we rely on real service. The existing test `test_qipcrtr_socket_new`
-            // calls `Socket::new` which calls `QipcrtrSocket::new`.
+            current_task
+                .kernel()
+                .expando
+                .get::<SocketDomainRegistry>()
+                .register(SocketDomain::Qipcrtr, new_qipcrtr_socket);
             // `QipcrtrSocket::new` creates a None inner, so it doesn't connect yet.
             // Connection happens on first use or explicit connect.
-            let _socket = Socket::new(
-                &current_task,
+            let socket = Socket::new(
+                current_task,
                 SocketDomain::Qipcrtr,
                 SocketType::Datagram,
                 SocketProtocol::default(),
                 /* kernel_private = */ false,
             )
             .expect("Failed to create socket.");
+            assert!(socket.downcast_socket::<QipcrtrSocket>().is_some());
         })
         .await;
     }

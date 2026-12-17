@@ -348,6 +348,23 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_unregistered_qipcrtr_returns_eafnosupport() {
+        spawn_kernel_and_run(async |current_task| {
+            let err = Socket::new(
+                current_task,
+                SocketDomain::Qipcrtr,
+                SocketType::Datagram,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .err()
+            .expect("unregistered qipcrtr domain must fail");
+            assert_eq!(err, errno!(EAFNOSUPPORT));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
     async fn test_factory_runs_without_holding_registry_lock() {
         spawn_kernel_and_run(async |current_task| {
             let registry = current_task.kernel().expando.get::<SocketDomainRegistry>();

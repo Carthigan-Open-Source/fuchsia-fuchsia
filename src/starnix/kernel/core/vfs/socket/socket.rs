@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::{
-    QipcrtrSocket, SocketAddress, SocketBpfState, SocketDomain, SocketDomainRegistry, SocketFile,
+    SocketAddress, SocketBpfState, SocketDomain, SocketDomainRegistry, SocketFile,
     SocketMessageFlags, SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket, VsockSocket,
     ZxioBackedSocket, new_netlink_socket,
 };
@@ -342,7 +342,7 @@ fn create_socket_ops(
             );
             Ok(Box::new(UnixSocket::new(SocketType::Datagram)))
         }
-        SocketDomain::Qipcrtr => Ok(Box::new(QipcrtrSocket::new(socket_type))),
+        SocketDomain::Qipcrtr => error!(EAFNOSUPPORT),
     }
 }
 
