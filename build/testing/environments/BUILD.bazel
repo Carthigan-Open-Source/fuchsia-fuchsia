@@ -290,6 +290,19 @@ fx_test_environment(
 )
 
 fx_test_environment(
+    name = "thread_sherlock_ap_env",
+    dimensions = {
+        "access_points": "1",
+        "device_type": device_types.sherlock,
+        "pool": "fuchsia.dev.tests.connectivity.thread",
+    },
+    visibility = [
+        "//src/tests/end_to_end/connectivity/thread:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_test_environment(
     name = "ampere_altra_env",
     dimensions = {
         "device_type": device_types.qemu,
