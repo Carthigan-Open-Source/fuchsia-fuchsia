@@ -20,5 +20,6 @@ py_library(
     visibility = [
         "//src/connectivity/wlan/tests/core:__pkg__",
         "//src/connectivity/wlan/tests/wlanix:__pkg__",
+        "//src/connectivity/wlan/tests/wlanix/wlanix_testing:__pkg__",
     ],
 )
