@@ -51,6 +51,7 @@ pub struct PartitionsConfig {
     pub ssh_key_upload_method: Option<UploadMethod>,
 }
 
+// LINT.IfChange(upload_method)
 /// The different mechanisms that can be used to upload data via fastboot OEM commands.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -77,6 +78,7 @@ pub enum UploadMethod {
         finalize_command: Option<String>,
     },
 }
+// LINT.ThenChange(//src/developer/ffx/lib/fastboot/plan/src/lib.rs:upload_method)
 
 impl UploadMethod {
     /// Calculates the available bytes for Base64 data in a message.

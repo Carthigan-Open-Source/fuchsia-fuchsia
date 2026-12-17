@@ -5,7 +5,7 @@
 use argh::{ArgsInfo, FromArgs};
 use ffx_config::EnvironmentContext;
 use ffx_core::ffx_command;
-use ffx_flash_manifest::OemFile;
+use ffx_fastboot_plan::OemFile;
 use std::default::Default;
 use std::path::PathBuf;
 
