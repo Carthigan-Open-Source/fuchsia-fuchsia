@@ -1207,7 +1207,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "virtcon",
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/virtcon:package",
+        "//src/bringup/bin/virtcon:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/virtcon:meta/virtual-console.shard.cml",
