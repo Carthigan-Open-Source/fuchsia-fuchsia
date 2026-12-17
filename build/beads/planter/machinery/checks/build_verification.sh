@@ -2623,6 +2623,43 @@ def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs
                 })
 
 
+# Check that commit Test: footers do not invoke GN (`fx build`/`fx test`) when `fx gen` fails on jiri skew.
+def check_gn_skew_failed_test_footers(step_items, footer_lines):
+    if not footer_lines:
+        return
+    is_gn_skewed = any(
+        isinstance(item, dict)
+        and item.get("category") == "preexisting_failure_gn_build"
+        and "pre-existing workspace jiri skew" in (item.get("message") or "")
+        for item in (step_items or [])
+    )
+    if not is_gn_skewed:
+        return
+    for m_line in footer_lines:
+        if not re.search(r"\bfx\s+(?:(?:--dir|-t)\s+\S+\s+)*(?:build|test)\b", m_line):
+            continue
+        findings.append({
+            "source": "build_verification",
+            "category": "test_footer_gn_gen_skew",
+            "severity": "ERROR",
+            "file": "COMMIT_MSG",
+            "line": 0,
+            "message": (
+                f"Commit `Test:` footer `{m_line}` invokes GN (`fx build`/`fx test`), "
+                "which fails because `fx gen` is blocked by pre-existing workspace jiri "
+                "subproject skew and causes Planter's `test_verifier` (`fx gn desc` / "
+                "`fx test --dry`) to fail."
+            ),
+            "remediation": (
+                f"Amend the commit message and `CoderReport.test_footers` to replace "
+                f"`{m_line}` with exit-0 verification command(s) that do not run `fx gen` "
+                "(such as `Test: fx bazel build --config=fuchsia_platform @//<dir>[:<target>]` "
+                "or `Test: fx bazel test --config=host @//<dir>:<test>`, plus `Test: fx lint`), "
+                "and report with `disputed_findings: []`."
+            ),
+        })
+
+
 # Emit a single workspace_write_error finding when the checkout/build mount rejects writes.
 def append_workspace_write_error(pdir, err):
     findings.append(build_workspace_write_error_finding(pdir, err))
@@ -2651,6 +2688,7 @@ if reused is not None:
                    "set PLANTER_BUILD_NO_REUSE=1 to rebuild.",
     })
     check_ext_repo_failed_test_footers(reused, locals().get("test_footer_lines", []), dirs)
+    check_gn_skew_failed_test_footers(reused, locals().get("test_footer_lines", []))
     print(json.dumps(findings, indent=2))
     sys.exit(0)
 
@@ -4943,6 +4981,7 @@ step_findings_start = len(findings)
 gn_build_scoped = False
 ran_gn_dependents = False
 ran_bazel_step = False
+gn_gen_skewed = False
 rbe_auth_failed = False
 _swap_stale_planter_args_gn()
 for name, cmd in steps:
@@ -4959,7 +4998,7 @@ for name, cmd in steps:
                     {"source": "build_verification", "category": "dependents_note", "severity": "INFO", "message": n} for n in notes
                 )
     if name == "gn_build_dependents":
-        if "gn_build" in failed or gn_build_scoped:
+        if "gn_build" in failed or gn_build_scoped or gn_gen_skewed:
             continue
         labels, notes = dependent_labels()
         findings.extend(
@@ -4978,7 +5017,7 @@ for name, cmd in steps:
                            + " ".join(exported_tests["device"] + exported_tests["host"]),
             })
             continue
-        if "gn_build" in failed:
+        if "gn_build" in failed or gn_gen_skewed:
             continue
         findings.extend(
             {"source": "build_verification", "category": "bazel_tests_note", "severity": "INFO", "message": n}
@@ -5165,8 +5204,25 @@ for name, cmd in steps:
             })
             continue
     if name in ("gn_build", "gn_build_dependents"):
-        note = unrelated_bazel_failure(output) or preexisting_unmodified_gn_failure(
-            name, code, output
+        skew_note = (
+            _pcl.unrelated_gn_jiri_subproject_skew(
+                output,
+                workdir=workdir,
+                changed_paths=changed_set,
+                target_dirs=dirs,
+                change_base=change_base,
+                git_root=git_root,
+                repo_prefix=repo_prefix,
+            )
+            if _pcl is not None and hasattr(_pcl, "unrelated_gn_jiri_subproject_skew")
+            else None
+        )
+        if skew_note and name == "gn_build":
+            gn_gen_skewed = True
+        note = (
+            unrelated_bazel_failure(output)
+            or skew_note
+            or preexisting_unmodified_gn_failure(name, code, output)
         )
         if note:
             text, file, line = summarize(output, LOCATION)
@@ -5240,7 +5296,10 @@ has_unverified_preexisting_gn_build = (
     and not ran_gn_dependents
 )
 if has_unverified_preexisting_gn_build:
-    old_tail = "the changed packages and their GN dependents are still verified by the remaining steps."
+    old_tails = (
+        "the changed packages and their GN dependents are still verified by the remaining steps.",
+        "the changed packages are still verified by `shac_check` and the Bazel build steps.",
+    )
     new_tail = (
         "no Bazel build steps or GN dependent targets ran locally "
         "(only `shac_check` verified the change); rely on presubmit "
@@ -5252,8 +5311,9 @@ if has_unverified_preexisting_gn_build:
             and f.get("category") == "preexisting_failure_gn_build"
         ):
             msg = f.get("message") or ""
-            if old_tail in msg:
-                f["message"] = msg.replace(old_tail, new_tail)
+            matched_tail = next((t for t in old_tails if t in msg), None)
+            if matched_tail is not None:
+                f["message"] = msg.replace(matched_tail, new_tail)
             elif "only `shac_check` verified the change" not in msg:
                 f["message"] = (
                     msg
@@ -5262,6 +5322,7 @@ if has_unverified_preexisting_gn_build:
                     "or sync the checkout to verify compilation."
                 )
 check_ext_repo_failed_test_footers(step_findings, locals().get("test_footer_lines", []), dirs)
+check_gn_skew_failed_test_footers(step_findings, locals().get("test_footer_lines", []))
 if (
     reuse_key
     and not has_unverified_preexisting_gn_build
