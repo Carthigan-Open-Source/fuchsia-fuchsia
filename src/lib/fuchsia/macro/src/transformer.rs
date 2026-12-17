@@ -562,28 +562,50 @@ impl Finish for Transformer {
             };
 
         let init_tracing = if self.tracing {
-            let create_provider = if self.tracing_wait_for_init {
+            let is_multithreaded = matches!(self.executor, Executor::Multithreaded { .. });
+            let create_dispatcher = if is_multithreaded {
                 quote! {
+                    ::fuchsia::ScopeDispatcher::builder()
+                        .serialize_callbacks(true)
+                        .build()
+                }
+            } else {
+                quote! { ::fuchsia::ScopeDispatcher::new() }
+            };
+            let create_provider = match (is_multithreaded, self.tracing_wait_for_init) {
+                (true, true) => quote! {
+                    ::fuchsia_trace_provider::SendTraceProvider::new_with_fdio_wait_for_init(
+                        &__scope_dispatcher,
+                        None,
+                    )
+                    .await
+                },
+                (true, false) => quote! {
+                    ::fuchsia_trace_provider::SendTraceProvider::new_with_fdio(
+                        &__scope_dispatcher,
+                        None,
+                    )
+                },
+                (false, true) => quote! {
                     ::fuchsia_trace_provider::TraceProvider::new_with_fdio_wait_for_init(
                         &__scope_dispatcher,
                         None,
                     )
                     .await
-                }
-            } else {
-                quote! {
+                },
+                (false, false) => quote! {
                     ::fuchsia_trace_provider::TraceProvider::new_with_fdio(
                         &__scope_dispatcher,
                         None,
                     )
-                }
+                },
             };
             quote! {
                 #[cfg(target_os = "fuchsia")]
                 let #func_to_run_ident = move || {
                     let __fut = #func_to_run_ident();
                     async move {
-                        let __scope_dispatcher = ::fuchsia::ScopeDispatcher::new();
+                        let __scope_dispatcher = #create_dispatcher;
                         let __trace_provider = #create_provider;
                         let __result = __fut.await;
                         drop(__trace_provider);
