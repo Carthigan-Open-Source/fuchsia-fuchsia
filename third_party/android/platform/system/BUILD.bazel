@@ -17,6 +17,24 @@ license(
 )
 
 license(
+    name = "core_license",
+    package_name = "android_core",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "core/libcutils/NOTICE",
+)
+
+license(
+    name = "libsync_license",
+    package_name = "android_libsync",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "core/libsync/NOTICE",
+)
+
+license(
     name = "liblog_license",
     package_name = "android_liblog",
     license_kinds = [
@@ -62,6 +80,143 @@ fx_cc_library(
         "//src/firmware:__subpackages__",
         "//src/storage/lib/sparse:__subpackages__",
     ],
+)
+
+# Android core headers and sources used by //src/lib/android/core.
+# third_party/android/platform/system/core is an external repository with no
+# BUILD.bazel file, so its headers and sources are exposed here.
+fx_cc_library(
+    name = "android_core_headers",
+    hdrs = [
+        # RefBase.cpp includes "../../include/utils/CallStack.h" on Linux hosts.
+        "core/include/utils/CallStack.h",
+        "core/libcutils/include/cutils/android_filesystem_config.h",
+        "core/libcutils/include/cutils/android_get_control_file.h",
+        "core/libcutils/include/cutils/android_reboot.h",
+        "core/libcutils/include/cutils/ashmem.h",
+        # cutils/atomic.h is intentionally omitted because
+        # //src/lib/android/core/include/cutils/atomic.h overrides it.
+        "core/libcutils/include/cutils/bitops.h",
+        "core/libcutils/include/cutils/compiler.h",
+        "core/libcutils/include/cutils/config_utils.h",
+        "core/libcutils/include/cutils/fs.h",
+        "core/libcutils/include/cutils/hashmap.h",
+        "core/libcutils/include/cutils/iosched_policy.h",
+        "core/libcutils/include/cutils/klog.h",
+        "core/libcutils/include/cutils/list.h",
+        "core/libcutils/include/cutils/log.h",
+        "core/libcutils/include/cutils/memory.h",
+        "core/libcutils/include/cutils/misc.h",
+        "core/libcutils/include/cutils/multiuser.h",
+        "core/libcutils/include/cutils/native_handle.h",
+        "core/libcutils/include/cutils/partition_utils.h",
+        "core/libcutils/include/cutils/properties.h",
+        "core/libcutils/include/cutils/qtaguid.h",
+        "core/libcutils/include/cutils/record_stream.h",
+        "core/libcutils/include/cutils/sched_policy.h",
+        "core/libcutils/include/cutils/sockets.h",
+        "core/libcutils/include/cutils/str_parms.h",
+        "core/libcutils/include/cutils/trace.h",
+        "core/libcutils/include/cutils/uevent.h",
+        "core/libcutils/include/private/android_filesystem_config.h",
+        "core/libcutils/include/private/android_projectid_config.h",
+        "core/libcutils/include/private/canned_fs_config.h",
+        "core/libcutils/include/private/fs_config.h",
+        "core/libprocessgroup/include/processgroup/processgroup.h",
+        "core/libprocessgroup/include/processgroup/sched_policy.h",
+        "core/libsystem/include/system/camera.h",
+        "core/libsystem/include/system/graphics-base-v1.0.h",
+        "core/libsystem/include/system/graphics-base-v1.1.h",
+        "core/libsystem/include/system/graphics-base-v1.2.h",
+        "core/libsystem/include/system/graphics-base.h",
+        "core/libsystem/include/system/graphics-sw.h",
+        "core/libsystem/include/system/graphics.h",
+        "core/libsystem/include/system/radio.h",
+        "core/libsystem/include/system/thread_defs.h",
+        "core/libsync/include/android/sync.h",
+        "core/libsync/include/ndk/sync.h",
+        "core/libsync/include/sync/sync.h",
+        "core/libutils/include/utils/AndroidThreads.h",
+        "core/libutils/include/utils/Atomic.h",
+        "core/libutils/include/utils/BitSet.h",
+        "core/libutils/include/utils/ByteOrder.h",
+        "core/libutils/include/utils/CallStack.h",
+        "core/libutils/include/utils/Compat.h",
+        "core/libutils/include/utils/Condition.h",
+        "core/libutils/include/utils/Debug.h",
+        "core/libutils/include/utils/Endian.h",
+        "core/libutils/include/utils/Errors.h",
+        "core/libutils/include/utils/ErrorsMacros.h",
+        "core/libutils/include/utils/FastStrcmp.h",
+        "core/libutils/include/utils/FileMap.h",
+        "core/libutils/include/utils/Flattenable.h",
+        "core/libutils/include/utils/Functor.h",
+        "core/libutils/include/utils/JenkinsHash.h",
+        "core/libutils/include/utils/KeyedVector.h",
+        "core/libutils/include/utils/LightRefBase.h",
+        "core/libutils/include/utils/List.h",
+        "core/libutils/include/utils/Log.h",
+        "core/libutils/include/utils/Looper.h",
+        "core/libutils/include/utils/LruCache.h",
+        "core/libutils/include/utils/Mutex.h",
+        "core/libutils/include/utils/NativeHandle.h",
+        "core/libutils/include/utils/Printer.h",
+        "core/libutils/include/utils/ProcessCallStack.h",
+        "core/libutils/include/utils/RWLock.h",
+        "core/libutils/include/utils/RefBase.h",
+        "core/libutils/include/utils/Singleton.h",
+        "core/libutils/include/utils/SortedVector.h",
+        "core/libutils/include/utils/StopWatch.h",
+        "core/libutils/include/utils/String16.h",
+        "core/libutils/include/utils/String8.h",
+        "core/libutils/include/utils/StrongPointer.h",
+        "core/libutils/include/utils/SystemClock.h",
+        "core/libutils/include/utils/Thread.h",
+        "core/libutils/include/utils/ThreadDefs.h",
+        "core/libutils/include/utils/Timers.h",
+        "core/libutils/include/utils/Tokenizer.h",
+        "core/libutils/include/utils/Trace.h",
+        "core/libutils/include/utils/TypeHelpers.h",
+        "core/libutils/include/utils/Unicode.h",
+        "core/libutils/include/utils/Vector.h",
+        "core/libutils/include/utils/VectorImpl.h",
+        "core/libutils/include/utils/misc.h",
+        "core/libutils/include/utils/threads.h",
+    ],
+    includes = [
+        "core/libcutils/include",
+        "core/libprocessgroup/include",
+        "core/libsystem/include",
+        "core/libsync/include",
+        "core/libutils/include",
+    ],
+    package_metadata = [
+        ":core_license",
+        ":libsync_license",
+    ],
+    visibility = ["//src/lib/android/core:__pkg__"],
+)
+
+exports_files(
+    [
+        "core/libcutils/multiuser.cpp",
+        "core/libcutils/native_handle.cpp",
+        "core/libcutils/trace-host.cpp",
+        "core/libutils/SystemClock.cpp",
+        "core/libutils/Threads.cpp",
+        "core/libutils/Timers.cpp",
+        "core/libutils/binder/Errors.cpp",
+        "core/libutils/binder/RefBase.cpp",
+        "core/libutils/binder/SharedBuffer.cpp",
+        "core/libutils/binder/SharedBuffer.h",
+        "core/libutils/binder/String16.cpp",
+        "core/libutils/binder/String8.cpp",
+        "core/libutils/binder/StrongPointer.cpp",
+        "core/libutils/binder/Unicode.cpp",
+        "core/libutils/binder/VectorImpl.cpp",
+        "core/libutils/misc.cpp",
+    ],
+    visibility = ["//src/lib/android/core:__pkg__"],
 )
 
 # Android liblog headers used by //src/lib/android/logging.
