@@ -8,6 +8,7 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_bindgen.bzl", "rustc_bindgen")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(":binary_crate_name_test.bzl", "binary_crate_name_test_suite")
 load(":cdylib_soname_test.bzl", "cdylib_soname_test_suite")
 load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
@@ -18,6 +19,10 @@ load(":transition_test.bzl", "transition_test_suite")
 load(":unit_test_build_flags_test.bzl", "unit_test_build_flags_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
+
+binary_crate_name_test_suite(
+    name = "binary_crate_name_tests",
+)
 
 cdylib_soname_test_suite(
     name = "cdylib_soname_tests",
@@ -142,6 +147,7 @@ filegroup(
 test_suite(
     name = "tests",
     tests = [
+        ":binary_crate_name_tests",
         ":cdylib_soname_tests",
         ":cdylib_with_hdrs_tests",
         ":clippy_tests",
