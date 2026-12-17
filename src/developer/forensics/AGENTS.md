@@ -16,3 +16,8 @@ When a change is ready:
   `visibility = ["//src/developer/forensics:__subpackages__"]` rather than enumerating individual
   subdirectories under `//src/developer/forensics`. Keep `test_suite` aggregation visibility and
   any external consumers scoped appropriately.
+
+## Shutdown reasons
+
+- Follow [add-shutdown-reason](.agents/skills/add-shutdown-reason/SKILL.md) when adding or reviewing
+  a new shutdown or reboot reason.
