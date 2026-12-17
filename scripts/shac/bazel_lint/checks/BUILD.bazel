@@ -17,6 +17,9 @@ filegroup(
         "bazel2gn_comment_utils.py",
         "test_rules_utils.py",
         "visibility_utils.py",
+        # Shared GN-only Bazel attribute table read by
+        # migration_unused_bazel2gn_metadata.py.
+        "//build/tools/gn2gone:gn_only_bazel_attrs.json",
         # LINT.IfChange(all_check_files)
         "build_settings.py",
         "bzl_require_load_visibility.py",
@@ -25,6 +28,7 @@ filegroup(
         "host_constraints.py",
         "load_visibility.py",
         "migration_bazel2gn_overwrites.py",
+        "migration_unused_bazel2gn_metadata.py",
         "no_test_suite_rollups.py",
         "no_undiscovered_test_targets.py",
         "package_default_visibility.py",

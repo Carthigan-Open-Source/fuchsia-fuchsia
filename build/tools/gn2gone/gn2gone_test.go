@@ -6,10 +6,12 @@ package gn2gone
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1541,7 +1543,47 @@ fx_cc_shared_library(
     name = "y_so",
     srcs = ["y.cc"],
     configs = [":cfg"],
+    friend = [":y_test"],
     public_configs = [":pub_cfg"],
+)
+
+resource(
+    name = "y_res",
+    sources = ["y.dat"],
+    deps = [":y_gen"],
+)
+
+compiled_action(
+    name = "y_gen",
+    tool = ":gen_tool",
+    depfile = "y.d",
+    tool_output_name = "gen_tool_bin",
+)
+
+devicetree(
+    name = "y_dt",
+    srcs = ["y.dts"],
+    gn_release_output = True,
+)
+
+icu_renamed_binary(
+    name = "y_icu_bin",
+    binary = ":y_test",
+    gn_source = "y_test_bin",
+)
+
+rustc_fuzzer(
+    name = "y_fuzz",
+    srcs = ["fuzz.rs"],
+    gn_disable_rustdoc = True,
+    output_name = "y_fuzz_bin",
+)
+
+vulkan_executable(
+    name = "y_vk",
+    srcs = ["vk.cc"],
+    configs = ["//build/config:Wno-conversion"],
+    gn_output_name = "y_vk_bin",
 )
 `,
 		"lib/BUILD.gn": `group("tests") {
@@ -1653,9 +1695,134 @@ fx_cc_shared_library(
     name = "y_so",
     srcs = ["y.cc"],
 )
+
+resource(
+    name = "y_res",
+    sources = ["y.dat"],
+)
+
+compiled_action(
+    name = "y_gen",
+    tool = ":gen_tool",
+)
+
+devicetree(
+    name = "y_dt",
+    srcs = ["y.dts"],
+)
+
+icu_renamed_binary(
+    name = "y_icu_bin",
+    binary = ":y_test",
+)
+
+rustc_fuzzer(
+    name = "y_fuzz",
+    srcs = ["fuzz.rs"],
+    output_name = "y_fuzz_bin",
+)
+
+vulkan_executable(
+    name = "y_vk",
+    srcs = ["vk.cc"],
+    configs = ["//build/config:Wno-conversion"],
+)
 `
 	if diff := cmp.Diff(wantBazel, string(gotBazel)); diff != "" {
 		t.Errorf("lib/y/BUILD.bazel after Apply() diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestIsGNOnlyBazelAttr(t *testing.T) {
+	// Validate schema invariants of the embedded shared JSON table.
+	var raw map[string]gnOnlyBazelRuleSpec
+	if err := json.Unmarshal(gnOnlyBazelAttrsJSON, &raw); err != nil {
+		t.Fatalf("unmarshal gn_only_bazel_attrs.json: %v", err)
+	}
+	if len(raw) == 0 {
+		t.Fatal("gn_only_bazel_attrs.json is empty")
+	}
+	for rule, spec := range raw {
+		if len(spec.Loads) == 0 {
+			t.Errorf("rule %q has empty loads list", rule)
+		}
+		if !slices.IsSorted(spec.Loads) {
+			t.Errorf("rule %q loads are not sorted: %v", rule, spec.Loads)
+		}
+		for _, lbl := range spec.Loads {
+			if !strings.HasPrefix(lbl, "//") || !strings.Contains(lbl, ":") {
+				t.Errorf("rule %q has non-canonical load label %q", rule, lbl)
+			}
+		}
+		if len(spec.Attrs) == 0 {
+			t.Errorf("rule %q has empty attrs list", rule)
+		}
+		if !slices.IsSorted(spec.Attrs) {
+			t.Errorf("rule %q attrs are not sorted: %v", rule, spec.Attrs)
+		}
+	}
+
+	cases := []struct {
+		kind, attr string
+		want       bool
+	}{
+		// Positive cases covering newly synced rules and attributes.
+		{"fx_cc_library", "friend", true},
+		{"fx_cc_shared_library", "friend", true},
+		{"cc_driver", "configs", true},
+		{"cc_driver", "friend", true},
+		{"deprecated_do_not_use_legacy_dfv1_cc_driver", "friend", true},
+		{"cc_fuzzer", "disable_syslog_backend", true},
+		{"cc_fuzzer", "public_configs", true},
+		{"icu_executable", "disable_syslog_backend", true},
+		{"devicetree", "gn_release_output", true},
+		{"devicetree_visitor", "category", true},
+		{"devicetree_visitor", "enable_sdk_source_set", true},
+		{"devicetree_visitor", "friend", true},
+		{"compiled_action", "depfile", true},
+		{"compiled_action", "tool_output_name", true},
+		{"fidl_golden_library", "non_fidl_deps", true},
+		{"icu_renamed_binary", "gn_source", true},
+		{"icu_resource", "deps", true},
+		{"third_party_icu_headers", "icu_assembly", true},
+		{"resource", "deps", true},
+		{"resource_group", "deps", true},
+		{"resource_tree", "deps", true},
+		{"fuchsia_package_resource", "deps", true},
+		{"fuchsia_package_resource_group", "deps", true},
+		{"legacy_host_cc_test", "gn_output_name", true},
+		{"vulkan_executable", "gn_output_name", true},
+		{"vulkan_test", "disable_syslog_backend", true},
+		{"dml_parser_cc_library", "public_configs", true},
+		{"icu_source_set", "configs", true},
+		{"fuchsia_cc_dso", "friend", true},
+		{"dml_parser_rust_library", "output_name", true},
+		{"icu_rustc_library", "output_name", true},
+		{"rustc_embed_files", "output_name", true},
+		{"vx_rust_library", "output_name", true},
+		{"icu_rustc_staticlib", "gn_quiet_clippy", true},
+		{"rustc_fuzzer", "gn_quiet_clippy", true},
+		{"rustc_fuzzer", "gn_disable_rustdoc", true},
+		{"idk_cc_source_library_zx", "build_as_static", true},
+		{"idk_cc_static_library_zx", "ldflags", true},
+
+		// Negative cases: attributes removed or actively used in Bazel.
+		{"cc_fuzzer", "gn_output_name", false},
+		{"cc_fuzzer", "output_name", false},
+		{"icu_executable", "gn_output_name", false},
+		{"icu_executable", "output_name", false},
+		{"cc_driver", "public_configs", false},
+		{"cc_driver", "output_name", false},
+		{"rustc_fuzzer", "output_name", false},
+		{"vulkan_executable", "configs", false},
+		{"vulkan_test", "configs", false},
+		{"rustc_binary", "output_name", false},
+		{"fx_cc_binary", "deps", false},
+	}
+	for _, tc := range cases {
+		if got := isGNOnlyBazelAttr(tc.kind, tc.attr); got != tc.want {
+			t.Errorf("isGNOnlyBazelAttr(%q, %q) = %v, want %v", tc.kind, tc.attr, got, tc.want)
+		}
 	}
 }
 

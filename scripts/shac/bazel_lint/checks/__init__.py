@@ -4,8 +4,9 @@
 
 """Imports all Bazel lint check modules to register them with the framework."""
 
-# Ensure shac check registration, Starlark tests, and test filegroups are
-# updated when adding or removing checks.
+# Ensure shac check registration (in //scripts/shac/bazel.star or, for
+# migration-only checks, //scripts/shac/bazel_migration.star), Starlark tests,
+# and test filegroups are updated when adding or removing checks.
 # LINT.IfChange(all_checks)
 from . import (
     build_settings,
@@ -15,6 +16,7 @@ from . import (
     host_constraints,
     load_visibility,
     migration_bazel2gn_overwrites,
+    migration_unused_bazel2gn_metadata,
     no_test_suite_rollups,
     no_undiscovered_test_targets,
     package_default_visibility,
@@ -42,6 +44,7 @@ __all__ = [
     "host_constraints",
     "load_visibility",
     "migration_bazel2gn_overwrites",
+    "migration_unused_bazel2gn_metadata",
     "no_test_suite_rollups",
     "no_undiscovered_test_targets",
     "package_default_visibility",
