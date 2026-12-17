@@ -6,7 +6,9 @@
 //! messages since corruption is Bad, so they are in their own test package that allows error logs.
 
 pub mod config;
+use assert_matches::assert_matches;
 use config::{blob_fs_type, data_fs_name, data_fs_spec, data_fs_type, new_builder, volumes_spec};
+use fidl_fuchsia_io as fio;
 
 #[fuchsia::test]
 async fn data_reformatted_when_corrupt() {
@@ -77,5 +79,80 @@ async fn fxfs_volume_fsck_error_reports_once_from_fxfs() {
     );
 
     // tear_down() asserts that no duplicate `fuchsia-fxfs-corruption` report was filed by fshost.
+    fixture.tear_down().await;
+}
+
+#[fuchsia::test]
+#[cfg_attr(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt"), ignore)]
+async fn format_rotates_tee_key_invalidating_old_volume() {
+    // Boot 1: format the data volume with TEE hardware-derived keys and write a sentinel file.
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
+    let tee = builder.tee();
+    builder.with_disk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    assert_eq!(tee.rotate_count(), 1);
+    assert_eq!(tee.epoch(), 1);
+
+    let data_dir = fixture.dir("data", fio::PERM_READABLE | fio::PERM_WRITABLE);
+    let file = fuchsia_fs::directory::open_file(
+        &data_dir,
+        "sentinel",
+        fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+    )
+    .await
+    .expect("open sentinel");
+    fuchsia_fs::file::write(&file, "old data").await.expect("write sentinel");
+    drop(file);
+    drop(data_dir);
+
+    let old_disk = fixture.tear_down().await.unwrap();
+
+    // Boot 2: format a fresh data volume using the same TEE. Formatting must rotate the hardware
+    // key so any previously wrapped volume keys can no longer be unwrapped.
+    let mut builder = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::TeeRequired)
+        .with_tee_instance(tee.clone());
+    builder.with_disk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    assert_eq!(tee.rotate_count(), 2);
+    assert_eq!(tee.epoch(), 2);
+    fixture.tear_down().await;
+
+    // Boot 3: attempt to replay `old_disk`. Unwrapping must fail because the TEE key was rotated
+    // in Boot 2, triggering a reformat (and another rotation).
+    let mut fixture = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::TeeRequired)
+        .with_tee_instance(tee.clone())
+        .with_disk_from(old_disk)
+        .build()
+        .await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_test_blob().await;
+    assert_eq!(tee.rotate_count(), 3);
+    assert_eq!(tee.epoch(), 3);
+    assert_matches!(
+        fuchsia_fs::directory::open_file(
+            &fixture.dir("data", fio::PERM_READABLE),
+            "sentinel",
+            fio::PERM_READABLE,
+        )
+        .await
+        .expect_err("old sentinel should not be readable after key rotation"),
+        fuchsia_fs::node::OpenError::OpenError(zx::Status::NOT_FOUND)
+    );
+    fixture
+        .wait_for_crash_reports(
+            1,
+            data_fs_name(),
+            &format!("fuchsia-{}-corruption", data_fs_name()),
+        )
+        .await;
+
     fixture.tear_down().await;
 }
