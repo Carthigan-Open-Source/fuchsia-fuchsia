@@ -34,6 +34,9 @@ follow these guidelines:
   passwords. Avoid referencing individuals or user names unless they are
   directly the subject of the change.
 
+  * As a narrow exception, tool-injected tracking [footers](#footers) (such as
+    `Intent:`) may contain private URLs.
+
 ## Add paragraph {#add-paragraph}
 
 Help reviewers understand the change in the context of the surrounding project

@@ -101,6 +101,15 @@ class TestCommitMessageChecker(unittest.TestCase):
         findings = commit_msg_checker.check_commit_message(msg)
         self.assertEqual(findings, [])
 
+    def test_long_intent_footer_exempt(self) -> None:
+        # Omit an http(s):// scheme so this exercises FOOTER_REGEX rather than
+        # URL_REGEX.
+        long_intent = f"Intent: intent-{'a' * 70}"
+        self.assertGreater(len(long_intent), commit_msg_checker.BODY_MAX_LEN)
+        msg = f"Subject line\n\nBody line.\n\nBug: 1\n{long_intent}\n"
+        findings = commit_msg_checker.check_commit_message(msg)
+        self.assertEqual(findings, [])
+
     def test_long_no_ifttt_lines_exempt(self) -> None:
         # Gerrit's IfThisThenAnalyzer requires `NO_IFTTT=<reason>` (with '=')
         # and matches it anywhere in the commit message. Long justifications or
