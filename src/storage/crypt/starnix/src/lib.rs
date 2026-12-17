@@ -106,6 +106,8 @@ struct KeyInfo {
     users: BTreeSet<u32>,
     key: Box<[u8]>,
     key_token: Option<zx::EventPair>,
+    /// Per-key generation assigned when this entry is inserted into `user_keys`.
+    generation: u64,
 }
 
 impl KeyInfo {
@@ -131,6 +133,8 @@ impl KeyInfo {
 struct CryptServiceInner {
     user_keys: HashMap<EncryptionKeyId, KeyInfo>,
     uid_key_counts: HashMap<u32, usize>,
+    /// Next per-key generation to assign when a key is newly inserted into `user_keys`.
+    next_key_generation: u64,
 }
 
 impl CryptServiceInner {
@@ -150,9 +154,12 @@ impl CryptServiceInner {
         key: Box<[u8]>,
         key_token: Option<zx::EventPair>,
     ) -> EncryptionKeyId {
-        let prev = self
-            .user_keys
-            .insert(key_identifier, KeyInfo { users: BTreeSet::from([uid]), key, key_token });
+        let generation = self.next_key_generation;
+        self.next_key_generation = self.next_key_generation.wrapping_add(1);
+        let prev = self.user_keys.insert(
+            key_identifier,
+            KeyInfo { users: BTreeSet::from([uid]), key, key_token, generation },
+        );
         debug_assert!(prev.is_none());
         *self.uid_key_counts.entry(uid).or_insert(0) += 1;
         key_identifier
@@ -229,6 +236,7 @@ impl CryptService {
             inner: Mutex::new(CryptServiceInner {
                 user_keys: HashMap::new(),
                 uid_key_counts: HashMap::new(),
+                next_key_generation: 1,
             }),
             inline_crypto_proxy,
             uuid: OnceLock::new(),
@@ -267,6 +275,17 @@ impl CryptService {
     /// Returns true if `key` is registered as an active user wrapping key with the service.
     pub fn contains_key(&self, key: EncryptionKeyId) -> bool {
         self.inner.lock().user_keys.contains_key(&key)
+    }
+
+    /// Returns this wrapping key's per-key generation if currently present, or `None` if absent.
+    ///
+    /// Each insertion of a key into `user_keys` assigns a fresh generation to that key only.
+    /// Attaching/detaching additional users while the key stays present, or adding/removing
+    /// unrelated keys on the same service, leaves this key's generation unchanged. Comparing
+    /// `Some(gen)` snapshots before and after a lookup RPC therefore proves this specific key
+    /// remained present throughout the interval without false positives from other keys.
+    pub fn key_generation(&self, key: EncryptionKeyId) -> Option<u64> {
+        self.inner.lock().user_keys.get(&key).map(|info| info.generation)
     }
 
     /// Returns the users registered for `key`.
@@ -2589,5 +2608,42 @@ mod tests {
                 .unwrap_err(),
             zx::Status::INVALID_ARGS
         );
+    }
+
+    #[test]
+    fn test_key_generation_tracks_active_key_transitions() {
+        let service = CryptService::new(&[0x11u8; 32], &[0x22u8; 32], None);
+        let raw_key = [0x33u8; 64];
+        let other_key = [0x44u8; 64];
+        let key_id = derive_lblk32_wrapping_key_id(&raw_key);
+
+        assert_eq!(service.key_generation(key_id), None);
+
+        // Adding a new key transitions absent -> present with a per-key generation.
+        assert_eq!(service.add_wrapping_key(&raw_key, 0), Ok(key_id));
+        let gen_after_add = service.key_generation(key_id).expect("key should be present");
+        assert_eq!(gen_after_add, 1);
+
+        // Attaching or detaching a second UID while the key remains present keeps its generation.
+        assert_eq!(service.add_wrapping_key(&raw_key, 1000), Ok(key_id));
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+        assert_eq!(service.forget_wrapping_key(key_id, 1000), Ok(()));
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+
+        // Adding and removing an unrelated key must leave this key's generation unchanged.
+        let other_id = service.add_wrapping_key(&other_key, 1).expect("add unrelated key");
+        assert_ne!(other_id, key_id);
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+        assert_eq!(service.forget_wrapping_key(other_id, 1), Ok(()));
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+
+        // Removing the last UID makes the key absent.
+        assert_eq!(service.forget_wrapping_key(key_id, 0), Ok(()));
+        assert_eq!(service.key_generation(key_id), None);
+
+        // Re-adding the same key assigns a fresh generation so ABA is observable.
+        assert_eq!(service.add_wrapping_key(&raw_key, 0), Ok(key_id));
+        let gen_after_readd = service.key_generation(key_id).expect("key should be present again");
+        assert_ne!(gen_after_readd, gen_after_add);
     }
 }

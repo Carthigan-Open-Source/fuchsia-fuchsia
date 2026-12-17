@@ -1623,13 +1623,39 @@ impl FsNode {
         _current_task: &CurrentTask,
         node_info: &FsNodeInfo,
     ) -> Result<(), Errno> {
+        self.unlocked_fscrypt_generation(node_info).map(|_| ())
+    }
+
+    /// Checks whether this node is unlocked and, if encrypted, returns the per-key generation
+    /// assigned when the directory's wrapping key was installed in `CryptService`.
+    ///
+    /// Returns `Ok(None)` for unencrypted nodes without touching `CryptService`, `Ok(Some(gen))`
+    /// for unlocked encrypted nodes, and `Err(ENOKEY)` if the node is encrypted and locked.
+    pub(super) fn unlocked_fscrypt_generation(
+        &self,
+        node_info: &FsNodeInfo,
+    ) -> Result<Option<u64>, Errno> {
         if let Some(policy) = node_info.encryption_policy {
             let crypt_service = self.fs().crypt_service().ok_or_else(|| errno!(ENOKEY))?;
-            if !crypt_service.contains_key(EncryptionKeyId::from(policy.key_identifier)) {
-                return error!(ENOKEY);
-            }
+            let generation = crypt_service
+                .key_generation(EncryptionKeyId::from(policy.key_identifier))
+                .ok_or_else(|| errno!(ENOKEY))?;
+            return Ok(Some(generation));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Returns true if this node was unlocked at `before` and its key has stayed present on the
+    /// same generation since.
+    pub(super) fn fscrypt_unlocked_since(
+        &self,
+        node_info: &FsNodeInfo,
+        before: &Result<Option<u64>, Errno>,
+    ) -> bool {
+        matches!(
+            before,
+            Ok(gen_before) if self.unlocked_fscrypt_generation(node_info) == Ok(*gen_before)
+        )
     }
 
     /// Returns the `FsNode`'s `FsNodeOps` as a `&T`, or `None` if the downcast fails.

@@ -901,9 +901,8 @@ impl DirEntry {
 
             let _mount_write_guard = mount.try_add_writer()?;
 
-            if child_to_unlink.has_nokey_name()
-                && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
-            {
+            let parent_key_gen_before = self.node.unlocked_fscrypt_generation(&self.node.info());
+            if child_to_unlink.has_nokey_name() && parent_key_gen_before.is_ok() {
                 return error!(ENOENT);
             }
 
@@ -962,7 +961,15 @@ impl DirEntry {
                 child_to_unlink.node.mark_dead_dir();
             }
             was_already_dead = child_to_unlink.mark_dead();
-            if self.can_use_negative_cache(current_task) {
+            // Seed a negative entry only if the parent directory stayed unlocked on the same key
+            // generation across the backing unlink. This covers both a no-key unlink racing with
+            // a concurrent unlock (where `parent_key_gen_before` was `Err(ENOKEY)`) and a
+            // plaintext unlink racing with a remove/re-add ABA transition.
+            if !self.is_uncached()
+                && self.node.fs().can_cache_negative_dentries()
+                && self.node.fscrypt_unlocked_since(&self.node.info(), &parent_key_gen_before)
+            {
+                debug_assert!(!child_to_unlink.has_nokey_name());
                 self_children.seed_negative(name, &mut negative_purge);
             } else {
                 self_children.children.remove(name);
@@ -2370,8 +2377,16 @@ impl<'a> DirEntryLockedChildren<'a> {
         if name.len() > NAME_MAX as usize {
             return error!(ENAMETOOLONG);
         }
-        let parent_unlocked_before =
-            self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
+        // Snapshot the directory's lock state and per-key generation before calling `create_fn`
+        // (unencrypted directories return `Ok(None)` without touching `CryptService`). Each
+        // installation of a wrapping key assigns a fresh per-key generation, so matching
+        // `Ok(Some(g0))` snapshots before and after the lookup RPC prove this directory's key
+        // stayed present throughout without false positives from unrelated keys. This prevents an
+        // unlock -> lock -> unlock ABA race from caching a false negative on `ENOENT` or dropping
+        // `NO_KEY` / caching a no-key node on a positive lookup.
+        let parent_key_gen_before =
+            self.entry.node.unlocked_fscrypt_generation(&self.entry.node.info());
+        let parent_unlocked_before = parent_key_gen_before.is_ok();
         let can_use_negative = cached_negative
             && parent_unlocked_before
             && !self.entry.is_uncached()
@@ -2389,8 +2404,12 @@ impl<'a> DirEntryLockedChildren<'a> {
             Err(err) => {
                 if err == ENOENT
                     && mode == LookupMode::Lookup
-                    && parent_unlocked_before
-                    && self.entry.can_use_negative_cache(current_task)
+                    && !self.entry.is_uncached()
+                    && self.entry.node.fs().can_cache_negative_dentries()
+                    && self
+                        .entry
+                        .node
+                        .fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before)
                 {
                     self.seed_negative(name, negative_purge);
                 }
@@ -2404,8 +2423,8 @@ impl<'a> DirEntryLockedChildren<'a> {
             "FsNode initialization did not populate the FileMode in FsNodeInfo."
         );
 
-        let parent_unlocked = parent_unlocked_before
-            && self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
+        let parent_unlocked =
+            self.entry.node.fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before);
         let parent_uncached = self.entry.is_uncached();
 
         let reusable_dir = if node_mode.is_dir() && !parent_uncached {
@@ -3335,6 +3354,16 @@ mod tests {
         /// Optional error injected by `CountingDirNode::mknod` (for `EEXIST`, also populates the
         /// backing entry to simulate a racing creation).
         fail_mknod_err: Mutex<Option<Errno>>,
+
+        /// Optional one-shot hook invoked inside `CountingDirNode::lookup_in_dir`; returning
+        /// `Some(res)` short-circuits lookup with `res`.
+        on_lookup: Mutex<
+            Option<Box<dyn FnOnce(&FsNode, &FsStr) -> Option<Result<FsNodeHandle, Errno>> + Send>>,
+        >,
+
+        /// Optional one-shot hook invoked inside `CountingDirNode::unlink` after removing the
+        /// entry to simulate concurrent fscrypt key addition during unlink.
+        on_unlink: Mutex<Option<Box<dyn FnOnce(&FsNode, &FsStr) + Send>>>,
     }
 
     impl FileSystemOps for CountingTestFs {
@@ -3428,6 +3457,12 @@ mod tests {
         fn lookup_in_dir(&self, dir_node: &FsNode, name: &FsStr) -> Result<FsNodeHandle, Errno> {
             self.lookup_count.fetch_add(1, Ordering::SeqCst);
             let fs = dir_node.fs();
+            let hook = counting_fs(&fs).on_lookup.lock().take();
+            if let Some(hook) = hook {
+                if let Some(res) = hook(dir_node, name) {
+                    return res;
+                }
+            }
             let casefold = dir_node.info().casefold;
             let in_dir = {
                 let entries = self.entries.lock();
@@ -3563,11 +3598,22 @@ mod tests {
             _child: &FsNodeHandle,
         ) -> Result<(), Errno> {
             let casefold = node.info().casefold;
-            let mut entries = self.entries.lock();
-            if entries.remove(name).is_none() && casefold {
-                if let Some(key) = entries.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned() {
-                    entries.remove(&key);
+            // `self.entries` is released before running `on_unlink` because test hooks lock
+            // `dir_entries(node)` (the same map) again.
+            {
+                let mut entries = self.entries.lock();
+                if entries.remove(name).is_none() && casefold {
+                    if let Some(key) =
+                        entries.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()
+                    {
+                        entries.remove(&key);
+                    }
                 }
+            }
+            let fs = node.fs();
+            let hook = counting_fs(&fs).on_unlink.lock().take();
+            if let Some(hook) = hook {
+                hook(node, name);
             }
             Ok(())
         }
@@ -6072,6 +6118,476 @@ mod tests {
             };
             assert!(weak_existing.upgrade().is_none());
             drop(src_file);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_negative_cache_fscrypt_aba_race_does_not_cache_false_negative() {
+        spawn_kernel_and_run(async |current_task| {
+            let raw_key = [3u8; 64];
+            let crypt = Arc::new(CryptService::new(&[1; 32], &[2; 32], None));
+            let key_id = crypt.add_wrapping_key(&raw_key, 0).expect("add wrapping key");
+            let (fs, lookups) = create_counting_fs_with_options(
+                &current_task,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                CountingTestFs {
+                    cache_negative_dentries: true,
+                    crypt_service: Some(crypt.clone()),
+                    ..Default::default()
+                },
+            );
+            let root = Namespace::new(fs.clone()).root();
+            let enc = root
+                .create_node(&current_task, "enc".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create enc");
+            enc.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+
+            // Create an existing plaintext file, then evict it from the VFS child cache while
+            // keeping it in the backing directory.
+            let secret = enc
+                .create_node(&current_task, "secret".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create secret");
+            let secret_ino = secret.entry.node.ino;
+            drop(secret);
+            enc.entry.remove_child("secret".into(), &current_task.kernel().mounts);
+
+            // Simulate the ABA race: the directory starts unlocked, the key is removed before the
+            // backing lookup sees it (so the backing filesystem returns ENOENT for the plaintext
+            // name), and the same key is re-added before `get_or_create_child`'s post-lookup check
+            // runs.
+            let crypt_for_hook = crypt.clone();
+            *counting_fs(&fs).on_lookup.lock() = Some(Box::new(move |_dir, _name| {
+                crypt_for_hook.forget_wrapping_key(key_id, 0).expect("lock during lookup");
+                let readded =
+                    crypt_for_hook.add_wrapping_key(&raw_key, 0).expect("re-add during lookup");
+                assert_eq!(readded, key_id);
+                Some(error!(ENOENT))
+            }));
+
+            assert_eq!(
+                enc.lookup_child(&current_task, &mut LookupContext::default(), "secret".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+
+            // The racy ENOENT must NOT have been cached as a negative entry: the next lookup must
+            // reach the backing directory and find the existing file.
+            let n = lookups.load(Ordering::SeqCst);
+            let found = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), "secret".into())
+                .expect("existing file must not be masked by stale negative entry");
+            assert_eq!(found.entry.node.ino, secret_ino);
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+
+            // Positive control: an ordinary miss in the unlocked encrypted directory with no key
+            // transition is still cached.
+            let n = lookups.load(Ordering::SeqCst);
+            assert_eq!(
+                enc.lookup_child(&current_task, &mut LookupContext::default(), "missing".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+            assert_eq!(
+                enc.lookup_child(&current_task, &mut LookupContext::default(), "missing".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_negative_cache_nokey_unlink_concurrent_unlock_does_not_seed_negative() {
+        spawn_kernel_and_run(async |current_task| {
+            let raw_key = [4u8; 64];
+            let crypt = Arc::new(CryptService::new(&[1; 32], &[2; 32], None));
+            let key_id = crypt.add_wrapping_key(&raw_key, 0).expect("add wrapping key");
+            let (fs, lookups) = create_counting_fs_with_options(
+                &current_task,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                CountingTestFs {
+                    cache_negative_dentries: true,
+                    crypt_service: Some(crypt.clone()),
+                    ..Default::default()
+                },
+            );
+            let root = Namespace::new(fs.clone()).root();
+            let enc = root
+                .create_node(&current_task, "enc".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create enc");
+            enc.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+
+            // Populate an entry representing the ciphertext no-key name visible while locked, plus
+            // a distinct plaintext node that happens to share that literal name once unlocked.
+            let nokey_name = "_nokey_ciphertext_name";
+            let locked_target = enc
+                .create_node(&current_task, nokey_name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create target");
+            drop(locked_target);
+            enc.entry.remove_child(nokey_name.into(), &current_task.kernel().mounts);
+
+            let plaintext_node = fs.create_node_and_allocate_node_id(
+                CountingFileNode,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let plaintext_ino = plaintext_node.ino;
+
+            // Lock `enc` so `unlink` resolves `child_to_unlink` with `NO_KEY`. Mid-unlink, unlock
+            // `enc` and expose the distinct plaintext file sharing the literal name.
+            crypt.forget_wrapping_key(key_id, 0).expect("lock dir");
+            let crypt_for_hook = crypt.clone();
+            let plaintext_for_hook = plaintext_node.clone();
+            *counting_fs(&fs).on_unlink.lock() = Some(Box::new(move |dir_node, name| {
+                dir_entries(dir_node).lock().insert(name.to_owned(), plaintext_for_hook);
+                let readded =
+                    crypt_for_hook.add_wrapping_key(&raw_key, 0).expect("unlock during unlink");
+                assert_eq!(readded, key_id);
+            }));
+
+            enc.unlink(
+                &current_task,
+                nokey_name.into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink via no-key name");
+
+            // Unlinking a `NO_KEY` entry must not seed a negative entry in the now-unlocked
+            // directory, so looking up the literal plaintext name must succeed.
+            let n = lookups.load(Ordering::SeqCst);
+            let found = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), nokey_name.into())
+                .expect("plaintext entry sharing literal no-key name must remain visible");
+            assert_eq!(found.entry.node.ino, plaintext_ino);
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_negative_cache_plaintext_unlink_fscrypt_aba_race_does_not_seed_negative() {
+        spawn_kernel_and_run(async |current_task| {
+            let raw_key = [8u8; 64];
+            let crypt = Arc::new(CryptService::new(&[1; 32], &[2; 32], None));
+            let key_id = crypt.add_wrapping_key(&raw_key, 0).expect("add wrapping key");
+            let (fs, lookups) = create_counting_fs_with_options(
+                &current_task,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                CountingTestFs {
+                    cache_negative_dentries: true,
+                    crypt_service: Some(crypt.clone()),
+                    ..Default::default()
+                },
+            );
+            let root = Namespace::new(fs.clone()).root();
+            let enc = root
+                .create_node(&current_task, "enc".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create enc");
+            enc.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+
+            // Create a plaintext entry that happens to match a valid no-key name.
+            let name = "_plaintext_matching_proxy";
+            let plaintext = enc
+                .create_node(&current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create plaintext");
+            let plaintext_node = plaintext.entry.node.clone();
+            let plaintext_ino = plaintext_node.ino;
+            drop(plaintext);
+
+            // Simulate the ABA race during `unlink`: the directory starts unlocked, the key is
+            // removed before the backend executes unlink (so the backend interprets `name` as a
+            // no-key name and leaves the plaintext entry intact), and the key is re-added before
+            // the post-unlink negative-seeding check runs.
+            let crypt_for_hook = crypt.clone();
+            let surviving_plaintext = plaintext_node.clone();
+            *counting_fs(&fs).on_unlink.lock() = Some(Box::new(move |dir_node, unlinked_name| {
+                dir_entries(dir_node).lock().insert(unlinked_name.to_owned(), surviving_plaintext);
+                crypt_for_hook.forget_wrapping_key(key_id, 0).expect("lock during unlink");
+                let readded =
+                    crypt_for_hook.add_wrapping_key(&raw_key, 0).expect("re-add during unlink");
+                assert_eq!(readded, key_id);
+            }));
+
+            enc.unlink(
+                &current_task,
+                name.into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink during key ABA");
+
+            // The racy unlink must not have seeded a negative entry, so the next lookup hits the
+            // backing directory and finds the surviving plaintext file.
+            let n = lookups.load(Ordering::SeqCst);
+            let found = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), name.into())
+                .expect("surviving plaintext file must not be hidden by negative entry");
+            assert_eq!(found.entry.node.ino, plaintext_ino);
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+
+            // Positive control: unlinking without a key transition still seeds a negative entry.
+            let normal = enc
+                .create_node(&current_task, "normal".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create normal");
+            drop(normal);
+            enc.unlink(
+                &current_task,
+                "normal".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("normal unlink");
+            let n = lookups.load(Ordering::SeqCst);
+            assert_eq!(
+                enc.lookup_child(&current_task, &mut LookupContext::default(), "normal".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(lookups.load(Ordering::SeqCst), n);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_negative_cache_non_enoent_errors_not_cached() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, lookups) = create_counting_fs_with_options(
+                &current_task,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                CountingTestFs { cache_negative_dentries: true, ..Default::default() },
+            );
+            let root = Namespace::new(fs.clone()).root();
+
+            for err in [errno!(EACCES), errno!(ENOKEY), errno!(EIO), errno!(ENAMETOOLONG)] {
+                let injected = err.clone();
+                *counting_fs(&fs).on_lookup.lock() =
+                    Some(Box::new(move |_dir, _name| Some(Err(injected))));
+                let n = lookups.load(Ordering::SeqCst);
+                assert_eq!(
+                    root.lookup_child(
+                        &current_task,
+                        &mut LookupContext::default(),
+                        "transient_err".into(),
+                    )
+                    .unwrap_err(),
+                    err
+                );
+                assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+
+                // A second lookup must still hit the backing directory (returning ENOENT now that
+                // the one-shot error cleared) rather than serving a cached negative from the error.
+                assert_eq!(
+                    root.lookup_child(
+                        &current_task,
+                        &mut LookupContext::default(),
+                        "transient_err".into(),
+                    )
+                    .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert_eq!(lookups.load(Ordering::SeqCst), n + 2);
+                root.entry.remove_child("transient_err".into(), &current_task.kernel().mounts);
+            }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fscrypt_aba_race_positive_lookup_keeps_nokey_and_uncached() {
+        spawn_kernel_and_run(async |current_task| {
+            let raw_key = [5u8; 64];
+            let crypt = Arc::new(CryptService::new(&[1; 32], &[2; 32], None));
+            let key_id = crypt.add_wrapping_key(&raw_key, 0).expect("add wrapping key");
+            let (fs, lookups) = create_counting_fs_with_options(
+                &current_task,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                CountingTestFs {
+                    cache_negative_dentries: true,
+                    crypt_service: Some(crypt.clone()),
+                    ..Default::default()
+                },
+            );
+            let root = Namespace::new(fs.clone()).root();
+            let enc = root
+                .create_node(&current_task, "enc".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create enc");
+            enc.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+
+            // A backing node representing a file resolved via its ciphertext no-key name while
+            // locked, plus a distinct plaintext node sharing that literal name once unlocked.
+            let nokey_name = "_nokey_aba_target";
+            let locked_node = fs.create_node_and_allocate_node_id(
+                CountingFileNode,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let locked_ino = locked_node.ino;
+            let plaintext_node = fs.create_node_and_allocate_node_id(
+                CountingFileNode,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let plaintext_ino = plaintext_node.ino;
+            dir_entries(&enc.entry.node)
+                .lock()
+                .insert(FsString::from(nokey_name), plaintext_node.clone());
+
+            // Simulate the ABA race on a positive lookup: the directory starts unlocked, the key
+            // is removed while lookup is in flight (so the backend resolves the no-key entry),
+            // and the same key is re-added before `get_or_create_child`'s post-lookup check runs.
+            let crypt_for_hook = crypt.clone();
+            let locked_for_hook = locked_node.clone();
+            *counting_fs(&fs).on_lookup.lock() = Some(Box::new(move |_dir, _name| {
+                crypt_for_hook.forget_wrapping_key(key_id, 0).expect("lock during lookup");
+                let readded =
+                    crypt_for_hook.add_wrapping_key(&raw_key, 0).expect("re-add during lookup");
+                assert_eq!(readded, key_id);
+                Some(Ok(locked_for_hook))
+            }));
+
+            let racy_entry = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), nokey_name.into())
+                .expect("racy lookup should return backend node");
+            assert_eq!(racy_entry.entry.node.ino, locked_ino);
+            assert!(
+                racy_entry.entry.has_nokey_name(),
+                "node resolved across key ABA transition must keep NO_KEY flag"
+            );
+
+            // Even while `racy_entry` is still held alive, it must NOT have been inserted into
+            // `enc.children`, so the next unlocked lookup hits the backend and resolves the
+            // plaintext node instead of returning the stale no-key entry.
+            let n = lookups.load(Ordering::SeqCst);
+            let unlocked_entry = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), nokey_name.into())
+                .expect("unlocked lookup must resolve plaintext node");
+            assert_eq!(unlocked_entry.entry.node.ino, plaintext_ino);
+            assert!(!unlocked_entry.entry.has_nokey_name());
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+
+            // A subsequent lookup without a race hits the cached unlocked entry.
+            let cached_entry = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), nokey_name.into())
+                .expect("cached unlocked lookup must succeed");
+            assert_eq!(cached_entry.entry.node.ino, plaintext_ino);
+            assert!(!cached_entry.entry.has_nokey_name());
+            assert_eq!(lookups.load(Ordering::SeqCst), n + 1);
+            drop(racy_entry);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fscrypt_unrelated_key_transition_does_not_disrupt_lookup_caching() {
+        spawn_kernel_and_run(async |current_task| {
+            let raw_key = [6u8; 64];
+            let other_raw_key = [7u8; 64];
+            let crypt = Arc::new(CryptService::new(&[1; 32], &[2; 32], None));
+            let key_id = crypt.add_wrapping_key(&raw_key, 0).expect("add wrapping key");
+            let (fs, lookups) = create_counting_fs_with_options(
+                &current_task,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                CountingTestFs {
+                    cache_negative_dentries: true,
+                    crypt_service: Some(crypt.clone()),
+                    ..Default::default()
+                },
+            );
+            let root = Namespace::new(fs.clone()).root();
+            let enc = root
+                .create_node(&current_task, "enc".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create enc");
+            enc.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+
+            let target = enc
+                .create_node(&current_task, "target".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create target");
+            let target_ino = target.entry.node.ino;
+            drop(target);
+            enc.entry.remove_child("target".into(), &current_task.kernel().mounts);
+
+            // 1. Positive hit while an unrelated key is added and removed in flight: the entry
+            // must stay unlocked (`!NO_KEY`) and cached, and `unlink` must still succeed.
+            let crypt_for_hit = crypt.clone();
+            *counting_fs(&fs).on_lookup.lock() = Some(Box::new(move |_dir, _name| {
+                let other_id =
+                    crypt_for_hit.add_wrapping_key(&other_raw_key, 1).expect("add unrelated key");
+                crypt_for_hit.forget_wrapping_key(other_id, 1).expect("remove unrelated key");
+                None
+            }));
+
+            let found = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), "target".into())
+                .expect("lookup target");
+            assert_eq!(found.entry.node.ino, target_ino);
+            assert!(
+                !found.entry.has_nokey_name(),
+                "unrelated key transition must not mark entry NO_KEY"
+            );
+            let n = lookups.load(Ordering::SeqCst);
+            let cached = enc
+                .lookup_child(&current_task, &mut LookupContext::default(), "target".into())
+                .expect("cached lookup target");
+            assert_eq!(cached.entry.node.ino, target_ino);
+            assert_eq!(lookups.load(Ordering::SeqCst), n, "hit should have been cached");
+            drop(cached);
+            drop(found);
+            enc.unlink(
+                &current_task,
+                "target".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink must succeed after unrelated key transition");
+
+            // 2. Negative miss while an unrelated key is added and removed in flight: the miss
+            // must still seed a negative entry.
+            let crypt_for_miss = crypt.clone();
+            *counting_fs(&fs).on_lookup.lock() = Some(Box::new(move |_dir, _name| {
+                let other_id =
+                    crypt_for_miss.add_wrapping_key(&other_raw_key, 1).expect("add unrelated key");
+                crypt_for_miss.forget_wrapping_key(other_id, 1).expect("remove unrelated key");
+                None
+            }));
+
+            assert_eq!(
+                enc.lookup_child(&current_task, &mut LookupContext::default(), "absent".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            let n = lookups.load(Ordering::SeqCst);
+            assert_eq!(
+                enc.lookup_child(&current_task, &mut LookupContext::default(), "absent".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(lookups.load(Ordering::SeqCst), n, "miss should have been cached");
         })
         .await;
     }
