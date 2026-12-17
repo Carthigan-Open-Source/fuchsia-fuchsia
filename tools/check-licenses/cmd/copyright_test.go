@@ -102,6 +102,7 @@ func TestCopyrightCommand_CommentPrefixes(t *testing.T) {
 		{"C++ source", ".cc", "//", false},
 		{"Uppercase C++", ".CC", "//", false},
 		{"Rust source", ".rs", "//", false},
+		{"JavaScript source", ".js", "//", false},
 		{"Kotlin source", ".kt", "//", false},
 		{"Assembly", ".asm", ";", false},
 		{"Batch script", ".bat", "rem", false},
