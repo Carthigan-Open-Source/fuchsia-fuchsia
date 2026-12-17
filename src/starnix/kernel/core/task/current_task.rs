@@ -1153,24 +1153,6 @@ impl CurrentTask {
         self.open_namespace_node_at(dir, path, flags, mode, resolve_flags)
     }
 
-    /// Resolves an existing `NamespaceNode` relative to `dir` using the same symlink and
-    /// trailing-slash directory enforcement semantics as `open_namespace_node_at`, without
-    /// opening the resolved node.
-    pub fn lookup_open_node_at(
-        &self,
-        dir: &NamespaceNode,
-        path: &FsStr,
-    ) -> Result<NamespaceNode, Errno> {
-        let mut context = LookupContext::default();
-        let (name, creation_status) =
-            self.resolve_open_path(&mut context, dir, path, FileMode::EMPTY, OpenFlags::empty())?;
-        debug_assert!(matches!(creation_status, CreationStatus::Existed));
-        if !name.entry.node.is_dir() && context.directory_mode == DirectoryMode::MustBeDirectory {
-            return error!(ENOTDIR);
-        }
-        Ok(name)
-    }
-
     pub fn open_namespace_node_at(
         &self,
         dir: NamespaceNode,
