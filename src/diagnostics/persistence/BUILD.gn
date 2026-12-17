@@ -64,6 +64,7 @@ rustc_library("lib") {
     "src/lib.rs",
     "src/provider.rs",
     "src/snapshot.rs",
+    "src/snapshot_writer.rs",
   ]
   crate_name = "persistence"
   edition = "2024"
@@ -84,7 +85,6 @@ rustc_library("lib") {
     "//sdk/rust/zx",
     "//src/lib/diagnostics/inspect/runtime/rust",
     "//src/lib/diagnostics/inspect/rust",
-    "//src/lib/diagnostics/reader",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
@@ -106,6 +106,7 @@ if (is_fuchsia) {
       "src/lib.rs",
       "src/provider.rs",
       "src/snapshot.rs",
+      "src/snapshot_writer.rs",
     ]
     edition = "2024"
     deps = [
@@ -119,7 +120,6 @@ if (is_fuchsia) {
              "//sdk/rust/zx",
              "//src/lib/diagnostics/inspect/runtime/rust",
              "//src/lib/diagnostics/inspect/rust",
-             "//src/lib/diagnostics/reader",
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia-async",
              "//src/lib/fuchsia-component",
@@ -132,7 +132,11 @@ if (is_fuchsia) {
              "//third_party/rust_crates:log",
              "//third_party/rust_crates:serde",
              "//third_party/rust_crates:serde_json",
-           ] + [ "//third_party/rust_crates:tempfile" ]
+           ] +
+           [
+             "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+             "//third_party/rust_crates:tempfile",
+           ]
     output_name = "persistence_lib_test"
     lint_config = "//build/config/rust/lints:clippy_warn_all"
   }

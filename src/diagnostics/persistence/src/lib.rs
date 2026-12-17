@@ -7,13 +7,13 @@
 mod cache;
 mod provider;
 mod snapshot;
+mod snapshot_writer;
 
 use crate::cache::rotate_active_to_previous_boot;
 use crate::provider::handle_previous_boot_data_provider;
 use crate::snapshot::SnapshotCollector;
 use anyhow::Error;
 use argh::FromArgs;
-use diagnostics_reader::ArchiveReader;
 use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_diagnostics_persistence as fpersistence;
 use fidl_fuchsia_hardware_power_statecontrol as fpower;
@@ -103,9 +103,7 @@ pub async fn main(_args: CommandLine) -> Result<(), Error> {
         "/svc/fuchsia.diagnostics.ArchiveAccessor.previous_boot",
     )?;
 
-    let mut reader = ArchiveReader::inspect();
-    reader.with_archive(proxy);
-    let collector = Arc::new(Mutex::new(SnapshotCollector::new(reader, cache_dir.to_path_buf())));
+    let collector = Arc::new(Mutex::new(SnapshotCollector::new(proxy, cache_dir.to_path_buf())));
 
     let period = MonotonicDuration::from_seconds(config.persistence_period_seconds);
     let collector_periodic = collector.clone();
