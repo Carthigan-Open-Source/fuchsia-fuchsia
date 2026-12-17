@@ -145,6 +145,9 @@ zx::result<zx::interrupt> Device::MapInterrupt(uint32_t which_irq) {
       if (which_irq != 0) {
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
+      if (!irqs_.legacy.is_valid()) {
+        return zx::error(ZX_ERR_BAD_HANDLE);
+      }
       status = irqs_.legacy.duplicate(ZX_RIGHT_SAME_RIGHTS, &interrupt);
       break;
     }
@@ -187,6 +190,9 @@ zx::result<zx::interrupt> Device::MapInterrupt(uint32_t which_irq) {
 }
 
 zx_status_t Device::SignalLegacyIrq(zx_instant_boot_t timestamp) {
+  if (!irqs_.legacy.is_valid()) {
+    return ZX_ERR_BAD_HANDLE;
+  }
   return irqs_.legacy.trigger(/*options=*/0, zx::time_boot(timestamp));
 }
 
