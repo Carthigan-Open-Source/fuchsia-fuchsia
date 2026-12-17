@@ -406,7 +406,7 @@ impl ServerOperation for GetOperation {
                 self.check_complete_and_update_state();
                 Ok(responses)
             }
-            ApplicationResponse::Put => {
+            ApplicationResponse::Put(_) => {
                 Err(Error::operation(OpCode::Get, "invalid application response to GET request"))
             }
         }

@@ -65,8 +65,8 @@ pub enum ApplicationResponse {
     /// The application responded successfully to the GET request by providing the data payload
     /// and informational headers.
     GetData((Vec<u8>, HeaderSet)),
-    /// The application responded successfully to the PUT request.
-    Put,
+    /// The application responded successfully to the PUT request with optional response headers.
+    Put(HeaderSet),
 }
 
 impl ApplicationResponse {
@@ -81,8 +81,8 @@ impl ApplicationResponse {
     }
 
     #[cfg(test)]
-    fn accept_put() -> Result<Self, ObexOperationError> {
-        Ok(ApplicationResponse::Put)
+    fn accept_put(headers: HeaderSet) -> Result<Self, ObexOperationError> {
+        Ok(ApplicationResponse::Put(headers))
     }
 }
 
@@ -405,10 +405,10 @@ impl ObexServer {
                 .await
                 .map(|x| ApplicationResponse::GetData(x)),
             Ok(OperationRequest::PutApplicationData(data, request_headers)) => {
-                self.handler.put(data, request_headers).await.map(|_| ApplicationResponse::Put)
+                self.handler.put(data, request_headers).await.map(ApplicationResponse::Put)
             }
             Ok(OperationRequest::DeleteApplicationData(request_headers)) => {
-                self.handler.delete(request_headers).await.map(|_| ApplicationResponse::Put)
+                self.handler.delete(request_headers).await.map(ApplicationResponse::Put)
             }
             Ok(OperationRequest::None) => return Ok(vec![]),
             Err(e) => {
@@ -792,7 +792,8 @@ mod tests {
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
         // Configure the handler to accept if called; it must not be invoked before CONNECT.
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
+        test_app.set_delete_response(Ok(HeaderSet::new()));
         test_app.set_response(Ok(HeaderSet::new()));
         test_app.set_get_response((vec![1, 2, 3], HeaderSet::new()));
 
@@ -851,7 +852,7 @@ mod tests {
         );
         assert_eq!(test_app.request_count(), 1);
 
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let headers = HeaderSet::from_headers(vec![
             Header::name("random object"),
             Header::EndOfBody(vec![1, 2, 3, 4, 5]),
@@ -901,7 +902,7 @@ mod tests {
             OpCode::Connect,
         );
 
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let headers = HeaderSet::from_headers(vec![
             Header::name("random object"),
             Header::EndOfBody(vec![1, 2, 3, 4, 5]),
@@ -1088,7 +1089,7 @@ mod tests {
         send_packet(&mut exec, &mut remote, put_request);
 
         // The ObexServer should receive the request and hand it to the profile. Profile accepts.
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
         // Verify profile received correct data.
         let (rec_data, rec_headers) = test_app.put_data();
@@ -1098,6 +1099,69 @@ mod tests {
         let expectation = |response: ResponsePacket| {
             assert_eq!(*response.code(), ResponseCode::Ok);
             assert!(response.headers().is_empty());
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::PutFinal);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn put_request_returns_response_headers_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let headers =
+            HeaderSet::from_headers(vec![Header::name("outbox"), Header::EndOfBody(vec![1, 2, 3])])
+                .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(headers));
+
+        test_app.set_put_response(Ok(HeaderSet::from_header(Header::name("0123456789ABCDEF"))));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Ok);
+            assert_eq!(
+                response.headers().get(&HeaderIdentifier::Name),
+                Some(&Header::name("0123456789ABCDEF"))
+            );
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::PutFinal);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn delete_request_returns_response_headers_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        send_packet(
+            &mut exec,
+            &mut remote,
+            RequestPacket::new_put_final(HeaderSet::from_header(Header::name("foo.txt"))),
+        );
+
+        test_app
+            .set_delete_response(Ok(HeaderSet::from_header(Header::Description("deleted".into()))));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        assert_eq!(test_app.delete_headers(), HeaderSet::from_header(Header::name("foo.txt")));
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Ok);
+            assert_eq!(
+                response.headers().get(&HeaderIdentifier::Description),
+                Some(&Header::Description("deleted".into()))
+            );
         };
         expect_response(&mut exec, &mut remote, expectation, OpCode::PutFinal);
     }
@@ -1150,7 +1214,7 @@ mod tests {
 
         // The entire request is complete and the Obex Server should hand it to the application.
         // Verify profile received correct data.
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
         let (rec_data, rec_headers) = test_app.put_data();
         assert_eq!(rec_data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
@@ -1180,8 +1244,9 @@ mod tests {
         send_packet(&mut exec, &mut remote, put_request);
 
         // The ObexServer should receive the request and hand it to the profile. Profile accepts.
-        test_app.set_put_response(Ok(()));
+        test_app.set_delete_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        assert_eq!(test_app.delete_headers(), HeaderSet::from_header(Header::name("foo.txt")));
 
         let expectation = |response: ResponsePacket| {
             assert_eq!(*response.code(), ResponseCode::Ok);
@@ -1431,7 +1496,7 @@ mod tests {
             HeaderSet::from_headers(vec![Header::name("fresh.txt"), Header::EndOfBody(vec![4, 5])])
                 .unwrap();
         send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(fresh_headers));
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
         let (rec_data, rec_headers) = test_app.put_data();
@@ -1490,7 +1555,7 @@ mod tests {
         let put_request =
             RequestPacket::new_put_final(HeaderSet::from_header(Header::EndOfBody(vec![9, 9])));
         send_packet(&mut exec, &mut remote, put_request);
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
         expect_response(
             &mut exec,
@@ -1604,7 +1669,7 @@ mod tests {
             HeaderSet::from_headers(vec![Header::name("fresh.txt"), Header::EndOfBody(vec![7, 8])])
                 .unwrap();
         send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(fresh_headers));
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
         let (rec_data, rec_headers) = test_app.put_data();
@@ -1676,7 +1741,7 @@ mod tests {
             &mut remote,
             RequestPacket::new_put_final(HeaderSet::from_header(Header::EndOfBody(vec![4, 5]))),
         );
-        test_app.set_put_response(Ok(()));
+        test_app.set_put_response(Ok(HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
         let (rec_data, rec_headers) = test_app.put_data();

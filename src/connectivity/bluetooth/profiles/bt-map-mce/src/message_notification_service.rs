@@ -348,7 +348,11 @@ impl ObexServerHandler for ServerHandler {
 
     /// Checks if the put request is the SendEvent from MAP v1.4.3
     /// Section 5.1.
-    async fn put(&mut self, data: Vec<u8>, headers: HeaderSet) -> Result<(), ObexOperationError> {
+    async fn put(
+        &mut self,
+        data: Vec<u8>,
+        headers: HeaderSet,
+    ) -> Result<HeaderSet, ObexOperationError> {
         let received_time = fasync::MonotonicInstant::now();
         // Check connection ID.
         if !headers.contains_header(&HeaderIdentifier::ConnectionId) {
@@ -388,7 +392,7 @@ impl ObexServerHandler for ServerHandler {
         let maybe_notification: Result<Notification, _> = (&event_report).try_into();
         let Ok(mut notification) = maybe_notification else {
             warn!(e:% = maybe_notification.err().unwrap();  "Failed to convert event report to notification: {event_report:?}");
-            return Ok(());
+            return Ok(HeaderSet::new());
         };
 
         // Send the notification to the FIDL server end.
@@ -397,16 +401,16 @@ impl ObexServerHandler for ServerHandler {
             .notification_sender
             .unbounded_send((notification, received_time))
             .inspect_err(|err| warn!(err:%; "Failed to relay notification"));
-        Ok(())
+        Ok(HeaderSet::new())
     }
 
-    async fn delete(&mut self, headers: HeaderSet) -> Result<(), ObexOperationError> {
+    async fn delete(&mut self, headers: HeaderSet) -> Result<HeaderSet, ObexOperationError> {
         // Unlike other handler methods, we don't return an error and just ignore delete requests
         // since underlying OBEX operation is still PUT so it's not totally unexpected.
         warn!(
             "Received unexpected OBEX DELETE operation for headers: {headers:?}. Ignoring request"
         );
-        Ok(())
+        Ok(HeaderSet::new())
     }
 }
 
