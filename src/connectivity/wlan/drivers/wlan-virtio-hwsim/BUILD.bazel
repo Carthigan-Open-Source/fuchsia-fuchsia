@@ -39,6 +39,7 @@ rust_driver(
         "src/lib.rs",
         "src/netlink.rs",
         "src/netlink/nlas.rs",
+        "src/phy.rs",
     ],
     edition = "2024",
     output_name = "wlan-virtio-hwsim",
