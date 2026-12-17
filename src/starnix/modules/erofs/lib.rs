@@ -29,7 +29,7 @@ use fidl_fuchsia_storage_mapping::{FileMapperMarker, FileSessionMarker};
 use fs_args::MountParams;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_runtime::UtcInstant;
-use starnix_core::fs::fuchsia::RemoteFs;
+use starnix_core::fs::fuchsia::{RemoteFs, reject_attr_overrides};
 use starnix_core::mm::ProtectionFlags;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::task::CurrentTask;
@@ -480,6 +480,7 @@ pub fn new_fs(
     if options.params.get(FsStr::new(b"casefold")).is_some() {
         return Err(errno!(EINVAL));
     }
+    reject_attr_overrides(&options)?;
 
     let fsoffset = options.params.get_as::<u64>(b"fsoffset")?;
     let page_size = zx::system_get_page_size() as u64;
@@ -842,7 +843,17 @@ mod tests {
                 .node()
                 .truncate(current_task, &current_task.fs().root().mount, 8192)
                 .expect("truncate /image.bin");
-            for bad_param in [b"fsoffset=100".as_slice(), b"fsoffset=8192", b"fsoffset=16384"] {
+            for bad_param in [
+                b"fsoffset=100".as_slice(),
+                b"fsoffset=8192",
+                b"fsoffset=16384",
+                b"uid=1036",
+                b"gid=1007",
+                b"fmode=0640",
+                b"dmode=0750",
+                b"uid",
+                b"fmode",
+            ] {
                 let options = FileSystemOptions {
                     source: "/image.bin".into(),
                     flags: FileSystemFlags::RDONLY.into(),

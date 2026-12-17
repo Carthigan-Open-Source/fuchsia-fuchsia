@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::remote::parse_casefold_option;
+use super::remote::{parse_casefold_option, reject_attr_overrides};
 use crate::fs::fuchsia::RemoteFs;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
@@ -432,6 +432,7 @@ pub fn new_remote_vol(
 ) -> Result<FileSystemHandle, Errno> {
     let kernel = current_task.kernel();
     parse_casefold_option(&options)?;
+    reject_attr_overrides(&options)?;
     // TODO(https://fxbug.dev/460156877): Starnix cannot handle multiple volumes.
     let volume_provider = current_task
         .kernel()
@@ -849,6 +850,30 @@ mod test {
         })
         .await;
         fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_new_remote_vol_rejects_attr_overrides() {
+        spawn_kernel_and_run(async move |current_task| {
+            // Reject `uid`/`gid`/`fmode`/`dmode` (including valueless flags) before contacting
+            // `StarnixVolumeProvider`, creating keys, running fsck, or mounting.
+            for raw in [
+                b"uid=1036".as_slice(),
+                b"gid=1007",
+                b"fmode=0640",
+                b"dmode=0750",
+                b"uid",
+                b"fmode",
+            ] {
+                let options = FileSystemOptions {
+                    flags: FileSystemFlags::RDONLY.into(),
+                    params: MountParams::parse(raw.into()).expect("parse params"),
+                    ..Default::default()
+                };
+                assert_eq!(new_remote_vol(&current_task, options).unwrap_err(), errno!(EINVAL));
+            }
+        })
+        .await;
     }
 
     #[::fuchsia::test(threads = 2)]
