@@ -346,7 +346,6 @@ fuchsia_package("bootstrap_eng.bootfs_files_package") {
   testonly = true
   deps = [
     "//src/devices/acpi/bin/acpidump:bootfs",
-    "//src/devices/block/bin/blktest:bootfs",
     "//src/devices/block/bin/sdio:bootfs",
     "//src/devices/cpu/bin/cpuctl:bootfs",
     "//src/devices/gpio/bin/gpioutil:bootfs",

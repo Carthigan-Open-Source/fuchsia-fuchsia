@@ -15,7 +15,9 @@ fx_cc_binary(
     ],
     build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
     visibility = [
+        "//src/devices/block/bin:__pkg__",
         "//src/devices/block/drivers/ftl/tests:__pkg__",
+        "//src/devices/block/drivers/ufs/test/e2e:__pkg__",
         "//src/devices/block/drivers/usb-mass-storage:__pkg__",
     ],
     deps = [
