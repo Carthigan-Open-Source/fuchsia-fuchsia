@@ -7,8 +7,9 @@ use crate::mm::MemoryManager;
 use crate::security;
 use crate::signals::SignalActions;
 use crate::task::{
-    CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid, RobustListHeadPtr, Task, TaskBuilder,
-    ThreadGroup, ThreadGroupParent, ThreadGroupReadGuard, UnpublishedTask,
+    AbstractVsockSocketNamespace, CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid,
+    RobustListHeadPtr, Task, TaskBuilder, ThreadGroup, ThreadGroupParent, ThreadGroupReadGuard,
+    UnpublishedTask,
 };
 use crate::vfs::{FsContext, Namespace, SharedFdTable};
 use starnix_sync::allow_subclass;
@@ -382,7 +383,7 @@ where
             root_fs,
             creds,
             Arc::clone(&kernel.default_abstract_socket_namespace),
-            Arc::clone(&kernel.default_abstract_vsock_namespace),
+            kernel.expando.get::<AbstractVsockSocketNamespace>(),
             Default::default(),
             None,
             Default::default(),

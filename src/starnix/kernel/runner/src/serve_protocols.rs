@@ -26,13 +26,14 @@ use futures::{
 use starnix_core::execution::{create_init_child_process, execute_task_with_prerun_result};
 use starnix_core::fs::fuchsia::create_fuchsia_pipe;
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
-use starnix_core::task::{CurrentTask, ExitStatus, Kernel, ProcessEntryRef};
+use starnix_core::task::{
+    AbstractVsockSocketNamespace, CurrentTask, ExitStatus, Kernel, ProcessEntryRef,
+};
 use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
 use starnix_core::vfs::file_server::serve_file_at_with_flags;
-use starnix_core::vfs::socket::VsockSocket;
 use starnix_core::vfs::{FdFlags, FileHandle};
 use starnix_logging::{log_error, log_warn};
-use starnix_modules::{Framebuffer, create_main_and_replica};
+use starnix_modules::{Framebuffer, VsockSocket, create_main_and_replica};
 use starnix_task_command::TaskCommand;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
@@ -305,8 +306,9 @@ async fn connect_to_vsock(
     bridge_socket: fidl::Socket,
     system_task: &CurrentTask,
 ) -> Result<(), Error> {
+    let vsock_ns = system_task.kernel().expando.get::<AbstractVsockSocketNamespace>();
     let socket = loop {
-        if let Ok(socket) = system_task.kernel().default_abstract_vsock_namespace.lookup(&port) {
+        if let Ok(socket) = vsock_ns.lookup(&port) {
             break socket;
         };
         fasync::Timer::new(fasync::MonotonicDuration::from_millis(100).after_now()).await;

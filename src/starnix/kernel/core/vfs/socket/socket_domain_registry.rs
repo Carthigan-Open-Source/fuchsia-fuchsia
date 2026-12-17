@@ -348,18 +348,23 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_unregistered_qipcrtr_returns_eafnosupport() {
+    async fn test_unregistered_modular_domains_return_eafnosupport() {
         spawn_kernel_and_run(async |current_task| {
-            let err = Socket::new(
-                current_task,
-                SocketDomain::Qipcrtr,
-                SocketType::Datagram,
-                SocketProtocol::default(),
-                /* kernel_private = */ false,
-            )
-            .err()
-            .expect("unregistered qipcrtr domain must fail");
-            assert_eq!(err, errno!(EAFNOSUPPORT));
+            for (domain, socket_type) in [
+                (SocketDomain::Qipcrtr, SocketType::Datagram),
+                (SocketDomain::Vsock, SocketType::Stream),
+            ] {
+                let err = Socket::new(
+                    current_task,
+                    domain,
+                    socket_type,
+                    SocketProtocol::default(),
+                    /* kernel_private = */ false,
+                )
+                .err()
+                .expect("unregistered modular domain must fail");
+                assert_eq!(err, errno!(EAFNOSUPPORT));
+            }
         })
         .await;
     }

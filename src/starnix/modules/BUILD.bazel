@@ -79,6 +79,7 @@ rustc_library(
         "//src/starnix/modules/rtc",
         "//src/starnix/modules/selinuxfs",
         "//src/starnix/modules/socket_qipcrtr",
+        "//src/starnix/modules/socket_vsock",
         "//src/starnix/modules/system_mode",
         "//src/starnix/modules/thermal",
         "//src/starnix/modules/touch_power_policy",

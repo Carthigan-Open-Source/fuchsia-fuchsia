@@ -4,7 +4,7 @@
 
 use super::{
     SocketAddress, SocketBpfState, SocketDomain, SocketDomainRegistry, SocketFile,
-    SocketMessageFlags, SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket, VsockSocket,
+    SocketMessageFlags, SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket,
     ZxioBackedSocket, new_netlink_socket,
 };
 use crate::mm::MemoryAccessorExt;
@@ -330,7 +330,6 @@ fn create_socket_ops(
 
     match domain {
         SocketDomain::Unix => Ok(Box::new(UnixSocket::new(socket_type))),
-        SocketDomain::Vsock => Ok(Box::new(VsockSocket::new(socket_type))),
         SocketDomain::Inet | SocketDomain::Inet6 | SocketDomain::Packet => {
             Ok(Box::new(ZxioBackedSocket::new(current_task, domain, socket_type, protocol)?))
         }
@@ -342,7 +341,7 @@ fn create_socket_ops(
             );
             Ok(Box::new(UnixSocket::new(SocketType::Datagram)))
         }
-        SocketDomain::Qipcrtr => error!(EAFNOSUPPORT),
+        SocketDomain::Vsock | SocketDomain::Qipcrtr => error!(EAFNOSUPPORT),
     }
 }
 

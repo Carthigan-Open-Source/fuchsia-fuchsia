@@ -13,7 +13,6 @@ mod socket_generic_netlink;
 mod socket_netlink;
 mod socket_types;
 mod socket_unix;
-mod socket_vsock;
 
 pub mod syscalls;
 
@@ -27,4 +26,3 @@ pub use socket_generic_netlink::*;
 pub use socket_netlink::*;
 pub use socket_types::*;
 pub use socket_unix::*;
-pub use socket_vsock::*;

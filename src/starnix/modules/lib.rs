@@ -74,6 +74,8 @@ pub use starnix_modules_remote_bundle::RemoteBundle;
 use starnix_modules_rtc::rtc_device_init;
 use starnix_modules_selinuxfs::selinux_fs;
 use starnix_modules_socket_qipcrtr::new_qipcrtr_socket;
+pub use starnix_modules_socket_vsock::VsockSocket;
+use starnix_modules_socket_vsock::new_vsock_socket;
 use starnix_modules_system_mode::init_system_mode;
 use starnix_modules_touch_power_policy::TouchPowerPolicyDevice;
 use starnix_modules_tracefs::TraceFs;
@@ -441,6 +443,7 @@ pub fn register_common_file_systems(kernel: &Kernel) {
 pub fn register_common_socket_domains(kernel: &Kernel) {
     let registry = kernel.expando.get::<SocketDomainRegistry>();
     registry.register(SocketDomain::Qipcrtr, new_qipcrtr_socket);
+    registry.register(SocketDomain::Vsock, new_vsock_socket);
 }
 
 pub fn register_common_syscalls(kernel: &Kernel) {

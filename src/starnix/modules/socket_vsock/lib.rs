@@ -2,10 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::task::{CurrentTask, EventHandler, WaitCanceler, WaitQueue, Waiter};
-use crate::vfs::FileHandle;
-use crate::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
-use crate::vfs::socket::{
+#![recursion_limit = "256"]
+
+use starnix_core::task::{CurrentTask, EventHandler, WaitCanceler, WaitQueue, Waiter};
+use starnix_core::vfs::FileHandle;
+use starnix_core::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
+use starnix_core::vfs::socket::{
     AcceptQueue, DEFAULT_LISTEN_BACKLOG, Socket, SocketAddress, SocketDomain, SocketHandle,
     SocketMessageFlags, SocketOps, SocketPeer, SocketProtocol, SocketShutdownFlags, SocketType,
 };
@@ -18,6 +20,15 @@ use starnix_uapi::{errno, error, ucred};
 
 // An implementation of AF_VSOCK.
 // See https://man7.org/linux/man-pages/man7/vsock.7.html
+
+/// Factory function for registering `SocketDomain::Vsock` in `SocketDomainRegistry`.
+pub fn new_vsock_socket(
+    _current_task: &CurrentTask,
+    socket_type: SocketType,
+    _protocol: SocketProtocol,
+) -> Result<Box<dyn SocketOps>, Errno> {
+    Ok(Box::new(VsockSocket::new(socket_type)))
+}
 
 pub struct VsockSocket {
     inner: LockDepMutex<VsockSocketInner, VsockSocketInnerLock>,
@@ -307,20 +318,24 @@ impl VsockSocketInner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::fuchsia::create_fuchsia_pipe;
-    use crate::mm::PAGE_SIZE;
-    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
-    use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::EpollFileObject;
-    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use crate::vfs::socket::SocketFile;
     use futures::executor::block_on;
+    use starnix_core::fs::fuchsia::create_fuchsia_pipe;
+    use starnix_core::mm::PAGE_SIZE;
+    use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::vfs::EpollFileObject;
+    use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use starnix_core::vfs::socket::{SocketDomainRegistry, SocketFile};
     use starnix_uapi::vfs::EpollEvent;
-    use syncio::Zxio;
 
     #[::fuchsia::test]
     async fn test_vsock_socket() {
         spawn_kernel_and_run(async |current_task| {
+            current_task
+                .kernel()
+                .expando
+                .get::<SocketDomainRegistry>()
+                .register(SocketDomain::Vsock, new_vsock_socket);
             let (fs1, fs2) = fidl::Socket::create_stream();
             const VSOCK_PORT: u32 = 5555;
 
@@ -381,6 +396,10 @@ mod tests {
     async fn test_vsock_write_while_read() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
+            kernel
+                .expando
+                .get::<SocketDomainRegistry>()
+                .register(SocketDomain::Vsock, new_vsock_socket);
             let (fs1, fs2) = fidl::Socket::create_stream();
             let socket = Socket::new(
                 &current_task,
@@ -432,10 +451,14 @@ mod tests {
     #[::fuchsia::test]
     async fn test_vsock_poll() {
         spawn_kernel_and_run(async |current_task| {
+            current_task
+                .kernel()
+                .expando
+                .get::<SocketDomainRegistry>()
+                .register(SocketDomain::Vsock, new_vsock_socket);
             let (client, server) = zx::Socket::create_stream();
             let pipe = create_fuchsia_pipe(&current_task, client, OpenFlags::RDWR)
                 .expect("create_fuchsia_pipe");
-            let server_zxio = Zxio::create(server.into_handle()).expect("Zxio::create");
             let socket_object = Socket::new(
                 &current_task,
                 SocketDomain::Vsock,
@@ -472,7 +495,7 @@ mod tests {
             let fds = epoll_file.wait(&current_task, 1, zx::MonotonicInstant::ZERO).expect("wait");
             assert!(fds.is_empty());
 
-            assert_eq!(server_zxio.write(&[0]).expect("write"), 1);
+            assert_eq!(server.write(&[0]).expect("write"), 1);
 
             assert_eq!(
                 socket.query_events(&current_task),

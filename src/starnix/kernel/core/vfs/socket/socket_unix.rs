@@ -3507,15 +3507,94 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_seqpacket_read_or_eof_eafnosupport_for_non_unix() {
+        struct NonUnixSocketOps;
+        impl SocketOps for NonUnixSocketOps {
+            fn connect(
+                &self,
+                _socket: &SocketHandle,
+                _current_task: &CurrentTask,
+                _peer: SocketPeer,
+            ) -> Result<(), Errno> {
+                unreachable!()
+            }
+            fn listen(
+                &self,
+                _socket: &Socket,
+                _backlog: i32,
+                _credentials: ucred,
+            ) -> Result<(), Errno> {
+                unreachable!()
+            }
+            fn accept(
+                &self,
+                _socket: &Socket,
+                _current_task: &CurrentTask,
+            ) -> Result<SocketHandle, Errno> {
+                unreachable!()
+            }
+            fn bind(
+                &self,
+                _socket: &Socket,
+                _current_task: &CurrentTask,
+                _socket_address: SocketAddress,
+            ) -> Result<(), Errno> {
+                unreachable!()
+            }
+            fn read(
+                &self,
+                _socket: &Socket,
+                _current_task: &CurrentTask,
+                _data: &mut dyn OutputBuffer,
+                _flags: SocketMessageFlags,
+            ) -> Result<MessageReadInfo, Errno> {
+                unreachable!()
+            }
+            fn write(
+                &self,
+                _socket: &Socket,
+                _current_task: &CurrentTask,
+                _data: &mut dyn InputBuffer,
+                _dest_address: &mut Option<SocketAddress>,
+                _ancillary_data: &mut Vec<AncillaryData>,
+            ) -> Result<usize, Errno> {
+                unreachable!()
+            }
+            fn wait_async(
+                &self,
+                _socket: &Socket,
+                _current_task: &CurrentTask,
+                _waiter: &Waiter,
+                _events: FdEvents,
+                _handler: EventHandler,
+            ) -> WaitCanceler {
+                unreachable!()
+            }
+            fn query_events(
+                &self,
+                _socket: &Socket,
+                _current_task: &CurrentTask,
+            ) -> Result<FdEvents, Errno> {
+                unreachable!()
+            }
+            fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
+                unreachable!()
+            }
+            fn close(&self, _current_task: &CurrentTask, _socket: &Socket) {}
+            fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
+                unreachable!()
+            }
+            fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
+                unreachable!()
+            }
+        }
+
         spawn_kernel_and_run(async |current_task| {
-            let non_unix_socket = Socket::new(
-                current_task,
+            let non_unix_socket = Socket::new_with_ops_and_info(
+                Box::new(NonUnixSocketOps),
                 SocketDomain::Vsock,
                 SocketType::SeqPacket,
                 SocketProtocol::default(),
-                false,
-            )
-            .expect("non-unix socket");
+            );
             let mut output_buffer = VecOutputBuffer::new(16);
             assert_eq!(
                 UnixSocket::read_seqpacket_or_eof(
