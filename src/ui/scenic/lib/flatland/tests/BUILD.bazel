@@ -1,0 +1,73 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "unittests",
+    srcs = [
+        "flatland_factory_unittest.cc",
+        "flatland_manager_unittest.cc",
+        "flatland_presenter_unittest.cc",
+        "flatland_unittest.cc",
+        "flatland_unittest.h",
+        "global_matrix_data_unittest.cc",
+        "global_resolved_layers_unittest.cc",
+        "global_topology_data_unittest.cc",
+        "global_transform_data_unittest.cc",
+        "hanging_get_helper_unittest.cc",
+        "link_system_unittest.cc",
+        "logging_event_loop.cc",
+        "logging_event_loop.h",
+        "mock_flatland_presenter.h",
+        "mock_image_importer.h",
+        "scene_dumper_unittest.cc",
+        "transform_graph_unittest.cc",
+        "trusted_flatland_factory_unittest.cc",
+        "uber_struct_system_unittest.cc",
+    ],
+    build_flags = ["//src/ui/scenic/lib/utils:pmr_stack_arena_config"],
+    # TODO(https://fxbug.dev/379153784): In GN, -Wno-unused-variable is
+    # inherited from //src/ui/lib/escher:vk_mem_alloc_error_suppression
+    # public_configs.
+    # TODO(https://fxbug.dev/570694755): In GN, -Wno-shorten-64-to-32 is
+    # inherited transitively from //third_party/protobuf:protobuf_config
+    # public_configs, which Bazel does not propagate.
+    # @bazel2gn:skip
+    copts = [
+        "-Wno-shorten-64-to-32",
+        "-Wno-unused-variable",
+    ],
+    gn_output_name = "flatland_unittests",
+    visibility = [
+        "//src/ui/scenic:__pkg__",
+        "//src/ui/scenic/lib/flatland:__pkg__",
+    ],
+    deps = [
+        "//:glm",
+        "//sdk/fidl/fuchsia.scenic.scheduling:fuchsia.scenic.scheduling_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/lib/escher/geometry:escher_geometry",
+        "//src/ui/scenic/lib/flatland",
+        "//src/ui/scenic/lib/flatland/image_import",
+        "//src/ui/scenic/lib/flatland/image_import:testing",
+        "//src/ui/scenic/lib/scenic/util",
+        "//src/ui/scenic/lib/scheduling:frame_scheduler",
+        "//src/ui/scenic/lib/scheduling/tests/mocks:frame_scheduler_mocks",
+        "//src/ui/scenic/lib/utils",
+        "//src/ui/scenic/tests:promise",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
