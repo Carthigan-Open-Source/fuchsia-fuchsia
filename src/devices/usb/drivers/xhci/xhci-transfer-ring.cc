@@ -315,32 +315,50 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
   return AllocBuffer(&container);
 }
 
+void TransferRing::DetachEventRing() {
+  fbl::AutoLock l(&mutex_);
+  ring_ = nullptr;
+}
 zx_status_t TransferRing::DeinitIfActive() {
+  TakeBuffersAndDeinitIfActive(nullptr);
+  return ZX_OK;
+}
+void TransferRing::TakeBuffersAndDeinitIfActive(
+    fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out) {
   fbl::AutoLock l(&mutex_);
   if (!trbs_) {
-    return ZX_OK;
+    return;
   }
-  return DeinitLocked();
+  DeinitLocked(out);
 }
 zx_status_t TransferRing::Deinit() {
   fbl::AutoLock l(&mutex_);
   if (!trbs_) {
     return ZX_ERR_BAD_STATE;
   }
-  return DeinitLocked();
+  DeinitLocked();
+  return ZX_OK;
 }
-zx_status_t TransferRing::DeinitLocked() {
+void TransferRing::DeinitLocked(
+    fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out) {
   trbs_ = nullptr;
+  trb_start_phys_ = 0;
   dequeue_trb_ = nullptr;
+  capacity_ = 0;
   pcs_ = true;
-  buffers_.clear();
+  stalled_ = false;
+  if (out != nullptr) {
+    out->splice(out->end(), buffers_);
+  } else {
+    buffers_.clear();
+  }
   virt_to_buffer_.clear();
   isochronous_ = false;
   phys_to_buffer_.clear();
   if (ring_) {
     ring_->RemovePressure();
+    ring_ = nullptr;
   }
-  return ZX_OK;
 }
 
 CRCR TransferRing::TransferRing::phys(uint8_t cap_length) {
@@ -587,6 +605,9 @@ zx::result<ContiguousTRBInfo> TransferRing::AllocateContiguous(size_t count) {
 }
 
 zx_status_t TransferRing::AllocBuffer(dma_buffer::ContiguousBuffer** out) {
+  if (ring_ == nullptr) {
+    return ZX_ERR_BAD_STATE;
+  }
   std::unique_ptr<dma_buffer::ContiguousBuffer> buffer;
   {
     std::unique_ptr<dma_buffer::ContiguousBuffer> buffer_tmp;
