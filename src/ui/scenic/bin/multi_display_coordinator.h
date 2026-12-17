@@ -31,16 +31,25 @@ class MultiDisplayCoordinator {
         set_compositor_power_mode;
     fit::function<void(std::shared_ptr<const scheduling::VsyncTiming>, scheduling::SchedulingMode)>
         set_vsync_timing;
+    fit::function<void(zx::time_monotonic)> on_hardware_vsync_edge;
     fit::function<bool(display::DisplayId)> has_renderables;
     fit::function<void()> force_render_frame;
     fit::function<void(display::DisplayId, zx::time, zx::duration)> notify_expected_present;
   };
 
   explicit MultiDisplayCoordinator(Callbacks callbacks);
+  ~MultiDisplayCoordinator();
+
+  MultiDisplayCoordinator(const MultiDisplayCoordinator&) = delete;
+  MultiDisplayCoordinator& operator=(const MultiDisplayCoordinator&) = delete;
+  MultiDisplayCoordinator(MultiDisplayCoordinator&&) = delete;
+  MultiDisplayCoordinator& operator=(MultiDisplayCoordinator&&) = delete;
 
   // Marks `DefaultFrameScheduler` as initialized so subsequent display add/remove/power changes can
-  // safely update active VSync timing.
-  void MarkFrameSchedulerInitialized();
+  // safely update active VSync timing, and attaches `on_hardware_vsync_edge` to `initial_display`
+  // when provided.
+  void MarkFrameSchedulerInitialized(
+      const std::shared_ptr<display::Display>& initial_display = nullptr);
 
   // Updates active frame scheduler timing when a display is added (after scheduler initialization).
   void OnDisplayAdded();
@@ -61,8 +70,11 @@ class MultiDisplayCoordinator {
   void NotifyExpectedPresent(zx::time expected_present_time, zx::duration frame_interval);
 
  private:
+  void SetHardwareVsyncEdgeDisplay(const std::shared_ptr<display::Display>& next);
+
   Callbacks callbacks_;
   bool frame_scheduler_initialized_ = false;
+  std::weak_ptr<display::Display> hardware_vsync_edge_display_;
 };
 
 }  // namespace scenic_impl

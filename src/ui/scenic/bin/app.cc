@@ -394,7 +394,7 @@ void App::InitializeServices(escher::EscherUniquePtr escher,
   }
 
   InitializeGraphics(display);
-  InitializeHeartbeat(*display);
+  InitializeHeartbeat(display);
   InitializeInput();
 }
 
@@ -629,6 +629,9 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
         .set_vsync_timing = [this](std::shared_ptr<const scheduling::VsyncTiming> timing,
                                    scheduling::SchedulingMode mode) {
           frame_scheduler_.SetVsyncTiming(std::move(timing), mode);
+        },
+        .on_hardware_vsync_edge = [this](zx::time_monotonic timestamp) {
+          frame_scheduler_.OnHardwareVsyncEdge(timestamp);
         },
         .has_renderables = [this](display::DisplayId display_id) {
           auto target_display = flatland_manager_->GetFlatlandDisplayForRendering(display_id);
@@ -899,7 +902,7 @@ void App::InitializeInput() {
           }) == ZX_OK);
 }
 
-void App::InitializeHeartbeat(display::Display& display) {
+void App::InitializeHeartbeat(const std::shared_ptr<display::Display>& display) {
   TRACE_DURATION("gfx", "App::InitializeHeartbeat");
 
   // Initialize `ViewTreeSnapshotter`
@@ -941,7 +944,7 @@ void App::InitializeHeartbeat(display::Display& display) {
 
   // Set up what to do each time a `FrameScheduler` event fires.
   frame_scheduler_.Initialize(
-      display.vsync_timing(),
+      display->vsync_timing(),
       /*update_sessions*/
       [this](auto& sessions_to_update, auto trace_id) {
         TRACE_DURATION("gfx", "App update_sessions");
@@ -990,8 +993,8 @@ void App::InitializeHeartbeat(display::Display& display) {
         flatland_engine_->RenderScheduledFrame(frame_number, presentation_time, raw_displays,
                                                std::move(frame_presented_callback));
       },
-      display.vrr_config().has_value() ? scheduling::SchedulingMode::kVrr
-                                       : scheduling::SchedulingMode::kFixedRate,
+      display->vrr_config().has_value() ? scheduling::SchedulingMode::kVrr
+                                        : scheduling::SchedulingMode::kFixedRate,
       /*notify_expected_present*/
       [this](zx::time expected_present_time, zx::duration frame_interval) {
         TRACE_DURATION("gfx", "App notify_expected_present");
@@ -1000,10 +1003,11 @@ void App::InitializeHeartbeat(display::Display& display) {
         }
         multi_display_coordinator_->NotifyExpectedPresent(expected_present_time, frame_interval);
       });
-  display.SetHardwareVsyncEdgeCallback(
-      [this](zx::time_monotonic timestamp) { frame_scheduler_.OnHardwareVsyncEdge(timestamp); });
   if (multi_display_coordinator_) {
-    multi_display_coordinator_->MarkFrameSchedulerInitialized();
+    multi_display_coordinator_->MarkFrameSchedulerInitialized(display);
+  } else {
+    display->SetHardwareVsyncEdgeCallback(
+        [this](zx::time_monotonic timestamp) { frame_scheduler_.OnHardwareVsyncEdge(timestamp); });
   }
 }
 

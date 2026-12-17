@@ -97,7 +97,7 @@ class App {
                           std::shared_ptr<display::Display> display);
   void InitializeGraphics(std::shared_ptr<display::Display> display);
 
-  void InitializeHeartbeat(display::Display& display);
+  void InitializeHeartbeat(const std::shared_ptr<display::Display>& display);
 
   void InitializeInput();
 

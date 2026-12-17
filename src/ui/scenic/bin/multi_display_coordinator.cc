@@ -15,13 +15,18 @@ MultiDisplayCoordinator::MultiDisplayCoordinator(Callbacks callbacks)
   FX_DCHECK(callbacks_.is_display_dark);
   FX_DCHECK(callbacks_.set_compositor_power_mode);
   FX_DCHECK(callbacks_.set_vsync_timing);
+  FX_DCHECK(callbacks_.on_hardware_vsync_edge);
   FX_DCHECK(callbacks_.has_renderables);
   FX_DCHECK(callbacks_.force_render_frame);
   FX_DCHECK(callbacks_.notify_expected_present);
 }
 
-void MultiDisplayCoordinator::MarkFrameSchedulerInitialized() {
+MultiDisplayCoordinator::~MultiDisplayCoordinator() { SetHardwareVsyncEdgeDisplay(nullptr); }
+
+void MultiDisplayCoordinator::MarkFrameSchedulerInitialized(
+    const std::shared_ptr<display::Display>& initial_display) {
   frame_scheduler_initialized_ = true;
+  SetHardwareVsyncEdgeDisplay(initial_display);
 }
 
 void MultiDisplayCoordinator::OnDisplayAdded() { UpdateActiveFrameSchedulerTiming(); }
@@ -38,8 +43,31 @@ void MultiDisplayCoordinator::UpdateActiveFrameSchedulerTiming() {
                                                   ? scheduling::SchedulingMode::kVrr
                                                   : scheduling::SchedulingMode::kFixedRate;
       callbacks_.set_vsync_timing(display->vsync_timing(), mode);
+      SetHardwareVsyncEdgeDisplay(display);
       return;
     }
+  }
+  SetHardwareVsyncEdgeDisplay(nullptr);
+}
+
+void MultiDisplayCoordinator::SetHardwareVsyncEdgeDisplay(
+    const std::shared_ptr<display::Display>& next) {
+  std::shared_ptr<display::Display> prev = hardware_vsync_edge_display_.lock();
+  if (prev.get() == next.get()) {
+    if (!next) {
+      hardware_vsync_edge_display_.reset();
+    }
+    return;
+  }
+  if (prev) {
+    prev->SetHardwareVsyncEdgeCallback(nullptr);
+  }
+  if (next) {
+    next->SetHardwareVsyncEdgeCallback(
+        [this](zx::time_monotonic timestamp) { callbacks_.on_hardware_vsync_edge(timestamp); });
+    hardware_vsync_edge_display_ = next;
+  } else {
+    hardware_vsync_edge_display_.reset();
   }
 }
 
