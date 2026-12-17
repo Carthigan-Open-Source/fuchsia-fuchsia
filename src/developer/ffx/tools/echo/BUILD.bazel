@@ -17,7 +17,7 @@ rustc_library(
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        "//src/developer/ffx/fidl:fuchsia.developer.ffx_rust_fdomain",
+        "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_fdomain",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
