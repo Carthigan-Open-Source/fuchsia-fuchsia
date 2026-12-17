@@ -137,6 +137,7 @@ group("functional_tests") {
   if (host_os != "mac") {
     public_deps += [
       ":bazel_functional_tests",
+      ":bazel_hello_fuchsia_functional_tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
       "honeydew/affordances/component/tests/functional_tests:tests",
@@ -144,7 +145,6 @@ group("functional_tests") {
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/cpu_load/tests/functional_tests:tests",
       "honeydew/affordances/drivers/charger/tests/functional_tests:tests",
-      "honeydew/affordances/hello_fuchsia/tests/functional_tests:tests",
       "honeydew/affordances/hello_world/tests/functional_tests:tests",
       "honeydew/affordances/location/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/media/tests/functional_tests:tests",
@@ -182,6 +182,10 @@ bazel_test_suite("bazel_functional_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
   ]
+}
+
+bazel_test_suite("bazel_hello_fuchsia_functional_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests/..." ]
 }
 
 # Individual wrappers so product_bundle_test_group() targets can stage or

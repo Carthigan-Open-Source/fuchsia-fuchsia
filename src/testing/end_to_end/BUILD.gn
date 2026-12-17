@@ -80,10 +80,9 @@ group_with_no_dir_target_deps("core_x64_unstable_tests") {
     # This test is designed to always fail to verify the test exoneration
     # mechanism.
     "examples:bazel_exoneration_failing_test",
+    "honeydew:bazel_hello_fuchsia_functional_tests",
     "honeydew/honeydew/affordances/component/tests/functional_tests:component_test($host_toolchain)",
     "honeydew/honeydew/affordances/cpu_load/tests/functional_tests:cpu_load_test($host_toolchain)",
-    "honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests:hello_fuchsia_fc_test($host_toolchain)",
-    "honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests:hello_fuchsia_ffx_test($host_toolchain)",
   ]
 }
 
