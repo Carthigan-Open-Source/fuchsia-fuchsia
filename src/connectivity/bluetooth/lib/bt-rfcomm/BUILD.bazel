@@ -12,6 +12,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "bt-rfcomm",
     srcs = [
+        "src/diagnostics.rs",
         "src/dlci.rs",
         "src/error.rs",
         "src/frame/command_response.rs",
@@ -27,8 +28,17 @@ rustc_library(
         "src/frame/mux_commands/remote_line_status.rs",
         "src/frame/mux_commands/remote_port_negotiation.rs",
         "src/frame/mux_commands/test_command.rs",
+        "src/fuchsia_inspect.rs",
+        "src/inspect.rs",
         "src/lib.rs",
         "src/profile.rs",
+        "src/server.rs",
+        "src/session/channel.rs",
+        "src/session/mod.rs",
+        "src/session/multiplexer.rs",
+        "src/test_util.rs",
+        "src/transport.rs",
+        "src/types.rs",
     ],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     edition = "2024",
@@ -37,13 +47,24 @@ rustc_library(
         "//src/testing/sl4f:__pkg__",
     ],
     deps = [
+        "//src/connectivity/bluetooth/lib/detachable-map",
         "//src/connectivity/bluetooth/lib/packet-encoding",
+        "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:bt-common",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:thiserror",
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+            "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
             "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+            "//src/lib/diagnostics/inspect/derive",
+            "//src/lib/diagnostics/inspect/rust",
+            "//src/lib/fidl/rust/fidl",
+            "//src/lib/fuchsia-async",
+            "//src/lib/windowed-stats",
         ],
         "//conditions:default": [],
     }),
@@ -53,7 +74,20 @@ rustc_test(
     name = "bt-rfcomm_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":bt-rfcomm",
-    deps = ["//third_party/rust_crates/vendor:assert_matches"],
+    deps = [
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures-test",
+        "//third_party/rust_crates/vendor:test-case",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/rust/zx",
+            "//src/connectivity/bluetooth/testing/bt-channel-test-support",
+            "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+            "//src/lib/fuchsia",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 wrap_host_rust_test(

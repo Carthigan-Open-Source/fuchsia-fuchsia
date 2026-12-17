@@ -18,6 +18,24 @@ pub enum Error {
     InvalidRole(Role),
     #[error("Server channel out of range: {0}")]
     ServerChannelOutOfRange(u8),
+    #[error("DLCI {:?} is not established", .0)]
+    ChannelNotEstablished(DLCI),
+    #[error("DLCI {:?} is already established", .0)]
+    ChannelAlreadyEstablished(DLCI),
+    #[error("DLCI {:?} parameters not negotiated", .0)]
+    ChannelParametersNotNegotiated(DLCI),
+    #[error("Multiplexer has already started")]
+    MultiplexerAlreadyStarted,
+    #[error("Multiplexer has not started")]
+    MultiplexerNotStarted,
+    #[error("No active RFCOMM session")]
+    NoActiveSession,
+    #[error("RFCOMM channel request canceled")]
+    Canceled,
+    #[error("RFCOMM channel request failed")]
+    Failed,
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
 impl From<FrameParseError> for Error {

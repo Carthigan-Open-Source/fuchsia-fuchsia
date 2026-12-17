@@ -4,8 +4,6 @@
 
 use anyhow::{Error, format_err};
 use bt_common::PeerId;
-use bt_rfcomm::ServerChannel;
-use bt_rfcomm::frame::mux_commands::RlsError;
 use detachable_map::{DetachableMap, DetachableWeak};
 use futures::FutureExt;
 use futures::future::FusedFuture;
@@ -17,11 +15,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crate::rfcomm::diagnostics::Diagnostics;
-use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
-use crate::rfcomm::session::{OutboundChannelFn, Session, SessionRunner};
-use crate::rfcomm::transport::BrEdrChannel;
-use crate::rfcomm::types::{Error as RfcommError, SecurityRequirements};
+use crate::ServerChannel;
+use crate::diagnostics::Diagnostics;
+use crate::error::Error as RfcommError;
+use crate::frame::mux_commands::RlsError;
+use crate::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
+use crate::session::{OutboundChannelFn, Session, SessionRunner};
+use crate::transport::BrEdrChannel;
+use crate::types::SecurityRequirements;
 
 /// Callback invoked to deliver an inbound RFCOMM channel opened by a remote peer.
 ///
@@ -366,17 +367,17 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use bt_rfcomm::frame::mux_commands::*;
-    use bt_rfcomm::frame::*;
-    use bt_rfcomm::{DLCI, Role};
     use futures::channel::{mpsc, oneshot};
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
 
-    use crate::rfcomm::test_util::{
+    use crate::frame::mux_commands::*;
+    use crate::frame::*;
+    use crate::test_util::{
         FakeChannel, PollExt, expect_frame_received_by_peer, expect_peer_frame, run_ready,
         run_until_stalled, send_peer_frame,
     };
+    use crate::{DLCI, Role};
 
     fn inbound_channel_relay() -> (
         InboundChannelFn<FakeChannel>,
@@ -853,7 +854,7 @@ mod inspect_tests {
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
 
-    use crate::rfcomm::test_util::{FakeChannel, inspect};
+    use crate::test_util::{FakeChannel, inspect};
 
     #[fuchsia::test]
     async fn clients_inspect_tree() {

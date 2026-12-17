@@ -2,9 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_bluetooth as fidl_bt;
+#[cfg(target_os = "fuchsia")]
 use fuchsia_bluetooth::types::{Channel, ConnectionBackendType};
 use futures::{Sink, Stream};
+#[cfg(target_os = "fuchsia")]
 use log::warn;
 use std::fmt::Debug;
 
@@ -47,6 +50,7 @@ pub trait BrEdrChannel:
     fn create_pair(config: &Self::Config, max_tx_size: u16) -> (Self, Self);
 }
 
+#[cfg(target_os = "fuchsia")]
 impl BrEdrChannel for Channel {
     type ChannelError = <Self as Sink<Vec<u8>>>::Error;
     type Config = ConnectionBackendType;
@@ -83,7 +87,7 @@ impl BrEdrChannel for Channel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "fuchsia"))]
 mod tests {
     use super::*;
 

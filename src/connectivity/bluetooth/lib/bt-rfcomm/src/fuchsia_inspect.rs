@@ -14,7 +14,7 @@ use windowed_stats::experimental::series::interpolation::ConstantSample;
 use windowed_stats::experimental::series::statistic::Sum;
 use windowed_stats::experimental::series::{SamplingProfile, TimeMatrix};
 
-use crate::rfcomm::diagnostics::{self, DataStream, Diagnostics};
+use crate::diagnostics::{self, DataStream, Diagnostics};
 
 impl Diagnostics for inspect::Node {
     type Uint = inspect::UintProperty;

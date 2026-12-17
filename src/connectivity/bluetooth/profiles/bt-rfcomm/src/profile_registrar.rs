@@ -4,8 +4,8 @@
 
 use anyhow::{Error, format_err};
 use async_utils::stream::{StreamItem, StreamWithEpitaph, Tagged, WithEpitaph, WithTag};
-use bt_rfcomm::ServerChannel;
 use bt_rfcomm::frame::mux_commands::RlsError;
+use bt_rfcomm::{Error as RfcommError, OutboundChannelFn, RfcommServer, ServerChannel};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use fidl::endpoints::{RequestStream, create_request_stream};
@@ -27,7 +27,6 @@ use std::ops::RangeFrom;
 
 use crate::fidl_service::Service;
 use crate::profile::*;
-use crate::rfcomm::{Error as RfcommError, OutboundChannelFn, RfcommServer};
 use crate::types::{
     ClientReceiverEvent, ConnectionReceiverClient, ServiceGroup, ServiceGroupHandle, Services,
 };
@@ -758,12 +757,6 @@ impl ProfileRegistrar {
 mod tests {
     use super::*;
 
-    use crate::rfcomm::test_util::assert_user_data_frame;
-    use crate::types::tests::{
-        l2cap_protocol, obex_service_definition, other_service_definition,
-        rfcomm_service_definition,
-    };
-
     use assert_matches::assert_matches;
     use async_test_helpers::{
         expect_stream_item, expect_stream_pending, expect_stream_terminated, run_while,
@@ -785,6 +778,11 @@ mod tests {
     use packet_encoding::Encodable;
     use std::pin::pin;
     use test_case::test_case;
+
+    use crate::types::tests::{
+        l2cap_protocol, obex_service_definition, other_service_definition,
+        rfcomm_service_definition,
+    };
 
     #[track_caller]
     fn send_peer_frame(exec: &mut fasync::TestExecutor, remote: &mut Channel, frame: Frame) {
@@ -822,6 +820,12 @@ mod tests {
         remote: &mut Channel,
     ) -> Frame {
         expect_peer_frame_inner(exec, remote, /* credit_based_flow= */ true)
+    }
+
+    #[track_caller]
+    fn assert_user_data_frame(frame: &Frame, expected: UserData, expected_credits: Option<u8>) {
+        assert_eq!(frame.data, FrameData::UnnumberedInfoHeaderCheck(UIHData::User(expected)));
+        assert_eq!(frame.credits, expected_credits);
     }
 
     /// Returns true if the provided `service` has an assigned Server Channel.

@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, format_err};
-use bt_rfcomm::ServerChannel;
 use bt_rfcomm::profile::build_rfcomm_protocol;
+use bt_rfcomm::{Error as RfcommError, InboundChannelFn, ServerChannel};
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{
@@ -16,9 +16,6 @@ use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::profile::{psms_from_service_definitions, server_channels_from_service_definitions};
-use crate::rfcomm::{
-    Error as RfcommError, InboundChannelFn, SecurityRequirements as RfcommSecurityRequirements,
-};
 
 /// Every group of registered services will be assigned a ServiceGroupHandle to track
 /// relevant information about the advertisement. There can be multiple `ServiceGroupHandle`s
@@ -304,15 +301,6 @@ impl ServiceGroup {
         self.allocated_psms = psms_from_service_definitions(&defs);
         self.allocated_server_channels = server_channels_from_service_definitions(&defs);
         self.service_defs = defs;
-    }
-}
-
-impl From<&SecurityRequirements> for RfcommSecurityRequirements {
-    fn from(src: &SecurityRequirements) -> Self {
-        Self {
-            authentication_required: src.authentication_required.unwrap_or(false),
-            secure_connections_required: src.secure_connections_required.unwrap_or(false),
-        }
     }
 }
 

@@ -6,6 +6,7 @@ use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{DataElement, ProtocolDescriptor};
 
 use crate::dlci::ServerChannel;
+use crate::types::SecurityRequirements;
 
 /// Returns a ProtocolDescriptorList for an RFCOMM service with the provided `server_channel`.
 pub fn build_rfcomm_protocol(server_channel: ServerChannel) -> Vec<ProtocolDescriptor> {
@@ -52,6 +53,15 @@ pub fn rfcomm_connect_parameters(server_channel: ServerChannel) -> bredr::Connec
         channel: Some(server_channel.into()),
         ..bredr::RfcommParameters::default()
     })
+}
+
+impl From<&fuchsia_bluetooth::profile::SecurityRequirements> for SecurityRequirements {
+    fn from(src: &fuchsia_bluetooth::profile::SecurityRequirements) -> Self {
+        Self {
+            authentication_required: src.authentication_required.unwrap_or(false),
+            secure_connections_required: src.secure_connections_required.unwrap_or(false),
+        }
+    }
 }
 
 #[cfg(test)]

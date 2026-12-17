@@ -54,7 +54,7 @@ if (is_fuchsia) {
     proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
     visibility = [
       ":*",
-      "//src/connectivity/bluetooth/profiles/bt-rfcomm:*",
+      "//src/connectivity/bluetooth/lib/bt-rfcomm:*",
       "//src/connectivity/network/netstack3:*",
       "//src/connectivity/policy/netcfg:*",
       "//src/connectivity/policy/reachability/core:*",

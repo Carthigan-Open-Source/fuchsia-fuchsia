@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_rfcomm::frame::{Frame, UserData};
-use bt_rfcomm::{DLCI, Role};
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
@@ -14,10 +12,12 @@ use std::pin::pin;
 
 use super::{Runner, RunnerHandle};
 
-use crate::rfcomm::diagnostics::Diagnostics;
-use crate::rfcomm::inspect::{FlowControllerInspect, SessionChannelInspect};
-use crate::rfcomm::transport::BrEdrChannel;
-use crate::rfcomm::types::Error;
+use crate::diagnostics::Diagnostics;
+use crate::error::Error;
+use crate::frame::{Frame, UserData};
+use crate::inspect::{FlowControllerInspect, SessionChannelInspect};
+use crate::transport::BrEdrChannel;
+use crate::{DLCI, Role};
 
 /// Upper bound for the number of credits we allow a remote device to have.
 /// This is used to determine when to refresh the remote credit count to limit the number of
@@ -705,14 +705,14 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use bt_rfcomm::frame::{FrameData, UIHData};
     use fuchsia_sync::Mutex;
     use futures::future::FusedFuture;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
 
-    use crate::rfcomm::test_util::{
+    use crate::frame::{FrameData, UIHData};
+    use crate::test_util::{
         FakeChannel, FakeChannelError, PollExt, assert_user_data_frame, expect_frame,
         expect_user_data_frame, poll_stream, run_ready, run_until_stalled, run_while,
     };
@@ -1687,13 +1687,13 @@ mod tests {
 mod inspect_tests {
     use super::*;
 
-    use bt_rfcomm::frame::FrameData;
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_async::DurationExt;
 
-    use crate::rfcomm::inspect::FLOW_CONTROLLER;
-    use crate::rfcomm::test_util::{FakeChannel, PollExt, expect_frame, inspect};
+    use crate::frame::FrameData;
+    use crate::inspect::FLOW_CONTROLLER;
+    use crate::test_util::{FakeChannel, PollExt, expect_frame, inspect};
 
     #[fuchsia::test]
     async fn set_parameters_updates_inspect() {

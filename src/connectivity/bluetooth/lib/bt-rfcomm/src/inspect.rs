@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 
 use bt_common::PeerId;
-use bt_rfcomm::{DLCI, Role, ServerChannel};
 
-use crate::rfcomm::diagnostics::{DataStream, Diagnostics, StringProperty, UintProperty};
-use crate::rfcomm::session::channel::{Credits, FlowControlMode};
-use crate::rfcomm::session::multiplexer::SessionParameters;
+use crate::diagnostics::{DataStream, Diagnostics, StringProperty, UintProperty};
+use crate::session::channel::{Credits, FlowControlMode};
+use crate::session::multiplexer::SessionParameters;
+use crate::{DLCI, Role, ServerChannel};
 
 pub(crate) const FLOW_CONTROLLER: &str = "flow_controller";
 pub(crate) const CREDIT_FLOW_CONTROL: &str = "Credit-Based";
@@ -354,13 +354,13 @@ impl<D: Diagnostics> std::fmt::Debug for ChannelRegistrationInspect<D> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "fuchsia"))]
 mod tests {
     use super::*;
 
     use diagnostics_assertions::assert_data_tree;
 
-    use crate::rfcomm::test_util::inspect;
+    use crate::test_util::inspect;
 
     #[fuchsia::test]
     async fn session_inspect_tree() {

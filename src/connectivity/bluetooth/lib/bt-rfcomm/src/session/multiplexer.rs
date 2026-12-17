@@ -2,20 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_rfcomm::frame::Frame;
-use bt_rfcomm::frame::mux_commands::DEFAULT_INITIAL_CREDITS;
-use bt_rfcomm::{DLCI, RfcommError, Role};
 use futures::channel::mpsc;
 use log::{info, trace, warn};
 use std::collections::HashMap;
 
-use crate::rfcomm::diagnostics::Diagnostics;
-use crate::rfcomm::inspect::SessionMultiplexerInspect;
-use crate::rfcomm::session::channel::{
+use crate::diagnostics::Diagnostics;
+use crate::error::Error;
+use crate::frame::Frame;
+use crate::frame::mux_commands::DEFAULT_INITIAL_CREDITS;
+use crate::inspect::SessionMultiplexerInspect;
+use crate::session::channel::{
     ChannelRunner, Credits, FlowControlMode, FlowControlledData, SessionChannel,
 };
-use crate::rfcomm::transport::BrEdrChannel;
-use crate::rfcomm::types::Error;
+use crate::transport::BrEdrChannel;
+use crate::{DLCI, Role};
 
 /// The negotiation parameters associated with a specific DLC.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,7 +248,7 @@ impl<C: BrEdrChannel, D: Diagnostics> SessionMultiplexer<C, D> {
 
         // Role must be a valid started role.
         if !role.is_multiplexer_started() {
-            return Err(RfcommError::InvalidRole(role).into());
+            return Err(Error::InvalidRole(role));
         }
 
         self.set_role(role);
@@ -348,7 +348,7 @@ impl<C: BrEdrChannel, D: Diagnostics> SessionMultiplexer<C, D> {
         user_data: FlowControlledData,
     ) -> Result<(), Error> {
         let Some(session_channel) = self.channels.get_mut(&dlci) else {
-            return Err(RfcommError::InvalidDLCI(dlci).into());
+            return Err(Error::InvalidDLCI(dlci));
         };
         session_channel.receive_user_data(user_data).await
     }
@@ -359,11 +359,11 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use bt_rfcomm::frame::{FrameData, UIHData, UserData};
     use futures::StreamExt;
 
-    use crate::rfcomm::session::channel::Credits;
-    use crate::rfcomm::test_util::{FakeChannel, PollExt, run_ready, run_until_stalled};
+    use crate::frame::{FrameData, UIHData, UserData};
+    use crate::session::channel::Credits;
+    use crate::test_util::{FakeChannel, PollExt, run_ready, run_until_stalled};
 
     #[test]
     fn negotiate_session_parameters() {
@@ -637,8 +637,8 @@ mod tests {
 
         use diagnostics_assertions::assert_data_tree;
 
-        use crate::rfcomm::inspect::CREDIT_FLOW_CONTROL;
-        use crate::rfcomm::test_util::inspect;
+        use crate::inspect::CREDIT_FLOW_CONTROL;
+        use crate::test_util::inspect;
 
         #[fuchsia::test]
         fn multiplexer_inspect_hierarchy() {

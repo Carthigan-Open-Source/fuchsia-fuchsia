@@ -2,20 +2,50 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+/// A generic diagnostics interface used by the RFCOMM Inspect types.
+pub mod diagnostics;
+
 /// The direct link connection identifier (DLCI) definitions.
 mod dlci;
 pub use dlci::{DLCI, ServerChannel};
 
 /// The error type used throughout this library.
 mod error;
-pub use error::Error as RfcommError;
+pub use error::{Error, Error as RfcommError};
 
 /// The definitions for RFCOMM frames - the basic unit of data in RFCOMM.
 pub mod frame;
 
+/// Fuchsia Inspect backend for [`diagnostics::Diagnostics`].
+#[cfg(target_os = "fuchsia")]
+mod fuchsia_inspect;
+
+/// Structures to support inspection.
+mod inspect;
+
 /// Convenience helpers for `fuchsia.bluetooth.bredr.Profile` SDP service definitions.
 #[cfg(target_os = "fuchsia")]
 pub mod profile;
+
+/// The RFCOMM server that manages connections.
+mod server;
+pub use server::{InboundChannelFn, RfcommServer, SessionFuture};
+
+/// The RFCOMM Session that multiplexes connections over a single L2CAP channel.
+mod session;
+pub use session::OutboundChannelFn;
+
+/// Common helpers used in unit tests.
+#[cfg(test)]
+mod test_util;
+
+/// A generic packet channel interface used by the RFCOMM implementation.
+pub mod transport;
+pub use transport::BrEdrChannel;
+
+/// RFCOMM-specific types.
+mod types;
+pub use types::SecurityRequirements;
 
 /// The Role assigned to a device in an RFCOMM Session.
 #[derive(Copy, Clone, Debug, PartialEq)]

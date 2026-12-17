@@ -2,9 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_rfcomm::frame::mux_commands::MuxCommandMarker;
-use bt_rfcomm::frame::{Frame, FrameData, UIHData, UserData};
-use bt_rfcomm::{DLCI, Role};
 use futures::channel::mpsc;
 use futures::future::Either;
 use futures::stream::{FusedStream, Stream};
@@ -14,7 +11,10 @@ use std::future::Future;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
-use crate::rfcomm::transport::BrEdrChannel;
+use crate::frame::mux_commands::MuxCommandMarker;
+use crate::frame::{Frame, FrameData, UIHData, UserData};
+use crate::transport::BrEdrChannel;
+use crate::{DLCI, Role};
 
 /// The diagnostics backend used by the RFCOMM Inspect unit tests.
 #[cfg(target_os = "fuchsia")]

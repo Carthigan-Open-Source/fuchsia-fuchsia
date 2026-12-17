@@ -4,9 +4,6 @@
 
 use anyhow::format_err;
 use bt_common::PeerId;
-use bt_rfcomm::frame::mux_commands::*;
-use bt_rfcomm::frame::{CommandResponse, Frame, FrameData, FrameParseError, UIHData, UserData};
-use bt_rfcomm::{DLCI, Role, ServerChannel, max_packet_size_from_l2cap_mtu};
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, BoxFuture, Fuse, FusedFuture, abortable, pending, poll_fn};
 use futures::lock::Mutex;
@@ -29,10 +26,13 @@ pub(super) mod multiplexer;
 
 use self::channel::{ChannelRunner, FlowControlledData};
 use self::multiplexer::{DlcNegotiationParameters, SessionMultiplexer, SessionParameters};
-use crate::rfcomm::diagnostics::Diagnostics;
-use crate::rfcomm::inspect::SessionInspect;
-use crate::rfcomm::transport::BrEdrChannel;
-use crate::rfcomm::types::Error;
+use crate::diagnostics::Diagnostics;
+use crate::error::Error;
+use crate::frame::mux_commands::*;
+use crate::frame::{CommandResponse, Frame, FrameData, FrameParseError, UIHData, UserData};
+use crate::inspect::SessionInspect;
+use crate::transport::BrEdrChannel;
+use crate::{DLCI, Role, ServerChannel, max_packet_size_from_l2cap_mtu};
 
 /// A function used to relay an opened inbound RFCOMM channel to a local client.
 pub(super) type ChannelOpenedFn<C> =
@@ -1217,8 +1217,8 @@ mod tests {
     use futures::{Future, SinkExt};
     use test_case::test_case;
 
-    use crate::rfcomm::session::multiplexer::ParameterNegotiationState;
-    use crate::rfcomm::test_util::*;
+    use crate::session::multiplexer::ParameterNegotiationState;
+    use crate::test_util::*;
 
     /// Makes a DLC PN frame with arbitrary command parameters.
     /// `command_response` indicates whether the frame should be a command or response.
@@ -1459,7 +1459,7 @@ mod tests {
         use diagnostics_assertions::assert_data_tree;
         use fuchsia_async as fasync;
 
-        use crate::rfcomm::test_util::inspect;
+        use crate::test_util::inspect;
 
         #[fuchsia::test]
         fn test_session_inner_inspect() {
