@@ -9,8 +9,9 @@ use super::super::{FsNodeSecurityXattr, check_task_capable};
 use super::{
     Auditable, FileSystem, FsNodeSidAndClass, NonPrivateDirEntry, NonPrivateFsNode,
     PermissionFlags, build_permission_check, check_permission, check_permissions,
-    current_task_state, fs_node_effective_sid_and_class, fs_node_ensure_class,
-    has_fs_node_permissions, has_fs_node_permissions_dontaudit, set_cached_sid,
+    current_task_state, file_class_from_file_mode, fs_node_effective_sid_and_class,
+    fs_node_ensure_class, has_fs_node_permissions, has_fs_node_permissions_dontaudit,
+    set_cached_sid,
 };
 use crate::task::CurrentTask;
 use crate::vfs::{
@@ -60,9 +61,6 @@ pub(in crate::security) fn fs_node_notify_security_context(
     let sid = security_server
         .security_context_to_sid(security_context.into())
         .unwrap_or_else(|_| InitialSid::Unlabeled.into());
-    let Ok(_) = fs_node_ensure_class(fs_node) else {
-        return;
-    };
     set_cached_sid(fs_node, sid);
 }
 
@@ -76,11 +74,8 @@ pub(in crate::security) fn fs_node_init_with_dentry(
     dir_entry: NonPrivateDirEntry<'_>,
     read_xattr: bool,
 ) -> Result<(), Errno> {
-    // Attempt to derive a specific security class for the `FsNode`, based on its file mode.
-    // TODO: This ensures a correct class for nodes with a wrong `FileMode` at
-    // creation, but should not really be required.
     let fs_node = dir_entry.node();
-    let fs_node_class = fs_node_ensure_class(fs_node)?;
+    let fs_node_class = fs_node_ensure_class(fs_node);
 
     // This hook is called every time an `FsNode` is linked to a `DirEntry`, so it is expected that
     // the `FsNode` may already have been labeled.
@@ -242,24 +237,6 @@ fn make_fs_node_security_xattr(
         .ok_or_else(|| errno!(EINVAL))
 }
 
-fn file_class_from_file_mode(mode: FileMode) -> Result<FileClass, Errno> {
-    let file_type = mode.bits() & starnix_uapi::S_IFMT;
-    match file_type {
-        starnix_uapi::S_IFLNK => Ok(FileClass::LnkFile),
-        starnix_uapi::S_IFDIR => Ok(FileClass::Dir),
-        starnix_uapi::S_IFREG => Ok(FileClass::File),
-        starnix_uapi::S_IFCHR => Ok(FileClass::ChrFile),
-        starnix_uapi::S_IFBLK => Ok(FileClass::BlkFile),
-        starnix_uapi::S_IFIFO => Ok(FileClass::FifoFile),
-        starnix_uapi::S_IFSOCK => Ok(FileClass::SockFile),
-        0 => {
-            track_stub!(TODO("https://fxbug.dev/378864191"), "File with zero IFMT?");
-            Ok(FileClass::File)
-        }
-        _ => error!(EINVAL, format!("mode: {:?}", mode)),
-    }
-}
-
 /// Returns the SID to apply to an `FsNode` of file-like `new_file_class`.
 /// Panics if called before any policy has been loaded.
 fn compute_new_file_sid(
@@ -382,7 +359,7 @@ pub(in crate::security) fn dentry_init_security(
         return Ok(None);
     };
 
-    let new_node_class = file_class_from_file_mode(mode)?.into();
+    let new_node_class = file_class_from_file_mode(mode).into();
     let sid = compute_new_fs_node_sid(
         security_server,
         current_task,
@@ -404,7 +381,7 @@ pub(in crate::security) fn fs_node_init_on_create(
 ) -> Result<Option<FsNodeSecurityXattr>, Errno> {
     // If the `new_node` does not already have a specific security class selected then choose one
     // based on its file mode.
-    let new_node_class = fs_node_ensure_class(new_node)?;
+    let new_node_class = fs_node_ensure_class(new_node);
 
     // A newly created `FsNode` should not already be labeled, except when:
     // - an xattr-labeled filesystem supplied the security context inline when creating the node
@@ -479,7 +456,7 @@ pub(in crate::security) fn kernfs_init_security(
         return Ok(());
     };
 
-    let new_node_class = fs_node_ensure_class(new_node)?;
+    let new_node_class = fs_node_ensure_class(new_node);
     let sid = if let Some(sid) = creds.security_state.fscreate_sid {
         sid
     } else {
@@ -509,7 +486,7 @@ pub(in crate::security) fn dentry_create_files_as(
 ) -> Result<(), Errno> {
     // Determine the security class of the new node, and the SID with which it would be labeled.
     let fs = parent.fs();
-    let new_node_class = file_class_from_file_mode(new_node_mode)?.into();
+    let new_node_class = file_class_from_file_mode(new_node_mode).into();
     let new_node_sid = if let Some(fs_label) = fs.security_state.state.label() {
         compute_new_fs_node_sid(
             security_server,
@@ -598,7 +575,7 @@ fn may_create(
     )?;
 
     // Verify that the caller has permission to create new nodes of the desired type.
-    let new_file_class = file_class_from_file_mode(new_file_mode)?.into();
+    let new_file_class = file_class_from_file_mode(new_file_mode).into();
     let new_file_sid = if let Some(fs_label) = fs.security_state.state.label() {
         compute_new_fs_node_sid(
             security_server,
@@ -1361,7 +1338,6 @@ pub(in crate::security) fn fs_node_setsecurity(
         return Ok(None);
     }
 
-    fs_node_ensure_class(fs_node)?;
     if fs_node.selinux_state().task_state().is_some() {
         return error!(ENOTSUP);
     }
@@ -1377,6 +1353,7 @@ pub(in crate::security) fn fs_node_setsecurity(
     // filesystems that do not persist xattrs.
     let new_sid = security_server.security_context_to_sid(value.into()).ok();
     let effective_new_sid = new_sid.unwrap_or_else(|| InitialSid::Unlabeled.into());
+    fs_node_ensure_class(fs_node);
     fs_node.selinux_state().set_explicit_sid(effective_new_sid);
 
     Ok(Some(()))
@@ -1413,8 +1390,8 @@ mod tests {
     use crate::fs::fuchsia::{create_file_from_handle, create_fuchsia_pipe, new_remote_file};
     use crate::fs::tmpfs::TmpFs;
     use crate::mm::PAGE_SIZE;
-    use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::{FsNode, XattrOp};
+    use crate::testing::{PanickingFsNode, spawn_kernel_and_run};
+    use crate::vfs::{FsNode, FsNodeInfo, XattrOp};
     use bstr::BStr;
     use fidl_fuchsia_io as fio;
     use selinux::SocketClass;
@@ -1666,6 +1643,56 @@ mod tests {
                     XattrOp::Set,
                 ),
                 error!(ENOTSUP)
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn fs_node_unknown_file_mode_uses_file_class() {
+        const UNKNOWN_IFMT_MODE: FileMode = FileMode::from_bits(FileMode::IFMT.bits() | 0o600);
+
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let fs = current_task.fs().root().entry.node.fs();
+            let make_node = || {
+                fs.create_node_and_allocate_node_id(
+                    PanickingFsNode,
+                    FsNodeInfo::new(UNKNOWN_IFMT_MODE, current_task.current_fscred()),
+                )
+            };
+            let expected_sid = security_server
+                .security_context_to_sid(VALID_SECURITY_CONTEXT.into())
+                .expect("no SID for VALID_SECURITY_CONTEXT");
+
+            let notified = make_node();
+            let notified_node = NonPrivateFsNode::new(&notified).unwrap();
+            fs_node_notify_security_context(
+                security_server,
+                notified_node,
+                VALID_SECURITY_CONTEXT.into(),
+            );
+            assert_eq!(
+                fs_node_effective_sid_and_class(notified_node),
+                FsNodeSidAndClass { sid: expected_sid, class: FsNodeClass::File(FileClass::File) }
+            );
+
+            let dir_entry = DirEntry::new_unrooted(make_node());
+            let dir_entry = NonPrivateDirEntry::new(&dir_entry).unwrap();
+            assert_eq!(
+                fs_node_init_with_dentry(
+                    security_server,
+                    current_task,
+                    dir_entry,
+                    /* read_xattr = */ true,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                fs_node_effective_sid_and_class(dir_entry.node()),
+                FsNodeSidAndClass {
+                    sid: InitialSid::File.into(),
+                    class: FsNodeClass::File(FileClass::File),
+                }
             );
         })
         .await;
