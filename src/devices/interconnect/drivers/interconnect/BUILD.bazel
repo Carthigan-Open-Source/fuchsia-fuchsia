@@ -1,0 +1,197 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fake_interconnect-dml",
+    dml = "meta/fake_interconnect.dml",
+    driver_name = "fake_interconnect",
+)
+
+dml_outputs(
+    name = "interconnect-dml",
+    dml = "meta/interconnect.dml",
+    driver_name = "interconnect",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "interconnect.bindbc",
+    dml = ":interconnect-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "driver",
+    srcs = [
+        "src/graph.rs",
+        "src/lib.rs",
+    ],
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    output_name = "interconnect",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/devices/bind/fuchsia:fuchsia_rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/trace/rust:trace",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "component",
+    dml = ":interconnect-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "interconnect",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_test(
+    name = "interconnect_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+# There are expected error logs in test cases checking for parsing errors.
+fx_unittest_package(
+    name = "unit-test-package",
+    package_name = "interconnect-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":interconnect_test"],
+)
+
+driver_bind_bytecode(
+    name = "fake_bind",
+    bind_output = "fake_interconnect.bindbc",
+    dml = ":fake_interconnect-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fidl_library(
+    name = "fuchsia.interconnect.test",
+    srcs = ["interconnect.test.fidl"],
+)
+
+rust_driver(
+    name = "fake_driver",
+    srcs = ["fake/lib.rs"],
+    crate_root = "fake/lib.rs",
+    edition = "2024",
+    output_name = "fake_interconnect",
+    deps = [
+        ":fuchsia.interconnect.test_rust",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "fake_component",
+    testonly = True,
+    dml = ":fake_interconnect-dml",
+    deps = [
+        ":fake_bind",
+        ":fake_driver",
+    ],
+)
+
+rustc_test(
+    name = "interconnect_integration_test",
+    srcs = ["integration_test.rs"],
+    crate_root = "integration_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.interconnect.test_rust",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//src/devices/bind/fuchsia:fuchsia_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_component(
+    name = "integration-test",
+    binary = ":interconnect_integration_test",
+    component_name = "interconnect-integration-test",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "integration-test-package",
+    package_name = "interconnect-integration-test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":component",
+        ":fake_component",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    tags = ["manual"],
+    test_components = [":integration-test"],
+)
+
+# There's expected error logs that happen due to races in driver enumeration.
+fx_test(
+    name = "interconnect-integration-test",
+    max_log_severity = "ERROR",
+    package = ":integration-test-package",
+)

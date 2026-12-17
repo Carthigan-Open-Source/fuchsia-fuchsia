@@ -940,7 +940,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/interconnect/drivers/interconnect:package",
+            "package_target": "//src/devices/interconnect/drivers/interconnect:package",
             "driver_components": ["meta/interconnect.cm"],
         },
     ],

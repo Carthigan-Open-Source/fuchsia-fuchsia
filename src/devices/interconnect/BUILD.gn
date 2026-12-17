@@ -2,15 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+# Intentionally empty: referenced by //src/devices/bundles:drivers; driver
+# migrated to Bazel.
 group("drivers") {
   testonly = true
-  deps = [
-    "drivers/interconnect:component",
-    "drivers/interconnect:fake_component",
-  ]
-}
-
-group("tests") {
-  testonly = true
-  deps = [ "drivers:tests" ]
+  deps = []
 }

@@ -315,7 +315,7 @@ group("ufs_pdev_driver") {
 }
 
 group("interconnect_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/interconnect/drivers/interconnect:package" ]
+  deps = []
 }
 
 group("vulkan_loader") {
