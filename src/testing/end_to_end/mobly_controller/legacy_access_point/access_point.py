@@ -284,11 +284,6 @@ class AccessPoint:
             interface = self.wlan_5g
             subnet = self._AP_5G_SUBNET
 
-        # radvd requires the interface to have a IPv6 link-local address.
-        if radvd_config:
-            self.ssh.run(f"sysctl -w net.ipv6.conf.{interface}.disable_ipv6=0")
-            self.ssh.run(f"sysctl -w net.ipv6.conf.{interface}.forwarding=1")
-
         # In order to handle dhcp servers on any interface, the initiation of
         # the dhcp server must be done after the wlan interfaces are figured
         # out as opposed to being in __init__
@@ -375,6 +370,14 @@ class AccessPoint:
                 last_octet = last_octet + 1
 
         apd.start(hostapd_config, additional_parameters=additional_parameters)
+
+        # radvd requires the interface to have an IPv6 link-local address.
+        # Apply after hostapd starts so shill does not overwrite disable_ipv6
+        # back to 1 during its async wlan0 restart triggered by
+        # `stop wpasupplicant` (for example after hard_power_cycle()).
+        if radvd_config:
+            self.ssh.run(f"sysctl -w net.ipv6.conf.{interface}.disable_ipv6=0")
+            self.ssh.run(f"sysctl -w net.ipv6.conf.{interface}.forwarding=1")
 
         # The DHCP serer requires interfaces to have ips and routes before
         # the server will come up.
