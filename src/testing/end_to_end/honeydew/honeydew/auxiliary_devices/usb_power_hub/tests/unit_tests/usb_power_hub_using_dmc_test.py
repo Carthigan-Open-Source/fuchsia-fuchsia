@@ -11,6 +11,9 @@ from unittest import mock
 
 from honeydew import errors
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub,
     usb_power_hub_using_dmc,
 )
@@ -224,7 +227,7 @@ class UsbPowerHubUsingDmcTests(unittest.TestCase):
         """Test case verifying set_usb_role() wraps HostCmdError into UsbPowerHubError."""
         cause = errors.HostCmdError("dmc failed")
         mock_host_shell_run.side_effect = cause
-        with self.assertRaises(usb_power_hub.UsbPowerHubError) as ctx:
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError) as ctx:
             self.usb_power_hub_using_dmc_obj.set_usb_role(
                 role=usb_power_hub.UsbRole.HOST
             )
@@ -314,7 +317,7 @@ class UsbPowerHubUsingDmcTests(unittest.TestCase):
         duration: float,
     ) -> None:
         """Verifies UsbPowerHub.power_off_for() rejects invalid durations."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_using_dmc_obj.power_off_for(duration=duration)
 
     def test_power_off_on(self) -> None:
@@ -377,7 +380,7 @@ class UsbPowerHubUsingDmcTests(unittest.TestCase):
     )
     def test_run_error(self, mock_host_shell_run: mock.Mock) -> None:
         """Test case for UsbPowerHubUsingDmc._run() failure case."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_using_dmc_obj._run(  # pylint: disable=protected-access
                 command=["ls"]
             )
@@ -419,7 +422,7 @@ class UsbPowerHubUsingDmcTests(unittest.TestCase):
         self,
     ) -> None:
         """Test UsbPowerHub.from_config() raises UsbPowerHubError on bad config."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             usb_power_hub.UsbPowerHub.from_config(
                 device_config={
                     "auxiliary_devices": {

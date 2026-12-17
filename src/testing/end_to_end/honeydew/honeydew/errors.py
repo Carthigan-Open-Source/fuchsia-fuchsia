@@ -120,3 +120,7 @@ class InspectError(HoneydewError):
 
 class AffordanceError(HoneydewError):
     """Exception to be raised for an error in an affordance."""
+
+
+class AuxiliaryDeviceError(HoneydewError):
+    """Exception to be raised for an error in an auxiliary device."""

@@ -81,6 +81,9 @@ from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub as usb_power_hub_interface,
 )
 from honeydew.auxiliary_devices.usb_power_hub import (
@@ -934,7 +937,7 @@ class FuchsiaDevice(
         if use_cable_breaker is None:
             return False, None
         if not isinstance(use_cable_breaker, bool):
-            raise usb_power_hub_interface.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 "Invalid 'auxiliary_devices.usb_power_hub.use_cable_breaker' "
                 f"config: expected a bool, got {type(use_cable_breaker).__name__}."
             )
@@ -1051,7 +1054,7 @@ class FuchsiaDevice(
                 usb_errors.UsbError,
                 # Accessing lazy `self.usb` initializes the power hub; don't let
                 # a hub/cable-breaker config error mask HealthCheckError.
-                usb_power_hub_interface.UsbPowerHubError,
+                usb_power_hub_errors.UsbPowerHubError,
             ) as usb_err:
                 _LOGGER.warning("%s", usb_err)
             err_msg: str = self._format_health_check_error(err)

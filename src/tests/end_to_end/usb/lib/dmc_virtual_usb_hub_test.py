@@ -8,7 +8,9 @@ import unittest
 from unittest import mock
 
 from honeydew import errors
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
 from honeydew.utils import common, host_shell
 from usb_lib import (
     dmc_virtual_usb_hub,
@@ -36,7 +38,7 @@ class DmcVirtualUsbPowerHubTests(unittest.TestCase):
         """Test creating the hub when DMC_PATH is not set fails."""
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(
-                usb_power_hub.UsbPowerHubError,
+                usb_power_hub_errors.UsbPowerHubError,
                 "DMC_PATH environment variable is not set",
             ):
                 dmc_virtual_usb_hub.DmcVirtualUsbPowerHub(
@@ -81,9 +83,9 @@ class DmcVirtualUsbPowerHubTests(unittest.TestCase):
     )
     def test_dmc_failure_raises_error(self, mock_run: mock.Mock) -> None:
         """Test a failed DMC command raises UsbPowerHubError."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.hub.power_off()
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.hub.power_on()
 
     @mock.patch.object(common, "is_infra", return_value=True)
@@ -209,7 +211,7 @@ class DmcVirtualUsbResetPowerHubTests(unittest.TestCase):
         """Test creating the hub when DMC_PATH is not set fails."""
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(
-                usb_power_hub.UsbPowerHubError,
+                usb_power_hub_errors.UsbPowerHubError,
                 "DMC_PATH environment variable is not set",
             ):
                 dmc_virtual_usb_hub.DmcVirtualUsbResetPowerHub(
@@ -241,13 +243,13 @@ class DmcVirtualUsbResetPowerHubTests(unittest.TestCase):
     )
     def test_reset_failure_raises_error(self, mock_run: mock.Mock) -> None:
         """Test a failed DMC reset raises UsbPowerHubError."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.hub.reset()
 
     @mock.patch.object(host_shell, "run", autospec=True)
     def test_power_off_raises_error(self, mock_run: mock.Mock) -> None:
         """Test power_off is not supported."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.hub.power_off()
         mock_run.assert_not_called()
 

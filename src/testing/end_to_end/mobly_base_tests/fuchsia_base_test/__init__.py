@@ -21,8 +21,6 @@ import mobly_logger_extension  # noqa: F401  # Patches the Mobly logger on impor
 from fuchsia_base_test import requirements
 from honeydew import errors
 from honeydew.affordances.ui_navigation import errors as ui_navigation_errors
-from honeydew.auxiliary_devices.power_switch import power_switch
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.typing import custom_types
@@ -579,9 +577,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if switch is not None:
             try:
                 switch.power_on()
-            except (power_switch.PowerSwitchError, errors.HoneydewError) as err:
-                # `HoneydewError` covers e.g. `HoneydewTimeoutError` from
-                # `host_shell.run()`, which implementations do not wrap.
+            except errors.HoneydewError as err:
+                # Covers both `PowerSwitchError` (via `AuxiliaryDeviceError`)
+                # and `HoneydewTimeoutError` from `host_shell.run()`.
                 _LOGGER.warning(
                     "Failed to power on power switch for %s with error: %s",
                     device.device_name,
@@ -590,12 +588,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if hub is not None:
             try:
                 hub.power_on()
-            except (
-                usb_power_hub.UsbPowerHubError,
-                errors.HoneydewError,
-            ) as err:
-                # `HoneydewError` covers e.g. `HoneydewTimeoutError` from
-                # `host_shell.run()`, which implementations do not wrap.
+            except errors.HoneydewError as err:
+                # Covers both `UsbPowerHubError` (via `AuxiliaryDeviceError`)
+                # and `HoneydewTimeoutError` from `host_shell.run()`.
                 _LOGGER.warning(
                     "Failed to power on USB power hub for %s with error: %s",
                     device.device_name,
@@ -1114,7 +1109,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             raise errors.FatalDeviceError(
                 f"{fx_device.device_name} is unhealthy and unable to recover it"
             ) from err
-        except (power_switch.PowerSwitchError, errors.HoneydewError) as err:
+        except errors.HoneydewError as err:
             _LOGGER.warning(
                 "Power cycling %s failed with error '%s'.",
                 fx_device.device_name,

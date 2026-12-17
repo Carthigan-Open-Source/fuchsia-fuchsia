@@ -60,6 +60,9 @@ from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub as usb_power_hub_interface,
 )
 from honeydew.auxiliary_devices.usb_power_hub import (
@@ -1250,7 +1253,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             }
         }
         try:
-            with self.assertRaises(usb_power_hub_interface.UsbPowerHubError):
+            with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
                 _ = self.fd_fc_obj.usb
         finally:
             self.fd_fc_obj.__dict__.pop("usb", None)
@@ -1289,7 +1292,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(power_hub._ffx, self.fd_fc_obj.ffx)
             self.assertIsNone(power_hub._reconnect_duration_sec)
             with self.assertRaisesRegex(
-                usb_power_hub_interface.UsbPowerHubError,
+                usb_power_hub_errors.UsbPowerHubError,
                 "reconnect_duration_sec",
             ):
                 power_hub.power_off()
@@ -1365,7 +1368,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             }
         }
         try:
-            with self.assertRaises(usb_power_hub_interface.UsbPowerHubError):
+            with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
                 _ = self.fd_fc_obj.usb
         finally:
             self.fd_fc_obj.__dict__.pop("usb", None)

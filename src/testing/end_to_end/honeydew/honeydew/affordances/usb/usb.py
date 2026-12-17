@@ -199,10 +199,7 @@ class USB(affordance.Affordance):
             self._reboot_affordance.wait_for_offline(timeout=remaining_timeout)
         except usb_errors.UsbError:
             raise
-        except (
-            usb_power_hub_interface.UsbPowerHubError,
-            errors.HoneydewError,
-        ) as err:
+        except errors.HoneydewError as err:
             raise usb_errors.UsbError(
                 f"Failed to disconnect USB from '{self._device_name}'"
             ) from err
@@ -236,10 +233,7 @@ class USB(affordance.Affordance):
             self.after_connect(timeout=remaining_timeout)
         except usb_errors.UsbError:
             raise
-        except (
-            usb_power_hub_interface.UsbPowerHubError,
-            errors.HoneydewError,
-        ) as err:
+        except errors.HoneydewError as err:
             raise usb_errors.UsbError(
                 f"Failed to connect USB to '{self._device_name}'"
             ) from err
@@ -272,10 +266,7 @@ class USB(affordance.Affordance):
             power_hub.set_usb_role(role)
         except errors.NotSupportedError:
             raise
-        except (
-            usb_power_hub_interface.UsbPowerHubError,
-            errors.HoneydewError,
-        ) as err:
+        except errors.HoneydewError as err:
             raise usb_errors.UsbError(
                 f"Failed to set USB role to '{role}' for '{self._device_name}'"
             ) from err

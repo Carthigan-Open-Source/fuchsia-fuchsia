@@ -4,27 +4,15 @@
 """Abstract base class for power switch hardware."""
 
 import abc
-import logging
 from collections.abc import Mapping
 
 from honeydew.auxiliary_devices import config as aux_config
+from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
 
-_LOGGER: logging.Logger = logging.getLogger(__name__)
-
-
-class PowerSwitchError(Exception):
-    """Exception class for PowerSwitch relates error."""
-
-    def __init__(self, msg: str | Exception) -> None:
-        """Inits PowerSwitchError with 'msg' (an error message string).
-
-        Args:
-            msg: an error message string or an Exception instance.
-
-        Note: Additionally, logs 'msg' to debug log level file.
-        """
-        super().__init__(msg)
-        _LOGGER.debug(repr(self), exc_info=True)
+# TODO(https://fxbug.dev/597478809): Remove once vendor/google migrates.
+PowerSwitchError = power_switch_errors.PowerSwitchError
 
 
 class PowerSwitch(abc.ABC):
@@ -57,7 +45,7 @@ class PowerSwitch(abc.ABC):
             device_config=device_config,
             device_key="power_switch",
             expected_type=cls,
-            error_cls=PowerSwitchError,
+            error_cls=power_switch_errors.PowerSwitchError,
         )
 
     # List all the public methods
