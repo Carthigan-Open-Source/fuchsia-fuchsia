@@ -51,17 +51,17 @@ async fn wait_for_domain_and_driver_state(
     cpu_ctrl: &fcpu_ctrl::DeviceProxy,
     expected_domain_min: u64,
     expected_domain_max: u64,
-    expected_driver_current_opp: u32,
+    expected_driver_max_opp: u32,
     expected_driver_min_opp: u32,
 ) {
     loop {
         let domain_min = domain_controller.get_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
         let domain_max = domain_controller.get_max_frequency(DOMAIN_ID).await.unwrap().unwrap();
-        let driver_current = cpu_ctrl.get_current_operating_point().await.unwrap();
-        let (driver_min, _) = cpu_ctrl.get_current_operating_point_limits().await.unwrap().unwrap();
+        let (driver_min, driver_max) =
+            cpu_ctrl.get_current_operating_point_limits().await.unwrap().unwrap();
         if domain_min == expected_domain_min
             && domain_max == expected_domain_max
-            && driver_current == expected_driver_current_opp
+            && driver_max == expected_driver_max_opp
             && driver_min == expected_driver_min_opp
         {
             return;
@@ -143,6 +143,15 @@ async fn test_lease_min_and_max_frequency() {
     let max_lease =
         domain_controller.lease_max_frequency(DOMAIN_ID, 1, "test_max").await.unwrap().unwrap();
     assert_eq!(1, domain_controller.get_max_frequency(DOMAIN_ID).await.unwrap().unwrap());
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        default_min_index,
+        1,
+        1,
+        default_min_index as u32,
+    )
+    .await;
     drop(max_lease);
     wait_for_domain_and_driver_state(
         &domain_controller,
@@ -296,8 +305,27 @@ async fn test_boot_init_starnix_boost_and_thermal_hal_sequence() {
     )
     .await;
 
+    // An active floor lease must survive clearing the thermal ceiling to OPP 0.
+    let floor_lease = domain_controller
+        .lease_min_frequency(DOMAIN_ID, 1, "starnix:powerhint_min_freq")
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        1,
+        thermal_opp as u64,
+        thermal_opp,
+        1,
+    )
+    .await;
+
     // Clearing the thermal cap (`ClearMaxFrequency`) uncaps the domain to `thermal_states[0]` (OPP 0).
     domain_controller.clear_max_frequency(DOMAIN_ID).await.unwrap().unwrap();
+    wait_for_domain_and_driver_state(&domain_controller, &cpu_ctrl, 1, 0, 0, 1).await;
+
+    drop(floor_lease);
     wait_for_domain_and_driver_state(
         &domain_controller,
         &cpu_ctrl,
