@@ -1,0 +1,77 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""VX `#![no_std]` static-PIE `build-info` component and package."""
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/vx:vx_rust_binary.bzl", "vx_rust_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_binary(
+    name = "build-info-service_bin",
+    srcs = ["src/main.rs"],
+    component_entry = True,
+    crate_name = "build_info",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = [
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia_buildinfo_fidl_rs",
+        "//sdk/vx/vx_component",
+        "//sdk/vx/vx_fidl",
+        "//sdk/vx/vx_fs",
+        "//sdk/vx/vx_inspect_runtime",
+        "//sdk/vx/vx_runtime",
+        "//sdk/vx/vx_std",
+        "//sdk/vx/vx_syslog",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "build-info-service_packaged_bin",
+    binary = ":build-info-service_bin",
+    binary_name = "build_info",
+    target_compatible_with = [
+        "@platforms//cpu:arm64",
+        "@platforms//os:fuchsia",
+    ],
+)
+
+fx_component_manifest(
+    name = "build-info-service_manifest",
+    component_name = "build-info",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/developer/build_info:meta/build_info.cml",
+    ],
+    manifest = "meta/build_info.cml",
+)
+
+fx_component(
+    name = "build-info-service_component",
+    compiled_manifest = ":build-info-service_manifest",
+    target_compatible_with = [
+        "@platforms//cpu:arm64",
+        "@platforms//os:fuchsia",
+    ],
+    visibility = ["//src/developer/build_info/vx/tests:__pkg__"],
+    deps = [":build-info-service_packaged_bin"],
+)
+
+fx_package(
+    name = "build-info-service",
+    components = [":build-info-service_component"],
+    target_compatible_with = [
+        "@platforms//cpu:arm64",
+        "@platforms//os:fuchsia",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
