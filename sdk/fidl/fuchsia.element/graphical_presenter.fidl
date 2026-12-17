@@ -64,6 +64,14 @@ type ViewSpec = resource table {
     ///
     /// Optional.
     3: annotations Annotations;
+
+    /// Optional target hardware display ID. When omitted, the presenter
+    /// attaches the view to the primary display.
+    ///
+    /// TODO(https://fxbug.dev/597974347): Wrap in a `DisplayId` resource table
+    /// (or move to an internal protocol) before graduating out of `HEAD`.
+    @available(added=HEAD)
+    5: display_id uint64;
 };
 
 /// Gives clients of `GraphicalPresenter` control over an individual view
