@@ -226,8 +226,8 @@ impl<T> ScanScheduler<T> {
         wake_lease: Option<zx::EventPair>,
         sme_inspect: &Arc<inspect::SmeTree>,
         cfg: &crate::client::ClientConfig,
-        device_info: &fidl_mlme::DeviceInfo,
         security_support: &fidl_common::SecuritySupport,
+        tkip_countermeasures_active: bool,
     ) {
         if let Some(session) = self.scheduled_scan_receivers.get_mut(&txn_id) {
             let bss_map = std::mem::take(&mut session.bss_map);
@@ -239,8 +239,9 @@ impl<T> ScanScheduler<T> {
                         // TODO(https://fxbug.dev/42164608): ScanEnd drops the timestamp from MLME
                         zx::MonotonicInstant::from_nanos(0),
                         bss_description,
-                        device_info,
+                        &self.device_info,
                         security_support,
+                        tkip_countermeasures_active,
                     )
                 })
                 .map(Into::into)
@@ -1280,7 +1281,6 @@ mod tests {
         // Trigger matches available for scheduled scan
         let (_inspector, sme_inspect) = sme_inspect();
         let cfg = crate::client::ClientConfig::default();
-        let device_info = test_utils::fake_device_info(*CLIENT_ADDR);
         let security_support = wlan_common::test_utils::fake_features::fake_security_support();
         let (wake_lease, wake_lease_peer) = zx::EventPair::create();
         sched.on_scheduled_scan_matches_available(
@@ -1288,8 +1288,8 @@ mod tests {
             Some(wake_lease),
             &sme_inspect,
             &cfg,
-            &device_info,
             &security_support,
+            false,
         );
 
         // Verify scheduled scan receiver got the matches and forwarded wake lease
@@ -1314,8 +1314,8 @@ mod tests {
             Some(orphan_lease),
             &sme_inspect,
             &cfg,
-            &device_info,
             &security_support,
+            false,
         );
         assert_matches!(
             orphan_peer
