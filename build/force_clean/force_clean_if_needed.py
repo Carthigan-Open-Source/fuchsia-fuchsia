@@ -17,63 +17,53 @@ import argparse
 import os
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 
 
 def read_build_fences_file(path: str) -> str:
     """Read a build_fences.txt file and remove empty and comment lines from it."""
     result = ""
-    for line in open(path):
-        line = line.strip()
-        if not line or line[0] == "#":
-            continue
-        result += line
-        result += "\n"
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line[0] == "#":
+                continue
+            result += line
+            result += "\n"
     return result
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Process build force-clean fences."
-    )
-    parser.add_argument(
-        "--gn-bin",
-        required=True,
-        help="Path to prebuilt GN binary.",
-    )
-    parser.add_argument(
-        "--checkout-dir",
-        required=True,
-        help="Path to $FUCHSIA_DIR.",
-    )
-    parser.add_argument(
-        "--build-dir",
-        required=True,
-        help="Path to the root build dir, e.g. $FUCHSIA_DIR/out/default.",
-    )
-    parser.add_argument(
-        "--output-status",
-        help="Write a status to a file on exit. Will be 'clean: <msg>' if a clean was performed, or 'ok: <msg>' otherwise.",
-    )
-    parser.add_argument("--verbose", action="store_true")
-    args = parser.parse_args()
+def force_clean_if_needed(
+    gn_bin: str,
+    checkout_dir: str,
+    build_dir: str,
+    output_status: str | None = None,
+    verbose: bool = False,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Process build force-clean fences and run `gn clean` if needed.
+
+    Returns 'clean: <msg>' if a clean was performed, or 'ok: <msg>' otherwise.
+    """
 
     def _log(msg: str) -> None:
-        if args.verbose:
+        if verbose:
             print(msg)
 
     # check that inputs are valid
-    if not os.path.isfile(args.gn_bin):
-        raise RuntimeError(f"{args.gn_bin} is not a file")
-    if not os.path.isdir(args.checkout_dir):
-        raise RuntimeError(f"{args.checkout_dir} is not a directory")
-    if not os.path.isdir(args.build_dir):
-        raise RuntimeError(f"{args.build_dir} is not a directory")
+    if not os.path.isfile(gn_bin):
+        raise RuntimeError(f"{gn_bin} is not a file")
+    if not os.path.isdir(checkout_dir):
+        raise RuntimeError(f"{checkout_dir} is not a directory")
+    if not os.path.isdir(build_dir):
+        raise RuntimeError(f"{build_dir} is not a directory")
 
     # Find the main build_fences.txt file and get_fences.py script and all those under vendor/*/
     all_fences_scripts = []
     all_fences_files = []
-    subdirs = [args.checkout_dir]
-    vendor_dir = os.path.join(args.checkout_dir, "vendor")
+    subdirs = [checkout_dir]
+    vendor_dir = os.path.join(checkout_dir, "vendor")
     if os.path.exists(vendor_dir):
         subdirs.extend(os.listdir(vendor_dir))
     for subdir in subdirs:
@@ -103,13 +93,15 @@ def main() -> int:
                 stdout=subprocess.PIPE,
                 text=True,
                 check=True,
+                cwd=cwd,
+                env=env,
             ).stdout
         )
 
     current_fences_str = "\n".join(current_fences)
 
     existing_fences = None
-    existing_fences_path = os.path.join(args.build_dir, ".force_clean_fences")
+    existing_fences_path = os.path.join(build_dir, ".force_clean_fences")
     if os.path.exists(existing_fences_path):
         _log("reading existing build dir's force-clean fences")
         with open(existing_fences_path) as f:
@@ -130,20 +122,57 @@ def main() -> int:
 
     elif existing_fences != current_fences_str:
         print("new //build/force_clean/ fences found, clobbering build...")
-        subprocess.run([args.gn_bin, "clean", args.build_dir])
+        subprocess.run([gn_bin, "clean", build_dir], cwd=cwd, env=env)
         status = "clean: new fences found."
         _write_fences()
     else:
         _log("force_clean fences up-to-date, not clobbering")
         status = "ok: fences are up-to-date."
 
-    if args.output_status:
-        os.makedirs(os.path.dirname(args.output_status), exist_ok=True)
-        with open(args.output_status, "w") as f:
+    if output_status:
+        os.makedirs(os.path.dirname(output_status), exist_ok=True)
+        with open(output_status, "w") as f:
             f.write(status)
 
+    return status
+
+
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Process build force-clean fences."
+    )
+    parser.add_argument(
+        "--gn-bin",
+        required=True,
+        help="Path to prebuilt GN binary.",
+    )
+    parser.add_argument(
+        "--checkout-dir",
+        required=True,
+        help="Path to $FUCHSIA_DIR.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        required=True,
+        help="Path to the root build dir, e.g. $FUCHSIA_DIR/out/default.",
+    )
+    parser.add_argument(
+        "--output-status",
+        help="Write a status to a file on exit. Will be 'clean: <msg>' if a clean was performed, or 'ok: <msg>' otherwise.",
+    )
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+
+    force_clean_if_needed(
+        gn_bin=args.gn_bin,
+        checkout_dir=args.checkout_dir,
+        build_dir=args.build_dir,
+        output_status=args.output_status,
+        verbose=args.verbose,
+        env=env,
+    )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))

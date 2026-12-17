@@ -19,18 +19,20 @@ exports_files(
     visibility = ["//tools/integration/fint:__pkg__"],
 )
 
-# Host-only Python library consumed on host by //tools/integration/fint:build_lib.
+# Host-only Python library consumed on host by //tools/integration/fint.
 py_library(
     name = "proto",
     srcs = [
         "__init__.py",
         "build_artifacts_pb2.py",
         "context_pb2.py",
+        "set_artifacts_pb2.py",
         "static_pb2.py",
     ],
     pyi_srcs = [
         "build_artifacts_pb2.pyi",
         "context_pb2.pyi",
+        "set_artifacts_pb2.pyi",
         "static_pb2.pyi",
     ],
     # Skip type-checking protoc-generated *_pb2.py(i) sources; dependents still
