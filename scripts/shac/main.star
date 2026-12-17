@@ -24,6 +24,7 @@ load("./fidl.star", "register_fidl_checks")
 load("./fx_host_tools.star", "register_fx_host_tools_checks")
 load("./gn.star", "register_gn_checks")
 load("./go.star", "register_go_checks")
+load("./inclusive_language.star", "inclusive_language")
 load("./json.star", "register_json_checks")
 load("./keep_sorted.star", "keep_sorted")
 load("./mirror_blocklists.star", "register_mirror_blocklists_checks")
@@ -49,8 +50,9 @@ def register_all_checks():
     shac.register_check(confusing_characters)
 
     # Vendored Bazel dependencies (e.g. rules_cc) contain upstream
-    # LINT.ThenChange(https://...) directives that are not valid repo paths.
+    # `LINT.ThenChange(https://...)` directives that are not valid repo paths.
     shac.register_check(ifttt.with_args(glob = ["**", "!/third_party/bazel_vendor/**"]))
+    shac.register_check(inclusive_language)
     shac.register_check(keep_sorted)
 
     # keeps-sorted start
