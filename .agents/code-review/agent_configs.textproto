@@ -65,6 +65,35 @@ configs: {
 # authoring-only style preferences.
 
 configs: {
+  id: "fuchsia-fidl-style-review"
+  display_name: "Fuchsia FIDL Style Review"
+  description: "Fuchsia FIDL style guide review with a focus on identifier naming semantics and conventions."
+  automatic: true
+  skills: "tools/fidl/skills/fidl-style-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.fidl"
+  }
+  exclude_filters: {
+    # Kernel syscall ABI (library zx) and ZBI C-ABI binary format (library zbi)
+    # follow C/kernel ABI naming and doc conventions (exempt in fidl-lint).
+    path_regex: "zircon/vdso/.*"
+    path_regex: "sdk/fidl/zbi/.*"
+    # Legacy Banjo C-ABI driver interfaces follow Banjo naming conventions.
+    path_regex: "sdk/banjo/.*"
+    # Synthetic FIDL compiler, Banjo/FIDL codegen, codec, zither, conformance,
+    # dynsuite, and benchmark fixtures intentionally exercise edge cases or
+    # non-API names.
+    path_regex: "tools/fidl/.*/(tests|testdata)/.*"
+    path_regex: "tools/fidl/fidlgen_rust_next/benchmark/.*"
+    path_regex: "src/devices/tools/fidlgen_banjo/tests/.*"
+    path_regex: "src/lib/fidl_codec/testdata/.*"
+    path_regex: "zircon/tools/zither/testdata/.*"
+    path_regex: "src/tests/(fidl/(conformance_suite|dynsuite)|benchmarks/fidl/benchmark_suite)/.*"
+  }
+}
+
+configs: {
   id: "fuchsia-rust-driver-best-practices"
   display_name: "Fuchsia Rust Driver Best Practices"
   description: "Idiomatic patterns and standard libraries for Rust DFv2 drivers."
