@@ -40,7 +40,6 @@ host_py_test(
     srcs = ["e2e.py"],
     main = "e2e.py",
     deps = [
-        "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
         "//src/developer/fuchsia-controller:fidl_bindings",
         "//src/developer/fuchsia-controller:fuchsia_controller_py",
         "//src/developer/fuchsia-controller/fidl:fuchsia.controller.othertest_python",

@@ -132,7 +132,7 @@ First, our script needs to import the necessary modules:
 ```
 
 The `fidl_fuchsia_developer_remotecontrol` and `fidl_fuchsia_buildinfo` Python
-modules contains the Python FIDL bindings for the `fuchsia.developer.ffx` and
+modules contain the Python FIDL bindings for the `fuchsia.developer.remotecontrol` and
 `fuchsia.buildinfo` FIDL libraries.
 
 The `Context` object provides connections to Fuchsia targets.
@@ -314,19 +314,19 @@ An important task for Fuchsia Controller (either for handling passed bindings or
 for testing complex client side code) is to run a FIDL server. In this section,
 you return to the `echo` example and implement an `echo` server. The functions
 you need to override are derived from the FIDL file definition. So the `echo`
-server (using the `ffx` protocol) would look like below:
+server (using the `fuchsia.controller.test` protocol) would look like below:
 
 ```py
 {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="tools/fidl/fidlgen_python/tests/test_server_and_event_handler.py" region_tag="echo_server_impl" %}
 ```
 
 To make a proper implementation, you need to import the appropriate libraries.
-As before, you will import `fidl_fuchsia_developer_ffx`. However, since you're
+As before, you will import `fidl_fuchsia_controller_test`. However, since you're
 going to run an `echo` server, the quickest way to test this server is to use a
 `Channel` object from the `fuchsia_controller_py` library:
 
 ```py
-import fidl_fuchsia_developer_ffx as ffx
+import fidl_fuchsia_controller_test as fc_test
 from fuchsia_controller_py import Channel
 ```
 
@@ -336,7 +336,7 @@ following code is a simple program that utilizes the `echo` server:
 ```py
 import asyncio
 import unittest
-import fidl_fuchsia_developer_ffx as ffx
+import fidl_fuchsia_controller_test as fc_test
 from fuchsia_controller_py import Channel
 
 
