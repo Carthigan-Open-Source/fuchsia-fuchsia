@@ -215,8 +215,20 @@ fn try_file_open_flags(flags: fio::Flags) -> Result<OpenFlags, zx::Status> {
         return Err(zx::Status::ACCESS_DENIED);
     }
 
-    let can_write = rights.contains(fio::Operations::WRITE_BYTES);
-    let mut open_flags = if can_write {
+    // Regular-file `UPDATE_ATTRIBUTES` opens require write access so `StarnixNodeConnection`
+    // only exposes `UPDATE_ATTRIBUTES` on writable file handles (`file::File::open_file`).
+    // Mapping `UPDATE_ATTRIBUTES` to `O_WRONLY`/`O_RDWR` on regular files intentionally requires
+    // DAC write permission rather than POSIX owner/`CAP_FOWNER` checks (e.g., an unprivileged
+    // owner who `chmod`s their regular file to `0o444` cannot reopen it with
+    // `PERM_UPDATE_ATTRIBUTES | PROTOCOL_FILE` to `chmod` it back, unlike directories).
+    // Node-only opens returned early above and non-file protocols are rejected by
+    // `validate_file_options`; `start_directory_entry_open` resolves non-creating opens via
+    // `lookup_open_node_at` first and dispatches existing directories directly to
+    // `try_directory_open_flags`, while file-creating opens only allow `PROTOCOL_FILE` and fail on
+    // `EISDIR` without retrying.
+    let wants_write =
+        rights.intersects(fio::Operations::WRITE_BYTES | fio::Operations::UPDATE_ATTRIBUTES);
+    let mut open_flags = if wants_write {
         if rights.contains(fio::Operations::READ_BYTES) {
             OpenFlags::RDWR
         } else {
@@ -443,6 +455,8 @@ async fn handle_file(
 #[derive(Clone)]
 struct StarnixNodeConnection {
     is_dir: bool,
+    can_read: bool,
+    can_write: bool,
     credentials: Arc<Credentials>,
     work_sender: futures::channel::mpsc::UnboundedSender<Box<dyn Work>>,
     stats: Arc<FileServerStats>,
@@ -524,6 +538,9 @@ impl StarnixNodeConnection {
     ) -> Arc<Self> {
         let (work_sender, receiver) = futures::channel::mpsc::unbounded();
         let is_dir = file.node().is_dir();
+        let file_flags = reopen_flags.unwrap_or_else(|| file.flags());
+        let can_read = file_flags.can_read();
+        let can_write = file_flags.can_write();
         let closure = {
             let credentials = credentials.clone();
             async move |current_task: &CurrentTask| {
@@ -532,7 +549,7 @@ impl StarnixNodeConnection {
         };
         let req = SpawnRequestBuilder::new().with_async_closure(closure).build();
         kernel.kthreads.spawner().spawn_from_request(req);
-        Arc::new(Self { is_dir, credentials, work_sender, stats })
+        Arc::new(Self { is_dir, can_read, can_write, credentials, work_sender, stats })
     }
 
     async fn create_connection(
@@ -1224,10 +1241,16 @@ impl directory::entry_container::MutableDirectory for StarnixNodeConnection {
 }
 
 impl file::File for StarnixNodeConnection {
-    fn writable(&self) -> bool {
-        true
+    fn readable(&self) -> bool {
+        self.can_read
     }
-    async fn open_file(&self, _optionss: &file::FileOptions) -> Result<(), zx::Status> {
+    fn writable(&self) -> bool {
+        self.can_write
+    }
+    async fn open_file(&self, options: &file::FileOptions) -> Result<(), zx::Status> {
+        if options.rights.contains(fio::Operations::UPDATE_ATTRIBUTES) && !self.can_write {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
         Ok(())
     }
     async fn truncate(&self, length: u64) -> Result<(), zx::Status> {
@@ -8283,7 +8306,8 @@ mod tests {
                 assert_child_enoent(current_task, &exec_only_subdir, "denied_child");
                 for (update_flags, expected_mtime) in [
                     (fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_UPDATE_ATTRIBUTES, 100),
-                    (fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PERM_WRITE_BYTES, 200),
+                    (fio::Flags::PERM_UPDATE_ATTRIBUTES, 200),
+                    (fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PERM_WRITE_BYTES, 300),
                 ] {
                     let sub_proxy = open_child::<fio::DirectoryMarker>(
                         user_dir_proxy,
@@ -11404,6 +11428,587 @@ mod tests {
                 },
             )
             .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_only_child_open_enforces_write_access() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs.clone());
+            let root = ns.root();
+
+            let root_owned = root
+                .create_node(
+                    current_task,
+                    "root_owned".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create root_owned");
+            let user_owned = root
+                .create_node(
+                    current_task,
+                    "user_owned".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create user_owned");
+            let init_file = user_owned.open(current_task, OpenFlags::RDWR).expect("open init");
+            init_file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+            drop(init_file);
+            user_owned
+                .entry
+                .node
+                .chown(current_task, &user_owned.mount, Some(1000), Some(1000))
+                .expect("chown user_owned");
+
+            let user_subdir = root
+                .create_node(
+                    current_task,
+                    "user_subdir".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create user_subdir");
+            user_subdir
+                .entry
+                .node
+                .chown(current_task, &user_subdir.mount, Some(1000), Some(1000))
+                .expect("chown user_subdir");
+
+            let dir_file = root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open dir");
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            with_writable_dir_proxy(current_task, &dir_file, user_creds, async |dir_proxy| {
+                async fn assert_node_read_only_attrs(
+                    dir_proxy: &fio::DirectoryProxy,
+                    path: &str,
+                    expected_mode: FileMode,
+                    attempted_mode: u32,
+                ) {
+                    let node_proxy = open_child::<fio::NodeMarker>(
+                        dir_proxy,
+                        path,
+                        fio::Flags::PROTOCOL_NODE
+                            | fio::Flags::PERM_GET_ATTRIBUTES
+                            | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                    );
+                    let (mutable, _) = node_proxy
+                        .get_attributes(fio::NodeAttributesQuery::MODE)
+                        .await
+                        .expect("node get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("node get_attributes");
+                    assert_eq!(mutable.mode, Some(expected_mode.bits()));
+                    assert_eq!(
+                        node_proxy
+                            .update_attributes(&fio::MutableNodeAttributes {
+                                mode: Some(attempted_mode),
+                                ..Default::default()
+                            })
+                            .await
+                            .expect("node update_attributes fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                }
+
+                async fn assert_file_update_attrs_no_write(
+                    file_proxy: &fio::FileProxy,
+                    target: &NamespaceNode,
+                    new_mode: u32,
+                ) {
+                    update_file_attrs(
+                        file_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(new_mode), ..Default::default() },
+                    )
+                    .await
+                    .expect("owner update_attributes");
+                    assert_eq!(
+                        target.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(new_mode)
+                    );
+                    assert_eq!(
+                        file_proxy
+                            .write(b"x")
+                            .await
+                            .expect("write fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                }
+
+                // Opening a root-owned 0o644 regular file with UPDATE_ATTRIBUTES (with or without
+                // READ_BYTES, explicit PROTOCOL_FILE, FLAG_MAYBE_CREATE, or multi-protocol flags)
+                // must be denied because the user lacks write permission.
+                for flags in [
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+                    fio::Flags::PERM_READ_BYTES
+                        | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                        | fio::Flags::PROTOCOL_FILE,
+                    fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                ] {
+                    assert_open_fails(dir_proxy, "root_owned", flags, zx::Status::ACCESS_DENIED)
+                        .await;
+                }
+                assert_eq!(
+                    root_owned.entry.node.info().mode,
+                    FileMode::IFREG | FileMode::from_bits(0o644)
+                );
+
+                // PROTOCOL_NODE | PERM_UPDATE_ATTRIBUTES on a read-only regular file opens via
+                // O_PATH without requiring write permission, and rejects update_attributes with
+                // BAD_HANDLE.
+                assert_node_read_only_attrs(
+                    dir_proxy,
+                    "root_owned",
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    0o600,
+                )
+                .await;
+
+                // Opening a writable regular file with PERM_READ_BYTES | PERM_UPDATE_ATTRIBUTES |
+                // PROTOCOL_FILE permits read and update_attributes while still rejecting write
+                // with BAD_HANDLE (promoting `try_file_open_flags` to O_RDWR must not grant FIDL
+                // write rights).
+                let ro_attr_proxy = open_child::<fio::FileMarker>(
+                    dir_proxy,
+                    "user_owned",
+                    fio::Flags::PERM_READ_BYTES
+                        | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                        | fio::Flags::PROTOCOL_FILE,
+                );
+                let data = ro_attr_proxy
+                    .read(5)
+                    .await
+                    .expect("read fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("read user_owned");
+                assert_eq!(data, b"hello");
+                assert_file_update_attrs_no_write(&ro_attr_proxy, &user_owned, 0o640).await;
+                drop(ro_attr_proxy);
+
+                // Protocol-less PERM_UPDATE_ATTRIBUTES on a writable regular file likewise permits
+                // update_attributes while rejecting write with BAD_HANDLE.
+                let proto_less_file_proxy = open_child::<fio::FileMarker>(
+                    dir_proxy,
+                    "user_owned",
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                );
+                assert_file_update_attrs_no_write(&proto_less_file_proxy, &user_owned, 0o620).await;
+                drop(proto_less_file_proxy);
+
+                // Opening a user-owned writable file with UPDATE_ATTRIBUTES | PROTOCOL_FILE
+                // succeeds and permits chmod, while still rejecting write with BAD_HANDLE.
+                let owned_proxy = open_child::<fio::FileMarker>(
+                    dir_proxy,
+                    "user_owned",
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+                );
+                assert_file_update_attrs_no_write(&owned_proxy, &user_owned, 0o600).await;
+
+                // On a write-only (`0o200`) regular file, `PERM_UPDATE_ATTRIBUTES | PROTOCOL_FILE`
+                // still opens (`O_WRONLY`) and updates attributes, while adding `PERM_READ_BYTES`
+                // (`O_RDWR`) fails with `ACCESS_DENIED`.
+                assert_file_update_attrs_no_write(&owned_proxy, &user_owned, 0o200).await;
+                drop(owned_proxy);
+                assert_open_fails(
+                    dir_proxy,
+                    "user_owned",
+                    fio::Flags::PERM_READ_BYTES
+                        | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                        | fio::Flags::PROTOCOL_FILE,
+                    zx::Status::ACCESS_DENIED,
+                )
+                .await;
+                let wo_proxy = open_child::<fio::FileMarker>(
+                    dir_proxy,
+                    "user_owned",
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+                );
+
+                // Regular-file `UPDATE_ATTRIBUTES` intentionally requires DAC write permission:
+                // once `chmod`'d to `0o444`, the unprivileged owner cannot reopen the file with
+                // `PERM_UPDATE_ATTRIBUTES | PROTOCOL_FILE`, though `PROTOCOL_NODE` still succeeds.
+                assert_file_update_attrs_no_write(&wo_proxy, &user_owned, 0o444).await;
+                drop(wo_proxy);
+                assert_open_fails(
+                    dir_proxy,
+                    "user_owned",
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+                    zx::Status::ACCESS_DENIED,
+                )
+                .await;
+                assert_node_read_only_attrs(
+                    dir_proxy,
+                    "user_owned",
+                    FileMode::IFREG | FileMode::from_bits(0o444),
+                    0o644,
+                )
+                .await;
+
+                // Creating a regular file with `FLAG_MUST_CREATE` or `FLAG_MAYBE_CREATE` and only
+                // `PERM_UPDATE_ATTRIBUTES` opens it writable so `update_attributes` succeeds while
+                // both read and write remain rejected with `BAD_HANDLE`.
+                for (child_name, create_flag, new_mode) in [
+                    ("created_attr_only", fio::Flags::FLAG_MUST_CREATE, 0o600),
+                    ("maybe_created_attr_only", fio::Flags::FLAG_MAYBE_CREATE, 0o620),
+                ] {
+                    let created_proxy = open_child::<fio::FileMarker>(
+                        dir_proxy,
+                        &format!("user_subdir/{child_name}"),
+                        create_flag
+                            | fio::Flags::PROTOCOL_FILE
+                            | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                    );
+                    assert_eq!(
+                        created_proxy
+                            .read(1)
+                            .await
+                            .expect("read fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                    let created_node = user_subdir
+                        .lookup_child(
+                            current_task,
+                            &mut LookupContext::default(),
+                            child_name.into(),
+                        )
+                        .expect("lookup created child");
+                    assert_file_update_attrs_no_write(&created_proxy, &created_node, new_mode)
+                        .await;
+                }
+
+                // Opening an existing subdirectory with protocol-less PERM_UPDATE_ATTRIBUTES,
+                // PERM_ENUMERATE | PERM_UPDATE_ATTRIBUTES, or PROTOCOL_NODE |
+                // PERM_UPDATE_ATTRIBUTES succeeds rather than failing with NOT_FILE.
+                let subdir_attr = open_child::<fio::DirectoryMarker>(
+                    dir_proxy,
+                    "user_subdir",
+                    fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                );
+                update_dir_attrs(
+                    &subdir_attr,
+                    &fio::MutableNodeAttributes { mode: Some(0o750), ..Default::default() },
+                )
+                .await
+                .expect("protocol-less subdir update_attributes");
+                assert_eq!(
+                    user_subdir.entry.node.info().mode,
+                    FileMode::IFDIR | FileMode::from_bits(0o750)
+                );
+                drop(subdir_attr);
+
+                let subdir_enum_attr = open_child::<fio::DirectoryMarker>(
+                    dir_proxy,
+                    "user_subdir",
+                    fio::Flags::PERM_ENUMERATE | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                );
+                let (status, _) = subdir_enum_attr
+                    .read_dirents(fio::MAX_BUF)
+                    .await
+                    .expect("subdir read_dirents fidl");
+                zx::Status::ok(status).expect("subdir read_dirents");
+                update_dir_attrs(
+                    &subdir_enum_attr,
+                    &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                )
+                .await
+                .expect("enum+update_attributes subdir update_attributes");
+                assert_eq!(
+                    user_subdir.entry.node.info().mode,
+                    FileMode::IFDIR | FileMode::from_bits(0o700)
+                );
+                drop(subdir_enum_attr);
+
+                let subdir_node = open_child::<fio::NodeMarker>(
+                    dir_proxy,
+                    "user_subdir",
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+                );
+                let flags = subdir_node
+                    .get_flags()
+                    .await
+                    .expect("subdir node get_flags fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("subdir node get_flags");
+                assert_eq!(flags, fio::Flags::PROTOCOL_NODE);
+                assert_eq!(
+                    subdir_node
+                        .update_attributes(&fio::MutableNodeAttributes {
+                            mode: Some(0o755),
+                            ..Default::default()
+                        })
+                        .await
+                        .expect("subdir node update_attributes fidl")
+                        .map_err(zx::Status::err_from_raw),
+                    Err(zx::Status::BAD_HANDLE)
+                );
+                drop(subdir_node);
+            })
+            .await;
+
+            // On a read-only mount, opening a regular file with PERM_UPDATE_ATTRIBUTES must fail.
+            let ro_ns = Namespace::new_with_flags(fs, MountpointFlags::RDONLY);
+            let ro_dir_file = ro_ns
+                .root()
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open ro dir");
+            with_writable_dir_proxy(
+                current_task,
+                &ro_dir_file,
+                Credentials::root(),
+                async |ro_dir_proxy| {
+                    assert_open_fails(
+                        ro_dir_proxy,
+                        "root_owned",
+                        fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn serve_file_rdonly_and_wronly_regular_files_enforce_rights() {
+        async fn assert_serve_at_denied(
+            current_task: &CurrentTask,
+            file: &FileObject,
+            flags: fio::Flags,
+            reopen_flags: OpenFlags,
+            context: &str,
+        ) {
+            let (client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+            let scope = serve_file_at_internal(
+                server,
+                current_task,
+                file,
+                Credentials::root(),
+                flags | fio::Flags::FLAG_SEND_REPRESENTATION,
+                reopen_flags,
+                "default",
+            )
+            .expect("serve_file_at_internal");
+            assert_node_closed_with(client.into_proxy(), zx::Status::ACCESS_DENIED, context).await;
+            scope.shutdown();
+            scope.wait().await;
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let node = root
+                .create_node(
+                    current_task,
+                    "data".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create data");
+            let init_file = node.open(current_task, OpenFlags::RDWR).expect("open rdwr");
+            init_file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+            drop(init_file);
+
+            // 1. O_RDONLY file via `serve_file` allows read/get_attributes and rejects
+            //    write/update_attributes.
+            let rdonly_file = node.open(current_task, OpenFlags::RDONLY).expect("open rdonly");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &rdonly_file,
+                Credentials::root(),
+                async |ro_proxy| {
+                    let read_bytes = ro_proxy
+                        .read(5)
+                        .await
+                        .expect("read fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("read");
+                    assert_eq!(read_bytes, b"hello");
+                    assert_eq!(
+                        ro_proxy
+                            .write(b"x")
+                            .await
+                            .expect("write fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                    assert_eq!(
+                        update_file_attrs(
+                            ro_proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                },
+            )
+            .await;
+
+            // 2. Serving an O_RDONLY regular file with write or UPDATE_ATTRIBUTES flags via
+            //    `serve_file_at_internal` is rejected by `file::File::{writable, open_file}`.
+            for disallowed in [
+                fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_WRITE_BYTES,
+                fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+            ] {
+                assert_serve_at_denied(
+                    current_task,
+                    &rdonly_file,
+                    disallowed,
+                    rdonly_file.flags(),
+                    &format!("O_RDONLY file with {disallowed:?}"),
+                )
+                .await;
+            }
+
+            // 3. O_WRONLY file via `serve_file` allows write/update_attributes and rejects read.
+            let wronly_file = node.open(current_task, OpenFlags::WRONLY).expect("open wronly");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &wronly_file,
+                Credentials::root(),
+                async |wo_proxy| {
+                    assert_eq!(
+                        wo_proxy
+                            .read(5)
+                            .await
+                            .expect("read fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                    let written = wo_proxy
+                        .write(b"world")
+                        .await
+                        .expect("write fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("write");
+                    assert_eq!(written, 5);
+                    update_file_attrs(
+                        wo_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                    )
+                    .await
+                    .expect("wronly update_attributes");
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o600)
+                    );
+                },
+            )
+            .await;
+
+            // 4. Serving an O_WRONLY regular file with READ_BYTES via `serve_file_at_internal`
+            //    is rejected by `file::File::readable`.
+            assert_serve_at_denied(
+                current_task,
+                &wronly_file,
+                fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_READ_BYTES,
+                wronly_file.flags(),
+                "O_WRONLY file with READ_BYTES",
+            )
+            .await;
+
+            // 5. O_PATH regular file via `serve_file` allows get_attributes and rejects read,
+            //    write, and update_attributes with BAD_HANDLE.
+            let path_file = node.open(current_task, OpenFlags::PATH).expect("open path");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &path_file,
+                Credentials::root(),
+                async |path_proxy| {
+                    let (mutable, _) = path_proxy
+                        .get_attributes(fio::NodeAttributesQuery::MODE)
+                        .await
+                        .expect("O_PATH get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("O_PATH get_attributes");
+                    assert_eq!(
+                        mutable.mode,
+                        Some((FileMode::IFREG | FileMode::from_bits(0o600)).bits())
+                    );
+                    assert_eq!(
+                        path_proxy
+                            .read(5)
+                            .await
+                            .expect("read fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                    assert_eq!(
+                        path_proxy
+                            .write(b"x")
+                            .await
+                            .expect("write fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                    assert_eq!(
+                        update_file_attrs(
+                            path_proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o644), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::BAD_HANDLE)
+                    );
+                },
+            )
+            .await;
+
+            // 6. Serving an O_PATH regular file with READ_BYTES, WRITE_BYTES, or
+            //    UPDATE_ATTRIBUTES via `serve_file_at_internal` is rejected with ACCESS_DENIED.
+            for disallowed in [
+                fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_READ_BYTES,
+                fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_WRITE_BYTES,
+                fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+            ] {
+                assert_serve_at_denied(
+                    current_task,
+                    &path_file,
+                    disallowed,
+                    path_file.flags(),
+                    &format!("O_PATH file with {disallowed:?}"),
+                )
+                .await;
+            }
+
+            // 7. Serving an O_RDWR regular file with restricted `reopen_flags` (`O_RDONLY` or
+            //    `O_PATH`) enforces the reopened access mode rather than the source handle's
+            //    `O_RDWR` flags.
+            let rdwr_file = node.open(current_task, OpenFlags::RDWR).expect("open rdwr");
+            for (reopen_flags, disallowed) in [
+                (OpenFlags::RDONLY, fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_WRITE_BYTES),
+                (OpenFlags::RDONLY, fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_UPDATE_ATTRIBUTES),
+                (OpenFlags::PATH, fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_READ_BYTES),
+                (OpenFlags::PATH, fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_WRITE_BYTES),
+                (OpenFlags::PATH, fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_UPDATE_ATTRIBUTES),
+            ] {
+                assert_serve_at_denied(
+                    current_task,
+                    &rdwr_file,
+                    disallowed,
+                    reopen_flags,
+                    &format!("O_RDWR file reopened as {reopen_flags:?} with {disallowed:?}"),
+                )
+                .await;
+            }
         })
         .await;
     }
