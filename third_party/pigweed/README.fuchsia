@@ -1,6 +1,6 @@
 Name: Pigweed
 URL: https://pigweed.googlesource.com/pigweed/pigweed/
-Revision: c5b4c06b6c6b402708e486233eebbaf7680e5574
+Revision: aa4d644b650bb6bc22c53973163f87d5b8619aa1
 License: Apache 2.0
 License File: src/LICENSE
 Description: Pigweed is an open source collection of embedded-targeted libraries.
