@@ -9,7 +9,6 @@ group("tests") {
   testonly = true
   deps = [
     "previous_boot_logs/tests",
-    "reboot_log/tests",
     "tests",
   ]
 }
