@@ -5,7 +5,7 @@
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::node::FxNode;
-use crate::fuchsia::volume::FxVolume;
+use crate::fuchsia::volume::{FxVolume, PurgeAction};
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
 use fxfs::errors::FxfsError;
@@ -430,12 +430,9 @@ impl FxNode for FxSymlink {
         ObjectDescriptor::Symlink
     }
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         let old = self.open_count.fetch_or(TO_BE_PURGED, Ordering::Relaxed);
         assert!(old & TO_BE_PURGED == 0);
-        if old == 0 {
-            let store = self.handle.store();
-            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
-        }
+        if old == 0 { PurgeAction::PurgeNow } else { PurgeAction::Defer }
     }
 }

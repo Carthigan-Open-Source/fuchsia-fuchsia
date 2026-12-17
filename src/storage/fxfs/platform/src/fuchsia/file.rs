@@ -10,7 +10,7 @@ use crate::fuchsia::pager::{
     MarkDirtyRange, PageInRange, PagerBacked, PagerPacketReceiverRegistration, create_child_vmo,
     default_page_in,
 };
-use crate::fuchsia::volume::{FxVolume, READ_AHEAD_SIZE};
+use crate::fuchsia::volume::{FxVolume, PurgeAction, READ_AHEAD_SIZE};
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
 use fuchsia_sync::Mutex;
@@ -450,7 +450,7 @@ impl FxNode for FxFile {
         self.pager_packet_receiver_registration.stop_watching_for_zero_children();
     }
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         // Drop any replaced `State::Dirty` Arc after releasing `self.state`.
         let old_state = {
             let mut state = self.state.lock();
@@ -466,7 +466,10 @@ impl FxNode for FxFile {
             }
         };
         if old_state.is_some() {
-            self.tombstone();
+            self.handle.forget_dirty_pages();
+            PurgeAction::PurgeNow
+        } else {
+            PurgeAction::Defer
         }
     }
 
@@ -715,7 +718,18 @@ impl vfs::node::Node for FxFile {
     }
 
     fn close(self: Arc<Self>) {
-        self.open_count_sub_one();
+        self.clone().open_count_sub_one();
+        // If only the `VMO_ZERO_CHILDREN` watch still holds an open count (e.g. the caller
+        // unmapped the file right before closing the fd), release it and the pager's strong
+        // reference now. A later unlink then sees no open connections, and an already unlinked
+        // file queues its tombstone before `File::Close` replies.
+        // Release `self.state` before calling `check_zero_children` to avoid inverting lock order
+        // with `PagerPacketReceiver::receive_signal_packet`.
+        let only_one_open =
+            matches!(*self.state.lock(), State::Open { count, .. } if count == NonZeroU32::MIN);
+        if only_one_open {
+            self.pager_packet_receiver_registration.check_zero_children();
+        }
     }
 
     async fn link_into(
@@ -976,7 +990,7 @@ impl GetVmo for FxFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlushType, FxFile};
+    use super::{FlushType, FxFile, State};
     use crate::fuchsia::directory::FxDirectory;
     use crate::fuchsia::node::{FxNode, OpenedNode};
     use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, FLUSH_BATCH_SIZE};
@@ -6871,5 +6885,122 @@ mod tests {
             }
         }
         reopened.close().await;
+    }
+
+    /// Parks the graveyard reaper on a placeholder object so any unlink that defers to the
+    /// graveyard cannot reclaim space asynchronously while the returned guard is held.
+    async fn park_graveyard_reaper<'a>(
+        fixture: &'a TestFixture,
+    ) -> (fio::FileProxy, fxfs::filesystem::TruncateGuard<'a>) {
+        let store_id = fixture.volume().volume().store().store_object_id();
+        let (blocker, blocker_oid) = open_rw_file_and_id(fixture.root(), "blocker").await;
+        let blocker_guard = fixture.fs().truncate_guard(store_id, blocker_oid).await;
+        fixture.fs().graveyard().queue_trim(store_id, blocker_oid);
+        (blocker, blocker_guard)
+    }
+
+    async fn unlink_and_assert_inline_purge(
+        fixture: &TestFixture,
+        name: &str,
+        oid: u64,
+        min_reclaimed: u64,
+    ) {
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+        let (_, info_before) = root.query_filesystem().await.unwrap();
+        let used_before = info_before.unwrap().used_bytes;
+
+        root.unlink(name, &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("unlink failed");
+
+        assert_eq!(store.graveyard_entry(oid).await.unwrap(), None);
+        let (_, info_after) = root.query_filesystem().await.unwrap();
+        let used_after = info_after.unwrap().used_bytes;
+        assert!(
+            used_before.saturating_sub(used_after) >= min_reclaimed,
+            "expected inline purge of {name} (before={used_before}, after={used_after})"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_close_drops_zero_children_watch_for_inline_purge() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let data = vec![0xab; 256 * 1024];
+        let (blocker, blocker_guard) = park_graveyard_reaper(&fixture).await;
+
+        let (file, oid) = open_rw_file_and_id(root, "mapped").await;
+        file::write(&file, &data).await.expect("write failed");
+        file.sync().await.expect("FIDL call failed").map_err(Status::err_from_raw).unwrap();
+
+        let vmo = file
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        let fx_file = cached_node::<FxFile>(&fixture, oid);
+
+        // Transfer the connection's open count to a direct `Node::close` call so we can run
+        // `drop(vmo)` and `Node::close` back-to-back without yielding to the async executor.
+        fx_file.open_count_add_one();
+        close_file_checked(file).await;
+        assert_eq!(fx_file.open_count(), 2);
+
+        drop(vmo);
+        vfs::node::Node::close(fx_file.clone());
+        assert_eq!(fx_file.open_count(), 0);
+        drop(fx_file);
+
+        unlink_and_assert_inline_purge(&fixture, "mapped", oid, data.len() as u64).await;
+
+        drop(blocker_guard);
+        close_file_checked(blocker).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_unlink_closed_dirty_file_purges_synchronously() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let data = vec![0xcd; 256 * 1024];
+
+        let (file, oid) = open_rw_file_and_id(root, "dirty_closed").await;
+        file::write(&file, &data).await.expect("write failed");
+        file.sync().await.expect("FIDL call failed").map_err(Status::err_from_raw).unwrap();
+
+        // Dirty the file via a writable backing VMO *after* closing the file connection so the
+        // node remains in `NodeCache` with `open_count == 0` and `State::Dirty` once the VMO drops.
+        let vmo = file
+            .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        close_file_checked(file).await;
+        unblock({
+            let vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            move || vmo.write(&[0xef; 4096], 0)
+        })
+        .await
+        .expect("vmo write failed");
+        drop(vmo);
+
+        // Wait until `VMO_ZERO_CHILDREN` drops `open_count` to 0 while `State::Dirty` keeps the
+        // node cached.
+        let fx_file = cached_node::<FxFile>(&fixture, oid);
+        wait_for_open_count(&fx_file, 0).await;
+        assert!(matches!(*fx_file.state.lock(), State::Dirty(_)));
+        drop(fx_file);
+
+        let (blocker, blocker_guard) = park_graveyard_reaper(&fixture).await;
+        unlink_and_assert_inline_purge(&fixture, "dirty_closed", oid, data.len() as u64).await;
+
+        drop(blocker_guard);
+        close_file_checked(blocker).await;
+        fixture.close().await;
     }
 }

@@ -9,7 +9,7 @@ use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::fxblob::BlobDirectory;
 use crate::fuchsia::fxblob::recompressor::Recompressor;
 use crate::fuchsia::node::FxNode;
-use crate::fuchsia::volume::FxVolume;
+use crate::fuchsia::volume::{FxVolume, PurgeAction};
 use anyhow::{Context as _, Error};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use delivery_blob::compression::{
@@ -598,25 +598,21 @@ impl DeliveryBlobWriter {
                 self.parent.did_add(&name, None);
                 if let Some(old_id) = replacing {
                     let cache = self.parent.volume().cache();
-                    match cache.get(old_id) {
+                    let purge_now = match cache.get(old_id) {
                         Some(old_blob) => {
                             cache.remove(old_blob.as_ref());
-                            old_blob.mark_to_be_purged();
                             replaced_open_blob = true;
+                            old_blob.mark_to_be_purged() == PurgeAction::PurgeNow
                         }
-                        None => {
-                            // If it isn't open now, it is no longer reachable to be opened, so just
-                            // tombstone it.
-                            self.parent
-                                .store()
-                                .filesystem()
-                                .ensure_local()
-                                .graveyard()
-                                .queue_tombstone_object(
-                                    self.parent.store().store_object_id(),
-                                    old_id,
-                                );
-                        }
+                        None => true,
+                    };
+                    if purge_now {
+                        self.parent
+                            .store()
+                            .filesystem()
+                            .ensure_local()
+                            .graveyard()
+                            .queue_tombstone_object(self.parent.store().store_object_id(), old_id);
                     }
                 }
             })

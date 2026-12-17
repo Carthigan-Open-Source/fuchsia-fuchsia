@@ -40,9 +40,17 @@ fn watch_for_zero_children(file: &impl PagerBacked) -> Result<(), zx::Status> {
 
 pub type PagerPacketReceiverRegistration<T> = fasync::ReceiverRegistration<PagerPacketReceiver<T>>;
 
+struct ReceiverState<T> {
+    file: FileHolder<T>,
+    /// True while a `wait_async(VMO_ZERO_CHILDREN)` registration or its undelivered signal packet
+    /// is in flight on the pager port. Ensures at most one observer exists at a time even when
+    /// `check_zero_children` downgrades synchronously before the port dispatches the packet.
+    watch_armed: bool,
+}
+
 /// A `fuchsia_async::PacketReceiver` that handles pager packets and the `VMO_ZERO_CHILDREN` signal.
 pub struct PagerPacketReceiver<T> {
-    file: Mutex<FileHolder<T>>,
+    state: Mutex<ReceiverState<T>>,
 }
 
 impl<T: PagerBacked> PagerPacketReceiver<T> {
@@ -50,7 +58,27 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
     /// `Pager::watch_for_zero_children` was called. This should only be used when forcibly dropping
     /// the file object. Calls `on_zero_children` if the strong reference was held.
     pub fn stop_watching_for_zero_children(&self) {
-        self.file.lock().downgrade_and_notify();
+        self.state.lock().file.downgrade_and_notify();
+    }
+
+    /// Synchronously checks whether the watched VMO already has zero children and, if so,
+    /// downgrades the strong reference and invokes `on_zero_children` without waiting for the
+    /// asynchronous `VMO_ZERO_CHILDREN` signal packet to be dispatched.
+    ///
+    /// Callers must hold their own strong reference to the file so downgrading here cannot drop
+    /// the last reference while the receiver lock is held.
+    pub fn check_zero_children(&self) {
+        let mut state = self.state.lock();
+        if let FileHolder::Strong(strong) = &state.file {
+            match strong.vmo().info() {
+                Ok(info) => {
+                    if info.num_children == 0 {
+                        state.file.downgrade_and_notify();
+                    }
+                }
+                Err(e) => error!(error:? = e; "Vmo::info failed"),
+            }
+        }
     }
 
     fn receive_pager_packet(&self, contents: PagerPacket) {
@@ -60,8 +88,8 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
         }
 
         let (opened_file, epoch_guard) = {
-            let file_lock = self.file.lock();
-            let file = match &*file_lock {
+            let state = self.state.lock();
+            let file = match &state.file {
                 FileHolder::Strong(file) => file.clone(),
                 FileHolder::Weak(file) => {
                     if let Some(file) = file.upgrade() {
@@ -137,8 +165,9 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
         // so, replace the strong reference with a weak one and call on_zero_children on the node.
         // If the file does have children, this asks the kernel to send us the ON_ZERO_CHILDREN
         // notification for the file.
-        let mut file = self.file.lock();
-        if let FileHolder::Strong(strong) = &*file {
+        let mut state = self.state.lock();
+        state.watch_armed = false;
+        if let FileHolder::Strong(strong) = &state.file {
             // If the last strong reference to the Arc is dropped here, then FxVolume's shutdown
             // won't wait for the inner node object to be dropped. Taking an active guard around
             // dropping the strong reference forces the FxVolume to wait for the file to be dropped.
@@ -153,10 +182,11 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
             match strong.vmo().info() {
                 Ok(info) => {
                     if info.num_children == 0 {
-                        file.downgrade_and_notify();
+                        state.file.downgrade_and_notify();
                     } else {
                         // There's not much we can do here if this fails, so we panic.
                         watch_for_zero_children(strong.as_ref()).unwrap();
+                        state.watch_armed = true;
                     }
                 }
                 Err(e) => error!(error:? = e; "Vmo::info failed"),
@@ -276,25 +306,29 @@ impl Pager {
         &self,
         file: Weak<T>,
     ) -> PagerPacketReceiverRegistration<T> {
-        self.executor
-            .register_receiver(PagerPacketReceiver { file: Mutex::new(FileHolder::Weak(file)) })
+        self.executor.register_receiver(PagerPacketReceiver {
+            state: Mutex::new(ReceiverState { file: FileHolder::Weak(file), watch_armed: false }),
+        })
     }
 
     /// Starts watching for the `VMO_ZERO_CHILDREN` signal on `file`'s vmo. Returns false if the
     /// signal is already being watched for. When the pager receives the `VMO_ZERO_CHILDREN` signal
     /// [`PagerBacked::on_zero_children`] will be called.
     pub fn watch_for_zero_children(&self, file: &impl PagerBacked) -> Result<bool, Error> {
-        let mut file = file.pager_packet_receiver_registration().file.lock();
+        let mut state = file.pager_packet_receiver_registration().state.lock();
 
-        match &*file {
+        match &state.file {
             FileHolder::Weak(weak) => {
                 // Should never fail because watch_for_zero_children should be called from `file`.
                 let strong = weak.upgrade().unwrap();
 
-                watch_for_zero_children(strong.as_ref())?;
+                if !state.watch_armed {
+                    watch_for_zero_children(strong.as_ref())?;
+                    state.watch_armed = true;
+                }
 
                 STRONG_FILE_REFS.fetch_add(1, Ordering::Relaxed);
-                *file = FileHolder::Strong(strong);
+                state.file = FileHolder::Strong(strong);
                 Ok(true)
             }
             FileHolder::Strong(_) => Ok(false),
@@ -1220,6 +1254,53 @@ mod tests {
         }
         // Wait for `on_zero_children` to be called.
         receiver.next().await.unwrap();
+
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_check_zero_children_synchronous() {
+        let (sender, mut receiver) = mpsc::unbounded();
+        let scope = ExecutionScope::new();
+        let pager = Arc::new(Pager::new(scope.clone()).unwrap());
+        let file = OnZeroChildrenFile::new(pager.clone(), sender);
+        let child_vmo = file
+            .vmo()
+            .create_child(
+                zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
+                0,
+                file.vmo().get_content_size().unwrap(),
+            )
+            .unwrap();
+        assert!(pager.watch_for_zero_children(file.as_ref()).unwrap());
+
+        // While a child exists, `check_zero_children` must be a no-op.
+        file.pager_packet_receiver_registration.check_zero_children();
+        assert!(receiver.try_recv().is_err());
+
+        // Once the child drops, `check_zero_children` invokes `on_zero_children` synchronously.
+        drop(child_vmo);
+        file.pager_packet_receiver_registration.check_zero_children();
+        assert_eq!(receiver.try_recv(), Ok(()));
+
+        // Re-watching while a stale `VMO_ZERO_CHILDREN` packet may still be pending must not
+        // notify while `child_vmo_2` is alive, and must yield a single notification once it drops.
+        let child_vmo_2 = file
+            .vmo()
+            .create_child(
+                zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
+                0,
+                file.vmo().get_content_size().unwrap(),
+            )
+            .unwrap();
+        assert!(pager.watch_for_zero_children(file.as_ref()).unwrap());
+        // Best-effort yield to give any pending packet from `child_vmo` a chance to dispatch.
+        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        assert!(receiver.try_recv().is_err());
+
+        drop(child_vmo_2);
+        receiver.next().await.unwrap();
+        assert!(receiver.try_recv().is_err());
 
         scope.wait().await;
     }

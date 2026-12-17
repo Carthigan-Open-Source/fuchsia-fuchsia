@@ -12,7 +12,7 @@ use crate::fuchsia::node::{FxNode, OpenedNode};
 use crate::fuchsia::pager::{
     MarkDirtyRange, PageInRange, PagerBacked, PagerPacketReceiverRegistration, create_child_vmo,
 };
-use crate::fuchsia::volume::FxVolume;
+use crate::fuchsia::volume::{FxVolume, PurgeAction};
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
 use fxfs::errors::FxfsError;
@@ -284,13 +284,10 @@ impl FxNode for FxFsVerityFile {
         }
     }
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         let old = self.open_count.fetch_or(TO_BE_PURGED, Ordering::Relaxed);
         assert!(old & TO_BE_PURGED == 0);
-        if old & MAX_OPEN_COUNT == 0 {
-            let store = self.handle.store();
-            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
-        }
+        if old & MAX_OPEN_COUNT == 0 { PurgeAction::PurgeNow } else { PurgeAction::Defer }
     }
 
     fn backing_vmo(&self) -> Option<&zx::Vmo> {
@@ -380,7 +377,12 @@ impl vfs::node::Node for FxFsVerityFile {
     }
 
     fn close(self: Arc<Self>) {
-        self.open_count_sub_one();
+        self.clone().open_count_sub_one();
+        if self.open_count.load(Ordering::Relaxed) & MAX_OPEN_COUNT == 1 {
+            if let Some(registration) = self.pager_packet_receiver_registration.get() {
+                registration.check_zero_children();
+            }
+        }
     }
 
     async fn link_into(
@@ -605,7 +607,7 @@ impl GetVmo for FxFsVerityFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{FxFsVerityFile, IS_UNNAMED_TEMPORARY, NO_MAPPER_KEY};
+    use super::{FxFsVerityFile, IS_UNNAMED_TEMPORARY, MAX_OPEN_COUNT, NO_MAPPER_KEY};
     use crate::fuchsia::node::{FxNode, GetResult};
     use crate::fuchsia::testing::{TestFixture, close_file_checked, open_file_checked};
     use fidl::endpoints::create_proxy;
@@ -1162,6 +1164,134 @@ mod tests {
         close_file_checked(reopened).await;
 
         drop(root_dir);
+        drop(volume);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_verity_close_drops_zero_children_watch_for_inline_purge() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let volume = fixture.volume().volume().clone();
+        let store = volume.store();
+        let store_id = store.store_object_id();
+        let payload = vec![0x5Au8; 64 * 1024];
+
+        // Park the graveyard reaper on a placeholder object so any unlink that defers to the
+        // graveyard cannot reclaim space asynchronously before we check `used_bytes`.
+        let blocker = open_file_checked(
+            &root,
+            "blocker",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        let (_, blocker_attrs) =
+            blocker.get_attributes(fio::NodeAttributesQuery::ID).await.unwrap().unwrap();
+        let blocker_oid = blocker_attrs.id.unwrap();
+        let blocker_guard = fixture.fs().truncate_guard(store_id, blocker_oid).await;
+        fixture.fs().graveyard().queue_trim(store_id, blocker_oid);
+
+        let file = open_file_checked(
+            &root,
+            "verity_mapped",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        let mut offset = 0;
+        while offset < payload.len() {
+            let end = (offset + fio::MAX_BUF as usize).min(payload.len());
+            let written = file
+                .write(&payload[offset..end])
+                .await
+                .expect("write FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("write failed");
+            offset += written as usize;
+        }
+        file.enable_verity(&fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![1, 2, 3, 4]),
+            ..Default::default()
+        })
+        .await
+        .expect("enable_verity FIDL")
+        .map_err(Status::err_from_raw)
+        .expect("enable_verity failed");
+        let (_, attrs) = file.get_attributes(fio::NodeAttributesQuery::ID).await.unwrap().unwrap();
+        let oid = attrs.id.unwrap();
+        close_file_checked(file).await;
+
+        // Evict the cached `FxFile` and open the object directly as an `FxFsVerityFile`.
+        volume.clear_caches();
+        let handle = ObjectStore::open_object(&volume, oid, HandleOptions::default())
+            .await
+            .expect("open_object failed");
+        let GetResult::Placeholder(placeholder) = volume.cache().get_or_reserve(oid).await else {
+            panic!("expected cache slot to be free");
+        };
+        let verity_node = FxFsVerityFile::open(handle).await.expect("FxFsVerityFile::open failed");
+        placeholder.commit(&(verity_node.clone() as Arc<dyn FxNode>));
+        let opened = verity_node.clone().into_opened_node().expect("into_opened_node failed");
+
+        let (verity_proxy, server_end) = create_proxy::<fio::FileMarker>();
+        let flags = fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE;
+        flags
+            .to_object_request(server_end)
+            .handle_async(async |object_request| {
+                FxFsVerityFile::create_connection_async(
+                    opened,
+                    volume.scope().clone(),
+                    flags,
+                    object_request,
+                )
+                .await
+            })
+            .await;
+
+        let vmo = verity_proxy
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("get_backing_memory FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+
+        // Transfer the connection's open count to a direct `Node::close` call so `drop(vmo)` and
+        // `Node::close` run back-to-back without yielding to the async executor.
+        verity_node.open_count_add_one();
+        close_file_checked(verity_proxy).await;
+        assert_eq!(verity_node.open_count.load(Ordering::Relaxed) & MAX_OPEN_COUNT, 2);
+
+        drop(vmo);
+        vfs::node::Node::close(verity_node.clone());
+        assert_eq!(verity_node.open_count.load(Ordering::Relaxed) & MAX_OPEN_COUNT, 0);
+        drop(verity_node);
+
+        let (_, info_before) = root.query_filesystem().await.unwrap();
+        let used_before = info_before.unwrap().used_bytes;
+        root.unlink("verity_mapped", &fio::UnlinkOptions::default())
+            .await
+            .expect("unlink FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("unlink failed");
+
+        assert_eq!(store.graveyard_entry(oid).await.unwrap(), None);
+        let (_, info_after) = root.query_filesystem().await.unwrap();
+        let used_after = info_after.unwrap().used_bytes;
+        assert!(
+            used_before.saturating_sub(used_after) >= payload.len() as u64,
+            "expected inline purge of verity file (before={used_before}, after={used_after})"
+        );
+
+        drop(blocker_guard);
+        close_file_checked(blocker).await;
         drop(volume);
         fixture.close().await;
     }

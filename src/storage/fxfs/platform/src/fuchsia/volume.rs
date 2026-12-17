@@ -318,7 +318,7 @@ impl DirtyCeiling {
 /// connections and will be purged when its last connection closes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
-pub(super) enum PurgeAction {
+pub enum PurgeAction {
     /// No open connections exist in the node cache; the caller must purge the object now.
     PurgeNow,
     /// Open connections exist and the node has been marked to be purged when closed.
@@ -774,8 +774,7 @@ impl FxVolume {
     #[must_use]
     pub(super) fn mark_to_be_purged_if_open(&self, object_id: u64) -> PurgeAction {
         if let Some(node) = self.cache.get(object_id) {
-            node.mark_to_be_purged();
-            PurgeAction::Defer
+            node.mark_to_be_purged()
         } else {
             PurgeAction::PurgeNow
         }

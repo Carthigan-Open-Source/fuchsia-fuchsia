@@ -4,6 +4,7 @@
 
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::file::FxFile;
+use crate::fuchsia::volume::PurgeAction;
 use fuchsia_sync::Mutex;
 use futures::future::poll_fn;
 use fxfs::object_store::{KeyManager, ObjectDescriptor};
@@ -29,8 +30,10 @@ pub trait FxNode: IntoAny + ToWeakNode + Send + Sync + 'static {
     fn open_count_sub_one(self: Arc<Self>);
     fn object_descriptor(&self) -> ObjectDescriptor;
 
-    /// Marks the object to be purged. Queues the node for tombstone if open count is zero.
-    fn mark_to_be_purged(self: Arc<Self>) {
+    /// Marks the object to be purged. Returns [`PurgeAction::PurgeNow`] if the open count is
+    /// already zero; the node then queues nothing, so the caller must purge or tombstone the
+    /// object. Returns [`PurgeAction::Defer`] if open connections still exist.
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         panic!("Unexpected call to mark_to_be_purged");
     }
 

@@ -929,14 +929,11 @@ impl FxNode for FxDirectory {
         ObjectDescriptor::Directory
     }
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         self.set_deleted();
         let old = self.open_count.fetch_or(TO_BE_PURGED, Ordering::Relaxed);
         assert!(old & TO_BE_PURGED == 0);
-        if old == 0 {
-            let store = self.store();
-            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
-        }
+        if old == 0 { PurgeAction::PurgeNow } else { PurgeAction::Defer }
     }
 }
 
