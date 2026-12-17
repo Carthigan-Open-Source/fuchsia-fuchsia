@@ -101,8 +101,9 @@ type compiledActionOutputRecord struct {
 // `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, `gzip()`, and
 // `write_file()` targets in `resource()`, `fuchsia_package_resource()`,
 // `resource_group()`, `fuchsia_package_resource_group()`, `resource_tree()`,
-// and `copy_file()` targets into `$target_gen_dir/...` or `$target_out_dir/...`
-// paths and adds the generating targets to `deps`.
+// `copy_file()`, `host_test_data_files()`, and `host_test_data_map()` targets
+// into `$target_gen_dir/...` or `$target_out_dir/...` paths and adds the
+// generating targets to `deps`.
 func resolveResourceTargets(f *syntax.File) error {
 	actionOuts, err := sameFileGeneratedOutputs(f)
 	if err != nil {
@@ -122,7 +123,9 @@ func resolveResourceTargets(f *syntax.File) error {
 			continue
 		}
 		isCopyFile := fn.Name == copyFileRule
-		if (!isResourceRule(fn.Name) || fn.Name == "fuchsia_package_resource_collection") && !isCopyFile {
+		isHostTestData := fn.Name == hostTestDataFilesRule
+		isHostTestDataMap := fn.Name == hostTestDataMapRule
+		if (!isResourceRule(fn.Name) || fn.Name == "fuchsia_package_resource_collection") && !isCopyFile && !isHostTestData && !isHostTestDataMap {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)
@@ -135,6 +138,8 @@ func resolveResourceTargets(f *syntax.File) error {
 		consumerName, _ := callStringAttr(call, "name")
 
 		deps := newGeneratedDeps()
+		var genDepOrder []string
+		genDepByPath := map[string]string{}
 		var selfRefErr error
 		addDep := func(actionName string) {
 			if isCopyFile && actionName == consumerName {
@@ -142,6 +147,15 @@ func resolveResourceTargets(f *syntax.File) error {
 				return
 			}
 			deps.add(actionName)
+		}
+		addDepWithPath := func(gnPath, actionName string) {
+			addDep(actionName)
+			if isHostTestData || isHostTestDataMap {
+				if _, seen := genDepByPath[gnPath]; !seen {
+					genDepOrder = append(genDepOrder, gnPath)
+					genDepByPath[gnPath] = ":" + actionName
+				}
+			}
 		}
 
 		for _, arg := range call.Args {
@@ -158,15 +172,22 @@ func resolveResourceTargets(f *syntax.File) error {
 			}
 			switch attr {
 			case "src", "sources", "srcs":
+				if isHostTestDataMap {
+					continue
+				}
 				if attr == "src" {
 					if _, hasOwnerPath := overwrittenPathOnAny(kv); hasOwnerPath {
 						continue
 					}
 				}
-				rewriteResourceSourceExpr(kv.Y, actionOuts, addDep)
+				rewriteResourceSourceExprWithPath(kv.Y, actionOuts, addDepWithPath)
 			case "files":
-				if !isCopyFile {
+				if !isCopyFile && !isHostTestData && !isHostTestDataMap {
 					rewriteResourceGroupFilesExpr(kv.Y, actionOuts, addDep)
+				}
+			case "files_map":
+				if isHostTestDataMap {
+					rewriteHostTestDataMapExpr(kv.Y, actionOuts, addDepWithPath)
 				}
 			}
 		}
@@ -175,7 +196,25 @@ func resolveResourceTargets(f *syntax.File) error {
 		}
 
 		if len(deps.labels) > 0 {
-			appendGeneratedDeps(call, deps.labels)
+			if isHostTestData || isHostTestDataMap {
+				toAdd := make([]syntax.Expr, 0, len(deps.labels))
+				for _, d := range deps.labels {
+					toAdd = append(toAdd, stringLiteral(d))
+				}
+				call.Args = append(call.Args, attrExpr(generatedDepsAttr, &syntax.ListExpr{List: toAdd}))
+			} else {
+				appendGeneratedDeps(call, deps.labels)
+			}
+		}
+		if len(genDepOrder) > 0 {
+			entries := make([]syntax.Expr, 0, len(genDepOrder))
+			for _, p := range genDepOrder {
+				entries = append(entries, &syntax.DictEntry{
+					Key:   stringLiteral(p),
+					Value: stringLiteral(genDepByPath[p]),
+				})
+			}
+			call.Args = append(call.Args, attrExpr(internalGenSourceDepsAttr, &syntax.DictExpr{List: entries}))
 		}
 	}
 	return nil
@@ -341,6 +380,16 @@ func rewriteResourceSourceExpr(
 	actionOuts map[string]compiledActionOutputRecord,
 	addDep func(string),
 ) {
+	rewriteResourceSourceExprWithPath(expr, actionOuts, func(_, actionName string) {
+		addDep(actionName)
+	})
+}
+
+func rewriteResourceSourceExprWithPath(
+	expr syntax.Expr,
+	actionOuts map[string]compiledActionOutputRecord,
+	addDep func(gnPath, actionName string),
+) {
 	switch v := unwrapParenExpr(expr).(type) {
 	case *syntax.Literal:
 		if _, hasOverwrite := overwrittenPath(v); hasOverwrite {
@@ -353,33 +402,60 @@ func rewriteResourceSourceExpr(
 		if rec, found := actionOuts[s]; found {
 			v.Value = rec.gnPath
 			v.Raw = gnQuote(rec.gnPath)
-			addDep(rec.actionName)
+			addDep(rec.gnPath, rec.actionName)
 		}
 	case *syntax.ListExpr:
 		for _, elem := range v.List {
 			if skip, err := hasSkipAnnotation(elem); err != nil || skip {
 				continue
 			}
-			rewriteResourceSourceExpr(elem, actionOuts, addDep)
+			rewriteResourceSourceExprWithPath(elem, actionOuts, addDep)
 		}
 	case *syntax.BinaryExpr:
 		if v.Op == syntax.PLUS {
-			rewriteResourceSourceExpr(v.X, actionOuts, addDep)
-			rewriteResourceSourceExpr(v.Y, actionOuts, addDep)
+			rewriteResourceSourceExprWithPath(v.X, actionOuts, addDep)
+			rewriteResourceSourceExprWithPath(v.Y, actionOuts, addDep)
 		}
 	case *syntax.CondExpr:
-		rewriteResourceSourceExpr(v.True, actionOuts, addDep)
-		rewriteResourceSourceExpr(v.False, actionOuts, addDep)
+		rewriteResourceSourceExprWithPath(v.True, actionOuts, addDep)
+		rewriteResourceSourceExprWithPath(v.False, actionOuts, addDep)
 	case *syntax.CallExpr:
 		if isSelectCall(v) && len(v.Args) == 1 {
 			if dict, ok := unwrapParenExpr(v.Args[0]).(*syntax.DictExpr); ok {
 				for _, entry := range dict.List {
 					if kv, ok := entry.(*syntax.DictEntry); ok {
-						rewriteResourceSourceExpr(kv.Value, actionOuts, addDep)
+						rewriteResourceSourceExprWithPath(kv.Value, actionOuts, addDep)
 					}
 				}
 			}
 		}
+	}
+}
+
+func rewriteHostTestDataMapExpr(
+	expr syntax.Expr,
+	actionOuts map[string]compiledActionOutputRecord,
+	addDep func(gnPath, actionName string),
+) {
+	dict, ok := unwrapParenExpr(expr).(*syntax.DictExpr)
+	if !ok {
+		return
+	}
+	for _, entry := range dict.List {
+		if skip, err := hasSkipAnnotation(entry); err != nil || skip {
+			continue
+		}
+		kv, ok := entry.(*syntax.DictEntry)
+		if !ok {
+			continue
+		}
+		if _, hasOverwrite := overwrittenValue(kv); hasOverwrite {
+			continue
+		}
+		if _, hasPathOverwrite := overwrittenPathOnAny(kv, kv.Value, unwrapParenExpr(kv.Value)); hasPathOverwrite {
+			continue
+		}
+		rewriteResourceSourceExprWithPath(kv.Value, actionOuts, addDep)
 	}
 }
 

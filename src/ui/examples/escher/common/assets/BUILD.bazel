@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 
 # Copies shaders needed for escher linux tests to a specific test data
 # directory near the test binary.
+# @bazel2gn:skip
 host_test_data_files(
     name = "host_assets",
     testonly = True,

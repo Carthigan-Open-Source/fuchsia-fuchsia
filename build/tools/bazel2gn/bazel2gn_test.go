@@ -901,9 +901,9 @@ host_test(
 	binary = ":foo_bin",
 )
 
-host_test_data_files(
-	name = "foo_test_data",
-	srcs = ["testdata/foo.json"],
+host_test_data_product_bundle(
+	name = "foo_pb_data",
+	product_bundle = ":pb",
 )
 
 python_mobly_test(
@@ -3550,19 +3550,11 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 		bazel string
 	}{
 		{
-			name: "host_go_test with test_data",
+			name: "host_go_test with data",
 			bazel: `host_go_test(
 	name = "foo_test",
 	srcs = ["foo_test.go"],
-	test_data = [":testdata"],
-)`,
-		},
-		{
-			name: "host_rustc_test with test_data",
-			bazel: `host_rustc_test(
-	name = "foo_test",
-	srcs = ["src/lib.rs"],
-	test_data = [":testdata"],
+	data = [":testdata"],
 )`,
 		},
 		{

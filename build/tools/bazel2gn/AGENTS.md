@@ -62,6 +62,13 @@ motivation, and comment annotations.
     rejects a `src` that is a label or that names a same-file target or
     generated file; same-file `resource` sources that refer to it are
     rewritten by `resolveResourceTargets` in [`resource.go`](./resource.go).
+-   [`host_test_data.go`](./host_test_data.go): Converts `host_test_data_files`
+    and `host_test_data_map` (from
+    `//build/bazel/rules/host_tests:host_test_data.bzl`) into GN
+    `host_test_data` target(s) under `$root_out_dir` inside `if (is_host)`,
+    grouping multi-directory `strip_prefix` / renamed / generated outputs behind
+    a wrapper `group()`, and rejects unresolved same-file target references in
+    `srcs` / `files_map`.
 -   [`hwreg_asm_header.go`](./hwreg_asm_header.go): Validates `name`, `srcs`,
     and relative `output_name` on `hwreg_asm_header()` targets before conversion
     to GN `hwreg_asm_header()`.

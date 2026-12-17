@@ -22,6 +22,7 @@ go_library(
     ],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "invalid_fars_test_data",
     testonly = True,

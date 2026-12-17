@@ -119,6 +119,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "host-test-images",
     testonly = True,

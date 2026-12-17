@@ -89,6 +89,9 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	if err := validateGzipSources(f); err != nil {
 		return nil, err
 	}
+	if err := validateHostTestDataSources(f); err != nil {
+		return nil, err
+	}
 	varStmts := map[string]*syntax.AssignStmt{}
 	for _, stmt := range f.Stmts {
 		if assign, ok := stmt.(*syntax.AssignStmt); ok {
@@ -478,6 +481,18 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
 		}
 		return gzipToGN(expr)
+	}
+	if bazelRule == hostTestDataFilesRule {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return hostTestDataFilesToGN(expr, pkgPath, hasPkgPath)
+	}
+	if bazelRule == hostTestDataMapRule {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return hostTestDataMapToGN(expr)
 	}
 	if bazelRule == "linux_resource" {
 		if len(rawAttrs) > 0 {

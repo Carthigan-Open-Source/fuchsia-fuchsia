@@ -9,6 +9,7 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "empty-repo-keys",
     testonly = True,
@@ -28,6 +29,7 @@ host_test_data_files(
     ],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "empty-repo-metadata",
     testonly = True,

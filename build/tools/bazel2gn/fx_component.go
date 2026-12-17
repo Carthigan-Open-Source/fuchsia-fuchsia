@@ -1037,7 +1037,7 @@ func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinary
 				ruleName:     fn.Name,
 				allowRenamed: true,
 			}
-		case "rustc_binary", "rust_binary", "idk_rustc_binary_host_tool", "icu_rustc_binary":
+		case "rustc_binary", "rust_binary", "rustc_binary_host_tool", "idk_rustc_binary_host_tool", "icu_rustc_binary":
 			outName := name
 			// `icu_rustc_binary` is named only by `output_name` (see `rawOut` above).
 			if fn.Name != "icu_rustc_binary" {

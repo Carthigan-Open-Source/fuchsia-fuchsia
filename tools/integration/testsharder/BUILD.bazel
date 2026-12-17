@@ -141,6 +141,7 @@ host_go_test(
     ],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "goldens",
     # update_goldens.sh regenerates this list along with the goldens.
