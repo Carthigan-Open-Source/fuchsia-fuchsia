@@ -47,6 +47,17 @@ class Display {
   VsyncCallbackId AddVsyncCallback(VsyncCallback callback);
   void RemoveVsyncCallback(VsyncCallbackId id);
 
+  // Installs a single hardware VSync-edge listener invoked on the `OnVsync()` main thread after
+  // interval estimation, `vsync_timing()` updates, and all unordered `AddVsyncCallback()`
+  // listeners have run (so presentation callbacks settle first). A dedicated slot is used because
+  // `AddVsyncCallback()` listeners have unspecified invocation order.
+  //
+  // Must be called on the main thread (same thread as `OnVsync()`). At most one listener may be
+  // registered at a time; pass an empty callback to clear, and callers must clear the callback (or
+  // stop `OnVsync()` delivery) before destroying captured objects.
+  using HardwareVsyncEdgeCallback = fit::function<void(zx::time_monotonic timestamp)>;
+  void SetHardwareVsyncEdgeCallback(HardwareVsyncEdgeCallback callback);
+
   std::shared_ptr<const scheduling::VsyncTiming> vsync_timing() const { return vsync_timing_; }
 
   // Claiming a display means that no other display renderer can use it.
@@ -101,6 +112,7 @@ class Display {
  private:
   VsyncCallbackId next_vsync_callback_id_ = 0;
   std::unordered_map<VsyncCallbackId, VsyncCallback> vsync_callbacks_;
+  HardwareVsyncEdgeCallback hardware_vsync_edge_callback_;
 
   const display::DisplayId display_id_;
   const WireDisplayMode mode_;

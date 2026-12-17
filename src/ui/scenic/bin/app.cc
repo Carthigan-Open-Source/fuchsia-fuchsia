@@ -909,6 +909,9 @@ void App::InitializeHeartbeat(display::Display& display) {
         coordinator_proxy->NotifyExpectedPresent(default_display->display_id(),
                                                  expected_present_time, frame_interval);
       });
+
+  display.SetHardwareVsyncEdgeCallback(
+      [this](zx::time_monotonic timestamp) { frame_scheduler_.OnHardwareVsyncEdge(timestamp); });
 }
 
 void PrefetchBinary(zx_handle_t pkg_dir, const char* binary_path) {

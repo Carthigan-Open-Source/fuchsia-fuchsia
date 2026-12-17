@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <limits>
 #include <sstream>
-#include <tuple>
 
 #include "src/ui/scenic/lib/scheduling/fixed_rate_scheduling_policy.h"
 #include "src/ui/scenic/lib/scheduling/vrr_scheduling_policy.h"
@@ -81,6 +80,42 @@ void DefaultFrameScheduler::Initialize(std::shared_ptr<const VsyncTiming> vsync_
   notify_expected_present_ = std::move(notify_expected_present);
 }
 
+void DefaultFrameScheduler::OnHardwareVsyncEdge(zx::time edge_time) {
+  if (!vsync_timing_ || !frame_render_task_.is_pending() ||
+      !pending_vsync_edge_barrier_.has_value()) {
+    return;
+  }
+
+  const zx::time now = zx::time(async_now(dispatcher_));
+  const ScheduledFrameTimes pending{
+      .wakeup_time = wakeup_time_,
+      .target_presentation_time = next_target_presentation_time_,
+      .wait_for_vsync_edge = pending_vsync_edge_barrier_,
+  };
+  const std::optional<ScheduledFrameTimes> resolved =
+      FrameSchedulingPolicy::ResolveHardwareVsyncEdge(pending, edge_time, now,
+                                                      vsync_timing_->vsync_interval());
+  if (!resolved.has_value()) {
+    return;
+  }
+
+  const zx::time barrier = *pending_vsync_edge_barrier_;
+  pending_vsync_edge_barrier_ = resolved->wait_for_vsync_edge;
+  next_target_presentation_time_ = resolved->target_presentation_time;
+  wakeup_time_ = resolved->wakeup_time;
+
+  TRACE_INSTANT("gfx", "DefaultFrameScheduler::OnHardwareVsyncEdge", TRACE_SCOPE_THREAD,
+                "edge_time", edge_time.get(), "barrier", barrier.get(), "target_presentation_time",
+                next_target_presentation_time_.get(), "wakeup_time", wakeup_time_.get());
+  FLATLAND_VERBOSE_LOG << "FrameScheduler::OnHardwareVsyncEdge() edge_time=" << edge_time.get()
+                       << "  barrier=" << barrier.get()
+                       << "  target=" << next_target_presentation_time_.get()
+                       << "  wakeup=" << wakeup_time_.get();
+
+  frame_render_task_.Cancel();
+  frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
+}
+
 void DefaultFrameScheduler::NotifyExpectedPresent(SessionId session_id,
                                                   zx::time expected_present_time,
                                                   zx::duration frame_interval, bool schedule_asap) {
@@ -121,7 +156,8 @@ void DefaultFrameScheduler::RequestFrame(const WakeupCandidates& candidates) {
                  next.wakeup_time.get() / 1'000'000, "current wakeup time",
                  wakeup_time_.get() / 1'000'000, "now", now.get() / 1'000'000, "has_asap",
                  candidates.asap_requested_time.has_value(), "has_predicted",
-                 candidates.predicted_requested_time.has_value());
+                 candidates.predicted_requested_time.has_value(), "has_vsync_edge_barrier",
+                 next.wait_for_vsync_edge.has_value());
 
   // Output target and wakeup times in nanoseconds.
   // Logging the first few frames to find common startup bugs.
@@ -134,16 +170,31 @@ void DefaultFrameScheduler::RequestFrame(const WakeupCandidates& candidates) {
                          << "  wakeup=" << next.wakeup_time.get();
   }
 
-  // If there is no render waiting we should schedule a frame. Likewise, if the newly predicted
-  // wake up time is earlier than the current one, or wakes at the same time (e.g. `now`) for an
-  // earlier target VSync, we need to reschedule so `next_target_presentation_time_` does not stay
-  // pointed at a later VSync and prematurely collect future updates.
-  if (!frame_render_task_.is_pending() ||
-      std::tie(next.wakeup_time, next.target_presentation_time) <
-          std::tie(wakeup_time_, next_target_presentation_time_)) {
+  // If there is no render waiting we should schedule a frame. Likewise, if the candidate precedes
+  // the current wakeup (or an immediate non-barrier candidate preempts an overdue barrier),
+  // reschedule so `next_target_presentation_time_` does not stay pointed at a later VSync or stall
+  // behind a late hardware edge. If an armed barrier still wins but the candidate needs an earlier
+  // deterministic wakeup, tighten `wakeup_time_` to preserve its fallback render budget.
+  const ScheduledFrameTimes current{
+      .wakeup_time = wakeup_time_,
+      .target_presentation_time = next_target_presentation_time_,
+      .wait_for_vsync_edge = pending_vsync_edge_barrier_,
+  };
+  const bool was_pending = frame_render_task_.is_pending();
+  if (!was_pending || next.ShouldPreempt(current, now)) {
     frame_render_task_.Cancel();
 
     next_target_presentation_time_ = next.target_presentation_time;
+    wakeup_time_ = (was_pending && next.wait_for_vsync_edge.has_value())
+                       ? std::min(next.wakeup_time, current.wakeup_time)
+                       : next.wakeup_time;
+    pending_vsync_edge_barrier_ = next.wait_for_vsync_edge;
+    frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
+  } else if (pending_vsync_edge_barrier_.has_value() && next.wakeup_time < wakeup_time_) {
+    // `next.wait_for_vsync_edge` may still be set here because `ComputeNextWakeup()` folds a
+    // competing predicted session's earlier `wakeup_time` into the winning barrier candidate.
+    frame_render_task_.Cancel();
+
     wakeup_time_ = next.wakeup_time;
     frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
   }
@@ -182,6 +233,7 @@ void DefaultFrameScheduler::HandleNextFrameRequest() {
 }
 
 void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBase*, zx_status_t) {
+  pending_vsync_edge_barrier_.reset();
   const uint64_t frame_number = frame_number_;
 
   {
@@ -428,6 +480,7 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
     // Cancel explicitly instead of relying on `RequestFrame()`, which only replaces a pending
     // wakeup with an earlier `(wakeup_time, target_presentation_time)`.
     frame_render_task_.Cancel();
+    pending_vsync_edge_barrier_.reset();
   }
 
   if (frame_dropped) {

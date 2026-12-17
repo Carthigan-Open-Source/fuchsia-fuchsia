@@ -80,6 +80,20 @@ class DefaultFrameScheduler final : public FrameScheduler {
                   RenderScheduledFrame render_scheduled_frame, SchedulingMode scheduling_mode,
                   NotifyExpectedPresentCallback notify_expected_present = nullptr);
 
+  // Notifies the scheduler that a real hardware VSync edge occurred at `edge_time`.
+  //
+  // Contracts:
+  // - Main thread only (must run on the owning dispatcher thread).
+  // - Must be invoked after `VsyncTiming` has been updated for `edge_time` and after any
+  //   `FramePresentedCallback` for the same VSync has been delivered.
+  //
+  // If a pending wakeup is waiting on a VSync-edge barrier satisfied by
+  // `edge_time >= barrier - vsync_interval / 2`, clears the barrier, extends
+  // `next_target_presentation_time_` to `edge_time + vsync_interval` if `edge_time` arrived late,
+  // clamps `wakeup_time_` to `min(now, next_target_presentation_time_)`, and reposts
+  // `frame_render_task_`.
+  void OnHardwareVsyncEdge(zx::time edge_time);
+
   // `FrameScheduler`
   void SetRenderContinuously(bool render_continuously) override;
 
@@ -105,10 +119,13 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // `FrameScheduler`
   void RemoveSession(SessionId session_id) override;
 
-  // Returns the scheduled frame wakeup time while `frame_render_task_` is pending, or
-  // `std::nullopt` when no frame wakeup is scheduled. Main thread only.
+  // Returns the scheduled frame wakeup time while `frame_render_task_` is pending (or the target
+  // hardware edge when waiting on a VSync-edge barrier), or `std::nullopt` when idle. Main thread
+  // only.
   std::optional<zx::time> next_wakeup() const {
-    return frame_render_task_.is_pending() ? std::optional<zx::time>(wakeup_time_) : std::nullopt;
+    return frame_render_task_.is_pending()
+               ? std::optional<zx::time>(pending_vsync_edge_barrier_.value_or(wakeup_time_))
+               : std::nullopt;
   }
 
   constexpr static zx::duration kMinPredictedFrameDuration = zx::msec(0);
@@ -238,6 +255,11 @@ class DefaultFrameScheduler final : public FrameScheduler {
   bool force_render_next_frame_ = false;
   zx::time wakeup_time_;
   zx::time next_target_presentation_time_;
+  // When set while `frame_render_task_` is pending, `frame_render_task_` holds a fallback timer
+  // (`wakeup_time_`, either the midpoint `target - vsync_interval / 2` or tightened to a competing
+  // predicted session's wakeup) while waiting for a real hardware edge at or after
+  // `*pending_vsync_edge_barrier_ - (vsync_interval / 2)`.
+  std::optional<zx::time> pending_vsync_edge_barrier_;
   // Moved into `scheduling_policy_` when `Initialize()` selects fixed-rate vs. VRR scheduling.
   std::unique_ptr<FramePredictor> frame_predictor_;
   std::unique_ptr<FrameSchedulingPolicy> scheduling_policy_;

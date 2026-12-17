@@ -181,6 +181,12 @@ void Display::RemoveVsyncCallback(VsyncCallbackId id) {
   }
 }
 
+void Display::SetHardwareVsyncEdgeCallback(HardwareVsyncEdgeCallback callback) {
+  FX_DCHECK(!hardware_vsync_edge_callback_ || !callback)
+      << "HardwareVsyncEdgeCallback is already registered; clear it before re-registering.";
+  hardware_vsync_edge_callback_ = std::move(callback);
+}
+
 void Display::OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_config_stamp) {
   if (vsync_timing_->last_vsync_time() > zx::time(0)) {
     const zx::duration time_since_last_vsync = timestamp - vsync_timing_->last_vsync_time();
@@ -202,6 +208,9 @@ void Display::OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_co
                          << "  displayed_config_stamp=" << displayed_config_stamp.value
                          << "  ... invoking vsync callback";
     callback(display_id_, timestamp, displayed_config_stamp);
+  }
+  if (hardware_vsync_edge_callback_) {
+    hardware_vsync_edge_callback_(timestamp);
   }
 }
 

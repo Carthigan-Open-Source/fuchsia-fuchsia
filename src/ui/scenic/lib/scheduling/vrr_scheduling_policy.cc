@@ -44,13 +44,13 @@ ScheduledFrameTimes VrrSchedulingPolicy::ComputeAsapTargetAndWakeup(
   // the previous frame's transfer is still in flight across `min_frame_interval`, preserving full
   // render headroom (including deferred-render recovery for frames taking longer than
   // `vsync_interval`).
-  const zx::time earliest_allowed_vsync_time = FramePredictor::ComputeNextVsyncTime(
+  const zx::time unadvanced_earliest_target = FramePredictor::ComputeNextVsyncTime(
       last_vsync_time, vsync_interval,
-      std::max({now, last_vsync_time + vsync_interval, earliest_allowed_present_time}));
+      std::max(last_vsync_time + vsync_interval, earliest_allowed_present_time));
   return ComputeAsapWakeup({
       .now = now,
       .requested_presentation_time = requested_presentation_time,
-      .earliest_target = earliest_allowed_vsync_time,
+      .unadvanced_earliest_target = unadvanced_earliest_target,
       .last_vsync_time = last_vsync_time,
       .vsync_interval = vsync_interval,
   });

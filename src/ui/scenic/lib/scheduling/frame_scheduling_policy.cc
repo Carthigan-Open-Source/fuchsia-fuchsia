@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <tuple>
 
 namespace scheduling {
 
@@ -26,31 +25,99 @@ ScheduledFrameTimes FrameSchedulingPolicy::ComputeNextWakeup(
   if (candidates.predicted_requested_time.has_value()) {
     const ScheduledFrameTimes predicted =
         ComputePredictedTargetAndWakeup(now, *candidates.predicted_requested_time);
-    if (std::tie(predicted.wakeup_time, predicted.target_presentation_time) <
-        std::tie(best.wakeup_time, best.target_presentation_time)) {
+    if (predicted.ShouldPreempt(best, now)) {
       best = predicted;
+    } else if (best.wait_for_vsync_edge.has_value() && !predicted.wait_for_vsync_edge.has_value() &&
+               predicted.wakeup_time < best.wakeup_time) {
+      // Preserve the predicted session's render budget when hardware ticks are absent or late.
+      best.wakeup_time = predicted.wakeup_time;
     }
   }
   return best;
 }
 
 // static
+zx::time FrameSchedulingPolicy::ClampSubToZero(zx::time time, zx::duration duration) {
+  FX_DCHECK(duration >= zx::duration(0));
+  return time.get() > duration.get() ? time - duration : zx::time(0);
+}
+
+// static
+std::optional<ScheduledFrameTimes> FrameSchedulingPolicy::ResolveHardwareVsyncEdge(
+    const ScheduledFrameTimes& pending, zx::time edge_time, zx::time now,
+    zx::duration vsync_interval) {
+  FX_DCHECK(vsync_interval > zx::duration(0));
+  if (!pending.wait_for_vsync_edge.has_value()) {
+    return std::nullopt;
+  }
+
+  // Accept any hardware edge arriving within half a VSync early of the barrier; the midpoint
+  // fallback timer bounds late/absent edges from above.
+  const zx::time match_threshold = ClampSubToZero(*pending.wait_for_vsync_edge, vsync_interval / 2);
+  if (edge_time < match_threshold) {
+    return std::nullopt;
+  }
+
+  // Extend the target only on late edges (`edge_time + vsync_interval > pending.target`),
+  // preserving the originally projected target on early/on-time edges.
+  const zx::time target = std::max(pending.target_presentation_time, edge_time + vsync_interval);
+  // Clamp wakeup to `target` because `ApplyUpdates()` DCHECKs `latched_time <= target`.
+  const zx::time wakeup = std::min(now, target);
+  return ScheduledFrameTimes{
+      .wakeup_time = wakeup,
+      .target_presentation_time = target,
+      .wait_for_vsync_edge = std::nullopt,
+  };
+}
+
+// static
 ScheduledFrameTimes FrameSchedulingPolicy::ComputeAsapWakeup(const AsapWakeupParams& params) {
-  if (params.requested_presentation_time <= params.earliest_target) {
+  const zx::time earliest_target =
+      FramePredictor::ComputeNextVsyncTime(params.last_vsync_time, params.vsync_interval,
+                                           std::max(params.now, params.unadvanced_earliest_target));
+
+  if (params.requested_presentation_time <= params.now ||
+      params.requested_presentation_time <= params.unadvanced_earliest_target) {
     // Defensively uphold `wakeup_time <= target_presentation_time` (DCHECKed by `ApplyUpdates()`)
     // even if a caller passes `earliest_target < now`.
     return {
-        .wakeup_time = std::min(params.now, params.earliest_target),
-        .target_presentation_time = params.earliest_target,
+        .wakeup_time = std::min(params.now, earliest_target),
+        .target_presentation_time = earliest_target,
     };
   }
 
-  const zx::time future_target = FramePredictor::ComputeNextVsyncTime(
-      params.last_vsync_time, params.vsync_interval, params.requested_presentation_time);
+  const zx::time future_target =
+      std::max(earliest_target,
+               FramePredictor::ComputeNextVsyncTime(params.last_vsync_time, params.vsync_interval,
+                                                    params.requested_presentation_time));
   FX_DCHECK(params.now <= future_target);
-  const zx::time wakeup_time = std::clamp(future_target - params.vsync_interval + kPostVsyncMargin,
-                                          params.now, future_target);
-  return {.wakeup_time = wakeup_time, .target_presentation_time = future_target};
+
+  // Wait for the real hardware VSync edge immediately preceding `future_target` rather than
+  // guessing a fixed post-VSync wall-clock margin or consulting `FramePredictor`. Fall back to the
+  // midpoint `future_target - (vsync_interval / 2)` if hardware ticks are unavailable (e.g., dark
+  // display, VRR self-refresh idle, or headless tests), preserving `vsync_interval / 2` of render
+  // headroom while tolerating up to `+vsync_interval / 2` of positive jitter before fallback.
+  const zx::time preceding_vsync = ClampSubToZero(future_target, params.vsync_interval);
+  const zx::duration half_vsync = params.vsync_interval / 2;
+  const zx::time fallback_wakeup = ClampSubToZero(future_target, half_vsync);
+  // Limit past-edge barriers to single-period positive jitter: after a multi-period VSync gap
+  // (e.g., VRR self-refresh idle or dark display), a request targeting the earliest slot at or
+  // after `now` must wake immediately instead of stalling behind an overdue synthetic barrier.
+  const bool multi_period_gap = params.requested_presentation_time <= earliest_target &&
+                                preceding_vsync - params.last_vsync_time > params.vsync_interval;
+  if (params.last_vsync_time >= ClampSubToZero(preceding_vsync, half_vsync) ||
+      params.now >= fallback_wakeup || multi_period_gap) {
+    return {
+        .wakeup_time = std::min(params.now, future_target),
+        .target_presentation_time = future_target,
+    };
+  }
+
+  return {
+      .wakeup_time = std::clamp(fallback_wakeup, params.now, future_target),
+      .target_presentation_time = future_target,
+      .wait_for_vsync_edge = preceding_vsync,
+  };
 }
 
 // static

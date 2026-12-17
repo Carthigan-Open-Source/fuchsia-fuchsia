@@ -185,6 +185,47 @@ TEST(FrameSchedulingPolicyTest, ComputeNextWakeupPrefersEarlierWakeupOverEarlier
   }
 }
 
+TEST(FrameSchedulingPolicyTest, ComputeNextWakeupBarrierTieAndOverduePreemption) {
+  WakeupCandidates both;
+  both.AddAsap(zx::time(0) + zx::msec(8));
+  both.AddPredicted(zx::time(0));
+
+  // Direct tie check: deterministic predicted timer beats VSync-edge barrier sharing the same
+  // `(effective_wakeup_time(), target_presentation_time)` and clears `wait_for_vsync_edge`.
+  {
+    StubSchedulingPolicy policy(
+        /*asap_times=*/
+        {
+            .wakeup_time = zx::time(0) + zx::msec(24),
+            .target_presentation_time = zx::time(0) + zx::msec(32),
+            .wait_for_vsync_edge = zx::time(0) + zx::msec(16),
+        },
+        /*predicted_times=*/{
+            .wakeup_time = zx::time(0) + zx::msec(16),
+            .target_presentation_time = zx::time(0) + zx::msec(32),
+        });
+    const ScheduledFrameTimes result = policy.ComputeNextWakeup(zx::time(0) + zx::msec(2), both);
+    EXPECT_FALSE(result.wait_for_vsync_edge.has_value());
+    EXPECT_EQ(result.wakeup_time, zx::time(0) + zx::msec(16));
+    EXPECT_EQ(result.target_presentation_time, zx::time(0) + zx::msec(32));
+  }
+
+  // Immediate predicted candidate with a later target (`wakeup = 5ms <= now`, `target = 12ms`)
+  // preempts an overdue barrier (`barrier = 4ms <= now`, `target = 8ms`, `fallback = 6ms`) inside
+  // `ComputeNextWakeup()` and clears `wait_for_vsync_edge`.
+  {
+    auto vsync_timing = std::make_shared<VsyncTiming>();
+    vsync_timing->set_vsync_interval(zx::msec(4));
+    vsync_timing->set_last_vsync_time(zx::time(0));
+    FixedRateSchedulingPolicy policy(vsync_timing,
+                                     std::make_unique<ConstantFramePredictor>(zx::msec(7)));
+    const ScheduledFrameTimes result = policy.ComputeNextWakeup(zx::time(0) + zx::msec(5), both);
+    EXPECT_FALSE(result.wait_for_vsync_edge.has_value());
+    EXPECT_EQ(result.wakeup_time, zx::time(0) + zx::msec(5));
+    EXPECT_EQ(result.target_presentation_time, zx::time(0) + zx::msec(12));
+  }
+}
+
 TEST(FixedRateSchedulingPolicyTest, ReportsDistinctUpdateAndRenderDurations) {
   auto vsync_timing = std::make_shared<VsyncTiming>();
   auto predictor = std::make_unique<RecordingFramePredictor>(zx::msec(2));

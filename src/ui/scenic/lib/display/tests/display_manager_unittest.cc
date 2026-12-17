@@ -12,6 +12,7 @@
 #include <lib/async/default.h>
 #include <lib/async/time.h>
 
+#include <string>
 #include <unordered_set>
 
 #include <gmock/gmock.h>
@@ -283,6 +284,100 @@ TEST_F(DisplayManagerMockTest, MultipleDisplayVsyncCallbacks) {
   RunLoopUntilIdle();
   EXPECT_EQ(callback1_calls, 1u);
   EXPECT_EQ(callback2_calls, 2u);
+}
+
+TEST_F(DisplayManagerMockTest, HardwareVsyncEdgeCallbackOrderingAndLifecycle) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  const uint32_t kDisplayWidth = 1024;
+  const uint32_t kDisplayHeight = 768;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  auto display =
+      std::make_shared<Display>(kDisplayId, kDisplayWidth, kDisplayHeight, kMaxDisplayLayersCount);
+  display_manager()->SetDefaultDisplayForTests(display);
+
+  MockDisplayCoordinator mock_display_coordinator(WireDisplayInfo{});
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  std::vector<std::string> call_order;
+  auto id1 = display->AddVsyncCallback([&](auto, auto, auto) { call_order.push_back("vsync_1"); });
+  auto id2 = display->AddVsyncCallback([&](auto, auto, auto) { call_order.push_back("vsync_2"); });
+
+  zx::time_monotonic observed_edge_timestamp(0);
+  zx::time observed_last_vsync(0);
+  zx::duration observed_interval(0);
+  size_t edge_calls = 0;
+
+  display->SetHardwareVsyncEdgeCallback([&](zx::time_monotonic timestamp) {
+    ++edge_calls;
+    observed_edge_timestamp = timestamp;
+    observed_last_vsync = display->vsync_timing()->last_vsync_time();
+    observed_interval = display->vsync_timing()->vsync_interval();
+    call_order.push_back("hardware_edge");
+  });
+  // Register an additional `AddVsyncCallback()` listener AFTER `SetHardwareVsyncEdgeCallback()` to
+  // verify ordering is independent of registration order.
+  auto id3 = display->AddVsyncCallback([&](auto, auto, auto) { call_order.push_back("vsync_3"); });
+
+  // Send four VSyncs spaced 10ms apart (3 deltas of 10ms shift the 5-sample median interval from
+  // the default 16.67ms to 10ms). On every tick, the hardware edge callback must run AFTER all
+  // `AddVsyncCallback()` listeners and observe the updated `vsync_timing()`.
+  constexpr zx::duration kInterval = zx::msec(10);
+  for (int i = 1; i <= 4; ++i) {
+    SCOPED_TRACE(i);
+    call_order.clear();
+    const zx::time_monotonic ts = zx::time_monotonic(0) + kInterval * i;
+    fidl::OneWayStatus result =
+        mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, ts, {1u}, {0});
+    ASSERT_TRUE(result.ok());
+    RunLoopUntilIdle();
+
+    EXPECT_EQ(edge_calls, static_cast<size_t>(i));
+    EXPECT_EQ(observed_edge_timestamp, ts);
+    EXPECT_EQ(observed_last_vsync, ts);
+    ASSERT_EQ(call_order.size(), 4u);
+    EXPECT_EQ(call_order.back(), "hardware_edge");
+  }
+  EXPECT_EQ(observed_interval, kInterval);
+
+  // Clearing with `nullptr` stops delivery and allows registering a new listener.
+  display->SetHardwareVsyncEdgeCallback(nullptr);
+  {
+    const zx::time_monotonic ts = zx::time_monotonic(0) + kInterval * 5;
+    fidl::OneWayStatus result =
+        mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, ts, {1u}, {0});
+    ASSERT_TRUE(result.ok());
+    RunLoopUntilIdle();
+    EXPECT_EQ(edge_calls, 4u);
+  }
+
+  size_t replacement_calls = 0;
+  display->SetHardwareVsyncEdgeCallback([&](zx::time_monotonic timestamp) {
+    ++replacement_calls;
+    observed_edge_timestamp = timestamp;
+  });
+  {
+    const zx::time_monotonic ts = zx::time_monotonic(0) + kInterval * 6;
+    fidl::OneWayStatus result =
+        mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, ts, {1u}, {0});
+    ASSERT_TRUE(result.ok());
+    RunLoopUntilIdle();
+    EXPECT_EQ(edge_calls, 4u);
+    EXPECT_EQ(replacement_calls, 1u);
+    EXPECT_EQ(observed_edge_timestamp, ts);
+  }
+
+  display->SetHardwareVsyncEdgeCallback(nullptr);
+  display->RemoveVsyncCallback(id1);
+  display->RemoveVsyncCallback(id2);
+  display->RemoveVsyncCallback(id3);
 }
 
 TEST_F(DisplayManagerMockTest, SelectPreferredMode) {
