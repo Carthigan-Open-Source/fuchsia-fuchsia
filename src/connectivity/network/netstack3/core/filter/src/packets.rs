@@ -2910,7 +2910,9 @@ impl<'a, I: IpExt> ParsedTransportHeaderMut<'a, I> {
                 }
             }
             Self::Udp(packet) => {
-                packet.update_checksum_pseudo_header_address(old, new);
+                if let Some(mut hdr) = packet.header_mut() {
+                    hdr.update_checksum_pseudo_header_address(old, new);
+                }
             }
             Self::Icmp(packet) => {
                 packet.update_checksum_pseudo_header_address(old, new);
