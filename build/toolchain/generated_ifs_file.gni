@@ -59,7 +59,7 @@ template("generated_ifs_file") {
     contents += [ "Symbols:" ]
 
     foreach(symbol, invoker.symbols) {
-      if (symbol == "$symbol") {  # String shorthand for common Func case.
+      if (type(symbol) == "string") {  # String shorthand for common Func case.
         symbol = {
           name = symbol
           type = "Func"
