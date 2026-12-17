@@ -20,8 +20,8 @@ use net_types::ip::{
 };
 use netstack3_base::{
     AnyDevice, CoreTimerContext, DeviceIdContext, EventContext, HandleableTimer,
-    InstantBindingsTypes, IpAddressId as _, IpDeviceAddressIdContext, MonotonicTimer, RngContext,
-    StrongDeviceIdentifier as _, TimerBindingsTypes, TimerContext, WeakDeviceIdentifier,
+    InstantBindingsTypes, IpAddressId as _, IpDeviceAddressIdContext, RngContext,
+    StrongDeviceIdentifier as _, TimerBindingsTypes, TimerContext, WakeTimer, WeakDeviceIdentifier,
 };
 use packet_formats::icmp::ndp::NeighborSolicitation;
 use packet_formats::icmp::ndp::options::{MIN_NONCE_LENGTH, NdpNonce};
@@ -402,7 +402,7 @@ pub enum DadState<I: DadIpExt, BT: DadBindingsTypes> {
     /// period.
     Announcing {
         /// The timer used to schedule DAD operations in the future.
-        timer: BT::Timer<MonotonicTimer>,
+        timer: BT::Timer<WakeTimer>,
         /// Announcing state specific to the given IP version.
         ip_specific_state: I::AnnouncingState,
     },
@@ -415,7 +415,7 @@ pub enum DadState<I: DadIpExt, BT: DadBindingsTypes> {
         /// are no more probes to send and DAD may resolve.
         dad_transmits_remaining: Option<NonZeroU16>,
         /// The timer used to schedule DAD operations in the future.
-        timer: BT::Timer<MonotonicTimer>,
+        timer: BT::Timer<WakeTimer>,
         /// Probing state specific to the given IP version.
         ip_specific_state: I::TentativeState,
         /// The (optional) delay to wait before starting to send DAD probes.
@@ -512,14 +512,14 @@ impl<BT> DadBindingsTypes for BT where BT: TimerBindingsTypes + InstantBindingsT
 /// The bindings execution context for DAD.
 pub trait DadBindingsContext<I: Ip, D>:
     DadBindingsTypes
-    + TimerContext<MonotonicTimer>
+    + TimerContext<WakeTimer>
     + EventContext<IpDeviceEvent<D, I, Self::Instant>>
     + RngContext
 {
 }
 impl<I: Ip, D, BC> DadBindingsContext<I, D> for BC where
     BC: DadBindingsTypes
-        + TimerContext<MonotonicTimer>
+        + TimerContext<WakeTimer>
         + EventContext<IpDeviceEvent<D, I, Self::Instant>>
         + RngContext
 {
@@ -836,7 +836,7 @@ fn run_tentative_step<
     addr: &CC::AddressId,
     retrans_timer_data: &I::RetransmitTimerData,
     dad_transmits_remaining: &mut Option<NonZeroU16>,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer<WakeTimer>,
     ip_specific_state: &mut I::TentativeState,
     probe_wait: &mut Option<Duration>,
 ) -> (Option<I::SendData>, DadStateChangeFromTentative<I>) {
@@ -960,12 +960,12 @@ enum DadStateChangeFromAnnouncing {
 /// Returns the `Ipv4DadSendData` for the announcement that should be sent, and
 /// [`DadStateChangeFromAnnouncing`] if the state machine needs to transition
 /// into a new new state.
-fn run_ipv4_announcing_step<BC: TimerContext<MonotonicTimer>>(
+fn run_ipv4_announcing_step<BC: TimerContext<WakeTimer>>(
     bindings_ctx: &mut BC,
     device_id: impl Debug,
     addr: Ipv4Addr,
     ip_specific_state: &mut Ipv4AnnouncingDadState,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer<WakeTimer>,
 ) -> (Ipv4DadSendData, DadStateChangeFromAnnouncing) {
     let Ipv4AnnouncingDadState { announcements_remaining } = ip_specific_state;
 
@@ -994,9 +994,9 @@ fn run_ipv4_announcing_step<BC: TimerContext<MonotonicTimer>>(
 }
 
 /// Schedules a [`DadTimer`], panicking if it was already scheduled.
-fn schedule_dad_timer<BC: TimerContext<MonotonicTimer>>(
+fn schedule_dad_timer<BC: TimerContext<WakeTimer>>(
     bindings_ctx: &mut BC,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer<WakeTimer>,
     duration: Duration,
     addr: impl Debug,
     device_id: impl Debug,
@@ -1382,7 +1382,7 @@ mod tests {
     use net_types::{NonMappedAddr, NonMulticastAddr, SpecifiedAddr, UnicastAddr, Witness as _};
     use netstack3_base::testutil::{
         FakeBindingsCtx, FakeCoreCtx, FakeCryptoRng, FakeDeviceId, FakeInstant,
-        FakeTimerCtxExt as _, FakeWeakAddressId, FakeWeakDeviceId,
+        FakeTimerCtxExt as _, FakeTimerType, FakeWeakAddressId, FakeWeakDeviceId,
     };
     use netstack3_base::{
         AssignedAddrIpExt, CtxPair, InstantContext as _, Ipv4DeviceAddr, Ipv6DeviceAddr,
@@ -2336,8 +2336,7 @@ mod tests {
         skip_probe_wait::<I>(core_ctx, bindings_ctx);
 
         assert_matches!(core_ctx.state.state, DadState::Tentative { .. });
-        let unique_timer_id =
-            TimerContext::<MonotonicTimer>::unique_timer_id(bindings_ctx, &old_timer);
+        let unique_timer_id = TimerContext::<WakeTimer>::unique_timer_id(bindings_ctx, &old_timer);
         old_timer.dispatch_id.handle(core_ctx, bindings_ctx, unique_timer_id);
         assert_matches!(core_ctx.state.state, DadState::Tentative { .. });
 
@@ -2349,15 +2348,40 @@ mod tests {
         );
         // Pretend we're firing this thing.
         assert_matches!(
-            TimerContext::<MonotonicTimer>::cancel_timer(bindings_ctx, &mut new_timer),
+            TimerContext::<WakeTimer>::cancel_timer(bindings_ctx, &mut new_timer),
             Some(_)
         );
-        let unique_timer_id =
-            TimerContext::<MonotonicTimer>::unique_timer_id(bindings_ctx, &new_timer);
+        let unique_timer_id = TimerContext::<WakeTimer>::unique_timer_id(bindings_ctx, &new_timer);
         new_timer.dispatch_id.handle(core_ctx, bindings_ctx, unique_timer_id);
         match I::VERSION {
             IpVersion::V4 => assert_matches!(core_ctx.state.state, DadState::Announcing { .. }),
             IpVersion::V6 => assert_matches!(core_ctx.state.state, DadState::Assigned { .. }),
         };
+    }
+
+    #[ip_test(I)]
+    fn dad_uses_wake_timer<I: TestDadIpExt>() {
+        let mut ctx = FakeCtx::with_core_ctx(FakeCoreCtxImpl::with_state(FakeDadContext {
+            state: DadState::Uninitialized,
+            max_dad_transmits: NonZeroU16::new(2),
+            address_ctx: FakeAddressCtxImpl::with_state(FakeDadAddressContext::default()),
+        }));
+        let FakeCtx { core_ctx, bindings_ctx } = &mut ctx;
+        let address_id = get_address_id::<I>(I::DAD_ADDRESS);
+        I::with_dad_handler(core_ctx, |core_ctx| {
+            let start_dad = core_ctx.initialize_duplicate_address_detection(
+                bindings_ctx,
+                &FakeDeviceId,
+                &address_id,
+                into_state_change_event::<I>,
+            );
+            let token = assert_matches!(start_dad, NeedsDad::Yes(token) => token);
+            core_ctx.start_duplicate_address_detection(bindings_ctx, token);
+        });
+
+        let timers = bindings_ctx.timers.timers_with_type();
+        assert_eq!(timers.len(), 1);
+        assert_eq!(timers[0].1, dad_timer_id());
+        assert_eq!(timers[0].2, FakeTimerType::Wake);
     }
 }
