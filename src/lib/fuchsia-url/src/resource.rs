@@ -11,6 +11,11 @@ pub const MAX_RESOURCE_PATH_SEGMENT_BYTES: usize = 255;
 pub struct Resource(String);
 
 impl Resource {
+    /// The resource path as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Percent encode the path for inclusion in URLs as a `#<fragment>`. Escapes control
     /// characters, ' ', '"', '#', '%', '<', '>', '`', and non-ASCII characters: the WHATWG
     /// fragment percent-encode set plus '%' and '#'.
@@ -90,13 +95,6 @@ impl std::fmt::Display for Resource {
 impl AsRef<str> for Resource {
     fn as_ref(&self) -> &str {
         &self.0
-    }
-}
-
-impl std::ops::Deref for Resource {
-    type Target = str;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_str()
     }
 }
 

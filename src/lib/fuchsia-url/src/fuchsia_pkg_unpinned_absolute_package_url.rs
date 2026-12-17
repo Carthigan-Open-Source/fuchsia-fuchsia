@@ -53,6 +53,11 @@ impl FuchsiaPkgUnpinnedAbsolutePackageUrl {
         &self.repo
     }
 
+    /// The hostname of the repository.
+    pub fn host(&self) -> &str {
+        self.repo.host()
+    }
+
     /// The package name.
     pub fn name(&self) -> &PackageName {
         &self.name
@@ -111,16 +116,6 @@ impl Ord for FuchsiaPkgUnpinnedAbsolutePackageUrl {
 impl PartialOrd for FuchsiaPkgUnpinnedAbsolutePackageUrl {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-// FuchsiaPkgUnpinnedAbsolutePackageUrl does not maintain any invariants on its `repo` field in
-// addition to those already maintained by RepositoryUrl so this is safe.
-impl std::ops::Deref for FuchsiaPkgUnpinnedAbsolutePackageUrl {
-    type Target = RepositoryUrl;
-
-    fn deref(&self) -> &Self::Target {
-        &self.repo
     }
 }
 
