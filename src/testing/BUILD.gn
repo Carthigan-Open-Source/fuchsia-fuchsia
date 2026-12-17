@@ -60,6 +60,7 @@ bazel_test_suite("bazel_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/affordances/power/battery_manager/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/transports/serial/tests/functional_tests/...",
     "//src/testing/end_to_end/mobly_driver/tests/functional_tests/...",
   ]
 }
