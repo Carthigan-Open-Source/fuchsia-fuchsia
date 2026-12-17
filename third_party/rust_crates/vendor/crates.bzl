@@ -475,7 +475,7 @@ _NORMAL_DEPENDENCIES = {
             "rkyv": Label("//third_party/rust_crates/vendor/rkyv-0.8.18:rkyv"),
             "rsa": Label("//third_party/rust_crates/vendor/rsa-0.10.0:rsa"),
             "rustc-hash": Label("//third_party/rust_crates/vendor/rustc-hash-2.1.3:rustc_hash"),
-            "rustls": Label("//third_party/rust_crates/vendor/rustls-0.23.46:rustls"),
+            "rustls": Label("//third_party/rust_crates/vendor/rustls-0.23.47:rustls"),
             "rustls-pemfile": Label("//third_party/rust_crates/vendor/rustls-pemfile-2.2.0:rustls_pemfile"),
             "rustls-webpki": Label("//third_party/rust_crates/vendor/rustls-webpki-0.103.17:webpki"),
             "rutabaga_gfx": Label("//third_party/rust_crates/vendor/rutabaga_gfx-0.1.90:rutabaga_gfx"),

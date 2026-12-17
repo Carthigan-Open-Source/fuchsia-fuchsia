@@ -2550,14 +2550,14 @@ alias(
 )
 
 alias(
-    name = "rustls-0.23.46",
-    actual = "//third_party/rust_crates/vendor/rustls-0.23.46:rustls",
+    name = "rustls-0.23.47",
+    actual = "//third_party/rust_crates/vendor/rustls-0.23.47:rustls",
     tags = ["manual"],
 )
 
 alias(
     name = "rustls",
-    actual = "//third_party/rust_crates/vendor/rustls-0.23.46:rustls",
+    actual = "//third_party/rust_crates/vendor/rustls-0.23.47:rustls",
     tags = ["manual"],
 )
 
