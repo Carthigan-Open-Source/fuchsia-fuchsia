@@ -2579,8 +2579,7 @@ impl FsNode {
         let needs_acl = |s: &AccessCheckSnapshot| {
             !permission_flags.as_access().is_empty()
                 && !matches!(reason, CheckAccessReason::ChangeTimestamps { now: false })
-                && s.mode.intersects(FileMode::IRWXG | FileMode::IRWXO)
-                && fsuid != s.uid
+                && s.needs_access_acl(fsuid)
         };
         let (snapshot, cached_acl) = self.capture_access_snapshot(&info, needs_acl);
         std::mem::drop(info);
@@ -2718,9 +2717,7 @@ impl FsNode {
         let fsuid = current_task.current_creds().fsuid;
         let needs_acl = |s: &AccessCheckSnapshot| {
             let (apply_uid, apply_gid) = apply_bits(s.mode);
-            (apply_uid || apply_gid)
-                && s.mode.intersects(FileMode::IRWXG | FileMode::IRWXO)
-                && fsuid != s.uid
+            (apply_uid || apply_gid) && s.needs_access_acl(fsuid)
         };
         let (snapshot, cached_acl) = {
             let info = self.info();
@@ -2884,11 +2881,10 @@ impl FsNode {
     {
         const BOTH_TIMES: FsNodeAttrFlags =
             FsNodeAttrFlags::TIME_ACCESS.union(FsNodeAttrFlags::TIME_MODIFY);
-        const CURRENT_TIME_TOUCH: FsNodeAttrFlags =
-            BOTH_TIMES.union(FsNodeAttrFlags::TIMES_NOW);
+        const CURRENT_TIME_TOUCH: FsNodeAttrFlags = BOTH_TIMES.union(FsNodeAttrFlags::TIMES_NOW);
         let requires_setattr_permission = |flags: FsNodeAttrFlags| {
-            let has_explicit_time_update = flags.intersects(BOTH_TIMES)
-                && !flags.contains(CURRENT_TIME_TOUCH);
+            let has_explicit_time_update =
+                flags.intersects(BOTH_TIMES) && !flags.contains(CURRENT_TIME_TOUCH);
             flags.intersects(
                 FsNodeAttrFlags::MODE
                     | FsNodeAttrFlags::UID
