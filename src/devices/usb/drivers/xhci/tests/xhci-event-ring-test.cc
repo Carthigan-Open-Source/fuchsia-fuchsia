@@ -533,14 +533,15 @@ class EventRingHarness : public ::testing::Test {
     }
     fdf::MmioBuffer& buffer = buffer_.value();
     ring_ = ring;
-    zx_status_t status = command_ring_.TransferRing::Init(zx_system_get_page_size(), kFakeBti, ring,
-                                                          false, &buffer, driver_test().driver());
+    zx_status_t status =
+        command_ring_.TransferRing::Init(zx_system_get_page_size(), driver_test().driver()->bti(),
+                                         ring, false, &buffer, driver_test().driver());
     if (status != ZX_OK) {
       return status;
     }
     auto regoffset = RuntimeRegisterOffset::Get().ReadFrom(&buffer);
     status = ring->Init(
-        zx_system_get_page_size(), kFakeBti, &buffer, false, kErstMax,
+        zx_system_get_page_size(), driver_test().driver()->bti(), &buffer, false, kErstMax,
         ERSTSZ::Get(regoffset, 0).ReadFrom(&buffer), ERDP::Get(regoffset, 0).ReadFrom(&buffer),
         IMAN::Get(regoffset, 0).ReadFrom(&buffer), CapLength::Get().ReadFrom(&buffer).Length(),
         HCSPARAMS1::Get().ReadFrom(&buffer), &command_ring_,
@@ -3138,7 +3139,7 @@ TEST_F(EventRingHarness, HandleIrqUpdatesAvoidYieldLoopsInspectProperty) {
   fdf::MmioBuffer* buffer = mmio_buffer();
   const auto regoffset = RuntimeRegisterOffset::Get().ReadFrom(buffer);
   ASSERT_OK(ring.Init(
-      zx_system_get_page_size(), kFakeBti, buffer, false, kErstMax,
+      zx_system_get_page_size(), driver_test().driver()->bti(), buffer, false, kErstMax,
       ERSTSZ::Get(regoffset, 1).ReadFrom(buffer), ERDP::Get(regoffset, 1).ReadFrom(buffer),
       IMAN::Get(regoffset, 1).ReadFrom(buffer), CapLength::Get().ReadFrom(buffer).Length(),
       HCSPARAMS1::Get().ReadFrom(buffer), nullptr, DoorbellOffset::Get().ReadFrom(buffer),

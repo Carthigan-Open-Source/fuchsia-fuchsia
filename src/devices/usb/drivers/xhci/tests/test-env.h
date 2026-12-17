@@ -67,8 +67,6 @@ inline void BindSplit64Reg(fake_mmio::FakeMmioRegRegion& region, zx_off_t lo_off
                                          uint64_t value) { on_full_write(reg->OnWriteLo(value)); });
 }
 
-const zx::bti kFakeBti(42);
-
 // Test-only helper. Provides the error-handling policy used by unit tests that stub
 // EventRing::ScheduleTask without linking xhci-event-ring.cc. Production code does not
 // use this helper - EventRing::ScheduleTask in xhci-event-ring.cc applies the same
