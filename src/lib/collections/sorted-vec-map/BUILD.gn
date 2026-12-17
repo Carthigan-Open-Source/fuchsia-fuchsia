@@ -43,15 +43,7 @@ rustc_library("sorted-vec-map") {
     "src/sorted_vec_set.rs",
   ]
   edition = "2024"
-  visibility = [
-    ":*",
-    "//src/starnix/modules/input/*",
-    "//src/storage/ext4/lib/metadata:*",
-    "//src/sys/pkg/bin/pkg-cache:*",
-    "//src/sys/pkg/lib/system-image:*",
-    "//src/ui/bin/scene_manager:*",
-    "//src/ui/lib/input_pipeline:*",
-  ]
+  visibility = [ "//*" ]
   deps = [ "//third_party/rust_crates:serde" ]
 }
 
