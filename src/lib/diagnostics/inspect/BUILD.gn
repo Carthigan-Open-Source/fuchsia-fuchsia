@@ -7,6 +7,7 @@ group("inspect") {
     "contrib",
     "derive",
     "format/rust",
+    "ringbuffer/rust",
     "runtime/rust",
     "rust",
   ]
@@ -17,6 +18,7 @@ group("tests") {
   deps = [
     "contrib:tests",
     "format/rust:tests",
+    "ringbuffer/rust:tests",
     "runtime/rust:tests",
     "rust:tests",
   ]
