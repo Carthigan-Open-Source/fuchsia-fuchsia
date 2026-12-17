@@ -22,6 +22,7 @@ use ffx_fastboot::unlock::unlock;
 use ffx_fastboot::util::{Event, UnlockEvent};
 use ffx_fastboot_connection_factory::{RetryLimit, get_fastboot_interface, rediscovery_query};
 use ffx_fastboot_interface::fastboot_interface::{FastbootInterface, UploadProgress, Variable};
+use ffx_flash_manifest::{BootParams, Command, ManifestParams, UnlockParams};
 use ffx_writer::VerifiedMachineWriter;
 use fho::{FfxContext, FfxMain, FfxTool, deferred, return_bug, return_user_error};
 use fidl::Error;
@@ -466,12 +467,30 @@ pub async fn bootloader_impl(
     }
 
     let (client, server) = mpsc::channel(1);
+    let params = command_to_manifest_params(cmd);
     try_join!(
-        Box::pin(from_manifest(ctx, client, cmd, &mut fastboot_proxy)).map_err(anyhow::Error::from),
+        Box::pin(from_manifest(ctx, client, params, &mut fastboot_proxy))
+            .map_err(anyhow::Error::from),
         handle_events(writer, server)
     )
     .map_err(fho::Error::from)?;
     return Ok(());
+}
+
+fn command_to_manifest_params(cmd: BootloaderCommand) -> ManifestParams {
+    let op = match cmd.subcommand {
+        Boot(BootCommand { zbi, vbmeta, slot }) => Command::Boot(BootParams { zbi, vbmeta, slot }),
+        Unlock(UnlockCommand { cred, force }) => Command::Unlock(UnlockParams { cred, force }),
+        Info(_) | Lock(_) => unreachable!("Info and Lock are handled before manifest dispatch"),
+    };
+    ManifestParams {
+        manifest: cmd.manifest,
+        product: cmd.product,
+        product_bundle: cmd.product_bundle,
+        skip_verify: cmd.skip_verify,
+        op,
+        ..Default::default()
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

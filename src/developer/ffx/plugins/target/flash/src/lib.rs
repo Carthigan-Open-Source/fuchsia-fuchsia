@@ -16,7 +16,7 @@ use ffx_fastboot::util::{Event, UnlockEvent};
 use ffx_fastboot_connection_factory::{RetryLimit, get_fastboot_interface, rediscovery_query};
 use ffx_fastboot_interface::fastboot_interface::UploadProgress;
 use ffx_flash_args::{FLASH_STREAM_MAX_CHUNK_BYTES_KEY, FlashCommand};
-use ffx_flash_manifest::SSH_OEM_COMMAND;
+use ffx_flash_manifest::{Command, ManifestParams, SSH_OEM_COMMAND};
 use ffx_ssh::SshKeyFiles;
 use ffx_writer::{ToolIO, VerifiedMachineWriter};
 use fho::{FfxContext, FfxError, FfxMain, FfxTool, deferred, return_bug, return_user_error};
@@ -646,10 +646,7 @@ Reboot the Target to the bootloader and re-run this command."
                             Box::pin(from_manifest(
                                 &self.ctx,
                                 event_tx,
-                                cmd.to_manifest_with_stream_max_chunk_bytes(
-                                    &self.ctx,
-                                    stream_max_chunk_bytes,
-                                ),
+                                to_manifest_params(cmd, &self.ctx, stream_max_chunk_bytes),
                                 &mut proxy,
                             ))
                             .await
@@ -703,6 +700,32 @@ Reboot the Target to the bootloader and re-run this command."
             }
         }
         Ok(())
+    }
+}
+
+fn to_manifest_params(
+    cmd: FlashCommand,
+    context: &EnvironmentContext,
+    stream_max_chunk_bytes: Option<u64>,
+) -> ManifestParams {
+    let flash_min_timeout_seconds = cmd.min_timeout_secs(context).ok().unwrap();
+    let flash_timeout_rate_mb_per_second = cmd.timeout_rate(context).ok().unwrap();
+    let manifest = cmd.manifest.or(cmd.manifest_path);
+    ManifestParams {
+        manifest,
+        product: cmd.product.clone(),
+        product_bundle: cmd.product_bundle,
+        oem_stage: cmd.oem_stage,
+        skip_verify: cmd.skip_verify,
+        no_bootloader_reboot: cmd.no_bootloader_reboot,
+        op: Command::Flash,
+        flash_min_timeout_seconds,
+        flash_timeout_rate_mb_per_second,
+        ssh_key: cmd.authorized_keys,
+        streaming_flash: cmd.streaming_flash,
+        stream_max_chunk_bytes,
+        skip_partitions: cmd.skip_partition,
+        no_wipe: cmd.no_wipe,
     }
 }
 
@@ -1703,5 +1726,46 @@ mod test {
                 .unwrap(),
             ]
         );
+    }
+
+    #[fuchsia::test]
+    fn test_to_manifest_params_forwards_flags_and_config() {
+        let env = ffx_config::test_env()
+            .runtime_config("fastboot.flash.min_timeout_secs", "600")
+            .runtime_config("fastboot.flash.timeout_rate", "1")
+            .build()
+            .expect("test env");
+        let test_oem_cmd = "test-oem-cmd";
+        let tmp_file = NamedTempFile::new().expect("tmp access failed");
+        let tmp_file_name = tmp_file.path().to_string_lossy().to_string();
+        let test_staged_file = format!("{},{}", test_oem_cmd, tmp_file_name)
+            .parse::<OemFile>()
+            .expect("parse OemFile");
+        let cmd = FlashCommand {
+            manifest_path: None,
+            manifest: None,
+            product: "fuchsia".to_string(),
+            product_bundle: None,
+            authorized_keys: None,
+            no_bootloader_reboot: false,
+            skip_verify: false,
+            oem_stage: vec![test_staged_file],
+            min_timeout_secs: None,
+            timeout_rate: None,
+            skip_authorized_keys: false,
+            streaming_flash: true,
+            skip_partition: vec!["modem".to_string()],
+            no_wipe: true,
+        };
+
+        let params = to_manifest_params(cmd, &env.context, Some(8_388_608));
+        assert_eq!(params.oem_stage[0].file(), tmp_file_name);
+        assert_eq!(params.oem_stage[0].command(), test_oem_cmd);
+        assert!(params.streaming_flash);
+        assert_eq!(params.flash_min_timeout_seconds, 600);
+        assert_eq!(params.flash_timeout_rate_mb_per_second, 1.0);
+        assert_eq!(params.stream_max_chunk_bytes, Some(8_388_608));
+        assert_eq!(params.skip_partitions, vec!["modem".to_string()]);
+        assert!(params.no_wipe);
     }
 }
