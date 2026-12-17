@@ -1318,6 +1318,69 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertIn("--config=fuchsia_platform", query_command)
         self.assertIn("FuchsiaTestInfo.cquery", query_command)
 
+    def test_generate_device_tests_json_package_deps(self) -> None:
+        self._setUpDeviceTests(["//src/my_test:my_test"])
+
+        mock_runner = MockCommandRunner()
+        test_info = {
+            "label": "@@//src/my_test:my_test",
+            "package_manifest_execroot_path": "bazel-out/my_test/package_manifest.json",
+            "package_dep_manifest_execroot_paths": [
+                "bazel-out/my_test/dep_a.package_manifest.json",
+                "bazel-out/my_test/dep_b.package_manifest.json",
+                "bazel-out/my_test/dep_a.package_manifest.json",
+                "bazel-out/my_test/package_manifest.json",
+            ],
+            "os": "fuchsia",
+            "cpu": "x64",
+            "test_components": [
+                {
+                    "component_name": "my_test",
+                    "package_url": "fuchsia-pkg://fuchsia.com/my-test-package#meta/my_test.cm",
+                },
+                {
+                    "component_name": "my_other_test",
+                    "package_url": "fuchsia-pkg://fuchsia.com/my-test-package#meta/my_other_test.cm",
+                },
+            ],
+        }
+        mock_runner.push_result(stdout=json.dumps(test_info))
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        package_manifest = export_path_for_manifest(
+            "bazel-out/my_test/package_manifest.json"
+        )
+        dep_a_manifest = export_path_for_manifest(
+            "bazel-out/my_test/dep_a.package_manifest.json"
+        )
+        dep_b_manifest = export_path_for_manifest(
+            "bazel-out/my_test/dep_b.package_manifest.json"
+        )
+        expected_manifests = [
+            package_manifest,
+            dep_a_manifest,
+            dep_b_manifest,
+        ]
+        self.assertEqual(len(tests_json), 2)
+        for entry in tests_json:
+            self.assertEqual(
+                entry["test"]["package_manifests"], expected_manifests
+            )
+
+        packages_list = (
+            self.bazel_paths.ninja_build_dir / "bazel_test_packages.list"
+        )
+        self.assertEqual(
+            json.loads(packages_list.read_text()),
+            {
+                "content": {"manifests": sorted(expected_manifests)},
+                "version": "1",
+            },
+        )
+
     def test_generate_device_tests_json_with_debug_symbols(self) -> None:
         self._setUpDeviceTests(
             ["//src/my_test:my_test", "//src/other_test:other_test"]

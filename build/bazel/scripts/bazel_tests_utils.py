@@ -1417,13 +1417,22 @@ def _fx_test_specs(
     cquery_test: Mapping[str, T.Any],
     label: str,
     normalized_label: str,
-) -> tuple[Sequence[TestSpec], str]:
-    """Build tests.json entries and exported manifest path for an `fx_test()` target."""
+) -> tuple[Sequence[TestSpec], tuple[str, ...]]:
+    """Build tests.json entries and exported manifest paths for an `fx_test()` target."""
     # Point consumers at the copy of the package that //build/bazel/target_tests
     # exports to the Ninja build directory, rather than at the Bazel output
     # base, where a later Bazel invocation may delete its files.
     package_manifest = bazel_test_packages.export_path_for_manifest(
         cquery_test["package_manifest_execroot_path"]
+    )
+    dep_package_manifests = (
+        bazel_test_packages.export_path_for_manifest(path)
+        for path in cquery_test.get("package_dep_manifest_execroot_paths", ())
+    )
+    # `package_manifest` must stay first because `test_list_tool` reads
+    # `package_manifests[0]` to inspect the test's own `meta.far`.
+    exported_manifests = tuple(
+        dict.fromkeys((package_manifest, *dep_package_manifests))
     )
     specs: list[TestSpec] = []
     for test_component in cquery_test["test_components"]:
@@ -1439,7 +1448,7 @@ def _fx_test_specs(
             "name": package_url,
             "os": cquery_test["os"],
             "package_url": package_url,
-            "package_manifests": [package_manifest],
+            "package_manifests": list(exported_manifests),
             # TODO(https://fxbug.dev/564574581): Support overriding other test
             # spec fields.
             "log_settings": {
@@ -1463,7 +1472,7 @@ def _fx_test_specs(
         specs.append(
             _make_device_test_spec(cquery_test, test_entry, expects_ssh=True)
         )
-    return tuple(specs), package_manifest
+    return tuple(specs), exported_manifests
 
 
 def _parse_device_cquery_output(
@@ -1525,10 +1534,10 @@ def _parse_device_cquery_output(
                 cquery_test, label, normalized_label
             )
         elif build_rule == "fx_test":
-            target_tests_json, package_manifest = _fx_test_specs(
+            target_tests_json, target_package_manifests = _fx_test_specs(
                 cquery_test, label, normalized_label
             )
-            package_manifests.append(package_manifest)
+            package_manifests.extend(target_package_manifests)
         else:
             raise RuntimeError(
                 f"Unexpected build_rule {build_rule!r} for {label}"

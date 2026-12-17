@@ -1,0 +1,93 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Prebuilt Chromium and WebEngine test archives taken directly from CIPD.
+# See //manifests/third_party/chromium/chromium.
+cipd_prebuilt_file(
+    name = "base_unittests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/base_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "base_unittests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/base_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "blink_common_unittests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/blink_common_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "blink_common_unittests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/blink_common_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "ipc_tests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/ipc_tests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "ipc_tests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/ipc_tests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "media_unittests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/media_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "media_unittests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/media_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "mojo_unittests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/mojo_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "mojo_unittests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/mojo_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "skia_unittests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/skia_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "skia_unittests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/skia_unittests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "web_engine_integration_tests_arm64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/arm64/web_engine_integration_tests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "web_engine_integration_tests_x64",
+    path = "//prebuilt/third_party/web_engine_tests_latest/arch/x64/web_engine_integration_tests.far",
+    visibility = ["//src/chromium:__pkg__"],
+)

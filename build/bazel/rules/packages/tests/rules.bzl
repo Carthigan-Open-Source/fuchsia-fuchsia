@@ -8,6 +8,7 @@ load(
     "@fuchsia_rules_common//packages:providers.bzl",
     "FuchsiaPackageInfo",
 )
+load("//build/bazel/rules/testing:fx_test.bzl", "FuchsiaTestInfo")
 
 visibility("private")
 
@@ -242,5 +243,137 @@ verify_fx_package_subpackages = rule(
             mandatory = True,
         ),
         "expected_subpackage_names": attr.string_list(mandatory = True),
+    },
+)
+
+def _extract_package_far_impl(ctx):
+    return [DefaultInfo(files = depset([ctx.attr.package[FuchsiaPackageInfo].far_file]))]
+
+extract_package_far = rule(
+    doc = "Exposes a `FuchsiaPackageInfo.far_file` as a single default output for testing `prebuilt_package()`.",
+    implementation = _extract_package_far_impl,
+    attrs = {
+        "package": attr.label(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
+    },
+)
+
+def _verify_prebuilt_package_info_impl(ctx):
+    if ctx.attr.package != None:
+        pkg_info = ctx.attr.package[FuchsiaPackageInfo]
+        if ctx.attr.expect_unset_package_name:
+            if hasattr(pkg_info, "package_name"):
+                fail(
+                    "Expected package_name to be unset, got '{}'.".format(
+                        pkg_info.package_name,
+                    ),
+                )
+        elif pkg_info.package_name != ctx.attr.expected_package_name:
+            fail(
+                "Expected package_name '{}', got '{}'.".format(
+                    ctx.attr.expected_package_name,
+                    pkg_info.package_name,
+                ),
+            )
+        actual_dests = [c.dest for c in pkg_info.packaged_components]
+        if actual_dests != ctx.attr.expected_dests:
+            fail(
+                "Expected packaged_components dests {}, got {}.".format(
+                    ctx.attr.expected_dests,
+                    actual_dests,
+                ),
+            )
+        for c in pkg_info.packaged_components:
+            info = c.component_info
+            if not info.is_test or info.is_driver or info.test_realm != None:
+                fail(
+                    "Unexpected component_info on '{}': {}.".format(c.dest, info),
+                )
+    if ctx.attr.test != None:
+        test_info = ctx.attr.test[FuchsiaTestInfo].packaged_test
+        if test_info.package_name != ctx.attr.expected_package_name:
+            fail(
+                "Expected packaged_test.package_name '{}', got '{}'.".format(
+                    ctx.attr.expected_package_name,
+                    test_info.package_name,
+                ),
+            )
+        actual_urls = [c.package_url for c in test_info.test_components]
+        if actual_urls != ctx.attr.expected_package_urls:
+            fail(
+                "Expected package_urls {}, got {}.".format(
+                    ctx.attr.expected_package_urls,
+                    actual_urls,
+                ),
+            )
+    if ctx.attr.package == None and ctx.attr.test == None:
+        fail("At least one of `package` or `test` must be set.")
+    return []
+
+verify_prebuilt_package_info = rule(
+    doc = "Verifies `FuchsiaPackageInfo` and/or `FuchsiaTestInfo` metadata for a prebuilt test package.",
+    implementation = _verify_prebuilt_package_info_impl,
+    attrs = {
+        "package": attr.label(
+            providers = [FuchsiaPackageInfo],
+        ),
+        "test": attr.label(
+            providers = [FuchsiaTestInfo],
+        ),
+        "expected_package_name": attr.string(),
+        "expect_unset_package_name": attr.bool(),
+        "expected_dests": attr.string_list(),
+        "expected_package_urls": attr.string_list(),
+    },
+)
+
+def _verify_fx_test_package_deps_impl(ctx):
+    test_info = ctx.attr.test[FuchsiaTestInfo].packaged_test
+    dep_manifests = test_info.package_deps
+    expected_manifests = [dep[FuchsiaPackageInfo].package_manifest for dep in ctx.attr.package_deps]
+    if dep_manifests != expected_manifests:
+        fail(
+            "Expected package_deps manifests {}, got {}.".format(
+                [f.short_path for f in expected_manifests],
+                [f.short_path for f in dep_manifests],
+            ),
+        )
+
+    test_default_files = {f: True for f in ctx.attr.test[DefaultInfo].files.to_list()}
+    for manifest in dep_manifests:
+        if manifest not in test_default_files:
+            fail(
+                "Expected dep manifest '{}' in DefaultInfo.files of {}.".format(
+                    manifest.short_path,
+                    ctx.attr.test.label,
+                ),
+            )
+    for dep in ctx.attr.package_deps:
+        dep_files = dep[FuchsiaPackageInfo].files
+        for f in (dep_files.to_list() if type(dep_files) == "depset" else dep_files):
+            if f not in test_default_files:
+                fail(
+                    "Expected dep package file '{}' from {} in DefaultInfo.files of {}.".format(
+                        f.short_path,
+                        dep.label,
+                        ctx.attr.test.label,
+                    ),
+                )
+    return []
+
+verify_fx_test_package_deps = rule(
+    doc = "Verifies that `fx_test(package_deps = ...)` forwards dependency manifests and propagates dep files into `DefaultInfo.files`.",
+    implementation = _verify_fx_test_package_deps_impl,
+    attrs = {
+        "test": attr.label(
+            providers = [FuchsiaTestInfo],
+            mandatory = True,
+        ),
+        "package_deps": attr.label_list(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
     },
 )
