@@ -32,8 +32,9 @@ use smallvec::SmallVec;
 use starnix_lifecycle::DropNotifier;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
-    MemoryManagerCachedStatsLock, MemoryManagerStateLock, Unlocked, assert_lock_level,
+    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockFreeAtomicCell,
+    LockGuarded, MemoryManagerCachedStatsLock, MemoryManagerStateLock, Unlocked, WriteProof,
+    assert_lock_level,
 };
 use starnix_types::futex_address::FutexAddress;
 use starnix_types::math::{round_down_to_system_page_size, round_up_to_system_page_size};
@@ -247,7 +248,6 @@ impl TryFrom<i32> for DumpPolicy {
 }
 
 static_assertions::const_assert!(AtomicCell::<DumpPolicy>::is_lock_free());
-static_assertions::const_assert!(AtomicCell::<UserAddress>::is_lock_free());
 
 // Supported types of membarriers.
 pub enum MembarrierType {
@@ -451,6 +451,11 @@ pub struct MemoryManagerState {
 
     forkable_state: MemoryManagerForkableState,
 }
+
+// `MemoryManagerState` is non-`Clone`/`Copy`/`Default`, has private fields (preventing external
+// construction), and is only stored inside `MemoryManager::state`, so `&mut self` methods can
+// prove write access to `LockGuarded<_, MemoryManagerState>` fields.
+impl WriteProof<MemoryManagerState> for &mut MemoryManagerState {}
 
 #[derive(Default, Clone)]
 pub struct MemoryManagerForkableState {
@@ -2150,7 +2155,7 @@ impl MemoryManagerState {
                     && mm.vdso_base() == src_addr
                     && matches!(src_mapping.name(), MappingNameRef::Vdso)
                 {
-                    mm.set_vdso_base(new_address);
+                    mm.vdso_base.write(&self).store(new_address);
                 }
 
                 let dst_mapping =
@@ -2290,7 +2295,7 @@ impl MemoryManagerState {
         if !preserve_vdso_base {
             let vdso_base = mm.vdso_base();
             if !vdso_base.is_null() && unmap_range.contains(&vdso_base) {
-                mm.set_vdso_base(UserAddress::NULL);
+                mm.vdso_base.write(&self).store(UserAddress::NULL);
             }
         }
 
@@ -5717,11 +5722,11 @@ pub struct MemoryManager {
 
     /// The address at which the vDSO is mapped.
     ///
-    /// Set when the executable is loaded, copied by `fork()`, and updated if `[vdso]` is moved or
-    /// unmapped. Kept out of `MemoryManagerState` because every signal delivery reads it (to set
-    /// the `sigreturn` trampoline on arm64 and riscv64), and those reads must not wait for the
-    /// state lock while other threads map or unmap memory.
-    vdso_base: AtomicCell<UserAddress>,
+    /// Set when `[vdso]` is mapped, copied by `fork()`, and updated if `[vdso]` is moved or
+    /// unmapped while holding `state` exclusively. Kept out of `MemoryManagerState` because every
+    /// signal delivery reads it (to set the `sigreturn` trampoline on arm64 and riscv64), and those
+    /// reads must not wait for the state lock while other threads map or unmap memory.
+    vdso_base: LockGuarded<LockFreeAtomicCell<UserAddress>, MemoryManagerState>,
 
     /// Maximum valid user address for this vmar.
     pub maximum_valid_user_address: UserAddress,
@@ -6037,7 +6042,7 @@ impl MemoryManager {
             }
             .into(),
             dumpable: AtomicCell::new(DumpPolicy::User),
-            vdso_base: AtomicCell::new(UserAddress::default()),
+            vdso_base: LockGuarded::default(),
             maximum_valid_user_address: UserAddress::from_ptr(
                 user_vmar_info.base + user_vmar_info.len,
             ),
@@ -6236,6 +6241,7 @@ impl MemoryManager {
             private_anonymous,
             target_state,
             dumpable,
+            vdso_base,
             has_lazy_mappings,
             has_aio_contexts,
             cached_stats,
@@ -6245,6 +6251,7 @@ impl MemoryManager {
 
             let mut target_mappings = Mappings::new(true);
             let mut has_aio_contexts = false;
+            let mut vdso_base = source_mm.vdso_base();
             let mut wipe_on_fork: Vec<Range<UserAddress>> = Vec::new();
             let push_wipe_on_fork =
                 |wipe_on_fork: &mut Vec<Range<UserAddress>>, range: &Range<UserAddress>| {
@@ -6262,6 +6269,12 @@ impl MemoryManager {
 
             for (range, mapping) in state.mappings.iter() {
                 if mapping.flags().contains(MappingFlags::DONTFORK) {
+                    if !vdso_base.is_null()
+                        && matches!(mapping.name(), MappingNameRef::Vdso)
+                        && range.contains(&vdso_base)
+                    {
+                        vdso_base = UserAddress::NULL;
+                    }
                     // `private_anonymous` is snapshotted across the full user address space, and
                     // `map_private_anonymous` assumes unmapped offsets are zero-filled. Zero
                     // omitted `DONTFORK` private-anonymous ranges in the child snapshot so
@@ -6389,6 +6402,7 @@ impl MemoryManager {
                 private_anonymous,
                 target_state,
                 dumpable,
+                vdso_base,
                 has_lazy_mappings,
                 has_aio_contexts,
                 cached_stats,
@@ -6400,7 +6414,7 @@ impl MemoryManager {
             mapping_context: MappingContext { user_vmar, user_vmar_info, private_anonymous },
             state: target_state.into(),
             dumpable: AtomicCell::new(dumpable),
-            vdso_base: AtomicCell::new(source_mm.vdso_base.load()),
+            vdso_base: LockGuarded::new(LockFreeAtomicCell::new(vdso_base)),
             maximum_valid_user_address: UserAddress::from_ptr(
                 user_vmar_info.base + user_vmar_info.len,
             ),
@@ -6536,8 +6550,13 @@ impl MemoryManager {
     }
 
     /// Records the address at which the vDSO is mapped.
-    pub fn set_vdso_base(&self, vdso_base: UserAddress) {
-        self.vdso_base.store(vdso_base);
+    #[cfg(test)]
+    pub(crate) fn set_vdso_base(
+        &self,
+        vdso_base: UserAddress,
+        guard: &LockDepWriteGuard<'_, MemoryManagerState>,
+    ) {
+        self.vdso_base.write(guard).store(vdso_base);
     }
 
     #[track_caller]
@@ -6577,6 +6596,7 @@ impl MemoryManager {
         name: MappingName,
     ) -> Result<UserAddress, Errno> {
         let flags = MappingFlags::from_access_flags_and_options(prot_flags, options);
+        let is_vdso = matches!(name, MappingName::Vdso);
 
         // Unmapped mappings must be released after the state is unlocked.
         let mut released_mappings = ReleasedMappings::default();
@@ -6597,12 +6617,18 @@ impl MemoryManager {
             &mut released_mappings,
         );
 
-        // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
-        // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
-        // Invalidate the cached stats while the state is still locked, so that no `get_stats` call
-        // that locks the state after this change uses or caches stats from before it.
-        if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() && result.is_ok() {
-            self.invalidate_cached_stats();
+        if let Ok(mapped_addr) = result {
+            if is_vdso {
+                self.vdso_base.write(&state).store(mapped_addr);
+            }
+
+            // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
+            // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
+            // Invalidate the cached stats while the state is still locked, so that no `get_stats`
+            // call that locks the state after this change uses or caches stats from before it.
+            if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() {
+                self.invalidate_cached_stats();
+            }
         }
 
         // Drop the state before the unmapped mappings, since dropping a mapping may acquire a lock
@@ -12799,7 +12825,7 @@ mod tests {
             assert_eq!(mm.vdso_base(), UserAddress::default());
 
             let vdso_base = UserAddress::from_ptr(0x1234_0000);
-            mm.set_vdso_base(vdso_base);
+            mm.set_vdso_base(vdso_base, &mm.state.write());
             {
                 // Reading `vdso_base` must not acquire `mm.state`.
                 let _state_write_guard = mm.state.write();
@@ -12811,7 +12837,7 @@ mod tests {
                 let child_task = current_task.clone_task_for_test(0, None);
                 let child_mm = child_task.mm().expect("child task has mm");
                 assert_eq!(child_mm.vdso_base(), vdso_base);
-                child_mm.set_vdso_base(UserAddress::from_ptr(0x5678_0000));
+                child_mm.set_vdso_base(UserAddress::from_ptr(0x5678_0000), &child_mm.state.write());
                 assert_eq!(mm.vdso_base(), vdso_base);
             }
 
@@ -12827,6 +12853,51 @@ mod tests {
             .expect("failed to exec memory manager");
             assert_eq!(new_mm.vdso_base(), UserAddress::default());
             current_task.set_mm_for_test(new_mm);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_vdso_base_cleared_on_dontfork() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = Arc::clone(current_task.mm().expect("task has mm"));
+            let page_size = *PAGE_SIZE as usize;
+            let vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create(*PAGE_SIZE).unwrap().replace_as_executable(&VMEX_RESOURCE).unwrap(),
+            ));
+            let vdso_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    vmo,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    MappingOptions::DONT_SPLIT | MappingOptions::DONT_EXPAND,
+                    MappingName::Vdso,
+                )
+                .unwrap();
+            assert_eq!(mm.vdso_base(), vdso_addr);
+
+            // Forking before `MADV_DONTFORK` inherits both the mapping and `vdso_base`.
+            {
+                let child_task = current_task.clone_task_for_test(0, None);
+                let child_mm = child_task.mm().expect("child task has mm");
+                assert_eq!(child_mm.vdso_base(), vdso_addr);
+                assert!(child_mm.state.read().mappings.get(vdso_addr).is_some());
+            }
+
+            // Marking `[vdso]` `MADV_DONTFORK` clears `vdso_base` in the forked child while
+            // keeping the parent's `vdso_base` intact.
+            mm.madvise(current_task, vdso_addr, page_size, MADV_DONTFORK)
+                .expect("madvise MADV_DONTFORK");
+            assert_eq!(mm.vdso_base(), vdso_addr);
+            {
+                let child_task = current_task.clone_task_for_test(0, None);
+                let child_mm = child_task.mm().expect("child task has mm");
+                assert_eq!(child_mm.vdso_base(), UserAddress::NULL);
+                assert!(child_mm.state.read().mappings.get(vdso_addr).is_none());
+            }
+            assert_eq!(mm.vdso_base(), vdso_addr);
         })
         .await;
     }
@@ -13285,6 +13356,7 @@ mod tests {
                     MappingName::Vdso,
                 )
                 .unwrap();
+            assert_eq!(mm.vdso_base(), mem_vdso);
             let mem_blocker = mm
                 .map_anonymous(
                     DesiredAddress::Fixed((mem_region + 2 * page_size).unwrap()),
@@ -13294,7 +13366,6 @@ mod tests {
                     MappingName::None,
                 )
                 .unwrap();
-            mm.set_vdso_base(mem_vdso);
 
             // In-place growth (`1 -> 2` pages) preserves `vdso_base`.
             let grown_in_place = mm
@@ -13370,7 +13441,7 @@ mod tests {
                     MappingName::Vdso,
                 )
                 .unwrap();
-            mm.set_vdso_base(unmapped_vdso);
+            assert_eq!(mm.vdso_base(), unmapped_vdso);
             mm.unmap(unmapped_vdso, page_size).unwrap();
             assert_eq!(mm.vdso_base(), UserAddress::NULL);
             assert_eq!(compute_vdso_sigreturn_address(mm.vdso_base(), sigreturn_offset), 0);
@@ -13387,7 +13458,7 @@ mod tests {
                     MappingName::Vdso,
                 )
                 .unwrap();
-            mm.set_vdso_base(target_vdso);
+            assert_eq!(mm.vdso_base(), target_vdso);
             let other = mm
                 .map_anonymous(
                     DesiredAddress::Any,

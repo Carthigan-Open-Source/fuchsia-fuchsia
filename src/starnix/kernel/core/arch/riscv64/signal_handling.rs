@@ -259,11 +259,11 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let mm = Arc::clone(current_task.mm().expect("task has mm"));
             let vdso_base = UserAddress::from_ptr(0x1234_0000);
-            mm.set_vdso_base(vdso_base);
 
             // Hold `mm.state` exclusively to prove `sigreturn_address` reads `vdso_base` without
             // acquiring the mm lock.
-            let _state_write_guard = mm.state.write();
+            let state_write_guard = mm.state.write();
+            mm.set_vdso_base(vdso_base, &state_write_guard);
 
             let sigreturn_addr =
                 sigreturn_address(&current_task.task).expect("sigreturn_address should succeed");
@@ -274,7 +274,7 @@ mod tests {
 
             // Unmapping the vDSO (`vdso_base == NULL`) yields a `0` sigreturn address rather
             // than `0 + sigreturn_offset`.
-            mm.set_vdso_base(UserAddress::NULL);
+            mm.set_vdso_base(UserAddress::NULL, &state_write_guard);
             let null_sigreturn_addr = sigreturn_address(&current_task.task)
                 .expect("sigreturn_address with null vdso_base should succeed");
             set_sigreturn_register(&mut current_task.thread_state.registers, null_sigreturn_addr);
