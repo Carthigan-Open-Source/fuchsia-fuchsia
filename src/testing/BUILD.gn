@@ -53,6 +53,7 @@ bazel_test_suite("bazel_tests") {
   exclude_tests = [
     "//src/testing/end_to_end/examples/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
