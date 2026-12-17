@@ -1324,6 +1324,9 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
             extra.add("alwayslink")
         return {"hdrs", "visibility"} | extra
 
+    zx_host_public_deps = {"//zircon/system/public", "//sdk/lib/zircon-assert"}
+    zx_host_rules = {"idk_cc_source_library_zx", "fx_cc_source_library_zx"}
+
     def _non_repair_attrs(tree):
         snap = []
         for stmt in tree.body:
@@ -1333,15 +1336,43 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
             if fn in ancillary_repair_fns:
                 continue
             skip_attrs = _repairable_attrs_for_rule(fn)
-            kws = {
-                kw.arg: ast.dump(kw.value)
-                for kw in stmt.value.keywords
-                if kw.arg not in skip_attrs
-            }
-            snap.append((_canon_repair_rule(fn), kws))
+            kws = {}
+            zx_nfd = set()
+            for kw in stmt.value.keywords:
+                if kw.arg in skip_attrs:
+                    continue
+                if (
+                    kw.arg == "non_fuchsia_deps"
+                    and fn in zx_host_rules
+                    and isinstance(kw.value, ast.List)
+                    and all(
+                        isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        for elt in kw.value.elts
+                    )
+                ):
+                    kept = [
+                        elt
+                        for elt in kw.value.elts
+                        if elt.value not in zx_host_public_deps
+                    ]
+                    zx_nfd = {
+                        elt.value
+                        for elt in kw.value.elts
+                        if elt.value in zx_host_public_deps
+                    }
+                    if kept:
+                        kws[kw.arg] = ast.dump(ast.List(elts=kept, ctx=kw.value.ctx))
+                    continue
+                kws[kw.arg] = ast.dump(kw.value)
+            snap.append((_canon_repair_rule(fn), kws, zx_nfd))
         return snap
 
-    return _non_repair_attrs(base_tree) == _non_repair_attrs(cur_tree)
+    base_snap = _non_repair_attrs(base_tree)
+    cur_snap = _non_repair_attrs(cur_tree)
+    return len(base_snap) == len(cur_snap) and all(
+        b_fn == c_fn and b_kws == c_kws and b_zx.issubset(c_zx)
+        for (b_fn, b_kws, b_zx), (c_fn, c_kws, c_zx) in zip(base_snap, cur_snap)
+    )
 
 
 # Check whether a deleted out-of-package .cml file was referenced by an in-scope

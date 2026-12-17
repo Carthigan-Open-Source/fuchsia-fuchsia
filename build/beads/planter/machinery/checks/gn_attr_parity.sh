@@ -822,9 +822,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 f"to `{cond}` via {guard_desc}."
                             ),
                             (
-                                f"Remove the `# TODO: Verify whether {tname} should use "
-                                f"target_compatible_with ...` comment on `{tname}` in "
-                                f"`{bz_rel}` while keeping `target_compatible_with` synced "
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with` synced "
                                 "(do not add `# @bazel2gn:skip`)."
                             ),
                         )
@@ -851,9 +851,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 f"in `{gn_rel}`."
                             ),
                             (
-                                f"Remove the `# TODO: Verify whether {tname} should use "
-                                f"target_compatible_with ...` comment on `{tname}` in "
-                                f"`{bz_rel}` while keeping `target_compatible_with = "
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with = "
                                 "HOST_OS_CONSTRAINTS` synced (do not add `# @bazel2gn:skip`)."
                             ),
                         )
@@ -897,9 +897,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 "therefore requires `target_compatible_with`."
                             ),
                             (
-                                f"Remove the `# TODO: Verify whether {tname} should use "
-                                f"target_compatible_with ...` comment on `{tname}` in "
-                                f"`{bz_rel}` while keeping `target_compatible_with` synced "
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with` synced "
                                 "(do not add `# @bazel2gn:skip`)."
                             ),
                         )
@@ -924,9 +924,10 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                             f"`target_compatible_with` from `{tname}` in `{bz_rel}` (keeping "
                             "`target_compatible_with` only on the platform-specific test "
                             f"target) and re-run `fx bazel2gn`. If `{tname}` genuinely cannot "
-                            "compile on other platforms, add `# TODO: Verify whether "
+                            "compile on other platforms, add `# Note: Verify whether "
                             f"{tname} should use target_compatible_with (was not gated by "
-                            f"if ({cond}) in GN).` directly above `{tname}` in `{bz_rel}`, "
+                            f"if ({cond}) in GN).` (or `# TODO(https://fxbug.dev/<id>): ...` "
+                            f"with a tracking bug) directly above `{tname}` in `{bz_rel}`, "
                             f"re-run `fx bazel2gn -d {pkg}`, and note the added "
                             "`target_compatible_with` restriction in the commit message body."
                         ),

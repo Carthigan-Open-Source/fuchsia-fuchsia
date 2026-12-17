@@ -86,8 +86,9 @@ other `//build/**` (e.g. `//build/config/**`, `//build/bazel/BUILD.gn`,
 `"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport`. Never edit
 `.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
-unused FIDL `test_base.h` include removals, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
-updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
+unused FIDL `test_base.h` include removals, `zircon/system/public/zircon/...` include fixes, or
+`#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path updates, explained in commit body);
+otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
 tests that fail to compile (`# TODO(https://fxbug.dev/<id>)` + commit note; verify the bug is open
 and matches the subsystem, never citing WLAN bug `543568916` outside `//src/connectivity/wlan/**`;
 use `570694755` for general Bazel migration tech debt) and leave dead code unmigrated (note in
