@@ -252,6 +252,23 @@ pub(crate) fn load_registered_targets(path: &Path) -> Result<Vec<TargetInfo>> {
     Ok(registered.into_iter().map(TargetInfo::from).collect())
 }
 
+/// Loads registered targets from the configured registered-targets file if configured and present,
+/// returning `Ok(None)` when unconfigured or the file does not exist.
+pub fn registered_targets(
+    context: &EnvironmentContext,
+) -> Result<Option<(PathBuf, Vec<TargetInfo>)>> {
+    let path = match targets_file_path(context) {
+        Ok(path) => path,
+        Err(RegistryError::SharedData(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match load_registered_targets(&path) {
+        Ok(infos) => Ok(Some((path, infos))),
+        Err(RegistryError::Store(err)) if err.is_not_found() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,5 +578,33 @@ mod tests {
         let target = RegisteredTarget::from_target_info(&info).unwrap();
 
         assert_eq!((target.nodename, target.id), (None, None));
+    }
+
+    #[fuchsia::test]
+    async fn test_registered_targets_lookup() {
+        let strict_unconfigured =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        assert_eq!(registered_targets(&strict_unconfigured).unwrap(), None);
+
+        let dir = tempdir().unwrap();
+        let shared_dir = dir.path().join("shared");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        let config_map = [("shared_data".to_owned(), serde_json::json!(shared_dir.clone()))]
+            .into_iter()
+            .collect();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+
+        assert_eq!(registered_targets(&strict_ctx).unwrap(), None);
+
+        let targets_path = shared_dir.join("targets.json");
+        std::fs::write(&targets_path, r#"[{"id":"SER123","address":"usb:cid:7"}]"#).unwrap();
+        let (path, infos) = registered_targets(&strict_ctx).unwrap().unwrap();
+        assert_eq!(path, targets_path);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].serial_number.as_deref(), Some("SER123"));
+        assert_eq!(infos[0].addresses, vec![TargetAddr::UsbCtx(7)]);
+
+        std::fs::write(&targets_path, "not valid json").unwrap();
+        assert!(registered_targets(&strict_ctx).is_err());
     }
 }

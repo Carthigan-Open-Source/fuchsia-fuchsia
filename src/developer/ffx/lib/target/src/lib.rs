@@ -50,7 +50,8 @@ pub use fidl_pipe::{FidlPipe, create_overnet_socket};
 pub use info::TargetInfo;
 pub use list::list_targets;
 pub use registry::{
-    RegisteredTarget, register_targets, targets_file_path, upsert_registered_target,
+    RegisteredTarget, RegistryError, register_targets, registered_targets, targets_file_path,
+    upsert_registered_target,
 };
 pub use resolve::{
     DefaultTargetResolver, DiscoveryPaths, Resolution, TargetResolver, TransportConfig,
