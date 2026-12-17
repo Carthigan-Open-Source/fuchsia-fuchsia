@@ -106,6 +106,6 @@ fx_cc_library(
         "//third_party/freetype2:__pkg__",
         "@freetype2//:__pkg__",  # @bazel2gn:skip
     ],
-    deps = ["//third_party/zlib"],
+    deps = ["@zlib"],
     alwayslink = True,
 )

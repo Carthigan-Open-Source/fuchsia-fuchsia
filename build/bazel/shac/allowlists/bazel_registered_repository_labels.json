@@ -100,14 +100,6 @@
             ]
         },
         {
-            "path": "src/developer/forensics/feedback/attachments/BUILD.bazel",
-            "bug": "https://fxbug.dev/594851349",
-            "comment": "Pre-existing main-repository label(s); migrate to @zlib.",
-            "targets": [
-                "previous_boot_inspect"
-            ]
-        },
-        {
             "path": "src/developer/forensics/feedback/previous_boot_logs/BUILD.bazel",
             "bug": "https://fxbug.dev/594851349",
             "comment": "Pre-existing main-repository label(s); migrate to @rapidjson.",
@@ -129,14 +121,6 @@
             "comment": "Pre-existing main-repository label(s); migrate to @rapidjson.",
             "targets": [
                 "metadata"
-            ]
-        },
-        {
-            "path": "src/developer/forensics/utils/BUILD.bazel",
-            "bug": "https://fxbug.dev/594851349",
-            "comment": "Pre-existing main-repository label(s); migrate to @zlib.",
-            "targets": [
-                "archive"
             ]
         },
         {
@@ -214,17 +198,9 @@
             ]
         },
         {
-            "path": "src/performance/trace/BUILD.bazel",
-            "bug": "https://fxbug.dev/594851349",
-            "comment": "Pre-existing main-repository label(s); migrate to @zlib.",
-            "targets": [
-                "trace_app"
-            ]
-        },
-        {
             "path": "src/performance/trace2json/BUILD.bazel",
             "bug": "https://fxbug.dev/594851349",
-            "comment": "Pre-existing main-repository label(s); migrate to @rapidjson and @zlib.",
+            "comment": "Pre-existing main-repository label(s); migrate to @rapidjson.",
             "targets": [
                 "lib"
             ]
@@ -309,7 +285,7 @@
         {
             "path": "third_party/libpng/BUILD.bazel",
             "bug": "https://fxbug.dev/594851349",
-            "comment": "Pre-existing main-repository label(s); migrate to @freetype2 and @zlib.",
+            "comment": "Pre-existing main-repository label(s); migrate to @freetype2.",
             "targets": [
                 "libpng"
             ]
