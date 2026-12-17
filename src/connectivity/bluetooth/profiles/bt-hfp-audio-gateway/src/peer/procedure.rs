@@ -258,13 +258,13 @@ impl ProcedureMarker {
         IProcedure::new(procedure)
     }
 
-    /// Matches the HF `command` to the SLC Initialization procedure. Before initialization is
-    /// complete, all commands should be routed to the initialization procedure.
+    /// Matches the HF `command` to a procedure allowed before SLC Initialization is complete.
     pub fn match_init_command(command: &at::Command) -> Result<Self, Box<ProcedureError>> {
         match command {
             at::Command::Brsf { .. }
             | at::Command::CindTest { .. }
             | at::Command::ChldTest { .. }
+            | at::Command::Bind { .. }
             | at::Command::BindTest { .. }
             | at::Command::BindRead { .. }
             | at::Command::CindRead { .. }
@@ -272,7 +272,7 @@ impl ProcedureMarker {
             | at::Command::Bac { .. } => Ok(Self::SlcInitialization),
             _ => {
                 warn!("Received unexpected HF command before SLC Initialization was complete");
-                Err(Box::new(ProcedureError::NotImplemented))
+                Err(Box::new(command.into()))
             }
         }
     }
@@ -544,6 +544,44 @@ mod tests {
             at::Command::Cmer { mode: Some(3), keyp: Some(0), disp: Some(0), ind: Some(1) };
         let marker = ProcedureMarker::match_command(&command, true).expect("command to match");
         assert_eq!(marker, ProcedureMarker::Indicators);
+    }
+
+    #[fuchsia::test]
+    fn match_init_command_matches_slci_commands_and_rejects_others() {
+        let slci_commands = [
+            at::Command::Brsf { features: 0 },
+            at::Command::Bac { codecs: vec![1] },
+            at::Command::CindTest {},
+            at::Command::CindRead {},
+            at::Command::Cmer { mode: Some(3), keyp: Some(0), disp: Some(0), ind: Some(1) },
+            at::Command::ChldTest {},
+            at::Command::Bind { indicators: vec![1, 2] },
+            at::Command::BindTest {},
+            at::Command::BindRead {},
+        ];
+        for command in slci_commands {
+            assert_eq!(
+                ProcedureMarker::match_command(&command, false).expect("SLCI command to match"),
+                ProcedureMarker::SlcInitialization,
+                "expected {:?} to match SlcInitialization",
+                command,
+            );
+        }
+
+        let non_slci_commands = [
+            at::Command::AtdNumber { number: "123".to_string() },
+            at::Command::Answer {},
+            at::Command::Bcc {},
+            at::Command::Biev { anum: at::BluetoothHFIndicator::EnhancedSafety, value: 1 },
+        ];
+        for command in non_slci_commands {
+            assert_matches!(
+                ProcedureMarker::match_command(&command, false).map_err(|e| *e),
+                Err(ProcedureError::UnexpectedHf(_)),
+                "expected {:?} to be rejected before SLCI",
+                command,
+            );
+        }
     }
 
     #[fuchsia::test]
