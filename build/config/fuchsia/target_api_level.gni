@@ -40,8 +40,9 @@ if (current_build_target_api_level == "NEXT") {
 } else if (current_build_target_api_level == "PLATFORM") {
   current_build_target_api_level_as_integer = _API_LEVEL_PLATFORM_AS_INTEGER
 } else {
-  assert(current_build_target_api_level != "$current_build_target_api_level",
-         "Unrecognized API level string ${current_build_target_api_level}")
+  assert(
+      type(current_build_target_api_level) == "integer",
+      "Unrecognized API level (" + type(current_build_target_api_level) + "): ${current_build_target_api_level}. Must be \"PLATFORM\", \"NEXT\", \"HEAD\", or an integer.")
 
   # `current_build_target_api_level` must be an integer. Ensure it adheres to
   # https://fuchsia.dev/fuchsia-src/contribute/governance/rfcs/0246_api_levels_are_32_bits#design.
