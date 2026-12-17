@@ -255,6 +255,9 @@ struct DwSpiDeviceInner {
     rsd: Option<u32>,
     // Hardware TX/RX FIFO depth in words, probed at init.
     fifo_depth: usize,
+    // The chip select whose GPIO chip select a client holds asserted between transfers with
+    // `LockBus`, if any.
+    locked_cs: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -445,7 +448,8 @@ impl DwSpiDevice {
 
     fn schedule_autosuspend(&self, inner: &mut DwSpiDeviceInner) {
         inner.cancel_autosuspend();
-        if !inner.powered() {
+        // Never autosuspend while a client holds the bus locked with a GPIO chip select asserted.
+        if !inner.powered() || inner.locked_cs.is_some() {
             return;
         }
         let Some(delay) = inner.autosuspend_delay else {
@@ -462,10 +466,11 @@ impl DwSpiDevice {
                 return;
             };
             let mut inner = inner.lock().await;
-            // A transfer, system suspend or a newer timer may have raced with this one.
+            // A transfer, bus lock, system suspend or a newer timer may have raced with this one.
             if inner.autosuspend_generation != generation
                 || !inner.powered()
                 || inner.system_suspended
+                || inner.locked_cs.is_some()
             {
                 return;
             }
@@ -508,6 +513,7 @@ impl DwSpiDeviceInner {
             sckdv: None,
             rsd: None,
             fifo_depth: MAX_FIFO_DEPTH,
+            locked_cs: None,
         }
     }
 
@@ -783,6 +789,13 @@ impl DwSpiDeviceInner {
         debug_assert!(self.powered());
         if !self.powered() {
             return Ok(());
+        }
+
+        // Next power-up resets the controller and leaves CS inactive, so a lock doesn't survive
+        // suspend.
+        if let Some(chip_select) = self.locked_cs.take() {
+            error!("Powering down with the bus locked on chip select {chip_select}, unlocking it");
+            let _ = self.set_cs_state(chip_select, false).await;
         }
 
         let pin_result = self
@@ -1095,10 +1108,7 @@ impl DwSpiDeviceInner {
                 } else {
                     fgpio::natural::BufferMode::OutputHigh
                 };
-                cs_gpio.set_buffer_mode(mode).wire().await.map_err(|e| {
-                    error!("Failed to toggle CS: {e}");
-                    Status::IO
-                })?;
+                check_fidl(cs_gpio.set_buffer_mode(mode).await, "toggle CS")?;
             }
         }
         Ok(())
@@ -1111,13 +1121,6 @@ impl DwSpiDeviceInner {
         rx: bool,
         size: usize,
     ) -> Result<Vec<u8>, Status> {
-        if size == 0 {
-            return Ok(vec![]);
-        }
-
-        assert!(txdata.len() > 0 || rx); // If there is no TX data then we must be receiving.
-        assert!(txdata.len() == 0 || txdata.len() == size); // TX size must match RX size.
-
         let enable_loopback =
             chip_select == fidl_next_fuchsia_hardware_spiimpl::LOOPBACK_CHIP_SELECT;
 
@@ -1125,6 +1128,24 @@ impl DwSpiDeviceInner {
         if chip_select != 0 && !enable_loopback {
             return Err(Status::NOT_FOUND);
         }
+
+        // While the bus is locked, its chip select is held asserted, so a transfer to any other
+        // chip select would be seen by both targets.
+        if let Some(locked_cs) = self.locked_cs
+            && locked_cs != chip_select
+        {
+            error!(
+                "Rejecting transfer to chip select {chip_select} while bus is locked on chip select {locked_cs}"
+            );
+            return Err(Status::BAD_STATE);
+        }
+
+        if size == 0 {
+            return Ok(vec![]);
+        }
+
+        assert!(txdata.len() > 0 || rx); // If there is no TX data then we must be receiving.
+        assert!(txdata.len() == 0 || txdata.len() == size); // TX size must match RX size.
 
         if self.mmio.ctrlr0().read().srl() != enable_loopback {
             self.mmio.ssi_enr_mut().write({
@@ -1144,7 +1165,10 @@ impl DwSpiDeviceInner {
             });
         }
 
-        self.set_cs_state(chip_select, true).await?;
+        let bus_locked = self.locked_cs == Some(chip_select);
+        if !bus_locked {
+            self.set_cs_state(chip_select, true).await?;
+        }
 
         // TODO(https://fxbug.dev/529838127): Support DMA transfers for larger sizes.
         // This is a placeholder indicating where DMA support would be added.
@@ -1161,9 +1185,50 @@ impl DwSpiDeviceInner {
 
         self.mmio.ser_mut().write(registers::Ser::from_raw(0));
 
-        self.set_cs_state(chip_select, false).await?;
+        if !bus_locked {
+            self.set_cs_state(chip_select, false).await?;
+        }
 
         rxdata
+    }
+
+    /// Validates that the bus can be locked on `chip_select`: the controller deasserts its own
+    /// chip select outputs at the end of each transfer, so only a GPIO chip select can be held
+    /// asserted between transfers.
+    fn check_lockable_cs(&self, chip_select: u32) -> Result<(), Status> {
+        if chip_select == fidl_next_fuchsia_hardware_spiimpl::LOOPBACK_CHIP_SELECT {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if chip_select != 0 {
+            return Err(Status::NOT_FOUND);
+        }
+        if self.cs_gpio.is_none() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        Ok(())
+    }
+
+    /// Asserts the GPIO chip select of `chip_select` and keeps it asserted across transfers until
+    /// `unlock_bus_impl()`. Some targets require the chip select to stay asserted from a command
+    /// until its response has been read, with a delay in between.
+    async fn lock_bus_impl(&mut self, chip_select: u32) -> Result<(), Status> {
+        self.check_lockable_cs(chip_select)?;
+        if self.locked_cs.is_some() {
+            return Err(Status::BAD_STATE);
+        }
+        self.set_cs_state(chip_select, true).await?;
+        self.locked_cs = Some(chip_select);
+        Ok(())
+    }
+
+    async fn unlock_bus_impl(&mut self, chip_select: u32) -> Result<(), Status> {
+        self.check_lockable_cs(chip_select)?;
+        if self.locked_cs != Some(chip_select) {
+            return Err(Status::BAD_STATE);
+        }
+        self.set_cs_state(chip_select, false).await?;
+        self.locked_cs = None;
+        Ok(())
     }
 
     fn get_vmos(&self, chip_select: u32) -> Result<&HashMap<u32, RegisteredVmo>, Status> {
@@ -1370,22 +1435,54 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         let _ = responder.respond_with(result).await;
     }
 
-    // Bus locking is not supported, so chip select is never held asserted across requests and the
-    // controller can always be runtime suspended between transfers.
     async fn lock_bus(
         &mut self,
-        _request: Request<fspi_impl::LockBus>,
+        request: Request<fspi_impl::LockBus>,
         responder: Responder<fspi_impl::LockBus>,
     ) {
-        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+        let chip_select = request.payload().chip_select;
+        let result = async {
+            let mut inner = self.inner.lock().await;
+            if inner.stopped || inner.system_suspended {
+                return Err(Status::BAD_STATE);
+            }
+            inner.check_lockable_cs(chip_select)?;
+            if inner.locked_cs.is_some() {
+                return Err(Status::BAD_STATE);
+            }
+            inner.cancel_autosuspend();
+            if !inner.powered() {
+                RuntimePmState::increment(&self.runtime_pm.power_up_waits);
+                inner.power_up().await?;
+            }
+            let mut device = PoweredDevice { device: self, inner };
+            device.lock_bus_impl(chip_select).await
+        }
+        .await;
+        let _ = responder.respond_with(result).await;
     }
 
     async fn unlock_bus(
         &mut self,
-        _request: Request<fspi_impl::UnlockBus>,
+        request: Request<fspi_impl::UnlockBus>,
         responder: Responder<fspi_impl::UnlockBus>,
     ) {
-        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+        let chip_select = request.payload().chip_select;
+        let result = async {
+            let inner = self.inner.lock().await;
+            if inner.stopped || inner.system_suspended {
+                return Err(Status::BAD_STATE);
+            }
+            inner.check_lockable_cs(chip_select)?;
+            if inner.locked_cs != Some(chip_select) {
+                return Err(Status::BAD_STATE);
+            }
+            debug_assert!(inner.powered());
+            let mut device = PoweredDevice { device: self, inner };
+            device.unlock_bus_impl(chip_select).await
+        }
+        .await;
+        let _ = responder.respond_with(result).await;
     }
 
     async fn register_vmo(
@@ -1422,8 +1519,18 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         &mut self,
         request: Request<fspi_impl::ReleaseRegisteredVmos>,
     ) {
-        let payload = request.payload();
-        self.inner.lock().await.release_registered_vmos_impl(payload.chip_select);
+        let chip_select = request.payload().chip_select;
+        let mut inner = self.inner.lock().await;
+        inner.release_registered_vmos_impl(chip_select);
+        if inner.locked_cs == Some(chip_select) {
+            warn!(
+                "Client disconnected with the bus locked on chip select {chip_select}, \
+                 unlocking it"
+            );
+            inner.locked_cs = None;
+            let _: Result<(), Status> = inner.set_cs_state(chip_select, false).await;
+            self.schedule_autosuspend(&mut inner);
+        }
     }
 
     async fn transmit_vmo(
