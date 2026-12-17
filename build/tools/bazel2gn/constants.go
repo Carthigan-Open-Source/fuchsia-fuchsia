@@ -288,6 +288,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	"host_test_data_product_bundle": noGNEquivalent,
 	"emulator_go_test":              noGNEquivalent,
 
+	// Mobly E2E tests are leaf targets that run only in Bazel, through
+	// `bazel_test_suite()`.
+	"python_mobly_test": noGNEquivalent,
+
 	// `ffx_tool` and `idk_ffx_tool` targets are Bazel-only and reach GN via
 	// handwritten `bazel_ffx_tool()` / `bazel_host_tool()` wrappers when needed.
 	"ffx_tool":     noGNEquivalent,

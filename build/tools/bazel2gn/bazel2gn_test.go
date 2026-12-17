@@ -904,6 +904,14 @@ host_test(
 host_test_data_files(
 	name = "foo_test_data",
 	srcs = ["testdata/foo.json"],
+)
+
+python_mobly_test(
+	name = "foo_mobly_test",
+	environments = ["//build/testing/environments:aemu_env"],
+	libraries = [":foo_lib"],
+	main = "foo_mobly_test.py",
+	params_source = "params.yaml",
 )`,
 			wantGN: "",
 		},
