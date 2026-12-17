@@ -11,38 +11,23 @@ fx_cc_library(
     srcs = [
         "allocator/allocator_common.cc",
         "allocator/allocator_reservation.cc",
-        "allocator/inode_manager.h",
         "allocator/metadata.cc",
         "allocator/storage_common.cc",
-        "block_utils.h",
         "buffer_view.cc",
-        "buffer_view.h",
-        "cached_block_transaction.h",
         "directory.cc",
-        "directory.h",
         "file.cc",
         "file.h",
         "fsck.cc",
         "lazy_buffer.cc",
-        "lazy_buffer.h",
         "lazy_reader.cc",
-        "lazy_reader.h",
         "minfs.cc",
-        "minfs_private.h",
         "resizeable_array_buffer.cc",
-        "resizeable_array_buffer.h",
-        "resizeable_buffer.h",
         "runner.cc",
-        "runner.h",
         "transaction_limits.cc",
         "unowned_vmo_buffer.h",
         "vnode.cc",
-        "vnode.h",
-        "vnode_allocation.h",
         "vnode_mapper.cc",
-        "vnode_mapper.h",
         "writeback.cc",
-        "writeback.h",
     ] + select({
         "@platforms//os:fuchsia": [
             "allocator/allocator.cc",
@@ -53,7 +38,6 @@ fx_cc_library(
             "component_runner.h",
             "file_target.cc",
             "minfs_inspect_tree.cc",
-            "minfs_inspect_tree.h",
             "minfs_target.cc",
             "mount.cc",
             "service/lifecycle.cc",
@@ -77,38 +61,49 @@ fx_cc_library(
     hdrs = [
         "allocator/allocator.h",
         "allocator/allocator_reservation.h",
+        "allocator/inode_manager.h",
         "allocator/metadata.h",
         "allocator/storage.h",
         "bcache.h",
+        "block_utils.h",
+        "buffer_view.h",
+        "cached_block_transaction.h",
+        "directory.h",
         "format.h",
         "fsck.h",
+        "lazy_buffer.h",
+        "lazy_reader.h",
         "minfs.h",
+        "minfs_private.h",
         "mount.h",
         "pending_work.h",
+        "resizeable_array_buffer.h",
+        "resizeable_buffer.h",
+        "runner.h",
         "storage_bitmap.h",
         "superblock.h",
         "transaction_limits.h",
+        "vnode.h",
+        "vnode_allocation.h",
+        "vnode_mapper.h",
+        "writeback.h",
     ] + select({
-        "@platforms//os:fuchsia": [],
+        "@platforms//os:fuchsia": [
+            "minfs_inspect_tree.h",
+        ],
         "//conditions:default": ["host.h"],
     }),
     friend = [
         "test:*",
-        "//src/storage/conformance/conformance_harness/minfs:bin",
     ],
     implementation_deps = [
         "//sdk/lib/syslog/cpp",
-        "//src/storage/lib/range",
         "//src/storage/lib/trace:cpp",
-        "//src/storage/lib/vfs/cpp/journal",
         "//zircon/third_party/ulib/cksum",
         "//zircon/third_party/ulib/safemath",
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-            "//sdk/lib/async",
-            "//sdk/lib/async:async-cpp",
             "//sdk/lib/async-default",
             "//sdk/lib/async-loop",
             "//sdk/lib/async-loop:async-loop-default",
@@ -122,17 +117,17 @@ fx_cc_library(
             "//zircon/system/ulib/sync",
             "//zircon/system/ulib/trace-provider",
         ],
-        "//conditions:default": [
-            "//src/zircon/lib/zircon:headers",
-        ],
+        "//conditions:default": [],
     }),
     visibility = ["//src/storage:__subpackages__"],
     deps = [
         "//sdk/lib/fit",
         "//src/storage/lib/buffer",
         "//src/storage/lib/operation",
+        "//src/storage/lib/range",
         "//src/storage/lib/vfs/cpp",
         "//src/storage/lib/vfs/cpp/inspect",
+        "//src/storage/lib/vfs/cpp/journal",
         "//src/storage/lib/vfs/cpp/transaction",
         "//zircon/system/ulib/bitmap",
         "//zircon/system/ulib/fbl",
@@ -140,12 +135,19 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
     ] + select({
         "@platforms//os:fuchsia": [
-            # runner.h includes lib/async-loop/cpp/loop.h
-            "//sdk/lib/async-loop:async-loop-cpp",
+            # runner.h includes fidl/fuchsia.fs/cpp/wire.h
+            "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
+            # vnode.h includes fidl/fuchsia.io/cpp/wire.h
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
             # mount.h includes fidl/fuchsia.process.lifecycle/cpp/wire.h
             "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
             # Several headers include vfs headers
             "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+            # minfs_private.h includes lib/async/cpp/task.h and lib/async/dispatcher.h
+            "//sdk/lib/async",
+            "//sdk/lib/async:async-cpp",
+            # runner.h includes lib/async-loop/cpp/loop.h
+            "//sdk/lib/async-loop:async-loop-cpp",
             # Used by the MinfsInspectTree class
             "//sdk/lib/inspect/component/cpp",
             # fsck.h includes block-client/cpp/block-device.h
@@ -154,6 +156,9 @@ fx_cc_library(
             # superblock.h includes lib/fzl/owned-vmo-mapper.h
             "//zircon/system/ulib/fzl",
         ],
-        "//conditions:default": [],
+        "//conditions:default": [
+            # Public headers include <zircon/compiler.h>
+            "//src/zircon/lib/zircon:headers",
+        ],
     }),
 )
