@@ -2,12 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/543568916): Move to BUILD.bazel once
-# `//src/lib/fuchsia-component-test/tests` is migrated to Bazel.
-group("echo_client_sc") {
-  deps = [ ":component" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
