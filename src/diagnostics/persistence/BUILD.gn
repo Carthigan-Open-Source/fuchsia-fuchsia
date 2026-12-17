@@ -59,7 +59,12 @@ fuchsia_structured_config_rust_lib("persistence-build-config") {
 }
 
 rustc_library("lib") {
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/cache.rs",
+    "src/lib.rs",
+    "src/provider.rs",
+    "src/snapshot.rs",
+  ]
   crate_name = "persistence"
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
@@ -96,7 +101,12 @@ rustc_library("lib") {
 }
 if (is_fuchsia) {
   rustc_test("lib_test") {
-    sources = [ "src/lib.rs" ]
+    sources = [
+      "src/cache.rs",
+      "src/lib.rs",
+      "src/provider.rs",
+      "src/snapshot.rs",
+    ]
     edition = "2024"
     deps = [
              ":persistence-build-config",
