@@ -38,6 +38,7 @@ rustc_library(
         "//src/starnix/tests:__subpackages__",
         "//src/storage/benchmarks/verity:__pkg__",
         "//src/storage/crypt/starnix:__pkg__",
+        "//src/storage/erofs:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [
