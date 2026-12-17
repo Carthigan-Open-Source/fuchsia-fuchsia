@@ -317,16 +317,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-ringbuf"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3173ca7670bc6ea9e2fafaff91036e6f9d45b9d5a886a03d41a0f9cbaaa17034"
-dependencies = [
- "futures-util",
- "ringbuf",
-]
-
-[[package]]
 name = "async-stream"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1796,7 +1786,6 @@ dependencies = [
  "async-channel",
  "async-fs",
  "async-lock",
- "async-ringbuf",
  "async-stream",
  "async-trait",
  "base64 0.23.1",

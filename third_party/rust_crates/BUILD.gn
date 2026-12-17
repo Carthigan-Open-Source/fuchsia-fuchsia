@@ -157,14 +157,6 @@ group("async-lock-3.5.0") {
   public_deps = [ ":async-lock-v3_5_0" ]
 }
 
-group("async-ringbuf") {
-  public_deps = [ ":async-ringbuf-v0_4_0" ]
-}
-
-group("async-ringbuf-0.4.0") {
-  public_deps = [ ":async-ringbuf-v0_4_0" ]
-}
-
 group("async-stream") {
   public_deps = [ ":async-stream-v0_3_6" ]
 }
@@ -4124,48 +4116,6 @@ rustc_library("async-notify-v0_3_4") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":async-notify-v0_3_4.license" ]
-}
-
-license("async-ringbuf-v0_4_0.license") {
-  public_package_name = "async_ringbuf"
-  license_files = [
-    "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/LICENSE-MIT",
-  ]
-}
-
-rustc_library("async-ringbuf-v0_4_0") {
-  crate_name = "async_ringbuf"
-  source_root =
-      "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/src/lib.rs"
-  output_name = "async_ringbuf-eb5e4b38e381d770"
-  edition = "2024"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs += [
-    "//third_party/rust_crates/configs/release:optimize_speed",
-    "//third_party/rust_crates/configs/balanced:optimize_moderate",
-  ]
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":futures-util-v0_3_34" ]
-  deps += [ ":ringbuf-v0_6_0" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=eb5e4b38e381d770",
-    "-Cextra-filename=-eb5e4b38e381d770",
-    "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"std\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":async-ringbuf-v0_4_0.license" ]
 }
 
 license("async-stream-v0_3_6.license") {
