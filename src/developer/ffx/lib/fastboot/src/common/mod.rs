@@ -47,11 +47,10 @@ use tokio::task::spawn_blocking;
 pub const MISSING_CREDENTIALS: &str = "The flash manifest is missing the credential files to unlock this device.\n\
      Please unlock the target and try again.";
 
-pub mod caching;
 pub mod crypto;
 pub mod vars;
 
-pub use caching::CachingFastboot;
+pub use ffx_fastboot_interface::caching::CachingFastboot;
 
 pub trait Partition {
     fn name(&self) -> &str;

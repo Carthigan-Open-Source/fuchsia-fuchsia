@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod caching;
 pub mod fastboot_interface;
 pub mod fastboot_proxy;
 pub mod interface_factory;

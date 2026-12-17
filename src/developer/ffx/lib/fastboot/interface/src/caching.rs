@@ -2,15 +2,49 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::vars::is_cacheable_variable;
-use chrono::Duration;
-use ffx_fastboot_interface::fastboot_interface::{
+use crate::fastboot_interface::{
     Fastboot, FastbootError, FastbootInterface, RebootEvent, UploadProgress, Variable,
 };
-use ffx_fastboot_interface::stream::StreamCommand;
+use crate::stream::StreamCommand;
+use chrono::Duration;
 use ffx_futures::BoxFuture;
 use std::collections::HashMap;
 use tokio::sync::mpsc::Sender;
+
+/// Returns whether a fastboot variable is safe to cache in memory.
+///
+/// Only immutable variables describing hardware properties, static partition geometry,
+/// or fixed version metadata are cached. Mutable variables such as `current-slot`,
+/// `unlocked`, slot bootability metadata, or hardware sensors/telemetry are not cached
+/// to ensure fresh state is always read from the target.
+pub fn is_cacheable_variable(name: &str) -> bool {
+    match name {
+        "version"
+        | "version-bootloader"
+        | "version-baseband"
+        | "version-gbl"
+        | "product"
+        | "hw-revision"
+        | "variant"
+        | "serialno"
+        | "max-download-size"
+        | "slot-count"
+        | "is-userspace"
+        | "secure"
+        | "erase-block-size"
+        | "logical-block-size"
+        | "stream-segment-size" => true,
+        var if var.starts_with("partition-type:")
+            || var.starts_with("partition-size:")
+            || var.starts_with("partition-start:")
+            || var.starts_with("has-slot:")
+            || var.starts_with("is-logical:") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
 
 /// `CachingFastboot` is a wrapper around any [`FastbootInterface`] that caches
 /// immutable fastboot variables (such as hardware revision, product, max download size,
@@ -222,7 +256,7 @@ impl<T: FastbootInterface + Send> FastbootInterface for CachingFastboot<T> {}
 #[cfg(test)]
 mod test {
     use super::*;
-    use ffx_fastboot_interface::test::setup;
+    use crate::test::setup;
 
     #[fuchsia::test]
     async fn test_caching_immutable_variable() {

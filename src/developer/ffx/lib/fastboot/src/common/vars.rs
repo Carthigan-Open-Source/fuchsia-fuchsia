@@ -24,37 +24,4 @@ pub const GBL_ENABLE_ASYNC_TASK_COMMAND: &str = "gbl-enable-async-task";
 pub const GBL_DISABLE_ASYNC_TASK_COMMAND: &str = "gbl-disable-async-task";
 pub const GBL_SYNC_TASKS_COMMAND: &str = "gbl-sync-tasks";
 
-/// Returns whether a fastboot variable is safe to cache in memory.
-///
-/// Only immutable variables describing hardware properties, static partition geometry,
-/// or fixed version metadata are cached. Mutable variables such as `current-slot`,
-/// `unlocked`, slot bootability metadata, or hardware sensors/telemetry are not cached
-/// to ensure fresh state is always read from the target.
-pub fn is_cacheable_variable(name: &str) -> bool {
-    match name {
-        "version"
-        | "version-bootloader"
-        | "version-baseband"
-        | "version-gbl"
-        | "product"
-        | "hw-revision"
-        | "variant"
-        | "serialno"
-        | "max-download-size"
-        | "slot-count"
-        | "is-userspace"
-        | "secure"
-        | "erase-block-size"
-        | "logical-block-size"
-        | "stream-segment-size" => true,
-        var if var.starts_with("partition-type:")
-            || var.starts_with("partition-size:")
-            || var.starts_with("partition-start:")
-            || var.starts_with("has-slot:")
-            || var.starts_with("is-logical:") =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
+pub use ffx_fastboot_interface::caching::is_cacheable_variable;
