@@ -12,11 +12,11 @@ use fxfs::errors::FxfsError;
 use fxfs::lsm_tree::Query;
 use fxfs::lsm_tree::types::{ItemRef, LayerIterator};
 use fxfs::object_handle::ObjectProperties;
-use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
+use fxfs::object_store::transaction::{LockKey, Options, ReservationOptions, lock_keys};
 use fxfs::object_store::{
     AttributeId, AttributeKey, DirType, FSCRYPT_KEY_ID, HandleOptions, ObjectAttributes,
-    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStoreTrait, ObjectValue,
-    StoreObjectHandle,
+    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectStoreTrait,
+    ObjectValue, StoreObjectHandle, Timestamp,
 };
 use fxfs_crypto::WrappingKeyId;
 use fxfs_macros::ToWeakNode;
@@ -235,6 +235,37 @@ impl Symlink for FxSymlink {
     async fn read_target(&self) -> Result<Vec<u8>, zx::Status> {
         self.handle.read_symlink().await.map_err(map_to_status)
     }
+
+    async fn update_attributes(
+        &self,
+        attributes: fio::MutableNodeAttributes,
+    ) -> Result<(), zx::Status> {
+        if attributes == fio::MutableNodeAttributes::default() {
+            return Ok(());
+        }
+        if attributes.casefold.is_some() || attributes.encryption_policy.is_some() {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        let reservation = if ObjectStore::can_borrow_for_update_attributes(&attributes) {
+            ReservationOptions::Borrowed
+        } else {
+            ReservationOptions::New
+        };
+        let store = self.handle.store();
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), self.object_id())],
+                Options { reservation, ..Default::default() },
+            )
+            .await
+            .map_err(map_to_status)?;
+        self.handle
+            .update_attributes(&mut transaction, Some(&attributes), Some(Timestamp::now()))
+            .await
+            .map_err(map_to_status)?;
+        transaction.commit().await.map_err(map_to_status)?;
+        Ok(())
+    }
 }
 
 impl GetEntryInfo for FxSymlink {
@@ -434,5 +465,250 @@ impl FxNode for FxSymlink {
         let old = self.open_count.fetch_or(TO_BE_PURGED, Ordering::Relaxed);
         assert!(old & TO_BE_PURGED == 0);
         if old == 0 { PurgeAction::PurgeNow } else { PurgeAction::Defer }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fuchsia::testing::TestFixture;
+    use fidl::endpoints::create_proxy;
+    use fidl_fuchsia_io as fio;
+    use fxfs::object_store::Timestamp;
+    use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
+
+    async fn backdate_change_time(fixture: &TestFixture, object_id: u64) {
+        let store = fixture.volume().volume().store();
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), object_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        store
+            .update_attributes(&mut transaction, object_id, None, Some(Timestamp::from_nanos(1)))
+            .await
+            .expect("update_attributes failed");
+        transaction.commit().await.expect("commit failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_update_attributes_persists() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let (symlink, server_end) = create_proxy::<fio::SymlinkMarker>();
+        root.create_symlink("symlink", b"target", Some(server_end))
+            .await
+            .expect("FIDL call failed")
+            .expect("create_symlink failed");
+
+        let (_, initial_immutable) = symlink
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        let symlink_id = initial_immutable.id.expect("missing id");
+
+        // Unsupported directory-only attributes must be rejected.
+        assert_eq!(
+            symlink
+                .update_attributes(&fio::MutableNodeAttributes {
+                    casefold: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .expect("FIDL call failed"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw()),
+        );
+        assert_eq!(
+            symlink
+                .update_attributes(&fio::MutableNodeAttributes {
+                    encryption_policy: Some(fio::FscryptPolicy {
+                        key_identifier: Some([0; 16]),
+                        flags: Some(fio::FscryptPolicyFlags::empty()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("FIDL call failed"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw()),
+        );
+
+        // Read-only connection cannot update attributes.
+        let (ro_symlink, ro_server_end) = create_proxy::<fio::SymlinkMarker>();
+        root.open(
+            "symlink",
+            fio::Flags::PROTOCOL_SYMLINK | fio::PERM_READABLE,
+            &Default::default(),
+            ro_server_end.into_channel(),
+        )
+        .expect("open failed");
+        assert_eq!(
+            ro_symlink
+                .update_attributes(&fio::MutableNodeAttributes {
+                    uid: Some(1234),
+                    ..Default::default()
+                })
+                .await
+                .expect("FIDL call failed"),
+            Err(zx::Status::BAD_HANDLE.into_raw()),
+        );
+        ro_symlink
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("close failed");
+
+        // Empty-attributes updates take the early return without updating `change_time`.
+        backdate_change_time(&fixture, symlink_id).await;
+        symlink
+            .update_attributes(&fio::MutableNodeAttributes::default())
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("empty update_attributes failed");
+        let query = fio::NodeAttributesQuery::UID
+            | fio::NodeAttributesQuery::GID
+            | fio::NodeAttributesQuery::ACCESS_TIME
+            | fio::NodeAttributesQuery::MODIFICATION_TIME
+            | fio::NodeAttributesQuery::CHANGE_TIME;
+        let (_, empty_immutable) = symlink
+            .get_attributes(query)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(empty_immutable.change_time, Some(1));
+
+        // Update POSIX ownership and timestamps.
+        let mut expected_attrs = fio::MutableNodeAttributes {
+            uid: Some(1234),
+            gid: Some(5678),
+            access_time: Some(111_000_000),
+            modification_time: Some(222_000_000),
+            ..Default::default()
+        };
+        symlink
+            .update_attributes(&expected_attrs)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("update_attributes failed");
+
+        let (mutable, immutable) = symlink
+            .get_attributes(query)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(mutable, expected_attrs);
+        assert!(immutable.change_time.expect("missing change_time") > 1);
+
+        // Timestamp-only updates borrow metadata space and succeed when free space is exhausted,
+        // while POSIX ownership updates require a funded transaction and fail with `NO_SPACE`.
+        backdate_change_time(&fixture, symlink_id).await;
+        let free_space_hold = fixture.fs().allocator().reserve_with(None, |limit| limit);
+        assert_eq!(
+            symlink
+                .update_attributes(&fio::MutableNodeAttributes {
+                    uid: Some(9999),
+                    ..Default::default()
+                })
+                .await
+                .expect("FIDL call failed"),
+            Err(zx::Status::NO_SPACE.into_raw()),
+        );
+        expected_attrs.modification_time = Some(333_000_000);
+        symlink
+            .update_attributes(&fio::MutableNodeAttributes {
+                modification_time: expected_attrs.modification_time,
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("borrowed timestamp update failed");
+        let (mutable, immutable) = symlink
+            .get_attributes(query)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(mutable, expected_attrs);
+        assert!(immutable.change_time.expect("missing change_time") > 1);
+        drop(free_space_hold);
+
+        symlink
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("close failed");
+
+        // Reopen existing symlink with `PERM_UPDATE_ATTRIBUTES` and apply a partial update.
+        let (reopened, reopened_server_end) = create_proxy::<fio::SymlinkMarker>();
+        root.open(
+            "symlink",
+            fio::Flags::PROTOCOL_SYMLINK | fio::PERM_READABLE | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+            &Default::default(),
+            reopened_server_end.into_channel(),
+        )
+        .expect("reopen with PERM_UPDATE_ATTRIBUTES failed");
+        expected_attrs.uid = Some(4321);
+        reopened
+            .update_attributes(&fio::MutableNodeAttributes {
+                uid: expected_attrs.uid,
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("partial update_attributes failed");
+        let (mutable, immutable) = reopened
+            .get_attributes(query)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(mutable, expected_attrs);
+        let updated_ctime = immutable.change_time.expect("missing change_time");
+        reopened
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("close failed");
+
+        // Remount and verify attributes persisted.
+        let fixture = TestFixture::new_with_device(fixture.close().await).await;
+        let (symlink, server_end) = create_proxy::<fio::SymlinkMarker>();
+        fixture
+            .root()
+            .open(
+                "symlink",
+                fio::Flags::PROTOCOL_SYMLINK | fio::PERM_READABLE,
+                &Default::default(),
+                server_end.into_channel(),
+            )
+            .expect("open failed after remount");
+        let (mutable, immutable) = symlink
+            .get_attributes(query)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed after remount");
+        assert_eq!(mutable, expected_attrs);
+        assert_eq!(immutable.change_time, Some(updated_ctime));
+        symlink
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("close failed after remount");
+
+        fixture.close().await;
     }
 }
