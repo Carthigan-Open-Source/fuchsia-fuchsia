@@ -47,6 +47,7 @@ rustc_library("zmap") {
     "//src/storage/lib/mapping:*",
   ]
   deps = [
+    "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:zerocopy",
@@ -57,6 +58,7 @@ rustc_test("zmap_test") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
   deps = [
+    "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:zerocopy",

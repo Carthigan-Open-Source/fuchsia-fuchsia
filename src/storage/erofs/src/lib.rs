@@ -16,6 +16,7 @@ use readers::{Reader, ReaderError, ReaderExt};
 
 pub mod format;
 pub mod mapper;
+use erofs_zmap::ResolvedExtentKind;
 pub use erofs_zmap::{
     COMPACT_ENTRY_LOBITS, CompactEntry, CompactPack, CompactPackEntry, CompactPackLayout,
     ErofsZmapSpec, LClusterEntry, LClusterHead, LClusterType, ResolveError, ZmapError, ZmapLayout,
@@ -908,6 +909,7 @@ impl ErofsFilesystem {
         }
     }
 
+    #[cfg(test)]
     fn read_lcluster_entry(
         &self,
         node: &NodeInner,
@@ -921,61 +923,6 @@ impl ErofsFilesystem {
         Ok(spec.read_lcluster_entry(ZmapReaderAdapter(self.reader.as_ref()), cluster_index)?)
     }
 
-    /// Resolves the HEAD logical cluster for the extent that contains the given logical cluster
-    /// and returns its logical cluster index and head entry.
-    fn resolve_head_lcluster(
-        &self,
-        node: &NodeInner,
-        cluster_index: u64,
-    ) -> Result<(u64, LClusterHead), ErofsError> {
-        let entry = self.read_lcluster_entry(node, cluster_index)?;
-        match entry {
-            LClusterEntry::Head(head) => Ok((cluster_index, head)),
-            LClusterEntry::NonHead { delta0 } => {
-                let head_cluster_index = cluster_index
-                    .checked_sub(delta0 as u64)
-                    .ok_or(ParsingError::InvalidLClusterDelta { cluster_index, delta0 })?;
-                let head_entry = self.read_lcluster_entry(node, head_cluster_index)?;
-                match head_entry {
-                    LClusterEntry::Head(head) => Ok((head_cluster_index, head)),
-                    LClusterEntry::NonHead { .. } => {
-                        Err(ParsingError::ExpectedHeadLCluster(head_cluster_index).into())
-                    }
-                }
-            }
-        }
-    }
-
-    /// Finds the HEAD logical cluster containing the given `logical_offset`, stepping back by one
-    /// cluster if `logical_offset` is before the cluster's offset. Returns the head cluster index,
-    /// the head entry, and its logical start byte offset.
-    fn find_head_cluster(
-        &self,
-        node: &NodeInner,
-        logical_offset: u64,
-    ) -> Result<(u64, LClusterHead, u64), ErofsError> {
-        let lcluster_size = self.block_size();
-        let cluster_index = logical_offset / lcluster_size;
-
-        let (mut head_cluster_index, mut head) = self.resolve_head_lcluster(node, cluster_index)?;
-        let mut logical_start =
-            head.logical_start(head_cluster_index, lcluster_size).ok_or(ParsingError::Overflow)?;
-
-        if logical_offset < logical_start {
-            let prev_cluster_index =
-                head_cluster_index.checked_sub(1).ok_or(ParsingError::InvalidClusterOffset {
-                    offset: logical_offset,
-                    cluster_start: logical_start,
-                })?;
-            (head_cluster_index, head) = self.resolve_head_lcluster(node, prev_cluster_index)?;
-            logical_start = head
-                .logical_start(head_cluster_index, lcluster_size)
-                .ok_or(ParsingError::Overflow)?;
-        }
-
-        Ok((head_cluster_index, head, logical_start))
-    }
-
     /// Maps a logical offset in a compressed file to the logical compression extent that contains
     /// it. This extent contains the metadata for this section of compressed data, and how to
     /// decompress it.
@@ -985,36 +932,27 @@ impl ErofsFilesystem {
         logical_offset: u64,
     ) -> Result<CompressionExtent, ErofsError> {
         let block_size = self.block_size();
-        let lcluster_size = block_size;
-
-        let (head_cluster_index, head, logical_start) =
-            self.find_head_cluster(node, logical_offset)?;
-
-        let mut logical_end = node.size;
-        let max_cluster_index = node.total_lclusters(lcluster_size);
-        for next_cluster_index in (head_cluster_index + 1)..max_cluster_index {
-            let next_entry = self.read_lcluster_entry(node, next_cluster_index)?;
-            if let LClusterEntry::Head(next_head) = next_entry {
-                if let Some(next_start) = next_head.logical_start(next_cluster_index, lcluster_size)
-                {
-                    logical_end = next_start;
-                    break;
-                }
+        let spec = node.zmap_spec(
+            0,
+            block_size,
+            self.feature_incompat.contains(FeatureIncompat::ZERO_PADDING),
+        )?;
+        let resolved =
+            spec.extent_at(ZmapReaderAdapter(self.reader.as_ref()), logical_offset, u64::MAX)?;
+        let kind = match resolved.kind {
+            ResolvedExtentKind::Sparse => ExtentKind::Sparse,
+            ResolvedExtentKind::Plain { parent_offset } => {
+                ExtentKind::Plain { byte_offset: parent_offset }
             }
-        }
-
-        let logical_len =
-            logical_end.checked_sub(logical_start).ok_or(ParsingError::Overflow)? as u32;
-
-        let kind = if head.block_addr == 0 {
-            ExtentKind::Sparse
-        } else if head.is_plain() {
-            ExtentKind::Plain { byte_offset: head.block_addr as u64 * block_size }
-        } else {
-            ExtentKind::Compressed { block_addr: head.block_addr }
+            ResolvedExtentKind::CompressedLz4 { parent_offset, .. } => {
+                ExtentKind::Compressed { block_addr: (parent_offset / block_size) as u32 }
+            }
         };
-
-        Ok(CompressionExtent { logical_start, logical_len, kind })
+        Ok(CompressionExtent {
+            logical_start: resolved.logical_start,
+            logical_len: resolved.logical_len,
+            kind,
+        })
     }
 
     /// Reads a range of bytes from a compressed file node, decompressing as needed. This method is

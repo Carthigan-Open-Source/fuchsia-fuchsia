@@ -23,6 +23,7 @@ rustc_library(
         "//src/storage/lib/mapping:__pkg__",
     ],
     deps = [
+        "//third_party/rust_crates/vendor:smallvec",
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
