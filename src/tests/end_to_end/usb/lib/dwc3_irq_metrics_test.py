@@ -59,6 +59,13 @@ class CollectDwc3IrqMetricsTest(unittest.TestCase):
             collect_dwc3_irq_metrics(dut)
         self.assertIn("missing irq_count", str(ctx.exception))
 
+    def test_collect_dwc3_irq_metrics_passes_timeout(self) -> None:
+        dut = mock.MagicMock()
+        dut.get_inspect_data.return_value = types.SimpleNamespace(data=[])
+
+        self.assertEqual(collect_dwc3_irq_metrics(dut, timeout_sec=12.5), {})
+        self.assertEqual(dut.get_inspect_data.call_args.kwargs["timeout"], 12.5)
+
 
 class AssertNoDwc3UnhandledIrqStormTest(unittest.TestCase):
     """Tests `assert_no_dwc3_unhandled_irq_storm` detection."""
@@ -68,13 +75,15 @@ class AssertNoDwc3UnhandledIrqStormTest(unittest.TestCase):
         *,
         timestamp: float,
         driver_url: str = "fuchsia-boot:///dwc3#meta/dwc3.cm",
+        process_koid: int = 101,
+        dispatcher_ptr: int = 0xABCD,
     ) -> IrqStormSnapshot:
         disp = DispatcherSnapshot(
             driver_host_name="driver-host-usb",
-            process_koid=101,
+            process_koid=process_koid,
             driver_url=driver_url,
             dispatcher_name="dwc3-default",
-            dispatcher_ptr=0xABCD,
+            dispatcher_ptr=dispatcher_ptr,
             num_total_requests=100,
         )
         return IrqStormSnapshot(
@@ -181,6 +190,25 @@ class AssertNoDwc3UnhandledIrqStormTest(unittest.TestCase):
                 phase="iteration 6",
             )
         self.assertIn("+500 unhandled IRQs", str(ctx.exception))
+
+    def test_restarted_dwc3_driver_with_higher_counts_fails(self) -> None:
+        # When DWC3 is replaced by a new instance whose counts already exceed
+        # the old instance's, the dispatcher change still tells us it restarted.
+        before_irq = self._make_irq_snapshot(timestamp=10.0, process_koid=101)
+        after_irq = self._make_irq_snapshot(timestamp=20.0, process_koid=202)
+        before = self._make_dwc3_metrics(irq_count=800, unhandled_irq_count=60)
+        after = self._make_dwc3_metrics(irq_count=5000, unhandled_irq_count=150)
+        with self.assertRaises(signals.TestFailure) as ctx:
+            assert_no_dwc3_unhandled_irq_storm(
+                before,
+                after,
+                before_irq_snapshot=before_irq,
+                after_irq_snapshot=after_irq,
+                phase="iteration 7",
+            )
+        self.assertIn(
+            "+150 unhandled IRQs (+5000 total IRQs)", str(ctx.exception)
+        )
 
 
 if __name__ == "__main__":

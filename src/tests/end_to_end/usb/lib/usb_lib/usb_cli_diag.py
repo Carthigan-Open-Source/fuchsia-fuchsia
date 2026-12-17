@@ -268,6 +268,9 @@ def run_usb_cli_diag(
                 cmd="usb-cli diag",
                 stop_tokens=USB_CLI_END_TOKENS,
                 timeout_sec=timeout_sec,
+                # It prints nothing while it snapshots all of Inspect, which
+                # can take longer than the default inactivity timeout.
+                inactivity_timeout_sec=timeout_sec,
                 log_output=False,
             ),
         )

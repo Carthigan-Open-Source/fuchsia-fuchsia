@@ -378,9 +378,10 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         self.assertEqual(problems, [])
         dut.ffx.run.assert_not_called()
-        self.assertEqual(
-            dut.serial.send_and_recv.call_args.kwargs["timeout_sec"], 12.5
-        )
+        kwargs = dut.serial.send_and_recv.call_args.kwargs
+        self.assertEqual(kwargs["timeout_sec"], 12.5)
+        # usb-cli diag prints nothing while it snapshots Inspect.
+        self.assertEqual(kwargs["inactivity_timeout_sec"], 12.5)
 
     @mock.patch.object(usb_cli_diag, "time", autospec=True)
     def test_persistent_stalled_endpoint_is_reported(
