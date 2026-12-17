@@ -2,24 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_mobly_test.gni")
-import("//build/testing/environments.gni")
+import("//build/bazel/bazel_test_suite.gni")
 
-if (is_host) {
-  python_mobly_test("ffx_log_e2e_test") {
-    main_source = "test_ffx_log.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-    ]
-    environments = [
-      # Only target x64 emulation (AEMU)
-      aemu_env,
-    ]
-  }
-}
-
-group("tests") {
-  testonly = true
-  public_deps = [ ":ffx_log_e2e_test($host_toolchain)" ]
+# Kept in GN for downstream vendor test targets that reference
+# //src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test directly.
+bazel_test_suite("ffx_log_e2e_test") {
+  tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]
 }
