@@ -4,9 +4,21 @@
 
 use errors::{FfxError, IntoExitCode};
 use ffx_config::{ConfigLevel, ConfigSource};
-use fidl_fuchsia_developer_ffx_common::OpenTargetError;
 use safe_string::TermSafe;
 use traceable_error::TraceableError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(i32)]
+pub enum OpenTargetError {
+    /// When querying for a target, an ambiguous query was received (one that
+    /// matched multiple targets).
+    QueryAmbiguous = 1,
+    /// No targets were able to match the query after waiting.
+    TargetNotFound = 2,
+    /// When resolving the target, the discovery of potentially matching
+    /// targets failed.
+    FailedDiscovery = 3,
+}
 
 /// Describes the source of a target specifier.
 ///
@@ -164,12 +176,10 @@ pub const UNSPECIFIED_TARGET_NAME: &str = "[unspecified]";
 /// The default target name if we fail to query the target's name.
 pub const UNKNOWN_TARGET_NAME: &str = "<unknown>";
 
-/// FfxTargetError is an error type that maps FIDL errors onto to an error type
-/// that can derive |thiserror::Error| for better error messages. These errors should
-/// be used for target-based libraries.
-/// To expose these errors at a higher level with ffx subtools that are not interested
-/// in accessing the FIDL error, FfxTargetError should be transformed into FfxError using the
-/// Into trait.
+/// FfxTargetError is a target resolution error type that derives
+/// `thiserror::Error` for human-readable error messages in target-based
+/// libraries. Subtools that do not inspect `OpenTargetError` directly can
+/// convert `FfxTargetError` into `FfxError` via `Into`.
 ///
 /// String fields (including [`TargetSource::Environment`] inside `target_source` and the cloned
 /// `target`/`logs` fields produced by `Into<FfxError>`) retain raw, unescaped values; terminal
@@ -200,9 +210,7 @@ pub fn target_string(matcher: &Option<String>) -> String {
 impl IntoExitCode for FfxTargetError {
     fn exit_code(&self) -> i32 {
         match self {
-            FfxTargetError::OpenTargetError { err, .. } => {
-                i32::try_from(err.into_primitive()).unwrap_or(1)
-            }
+            FfxTargetError::OpenTargetError { err, .. } => *err as i32,
         }
     }
 }

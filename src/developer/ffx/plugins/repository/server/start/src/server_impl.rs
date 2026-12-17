@@ -317,7 +317,7 @@ pub async fn serve_impl_validate_args(
                 );
                 if target.is_none() {
                     return Err(Into::<errors::FfxError>::into(FfxTargetError::OpenTargetError {
-                        err: fidl_fuchsia_developer_ffx::OpenTargetError::TargetNotFound,
+                        err: target_errors::OpenTargetError::TargetNotFound,
                         target: None,
                         targets: vec![],
                         target_source: None,
@@ -333,12 +333,12 @@ pub async fn serve_impl_validate_args(
                 if let Some(FfxTargetError::OpenTargetError { err, .. }) =
                     user_err.source().and_then(|s| s.downcast_ref::<FfxTargetError>())
                 {
-                    if err == &fidl_fuchsia_developer_ffx::OpenTargetError::QueryAmbiguous {
+                    if err == &target_errors::OpenTargetError::QueryAmbiguous {
                         return Err(ServerValidationErrorKind::TargetAmbiguous(
                             user_err.to_string(),
                         )
                         .into());
-                    } else if err == &fidl_fuchsia_developer_ffx::OpenTargetError::TargetNotFound {
+                    } else if err == &target_errors::OpenTargetError::TargetNotFound {
                         return Err(ServerValidationErrorKind::TargetNotFound(
                             user_err.to_string(),
                         )
@@ -1141,7 +1141,7 @@ mod test {
         test_env: &TestEnv,
     ) -> RetryConnector<RemoteControlProxyHolder> {
         let err = FfxTargetError::OpenTargetError {
-            err: fidl_fuchsia_developer_ffx::OpenTargetError::TargetNotFound,
+            err: target_errors::OpenTargetError::TargetNotFound,
             target: None,
             targets: vec![],
             target_source: None,
@@ -1161,7 +1161,7 @@ mod test {
         test_env: &TestEnv,
     ) -> RetryConnector<RemoteControlProxyHolder> {
         let err = FfxTargetError::OpenTargetError {
-            err: fidl_fuchsia_developer_ffx::OpenTargetError::QueryAmbiguous,
+            err: target_errors::OpenTargetError::QueryAmbiguous,
             target: None,
             targets: vec!["foo".to_string(), "bar".to_string()],
             target_source: None,

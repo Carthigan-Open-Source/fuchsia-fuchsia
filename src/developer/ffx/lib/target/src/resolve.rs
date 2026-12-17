@@ -11,7 +11,6 @@ use ffx_command_error::user_error;
 use ffx_config::{EnvironmentContext, TryFromEnvContext, keys};
 use ffx_diagnostics_analytics::ResultExt;
 use ffx_diagnostics_formatting::TargetInfoQueryExt;
-use fidl_fuchsia_developer_ffx_common::{self as ffx};
 use fuchsia_async::TimeoutExt;
 use futures::future::{BoxFuture, LocalBoxFuture};
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
@@ -22,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use target_errors::{FfxTargetError, TargetSource};
+use target_errors::{FfxTargetError, OpenTargetError, TargetSource};
 use tokio::sync::Mutex;
 
 use crate::analytics::PointOfFailure;
@@ -55,9 +54,7 @@ fn target_error_to_analytics<'a>(
 ) -> Option<crate::analytics::PointOfFailure<'a>> {
     match err {
         FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
-            target,
-            ..
+            err: OpenTargetError::TargetNotFound, target, ..
         } => Some(crate::analytics::PointOfFailure::NoMatchingTargets {
             query: target.as_ref().map(|s| {
                 TargetInfoQuery::try_from(s.clone())
@@ -67,9 +64,7 @@ fn target_error_to_analytics<'a>(
             discovery_sources: DiscoverySources::all(),
         }),
         FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
-            target,
-            ..
+            err: OpenTargetError::QueryAmbiguous, target, ..
         } => Some(crate::analytics::PointOfFailure::TooManyMatchingTargets {
             query: target.as_ref().map(|s| {
                 TargetInfoQuery::try_from(s.clone())
@@ -92,7 +87,7 @@ where
 {
     match targets.len() {
         0 => Err(FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
+            err: OpenTargetError::TargetNotFound,
             target: Some(query.into()),
             targets: vec![],
             target_source: source,
@@ -100,7 +95,7 @@ where
         .into(),
         1 => Ok(targets.into_iter().next().unwrap()),
         _ => Err(FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
+            err: OpenTargetError::QueryAmbiguous,
             target: Some(query.into()),
             targets: targets.iter().map(|f| format!("{}", f)).collect(),
             target_source: source,
@@ -225,7 +220,7 @@ pub trait TargetResolver {
                         Err(e) => {
                             log::warn!("Target discovery failed: {e:?}");
                             return Err(FfxTargetError::OpenTargetError {
-                                err: ffx::OpenTargetError::FailedDiscovery,
+                                err: OpenTargetError::FailedDiscovery,
                                 target: Some(target_spec.into()),
                                 targets: vec![],
                                 target_source: source.clone(),
@@ -243,7 +238,7 @@ pub trait TargetResolver {
                 None => handles_fut.await.map_err(|e| {
                     log::warn!("Target discovery failed: {e:?}");
                     FfxTargetError::OpenTargetError {
-                        err: ffx::OpenTargetError::FailedDiscovery,
+                        err: OpenTargetError::FailedDiscovery,
                         target: Some(target_spec.into()),
                         targets: vec![],
                         target_source: source.clone(),
@@ -256,7 +251,7 @@ pub trait TargetResolver {
                     Resolution::from_target_handle(th).map_err(|e| {
                         log::warn!("Conversion to Resolution failed: {e:?}");
                         FfxTargetError::OpenTargetError {
-                            err: ffx::OpenTargetError::FailedDiscovery,
+                            err: OpenTargetError::FailedDiscovery,
                             target: Some(target_spec.into()),
                             targets: vec![],
                             target_source: source.clone(),
@@ -1661,7 +1656,7 @@ pub(crate) mod test {
         let err = res.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
@@ -1686,7 +1681,7 @@ pub(crate) mod test {
         let err = res.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::QueryAmbiguous, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::QueryAmbiguous, .. }
         ));
     }
 
@@ -1997,7 +1992,7 @@ pub(crate) mod test {
             UartConnector::new("./my-relative-port".to_string(), &test_env.context).unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
 
         // 2. Non-existent absolute path
@@ -2005,7 +2000,7 @@ pub(crate) mod test {
             UartConnector::new("/non/existent/port".to_string(), &test_env.context).unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
 
         // 3. Regular file (invalid type)
@@ -2015,11 +2010,11 @@ pub(crate) mod test {
                 .unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
-    fn assert_open_target_error(err: ffx_command_error::Error, expected: ffx::OpenTargetError) {
+    fn assert_open_target_error(err: ffx_command_error::Error, expected: OpenTargetError) {
         let ffx_command_error::Error::User(e) = err else {
             panic!("Expected Error::User, got {err:?}");
         };
@@ -2048,7 +2043,7 @@ pub(crate) mod test {
         let err = Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
             .await
             .unwrap_err();
-        assert_open_target_error(err, ffx::OpenTargetError::TargetNotFound);
+        assert_open_target_error(err, OpenTargetError::TargetNotFound);
     }
 
     #[fuchsia::test]
@@ -2068,7 +2063,7 @@ pub(crate) mod test {
         let err = Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
             .await
             .unwrap_err();
-        assert_open_target_error(err, ffx::OpenTargetError::QueryAmbiguous);
+        assert_open_target_error(err, OpenTargetError::QueryAmbiguous);
     }
 
     #[fuchsia::test]
@@ -2155,7 +2150,7 @@ pub(crate) mod test {
             resolver.resolve_single_target(&query, true, &strict_ctx, None).await.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
@@ -2228,7 +2223,7 @@ pub(crate) mod test {
             resolver.resolve_single_target(&query, true, &strict_ctx, None).await.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::QueryAmbiguous, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::QueryAmbiguous, .. }
         ));
     }
 

@@ -1,8 +1,6 @@
 // Copyright 2022 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-extern crate fidl_fuchsia_developer_ffx_common as fidl_fuchsia_developer_ffx;
-
 use ffx_config::EnvironmentContext;
 use ffx_config::logging::LogDirHandling;
 use ffx_repository_server_start_args::StartCommand;

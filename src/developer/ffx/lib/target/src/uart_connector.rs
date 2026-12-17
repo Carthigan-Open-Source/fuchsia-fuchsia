@@ -15,12 +15,11 @@ use crate::transport_connector::{
 use errors::FfxError;
 use ffx_config::{EnvironmentContext, TryFromEnvContext};
 use ffx_futures::LocalBoxFuture;
-use fidl_fuchsia_developer_ffx_common as ffx;
 use std::fmt::Debug;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use target_errors::FfxTargetError;
+use target_errors::{FfxTargetError, OpenTargetError};
 use tokio::io::BufReader;
 
 const CONNECTION_ATTEMPTS: u32 = 20;
@@ -90,7 +89,7 @@ impl UartConnector {
 
 fn target_not_found(original_endpoint: &str) -> FfxTargetError {
     FfxTargetError::OpenTargetError {
-        err: ffx::OpenTargetError::TargetNotFound,
+        err: OpenTargetError::TargetNotFound,
         target: Some(format!("uart:{}", original_endpoint)),
         targets: vec![],
         target_source: None,
