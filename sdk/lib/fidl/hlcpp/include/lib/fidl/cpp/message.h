@@ -337,7 +337,11 @@ class HLCPPOutgoingMessage {
   }
   void resize_bytes(uint32_t num_bytes) {
     bytes_.set_actual(num_bytes);
-    body_view_.resize_bytes(num_bytes - sizeof(fidl_message_header_t));
+    if (num_bytes >= sizeof(fidl_message_header_t)) {
+      body_view_.resize_bytes(num_bytes - sizeof(fidl_message_header_t));
+    } else {
+      body_view_.resize_bytes(0);
+    }
   }
 
   // The storage for the handles of the message.
