@@ -2,69 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 library fuchsia.developer.ffx;
-using fuchsia.net;
-
-type TargetIp = struct {
-    ip fuchsia.net.IpAddress;
-    scope_id uint32;
-};
-
-type TargetIpPort = struct {
-    ip fuchsia.net.IpAddress;
-    scope_id uint32;
-    port uint16;
-};
-
-type TargetVSockNamespace = strict enum {
-    VSOCK = 0;
-    USB = 1;
-};
-
-type TargetVSockCtx = struct {
-    cid uint32;
-    namespace TargetVSockNamespace;
-};
-
-type TargetIpAddrInfo = strict union {
-    1: ip TargetIp;
-    2: ip_port TargetIpPort;
-};
-
-type TargetAddrInfo = strict union {
-    1: ip TargetIp;
-    2: ip_port TargetIpPort;
-    3: vsock TargetVSockCtx;
-    /// A UART serial connection endpoint, represented by a TTY device path
-    /// (e.g. "/dev/ttyUSB0") or a UNIX domain socket path, up to 1024 bytes.
-    4: uart string:1024;
-};
-
-type TargetState = strict enum {
-    UNKNOWN = 1;
-    DISCONNECTED = 2;
-    PRODUCT = 3;
-    FASTBOOT = 4;
-    ZEDBOOT = 5;
-};
 
 type TargetInfo = table {
     1: nodename string:64;
-    2: addresses vector<TargetAddrInfo>:256;
-    3: age_ms uint64;
-    // 4: reserved;
-    5: target_state TargetState;
-    // 6: reserved;
-    // 7: reserved;
-    8: serial_number string:256;
-    /// ssh_address is the preferred address to use to connect to the
-    /// device over SSH, and will include a port number if a custom SSH
-    /// port number has been set.
-    9: ssh_address TargetIpAddrInfo;
-    // 10: reserved;
-    // 11: reserved;
-    // 12: reserved;
-    /// Whether the target was added manually.
-    13: is_manual bool;
 };
 
 type TargetRebootState = strict enum {
