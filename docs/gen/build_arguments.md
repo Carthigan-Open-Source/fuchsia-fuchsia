@@ -9318,17 +9318,6 @@ configuration mechanism.
 
 From //src/devices/mcu/drivers/vim3-mcu/args.gni:15
 
-### virtio_gpu_display_flavor
-
-Toggles between the C++ and Rust driver implementations.
-
-TODO(https://fxbug.dev/504722357): Remove the toggle after the Rust port is completed.
-Valid values: "cpp", "rust"
-
-**Current value (from the default):** `"rust"`
-
-From //src/graphics/display/drivers/virtio-gpu-display/BUILD.gn:12
-
 ### vm_tracing_level
 
 The level of detail for traces emitted by the VM system. Values greater than
