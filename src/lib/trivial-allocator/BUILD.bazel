@@ -11,6 +11,7 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/config/sanitizers:sanitizer_extra_options.bzl", "sanitizer_extra_options")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -49,6 +50,44 @@ fx_cc_source_library_zx(
         # <lib/trivial-allocator/new.h> has #include <fbl/alloc_checker.h>.
         "//zircon/system/ulib/fbl",
     ],
+)
+
+# This provides no-op `operator delete` and `operator delete[]` functions with
+# the signatures that are usually provided by the standard C++ library to call
+# the libc allocator or the like.  If instead the only allocators available are
+# from the trivial-allocator library, but pointers from the uses of `new` made
+# possible by <lib/trivial-allocator/new.h> can be passed to `delete`, such as
+# via std::unique_ptr or similar "smart pointer" types, then it's necessary to
+# provide no-op deallocation functions.  Unlike those special `new` forms,
+# there is no way to `delete` and indicate a specific allocator object.  So
+# using this library is a catch-all hammer that prevents `delete` from doing
+# any real deallocation regardless of what kind of `new` created the pointer.
+#
+# Note also: even without use of `delete`, C++ classes with virtual functions
+# can produce implicit references in dead code that need to be satisfied.
+#
+# This library has no associated header since <new> already declares all the
+# `operator delete` functions; even without that `delete` is always available.
+# It's only provided to satisfy any link-time references with the no-op calls.
+# TODO(https://fxbug.dev/456186319): The kernel build is not yet supported in
+# Bazel, so kernel deps are emitted via raw_attribute.
+# @bazel2gn:raw_attribute:if (is_kernel) { deps = [ "//zircon/kernel/lib/ktl", "//zircon/kernel/lib/libc" ] }
+fx_cc_library(
+    name = "stub-delete",
+    srcs = ["stub-delete.cc"],
+    visibility = [
+        "//sdk/lib/ld:__pkg__",
+    ],
+    deps = [":suppress-lsan-for-stub-delete"],
+)
+
+# Everything is leaked when `delete` is a no-op.
+sanitizer_extra_options(
+    name = "suppress-lsan-for-stub-delete",
+    args = ["detect_leaks=0"],
+    sanitizer = "lsan",
+    variant_tags = ["lsan"],
+    visibility = ["//visibility:private"],
 )
 
 # This is very similar, but instead of no-ops that leak memory when called,
