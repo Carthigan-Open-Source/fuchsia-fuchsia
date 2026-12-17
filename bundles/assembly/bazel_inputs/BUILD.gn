@@ -155,7 +155,7 @@ group("power_driver") {
 }
 
 group("registers_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/registers/drivers/registers:package" ]
+  deps = []
 }
 
 group("usb_cdc_function_boot") {
