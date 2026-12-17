@@ -10,7 +10,7 @@ import struct
 import tempfile
 import unittest
 
-from trace_processing import trace_importing_fxt, trace_model
+from trace_processing import trace_importing, trace_model
 from trace_writing import fxt
 
 
@@ -20,9 +20,7 @@ def create_model_from_fxt_builder(builder: fxt.Builder) -> trace_model.Model:
         temp_path = os.path.join(tmp_dir, "trace.fxt")
         with open(temp_path, "wb") as f:
             f.write(builder.to_bytes())
-        return trace_importing_fxt.create_model_from_fxt_path_directly(
-            temp_path
-        )
+        return trace_importing.create_model_from_trace_file_path(temp_path)
 
 
 class FxtTest(unittest.TestCase):

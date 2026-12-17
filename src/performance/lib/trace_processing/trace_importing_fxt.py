@@ -2,28 +2,105 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Isolated Perfetto FXT direct ingestion and parsing backend.
-
-This module handles the direct ingestion of Fuchsia Trace (FXT) files into the
-in-memory trace model using PerfettoTraceProcessor.
-"""
+"""Logic to deserialize a trace Model from a binary FXT trace via Perfetto."""
 
 import dataclasses
 import functools
 import gc
+import os
+import stat
+import subprocess
 import sys
 import types
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Set
+from importlib.resources import as_file, files
 from typing import Any, NamedTuple, Self, TypeVar
 
 from tp_shell import PerfettoTraceProcessor
+from trace_processing import data  # type: ignore[attr-defined]
 from trace_processing import trace_model, trace_time
-from trace_processing.trace_importing import construct_model
 
 _T = TypeVar("_T", bound=tuple[Any, ...])
 _SCALAR_ARG_TYPES = frozenset((int, float, str, bool, type(None)))
 _MAX_SINGLE_ARG_CACHE_SIZE = 4096
+
+
+# TODO(https://fxbug.dev/587470364): Remove once remaining callers (such as
+# `ffx trace symbolize`) can read zstd-compressed traces directly.
+def decompress_trace_file(
+    trace_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+) -> None:
+    """Decompresses a zstd-compressed trace file, e.g. a `.fxt.zst`.
+
+    Args:
+      trace_path: Path of the compressed trace file.
+      output_path: Path to write the decompressed trace to.
+
+    Raises:
+      subprocess.CalledProcessError: The zstd process returned an error.
+    """
+    with as_file(files(data).joinpath("zstd")) as zstd:
+        zstd.chmod(zstd.stat().st_mode | stat.S_IEXEC)
+        subprocess.check_call(
+            (zstd, "-d", "-q", "-f", trace_path, "-o", output_path)
+        )
+
+
+def _construct_model(
+    pid_to_name: dict[int, str],
+    tid_to_name: dict[int, str],
+    tid_to_pid: dict[int, int],
+    result_events: list[trace_model.Event],
+    scheduling_records: dict[int, list[trace_model.SchedulingRecord]],
+) -> trace_model.Model:
+    # Construct the map of Processes, including ones without trace events.
+
+    # Maps from PIDs to Process objects.
+    processes: dict[int, trace_model.Process] = {}
+    # Maps from Process objects to dicts that map from TIDs to Thread objects.
+    process_threads_map: dict[
+        trace_model.Process, dict[int, trace_model.Thread]
+    ] = {}
+
+    def get_process(pid: int) -> trace_model.Process:
+        if pid in processes:
+            return processes[pid]
+        process = trace_model.Process(pid=pid)
+        processes[pid] = process
+        return process
+
+    def get_thread(
+        process: trace_model.Process, tid: int
+    ) -> trace_model.Thread:
+        threads_map = process_threads_map.setdefault(process, {})
+        if tid in threads_map:
+            return threads_map[tid]
+        thread = trace_model.Thread(
+            tid=tid, name=tid_to_name.get(tid, f"tid: {tid}")
+        )
+        threads_map[tid] = thread
+        process.threads.append(thread)
+        return thread
+
+    for event in result_events:
+        thread = get_thread(get_process(event.pid), event.tid)
+        thread.events.append(event)
+
+    for tid, pid in tid_to_pid.items():
+        # If we don't already have the thread from the result_events loop, add it now.
+        get_thread(get_process(pid), tid)
+
+    # Construct the final Model.
+    processes_sorted_by_pid = []
+    for _, process in sorted(processes.items()):
+        process.threads.sort(key=lambda thread: thread.tid)
+        if process.pid in pid_to_name:
+            process.name = pid_to_name[process.pid]
+        processes_sorted_by_pid.append(process)
+
+    return trace_model.Model(processes_sorted_by_pid, scheduling_records)
 
 
 class _CpuRow(NamedTuple):
@@ -128,7 +205,7 @@ class _ThreadRow(NamedTuple):
     name: str
 
 
-def create_model_from_tp_session(
+def create_model_using_tp_shell(
     session: PerfettoTraceProcessor,
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
@@ -143,7 +220,6 @@ def create_model_from_tp_session(
     Returns:
         A Model object.
     """
-
     # Import allocates millions of long-lived objects and creates no garbage
     # cycles worth collecting, so the cyclic GC would repeatedly traverse an
     # ever-growing heap for no benefit. Pause it for the duration of import.
@@ -156,7 +232,7 @@ def create_model_from_tp_session(
         events = importer.get_events()
         scheduling = importer.get_scheduling_records()
 
-        return construct_model(
+        return _construct_model(
             processes.pid_to_name,
             threads.tid_to_name,
             threads.tid_to_pid,
@@ -168,30 +244,32 @@ def create_model_from_tp_session(
             gc.enable()
 
 
-def create_model_from_fxt_path_directly(
-    trace_path: str,
+def create_model_from_trace_file_path(
+    trace_path: str | os.PathLike[str],
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
-    trace_processor_shell_path: str | None = None,
 ) -> trace_model.Model:
-    """Create a trace model directly from a Perfetto trace file path.
+    """Creates a trace Model from the specified trace file.
 
-    A temporary PerfettoTraceProcessor session is created for the duration of model creation
-    and closed when model creation completes.
+    A temporary PerfettoTraceProcessor session is created for the duration of
+    model creation and closed when model creation completes.
 
     Args:
-        trace_path: Path to trace file or URL string.
-        patterns: Optional regex patterns to filter events.
-        categories: Optional categories to filter events.
-        trace_processor_shell_path: Optional path to Perfetto trace_processor_shell executable.
+      trace_path: The path to the trace file to import.
+      patterns: Regexps to match against event names. Only events that match one or more of these
+                patterns will be included in the imported model.
+                Pass None to include all events.
+                Pass the empty set to discard all events.
+      categories: The names of categories to include. An event will be included if it either
+                  matches one of the elements of `patterns`, OR it is in one of the categories
+                  listed here.
+                  Pass None or the empty set to defer entirely to `patterns`.
 
     Returns:
-        A trace model containing the trace data.
+        A Model object.
     """
-    with PerfettoTraceProcessor(
-        trace_path=trace_path, tp_shell_path=trace_processor_shell_path
-    ) as session:
-        return create_model_from_tp_session(session, patterns, categories)
+    with PerfettoTraceProcessor(trace_path=str(trace_path)) as session:
+        return create_model_using_tp_shell(session, patterns, categories)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -205,7 +283,7 @@ class _EventFilter:
     slice, counter, flow, and argument queries.
 
     TODO(b/587038888): Promote this to a public `EventFilter` type accepted by
-    `MetricsProcessor` and the trace importers in place of the split
+    `MetricsProcessor` and `trace_importing` in place of the split
     `patterns` / `categories` arguments, so callers express "all events",
     "no events", name patterns, and categories directly instead of via `None`,
     `set()`, and `r".*"` sentinels.

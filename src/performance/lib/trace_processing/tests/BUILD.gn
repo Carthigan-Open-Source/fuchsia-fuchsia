@@ -165,7 +165,6 @@ python_host_test("trace_importing_test") {
   libraries = [ "//src/performance/lib/trace_processing" ]
   deps = [
     ":trace_importing_test_data",
-    ":zstd_test_data",
     "//src/performance/lib/trace_processing:process_monitor",
     "//src/performance/trace2json:test_data",
   ]
@@ -178,7 +177,10 @@ python_host_test("trace_importing_fxt_test") {
     "//src/performance/lib/trace_processing",
     "//src/performance/lib/trace_writing",
   ]
-  deps = [ ":trace_importing_test_data" ]
+  deps = [
+    ":trace_importing_test_data",
+    ":zstd_test_data",
+  ]
 }
 
 python_host_test("trace_metrics_test") {

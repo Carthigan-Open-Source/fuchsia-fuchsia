@@ -541,12 +541,12 @@ def assertEventsEqual(
         )
         assertEventsEqual(test, a.parent, b.parent, visited)
         test.assertEqual(len(a.child_durations), len(b.child_durations))
-        for ca, cb in zip(a.child_durations, b.child_durations):
+        for ca, cb in zip(a.child_durations, b.child_durations, strict=True):
             test.assertIs(ca.parent, a)
             test.assertIs(cb.parent, b)
             assertEventsEqual(test, ca, cb, visited)
         test.assertEqual(len(a.child_flows), len(b.child_flows))
-        for fa, fb in zip(a.child_flows, b.child_flows):
+        for fa, fb in zip(a.child_flows, b.child_flows, strict=True):
             test.assertIs(fa.enclosing_duration, a)
             test.assertIs(fb.enclosing_duration, b)
             assertEventsEqual(test, fa, fb, visited)
@@ -579,7 +579,7 @@ def assertEventListsEqual(
 ) -> None:
     test.assertEqual(len(a_events), len(b_events))
     visited: set[tuple[trace_model.Event, trace_model.Event]] = set()
-    for a_event, b_event in zip(a_events, b_events):
+    for a_event, b_event in zip(a_events, b_events, strict=True):
         assertEventsEqual(test, a_event, b_event, visited)
     # Check that `visited` pairs events one-to-one: every Event object
     # reachable from `a_events` pairs with at most one Event object from
@@ -624,7 +624,7 @@ def assertThreadsEqual(
         f"Error, thread (tid={a.tid}, name={a.name}) events lengths did "
         f"not match: {len(a.events)} vs {len(b.events)}",
     )
-    for a_event, b_event in zip(a.events, b.events):
+    for a_event, b_event in zip(a.events, b.events, strict=True):
         assertEventsEqual(test, a_event, b_event)
 
 
@@ -697,7 +697,9 @@ def assertSchedulingRecordsEqual(
             f"Error, scheduling record counts on CPU {cpu} did not match: "
             f"{len(a_records[cpu])} vs {len(b_records[cpu])}",
         )
-        for a_record, b_record in zip(a_records[cpu], b_records[cpu]):
+        for a_record, b_record in zip(
+            a_records[cpu], b_records[cpu], strict=True
+        ):
             assertSchedulingRecordEqual(test, a_record, b_record)
 
 
@@ -718,7 +720,7 @@ def assertModelsEqual(
         f"Error, model processes lengths did not match: {len(a_processes)} "
         f"vs {len(b_processes)}",
     )
-    for a_process, b_process in zip(a_processes, b_processes):
+    for a_process, b_process in zip(a_processes, b_processes, strict=True):
         assertProcessesEqual(test, a_process, b_process)
 
     assertSchedulingRecordsEqual(
