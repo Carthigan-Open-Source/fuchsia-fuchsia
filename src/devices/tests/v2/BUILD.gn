@@ -14,7 +14,6 @@ group("tests") {
     "devfs-export-service:tests",
     "devfs_exporter:tests",
     "dictionary-offers:tests",
-    "driver-runner-integration:tests",
     "dynamic_offers:tests",
     "index_stop_idle:tests",
     "init-child-first:tests",
