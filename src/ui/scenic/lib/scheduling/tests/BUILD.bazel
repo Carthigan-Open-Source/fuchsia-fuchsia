@@ -11,6 +11,7 @@ fx_cc_test_binary(
     srcs = [
         "default_frame_scheduler_unittest.cc",
         "frame_predictor_unittest.cc",
+        "frame_scheduling_policy_unittest.cc",
         "frame_stats_unittest.cc",
         "median_duration_predictor_unittest.cc",
         "pessimistic_duration_predictor_unittest.cc",
