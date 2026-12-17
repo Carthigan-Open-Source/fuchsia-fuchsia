@@ -16,6 +16,8 @@ _BOOTFS_TESTS = [
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
     "//src/zircon/tests/entropy:entropy-bootfs-test",
     "//src/zircon/tests/exception:exception-bootfs-test",
     "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
