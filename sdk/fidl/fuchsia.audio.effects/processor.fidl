@@ -68,8 +68,8 @@ type ProcessOptions = table {
     /// If not specified, the applied gain is 0 dB for each input.
     1: total_applied_gain_db_per_input vector<float32>:MAX_INPUT_STREAMS;
 
-    /// All fuchsia.media.AudioRenderUsages that contribute to each input
-    /// stream. This is a bitmask of (1 << r), for each AudioRenderUsage that
+    /// All fuchsia.media.AudioRenderUsage2 values that contribute to each input
+    /// stream. This is a bitmask of (1 << r), for each AudioRenderUsage2 that
     /// contributes. For example, if an input stream contains BACKGROUND (== 0)
     /// and INTERRUPTION (== 2), the bitmask is ((1<<0)|(1<<2)) = 0x5.
     ///
