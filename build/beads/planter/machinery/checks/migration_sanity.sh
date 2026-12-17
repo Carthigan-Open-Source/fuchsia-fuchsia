@@ -10308,8 +10308,8 @@ check_bazel2gn_sync(candidate_dirs)
 # top-level statements, anywhere in BUILD.bazel):
 #   - a `# @bazel2gn:raw_attribute:`, `raw_overwrite:`, `value_overwrite:` or `path_overwrite:`
 #     annotation whose text contains the construct;
-#   - `disable_instrumentation = True` (`exclude_toolchain_tags = [ "instrumented" ]`) or
-#     `disable_build_flags` (`configs -=`);
+#   - `disable_instrumentation = True` (`exclude_toolchain_tags = [ "instrumented" ]`),
+#     `disable_build_flags` (`configs -=`), or `disable_syslog_backend` (`disable_syslog_backend =`);
 #   - the dedicated tags/attributes of newer bazel2gn versions: `exclude_toolchain_tags=<tag>`,
 #     `assert_no_deps_<toolchain>=<label>` (e.g. `assert_no_deps_current_toolchain=`), a large
 #     RBE worker request (`exec_properties` naming the large worker, or a large-worker tag) for
@@ -10435,6 +10435,7 @@ def bazel2gn_sources(bazel_text, pkg_dir):
                 if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                     excl_tags.append(sub.value)
         disable_instr = kws.get("disable_instrumentation")
+        disable_syslog = kws.get("disable_syslog_backend")
         exec_props_seg = (
             ast.get_source_segment(bazel_text, kws["exec_properties"]) or ""
             if "exec_properties" in kws
@@ -10458,6 +10459,8 @@ def bazel2gn_sources(bazel_text, pkg_dir):
             "disable_instrumentation": isinstance(disable_instr, ast.Constant)
             and disable_instr.value is True,
             "disable_build_flags": "disable_build_flags" in kws,
+            "disable_syslog_backend": disable_syslog is not None
+            and not (isinstance(disable_syslog, ast.Constant) and disable_syslog.value is None),
             "large_worker": bool(LARGE_WORKER_RE.search(exec_props_seg))
             or any(LARGE_WORKER_RE.search(t) for t in tags),
             "exec_labels": exec_labels,
@@ -10484,7 +10487,9 @@ def gn_construct_sanctioned(key, src, ann, pkg_dir):
     if kind == "configs -=":
         return any("configs-=" in a for a in ann) or (bool(src) and src["disable_build_flags"])
     if kind == "disable_syslog_backend":
-        return any("disable_syslog_backend" in a for a in ann)
+        return any("disable_syslog_backend" in a for a in ann) or (
+            bool(src) and src.get("disable_syslog_backend", False)
+        )
     if kind == "forward_variables_from":
         if any("forward_variables_from(" + key[1] in a for a in ann):
             return True
@@ -10575,6 +10580,12 @@ def gn_construct_recipe(key):
         return (
             "`disable_build_flags = [...]` on `fx_cc_*` targets, otherwise "
             "`# @bazel2gn:raw_attribute:configs -= [ ... ]`"
+        )
+    if kind == "disable_syslog_backend":
+        return (
+            "`disable_syslog_backend = True` on supported targets (such as `fx_cc_binary` or "
+            "`fx_cc_test_binary`), otherwise "
+            "`# @bazel2gn:raw_attribute:disable_syslog_backend = true`"
         )
     if kind in ("concurrent_jobs", "forward_variables_from") and (
         kind == "concurrent_jobs" or "concurrent_jobs" in key[1]
