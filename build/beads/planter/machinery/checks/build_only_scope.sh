@@ -26,9 +26,9 @@ set -euo pipefail
 #     unmigrated ancestor/sibling `meta/` directory referenced by the pre-migration `BUILD.gn`)
 #     into a migrated Bazel package whose `BUILD.bazel` references it directly (including
 #     removal of the pre-migration `.cml` path once no external GN targets use it)
-#   - an existing `<pkg>/README.md` in a migrated package directory when every modified
-#     (`+`/`-`) line only updates a target label reference (`//<pkg>...`) to match the
-#     migrated BUILD.gn / BUILD.bazel targets; other README.md or OWNERS edits are not allowed.
+#   - an existing `<pkg>/README.md` in an in-scope or ancestor/descendant package directory
+#     when every modified (`+`/`-`) line only updates target label references tied to the
+#     changed/migrated build packages; other README.md or OWNERS edits are not allowed.
 #   - an existing `docs/**/*.md` file when every changed line is an `{% includecode %}`
 #     directive whose `gerrit_path` only moves from a `BUILD.gn` region no longer present to
 #     the same directory's `BUILD.bazel` carrying that `region_tag`
@@ -69,6 +69,7 @@ workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
 sys.path.insert(0, os.path.abspath(sys.argv[3]))
 import planter_check_lib as pcl
+import readme_scope
 target_dirs = [
     d.strip().strip("/") for d in re.split(r"[\s,]+", raw_dirs) if d.strip().strip("/")
 ]
@@ -972,6 +973,9 @@ def is_package_readme_label_update(path: str) -> bool:
     return True
 
 
+# Include-path normalization checks for C/C++ files.
+
+
 def check_stale_package_readme_test_names() -> list[dict]:
     out_findings: list[dict] = []
     pkg_cands = set(check_dirs) | {
@@ -1496,6 +1500,9 @@ for path in sorted(changed):
         is_build_file(path)
         or is_new_test_manifest(path)
         or is_package_readme_label_update(path)
+        or readme_scope.is_package_readme_label_update(
+            workdir, change_base, path, changed, check_dirs
+        )
         or pcl.is_includecode_repoint_edit(workdir, change_base, path)
     ):
         continue
