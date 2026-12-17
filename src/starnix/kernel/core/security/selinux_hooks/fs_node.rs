@@ -124,8 +124,13 @@ pub(in crate::security) fn fs_node_init_with_dentry(
         // fs_use_xattr-labelling defers to the security attribute on the file node, with fall-back
         // behaviours for missing and invalid labels.
         FileSystemLabelingScheme::FsUse { fs_use_type, default_sid, .. } => {
-            match (fs_use_type, read_xattr) {
-                (FsUseType::Xattr, true) => {
+            let root_override = label.mount_sids.root_context.filter(|_| parent.is_none());
+            match (fs_use_type, root_override, read_xattr) {
+                // `rootcontext=` overrides the root node's in-memory label without reading or
+                // writing on-disk xattrs, so it overrides existing labels and works on read-only
+                // mounts and across `fs_use_*` schemes.
+                (_, Some(root_sid), _) => root_sid,
+                (FsUseType::Xattr, None, true) => {
                     // Determine the SID from the "security.selinux" attribute.
                     // TODO: Ensure that this `get_xattr` bypasses access-checks, so that label
                     // assignment cannot fail.
@@ -144,30 +149,6 @@ pub(in crate::security) fn fs_node_init_with_dentry(
                         ),
                         Ok(ValueOrSize::Size(_)) => None,
                         Err(err) => match err.code {
-                            ENODATA if parent.is_none() => {
-                                // The root node of xattr-labeled filesystems should be labeled at
-                                // creation in principle. Distinguishing creation of the root of the
-                                // filesystem from re-instantiation of the `FsNode` representing an
-                                // existing root is tricky, so this logic attempts to set a label
-                                // if the root node lacks one, and the filesystem has "rootcontext="
-                                // set in its mount parameters.
-                                let maybe_root_sid = label.mount_sids.root_context;
-                                if let Some(root_sid) = maybe_root_sid {
-                                    let root_context =
-                                        security_server.sid_to_security_context(root_sid).unwrap();
-                                    fs_node.ops().set_xattr(
-                                        &fs_node,
-                                        current_task,
-                                        XATTR_NAME_SELINUX.to_bytes().into(),
-                                        root_context.as_slice().into(),
-                                        XattrOp::Create,
-                                    )?;
-                                }
-
-                                // Apply the appropriate in-memory label to the `FsNode`.
-                                let node_sid = maybe_root_sid.unwrap_or(default_sid);
-                                Some(node_sid)
-                            }
                             ENODATA | EOPNOTSUPP => None,
                             _ => {
                                 return Err(err);
@@ -184,7 +165,7 @@ pub(in crate::security) fn fs_node_init_with_dentry(
                         default_sid
                     })
                 }
-                (FsUseType::Xattr, false) => {
+                (FsUseType::Xattr, None, false) => {
                     log_warn!(
                         "Node {:?} in filesystem {} ({:?}-labeled) created in a context where the \
                         FileOpsCore lock cannot be taken.",
