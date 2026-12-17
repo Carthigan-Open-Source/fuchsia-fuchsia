@@ -1213,9 +1213,6 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use async_utils::PollExt;
-    use diagnostics_assertions::assert_data_tree;
-    use fuchsia_async as fasync;
     use futures::channel::oneshot;
     use futures::{Future, SinkExt};
     use test_case::test_case;
@@ -1352,26 +1349,22 @@ mod tests {
     /// the provided `outgoing_frames` receiver.
     #[track_caller]
     fn handle_and_expect_frame(
-        exec: &mut fasync::TestExecutor,
         session: &mut SessionInner<FakeChannel, ()>,
         outgoing_frames: &mut mpsc::Receiver<Frame>,
         frame: Frame,
         expected: FrameData,
     ) {
         let mut handle_fut = Box::pin(session.handle_frame(frame));
-        exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for outgoing frame");
-        expect_frame(exec, outgoing_frames, expected, None);
-        assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+        run_until_stalled(&mut handle_fut).expect_pending("waiting for outgoing frame");
+        expect_frame(outgoing_frames, expected, None);
+        assert!(run_until_stalled(&mut handle_fut).is_ready());
     }
 
     /// Expects and returns the `channel` from the provided `receiver`.
     #[track_caller]
-    fn expect_channel(
-        exec: &mut fasync::TestExecutor,
-        receiver: &mut mpsc::Receiver<Result<FakeChannel, Error>>,
-    ) -> FakeChannel {
+    fn expect_channel(receiver: &mut mpsc::Receiver<Result<FakeChannel, Error>>) -> FakeChannel {
         let mut channel_fut = Box::pin(receiver.next());
-        match exec.run_until_stalled(&mut channel_fut) {
+        match run_until_stalled(&mut channel_fut) {
             Poll::Ready(Some(Ok(channel))) => channel,
             x => panic!("Expected a channel but got {:?}", x),
         }
@@ -1379,18 +1372,15 @@ mod tests {
 
     /// Expects an Error over the provided `receiver`.
     #[track_caller]
-    fn expect_channel_error(
-        exec: &mut fasync::TestExecutor,
-        receiver: &mut mpsc::Receiver<Result<FakeChannel, Error>>,
-    ) -> Error {
+    fn expect_channel_error(receiver: &mut mpsc::Receiver<Result<FakeChannel, Error>>) -> Error {
         let mut channel_fut = Box::pin(receiver.next());
-        match exec.run_until_stalled(&mut channel_fut) {
+        match run_until_stalled(&mut channel_fut) {
             Poll::Ready(Some(Err(e))) => e,
             x => panic!("Expected ready error but got {:?}", x),
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_outstanding_frame_manager() {
         let mut outstanding_frames = OutstandingFrames::new();
 
@@ -1462,168 +1452,167 @@ mod tests {
         assert_matches!(outstanding_frames.register_frame(&mux_command2), Ok(true));
     }
 
-    #[fuchsia::test]
-    fn test_session_inner_inspect() {
-        let mut exec = fasync::TestExecutor::new();
-        let inspect = inspect::Inspector::default();
+    #[cfg(target_os = "fuchsia")]
+    mod inspect_tests {
+        use super::*;
 
-        // Setup SessionInner with inspect.
-        let (data_sender, data_receiver) = mpsc::channel(0);
-        let (channel_opened_fn, _inbound_channels) = create_inbound_relay();
-        let (outgoing_frame_sender, _outgoing_frames) = mpsc::channel(0);
-        let mut inner = SessionInner::create(
-            MAX_PACKET_SIZE_FOR_TEST,
-            outgoing_frame_sender,
-            channel_opened_fn,
-            (),
-        );
-        inner.attach_inspect(SessionInspect::new(inspect.root(), "session_test"));
-        let session = Arc::new(Mutex::new(inner));
-        // Default inspect tree.
-        assert_data_tree!(@executor exec, inspect, root: {
-            session_test: contains {
-                connected: "Connected",
-            },
-        });
+        use diagnostics_assertions::assert_data_tree;
+        use fuchsia_async as fasync;
 
-        // Run the Session task.
-        let mut session_task = Box::pin(SessionInner::run(session.clone(), data_receiver));
-        exec.run_until_stalled(&mut session_task)
-            .expect_pending("shouldn't be done while data_sender is live");
+        use crate::rfcomm::test_util::inspect;
 
-        // Simulate peer disconnection.
-        drop(data_sender);
-        exec.run_until_stalled(&mut session_task).expect("session task should finish");
-        // Inspect when Session is not active.
-        assert_data_tree!(@executor exec, inspect, root: {
-            session_test: contains {
-                connected: "Disconnected",
+        #[fuchsia::test]
+        fn test_session_inner_inspect() {
+            let mut exec = fasync::TestExecutor::new();
+            let inspect = inspect::Inspector::default();
+
+            // Setup SessionInner with inspect.
+            let (data_sender, data_receiver) = mpsc::channel(0);
+            let (channel_opened_fn, _inbound_channels) = create_inbound_relay();
+            let (outgoing_frame_sender, _outgoing_frames) = mpsc::channel(0);
+            let mut inner = SessionInner::create(
+                MAX_PACKET_SIZE_FOR_TEST,
+                outgoing_frame_sender,
+                channel_opened_fn,
+                (),
+            );
+            inner.attach_inspect(SessionInspect::new(inspect.root(), "session_test"));
+            let session = Arc::new(Mutex::new(inner));
+            // Default inspect tree.
+            assert_data_tree!(@executor exec, inspect, root: {
+                session_test: contains {
+                    connected: "Connected",
+                },
+            });
+
+            // Run the Session task.
+            let mut session_task = Box::pin(SessionInner::run(session.clone(), data_receiver));
+            exec.run_until_stalled(&mut session_task)
+                .expect_pending("shouldn't be done while data_sender is live");
+
+            // Simulate peer disconnection.
+            drop(data_sender);
+            exec.run_until_stalled(&mut session_task).expect("session task should finish");
+            // Inspect when Session is not active.
+            assert_data_tree!(@executor exec, inspect, root: {
+                session_test: contains {
+                    connected: "Disconnected",
+                }
+            });
+        }
+
+        #[fuchsia::test]
+        fn test_session_inner_dm_during_mux_startup_reattaches_inspect() {
+            let mut exec = fasync::TestExecutor::new();
+            let inspect = inspect::Inspector::default();
+
+            let (channel_opened_fn, _inbound_channels) = create_inbound_relay();
+            let (outgoing_frame_sender, mut outgoing_frames) = mpsc::channel(0);
+            let mut session = SessionInner::create(
+                MAX_PACKET_SIZE_FOR_TEST,
+                outgoing_frame_sender,
+                channel_opened_fn,
+                (),
+            );
+            session.attach_inspect(SessionInspect::new(inspect.root(), "session_test"));
+
+            // Start multiplexer startup (transitions role to Negotiating).
+            {
+                let mut start_mux_fut = Box::pin(session.start_multiplexer());
+                exec.run_until_stalled(&mut start_mux_fut)
+                    .expect_pending("waiting for outgoing SABM");
+                expect_frame(
+                    &mut outgoing_frames,
+                    FrameData::SetAsynchronousBalancedMode,
+                    Some(DLCI::MUX_CONTROL_DLCI),
+                );
+                assert_matches!(exec.run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(())));
             }
-        });
-    }
-
-    #[fuchsia::test]
-    fn test_session_inner_dm_during_mux_startup_reattaches_inspect() {
-        let mut exec = fasync::TestExecutor::new();
-        let inspect = inspect::Inspector::default();
-
-        let (channel_opened_fn, _inbound_channels) = create_inbound_relay();
-        let (outgoing_frame_sender, mut outgoing_frames) = mpsc::channel(0);
-        let mut session = SessionInner::create(
-            MAX_PACKET_SIZE_FOR_TEST,
-            outgoing_frame_sender,
-            channel_opened_fn,
-            (),
-        );
-        session.attach_inspect(SessionInspect::new(inspect.root(), "session_test"));
-
-        // Start multiplexer startup (transitions role to Negotiating).
-        {
-            let mut start_mux_fut = Box::pin(session.start_multiplexer());
-            exec.run_until_stalled(&mut start_mux_fut).expect_pending("waiting for outgoing SABM");
-            expect_frame(
-                &mut exec,
-                &mut outgoing_frames,
-                FrameData::SetAsynchronousBalancedMode,
-                Some(DLCI::MUX_CONTROL_DLCI),
-            );
-            assert_matches!(exec.run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(())));
-        }
-        assert_data_tree!(@executor exec, inspect, root: {
-            session_test: {
-                connected: "Connected",
-                multiplexer: {
-                    role: "Negotiating",
-                    default_max_packet_size: u64::from(MAX_PACKET_SIZE_FOR_TEST),
+            assert_data_tree!(@executor exec, inspect, root: {
+                session_test: {
+                    connected: "Connected",
+                    multiplexer: {
+                        role: "Negotiating",
+                        default_max_packet_size: u64::from(MAX_PACKET_SIZE_FOR_TEST),
+                    },
                 },
-            },
-        });
+            });
 
-        // Peer responds negatively with DM(0) during startup, resetting the multiplexer.
-        {
-            let mut handle_fut =
-                Box::pin(session.handle_frame(Frame::make_dm_response(
+            // Peer responds negatively with DM(0) during startup, resetting the multiplexer.
+            {
+                let mut handle_fut = Box::pin(session.handle_frame(Frame::make_dm_response(
                     Role::Unassigned,
                     DLCI::MUX_CONTROL_DLCI,
                 )));
-            assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
-        }
-        // Multiplexer inspect node must remain attached and reflect the reset state.
-        assert_data_tree!(@executor exec, inspect, root: {
-            session_test: {
-                connected: "Connected",
-                multiplexer: {
-                    role: "Unassigned",
-                    default_max_packet_size: u64::from(MAX_PACKET_SIZE_FOR_TEST),
+                assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+            }
+            // Multiplexer inspect node must remain attached and reflect the reset state.
+            assert_data_tree!(@executor exec, inspect, root: {
+                session_test: {
+                    connected: "Connected",
+                    multiplexer: {
+                        role: "Unassigned",
+                        default_max_packet_size: u64::from(MAX_PACKET_SIZE_FOR_TEST),
+                    },
                 },
-            },
-        });
+            });
 
-        // Subsequent multiplexer updates must still be recorded under the re-attached node.
-        {
-            let mut handle_fut =
-                Box::pin(session.handle_frame(Frame::make_sabm_command(
+            // Subsequent multiplexer updates must still be recorded under the re-attached node.
+            {
+                let mut handle_fut = Box::pin(session.handle_frame(Frame::make_sabm_command(
                     Role::Unassigned,
                     DLCI::MUX_CONTROL_DLCI,
                 )));
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for outgoing UA");
-            expect_frame(
-                &mut exec,
-                &mut outgoing_frames,
-                FrameData::UnnumberedAcknowledgement,
-                Some(DLCI::MUX_CONTROL_DLCI),
-            );
-            assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
-        }
-        assert_data_tree!(@executor exec, inspect, root: {
-            session_test: {
-                connected: "Connected",
-                multiplexer: {
-                    role: "Responder",
-                    default_max_packet_size: u64::from(MAX_PACKET_SIZE_FOR_TEST),
+                exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for outgoing UA");
+                expect_frame(
+                    &mut outgoing_frames,
+                    FrameData::UnnumberedAcknowledgement,
+                    Some(DLCI::MUX_CONTROL_DLCI),
+                );
+                assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+            }
+            assert_data_tree!(@executor exec, inspect, root: {
+                session_test: {
+                    connected: "Connected",
+                    multiplexer: {
+                        role: "Responder",
+                        default_max_packet_size: u64::from(MAX_PACKET_SIZE_FOR_TEST),
+                    },
                 },
-            },
-        });
+            });
+        }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_register_l2cap_channel() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (processing_fut, remote) = setup_session_task();
         let mut processing_fut = pin!(processing_fut);
-        exec.run_until_stalled(&mut processing_fut)
+        run_until_stalled(&mut processing_fut)
             .expect_pending("shouldn't be done while remote is live");
 
         drop(remote);
-        exec.run_until_stalled(&mut processing_fut).expect("should be done");
+        run_until_stalled(&mut processing_fut).expect("should be done");
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_receiving_data_is_ok() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (processing_fut, mut remote) = setup_session_task();
         let mut processing_fut = pin!(processing_fut);
-        exec.run_until_stalled(&mut processing_fut)
+        run_until_stalled(&mut processing_fut)
             .expect_pending("shouldn't be done while remote is live");
 
         // Remote sends us some data. Even though this is an invalid Frame,
         // the `processing_fut` should still be OK.
         let frame_bytes = vec![0x03, 0x3F, 0x01, 0x1C];
         let mut write_fut = remote.send(frame_bytes);
-        exec.run_until_stalled(&mut write_fut)
-            .expect("should be ready")
-            .expect("write should succeed");
+        run_until_stalled(&mut write_fut).expect("should be ready").expect("write should succeed");
 
-        exec.run_until_stalled(&mut processing_fut)
+        run_until_stalled(&mut processing_fut)
             .expect_pending("shouldn't be done while remote is live");
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_peer_disconnection_completes_session_runner() {
-        let mut exec = fasync::TestExecutor::new();
-
         let id = PeerId(992);
         let (remote, local) = FakeChannel::create();
         let channel_opened_fn = Box::new(|_server_channel, _channel| async { Ok(()) }.boxed());
@@ -1631,39 +1620,35 @@ mod tests {
             Session::<FakeChannel, ()>::create(id, local, channel_opened_fn);
 
         // Session should still be active.
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect_pending("shouldn't be done while remote is live");
         assert!(!session_runner.is_terminated());
 
         // Peer disconnects - the session runner should resolve.
         drop(remote);
-        exec.run_until_stalled(&mut session_runner).expect("session runner should finish");
+        run_until_stalled(&mut session_runner).expect("session runner should finish");
         assert!(session_runner.is_terminated());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn dropping_session_aborts_session_runner() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (local, remote) = FakeChannel::create();
         let channel_opened_fn = Box::new(|_server_channel, _channel| async { Ok(()) }.boxed());
         let (session, mut session_runner) =
             Session::<FakeChannel, ()>::create(PeerId(1), local, channel_opened_fn);
 
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
         assert!(!remote.is_closed());
 
         // Dropping `Session` aborts `SessionRunner`, and its next poll resolves and closes L2CAP.
         drop(session);
-        exec.run_until_stalled(&mut session_runner).expect("session runner aborted on drop");
+        run_until_stalled(&mut session_runner).expect("session runner aborted on drop");
         assert!(session_runner.is_terminated());
         assert!(remote.is_closed());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn dropping_session_runner_closes_l2cap_without_hanging_session_calls() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (local, mut remote) = FakeChannel::create();
         let channel_opened_fn = Box::new(|_server_channel, _channel| async { Ok(()) }.boxed());
         let (session, mut session_runner) =
@@ -1671,14 +1656,13 @@ mod tests {
 
         // Drive the session and start the multiplexer so `session.close()` exercises sending
         // `DISC(0)` onto the closed outgoing frame channel after the runner is dropped.
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
         );
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active after SABM");
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        run_until_stalled(&mut session_runner).expect_pending("session active after SABM");
+        expect_frame_received_by_peer(&mut remote);
         assert!(!remote.is_closed());
 
         // Dropping `SessionRunner` closes L2CAP immediately; subsequent `Session` calls complete
@@ -1687,26 +1671,23 @@ mod tests {
         assert!(remote.is_closed());
 
         let mut close_fut = pin!(session.close());
-        exec.run_until_stalled(&mut close_fut).expect("close should not hang");
+        run_until_stalled(&mut close_fut).expect("close should not hang");
 
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
         let mut open_fut =
             pin!(session.open_rfcomm_channel(ServerChannel::try_from(2).unwrap(), outbound_fn));
-        exec.run_until_stalled(&mut open_fut).expect("open_rfcomm_channel should not hang");
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels), Error::Failed);
+        run_until_stalled(&mut open_fut).expect("open_rfcomm_channel should not hang");
+        assert_matches!(expect_channel_error(&mut outbound_channels), Error::Failed);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_receiving_user_sabm_before_mux_startup_is_rejected() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         assert_eq!(session.role(), Role::Unassigned);
 
         // Expect a DM response due to user DLCI SABM before Mux DLCI SABM.
         let sabm = Frame::make_sabm_command(Role::Initiator, DLCI::try_from(3).unwrap());
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             sabm,
@@ -1714,16 +1695,13 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_receiving_mux_sabm_starts_multiplexer_with_ua_response() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
 
         // Remote sends us an SABM command - expect a positive UA response.
         let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             sabm,
@@ -1735,10 +1713,8 @@ mod tests {
         assert_eq!(session.role(), Role::Responder);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_receiving_mux_sabm_after_mux_startup_is_rejected() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -1746,7 +1722,6 @@ mod tests {
         // already started. We expect to reject this with a DM response.
         let sabm = Frame::make_sabm_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI);
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             sabm,
@@ -1754,10 +1729,8 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn receiving_multiple_pn_commands_results_in_set_parameters() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         assert!(!session.session_parameters_negotiated());
         assert!(session.multiplexer().start(Role::Responder).is_ok());
@@ -1779,13 +1752,7 @@ mod tests {
             MAX_PACKET_SIZE_FOR_TEST, // MAX_PACKET_SIZE_FOR_TEST < 1000
             /*initial_credits= */ 0,
         );
-        handle_and_expect_frame(
-            &mut exec,
-            &mut session,
-            &mut outgoing_frames,
-            pn,
-            expected_response.data,
-        );
+        handle_and_expect_frame(&mut session, &mut outgoing_frames, pn, expected_response.data);
 
         // The global session parameters should be set.
         let expected_parameters = SessionParameters { credit_based_flow: false };
@@ -1803,13 +1770,7 @@ mod tests {
             PEER_MAX_PACKET_SIZE,
             /*initial_credits=*/ 0,
         );
-        handle_and_expect_frame(
-            &mut exec,
-            &mut session,
-            &mut outgoing_frames,
-            pn2,
-            expected_response.data,
-        );
+        handle_and_expect_frame(&mut session, &mut outgoing_frames, pn2, expected_response.data);
 
         // The global session parameters should remain locked to the first PN.
         let expected_parameters = SessionParameters { credit_based_flow: false };
@@ -1818,9 +1779,8 @@ mod tests {
 
     /// Verifies that the max frame size parameter is negotiated per DLC, but the session-wide
     /// credit flow control parameter cannot change.
-    #[fuchsia::test]
+    #[test]
     fn pn_after_dlc_established() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -1828,13 +1788,7 @@ mod tests {
         let user_dlci = DLCI::try_from(4).unwrap();
         let pn = make_dlc_pn_frame(CommandResponse::Command, user_dlci, true, 100);
         let expected_response = make_dlc_pn_frame(CommandResponse::Response, user_dlci, true, 100);
-        handle_and_expect_frame(
-            &mut exec,
-            &mut session,
-            &mut outgoing_frames,
-            pn,
-            expected_response.data,
-        );
+        handle_and_expect_frame(&mut session, &mut outgoing_frames, pn, expected_response.data);
 
         // The global session parameters should be set.
         let expected_parameters = SessionParameters { credit_based_flow: true };
@@ -1844,22 +1798,21 @@ mod tests {
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
         let (_channel, _runner) = {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
+            run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
             // We expect a channel to be delivered from the`channel_opened_fn`.
-            let c = expect_channel(&mut exec, &mut channel_receiver);
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for outgoing frame");
+            let c = expect_channel(&mut channel_receiver);
+            run_until_stalled(&mut handle_fut).expect_pending("waiting for outgoing frame");
             // We expect to respond to the peer with a positive UA for the established DLC.
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::UnnumberedAcknowledgement,
                 Some(user_dlci),
             );
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for modem status");
+            run_until_stalled(&mut handle_fut).expect_pending("waiting for modem status");
             // We then expect to send our current Modem Signals to the peer.
-            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ModemStatus);
             let runner = assert_matches!(
-                exec.run_until_stalled(&mut handle_fut),
+                run_until_stalled(&mut handle_fut),
                 Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
             );
             (c, runner)
@@ -1876,23 +1829,15 @@ mod tests {
         // control should remain on.
         let expected_response2 =
             make_dlc_pn_frame(CommandResponse::Response, user_dlci2, true, 600);
-        handle_and_expect_frame(
-            &mut exec,
-            &mut session,
-            &mut outgoing_frames,
-            pn2,
-            expected_response2.data,
-        );
+        handle_and_expect_frame(&mut session, &mut outgoing_frames, pn2, expected_response2.data);
 
         // The global session parameters should not be updated since the first DLC has
         // already been established.
         assert_eq!(session.session_parameters(), expected_parameters);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_establish_dlci_request_relays_channel_to_channel_open_fn() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create and start a SessionInner that relays any opened RFCOMM channels.
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
@@ -1903,31 +1848,27 @@ mod tests {
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
         {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
-            exec.run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
             // We expect a channel to be delivered from the`channel_opened_fn`.
-            let _c = expect_channel(&mut exec, &mut channel_receiver);
+            let _c = expect_channel(&mut channel_receiver);
             // Continue to run the `handle_frame` to process the result of the channel delivery.
-            exec.run_until_stalled(&mut handle_fut)
-                .expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
             // We expect to respond with a positive UA response.
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::UnnumberedAcknowledgement,
                 Some(user_dlci),
             );
-            exec.run_until_stalled(&mut handle_fut).expect_pending("should wait for modem status");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for modem status");
             // After positively responding, we expect to send our current Modem Signals to indicate
             // readiness.
-            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
-            let _ = exec.run_until_stalled(&mut handle_fut).expect("finished handling frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ModemStatus);
+            let _ = run_until_stalled(&mut handle_fut).expect("finished handling frame");
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_no_registered_clients_rejects_establish_dlci_request() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create the session - set the channel_send_fn to unanimously reject
         // channels, to simulate failure.
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
@@ -1940,7 +1881,6 @@ mod tests {
         let user_dlci = DLCI::try_from(6).unwrap();
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             user_sabm,
@@ -1948,10 +1888,8 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn received_user_data_is_relayed_to_and_from_profile_client() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create and start a SessionInner that relays any opened RFCOMM channels.
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
@@ -1965,10 +1903,9 @@ mod tests {
         );
         let (mut profile_client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
-            exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
-            let channel = expect_channel(&mut exec, &mut channel_receiver);
-            let runner = exec
-                .run_until_stalled(&mut establish_fut)
+            run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
+            let channel = expect_channel(&mut channel_receiver);
+            let runner = run_until_stalled(&mut establish_fut)
                 .expect("should finish establishing")
                 .expect("runner returned");
             (channel, runner)
@@ -1984,11 +1921,11 @@ mod tests {
                 Some(2), // Remote gives us some more local credits.
             );
             let mut handle_fut = Box::pin(session.handle_frame(user_data_frame));
-            assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
-            exec.run_until_stalled(&mut channel_runner).expect_pending("runner active");
+            assert!(run_until_stalled(&mut handle_fut).is_ready());
+            run_until_stalled(&mut channel_runner).expect_pending("runner active");
 
             // User data should be forwarded to the profile client channel.
-            match exec.run_until_stalled(&mut profile_client_channel.next()) {
+            match run_until_stalled(&mut profile_client_channel.next()) {
                 Poll::Ready(Some(Ok(buf))) => {
                     assert_eq!(buf, pattern);
                 }
@@ -1997,30 +1934,25 @@ mod tests {
 
             // Because the remote credit count is sufficiently above the LOW_CREDIT_WATER_MARK, we
             // don't expect any outgoing credit refresh frame.
-            poll_stream(&mut exec, &mut outgoing_frames).expect_pending("shouldn't have frames");
+            poll_stream(&mut outgoing_frames).expect_pending("shouldn't have frames");
         }
 
         // Profile client responds with it's own data.
         let response = vec![0x09, 0x08, 0x07, 0x06];
         let mut write_fut = profile_client_channel.send(response.clone());
-        exec.run_until_stalled(&mut write_fut)
-            .expect("should be ready")
-            .expect("write should succeed");
-        exec.run_until_stalled(&mut channel_runner).expect_pending("runner active");
+        run_until_stalled(&mut write_fut).expect("should be ready").expect("write should succeed");
+        run_until_stalled(&mut channel_runner).expect_pending("runner active");
         // The data should be processed by the SessionChannel, packed as a user data frame, and sent
         // as an outgoing frame.
         expect_user_data_frame(
-            &mut exec,
             &mut outgoing_frames,
             UserData { information: response },
             None, // Remote has sufficient credits (6)
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_receiving_invalid_mux_command_results_in_non_supported_command() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -2028,7 +1960,7 @@ mod tests {
         let mut handle_fut = Box::pin(session.handle_frame_parse_error(
             FrameParseError::UnsupportedMuxCommandType(unsupported_command),
         ));
-        exec.run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
+        run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
 
         // We expect an NSC Frame response.
         let expected = FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
@@ -2038,14 +1970,12 @@ mod tests {
             }),
             command_response: CommandResponse::Response,
         }));
-        expect_frame(&mut exec, &mut outgoing_frames, expected, None);
-        assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+        expect_frame(&mut outgoing_frames, expected, None);
+        assert!(run_until_stalled(&mut handle_fut).is_ready());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_disconnect_over_user_dlci_closes_session_channel() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create and start a SessionInner that relays any opened RFCOMM channel.
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
@@ -2054,10 +1984,9 @@ mod tests {
         let user_dlci = DLCI::try_from(6).unwrap();
         let (client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
-            exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
-            let c = expect_channel(&mut exec, &mut channel_receiver);
-            let runner = exec
-                .run_until_stalled(&mut establish_fut)
+            run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
+            let c = expect_channel(&mut channel_receiver);
+            let runner = run_until_stalled(&mut establish_fut)
                 .expect("should finish establishing")
                 .expect("runner returned");
             (c, runner)
@@ -2068,19 +1997,17 @@ mod tests {
         // respond with UA.
         let disc = Frame::make_disc_command(Role::Initiator, user_dlci);
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             disc.clone(),
             FrameData::UnnumberedAcknowledgement,
         );
         assert!(!session.multiplexer().dlci_established(&user_dlci));
-        exec.run_until_stalled(&mut channel_runner).expect("runner aborted on peer DISC");
+        run_until_stalled(&mut channel_runner).expect("runner aborted on peer DISC");
         assert!(client_channel.is_closed());
 
         // Receiving a disconnect again on the already-closed DLCI should result in a DM response.
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             disc,
@@ -2088,62 +2015,56 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_disconnect_over_mux_control_closes_session() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (session_fut, mut remote) = setup_session_task();
         let mut session_fut = pin!(session_fut);
-        exec.run_until_stalled(&mut session_fut)
+        run_until_stalled(&mut session_fut)
             .expect_pending("shouldn't be done while remote is live");
         assert!(!remote.is_closed());
 
         // Remote sends SABM to start up session multiplexer.
         let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, sabm);
-        exec.run_until_stalled(&mut session_fut)
+        send_peer_frame(&mut remote, sabm);
+        run_until_stalled(&mut session_fut)
             .expect_pending("shouldn't be done while remote is live");
         // Expect the outgoing acknowledgement for the SABM.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
 
         // Remote sends us a disconnect frame over the Mux Control DLCI.
         let disconnect = Frame::make_disc_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, disconnect);
+        send_peer_frame(&mut remote, disconnect);
         // Once we process the disconnect, the session should terminate.
-        let _ = exec.run_until_stalled(&mut session_fut).expect("Session is done now");
+        let _ = run_until_stalled(&mut session_fut).expect("Session is done now");
         // Expect the outgoing acknowledgement for the disconnect.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
 
         // Remote should be closed, since the session has terminated.
         assert!(remote.is_closed());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_start_multiplexer() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         assert!(!session.multiplexer().started());
 
         // Initiate multiplexer startup - we expect to send a SABM frame.
         {
             let mut start_mux_fut = Box::pin(session.start_multiplexer());
-            exec.run_until_stalled(&mut start_mux_fut)
-                .expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut start_mux_fut).expect_pending("should wait for outgoing frame");
             // The outgoing frame should be an SABM.
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::SetAsynchronousBalancedMode,
                 Some(DLCI::MUX_CONTROL_DLCI),
             );
-            assert_matches!(exec.run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(_)));
         }
 
         // Attempting to start the multiplexer while it's already starting should fail.
         {
             let mut start_mux_fut = Box::pin(session.start_multiplexer());
-            assert_matches!(exec.run_until_stalled(&mut start_mux_fut), Poll::Ready(Err(_)));
+            assert_matches!(run_until_stalled(&mut start_mux_fut), Poll::Ready(Err(_)));
         }
 
         // Simulate peer responding positively with a UA - this should complete startup.
@@ -2153,31 +2074,27 @@ mod tests {
                     Role::Unassigned,
                     DLCI::MUX_CONTROL_DLCI,
                 )));
-            assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+            assert!(run_until_stalled(&mut handle_fut).is_ready());
         }
         // Multiplexer startup should finish with the initiator role.
         assert!(session.multiplexer().started());
         assert_eq!(session.role(), Role::Initiator);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_peer_rejects_multiplexer_startup() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         assert!(!session.multiplexer().started());
         // Initiate multiplexer startup - we expect to send a SABM frame.
         {
             let mut start_mux_fut = Box::pin(session.start_multiplexer());
-            exec.run_until_stalled(&mut start_mux_fut)
-                .expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut start_mux_fut).expect_pending("should wait for outgoing frame");
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::SetAsynchronousBalancedMode,
                 Some(DLCI::MUX_CONTROL_DLCI),
             );
-            assert_matches!(exec.run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(_)));
         }
         // Simulate peer responding negatively with a DM - this should cancel startup.
         {
@@ -2186,17 +2103,15 @@ mod tests {
                     Role::Unassigned,
                     DLCI::MUX_CONTROL_DLCI,
                 )));
-            assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+            assert!(run_until_stalled(&mut handle_fut).is_ready());
         }
         // The multiplexer should not be started and should still be Unassigned.
         assert!(!session.multiplexer().started());
         assert_eq!(session.role(), Role::Unassigned);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_initiating_parameter_negotiation_expects_response() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
 
         // Attempting to negotiate parameters before mux startup should fail.
@@ -2204,7 +2119,7 @@ mod tests {
         let user_dlci = DLCI::try_from(3).unwrap();
         {
             let mut pn_fut = Box::pin(session.start_parameter_negotiation(user_dlci));
-            assert_matches!(exec.run_until_stalled(&mut pn_fut), Poll::Ready(Err(_)));
+            assert_matches!(run_until_stalled(&mut pn_fut), Poll::Ready(Err(_)));
         }
 
         assert!(session.multiplexer().start(Role::Initiator).is_ok());
@@ -2212,13 +2127,9 @@ mod tests {
         // should get set.
         {
             let mut pn_fut = Box::pin(session.start_parameter_negotiation(user_dlci));
-            exec.run_until_stalled(&mut pn_fut).expect_pending("should wait for outgoing frame");
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut pn_fut), Poll::Ready(Ok(_)));
+            run_until_stalled(&mut pn_fut).expect_pending("should wait for outgoing frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut pn_fut), Poll::Ready(Ok(_)));
         }
         // Simulate peer responding positively - the parameters should be negotiated.
         {
@@ -2228,17 +2139,15 @@ mod tests {
                 true,                 // Peer supports credit-based flow control.
                 PEER_MAX_PACKET_SIZE, // Peer supports max-frame-size of 100.
             )));
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
         }
         assert!(session.multiplexer().parameters_negotiated());
         let expected_parameters = SessionParameters { credit_based_flow: true };
         assert_eq!(session.multiplexer().parameters(), expected_parameters);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_peer_rejects_parameter_negotiation_with_dm() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
         assert!(session.multiplexer().start(Role::Initiator).is_ok());
@@ -2248,19 +2157,15 @@ mod tests {
         let user_dlci = server_channel.to_dlci(Role::Responder).unwrap();
         {
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
         // Simulate peer responding negatively with a DM response.
         {
             let mut handle_fut =
                 Box::pin(session.handle_frame(Frame::make_dm_response(Role::Responder, user_dlci)));
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
         }
         // The session-wide parameters should not be negotiated.
         assert_matches!(
@@ -2268,13 +2173,11 @@ mod tests {
             ParameterNegotiationState::NotNegotiated
         );
         // Client should be notified of cancellation.
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels), Error::Canceled);
+        assert_matches!(expect_channel_error(&mut outbound_channels), Error::Canceled);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_peer_rejects_parameter_negotiation_with_disc() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, mut outgoing_frames, _inbound_channels) = setup_session();
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
         assert!(session.multiplexer().start(Role::Initiator).is_ok());
@@ -2284,18 +2187,13 @@ mod tests {
         let user_dlci = server_channel.to_dlci(Role::Responder).unwrap();
         {
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
         // Simulate peer responding negatively with a Disconnect command - we expect to positively
         // reply with a UA.
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             Frame::make_disc_command(Role::Responder, user_dlci),
@@ -2307,13 +2205,11 @@ mod tests {
             ParameterNegotiationState::NotNegotiated
         );
         // Client should be notified of cancellation.
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels), Error::Canceled);
+        assert_matches!(expect_channel_error(&mut outbound_channels), Error::Canceled);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_open_channel_request_establishes_channel_after_mux_startup_and_pn() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create and start a SessionInner that relays any opened RFCOMM channels.
         let (mut session, mut outgoing_frames, _inbound_channels) = setup_session();
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
@@ -2322,16 +2218,15 @@ mod tests {
         let server_channel = ServerChannel::try_from(5).unwrap();
         {
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
             // Since the multiplexer has not started, we first expect to send an SABM over the
             // MUX Control DLCI to the remote peer.
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::SetAsynchronousBalancedMode,
                 Some(DLCI::MUX_CONTROL_DLCI),
             );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
         {
             // Simulate peer responding positively with a UA.
@@ -2339,16 +2234,11 @@ mod tests {
                 session
                     .handle_frame(Frame::make_ua_response(Role::Responder, DLCI::MUX_CONTROL_DLCI)),
             );
-            exec.run_until_stalled(&mut handle_fut)
-                .expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
             // We then expect the session to initiate a Parameter Negotiation request since
             // the session has not negotiated parameters.
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
         }
 
         let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
@@ -2356,7 +2246,6 @@ mod tests {
             // Simulate the peer's positive response to the DLC PN request. We then expect an
             // outgoing SABM command to establish the user channel.
             handle_and_expect_frame(
-                &mut exec,
                 &mut session,
                 &mut outgoing_frames,
                 make_dlc_pn_frame(
@@ -2374,18 +2263,17 @@ mod tests {
             let mut handle_fut = Box::pin(
                 session.handle_frame(Frame::make_ua_response(Role::Responder, expected_dlci)),
             );
-            exec.run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
             // We then expect to open a local RFCOMM channel to be relayed to a profile client. The
             // max TX of the delivered RFCOMM channel should be the negotiated smaller packet size.
-            let channel = expect_channel(&mut exec, &mut outbound_channels);
+            let channel = expect_channel(&mut outbound_channels);
             assert_eq!(channel.max_tx_packet_size(), PEER_MAX_PACKET_SIZE as usize);
-            exec.run_until_stalled(&mut handle_fut)
-                .expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
             // Upon successful channel delivery, we expect an outgoing ModemStatus frame to
             // be sent.
-            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ModemStatus);
             assert_matches!(
-                exec.run_until_stalled(&mut handle_fut),
+                run_until_stalled(&mut handle_fut),
                 Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
             )
         };
@@ -2394,10 +2282,8 @@ mod tests {
         assert!(session.multiplexer().dlci_established(&expected_dlci));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_open_channel_request_rejected_by_peer() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Start SessionInner - don't expect any relayed channels.
         let (mut session, mut outgoing_frames, _inbound_channels) = setup_session();
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
@@ -2416,31 +2302,28 @@ mod tests {
         // an outgoing SABM.
         {
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::SetAsynchronousBalancedMode,
                 Some(expected_dlci),
             );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
         {
             // Simulate peer responding negatively with a DM.
             let mut handle_fut = Box::pin(
                 session.handle_frame(Frame::make_dm_response(Role::Responder, expected_dlci)),
             );
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
+            assert_matches!(run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
         }
         // The DLCI should not be established due to peer rejection - client should be notified.
         assert!(!session.multiplexer().dlci_established(&expected_dlci));
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels), Error::Canceled);
+        assert_matches!(expect_channel_error(&mut outbound_channels), Error::Canceled);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_cancellation_during_open_channel_notifies_client() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut remote, local) = FakeChannel::create();
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
@@ -2451,52 +2334,48 @@ mod tests {
         let server_channel = ServerChannel::try_from(2).unwrap();
         {
             let mut open_fut = Box::pin(session.open_rfcomm_channel(server_channel, outbound_fn));
-            assert!(exec.run_until_stalled(&mut open_fut).is_ready());
+            assert!(run_until_stalled(&mut open_fut).is_ready());
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Remote should receive an RFCOMM frame to start up the multiplexer.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         // Remote responds positively.
         let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Remote should receive an RFCOMM frame to negotiate parameters.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         // Remote disconnects - drive the session runner to completion.
         drop(remote);
-        exec.run_until_stalled(&mut session_runner).expect("session runner should finish");
+        run_until_stalled(&mut session_runner).expect("session runner should finish");
         // Client should be notified of cancellation.
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels), Error::Canceled);
+        assert_matches!(expect_channel_error(&mut outbound_channels), Error::Canceled);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn session_close_request_before_mux_startup_is_no_op() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (remote, local) = FakeChannel::create();
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
             Session::<FakeChannel, ()>::create(PeerId(52), local, channel_open_fn);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Some local client (via the RfcommTest API) requests to close the RFCOMM session.
         {
             let mut close_fut = Box::pin(session.close());
-            assert!(exec.run_until_stalled(&mut close_fut).is_ready());
+            assert!(run_until_stalled(&mut close_fut).is_ready());
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session still active");
+        run_until_stalled(&mut session_runner).expect_pending("session still active");
 
         // Because the RFCOMM session hasn't been established yet, the close request is a
         // no-op. The underlying L2CAP channel should still be open.
         assert!(!remote.is_closed());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn session_close_request_results_in_disconnect_frame_to_peer() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut remote, local) = FakeChannel::create();
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
@@ -2505,41 +2384,39 @@ mod tests {
         // Manually start the multiplexer.
         {
             let mut start_fut = Box::pin(session.initiate_multiplexer_startup());
-            assert!(exec.run_until_stalled(&mut start_fut).is_ready());
+            assert!(run_until_stalled(&mut start_fut).is_ready());
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Expect outgoing SABM and simulate peer positive response.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Some client (presumably via the RfcommTest API) requests to close the RFCOMM session.
         {
             let mut close_fut = Box::pin(session.close());
-            assert!(exec.run_until_stalled(&mut close_fut).is_ready());
+            assert!(run_until_stalled(&mut close_fut).is_ready());
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session waiting for UA");
+        run_until_stalled(&mut session_runner).expect_pending("session waiting for UA");
 
         // Remote should receive an RFCOMM frame to Disconnect.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         // The session (and therefore L2CAP channel) should only close after the
         // peer acknowledges.
         assert!(!remote.is_closed());
         // Remote responds positively.
         let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_runner).expect("session runner should finish");
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_runner).expect("session runner should finish");
 
         // At this point, the L2CAP channel should be closed.
         assert!(remote.is_closed());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_open_multiple_channels_establishes_channels_after_acknowledgement() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create and start a SessionInner that relays any opened RFCOMM channels.
         let (mut session, mut outgoing_frames, _inbound_channels) = setup_session();
         let (outbound_fn, _outbound_channels1) = create_outbound_relay();
@@ -2553,15 +2430,11 @@ mod tests {
         let expected_dlci = server_channel.to_dlci(Role::Initiator).unwrap();
         {
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
             // We expect the session to initiate a Parameter Negotiation request (UIH Frame),
             // for the DLCI. We do this for every DLC.
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
 
         // Before the peer responds, we get another request to open a different RFCOMM channel.
@@ -2571,13 +2444,9 @@ mod tests {
             // We expect the session to initiate a Parameter Negotiation request (UIH Frame),
             // for the DLCI. We do this for every DLC.
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel2, outbound_fn2));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
 
         // Simulate the peer's positive response to the first DLC PN request. We expect an
@@ -2589,7 +2458,6 @@ mod tests {
             100,  // Supports max frame size of 100.
         );
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             pn_frame,
@@ -2604,7 +2472,6 @@ mod tests {
             105,  // Supports max frame size of 105.
         );
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             pn_frame,
@@ -2612,10 +2479,8 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_open_rfcomm_channel_relays_channel_to_callback() {
-        let mut exec = fasync::TestExecutor::new();
-
         let l2cap_max_packet_size = 500;
         let (mut remote, local) = FakeChannel::create_with_max_tx(l2cap_max_packet_size);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
@@ -2628,49 +2493,47 @@ mod tests {
         let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
         {
             let mut open_fut = Box::pin(session.open_rfcomm_channel(server_channel, outbound_fn));
-            assert!(exec.run_until_stalled(&mut open_fut).is_ready());
+            assert!(run_until_stalled(&mut open_fut).is_ready());
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // 2. Remote should receive an RFCOMM frame to start up the multiplexer.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         // 3. Remote responds positively.
         let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // 4. Remote should receive an RFCOMM frame to negotiate parameters.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         // 5. Remote responds positively with a large max packet size.
         let pn_response = make_dlc_pn_frame(CommandResponse::Response, expected_dlci, true, 1000);
-        send_peer_frame(&mut exec, &mut remote, pn_response);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        send_peer_frame(&mut remote, pn_response);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // 6. Remote should receive an RFCOMM frame to establish the `expected_dlci`.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
         // 7. Remote responds positively.
         let ua = Frame::make_ua_response(Role::Responder, expected_dlci);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Mux startup, Parameter negotiation, and channel establishment are complete.
         // The RFCOMM
         // channel should be ready and relayed to the client - with our preferred packet size less
         // RFCOMM header bytes since ours is smaller.
-        let channel = expect_channel(&mut exec, &mut outbound_channels);
+        let channel = expect_channel(&mut outbound_channels);
         assert_eq!(channel.max_tx_packet_size(), l2cap_max_packet_size - 6);
 
         // Client trying to connect again on the same channel should fail immediately.
         let (outbound_fn2, mut outbound_channels2) = create_outbound_relay();
         let mut open_fut = Box::pin(session.open_rfcomm_channel(server_channel, outbound_fn2));
-        assert!(exec.run_until_stalled(&mut open_fut).is_ready());
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels2), Error::Canceled);
+        assert!(run_until_stalled(&mut open_fut).is_ready());
+        assert_matches!(expect_channel_error(&mut outbound_channels2), Error::Canceled);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_open_same_rfcomm_channel_fails() {
-        let mut exec = fasync::TestExecutor::new();
-
         // Create and start a SessionInner that relays any opened RFCOMM channels.
         let (mut session, mut outgoing_frames, _inbound_channels) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
@@ -2681,43 +2544,35 @@ mod tests {
         let server_channel = ServerChannel::try_from(5).unwrap();
         {
             let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn));
-            exec.run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut open_fut).expect_pending("should wait for outgoing frame");
             // Expect to initiate PN.
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(_)));
         }
         // Before peer responds, client tries to request to open the same channel - failure.
         let mut open_fut = Box::pin(session.open_remote_channel(server_channel, outbound_fn2));
-        assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Err(_)));
+        assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Err(_)));
         // Client should be notified that the second request failed.
-        assert_matches!(expect_channel_error(&mut exec, &mut outbound_channels2), Error::Failed);
+        assert_matches!(expect_channel_error(&mut outbound_channels2), Error::Failed);
         // First request should still be alive - nothing relayed.
-        poll_stream(&mut exec, &mut outbound_channels1).expect_pending("nothing relayed")
+        poll_stream(&mut outbound_channels1).expect_pending("nothing relayed")
     }
 
-    #[fuchsia::test]
+    #[test]
     fn send_rls_before_mux_startup_returns_error() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (mut session, _outgoing_frames, _inbound_channels) = setup_session();
 
         // Initiate an RLS update command.
         let server_channel = ServerChannel::try_from(3).unwrap();
         let mut rls_fut = Box::pin(session.send_remote_line_status(server_channel, None));
-        match exec.run_until_stalled(&mut rls_fut) {
+        match run_until_stalled(&mut rls_fut) {
             Poll::Ready(Err(Error::MultiplexerNotStarted)) => {}
             x => panic!("Expected ready with error but got: {:?}", x),
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn send_rls_before_channel_establishment_returns_error() {
-        let mut exec = fasync::TestExecutor::new();
-
         let our_role = Role::Responder;
         let (mut session, _outgoing_frames, _inbound_channels) = setup_session();
         assert!(session.multiplexer().start(our_role).is_ok());
@@ -2727,7 +2582,7 @@ mod tests {
         let expected_dlci = server_channel.to_dlci(our_role).expect("should be valid dlci");
 
         let mut rls_fut = Box::pin(session.send_remote_line_status(server_channel, None));
-        match exec.run_until_stalled(&mut rls_fut) {
+        match run_until_stalled(&mut rls_fut) {
             Poll::Ready(Err(Error::ChannelNotEstablished(dlci))) => {
                 assert_eq!(dlci, expected_dlci);
             }
@@ -2735,10 +2590,8 @@ mod tests {
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn rls_command_received_by_peer() {
-        let mut exec = fasync::TestExecutor::new();
-
         let our_role = Role::Responder;
         let remote_peer_role = our_role.opposite_role();
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
@@ -2752,15 +2605,13 @@ mod tests {
         let user_sabm = Frame::make_sabm_command(remote_peer_role, expected_dlci);
         let (_rfcomm_channel, _runner) = {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
-            exec.run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
             // We expect a channel to be delivered to the local client (e.g to the `channel_receiver`).
-            let _c = expect_channel(&mut exec, &mut channel_receiver);
+            let _c = expect_channel(&mut channel_receiver);
             // After successfully delivering the channel to a local client, we expect to notify the peer with
             // a positive UA response.
-            exec.run_until_stalled(&mut handle_fut)
-                .expect_pending("should wait for outgoing frame");
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::UnnumberedAcknowledgement,
                 Some(expected_dlci),
@@ -2768,11 +2619,10 @@ mod tests {
 
             // After positively responding, we expect to send our current Modem Signals to indicate
             // readiness.
-            exec.run_until_stalled(&mut handle_fut)
-                .expect_pending("should wait for outgoing frame");
-            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
+            run_until_stalled(&mut handle_fut).expect_pending("should wait for outgoing frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ModemStatus);
             let runner = assert_matches!(
-                exec.run_until_stalled(&mut handle_fut),
+                run_until_stalled(&mut handle_fut),
                 Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
             );
             (_c, runner)
@@ -2784,9 +2634,9 @@ mod tests {
         {
             let mut rls_fut =
                 Box::pin(session.send_remote_line_status(server_channel_number, error_status));
-            exec.run_until_stalled(&mut rls_fut).expect_pending("should wait for outgoing frame");
-            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::RemoteLineStatus);
-            assert_matches!(exec.run_until_stalled(&mut rls_fut), Poll::Ready(Ok(_)));
+            run_until_stalled(&mut rls_fut).expect_pending("should wait for outgoing frame");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::RemoteLineStatus);
+            assert_matches!(run_until_stalled(&mut rls_fut), Poll::Ready(Ok(_)));
         }
 
         // Peer would typically respond by echoing the RLS - nothing to be done thereafter.
@@ -2801,29 +2651,27 @@ mod tests {
         {
             let mut handle_fut = Box::pin(session.handle_frame(peer_rls));
             assert_matches!(
-                exec.run_until_stalled(&mut handle_fut),
+                run_until_stalled(&mut handle_fut),
                 Poll::Ready(Ok(SessionEvent::Continue))
             );
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn multiplexer_startup_collision() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, _rfcomm_channels) = setup_session();
 
         // Initiate local multiplexer startup, which transitions the session to `Negotiating`
         // and sends an SABM command on DLCI 0.
         let mut start_mux_fut = Box::pin(session.start_multiplexer());
-        exec.run_until_stalled(&mut start_mux_fut).expect_pending("should wait for outgoing frame");
+        run_until_stalled(&mut start_mux_fut).expect_pending("should wait for outgoing frame");
 
         expect_frame(
-            &mut exec,
             &mut outgoing_frames,
             FrameData::SetAsynchronousBalancedMode,
             Some(DLCI::MUX_CONTROL_DLCI),
         );
-        assert_matches!(exec.run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(_)));
+        assert_matches!(run_until_stalled(&mut start_mux_fut), Poll::Ready(Ok(_)));
         drop(start_mux_fut);
 
         assert_eq!(session.role(), Role::Negotiating);
@@ -2833,7 +2681,6 @@ mod tests {
         // response while maintaining our `Negotiating` state.
         let peer_sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             peer_sabm,
@@ -2846,7 +2693,7 @@ mod tests {
         let peer_dm = Frame::make_dm_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
         let mut handle_fut = Box::pin(session.handle_frame(peer_dm));
         assert_matches!(
-            exec.run_until_stalled(&mut handle_fut),
+            run_until_stalled(&mut handle_fut),
             Poll::Ready(Ok(SessionEvent::Continue))
         );
         drop(handle_fut);
@@ -2855,9 +2702,8 @@ mod tests {
         assert!(!session.multiplexer().started());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn local_channel_disconnect_receives_ua() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -2868,10 +2714,9 @@ mod tests {
         );
         let (profile_client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
-            exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
-            let channel = expect_channel(&mut exec, &mut channel_receiver);
-            let runner = exec
-                .run_until_stalled(&mut establish_fut)
+            run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
+            let channel = expect_channel(&mut channel_receiver);
+            let runner = run_until_stalled(&mut establish_fut)
                 .expect("should finish establishing")
                 .expect("runner returned");
             (channel, runner)
@@ -2881,16 +2726,16 @@ mod tests {
         // When the local application drops its channel endpoint, the channel runner must
         // initiate disconnection by transmitting a DISC frame to the peer.
         drop(profile_client_channel);
-        exec.run_until_stalled(&mut channel_runner).expect_pending("waiting to send DISC");
-        expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(user_dlci));
-        exec.run_until_stalled(&mut channel_runner).expect("runner finishes after sending DISC");
+        run_until_stalled(&mut channel_runner).expect_pending("waiting to send DISC");
+        expect_frame(&mut outgoing_frames, FrameData::Disconnect, Some(user_dlci));
+        run_until_stalled(&mut channel_runner).expect("runner finishes after sending DISC");
 
         // Receiving an Unnumbered Acknowledgement (UA) response from the peer confirms
         // the disconnection, and the channel should no longer be considered established.
         let peer_ua = Frame::make_ua_response(Role::Initiator, user_dlci);
         let mut handle_fut = Box::pin(session.handle_frame(peer_ua));
         assert_matches!(
-            exec.run_until_stalled(&mut handle_fut),
+            run_until_stalled(&mut handle_fut),
             Poll::Ready(Ok(SessionEvent::Continue))
         );
         drop(handle_fut);
@@ -2898,9 +2743,8 @@ mod tests {
         assert!(!session.multiplexer().dlci_established(&user_dlci));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn local_channel_disconnect_receives_dm() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -2911,10 +2755,9 @@ mod tests {
         );
         let (profile_client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
-            exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
-            let channel = expect_channel(&mut exec, &mut channel_receiver);
-            let runner = exec
-                .run_until_stalled(&mut establish_fut)
+            run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
+            let channel = expect_channel(&mut channel_receiver);
+            let runner = run_until_stalled(&mut establish_fut)
                 .expect("should finish establishing")
                 .expect("runner returned");
             (channel, runner)
@@ -2923,9 +2766,9 @@ mod tests {
 
         // Local client drops the channel, triggering a DISC frame.
         drop(profile_client_channel);
-        exec.run_until_stalled(&mut channel_runner).expect_pending("waiting to send DISC");
-        expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(user_dlci));
-        exec.run_until_stalled(&mut channel_runner).expect("runner finishes after sending DISC");
+        run_until_stalled(&mut channel_runner).expect_pending("waiting to send DISC");
+        expect_frame(&mut outgoing_frames, FrameData::Disconnect, Some(user_dlci));
+        run_until_stalled(&mut channel_runner).expect("runner finishes after sending DISC");
 
         // If the peer responds with Disconnected Mode (DM) instead of UA (indicating it was
         // already disconnected or rejected the command), we handle it gracefully and close
@@ -2933,7 +2776,7 @@ mod tests {
         let peer_dm = Frame::make_dm_response(Role::Initiator, user_dlci);
         let mut handle_fut = Box::pin(session.handle_frame(peer_dm));
         assert_matches!(
-            exec.run_until_stalled(&mut handle_fut),
+            run_until_stalled(&mut handle_fut),
             Poll::Ready(Ok(SessionEvent::Continue))
         );
         drop(handle_fut);
@@ -2941,9 +2784,8 @@ mod tests {
         assert!(!session.multiplexer().dlci_established(&user_dlci));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn user_data_on_unestablished_channel() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, _channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -2963,7 +2805,6 @@ mod tests {
             None,
         );
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             user_data,
@@ -2972,9 +2813,8 @@ mod tests {
         assert!(!session.multiplexer().dlci_established(&user_dlci));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn unexpected_mux_response() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, _outgoing_frames, _channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -2985,15 +2825,14 @@ mod tests {
         let pn_response = make_dlc_pn_frame(CommandResponse::Response, user_dlci, true, 100);
 
         let mut handle_fut = Box::pin(session.handle_frame(pn_response));
-        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Err(_)));
+        assert_matches!(run_until_stalled(&mut handle_fut), Poll::Ready(Err(_)));
         drop(handle_fut);
 
         assert!(session.multiplexer().started());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn repeat_pn_on_established_dlc_echoes_active_mtu_and_zero_credits() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -3004,7 +2843,6 @@ mod tests {
         let expected_initial_resp =
             make_dlc_pn_frame(CommandResponse::Response, user_dlci, true, 500);
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             initial_pn,
@@ -3015,19 +2853,18 @@ mod tests {
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
         let (_local_channel, _runner) = {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
-            let c = expect_channel(&mut exec, &mut channel_receiver);
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for UA");
+            run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
+            let c = expect_channel(&mut channel_receiver);
+            run_until_stalled(&mut handle_fut).expect_pending("waiting for UA");
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::UnnumberedAcknowledgement,
                 Some(user_dlci),
             );
-            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for MSC");
-            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
+            run_until_stalled(&mut handle_fut).expect_pending("waiting for MSC");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ModemStatus);
             let runner = assert_matches!(
-                exec.run_until_stalled(&mut handle_fut),
+                run_until_stalled(&mut handle_fut),
                 Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
             );
             (c, runner)
@@ -3043,7 +2880,6 @@ mod tests {
             let repeat_pn =
                 make_dlc_pn_frame(CommandResponse::Command, user_dlci, peer_credit_flow, 200);
             handle_and_expect_frame(
-                &mut exec,
                 &mut session,
                 &mut outgoing_frames,
                 repeat_pn,
@@ -3052,9 +2888,8 @@ mod tests {
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn role_collision_retry_processes_pending_outbound_channels() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, _channel_receiver) = setup_session();
 
         // Local client requests an outbound channel, triggering SABM(0).
@@ -3062,20 +2897,18 @@ mod tests {
         {
             let mut open_fut =
                 Box::pin(session.open_remote_channel(server_channel, Box::new(|_| Ok(()))));
-            exec.run_until_stalled(&mut open_fut).expect_pending("waiting for SABM(0)");
+            run_until_stalled(&mut open_fut).expect_pending("waiting for SABM(0)");
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::SetAsynchronousBalancedMode,
                 Some(DLCI::MUX_CONTROL_DLCI),
             );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(())));
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(())));
         }
         assert_eq!(session.role(), Role::Negotiating);
 
         // Role collision: peer also sends SABM(0), so we reply DM(0).
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
@@ -3090,7 +2923,7 @@ mod tests {
                     DLCI::MUX_CONTROL_DLCI,
                 )));
             assert_matches!(
-                exec.run_until_stalled(&mut dm_fut),
+                run_until_stalled(&mut dm_fut),
                 Poll::Ready(Ok(SessionEvent::Continue))
             );
         }
@@ -3104,16 +2937,14 @@ mod tests {
                     Role::Unassigned,
                     DLCI::MUX_CONTROL_DLCI,
                 )));
-            exec.run_until_stalled(&mut sabm_fut).expect_pending("waiting for UA(0)");
+            run_until_stalled(&mut sabm_fut).expect_pending("waiting for UA(0)");
             expect_frame(
-                &mut exec,
                 &mut outgoing_frames,
                 FrameData::UnnumberedAcknowledgement,
                 Some(DLCI::MUX_CONTROL_DLCI),
             );
-            exec.run_until_stalled(&mut sabm_fut).expect_pending("waiting for pending channel PN");
-            let pn_frame = exec
-                .run_until_stalled(&mut outgoing_frames.next())
+            run_until_stalled(&mut sabm_fut).expect_pending("waiting for pending channel PN");
+            let pn_frame = run_until_stalled(&mut outgoing_frames.next())
                 .expect("PN frame ready")
                 .expect("PN frame");
             let expected_dlci = server_channel.to_dlci(Role::Initiator).unwrap();
@@ -3125,7 +2956,7 @@ mod tests {
                 })) if pn.dlci == expected_dlci
             );
             assert_matches!(
-                exec.run_until_stalled(&mut sabm_fut),
+                run_until_stalled(&mut sabm_fut),
                 Poll::Ready(Ok(SessionEvent::Continue))
             );
         }
@@ -3134,9 +2965,7 @@ mod tests {
 
     #[test_case(Frame::make_ua_response; "ua")]
     #[test_case(Frame::make_dm_response; "dm")]
-    #[fuchsia::test]
     fn cancelled_outbound_open_sends_disc_on_ua(make_disc_response: fn(Role, DLCI) -> Frame) {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, _channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Initiator).is_ok());
 
@@ -3153,20 +2982,14 @@ mod tests {
                 server_channel,
                 Box::new(|_| Err(format_err!("client cancelled").into())),
             ));
-            exec.run_until_stalled(&mut open_fut).expect_pending("waiting for SABM");
-            expect_frame(
-                &mut exec,
-                &mut outgoing_frames,
-                FrameData::SetAsynchronousBalancedMode,
-                Some(dlci),
-            );
-            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(())));
+            run_until_stalled(&mut open_fut).expect_pending("waiting for SABM");
+            expect_frame(&mut outgoing_frames, FrameData::SetAsynchronousBalancedMode, Some(dlci));
+            assert_matches!(run_until_stalled(&mut open_fut), Poll::Ready(Ok(())));
         }
 
         // Peer responds with UA(dlci). Since delivering the channel to the cancelled client
         // fails, we must send DISC(dlci) so the DLC is not leaked on the peer.
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             Frame::make_ua_response(Role::Responder, dlci),
@@ -3185,13 +3008,10 @@ mod tests {
                     Ok(())
                 }),
             ));
-            assert_matches!(exec.run_until_stalled(&mut reopen_fut), Poll::Ready(Err(_)));
-            assert_matches!(
-                exec.run_until_stalled(&mut result_rx),
-                Poll::Ready(Ok(Err(Error::Failed)))
-            );
+            assert_matches!(run_until_stalled(&mut reopen_fut), Poll::Ready(Err(_)));
+            assert_matches!(run_until_stalled(&mut result_rx), Poll::Ready(Ok(Err(Error::Failed))));
         }
-        exec.run_until_stalled(&mut outgoing_frames.next())
+        run_until_stalled(&mut outgoing_frames.next())
             .expect_pending("must not send PN/SABM while DISC is outstanding");
 
         // Once the peer acknowledges DISC(dlci) with UA(dlci) or DM(dlci), reopening the same
@@ -3200,26 +3020,21 @@ mod tests {
             let mut resp_fut =
                 Box::pin(session.handle_frame(make_disc_response(Role::Responder, dlci)));
             assert_matches!(
-                exec.run_until_stalled(&mut resp_fut),
+                run_until_stalled(&mut resp_fut),
                 Poll::Ready(Ok(SessionEvent::Continue))
             );
         }
         {
             let mut reopen_fut =
                 Box::pin(session.open_remote_channel(server_channel, Box::new(|_| Ok(()))));
-            exec.run_until_stalled(&mut reopen_fut).expect_pending("waiting for PN");
-            expect_mux_command(
-                &mut exec,
-                &mut outgoing_frames,
-                MuxCommandMarker::ParameterNegotiation,
-            );
-            assert_matches!(exec.run_until_stalled(&mut reopen_fut), Poll::Ready(Ok(())));
+            run_until_stalled(&mut reopen_fut).expect_pending("waiting for PN");
+            expect_mux_command(&mut outgoing_frames, MuxCommandMarker::ParameterNegotiation);
+            assert_matches!(run_until_stalled(&mut reopen_fut), Poll::Ready(Ok(())));
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn mux_control_command_echo() {
-        let mut exec = fasync::TestExecutor::new();
         let (mut session, mut outgoing_frames, _channel_receiver) = setup_session();
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
@@ -3243,7 +3058,6 @@ mod tests {
                 command_response: CommandResponse::Response,
             }));
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             rpn_command,
@@ -3265,7 +3079,6 @@ mod tests {
                 command_response: CommandResponse::Response,
             }));
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             test_command,
@@ -3286,7 +3099,6 @@ mod tests {
                 command_response: CommandResponse::Response,
             }));
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             fcoff_command,
@@ -3307,7 +3119,6 @@ mod tests {
                 command_response: CommandResponse::Response,
             }));
         handle_and_expect_frame(
-            &mut exec,
             &mut session,
             &mut outgoing_frames,
             fcon_command,
@@ -3316,49 +3127,42 @@ mod tests {
     }
 
     #[track_caller]
-    fn send_raw_bytes(exec: &mut fasync::TestExecutor, remote: &mut FakeChannel, bytes: Vec<u8>) {
+    fn send_raw_bytes(remote: &mut FakeChannel, bytes: Vec<u8>) {
         let mut write_fut = pin!(remote.send(bytes));
-        exec.run_until_stalled(&mut write_fut)
+        run_until_stalled(&mut write_fut)
             .expect("write should complete")
             .expect("write should succeed");
     }
 
     #[track_caller]
-    fn expect_peer_frame_with_role(
-        exec: &mut fasync::TestExecutor,
-        remote: &mut FakeChannel,
-        sender_role: Role,
-    ) -> Frame {
-        let bytes = exec
-            .run_until_stalled(&mut remote.next())
+    fn expect_peer_frame_with_role(remote: &mut FakeChannel, sender_role: Role) -> Frame {
+        let bytes = run_until_stalled(&mut remote.next())
             .expect("frame ready")
             .expect("some bytes")
             .expect("ok bytes");
         Frame::parse(sender_role, /* credit_based_flow= */ false, &bytes).expect("valid frame")
     }
 
-    #[fuchsia::test]
+    #[test]
     fn inbound_malformed_four_byte_uih_frame_does_not_crash_session() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (local, mut remote) = FakeChannel::create();
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
             Session::<FakeChannel, ()>::create(PeerId(1), local, channel_open_fn);
 
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect_pending("session should remain active while remote is live");
 
         // Peer initiates multiplexer startup with raw SABM(0), transitioning Session to
         // Role::Responder where credit_based_flow() defaults to true.
-        send_raw_bytes(&mut exec, &mut remote, vec![0x03, 0x3F, 0x01, 0x1C]);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active after SABM");
-        let ua = expect_peer_frame_with_role(&mut exec, &mut remote, Role::Responder);
+        send_raw_bytes(&mut remote, vec![0x03, 0x3F, 0x01, 0x1C]);
+        run_until_stalled(&mut session_runner).expect_pending("session active after SABM");
+        let ua = expect_peer_frame_with_role(&mut remote, Role::Responder);
         assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
         {
             let mut lock_fut = pin!(session.inner.lock());
-            let inner = exec.run_until_stalled(&mut lock_fut).expect("session lock ready");
+            let inner = run_until_stalled(&mut lock_fut).expect("session lock ready");
             assert_eq!(inner.role(), Role::Responder);
             assert!(inner.credit_based_flow());
         }
@@ -3370,10 +3174,10 @@ mod tests {
             vec![0x0B, 0xFF, 0x00, 0x00],
             vec![0xF7, 0xFF, 0xFE, 0xFF],
         ] {
-            send_raw_bytes(&mut exec, &mut remote, malformed);
-            exec.run_until_stalled(&mut session_runner)
+            send_raw_bytes(&mut remote, malformed);
+            run_until_stalled(&mut session_runner)
                 .expect_pending("session must stay alive after malformed 4-byte UIH frame");
-            exec.run_until_stalled(&mut remote.next())
+            run_until_stalled(&mut remote.next())
                 .expect_pending("no response should be sent for BufferTooSmall parse error");
         }
 
@@ -3386,10 +3190,10 @@ mod tests {
                 command_response: CommandResponse::Command,
             },
         );
-        send_peer_frame(&mut exec, &mut remote, test_cmd);
-        exec.run_until_stalled(&mut session_runner)
+        send_peer_frame(&mut remote, test_cmd);
+        run_until_stalled(&mut session_runner)
             .expect_pending("session should still be active after Test command");
-        let response = expect_peer_frame_with_role(&mut exec, &mut remote, Role::Responder);
+        let response = expect_peer_frame_with_role(&mut remote, Role::Responder);
         assert_eq!(
             response.data,
             FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
@@ -3400,47 +3204,44 @@ mod tests {
 
         // Peer cleanly terminates the session with DISC(0).
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_disc_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI),
         );
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect("session should terminate cleanly after DISC(0)");
-        let disc_ua = expect_peer_frame_with_role(&mut exec, &mut remote, Role::Responder);
+        let disc_ua = expect_peer_frame_with_role(&mut remote, Role::Responder);
         assert_eq!(disc_ua.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(disc_ua.data, FrameData::UnnumberedAcknowledgement);
         assert!(remote.is_closed());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn outbound_malformed_four_byte_uih_frame_does_not_crash_session() {
-        let mut exec = fasync::TestExecutor::new();
-
         let (local, mut remote) = FakeChannel::create();
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
             Session::<FakeChannel, ()>::create(PeerId(2), local, channel_open_fn);
 
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect_pending("session should remain active while remote is live");
 
         // Local initiates multiplexer startup with SABM(0).
         {
             let mut start_fut = pin!(session.initiate_multiplexer_startup());
-            exec.run_until_stalled(&mut start_fut).expect("startup initiation should complete");
+            run_until_stalled(&mut start_fut).expect("startup initiation should complete");
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active after SABM");
-        let sabm = expect_peer_frame_with_role(&mut exec, &mut remote, Role::Unassigned);
+        run_until_stalled(&mut session_runner).expect_pending("session active after SABM");
+        let sabm = expect_peer_frame_with_role(&mut remote, Role::Unassigned);
         assert_eq!(sabm.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(sabm.data, FrameData::SetAsynchronousBalancedMode);
 
         // Peer responds with raw UA(0), transitioning Session to Role::Initiator where
         // credit_based_flow() defaults to true.
-        send_raw_bytes(&mut exec, &mut remote, vec![0x03, 0x73, 0x01, 0xD7]);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active after UA");
+        send_raw_bytes(&mut remote, vec![0x03, 0x73, 0x01, 0xD7]);
+        run_until_stalled(&mut session_runner).expect_pending("session active after UA");
         {
             let mut lock_fut = pin!(session.inner.lock());
-            let inner = exec.run_until_stalled(&mut lock_fut).expect("session lock ready");
+            let inner = run_until_stalled(&mut lock_fut).expect("session lock ready");
             assert_eq!(inner.role(), Role::Initiator);
             assert!(inner.credit_based_flow());
         }
@@ -3451,10 +3252,10 @@ mod tests {
             vec![0x0B, 0xFF, 0x00, 0x00],
             vec![0xF7, 0xFF, 0xFE, 0xFF],
         ] {
-            send_raw_bytes(&mut exec, &mut remote, malformed);
-            exec.run_until_stalled(&mut session_runner)
+            send_raw_bytes(&mut remote, malformed);
+            run_until_stalled(&mut session_runner)
                 .expect_pending("session must stay alive after malformed 4-byte UIH frame");
-            exec.run_until_stalled(&mut remote.next())
+            run_until_stalled(&mut remote.next())
                 .expect_pending("no response should be sent for BufferTooSmall parse error");
         }
 
@@ -3467,10 +3268,10 @@ mod tests {
                 command_response: CommandResponse::Command,
             },
         );
-        send_peer_frame(&mut exec, &mut remote, test_cmd);
-        exec.run_until_stalled(&mut session_runner)
+        send_peer_frame(&mut remote, test_cmd);
+        run_until_stalled(&mut session_runner)
             .expect_pending("session should still be active after Test command");
-        let response = expect_peer_frame_with_role(&mut exec, &mut remote, Role::Initiator);
+        let response = expect_peer_frame_with_role(&mut remote, Role::Initiator);
         assert_eq!(
             response.data,
             FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
@@ -3481,22 +3282,19 @@ mod tests {
 
         // Peer cleanly terminates the session with DISC(0).
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_disc_command(Role::Responder, DLCI::MUX_CONTROL_DLCI),
         );
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect("session should terminate cleanly after DISC(0)");
-        let disc_ua = expect_peer_frame_with_role(&mut exec, &mut remote, Role::Initiator);
+        let disc_ua = expect_peer_frame_with_role(&mut remote, Role::Initiator);
         assert_eq!(disc_ua.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(disc_ua.data, FrameData::UnnumberedAcknowledgement);
         assert!(remote.is_closed());
     }
 
     /// Creates a `Session` over `FakeChannel` and completes peer-initiated multiplexer startup.
-    fn setup_started_session(
-        exec: &mut fasync::TestExecutor,
-    ) -> (
+    fn setup_started_session() -> (
         Session<FakeChannel, ()>,
         SessionRunner,
         FakeChannel,
@@ -3508,12 +3306,11 @@ mod tests {
 
         // Start the multiplexer as Responder.
         send_peer_frame(
-            exec,
             &mut remote,
             Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
         );
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
-        let ua = expect_peer_frame(exec, &mut remote);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
+        let ua = expect_peer_frame(&mut remote);
         assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
 
@@ -3535,30 +3332,28 @@ mod tests {
 
     /// Verifies that the session remains responsive and terminates cleanly after a burst of peer
     /// frames that each require a response.
-    #[fuchsia::test]
+    #[test]
     fn session_handles_peer_frame_burst() {
         const BURSTS: usize = 20;
         const FRAMES_PER_BURST: usize = 5000;
 
-        let mut exec = fasync::TestExecutor::new();
-        let (session, mut session_runner, mut remote, _inbound_channels) =
-            setup_started_session(&mut exec);
+        let (session, mut session_runner, mut remote, _inbound_channels) = setup_started_session();
         let test_command_bytes = encode_mux_test_command(vec![0x00]);
 
         for burst in 0..BURSTS {
             for _ in 0..FRAMES_PER_BURST {
                 remote.write(&test_command_bytes).expect("burst write succeeds");
             }
-            exec.run_until_stalled(&mut session_runner)
+            run_until_stalled(&mut session_runner)
                 .expect_pending("session should remain active while remote is live");
 
-            while exec.run_until_stalled(&mut remote.next()).is_ready() {}
+            while run_until_stalled(&mut remote.next()).is_ready() {}
 
             remote.write(&test_command_bytes).expect("probe write succeeds");
-            exec.run_until_stalled(&mut session_runner)
+            run_until_stalled(&mut session_runner)
                 .expect_pending("session should remain active while remote is live");
             assert!(
-                exec.run_until_stalled(&mut remote.next()).is_ready(),
+                run_until_stalled(&mut remote.next()).is_ready(),
                 "session failed to respond to probe frame at burst {burst}"
             );
         }
@@ -3567,31 +3362,28 @@ mod tests {
             ServerChannel::try_from(1).expect("valid server channel"),
             Box::new(|_| Ok(())),
         ));
-        exec.run_until_stalled(&mut open_fut).expect("open_rfcomm_channel should complete");
+        run_until_stalled(&mut open_fut).expect("open_rfcomm_channel should complete");
 
         drop(remote);
-        exec.run_until_stalled(&mut session_runner)
-            .expect("session should terminate after peer drop");
+        run_until_stalled(&mut session_runner).expect("session should terminate after peer drop");
     }
 
     /// Verifies that a burst exceeding `MAX_CONCURRENT_FRAMES` preserves FIFO ordering with no
     /// dropped or duplicated responses.
-    #[fuchsia::test]
+    #[test]
     fn session_preserves_frame_order_under_burst() {
         const FRAME_COUNT: usize = MAX_CONCURRENT_FRAMES * 2;
 
-        let mut exec = fasync::TestExecutor::new();
-        let (_session, mut session_runner, mut remote, _inbound_channels) =
-            setup_started_session(&mut exec);
+        let (_session, mut session_runner, mut remote, _inbound_channels) = setup_started_session();
 
         for i in 0..FRAME_COUNT {
             let bytes = encode_mux_test_command(vec![i as u8]);
             remote.write(&bytes).expect("frame write succeeds");
         }
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
         for i in 0..FRAME_COUNT {
-            let response = expect_peer_frame(&mut exec, &mut remote);
+            let response = expect_peer_frame(&mut remote);
             assert_eq!(
                 response.data,
                 FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
@@ -3602,16 +3394,14 @@ mod tests {
                 }))
             );
         }
-        exec.run_until_stalled(&mut remote.next()).expect_pending("no extra responses expected");
+        run_until_stalled(&mut remote.next()).expect_pending("no extra responses expected");
     }
 
     /// Verifies that receiving `DISC(0)` during a peer frame burst still terminates the session
     /// cleanly even if additional frames are queued behind it.
-    #[fuchsia::test]
+    #[test]
     fn session_closes_cleanly_on_disc_during_burst() {
-        let mut exec = fasync::TestExecutor::new();
-        let (_session, mut session_runner, mut remote, _inbound_channels) =
-            setup_started_session(&mut exec);
+        let (_session, mut session_runner, mut remote, _inbound_channels) = setup_started_session();
         let test_command_bytes = encode_mux_test_command(vec![0x00]);
 
         for _ in 0..(MAX_CONCURRENT_FRAMES * 2) {
@@ -3625,11 +3415,11 @@ mod tests {
             remote.write(&test_command_bytes).expect("trailing frame write succeeds");
         }
 
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect("session should terminate cleanly on DISC(0)");
 
         let mut last_frame = None;
-        while let Poll::Ready(Some(Ok(bytes))) = exec.run_until_stalled(&mut remote.next()) {
+        while let Poll::Ready(Some(Ok(bytes))) = run_until_stalled(&mut remote.next()) {
             last_frame = Some(Frame::parse(Role::Responder, false, &bytes).expect("valid frame"));
         }
         let disc_ua = last_frame.expect("peer should receive UA(0)");
@@ -3641,28 +3431,23 @@ mod tests {
     /// Negotiates parameters and establishes an inbound user DLC on `user_dlci` for an already
     /// started session.
     fn establish_inbound_dlc(
-        exec: &mut fasync::TestExecutor,
         session_runner: &mut SessionRunner,
         remote: &mut FakeChannel,
         inbound_channels: &mut mpsc::Receiver<Result<FakeChannel, Error>>,
         user_dlci: DLCI,
     ) -> FakeChannel {
-        send_peer_frame(
-            exec,
-            remote,
-            make_dlc_pn_frame(CommandResponse::Command, user_dlci, true, 100),
-        );
-        exec.run_until_stalled(session_runner).expect_pending("session active");
-        let _pn_resp = expect_peer_frame(exec, remote);
+        send_peer_frame(remote, make_dlc_pn_frame(CommandResponse::Command, user_dlci, true, 100));
+        run_until_stalled(session_runner).expect_pending("session active");
+        let _pn_resp = expect_peer_frame(remote);
 
-        send_peer_frame(exec, remote, Frame::make_sabm_command(Role::Initiator, user_dlci));
-        exec.run_until_stalled(session_runner).expect_pending("session waiting on relay");
-        let client_channel = expect_channel(exec, inbound_channels);
-        exec.run_until_stalled(session_runner).expect_pending("session active");
-        let dlc_ua = expect_peer_frame(exec, remote);
+        send_peer_frame(remote, Frame::make_sabm_command(Role::Initiator, user_dlci));
+        run_until_stalled(session_runner).expect_pending("session waiting on relay");
+        let client_channel = expect_channel(inbound_channels);
+        run_until_stalled(session_runner).expect_pending("session active");
+        let dlc_ua = expect_peer_frame(remote);
         assert_eq!(dlc_ua.dlci, user_dlci);
         assert_eq!(dlc_ua.data, FrameData::UnnumberedAcknowledgement);
-        let _msc = expect_peer_frame(exec, remote);
+        let _msc = expect_peer_frame(remote);
 
         client_channel
     }
@@ -3670,13 +3455,11 @@ mod tests {
     /// Creates a `Session` over `FakeChannel`, completes peer-initiated multiplexer startup, and
     /// establishes an inbound user DLC on `user_dlci`.
     fn setup_session_with_inbound_dlc(
-        exec: &mut fasync::TestExecutor,
         user_dlci: DLCI,
     ) -> (Session<FakeChannel, ()>, SessionRunner, FakeChannel, FakeChannel) {
         let (session, mut session_runner, mut remote, mut inbound_channels) =
-            setup_started_session(exec);
+            setup_started_session();
         let client_channel = establish_inbound_dlc(
-            exec,
             &mut session_runner,
             &mut remote,
             &mut inbound_channels,
@@ -3687,17 +3470,15 @@ mod tests {
 
     /// Verifies that `SessionRunner` drives established DLC [`ChannelRunner`]s concurrently for
     /// bidirectional user data and tears them down cleanly when the session ends via `DISC(0)`.
-    #[fuchsia::test]
+    #[test]
     fn session_drives_dlc_data_and_closes_dlcs_on_session_disc() {
-        let mut exec = fasync::TestExecutor::new();
         let user_dlci = DLCI::try_from(8).unwrap();
         let (_session, mut session_runner, mut remote, mut client_channel) =
-            setup_session_with_inbound_dlc(&mut exec, user_dlci);
+            setup_session_with_inbound_dlc(user_dlci);
 
         // Peer -> client user data is driven by `SessionRunner`.
         let rx_payload = vec![0x01, 0x02, 0x03];
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_user_data_frame(
                 Role::Initiator,
@@ -3706,9 +3487,8 @@ mod tests {
                 Some(2),
             ),
         );
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
-        let received = exec
-            .run_until_stalled(&mut client_channel.next())
+        run_until_stalled(&mut session_runner).expect_pending("session active");
+        let received = run_until_stalled(&mut client_channel.next())
             .expect("client data ready")
             .expect("some bytes")
             .expect("ok bytes");
@@ -3717,10 +3497,9 @@ mod tests {
         // Client -> peer user data is driven by `SessionRunner`.
         let tx_payload = vec![0x09, 0x08, 0x07, 0x06];
         let mut send_fut = pin!(client_channel.send(tx_payload.clone()));
-        exec.run_until_stalled(&mut send_fut).expect("client send ready").expect("client send ok");
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
-        let outgoing_bytes = exec
-            .run_until_stalled(&mut remote.next())
+        run_until_stalled(&mut send_fut).expect("client send ready").expect("client send ok");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
+        let outgoing_bytes = run_until_stalled(&mut remote.next())
             .expect("peer frame ready")
             .expect("some bytes")
             .expect("ok bytes");
@@ -3733,13 +3512,12 @@ mod tests {
         // Peer sends DISC(0) while the DLC is still open. `SessionRunner` must terminate cleanly,
         // flush UA(0), close L2CAP, and drop the DLC runner so the local client channel closes.
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_disc_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI),
         );
-        exec.run_until_stalled(&mut session_runner)
+        run_until_stalled(&mut session_runner)
             .expect("session should terminate on DISC(0) with open DLC");
-        let disc_ua = expect_peer_frame(&mut exec, &mut remote);
+        let disc_ua = expect_peer_frame(&mut remote);
         assert_eq!(disc_ua.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(disc_ua.data, FrameData::UnnumberedAcknowledgement);
         assert!(remote.is_closed());
@@ -3748,31 +3526,25 @@ mod tests {
 
     /// Verifies that peer `DISC` on a user DLCI aborts only that DLC's runner, closes its local
     /// client channel without emitting a spurious `DISC`, and keeps the session alive.
-    #[fuchsia::test]
+    #[test]
     fn session_closes_single_dlc_on_peer_disc_without_closing_session() {
-        let mut exec = fasync::TestExecutor::new();
         let user_dlci = DLCI::try_from(8).unwrap();
         let (_session, mut session_runner, mut remote, client_channel) =
-            setup_session_with_inbound_dlc(&mut exec, user_dlci);
+            setup_session_with_inbound_dlc(user_dlci);
 
-        send_peer_frame(
-            &mut exec,
-            &mut remote,
-            Frame::make_disc_command(Role::Initiator, user_dlci),
-        );
-        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+        send_peer_frame(&mut remote, Frame::make_disc_command(Role::Initiator, user_dlci));
+        run_until_stalled(&mut session_runner).expect_pending("session stays active");
 
-        let ua = expect_peer_frame(&mut exec, &mut remote);
+        let ua = expect_peer_frame(&mut remote);
         assert_eq!(ua.dlci, user_dlci);
         assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
         // Aborting the DLC runner must not emit a spurious DISC frame back to the peer.
-        exec.run_until_stalled(&mut remote.next()).expect_pending("no spurious DISC");
+        run_until_stalled(&mut remote.next()).expect_pending("no spurious DISC");
         assert!(client_channel.is_closed());
 
         // The session remains responsive to subsequent control frames.
         let test_params = TestCommandParams { test_pattern: vec![0xAA, 0xBB] };
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_mux_command(
                 Role::Initiator,
@@ -3782,8 +3554,8 @@ mod tests {
                 },
             ),
         );
-        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
-        let resp = expect_peer_frame(&mut exec, &mut remote);
+        run_until_stalled(&mut session_runner).expect_pending("session stays active");
+        let resp = expect_peer_frame(&mut remote);
         assert_eq!(
             resp.data,
             FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
@@ -3795,50 +3567,44 @@ mod tests {
 
     /// Verifies that dropping the local client channel emits `DISC` over L2CAP while keeping the
     /// session active.
-    #[fuchsia::test]
+    #[test]
     fn session_sends_disc_when_local_dlc_closes_without_closing_session() {
-        let mut exec = fasync::TestExecutor::new();
         let user_dlci = DLCI::try_from(8).unwrap();
         let (session, mut session_runner, mut remote, client_channel) =
-            setup_session_with_inbound_dlc(&mut exec, user_dlci);
+            setup_session_with_inbound_dlc(user_dlci);
 
         drop(client_channel);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+        run_until_stalled(&mut session_runner).expect_pending("session stays active");
 
-        let disc = expect_peer_frame(&mut exec, &mut remote);
+        let disc = expect_peer_frame(&mut remote);
         assert_eq!(disc.dlci, user_dlci);
         assert_eq!(disc.data, FrameData::Disconnect);
 
-        send_peer_frame(
-            &mut exec,
-            &mut remote,
-            Frame::make_ua_response(Role::Initiator, user_dlci),
-        );
-        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+        send_peer_frame(&mut remote, Frame::make_ua_response(Role::Initiator, user_dlci));
+        run_until_stalled(&mut session_runner).expect_pending("session stays active");
 
         let mut lock_fut = pin!(session.inner.lock());
-        let mut inner = exec.run_until_stalled(&mut lock_fut).expect("session lock ready");
+        let mut inner = run_until_stalled(&mut lock_fut).expect("session lock ready");
         assert!(!inner.multiplexer().dlci_established(&user_dlci));
     }
 
     /// Verifies that dropping `Session` aborts `SessionRunner` and closes both L2CAP and open DLC
     /// client channels, and dropping `SessionRunner` directly closes both immediately.
-    #[fuchsia::test]
+    #[test]
     fn dropping_session_or_runner_closes_open_dlc_channels() {
-        let mut exec = fasync::TestExecutor::new();
         let user_dlci = DLCI::try_from(8).unwrap();
 
         // Case 1: Dropping `Session` aborts `SessionRunner` and closes open DLC channels on poll.
         let (session, mut session_runner, remote, client_channel) =
-            setup_session_with_inbound_dlc(&mut exec, user_dlci);
+            setup_session_with_inbound_dlc(user_dlci);
         drop(session);
-        exec.run_until_stalled(&mut session_runner).expect("session runner aborted");
+        run_until_stalled(&mut session_runner).expect("session runner aborted");
         assert!(remote.is_closed());
         assert!(client_channel.is_closed());
 
         // Case 2: Dropping `SessionRunner` closes L2CAP and open DLC channels immediately.
         let (_session, session_runner, remote, client_channel) =
-            setup_session_with_inbound_dlc(&mut exec, user_dlci);
+            setup_session_with_inbound_dlc(user_dlci);
         drop(session_runner);
         assert!(remote.is_closed());
         assert!(client_channel.is_closed());
@@ -3846,30 +3612,18 @@ mod tests {
 
     /// Verifies that `SessionRunner` drives multiple concurrent DLCs independently: data flows on
     /// both DLCs, and closing one DLC does not disrupt the other.
-    #[fuchsia::test]
+    #[test]
     fn session_drives_multiple_concurrent_dlcs() {
-        let mut exec = fasync::TestExecutor::new();
         let (dlci1, dlci2) = (DLCI::try_from(8).unwrap(), DLCI::try_from(10).unwrap());
         let (_session, mut session_runner, mut remote, mut inbound_channels) =
-            setup_started_session(&mut exec);
-        let mut dlc1 = establish_inbound_dlc(
-            &mut exec,
-            &mut session_runner,
-            &mut remote,
-            &mut inbound_channels,
-            dlci1,
-        );
-        let mut dlc2 = establish_inbound_dlc(
-            &mut exec,
-            &mut session_runner,
-            &mut remote,
-            &mut inbound_channels,
-            dlci2,
-        );
+            setup_started_session();
+        let mut dlc1 =
+            establish_inbound_dlc(&mut session_runner, &mut remote, &mut inbound_channels, dlci1);
+        let mut dlc2 =
+            establish_inbound_dlc(&mut session_runner, &mut remote, &mut inbound_channels, dlci2);
 
         // Relay data on both DLCs concurrently (RX on DLC 1, TX on DLC 2).
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_user_data_frame(
                 Role::Initiator,
@@ -3879,17 +3633,13 @@ mod tests {
             ),
         );
         let mut send_dlc2 = pin!(dlc2.send(vec![0x33, 0x44]));
-        exec.run_until_stalled(&mut send_dlc2).expect("dlc2 send ready").expect("dlc2 send ok");
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut send_dlc2).expect("dlc2 send ready").expect("dlc2 send ok");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
-        let rx1 = exec
-            .run_until_stalled(&mut dlc1.next())
-            .expect("dlc1 rx ready")
-            .expect("some")
-            .expect("ok");
+        let rx1 =
+            run_until_stalled(&mut dlc1.next()).expect("dlc1 rx ready").expect("some").expect("ok");
         assert_eq!(rx1, vec![0x11, 0x22]);
-        let tx2_bytes = exec
-            .run_until_stalled(&mut remote.next())
+        let tx2_bytes = run_until_stalled(&mut remote.next())
             .expect("dlc2 tx ready")
             .expect("some")
             .expect("ok");
@@ -3900,13 +3650,12 @@ mod tests {
         // Close DLC 2 locally; peer receives DISC(dlci2) and DLC 1 keeps relaying in both
         // directions.
         drop(dlc2);
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
-        let disc2 = expect_peer_frame(&mut exec, &mut remote);
+        run_until_stalled(&mut session_runner).expect_pending("session active");
+        let disc2 = expect_peer_frame(&mut remote);
         assert_eq!(disc2.dlci, dlci2);
         assert_eq!(disc2.data, FrameData::Disconnect);
 
         send_peer_frame(
-            &mut exec,
             &mut remote,
             Frame::make_user_data_frame(
                 Role::Initiator,
@@ -3916,17 +3665,13 @@ mod tests {
             ),
         );
         let mut send_dlc1 = pin!(dlc1.send(vec![0x66]));
-        exec.run_until_stalled(&mut send_dlc1).expect("dlc1 send ready").expect("dlc1 send ok");
-        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        run_until_stalled(&mut send_dlc1).expect("dlc1 send ready").expect("dlc1 send ok");
+        run_until_stalled(&mut session_runner).expect_pending("session active");
 
-        let rx1_after = exec
-            .run_until_stalled(&mut dlc1.next())
-            .expect("dlc1 rx ready")
-            .expect("some")
-            .expect("ok");
+        let rx1_after =
+            run_until_stalled(&mut dlc1.next()).expect("dlc1 rx ready").expect("some").expect("ok");
         assert_eq!(rx1_after, vec![0x55]);
-        let tx1_bytes = exec
-            .run_until_stalled(&mut remote.next())
+        let tx1_bytes = run_until_stalled(&mut remote.next())
             .expect("dlc1 tx ready")
             .expect("some")
             .expect("ok");

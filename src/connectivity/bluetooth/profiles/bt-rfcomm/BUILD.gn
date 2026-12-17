@@ -168,6 +168,7 @@ if (is_fuchsia) {
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
              "//src/lib/fuchsia-sync",
              "//third_party/rust_crates:assert_matches",
+             "//third_party/rust_crates:futures-test",
              "//third_party/rust_crates:test-case",
            ]
     source_root = "src/main.rs"

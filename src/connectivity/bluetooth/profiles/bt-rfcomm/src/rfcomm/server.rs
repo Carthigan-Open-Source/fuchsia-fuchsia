@@ -366,18 +366,16 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use async_utils::PollExt;
     use bt_rfcomm::frame::mux_commands::*;
     use bt_rfcomm::frame::*;
     use bt_rfcomm::{DLCI, Role};
-    use diagnostics_assertions::assert_data_tree;
-    use fuchsia_async as fasync;
     use futures::channel::{mpsc, oneshot};
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
 
     use crate::rfcomm::test_util::{
-        FakeChannel, expect_frame_received_by_peer, expect_peer_frame, inspect, send_peer_frame,
+        FakeChannel, PollExt, expect_frame_received_by_peer, expect_peer_frame, run_ready,
+        run_until_stalled, send_peer_frame,
     };
 
     fn inbound_channel_relay() -> (
@@ -392,71 +390,61 @@ mod tests {
         (f, rx)
     }
 
-    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<FakeChannel, ()>) {
-        let exec = fasync::TestExecutor::new();
-        let rfcomm = RfcommServer::new();
-        (exec, rfcomm)
-    }
-
-    #[fuchsia::test]
-    async fn test_allocate_server_channel() {
+    #[test]
+    fn test_allocate_server_channel() {
         let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
 
         let expected_free_channels = ServerChannel::all().count();
-        assert_eq!(rfcomm.available_server_channels().await, expected_free_channels);
+        assert_eq!(run_ready(rfcomm.available_server_channels()), expected_free_channels);
 
         // Allocating a server channel should be OK.
-        let first_channel = rfcomm
-            .allocate_server_channel(Box::new(|_, _, _| Ok(())), SecurityRequirements::default())
-            .await
+        let first_channel =
+            run_ready(rfcomm.allocate_server_channel(
+                Box::new(|_, _, _| Ok(())),
+                SecurityRequirements::default(),
+            ))
             .expect("should allocate");
 
         // Allocate the remaining n-1 channels.
         let mut n = expected_free_channels - 1;
         while n > 0 {
             assert!(
-                rfcomm
-                    .allocate_server_channel(
-                        Box::new(|_, _, _| Ok(())),
-                        SecurityRequirements::default(),
-                    )
-                    .await
-                    .is_some()
+                run_ready(rfcomm.allocate_server_channel(
+                    Box::new(|_, _, _| Ok(())),
+                    SecurityRequirements::default(),
+                ))
+                .is_some()
             );
             n -= 1;
         }
 
         // Allocating another should fail.
-        assert_eq!(rfcomm.available_server_channels().await, 0);
+        assert_eq!(run_ready(rfcomm.available_server_channels()), 0);
         assert!(
-            rfcomm
-                .allocate_server_channel(
-                    Box::new(|_, _, _| Ok(())),
-                    SecurityRequirements::default(),
-                )
-                .await
-                .is_none()
+            run_ready(rfcomm.allocate_server_channel(
+                Box::new(|_, _, _| Ok(())),
+                SecurityRequirements::default(),
+            ))
+            .is_none()
         );
 
         // De-allocating should work.
         let single_channel = vec![first_channel].into_iter().collect();
-        rfcomm.free_server_channels(&single_channel).await;
+        run_ready(rfcomm.free_server_channels(&single_channel));
 
         // We should be able to allocate another now that space has freed.
         assert!(
-            rfcomm
-                .allocate_server_channel(
-                    Box::new(|_, _, _| Ok(())),
-                    SecurityRequirements::default(),
-                )
-                .await
-                .is_some()
+            run_ready(rfcomm.allocate_server_channel(
+                Box::new(|_, _, _| Ok(())),
+                SecurityRequirements::default(),
+            ))
+            .is_some()
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_new_l2cap_connection() {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
 
         let id = PeerId(123);
         let (mut remote, channel) = FakeChannel::create();
@@ -466,19 +454,17 @@ mod tests {
 
         // The Session should still be active.
         assert!(rfcomm.is_active_session(&id));
-        exec.run_until_stalled(&mut session_fut).expect_pending("session should be active");
+        run_until_stalled(&mut session_fut).expect_pending("session should be active");
         assert!(!session_fut.is_terminated());
 
         // Simulate peer sending RFCOMM data to the session - should be OK.
         let buf = [0x00, 0x00, 0x00];
         let mut write_fut = remote.send(buf.to_vec());
-        exec.run_until_stalled(&mut write_fut)
-            .expect("should be ready")
-            .expect("write should succeed");
+        run_until_stalled(&mut write_fut).expect("should be ready").expect("write should succeed");
 
         // Remote peer disconnects - drive the background processing task to detect disconnection.
         drop(remote);
-        exec.run_until_stalled(&mut session_fut).expect("session future should finish");
+        run_until_stalled(&mut session_fut).expect("session future should finish");
         assert!(session_fut.is_terminated());
 
         // The session should be inactive now.
@@ -487,16 +473,16 @@ mod tests {
         assert!(!rfcomm.is_active_session(&id));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_new_rfcomm_channel_is_relayed_to_client() {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
 
         // Profile-client reserves a server channel.
         let (deliver_fn, mut delivered_channels) = inbound_channel_relay();
         let first_channel = {
             let fut = rfcomm.allocate_server_channel(deliver_fn, SecurityRequirements::default());
             let mut fut = pin!(fut);
-            match exec.run_until_stalled(&mut fut) {
+            match run_until_stalled(&mut fut) {
                 Poll::Ready(Some(sc)) => sc,
                 x => panic!("Expected server channel but got {:?}", x),
             }
@@ -504,8 +490,7 @@ mod tests {
 
         let profile_client_fut = delivered_channels.next();
         let mut profile_client_fut = pin!(profile_client_fut);
-        exec.run_until_stalled(&mut profile_client_fut)
-            .expect_pending("waiting for connection request");
+        run_until_stalled(&mut profile_client_fut).expect_pending("waiting for connection request");
 
         // Start up a session with remote peer.
         let id = PeerId(1);
@@ -513,124 +498,362 @@ mod tests {
         let mut session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        run_until_stalled(&mut session_fut).expect_pending("session active");
         assert!(rfcomm.is_active_session(&id));
 
         // Remote peer requests to start up session multiplexer.
         let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, sabm);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        send_peer_frame(&mut remote, sabm);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
         // Expect to send a positive response to the peer.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
 
         // Remote peer requests to open an RFCOMM channel.
         let user_dlci = first_channel.to_dlci(Role::Responder).unwrap();
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
-        send_peer_frame(&mut exec, &mut remote, user_sabm);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        send_peer_frame(&mut remote, user_sabm);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
         // Expect to send a positive response to the peer.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
+        expect_frame_received_by_peer(&mut remote);
 
         // The Session should open a new RFCOMM channel for the provided `user_dlci`, and
         // the Channel should be relayed to the profile client.
         assert_matches!(
-            exec.run_until_stalled(&mut profile_client_fut),
+            run_until_stalled(&mut profile_client_fut),
             Poll::Ready(Some((peer_id, server_channel, _)))
                 if peer_id == id && server_channel == first_channel
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_register_and_deliver_inbound_channel_to_clients() {
-        let mut exec = fasync::TestExecutor::new();
-        exec.run_singlethreaded(async move {
-            let clients = Clients::<FakeChannel, ()>::new();
+        let clients = Clients::<FakeChannel, ()>::new();
 
-            // Initial capacity is the range of all valid Server Channels (1..30).
-            let mut expected_space = 30;
-            assert_eq!(clients.available_space().await, expected_space);
+        // Initial capacity is the range of all valid Server Channels (1..30).
+        let mut expected_space = 30;
+        assert_eq!(run_ready(clients.available_space()), expected_space);
 
-            // Attempting to deliver an inbound channel for an unregistered ServerChannel should be
-            // an error.
-            let random_server_channel = ServerChannel::try_from(10).unwrap();
-            let (local, _remote) = FakeChannel::create();
-            assert!(
-                clients
-                    .deliver_channel(
-                        PeerId(1),
-                        random_server_channel,
-                        local,
-                        SecurityRequirements::default(),
-                    )
-                    .await
-                    .is_err()
-            );
+        // Attempting to deliver an inbound channel for an unregistered ServerChannel should be
+        // an error.
+        let random_server_channel = ServerChannel::try_from(10).unwrap();
+        let (local, _remote) = FakeChannel::create();
+        assert!(
+            run_ready(clients.deliver_channel(
+                PeerId(1),
+                random_server_channel,
+                local,
+                SecurityRequirements::default(),
+            ))
+            .is_err()
+        );
 
-            // Registering a new client should be OK.
-            let (deliver_fn, rx) = inbound_channel_relay();
-            let server_channel =
-                clients.new_client(deliver_fn, SecurityRequirements::default()).await.unwrap();
-            expected_space -= 1;
-            assert_eq!(clients.available_space().await, expected_space);
+        // Registering a new client should be OK.
+        let (deliver_fn, rx) = inbound_channel_relay();
+        let server_channel =
+            run_ready(clients.new_client(deliver_fn, SecurityRequirements::default())).unwrap();
+        expected_space -= 1;
+        assert_eq!(run_ready(clients.available_space()), expected_space);
 
-            // Delivering channel to registered client should be OK.
-            let (local, _remote) = FakeChannel::create();
-            assert!(
-                clients
-                    .deliver_channel(
-                        PeerId(1),
-                        server_channel,
-                        local,
-                        SecurityRequirements::default(),
-                    )
-                    .await
-                    .is_ok()
-            );
+        // Delivering channel to registered client should be OK.
+        let (local, _remote) = FakeChannel::create();
+        assert!(
+            run_ready(clients.deliver_channel(
+                PeerId(1),
+                server_channel,
+                local,
+                SecurityRequirements::default(),
+            ))
+            .is_ok()
+        );
 
-            // Client disconnects - delivering a new channel should fail.
-            drop(rx);
-            let (local, _remote) = FakeChannel::create();
-            assert!(
-                clients
-                    .deliver_channel(
-                        PeerId(1),
-                        server_channel,
-                        local,
-                        SecurityRequirements::default(),
-                    )
-                    .await
-                    .is_err()
-            );
+        // Client disconnects - delivering a new channel should fail.
+        drop(rx);
+        let (local, _remote) = FakeChannel::create();
+        assert!(
+            run_ready(clients.deliver_channel(
+                PeerId(1),
+                server_channel,
+                local,
+                SecurityRequirements::default(),
+            ))
+            .is_err()
+        );
 
-            // Registering a client with security requirements enforces session security on delivery.
-            let (deliver_sec, mut sec_rx) = inbound_channel_relay();
-            let reqs = SecurityRequirements {
-                authentication_required: true,
-                secure_connections_required: true,
-            };
-            let sec_channel = clients.new_client(deliver_sec, reqs).await.unwrap();
-            let (local, _remote) = FakeChannel::create();
-            assert!(
-                clients
-                    .deliver_channel(
-                        PeerId(1),
-                        sec_channel,
-                        local,
-                        SecurityRequirements::default(),
-                    )
-                    .await
-                    .is_err()
-            );
-            assert!(sec_rx.next().now_or_never().is_none());
+        // Registering a client with security requirements enforces session security on delivery.
+        let (deliver_sec, mut sec_rx) = inbound_channel_relay();
+        let reqs = SecurityRequirements {
+            authentication_required: true,
+            secure_connections_required: true,
+        };
+        let sec_channel = run_ready(clients.new_client(deliver_sec, reqs)).unwrap();
+        let (local, _remote) = FakeChannel::create();
+        assert!(
+            run_ready(clients.deliver_channel(
+                PeerId(1),
+                sec_channel,
+                local,
+                SecurityRequirements::default(),
+            ))
+            .is_err()
+        );
+        assert!(sec_rx.next().now_or_never().is_none());
 
-            let (local, _remote) = FakeChannel::create();
-            assert!(clients.deliver_channel(PeerId(1), sec_channel, local, reqs).await.is_ok());
-            assert_matches!(
-                sec_rx.next().await,
-                Some((PeerId(1), ch, _)) if ch == sec_channel
-            );
-        })
+        let (local, _remote) = FakeChannel::create();
+        assert!(run_ready(clients.deliver_channel(PeerId(1), sec_channel, local, reqs)).is_ok());
+        assert_matches!(
+            run_ready(sec_rx.next()),
+            Some((PeerId(1), ch, _)) if ch == sec_channel
+        );
     }
+
+    /// Returns a `OutboundChannelFn` and a `oneshot::Receiver` that resolves with the requested
+    /// channel or error.
+    fn make_channel_request()
+    -> (OutboundChannelFn<FakeChannel>, oneshot::Receiver<Result<FakeChannel, RfcommError>>) {
+        let (tx, rx) = oneshot::channel();
+        let f =
+            Box::new(move |res| tx.send(res).map_err(|e| RfcommError::from(format_err!("{e:?}"))));
+        (f, rx)
+    }
+
+    #[test]
+    fn test_request_outbound_connection_succeeds() {
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
+
+        // Start up a session with remote peer.
+        let id = PeerId(1);
+        let local_max_packet_size: usize = 700;
+        let (local, mut remote) = FakeChannel::create_with_max_tx(local_max_packet_size);
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        // Simulate a client connect request.
+        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
+        run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
+        // We expect the open channel request to be OK - still awaiting the channel.
+        let server_channel = ServerChannel::try_from(9).unwrap();
+        let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
+        let mut outbound_fut =
+            Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, channel_request_fn));
+        assert_matches!(run_until_stalled(&mut outbound_fut), Poll::Ready(Ok(_)));
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+        run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
+
+        // Expect to send a frame to the peer - SABM for mux startup.
+        expect_frame_received_by_peer(&mut remote);
+        // Simulate peer responding positively.
+        let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        // Expect to send a frame to peer - parameter negotiation.
+        expect_frame_received_by_peer(&mut remote);
+        // Simulate peer responding positively with a larger max packet size.
+        let data = MuxCommand {
+            params: MuxCommandParams::ParameterNegotiation(ParameterNegotiationParams {
+                dlci: expected_dlci,
+                credit_based_flow_handshake: CreditBasedFlowHandshake::SupportedResponse,
+                priority: 12,
+                max_frame_size: 900,
+                initial_credits: 1,
+            }),
+            command_response: CommandResponse::Response,
+        };
+        let pn_response = Frame::make_mux_command(Role::Responder, data);
+        send_peer_frame(&mut remote, pn_response);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        // Expect to send a frame to peer - SABM for channel opening.
+        expect_frame_received_by_peer(&mut remote);
+        // Simulate peer responding positively.
+        let ua = Frame::make_ua_response(Role::Responder, expected_dlci);
+        send_peer_frame(&mut remote, ua);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        // The channel should be established and relayed to the client that requested it.
+        let channel_held_by_client = match run_until_stalled(&mut connect_request_fut) {
+            Poll::Ready(Ok(Ok(c))) => c,
+            x => panic!("Expected future ready with channel, got: {x:?}"),
+        };
+        // The reported max TX should be our preferred max TX since ours is smaller. Less 6 bytes
+        // for the RFCOMM header.
+        let expected_rfcomm_max_tx = local_max_packet_size - 6;
+        assert_eq!(channel_held_by_client.max_tx_packet_size(), expected_rfcomm_max_tx);
+    }
+
+    #[test]
+    fn test_request_outbound_connection_invalid_peer() {
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
+
+        // Simulate a client connect request.
+        let random_id = PeerId(41);
+        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
+        run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
+
+        // We expect the open channel request to fail.
+        let server_channel = ServerChannel::try_from(8).unwrap();
+        let mut outbound_fut =
+            Box::pin(rfcomm.open_rfcomm_channel(random_id, server_channel, channel_request_fn));
+        assert_matches!(run_until_stalled(&mut outbound_fut), Poll::Ready(Err(_)));
+        // Responder should be notified of failure.
+        assert_matches!(run_until_stalled(&mut connect_request_fut), Poll::Ready(Ok(Err(_))));
+    }
+
+    #[test]
+    fn dropping_session_future_detaches_and_closes_session() {
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
+
+        let id = PeerId(1);
+        let (local, remote) = FakeChannel::create();
+        let session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
+        assert!(rfcomm.is_active_session(&id));
+        assert!(!remote.is_closed());
+
+        // Dropping `SessionFuture` detaches the session from `RfcommServer` and closes L2CAP.
+        drop(session_fut);
+        assert!(!rfcomm.is_active_session(&id));
+        assert!(remote.is_closed());
+
+        // Peer can reconnect cleanly after the previous `SessionFuture` was dropped.
+        let (local2, _remote2) = FakeChannel::create();
+        let _session_fut2 = rfcomm
+            .new_l2cap_connection(id, local2, SecurityRequirements::default())
+            .expect("reconnection should succeed");
+        assert!(rfcomm.is_active_session(&id));
+    }
+
+    #[test]
+    fn test_disconnect_session_no_active_session() {
+        let rfcomm = RfcommServer::<FakeChannel, ()>::new();
+        let mut disconnect_fut = pin!(rfcomm.disconnect_session(PeerId(1)));
+        assert_matches!(
+            run_until_stalled(&mut disconnect_fut),
+            Poll::Ready(Err(RfcommError::NoActiveSession))
+        );
+    }
+
+    #[test]
+    fn test_disconnect_session() {
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
+        let id = PeerId(1);
+
+        // Start a session and establish the session multiplexer.
+        let (local, mut remote) = FakeChannel::create();
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut remote, sabm);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+        let ua = expect_peer_frame(&mut remote);
+        assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
+
+        // Requesting disconnect sends DISC(0) to the remote peer.
+        let mut disconnect_fut = pin!(rfcomm.disconnect_session(id));
+        assert_matches!(run_until_stalled(&mut disconnect_fut), Poll::Ready(Ok(())));
+        run_until_stalled(&mut session_fut).expect_pending("session awaits DISC ack");
+
+        let disc = expect_peer_frame(&mut remote);
+        assert_eq!(disc.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(disc.data, FrameData::Disconnect);
+    }
+
+    #[test]
+    fn test_send_remote_line_status_no_active_session() {
+        let rfcomm = RfcommServer::<FakeChannel, ()>::new();
+        let server_channel = ServerChannel::try_from(1).unwrap();
+        let mut rls_fut = pin!(rfcomm.send_remote_line_status(
+            PeerId(1),
+            server_channel,
+            Some(RlsError::Overrun)
+        ));
+        assert_matches!(
+            run_until_stalled(&mut rls_fut),
+            Poll::Ready(Err(RfcommError::NoActiveSession))
+        );
+    }
+
+    #[test]
+    fn test_send_remote_line_status() {
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
+        let id = PeerId(1);
+
+        // Allocate a server channel for an inbound DLC.
+        let (deliver_fn, mut delivered_channels) = inbound_channel_relay();
+        let server_channel =
+            run_ready(rfcomm.allocate_server_channel(deliver_fn, SecurityRequirements::default()))
+                .expect("server channel");
+
+        // Start a session, establish the multiplexer, and open the DLC.
+        let (local, mut remote) = FakeChannel::create();
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let mux_sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut remote, mux_sabm);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+        let mux_ua = expect_peer_frame(&mut remote);
+        assert_eq!(mux_ua.data, FrameData::UnnumberedAcknowledgement);
+
+        let user_dlci = server_channel.to_dlci(Role::Responder).unwrap();
+        let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
+        send_peer_frame(&mut remote, user_sabm);
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+        let user_ua = expect_peer_frame(&mut remote);
+        assert_eq!(user_ua.dlci, user_dlci);
+        assert_eq!(user_ua.data, FrameData::UnnumberedAcknowledgement);
+        // Drain the ModemStatus command sent after establishing the DLC.
+        let msc = expect_peer_frame(&mut remote);
+        assert_matches!(
+            msc.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::ModemStatus(_),
+                ..
+            }))
+        );
+        let _delivered_channel = assert_matches!(
+            run_until_stalled(&mut delivered_channels.next()),
+            Poll::Ready(Some((_, _, c))) => c
+        );
+
+        // Sending RLS on an active session sends an RLS mux command on DLCI(0).
+        let mut rls_fut =
+            pin!(rfcomm.send_remote_line_status(id, server_channel, Some(RlsError::Overrun)));
+        assert_matches!(run_until_stalled(&mut rls_fut), Poll::Ready(Ok(())));
+        run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let rls_frame = expect_peer_frame(&mut remote);
+        assert_eq!(rls_frame.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(
+            rls_frame.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::RemoteLineStatus(RemoteLineStatusParams::new(
+                    user_dlci,
+                    Some(RlsError::Overrun),
+                )),
+                command_response: CommandResponse::Command,
+            }))
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "fuchsia"))]
+mod inspect_tests {
+    use super::*;
+
+    use diagnostics_assertions::assert_data_tree;
+    use fuchsia_async as fasync;
+
+    use crate::rfcomm::test_util::{FakeChannel, inspect};
 
     #[fuchsia::test]
     async fn clients_inspect_tree() {
@@ -678,100 +901,6 @@ mod tests {
         });
     }
 
-    /// Returns a `OutboundChannelFn` and a `oneshot::Receiver` that resolves with the requested
-    /// channel or error.
-    fn make_channel_request()
-    -> (OutboundChannelFn<FakeChannel>, oneshot::Receiver<Result<FakeChannel, RfcommError>>) {
-        let (tx, rx) = oneshot::channel();
-        let f =
-            Box::new(move |res| tx.send(res).map_err(|e| RfcommError::from(format_err!("{e:?}"))));
-        (f, rx)
-    }
-
-    #[fuchsia::test]
-    fn test_request_outbound_connection_succeeds() {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
-
-        // Start up a session with remote peer.
-        let id = PeerId(1);
-        let local_max_packet_size: usize = 700;
-        let (local, mut remote) = FakeChannel::create_with_max_tx(local_max_packet_size);
-        let mut session_fut = rfcomm
-            .new_l2cap_connection(id, local, SecurityRequirements::default())
-            .expect("new connection should succeed");
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        // Simulate a client connect request.
-        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
-        exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
-        // We expect the open channel request to be OK - still awaiting the channel.
-        let server_channel = ServerChannel::try_from(9).unwrap();
-        let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
-        let mut outbound_fut =
-            Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, channel_request_fn));
-        assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Ok(_)));
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-        exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
-
-        // Expect to send a frame to the peer - SABM for mux startup.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
-        // Simulate peer responding positively.
-        let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        // Expect to send a frame to peer - parameter negotiation.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
-        // Simulate peer responding positively with a larger max packet size.
-        let data = MuxCommand {
-            params: MuxCommandParams::ParameterNegotiation(ParameterNegotiationParams {
-                dlci: expected_dlci,
-                credit_based_flow_handshake: CreditBasedFlowHandshake::SupportedResponse,
-                priority: 12,
-                max_frame_size: 900,
-                initial_credits: 1,
-            }),
-            command_response: CommandResponse::Response,
-        };
-        let pn_response = Frame::make_mux_command(Role::Responder, data);
-        send_peer_frame(&mut exec, &mut remote, pn_response);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        // Expect to send a frame to peer - SABM for channel opening.
-        expect_frame_received_by_peer(&mut exec, &mut remote);
-        // Simulate peer responding positively.
-        let ua = Frame::make_ua_response(Role::Responder, expected_dlci);
-        send_peer_frame(&mut exec, &mut remote, ua);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        // The channel should be established and relayed to the client that requested it.
-        let channel_held_by_client = match exec.run_until_stalled(&mut connect_request_fut) {
-            Poll::Ready(Ok(Ok(c))) => c,
-            x => panic!("Expected future ready with channel, got: {x:?}"),
-        };
-        // The reported max TX should be our preferred max TX since ours is smaller. Less 6 bytes
-        // for the RFCOMM header.
-        let expected_rfcomm_max_tx = local_max_packet_size - 6;
-        assert_eq!(channel_held_by_client.max_tx_packet_size(), expected_rfcomm_max_tx);
-    }
-
-    #[fuchsia::test]
-    fn test_request_outbound_connection_invalid_peer() {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
-
-        // Simulate a client connect request.
-        let random_id = PeerId(41);
-        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
-        exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
-
-        // We expect the open channel request to fail.
-        let server_channel = ServerChannel::try_from(8).unwrap();
-        let mut outbound_fut =
-            Box::pin(rfcomm.open_rfcomm_channel(random_id, server_channel, channel_request_fn));
-        assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Err(_)));
-        // Responder should be notified of failure.
-        assert_matches!(exec.run_until_stalled(&mut connect_request_fut), Poll::Ready(Ok(Err(_))));
-    }
     #[fuchsia::test]
     fn test_server_inspect_hierarchy() {
         let mut exec = fasync::TestExecutor::new();
@@ -796,151 +925,5 @@ mod tests {
                 advertised_channels: contains {},
             }
         });
-    }
-
-    #[fuchsia::test]
-    fn dropping_session_future_detaches_and_closes_session() {
-        let (_exec, mut rfcomm) = setup_rfcomm_manager();
-
-        let id = PeerId(1);
-        let (local, remote) = FakeChannel::create();
-        let session_fut = rfcomm
-            .new_l2cap_connection(id, local, SecurityRequirements::default())
-            .expect("new connection should succeed");
-        assert!(rfcomm.is_active_session(&id));
-        assert!(!remote.is_closed());
-
-        // Dropping `SessionFuture` detaches the session from `RfcommServer` and closes L2CAP.
-        drop(session_fut);
-        assert!(!rfcomm.is_active_session(&id));
-        assert!(remote.is_closed());
-
-        // Peer can reconnect cleanly after the previous `SessionFuture` was dropped.
-        let (local2, _remote2) = FakeChannel::create();
-        let _session_fut2 = rfcomm
-            .new_l2cap_connection(id, local2, SecurityRequirements::default())
-            .expect("reconnection should succeed");
-        assert!(rfcomm.is_active_session(&id));
-    }
-
-    #[fuchsia::test]
-    fn test_disconnect_session_no_active_session() {
-        let (mut exec, rfcomm) = setup_rfcomm_manager();
-        let mut disconnect_fut = pin!(rfcomm.disconnect_session(PeerId(1)));
-        assert_matches!(
-            exec.run_until_stalled(&mut disconnect_fut),
-            Poll::Ready(Err(RfcommError::NoActiveSession))
-        );
-    }
-
-    #[fuchsia::test]
-    fn test_disconnect_session() {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
-        let id = PeerId(1);
-
-        // Start a session and establish the session multiplexer.
-        let (local, mut remote) = FakeChannel::create();
-        let mut session_fut = rfcomm
-            .new_l2cap_connection(id, local, SecurityRequirements::default())
-            .expect("new connection should succeed");
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, sabm);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-        let ua = expect_peer_frame(&mut exec, &mut remote);
-        assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
-        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
-
-        // Requesting disconnect sends DISC(0) to the remote peer.
-        let mut disconnect_fut = pin!(rfcomm.disconnect_session(id));
-        assert_matches!(exec.run_until_stalled(&mut disconnect_fut), Poll::Ready(Ok(())));
-        exec.run_until_stalled(&mut session_fut).expect_pending("session awaits DISC ack");
-
-        let disc = expect_peer_frame(&mut exec, &mut remote);
-        assert_eq!(disc.dlci, DLCI::MUX_CONTROL_DLCI);
-        assert_eq!(disc.data, FrameData::Disconnect);
-    }
-
-    #[fuchsia::test]
-    fn test_send_remote_line_status_no_active_session() {
-        let (mut exec, rfcomm) = setup_rfcomm_manager();
-        let server_channel = ServerChannel::try_from(1).unwrap();
-        let mut rls_fut = pin!(rfcomm.send_remote_line_status(
-            PeerId(1),
-            server_channel,
-            Some(RlsError::Overrun)
-        ));
-        assert_matches!(
-            exec.run_until_stalled(&mut rls_fut),
-            Poll::Ready(Err(RfcommError::NoActiveSession))
-        );
-    }
-
-    #[fuchsia::test]
-    fn test_send_remote_line_status() {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
-        let id = PeerId(1);
-
-        // Allocate a server channel for an inbound DLC.
-        let (deliver_fn, mut delivered_channels) = inbound_channel_relay();
-        let server_channel = {
-            let mut fut =
-                pin!(rfcomm.allocate_server_channel(deliver_fn, SecurityRequirements::default()));
-            exec.run_until_stalled(&mut fut).expect("ready").expect("server channel")
-        };
-
-        // Start a session, establish the multiplexer, and open the DLC.
-        let (local, mut remote) = FakeChannel::create();
-        let mut session_fut = rfcomm
-            .new_l2cap_connection(id, local, SecurityRequirements::default())
-            .expect("new connection should succeed");
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        let mux_sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
-        send_peer_frame(&mut exec, &mut remote, mux_sabm);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-        let mux_ua = expect_peer_frame(&mut exec, &mut remote);
-        assert_eq!(mux_ua.data, FrameData::UnnumberedAcknowledgement);
-
-        let user_dlci = server_channel.to_dlci(Role::Responder).unwrap();
-        let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
-        send_peer_frame(&mut exec, &mut remote, user_sabm);
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-        let user_ua = expect_peer_frame(&mut exec, &mut remote);
-        assert_eq!(user_ua.dlci, user_dlci);
-        assert_eq!(user_ua.data, FrameData::UnnumberedAcknowledgement);
-        // Drain the ModemStatus command sent after establishing the DLC.
-        let msc = expect_peer_frame(&mut exec, &mut remote);
-        assert_matches!(
-            msc.data,
-            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
-                params: MuxCommandParams::ModemStatus(_),
-                ..
-            }))
-        );
-        let _delivered_channel = assert_matches!(
-            exec.run_until_stalled(&mut delivered_channels.next()),
-            Poll::Ready(Some((_, _, c))) => c
-        );
-
-        // Sending RLS on an active session sends an RLS mux command on DLCI(0).
-        let mut rls_fut =
-            pin!(rfcomm.send_remote_line_status(id, server_channel, Some(RlsError::Overrun)));
-        assert_matches!(exec.run_until_stalled(&mut rls_fut), Poll::Ready(Ok(())));
-        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
-
-        let rls_frame = expect_peer_frame(&mut exec, &mut remote);
-        assert_eq!(rls_frame.dlci, DLCI::MUX_CONTROL_DLCI);
-        assert_eq!(
-            rls_frame.data,
-            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
-                params: MuxCommandParams::RemoteLineStatus(RemoteLineStatusParams::new(
-                    user_dlci,
-                    Some(RlsError::Overrun),
-                )),
-                command_response: CommandResponse::Command,
-            }))
-        );
     }
 }

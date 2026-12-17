@@ -359,16 +359,13 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use async_utils::PollExt;
     use bt_rfcomm::frame::{FrameData, UIHData, UserData};
-    use diagnostics_assertions::assert_data_tree;
     use futures::StreamExt;
 
-    use crate::rfcomm::inspect::CREDIT_FLOW_CONTROL;
     use crate::rfcomm::session::channel::Credits;
-    use crate::rfcomm::test_util::{FakeChannel, inspect};
+    use crate::rfcomm::test_util::{FakeChannel, PollExt, run_ready, run_until_stalled};
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_session_parameters() {
         const DEFAULT_MAX_TX: u16 = 900;
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(DEFAULT_MAX_TX, ());
@@ -380,9 +377,8 @@ mod tests {
         assert!(multiplexer.parameters_negotiated());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn renegotiate_parameters_after_channel_closed() {
-        let mut exec = fuchsia_async::TestExecutor::new();
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         let dlci = DLCI::try_from(8).unwrap();
 
@@ -398,15 +394,15 @@ mod tests {
         let (channel_remote, mut runner) =
             multiplexer.establish_session_channel(dlci, sender).expect("can establish");
         assert!(multiplexer.dlci_established(&dlci));
-        exec.run_until_stalled(&mut runner).expect_pending("channel still active");
+        run_until_stalled(&mut runner).expect_pending("channel still active");
 
         // Simulate the RFCOMM application closing the channel.
         drop(channel_remote);
-        exec.run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
+        run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
 
         // Expect the outgoing disconnect frame and the channel should be considered closed.
-        let _frame = exec.run_until_stalled(&mut frame_receiver.next()).expect("frame received");
-        exec.run_until_stalled(&mut runner).expect("channel closed");
+        let _frame = run_until_stalled(&mut frame_receiver.next()).expect("frame received");
+        run_until_stalled(&mut runner).expect("channel closed");
         assert!(!multiplexer.dlci_established(&dlci));
 
         // Re-negotiate parameters with new values.
@@ -425,10 +421,10 @@ mod tests {
 
         let channel2 = multiplexer.get_session_channel(dlci).expect("channel exists");
         assert_eq!(channel2.max_packet_size(), Some(750));
-        exec.run_until_stalled(&mut runner2).expect_pending("channel still active");
+        run_until_stalled(&mut runner2).expect_pending("channel still active");
     }
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_multiple_channels_and_renegotiation() {
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         let dlci1 = DLCI::try_from(8).unwrap();
@@ -466,9 +462,8 @@ mod tests {
         assert_eq!(channel1_updated.max_packet_size(), Some(550));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_session_parameters_after_dlc_established_is_ignored() {
-        let _exec = fuchsia_async::TestExecutor::new();
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         let dlci = DLCI::try_from(8).unwrap();
 
@@ -490,9 +485,8 @@ mod tests {
         assert!(multiplexer.credit_based_flow());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_channel_parameters_after_dlc_established_echoes_active_with_zero_credits() {
-        let _exec = fuchsia_async::TestExecutor::new();
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         let dlci = DLCI::try_from(8).unwrap();
 
@@ -523,7 +517,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_channel_parameters_ignores_credits_if_flow_control_disabled() {
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         let dlci = DLCI::try_from(8).unwrap();
@@ -545,7 +539,7 @@ mod tests {
         assert_eq!(negotiated.max_frame_size, 500);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_channel_parameters_respects_max_frame_size() {
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         let dlci = DLCI::try_from(8).unwrap();
@@ -571,7 +565,7 @@ mod tests {
         assert_eq!(channel.max_packet_size(), Some(500));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn negotiate_channel_parameters_caps_large_peer_mtu() {
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(32767, ());
         let dlci = DLCI::try_from(8).unwrap();
@@ -586,7 +580,7 @@ mod tests {
         assert_eq!(channel.max_packet_size(), Some(32767));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn start_multiplexer_multiple_times_is_error() {
         const DEFAULT_MAX_TX: u16 = 900;
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(DEFAULT_MAX_TX, ());
@@ -596,8 +590,8 @@ mod tests {
         assert_matches!(err_result, Err(Error::MultiplexerAlreadyStarted));
     }
 
-    #[fuchsia::test]
-    async fn start_multiplexer_and_establish_dlci() {
+    #[test]
+    fn start_multiplexer_and_establish_dlci() {
         const DEFAULT_MAX_TX: u16 = 900;
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(DEFAULT_MAX_TX, ());
         multiplexer.start(Role::Initiator).expect("can start the multiplexer");
@@ -634,110 +628,120 @@ mod tests {
             assert!(multiplexer.close_session_channel(&dlci));
             assert!(!multiplexer.dlci_established(&dlci));
         };
-        let ((), ()) = futures::future::join(test_fut, runner).await;
+        let ((), ()) = run_ready(futures::future::join(test_fut, runner));
     }
 
-    #[fuchsia::test]
-    fn multiplexer_inspect_hierarchy() {
-        let mut exec = fuchsia_async::TestExecutor::new();
-        let inspect = inspect::Inspector::default();
+    #[cfg(target_os = "fuchsia")]
+    mod inspect_tests {
+        use super::*;
 
-        // Setup multiplexer with inspect.
-        let mut multiplexer = SessionMultiplexer::<FakeChannel, _>::create(600, ());
-        multiplexer.attach_inspect(SessionMultiplexerInspect::new(
-            inspect.root(),
-            "multiplexer",
-            600,
-        ));
-        // Default inspect tree.
-        assert_data_tree!(@executor exec, inspect, root: {
-            multiplexer: {
-                role: "Unassigned",
-                default_max_packet_size: 600u64,
-            },
-        });
+        use diagnostics_assertions::assert_data_tree;
 
-        // Reserving a channel should add to the inspect tree.
-        let dlci = DLCI::try_from(9).unwrap();
-        let _ = multiplexer.find_or_create_session_channel(dlci);
-        assert_data_tree!(@executor exec, inspect, root: {
-            multiplexer: {
-                role: "Unassigned",
-                default_max_packet_size: 600u64,
-                channel_0: contains {
-                    dlci: 9u64,
-                }
-            },
-        });
+        use crate::rfcomm::inspect::CREDIT_FLOW_CONTROL;
+        use crate::rfcomm::test_util::inspect;
 
-        // Establishing a channel should add to the inspect tree. Multiplexer parameters are
-        // negotiated to a default and updated in the inspect tree.
-        let dlci2 = DLCI::try_from(20).unwrap();
-        let (sender2, _receiver2) = mpsc::channel(0);
-        let (_channel2, mut runner2) =
-            multiplexer.establish_session_channel(dlci2, sender2).expect("can establish");
-        exec.run_until_stalled(&mut runner2).expect_pending("runner active");
-        assert_data_tree!(@executor exec, inspect, root: {
-            multiplexer: {
-                role: "Unassigned",
-                flow_control: CREDIT_FLOW_CONTROL,
-                default_max_packet_size: 600u64,
-                channel_0: contains {
-                    dlci: 9u64,
+        #[fuchsia::test]
+        fn multiplexer_inspect_hierarchy() {
+            let mut exec = fuchsia_async::TestExecutor::new();
+            let inspect = inspect::Inspector::default();
+
+            // Setup multiplexer with inspect.
+            let mut multiplexer = SessionMultiplexer::<FakeChannel, _>::create(600, ());
+            multiplexer.attach_inspect(SessionMultiplexerInspect::new(
+                inspect.root(),
+                "multiplexer",
+                600,
+            ));
+            // Default inspect tree.
+            assert_data_tree!(@executor exec, inspect, root: {
+                multiplexer: {
+                    role: "Unassigned",
+                    default_max_packet_size: 600u64,
                 },
-                channel_1: contains {
-                    dlci: 20u64,
-                }
-            },
-        });
+            });
 
-        // Removing a channel aborts `runner2`, and its next poll drops the flow controller's
-        // inspect child along with `channel_1`.
-        assert!(multiplexer.close_session_channel(&dlci2));
-        exec.run_until_stalled(&mut runner2).expect("runner aborted on channel close");
-        // Read hierarchy again to verify channel_1 is gone.
-        assert_data_tree!(@executor exec, inspect, root: {
-            multiplexer: {
-                role: "Unassigned",
-                flow_control: CREDIT_FLOW_CONTROL,
-                default_max_packet_size: 600u64,
-                channel_0: contains {
-                    dlci: 9u64,
+            // Reserving a channel should add to the inspect tree.
+            let dlci = DLCI::try_from(9).unwrap();
+            let _ = multiplexer.find_or_create_session_channel(dlci);
+            assert_data_tree!(@executor exec, inspect, root: {
+                multiplexer: {
+                    role: "Unassigned",
+                    default_max_packet_size: 600u64,
+                    channel_0: contains {
+                        dlci: 9u64,
+                    }
                 },
-            },
-        });
+            });
 
-        // Resetting replaces the multiplexer node with a fresh one in the initial state.
-        multiplexer.start(Role::Initiator).expect("can start multiplexer");
-        multiplexer.reset();
-        multiplexer.attach_inspect(SessionMultiplexerInspect::new(
-            inspect.root(),
-            "multiplexer",
-            600,
-        ));
-        assert_data_tree!(@executor exec, inspect, root: {
-            multiplexer: {
-                role: "Unassigned",
-                default_max_packet_size: 600u64,
-            },
-        });
-
-        // Channels created after a reset are still recorded.
-        let dlci3 = DLCI::try_from(12).unwrap();
-        let _ = multiplexer.find_or_create_session_channel(dlci3);
-        assert_data_tree!(@executor exec, inspect, root: {
-            multiplexer: {
-                role: "Unassigned",
-                default_max_packet_size: 600u64,
-                channel_2: contains {
-                    dlci: 12u64,
+            // Establishing a channel should add to the inspect tree. Multiplexer parameters are
+            // negotiated to a default and updated in the inspect tree.
+            let dlci2 = DLCI::try_from(20).unwrap();
+            let (sender2, _receiver2) = mpsc::channel(0);
+            let (_channel2, mut runner2) =
+                multiplexer.establish_session_channel(dlci2, sender2).expect("can establish");
+            exec.run_until_stalled(&mut runner2).expect_pending("runner active");
+            assert_data_tree!(@executor exec, inspect, root: {
+                multiplexer: {
+                    role: "Unassigned",
+                    flow_control: CREDIT_FLOW_CONTROL,
+                    default_max_packet_size: 600u64,
+                    channel_0: contains {
+                        dlci: 9u64,
+                    },
+                    channel_1: contains {
+                        dlci: 20u64,
+                    }
                 },
-            },
-        });
+            });
+
+            // Removing a channel aborts `runner2`, and its next poll drops the flow controller's
+            // inspect child along with `channel_1`.
+            assert!(multiplexer.close_session_channel(&dlci2));
+            exec.run_until_stalled(&mut runner2).expect("runner aborted on channel close");
+            // Read hierarchy again to verify channel_1 is gone.
+            assert_data_tree!(@executor exec, inspect, root: {
+                multiplexer: {
+                    role: "Unassigned",
+                    flow_control: CREDIT_FLOW_CONTROL,
+                    default_max_packet_size: 600u64,
+                    channel_0: contains {
+                        dlci: 9u64,
+                    },
+                },
+            });
+
+            // Resetting replaces the multiplexer node with a fresh one in the initial state.
+            multiplexer.start(Role::Initiator).expect("can start multiplexer");
+            multiplexer.reset();
+            multiplexer.attach_inspect(SessionMultiplexerInspect::new(
+                inspect.root(),
+                "multiplexer",
+                600,
+            ));
+            assert_data_tree!(@executor exec, inspect, root: {
+                multiplexer: {
+                    role: "Unassigned",
+                    default_max_packet_size: 600u64,
+                },
+            });
+
+            // Channels created after a reset are still recorded.
+            let dlci3 = DLCI::try_from(12).unwrap();
+            let _ = multiplexer.find_or_create_session_channel(dlci3);
+            assert_data_tree!(@executor exec, inspect, root: {
+                multiplexer: {
+                    role: "Unassigned",
+                    default_max_packet_size: 600u64,
+                    channel_2: contains {
+                        dlci: 12u64,
+                    },
+                },
+            });
+        }
     }
 
-    #[fuchsia::test]
-    async fn establish_unnegotiated_channel_inherits_non_credit_session_flow_control() {
+    #[test]
+    fn establish_unnegotiated_channel_inherits_non_credit_session_flow_control() {
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
         multiplexer.start(Role::Initiator).expect("can start multiplexer");
 
@@ -770,10 +774,10 @@ mod tests {
             );
             assert!(multiplexer.close_session_channel(&dlci));
         };
-        let ((), ()) = futures::future::join(test_fut, runner).await;
+        let ((), ()) = run_ready(futures::future::join(test_fut, runner));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn subsequent_pn_cannot_change_negotiated_session_flow_control() {
         let mut multiplexer = SessionMultiplexer::<FakeChannel, ()>::create(900, ());
 

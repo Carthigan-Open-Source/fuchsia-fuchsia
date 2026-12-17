@@ -758,9 +758,7 @@ impl ProfileRegistrar {
 mod tests {
     use super::*;
 
-    use crate::rfcomm::test_util::{
-        assert_user_data_frame, expect_peer_frame, expect_peer_frame_with_credits, send_peer_frame,
-    };
+    use crate::rfcomm::test_util::assert_user_data_frame;
     use crate::types::tests::{
         l2cap_protocol, obex_service_definition, other_service_definition,
         rfcomm_service_definition,
@@ -784,8 +782,47 @@ mod tests {
     use fuchsia_bluetooth::profile::{DataElement, l2cap_connect_parameters};
     use fuchsia_bluetooth::types::Channel;
     use futures::{Future, FutureExt, SinkExt};
+    use packet_encoding::Encodable;
     use std::pin::pin;
     use test_case::test_case;
+
+    #[track_caller]
+    fn send_peer_frame(exec: &mut fasync::TestExecutor, remote: &mut Channel, frame: Frame) {
+        let mut buf = vec![0; frame.encoded_len()];
+        assert!(frame.encode(&mut buf[..]).is_ok());
+        let mut write_fut = pin!(remote.send(buf));
+        match exec.run_until_stalled(&mut write_fut) {
+            Poll::Ready(Ok(())) => {}
+            x => panic!("Expected write to complete successfully, got {:?}", x),
+        }
+    }
+
+    #[track_caller]
+    fn expect_peer_frame_inner(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+        credit_based_flow: bool,
+    ) -> Frame {
+        let bytes = exec
+            .run_until_stalled(&mut remote.next())
+            .expect("frame ready")
+            .expect("some bytes")
+            .expect("ok bytes");
+        Frame::parse(Role::Responder, credit_based_flow, &bytes).expect("valid frame")
+    }
+
+    #[track_caller]
+    fn expect_peer_frame(exec: &mut fasync::TestExecutor, remote: &mut Channel) -> Frame {
+        expect_peer_frame_inner(exec, remote, /* credit_based_flow= */ false)
+    }
+
+    #[track_caller]
+    fn expect_peer_frame_with_credits(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+    ) -> Frame {
+        expect_peer_frame_inner(exec, remote, /* credit_based_flow= */ true)
+    }
 
     /// Returns true if the provided `service` has an assigned Server Channel.
     fn service_def_has_assigned_server_channel(service: &bredr::ServiceDefinition) -> bool {
