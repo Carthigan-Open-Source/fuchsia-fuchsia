@@ -14,14 +14,15 @@ use vx_async::{
     register_slot_with_key_base,
 };
 use vx_component_client::IncomingSvc;
+use vx_component_server::ServiceReactor;
 use vx_fidl::AlignedBuf;
 use vx_inspect::{INSPECT_VMO_SIZE, build_health_vmo_with_buf};
 use vx_zx::sys::ZxHandle;
 use vx_zx::{Channel, Handle, HandleRef, Port, Signals, Status, Vmo, clock_get_monotonic};
 
 use crate::service::{
-    serve_empty_tree_name_iterator_once_ref, serve_tree_once, serve_tree_once_or_defer,
-    serve_tree_once_or_defer_ref,
+    serve_empty_tree_name_iterator_once, serve_empty_tree_name_iterator_once_ref, serve_tree_once,
+    serve_tree_once_or_defer, serve_tree_once_or_defer_ref,
 };
 use crate::{connect_inspect_sink_at, publish_new_tree};
 
@@ -141,6 +142,11 @@ impl Default for HealthPublisher {
 }
 
 impl HealthPublisher {
+    /// Total [`ReceiverSlot`] entries needed by [`Self::register_on_reactor`]
+    /// (one `Tree` channel plus up to [`MAX_PENDING_TREE_ITERATORS`] deferred
+    /// `TreeNameIterator` channels).
+    pub const SLOTS: usize = 1 + MAX_PENDING_TREE_ITERATORS;
+
     /// Empty inactive publisher (no `Tree` channel, backing VMO, or parked iterators).
     pub const EMPTY: Self = Self {
         tree: ManuallyDrop::new(None),
@@ -323,6 +329,35 @@ impl HealthPublisher {
             Some(iter) => Handle::try_from(iter.into_handle()).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Safe counterpart to [`Self::register_on`] for [`ServiceReactor`]: takes
+    /// the active `fuchsia.inspect/Tree` channel (if any) and registers it with
+    /// up to [`MAX_PENDING_TREE_ITERATORS`] deferred `TreeNameIterator` child
+    /// slots, borrowing `self`'s backing [`Vmo`] for `'env`.
+    ///
+    /// Size the enclosing `ServiceFs`'s `MAX_SLOTS` to include [`Self::SLOTS`].
+    /// No-op (`Ok(())`) when `self` has no active `Tree` channel or backing
+    /// [`Vmo`] (dropping any stray channel cleanly). On `Err(status)`, the
+    /// taken `Tree` channel is closed via RAII and `self` is left inactive
+    /// (`!self.has_channel()`).
+    #[inline(always)]
+    pub fn register_on_reactor<'env, S>(
+        &'env mut self,
+        reactor: &mut ServiceReactor<'_, '_, 'env, S>,
+    ) -> Result<(), Status> {
+        let Some(tree) = self.take_tree() else {
+            return Ok(());
+        };
+        if self.vmo.is_none() {
+            return Ok(());
+        }
+        reactor.add_spawning_channel_with::<MAX_PENDING_TREE_ITERATORS, _, _, _>(
+            tree,
+            self,
+            Self::serve_channel,
+            serve_empty_tree_name_iterator_once,
+        )
     }
 
     /// Register the active `fuchsia.inspect/Tree` server channel (if any) on

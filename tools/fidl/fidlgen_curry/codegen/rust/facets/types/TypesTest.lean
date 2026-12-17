@@ -612,6 +612,14 @@ private def testComprehensiveEmission : IO Unit := do
     (containsSubstr rendered "pub const STORE_PING_REQUEST_INLINE_BYTES: usize = 16;")
   assertTrue "comprehensive.inline_on_ready_event"
     (containsSubstr rendered "pub const STORE_ON_READY_EVENT_INLINE_BYTES: usize = 16;")
+  assertTrue "comprehensive.max_open_req"
+    (containsSubstr rendered "pub const STORE_OPEN_REQUEST_MAX_BYTES: usize = 24;")
+  assertTrue "comprehensive.max_open_resp"
+    (containsSubstr rendered "pub const STORE_OPEN_RESPONSE_MAX_BYTES: usize = 32;")
+  assertTrue "comprehensive.max_ping_req"
+    (containsSubstr rendered "pub const STORE_PING_REQUEST_MAX_BYTES: usize = 16;")
+  assertTrue "comprehensive.max_on_ready_event"
+    (containsSubstr rendered "pub const STORE_ON_READY_EVENT_MAX_BYTES: usize = 16;")
   assertTrue "comprehensive.proto_name"
     (containsSubstr rendered "pub const STORE_PROTOCOL_NAME: &str = \"test.types.Store\";")
   assertTrue "comprehensive.proto_marker" (containsSubstr rendered "pub struct StoreMarker;")
@@ -1543,6 +1551,12 @@ private def checkRealEchoIr (irPath : String) (genRsPath? : Option String) : IO 
       "/// Inline wire size (including the 16-byte FIDL header) for `fidl.examples.routing.echo/Echo.EchoString` responses.",
       "pub const ECHO_ECHO_STRING_RESPONSE_INLINE_BYTES: usize = 32;",
       "",
+      "/// Maximum wire size (including the 16-byte FIDL header) for `fidl.examples.routing.echo/Echo.EchoString` requests.",
+      "pub const ECHO_ECHO_STRING_REQUEST_MAX_BYTES: usize = 96;",
+      "",
+      "/// Maximum wire size (including the 16-byte FIDL header) for `fidl.examples.routing.echo/Echo.EchoString` responses.",
+      "pub const ECHO_ECHO_STRING_RESPONSE_MAX_BYTES: usize = 96;",
+      "",
       "/// Discoverable name of protocol `fidl.examples.routing.echo/Echo`.",
       "pub const ECHO_PROTOCOL_NAME: &str = \"fidl.examples.routing.echo.Echo\";",
       "",
@@ -1570,6 +1584,54 @@ private def checkRealEchoIr (irPath : String) (genRsPath? : Option String) : IO 
     assertStrEq "real_echo.genrule_matches" genText expected
   IO.println "PASS: real echo.fidl.json Types facet golden check"
 
+def testProtocolMaxSizeConstants : IO Unit := do
+  let proto : IrProtocol := {
+    name := "test.sizes/Svc", openness := "closed"
+    methods := [
+      -- Bounded with non-zero out-of-line (unaligned inline + unaligned ool).
+      { name := "Bounded", ordinal := 1, strict := true,
+        hasRequest := true, requestPayload := some (IrType.identifier "test.sizes/Req" false (mkShape 16 8 0 768)),
+        hasResponse := true, responsePayload := some (IrType.identifier "test.sizes/Resp" false (mkShape 4 4 0 5)) },
+      -- Exact 65536-byte boundary fits; 65537+ and 0xFFFFFFFF are omitted.
+      { name := "ExactMax", ordinal := 2, strict := true,
+        hasRequest := true, requestPayload := some (IrType.identifier "test.sizes/Exact" false (mkShape 16 8 0 65504)),
+        hasResponse := true, responsePayload := some (IrType.identifier "test.sizes/Over" false (mkShape 16 8 0 65512)) },
+      { name := "Unbounded", ordinal := 3, strict := true,
+        hasRequest := true, requestPayload := some (IrType.identifier "test.sizes/Unb" false (mkShape 16 8 0 0xFFFFFFFF)),
+        hasResponse := false, responsePayload := none },
+      -- Flexible-envelope payloads emit `*_MAX_KNOWN_BYTES` instead of `*_MAX_BYTES`.
+      { name := "Flex", ordinal := 4, strict := true,
+        hasRequest := true, requestPayload := some (IrType.identifier "test.sizes/FlexReq" false { mkShape 16 8 0 40 with hasFlexibleEnvelope := true }),
+        hasResponse := true, responsePayload := some (IrType.identifier "test.sizes/FlexResp" false { mkShape 16 8 0 64 with hasFlexibleEnvelope := true }) },
+      { name := "OnFlex", ordinal := 5, strict := true,
+        hasRequest := false, requestPayload := none,
+        hasResponse := true, responsePayload := some (IrType.identifier "test.sizes/FlexEv" false { mkShape 16 8 0 40 with hasFlexibleEnvelope := true }) }
+    ]
+  }
+  let rendered := renderTypesModule {
+    name := "test.sizes"
+    protocols := [proto]
+    structs := [], tables := [], unions := [], enums := [], bits := []
+  }
+  assertTrue "max_sizes.bounded_req"
+    (containsSubstr rendered "pub const SVC_BOUNDED_REQUEST_MAX_BYTES: usize = 800;")
+  assertTrue "max_sizes.bounded_resp"
+    (containsSubstr rendered "pub const SVC_BOUNDED_RESPONSE_MAX_BYTES: usize = 32;")
+  assertTrue "max_sizes.exact_max_req"
+    (containsSubstr rendered "pub const SVC_EXACT_MAX_REQUEST_MAX_BYTES: usize = 65536;")
+  assertTrue "max_sizes.omit_over_max"
+    (!containsSubstr rendered "SVC_EXACT_MAX_RESPONSE_MAX_BYTES")
+  assertTrue "max_sizes.omit_unbounded"
+    (!containsSubstr rendered "SVC_UNBOUNDED_REQUEST_MAX_BYTES")
+  assertTrue "max_sizes.flex_req_known"
+    (containsSubstr rendered "pub const SVC_FLEX_REQUEST_MAX_KNOWN_BYTES: usize = 72;")
+  assertTrue "max_sizes.flex_req_no_max"
+    (!containsSubstr rendered "SVC_FLEX_REQUEST_MAX_BYTES")
+  assertTrue "max_sizes.flex_resp_known"
+    (containsSubstr rendered "pub const SVC_FLEX_RESPONSE_MAX_KNOWN_BYTES: usize = 96;")
+  assertTrue "max_sizes.flex_event_known"
+    (containsSubstr rendered "pub const SVC_ON_FLEX_EVENT_MAX_KNOWN_BYTES: usize = 72;")
+
 end FidlgenCurry.Codegen.Rust.Facets.Types.Tests
 
 private def resolveRunfile (p : String) : IO String := do
@@ -1588,6 +1650,7 @@ def main (args : List String) : IO Unit := do
     FidlgenCurry.Codegen.Rust.Facets.Types.Tests.testChunkedTableAndUnionDecode
     FidlgenCurry.Codegen.Rust.Facets.Types.Tests.testTwoHeavyFieldTableChunking
     FidlgenCurry.Codegen.Rust.Facets.Types.Tests.testWave3Regressions
+    FidlgenCurry.Codegen.Rust.Facets.Types.Tests.testProtocolMaxSizeConstants
     IO.println "PASS: fidlgen_curry Rust AST Types facet tests"
   match args with
   | ["--render", irPath, outPath] =>

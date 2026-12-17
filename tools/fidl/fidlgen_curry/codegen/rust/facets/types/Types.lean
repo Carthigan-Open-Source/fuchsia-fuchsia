@@ -77,11 +77,12 @@ def emitProtocolOrdinalItems (protos : List IrProtocol) : List RustItem :=
       })))
   (dedupBy Prod.fst raw).map Prod.snd
 
-/-- Emit `pub const <PROTO>_<METHOD>_{REQUEST,RESPONSE,EVENT}_INLINE_BYTES: usize = ...;`
-    (`16 + al8 payload.shape.inlineSize`, or `16` when a message has no payload). -/
-def emitProtocolInlineSizeItems (protos : List IrProtocol) : List RustItem :=
-  let payloadInlineBytes (payload : Option IrType) : Nat :=
-    16 + al8 (payload.map (·.shape.inlineSize) |>.getD 0)
+/-- Emit deduplicated `pub const <NAME>: usize = ...;` items for every request, response,
+    and event across `protos` for which `sizeOf` returns `some bytes`. -/
+private def emitProtocolWireSizeItems (protos : List IrProtocol)
+    (sizeOf : Option IrType → Option Nat)
+    (reqName respName eventName : String → String → Option IrType → String)
+    (docOf : IrProtocol → IrMethod → String → Option IrType → String) : List RustItem :=
   let mkConst (cname doc : String) (bytes : Nat) : String × RustItem :=
     (cname, RustItem.const_ {
       doc := [doc]
@@ -90,26 +91,60 @@ def emitProtocolInlineSizeItems (protos : List IrProtocol) : List RustItem :=
       ty := RustTy.usize
       value := intLit bytes
     })
+  let emit (cname kind : String) (p : IrProtocol) (m : IrMethod) (payload : Option IrType) :=
+    match sizeOf payload with
+    | some bytes => [mkConst cname (docOf p m kind payload) bytes]
+    | none => []
   let raw := protos.flatMap (fun p =>
     p.methods.flatMap (fun m =>
       let req :=
-        if m.hasRequest then
-          [mkConst (requestInlineBytesConstName p.name m.name)
-            s!"Inline wire size (including the 16-byte FIDL header) for `{p.name}.{m.name}` requests."
-            (payloadInlineBytes m.requestPayload)]
+        if m.hasRequest then emit (reqName p.name m.name m.requestPayload) "requests" p m m.requestPayload
         else []
       let resp :=
         if m.hasResponse then
-          let cname :=
-            if m.hasRequest then responseInlineBytesConstName p.name m.name
-            else eventInlineBytesConstName p.name m.name
-          let kind := if m.hasRequest then "responses" else "events"
-          [mkConst cname
-            s!"Inline wire size (including the 16-byte FIDL header) for `{p.name}.{m.name}` {kind}."
-            (payloadInlineBytes m.responsePayload)]
+          let (cname, kind) :=
+            if m.hasRequest then (respName p.name m.name m.responsePayload, "responses")
+            else (eventName p.name m.name m.responsePayload, "events")
+          emit cname kind p m m.responsePayload
         else []
       req ++ resp))
   (dedupBy Prod.fst raw).map Prod.snd
+
+/-- Emit `pub const <PROTO>_<METHOD>_{REQUEST,RESPONSE,EVENT}_INLINE_BYTES: usize = ...;`
+    (`16 + al8 payload.shape.inlineSize`, or `16` when a message has no payload). -/
+def emitProtocolInlineSizeItems (protos : List IrProtocol) : List RustItem :=
+  emitProtocolWireSizeItems protos
+    (fun payload => some (16 + al8 (payload.map (·.shape.inlineSize) |>.getD 0)))
+    (fun p m _ => requestInlineBytesConstName p m)
+    (fun p m _ => responseInlineBytesConstName p m)
+    (fun p m _ => eventInlineBytesConstName p m)
+    (fun p m kind _ =>
+      s!"Inline wire size (including the 16-byte FIDL header) for `{p.name}.{m.name}` {kind}.")
+
+/-- Emit `pub const <PROTO>_<METHOD>_{REQUEST,RESPONSE,EVENT}_MAX_BYTES: usize = ...;`
+    (or `*_MAX_KNOWN_BYTES` when `payload.shape.hasFlexibleEnvelope` is `true`, because
+    unknown flexible fields from a newer schema are not counted) for messages whose finite
+    FIDL bound (`16 + al8(inline) + al8(maxOutOfLine)`, or `16` with no payload) fits within
+    `maxChannelMsgBytes` (`65536` bytes). Unbounded messages (`maxOutOfLine = 0xFFFFFFFF`)
+    and bounds exceeding `65536` bytes are omitted. -/
+def emitProtocolMaxSizeItems (protos : List IrProtocol) : List RustItem :=
+  let payloadMaxBytes : Option IrType → Option Nat
+    | none => some 16
+    | some p => maxMsgBytesOfShape? p.shape
+  let isFlexible (payload : Option IrType) : Bool :=
+    payload.map (·.shape.hasFlexibleEnvelope) |>.getD false
+  let pickName (strictFn flexFn : String → String → String)
+      (p m : String) (payload : Option IrType) : String :=
+    if isFlexible payload then flexFn p m else strictFn p m
+  emitProtocolWireSizeItems protos payloadMaxBytes
+    (pickName requestMaxBytesConstName requestMaxKnownBytesConstName)
+    (pickName responseMaxBytesConstName responseMaxKnownBytesConstName)
+    (pickName eventMaxBytesConstName eventMaxKnownBytesConstName)
+    (fun p m kind payload =>
+      if isFlexible payload then
+        s!"Maximum wire size of declared schema fields (including the 16-byte FIDL header, excluding unknown flexible fields; not a receive-buffer bound) for `{p.name}.{m.name}` {kind}."
+      else
+        s!"Maximum wire size (including the 16-byte FIDL header) for `{p.name}.{m.name}` {kind}.")
 
 /-- Emit `<PROTO>_PROTOCOL_NAME`, `#[derive(Copy, Clone)] pub struct <Proto>Marker;`, and
     (per `markerProxyMode`) `impl ProtocolMarker` and `impl DiscoverableProtocolMarker`. -/
@@ -512,7 +547,7 @@ def emitTypesItems (lib : IrLibrary) (cfg : TypesConfig := {}) : List RustItem :
   let ordItems := if cfg.emitProtocolOrdinals then emitProtocolOrdinalItems lib.protocols else []
   let inlineSizeItems :=
     if cfg.emitProtocolOrdinals || cfg.emitProtocolMarkers then
-      emitProtocolInlineSizeItems lib.protocols
+      emitProtocolInlineSizeItems lib.protocols ++ emitProtocolMaxSizeItems lib.protocols
     else []
   let markerItems :=
     if cfg.emitProtocolMarkers then

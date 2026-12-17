@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use fidl_fuchsia_inspect::{TREE_OPEN_BLOB_CHILD_ORDINAL, TREE_OPEN_CHILD_ORDINAL};
 use vx_async::{Executor, PacketAction, ReceiverSlot, decode_port_key, dispatch_slot_packet};
 use vx_component_client::IncomingSvc;
+use vx_component_server::{OutgoingDir, ServiceFs};
 use vx_fidl::AlignedBuf;
 use vx_fidl_async_client::AsyncProxy;
 use vx_fidl_wire::{FIDL_ALLOC_PRESENT, FIDL_HANDLE_PRESENT, write_header};
@@ -26,9 +27,10 @@ use vx_inspect_runtime::{
     serve_tree_snapshot_once,
 };
 use vx_zx::sys::{
-    ZX_ERR_BAD_HANDLE, ZX_ERR_BUFFER_TOO_SMALL, ZX_ERR_SHOULD_WAIT, ZX_HANDLE_INVALID, ZX_OK,
-    ZX_PROP_VMO_CONTENT_SIZE, ZxHandle, ZxHandleDisposition, ZxHandleInfo, ZxRights, ZxSignals,
-    ZxStatus,
+    ZX_CHANNEL_PEER_CLOSED, ZX_CHANNEL_READABLE, ZX_ERR_BAD_HANDLE, ZX_ERR_BUFFER_TOO_SMALL,
+    ZX_ERR_CANCELED, ZX_ERR_SHOULD_WAIT, ZX_HANDLE_INVALID, ZX_OK, ZX_PKT_TYPE_SIGNAL_ONE,
+    ZX_PROP_VMO_CONTENT_SIZE, ZxHandle, ZxHandleDisposition, ZxHandleInfo, ZxPortPacket, ZxRights,
+    ZxSignals, ZxStatus,
 };
 use vx_zx::{Channel, Port, Rights, Signals, Status, ZX_CHANNEL_READ_MAY_DISCARD};
 
@@ -59,6 +61,7 @@ struct MockKernel {
     channel_rx: BTreeMap<ZxHandle, VecDeque<MockChannelMsg>>,
     wait_async_log: Vec<(ZxHandle, ZxHandle, u64, ZxSignals, u32)>,
     cancel_key_log: Vec<(ZxHandle, u64)>,
+    port_packets: VecDeque<Result<(u64, ZxSignals), ZxStatus>>,
     force_wait_async_err: Option<ZxStatus>,
 }
 
@@ -386,6 +389,50 @@ pub extern "C" fn zx_port_cancel_key(port: ZxHandle, _options: u32, key: u64) ->
         assert!(k.live_handles.contains(&port), "port_cancel_key on dead port {port}");
         k.cancel_key_log.push((port, key));
         ZX_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zx_port_create(_options: u32, out: *mut ZxHandle) -> ZxStatus {
+    with_kernel(|k| {
+        let h = k.alloc_handle();
+        unsafe { *out = h };
+        ZX_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zx_port_wait(
+    port: ZxHandle,
+    _deadline: i64,
+    out: *mut ZxPortPacket,
+) -> ZxStatus {
+    with_kernel(|k| {
+        assert!(k.live_handles.contains(&port), "port_wait on dead port {port}");
+        match k.port_packets.pop_front() {
+            Some(Ok((key, observed))) => {
+                let resolved_key = if (key >> 16) == 0 {
+                    k.wait_async_log
+                        .iter()
+                        .rev()
+                        .find(|(_, p, wk, _, _)| *p == port && (*wk & 0xffff) == key)
+                        .map(|(_, _, wk, _, _)| *wk)
+                        .unwrap_or(key)
+                } else {
+                    key
+                };
+                if !out.is_null() {
+                    let mut pkt: ZxPortPacket = unsafe { core::mem::zeroed() };
+                    pkt.key = resolved_key;
+                    pkt.pkt_type = ZX_PKT_TYPE_SIGNAL_ONE;
+                    pkt.signal.observed = observed;
+                    unsafe { *out = pkt };
+                }
+                ZX_OK
+            }
+            Some(Err(st)) => st,
+            None => ZX_ERR_CANCELED,
+        }
     })
 }
 
@@ -1037,6 +1084,7 @@ fn test_health_publisher_init_ok_and_serve_channel() {
 #[test]
 fn test_health_publisher_register_on_executor() {
     reset_kernel();
+    assert_eq!(HealthPublisher::SLOTS, 1 + MAX_PENDING_TREE_ITERATORS);
     let svc_raw = with_kernel(|k| k.alloc_handle());
     let svc = IncomingSvc::from_channel(unsafe { Channel::from_raw(svc_raw) });
 
@@ -1183,6 +1231,76 @@ fn test_health_publisher_register_on_executor() {
         for &raw in &iter_raws[1..] {
             with_kernel(|k| assert!(!k.live_handles.contains(&raw)));
         }
+    }
+
+    drop(svc);
+    with_kernel(|k| assert!(k.live_handles.is_empty(), "handles leaked: {:?}", k.live_handles));
+}
+
+#[test]
+fn test_health_publisher_register_on_reactor() {
+    reset_kernel();
+    let svc_raw = with_kernel(|k| k.alloc_handle());
+    let svc = IncomingSvc::from_channel(unsafe { Channel::from_raw(svc_raw) });
+
+    // Inactive publisher is a no-op even when the outgoing directory fills the only slot.
+    {
+        let mut empty = HealthPublisher::EMPTY;
+        let dir = OutgoingDir::from_channel(unsafe {
+            Channel::from_raw(with_kernel(|k| k.alloc_handle()))
+        });
+        let mut fs = ServiceFs::<1, 1>::new();
+        with_kernel(|k| k.port_packets.push_back(Ok((0, ZX_CHANNEL_PEER_CLOSED))));
+        assert!(fs.serve_with(dir, |r| empty.register_on_reactor(r)).is_ok());
+    }
+
+    // Full reactor (`MAX_SLOTS = 1`, occupied by `dir`) returns `NO_RESOURCES`,
+    // closes the taken `Tree` channel via RAII, and leaves the publisher inactive.
+    {
+        let mut publisher = HealthPublisher::EMPTY;
+        ok(publisher.init_ok_at(&svc, 1));
+        let tree_raw = publisher.channel_handle().expect("tree");
+        let dir = OutgoingDir::from_channel(unsafe {
+            Channel::from_raw(with_kernel(|k| k.alloc_handle()))
+        });
+        let mut fs = ServiceFs::<1, 1>::new();
+        let res = fs.serve_with(dir, |r| publisher.register_on_reactor(r));
+        assert!(matches!(res, Err(st) if st == Status::NO_RESOURCES));
+        assert!(!publisher.has_channel());
+        assert!(publisher.vmo().is_some());
+        with_kernel(|k| assert!(!k.live_handles.contains(&tree_raw)));
+    }
+
+    // Successful registration serves `GetContent` on the reactor and closes the
+    // `Tree` handle cleanly on `PEER_CLOSED` with zero leaks.
+    {
+        let mut publisher = HealthPublisher::EMPTY;
+        ok(publisher.init_ok_at(&svc, 7));
+        let tree_raw = publisher.channel_handle().expect("tree");
+        let dir = OutgoingDir::from_channel(unsafe {
+            Channel::from_raw(with_kernel(|k| k.alloc_handle()))
+        });
+        let mut req = AlignedBuf::<16>::uninit();
+        let rb = req.as_zeroed_mut();
+        assert!(write_header(rb, 21, MOCK_TREE_GET_CONTENT_ORDINAL, false));
+        with_kernel(|k| {
+            k.wait_async_log.clear();
+            k.channel_rx
+                .entry(tree_raw)
+                .or_default()
+                .push_back(MockChannelMsg { bytes: rb.to_vec(), handles: vec![] });
+            k.port_packets.push_back(Ok((1, ZX_CHANNEL_READABLE)));
+            k.port_packets.push_back(Ok((1, ZX_CHANNEL_PEER_CLOSED)));
+            k.port_packets.push_back(Ok((0, ZX_CHANNEL_PEER_CLOSED)));
+        });
+        let mut fs = ServiceFs::<1, { 1 + HealthPublisher::SLOTS }>::new();
+        assert!(fs.serve_with(dir, |r| publisher.register_on_reactor(r)).is_ok());
+        assert!(!publisher.has_channel());
+        with_kernel(|k| {
+            let reply = k.channel_tx[&tree_raw].last().expect("GetContent reply");
+            assert_eq!(read_u32(&reply.bytes, 0), 21);
+            assert!(!k.live_handles.contains(&tree_raw));
+        });
     }
 
     drop(svc);
