@@ -20,10 +20,10 @@ closed protocol HfpTest {
     /// range cause the channel to close.
     strict BatteryIndicator(struct {
         level uint8;
-    });
+    }) -> ();
 
     /// Configure the connection behavior when the component discovers new peers.
     strict SetConnectionBehavior(struct {
         behavior ConnectionBehavior;
-    });
+    }) -> ();
 };
