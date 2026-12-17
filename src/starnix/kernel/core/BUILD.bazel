@@ -461,7 +461,6 @@ rustc_test(
     exec_properties = RBE_USE_LARGE_WORKER,
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
-        "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
         "//src/storage/fxfs/platform:fxfs-testing",

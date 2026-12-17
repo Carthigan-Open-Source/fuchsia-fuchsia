@@ -20,6 +20,7 @@ group("tests") {
     "cpu_class:tests",
     "power_stats:tests",
     "runner:tests",
+    "service_watcher:tests",
     "syscall_loop:tests",
     "trace_events:tests",
   ]

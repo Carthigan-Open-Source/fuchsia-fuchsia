@@ -26,7 +26,6 @@ fidl_library(
     visibility = [
         "//src/devices/block/drivers/ufs:__pkg__",
         "//src/devices/power/bin/power-stats-util:__pkg__",
-        "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/kernel/cpu_class:__pkg__",
         "//src/starnix/kernel/power_stats:__pkg__",
         "//src/starnix/modules/power_residency:__pkg__",
