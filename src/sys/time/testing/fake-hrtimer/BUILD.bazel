@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -68,6 +69,15 @@ fx_component(
     testonly = True,
     compiled_manifest = ":manifest",
     deps = [":bin_packaged"],
+)
+
+# The resulting package URL will be:
+#     fuchsia-pkg://fuchsia.com/fake-hrtimer#meta/default.cm
+fx_package(
+    name = "pkg",
+    package_name = "fake-hrtimer",
+    testonly = True,
+    components = [":default"],
 )
 
 rustc_test(
