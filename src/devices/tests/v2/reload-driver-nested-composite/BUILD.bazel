@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+_DRIVER_COMPONENTS = [
+    "//src/devices/tests/v2/reload-driver-nested-composite/drivers:component_composite_a",
+    "//src/devices/tests/v2/reload-driver-nested-composite/drivers:component_composite_b",
+    "//src/devices/tests/v2/reload-driver-nested-composite/drivers:component_root",
+    "//src/devices/tests/v2/reload-driver-nested-composite/drivers:component_top_b",
+]
+
+rustc_test(
+    name = "reloaddriver_nested_composite_bin",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//sdk/rust/zx",
+        "//src/devices/tests/v2/reload-driver:reloadtest_tools",
+        "//src/devices/tests/v2/reload-driver/fidl:fuchsia.reloaddriver.test_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_component(
+    name = "reloaddriver_nested_composite_test_component",
+    binary = ":reloaddriver_nested_composite_bin",
+    component_name = "reloaddriver_nested_composite_test",
+)
+
+fx_package(
+    name = "reloaddriver_nested_composite_test.package",
+    package_name = "reloaddriver_nested_composite_test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + _DRIVER_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":reloaddriver_nested_composite_test_component"],
+)
+
+fx_test(
+    name = "reloaddriver_nested_composite_test",
+    max_log_severity = "ERROR",
+    package = ":reloaddriver_nested_composite_test.package",
+)
+
+fx_unittest_component(
+    name = "reloaddriver_nested_composite_test_rust_component",
+    binary = ":reloaddriver_nested_composite_bin",
+    component_name = "reloaddriver_nested_composite_test-rustdm",
+)
+
+fx_package(
+    name = "reloaddriver_nested_composite_test-rust.package",
+    package_name = "reloaddriver_nested_composite_test-rustdm",
+    testonly = True,
+    components = [
+        c
+        for c in DRIVER_TEST_REALM_COMPONENTS
+        if c != "//sdk/lib/driver_test_realm:driver_manager_test"
+    ] + [
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+    ] + _DRIVER_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":reloaddriver_nested_composite_test_rust_component"],
+)
+
+fx_test(
+    name = "reloaddriver_nested_composite_test-rust",
+    max_log_severity = "ERROR",
+    package = ":reloaddriver_nested_composite_test-rust.package",
+)
