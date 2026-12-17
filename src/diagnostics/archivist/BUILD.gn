@@ -3,19 +3,6 @@
 # found in the LICENSE file.
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
-import("//build/fuzz.gni")
-import("//build/rust/rustc_fuzzer.gni")
-
-group("archivist-for-embedding-bundle") {
-  visibility = [
-    "//src/diagnostics/*",
-    "//src/lib/diagnostics/*",
-    "//src/sys/component_manager/tests/*",
-    "//src/sys/test_manager:*",
-    "//src/sys/time/httpsdate_time_source/tests:*",
-  ]
-  deps = [ ":archivist-for-embedding-component" ]
-}
 
 fuchsia_package("archivist-for-embedding") {
   visibility = [
@@ -37,31 +24,6 @@ fuchsia_package("archivist-for-embedding") {
 
 export_fuchsia_package_to_bazel("archivist-for-embedding.bazel_input") {
   package = ":archivist-for-embedding"
-}
-
-rustc_fuzzer("convert_debuglog_to_log_message_fuzzer") {
-  edition = "2024"
-  deps = [
-    ":lib",
-    "//sdk/rust/zx",
-    "//src/lib/diagnostics/data/rust",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//third_party/rust_crates:arbitrary",
-  ]
-
-  source_root = "src/fuzzer.rs"
-
-  sources = [ "src/fuzzer.rs" ]
-}
-
-fuchsia_fuzzer_component("convert-debuglog-to-log-message-fuzzer-component") {
-  manifest = "meta/convert_debuglog_to_log_message_fuzzer.cml"
-  deps = [ ":convert_debuglog_to_log_message_fuzzer" ]
-}
-
-fuchsia_fuzzer_package("archivist-fuzzers") {
-  rust_fuzzer_components =
-      [ ":convert-debuglog-to-log-message-fuzzer-component" ]
 }
 
 group("archivist") {
@@ -286,6 +248,18 @@ fuchsia_component("archivist-for-embedding-component") {
   deps = [ ":bin" ]
 }
 
+group("archivist-for-embedding-bundle") {
+  public_deps = [ ":archivist-for-embedding-component" ]
+  visibility = [
+    ":*",
+    "//src/diagnostics/*",
+    "//src/lib/diagnostics/*",
+    "//src/sys/component_manager/tests/*",
+    "//src/sys/test_manager:*",
+    "//src/sys/time/httpsdate_time_source/tests:*",
+  ]
+}
+
 fuchsia_structured_config_rust_lib("archivist-config") {
   cm_label = ":root-manifest"
 }
@@ -466,4 +440,29 @@ fuchsia_test_package("archivist-tests-package") {
     ":archivist-unittests",
     ":archivist-bin-unittests",
   ]
+}
+
+rustc_fuzzer("convert_debuglog_to_log_message_fuzzer") {
+  sources = [ "src/fuzzer.rs" ]
+  source_root = "src/fuzzer.rs"
+  edition = "2024"
+  proc_macro_deps = [ "//src/lib/fuzzing/rust:fuzz" ]
+  deps = [
+    ":lib",
+    "//sdk/rust/zx",
+    "//src/lib/diagnostics/data/rust",
+    "//third_party/rust_crates:arbitrary",
+  ]
+}
+
+fuchsia_fuzzer_component("convert-debuglog-to-log-message-fuzzer-component") {
+  manifest = "meta/convert_debuglog_to_log_message_fuzzer.cml"
+  deps = [ ":convert_debuglog_to_log_message_fuzzer" ]
+}
+
+fuchsia_fuzzer_package("archivist-fuzzers") {
+  package_name = "archivist-fuzzers-gn"
+  package_target_name = "archivist-fuzzers_package"
+  rust_fuzzer_components =
+      [ ":convert-debuglog-to-log-message-fuzzer-component" ]
 }
