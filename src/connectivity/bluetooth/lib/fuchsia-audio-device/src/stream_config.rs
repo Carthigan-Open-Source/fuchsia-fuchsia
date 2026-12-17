@@ -474,7 +474,8 @@ impl SoftStreamConfig {
             RingBufferRequest::GetProperties { responder } => {
                 let prop = RingBufferProperties {
                     needs_cache_flush_or_invalidate: Some(false),
-                    // TODO(https://fxbug.dev/42074396): Make driver_transfer_bytes (output) more accurate.
+                    // TODO(https://fxbug.dev/42073419): Size output driver_transfer_bytes to match
+                    // a reserved consumer window.
                     driver_transfer_bytes: Some((self.packet_frames * self.frame_bytes) as u32),
                     ..Default::default()
                 };
@@ -918,6 +919,93 @@ pub(crate) mod tests {
                 zx::MonotonicDuration::from_millis(50),
             );
             assert!(matches!(res, Err(Error::InvalidArgs)));
+        }
+    }
+
+    #[fuchsia::test]
+    fn get_vmo_reserves_transfer_frames() {
+        const FRAMES_PER_SECOND: u32 = 44100;
+        const CHANNELS: usize = 2;
+        const BYTES_PER_SAMPLE: usize = 2;
+        const PACKET_FRAMES: u32 = 4410;
+        const FRAME_BYTES: u32 = (CHANNELS * BYTES_PER_SAMPLE) as u32;
+
+        let packet_duration = zx::MonotonicDuration::from_millis(100);
+        let pcm_format = PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(FRAMES_PER_SECOND),
+            channel_map: Some(vec![AudioChannelId2::Fl, AudioChannelId2::Fr]),
+            ..Default::default()
+        };
+        let ring_format = Format {
+            pcm_format: Some(fidl_fuchsia_hardware_audio::PcmFormat {
+                number_of_channels: CHANNELS as u8,
+                sample_format: SampleFormat::PcmSigned,
+                bytes_per_sample: BYTES_PER_SAMPLE as u8,
+                valid_bits_per_sample: 16u8,
+                frame_rate: FRAMES_PER_SECOND,
+            }),
+            ..Default::default()
+        };
+
+        for is_output in [true, false] {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            let (client, soft_stream_config) = SoftStreamConfig::build(
+                TEST_UNIQUE_ID,
+                "Google",
+                "UnitTest",
+                TEST_CLOCK_DOMAIN,
+                is_output,
+                pcm_format.clone(),
+                packet_duration,
+                zx::MonotonicDuration::from_nanos(0),
+            )
+            .expect("should always build");
+            let _server = fasync::Task::spawn(async move {
+                let _ = soft_stream_config.process_requests().await;
+            });
+
+            let stream_config = client.into_proxy();
+            let (ring_buffer, server) = fidl::endpoints::create_proxy::<RingBufferMarker>();
+            stream_config.create_ring_buffer(&ring_format, server).expect("create ring buffer");
+
+            let props = match exec.run_until_stalled(&mut ring_buffer.get_properties()) {
+                Poll::Ready(Ok(v)) => v,
+                other => panic!("expected Ready Ok from get_properties, got {other:?}"),
+            };
+            let expected_transfer_bytes = PACKET_FRAMES * FRAME_BYTES;
+            assert_eq!(props.driver_transfer_bytes, Some(expected_transfer_bytes));
+            let transfer_frames = props.driver_transfer_bytes.unwrap() / FRAME_BYTES;
+            assert_eq!(transfer_frames, PACKET_FRAMES);
+
+            // Below 2 * packet_frames, GetVmo enforces the 3-packet floor.
+            let cases = [
+                (0, 3 * PACKET_FRAMES),
+                (PACKET_FRAMES, 3 * PACKET_FRAMES),
+                (2 * PACKET_FRAMES - 1, 3 * PACKET_FRAMES),
+                (2 * PACKET_FRAMES, 3 * PACKET_FRAMES),
+                (2 * PACKET_FRAMES + 1, 2 * PACKET_FRAMES + 1 + transfer_frames),
+                (4 * PACKET_FRAMES, 4 * PACKET_FRAMES + transfer_frames),
+            ];
+            for (min_frames, expected_frames) in cases {
+                let (vmo_frames, vmo) = match exec
+                    .run_until_stalled(&mut ring_buffer.get_vmo(min_frames, 0))
+                {
+                    Poll::Ready(Ok(Ok(v))) => v,
+                    other => {
+                        panic!("expected Ready Ok(Ok) from get_vmo({min_frames}), got {other:?}")
+                    }
+                };
+                assert_eq!(
+                    vmo_frames, expected_frames,
+                    "is_output={is_output}, min_frames={min_frames}"
+                );
+                assert!(
+                    vmo.get_size().expect("vmo size") as usize
+                        >= (vmo_frames * FRAME_BYTES) as usize
+                );
+            }
         }
     }
 }
