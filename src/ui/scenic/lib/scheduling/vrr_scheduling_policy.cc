@@ -34,25 +34,31 @@ ScheduledFrameTimes VrrSchedulingPolicy::ComputeAsapTargetAndWakeup(
   FX_DCHECK(vsync_interval.get() > 0);
   FX_DCHECK(last_vsync_time.get() >= 0);
 
+  const zx::time snapped_requested_presentation_time =
+      FramePredictor::SnapRequestedPresentationTime(requested_presentation_time, last_vsync_time,
+                                                    vsync_interval);
   const zx::time earliest_allowed_present_time = FramePredictor::ComputeEarliestAllowedPresentTime(
       last_present_time, vsync_interval, min_frame_interval);
 
   // Project `earliest_allowed_vsync_time` onto the grid at or after `now` (so an idle gap or VRR
   // self-refresh does not leave the target in the past) and at or after
-  // `earliest_allowed_present_time`. Waking immediately when targeting
-  // `earliest_allowed_vsync_time` is safe because VRR display drivers hold configs submitted while
-  // the previous frame's transfer is still in flight across `min_frame_interval`, preserving full
-  // render headroom (including deferred-render recovery for frames taking longer than
-  // `vsync_interval`).
+  // `earliest_allowed_present_time`. When no earlier Scenic frame is in flight, waking immediately
+  // for `earliest_allowed_vsync_time` is safe because VRR display drivers hold configs submitted
+  // during the previous frame's hardware transfer across `min_frame_interval`. When an earlier
+  // Scenic frame is in flight (`*in_flight_target < earliest_allowed_vsync_time` and
+  // `now < fallback_wakeup`), `ComputeAsapWakeup()` paces on a VSync-edge barrier at
+  // `*in_flight_target` so `HandleFramePresented()` promotes first without a premature
+  // `MaybeRenderFrame()` wakeup.
   const zx::time unadvanced_earliest_target = FramePredictor::ComputeNextVsyncTime(
       last_vsync_time, vsync_interval,
       std::max(last_vsync_time + vsync_interval, earliest_allowed_present_time));
   return ComputeAsapWakeup({
       .now = now,
-      .requested_presentation_time = requested_presentation_time,
+      .snapped_requested_presentation_time = snapped_requested_presentation_time,
       .unadvanced_earliest_target = unadvanced_earliest_target,
       .last_vsync_time = last_vsync_time,
       .vsync_interval = vsync_interval,
+      .in_flight_target_presentation_time = in_flight_target_presentation_time_,
   });
 }
 
@@ -65,9 +71,12 @@ ScheduledFrameTimes VrrSchedulingPolicy::ComputePredictedTargetAndWakeup(
   FX_DCHECK(vsync_interval.get() > 0);
   FX_DCHECK(last_vsync_time.get() >= 0);
 
+  const zx::time snapped_requested_presentation_time =
+      FramePredictor::SnapRequestedPresentationTime(requested_presentation_time, last_vsync_time,
+                                                    vsync_interval);
   const PredictedTimes times = frame_predictor_->GetPrediction({
       .now = now,
-      .requested_presentation_time = requested_presentation_time,
+      .requested_presentation_time = snapped_requested_presentation_time,
       .last_vsync_time = last_vsync_time,
       .vsync_interval = vsync_interval,
       .min_frame_interval = min_frame_interval,
@@ -101,21 +110,47 @@ bool VrrSchedulingPolicy::OnFramePresented(const PresentedFrameInfo& info) {
   // callback invoked synchronously during `RenderScheduledFrame()`.
   FX_DCHECK(in_flight_target_presentation_time_.has_value());
   in_flight_target_presentation_time_.reset();
+  if (info.actual_presentation_time.has_value()) {
+    // Skipped frames report `now`, which conservatively constrains the next real frame by
+    // `min_frame_interval`.
+    last_actual_presentation_time_ = *info.actual_presentation_time;
+  }
+  if (!info.pending_wakeup.has_value()) {
+    return false;
+  }
+
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
+  const zx::duration min_frame_interval = vsync_timing_->min_frame_interval();
+  const ScheduledFrameTimes& pending_wakeup = *info.pending_wakeup;
+
+  // Barrier-anchored handoff for in-flight-paced wakeups (see class comment in
+  // `vrr_scheduling_policy.h` for the full 4-method case split):
+  // - Dropped (`!actual`): cancel so `RequestFrame()` re-arms without pacing (even on 1x-VRR).
+  // - On-time or late (`actual >= barrier`): cancel so `RequestFrame()` promotes onto the updated
+  //   grid instead of retaining a stale `next_target_presentation_time_` when `now >= actual >=
+  //   barrier` (or leaving an empty wakeup if sessions were removed).
+  // - Early outside `ResolveHardwareVsyncEdge()`'s match window
+  //   (`actual + (vsync_interval - vsync_interval / 2) <= barrier`): cancel so `RequestFrame()`
+  //   re-arms cleanly instead of stranding the barrier until fallback.
+  // - Sub-half-VSync negative jitter (`actual < barrier` inside the match window): preserve the
+  //   barrier so `HandleFramePresented()` does not re-project queued requests onto a later VSync;
+  //   `OnHardwareVsyncEdge(actual)` (or `ShouldPreempt()` if `now >= barrier`) promotes next.
+  if (pending_wakeup.vsync_edge_barrier.has_value() &&
+      pending_wakeup.vsync_edge_barrier->is_in_flight_paced) {
+    if (!info.actual_presentation_time.has_value()) {
+      return true;
+    }
+    const zx::time barrier = pending_wakeup.vsync_edge_barrier->edge_time;
+    const zx::time actual = *info.actual_presentation_time;
+    return actual >= barrier || actual + (vsync_interval - vsync_interval / 2) <= barrier;
+  }
+
   if (!info.actual_presentation_time.has_value()) {
     return false;
   }
-
-  // Skipped frames report `now`, which conservatively constrains the next real frame by
-  // `min_frame_interval`.
-  last_actual_presentation_time_ = *info.actual_presentation_time;
-  if (!info.pending_target_presentation_time.has_value()) {
-    return false;
-  }
-
   const zx::time earliest_allowed_present_time = FramePredictor::ComputeEarliestAllowedPresentTime(
-      last_actual_presentation_time_, vsync_timing_->vsync_interval(),
-      vsync_timing_->min_frame_interval());
-  return *info.pending_target_presentation_time < earliest_allowed_present_time;
+      last_actual_presentation_time_, vsync_interval, min_frame_interval);
+  return pending_wakeup.target_presentation_time < earliest_allowed_present_time;
 }
 
 bool VrrSchedulingPolicy::ShouldForwardExpectedPresent(bool schedule_asap) const {

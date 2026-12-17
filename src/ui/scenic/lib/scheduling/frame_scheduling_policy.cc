@@ -27,9 +27,13 @@ ScheduledFrameTimes FrameSchedulingPolicy::ComputeNextWakeup(
         ComputePredictedTargetAndWakeup(now, *candidates.predicted_requested_time);
     if (predicted.ShouldPreempt(best, now)) {
       best = predicted;
-    } else if (best.wait_for_vsync_edge.has_value() && !predicted.wait_for_vsync_edge.has_value() &&
+    } else if (best.vsync_edge_barrier.has_value() &&
+               !best.vsync_edge_barrier->is_in_flight_paced &&
+               !predicted.vsync_edge_barrier.has_value() &&
                predicted.wakeup_time < best.wakeup_time) {
-      // Preserve the predicted session's render budget when hardware ticks are absent or late.
+      // Preserve the predicted session's render budget when hardware ticks are absent or late
+      // (skipping in-flight-paced barriers, where rendering cannot start until the in-flight frame
+      // completes).
       best.wakeup_time = predicted.wakeup_time;
     }
   }
@@ -47,13 +51,14 @@ std::optional<ScheduledFrameTimes> FrameSchedulingPolicy::ResolveHardwareVsyncEd
     const ScheduledFrameTimes& pending, zx::time edge_time, zx::time now,
     zx::duration vsync_interval) {
   FX_DCHECK(vsync_interval > zx::duration(0));
-  if (!pending.wait_for_vsync_edge.has_value()) {
+  if (!pending.vsync_edge_barrier.has_value()) {
     return std::nullopt;
   }
 
-  // Accept any hardware edge arriving within half a VSync early of the barrier; the midpoint
-  // fallback timer bounds late/absent edges from above.
-  const zx::time match_threshold = ClampSubToZero(*pending.wait_for_vsync_edge, vsync_interval / 2);
+  // Accept any hardware edge arriving within half a VSync early of the barrier; the fallback timer
+  // bounds late/absent edges from above.
+  const zx::time match_threshold =
+      ClampSubToZero(pending.vsync_edge_barrier->edge_time, vsync_interval / 2);
   if (edge_time < match_threshold) {
     return std::nullopt;
   }
@@ -66,7 +71,7 @@ std::optional<ScheduledFrameTimes> FrameSchedulingPolicy::ResolveHardwareVsyncEd
   return ScheduledFrameTimes{
       .wakeup_time = wakeup,
       .target_presentation_time = target,
-      .wait_for_vsync_edge = std::nullopt,
+      .vsync_edge_barrier = std::nullopt,
   };
 }
 
@@ -76,12 +81,40 @@ ScheduledFrameTimes FrameSchedulingPolicy::ComputeAsapWakeup(const AsapWakeupPar
       FramePredictor::ComputeNextVsyncTime(params.last_vsync_time, params.vsync_interval,
                                            std::max(params.now, params.unadvanced_earliest_target));
 
-  if (params.requested_presentation_time <= params.now ||
-      params.requested_presentation_time <= params.unadvanced_earliest_target) {
+  if (params.snapped_requested_presentation_time <= params.now ||
+      params.snapped_requested_presentation_time <= params.unadvanced_earliest_target) {
     // Defensively uphold `wakeup_time <= target_presentation_time` (DCHECKed by `ApplyUpdates()`)
     // even if a caller passes `earliest_target < now`.
+    if (params.now >= earliest_target) {
+      return {
+          .wakeup_time = earliest_target,
+          .target_presentation_time = earliest_target,
+      };
+    }
+
+    // `params.now < earliest_target`: while an earlier Scenic frame is in flight targeting a VSync
+    // before `earliest_target`, pace on a VSync-edge barrier at `*in_flight_target` across the
+    // full `[..., fallback_wakeup)` window (including positive jitter past `*in_flight_target`) so
+    // arriving ASAP requests cannot preempt an active in-flight-paced barrier before the frame
+    // presents or the fallback timer fires.
+    if (params.in_flight_target_presentation_time.has_value() &&
+        *params.in_flight_target_presentation_time < earliest_target) {
+      const zx::time fallback_wakeup = std::min(
+          earliest_target, *params.in_flight_target_presentation_time + params.vsync_interval / 2);
+      if (params.now < fallback_wakeup) {
+        return {
+            .wakeup_time = fallback_wakeup,
+            .target_presentation_time = earliest_target,
+            .vsync_edge_barrier = VsyncEdgeBarrier{
+                .edge_time = *params.in_flight_target_presentation_time,
+                .is_in_flight_paced = true,
+            },
+        };
+      }
+    }
+
     return {
-        .wakeup_time = std::min(params.now, earliest_target),
+        .wakeup_time = params.now,
         .target_presentation_time = earliest_target,
     };
   }
@@ -89,7 +122,7 @@ ScheduledFrameTimes FrameSchedulingPolicy::ComputeAsapWakeup(const AsapWakeupPar
   const zx::time future_target =
       std::max(earliest_target,
                FramePredictor::ComputeNextVsyncTime(params.last_vsync_time, params.vsync_interval,
-                                                    params.requested_presentation_time));
+                                                    params.snapped_requested_presentation_time));
   FX_DCHECK(params.now <= future_target);
 
   // Wait for the real hardware VSync edge immediately preceding `future_target` rather than
@@ -103,7 +136,7 @@ ScheduledFrameTimes FrameSchedulingPolicy::ComputeAsapWakeup(const AsapWakeupPar
   // Limit past-edge barriers to single-period positive jitter: after a multi-period VSync gap
   // (e.g., VRR self-refresh idle or dark display), a request targeting the earliest slot at or
   // after `now` must wake immediately instead of stalling behind an overdue synthetic barrier.
-  const bool multi_period_gap = params.requested_presentation_time <= earliest_target &&
+  const bool multi_period_gap = params.snapped_requested_presentation_time <= earliest_target &&
                                 preceding_vsync - params.last_vsync_time > params.vsync_interval;
   if (params.last_vsync_time >= ClampSubToZero(preceding_vsync, half_vsync) ||
       params.now >= fallback_wakeup || multi_period_gap) {
@@ -116,7 +149,7 @@ ScheduledFrameTimes FrameSchedulingPolicy::ComputeAsapWakeup(const AsapWakeupPar
   return {
       .wakeup_time = std::clamp(fallback_wakeup, params.now, future_target),
       .target_presentation_time = future_target,
-      .wait_for_vsync_edge = preceding_vsync,
+      .vsync_edge_barrier = VsyncEdgeBarrier{.edge_time = preceding_vsync},
   };
 }
 

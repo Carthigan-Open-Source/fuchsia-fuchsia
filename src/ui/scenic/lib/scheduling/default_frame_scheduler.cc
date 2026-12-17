@@ -90,7 +90,7 @@ void DefaultFrameScheduler::OnHardwareVsyncEdge(zx::time edge_time) {
   const ScheduledFrameTimes pending{
       .wakeup_time = wakeup_time_,
       .target_presentation_time = next_target_presentation_time_,
-      .wait_for_vsync_edge = pending_vsync_edge_barrier_,
+      .vsync_edge_barrier = pending_vsync_edge_barrier_,
   };
   const std::optional<ScheduledFrameTimes> resolved =
       FrameSchedulingPolicy::ResolveHardwareVsyncEdge(pending, edge_time, now,
@@ -99,8 +99,8 @@ void DefaultFrameScheduler::OnHardwareVsyncEdge(zx::time edge_time) {
     return;
   }
 
-  const zx::time barrier = *pending_vsync_edge_barrier_;
-  pending_vsync_edge_barrier_ = resolved->wait_for_vsync_edge;
+  const zx::time barrier = pending_vsync_edge_barrier_->edge_time;
+  pending_vsync_edge_barrier_ = resolved->vsync_edge_barrier;
   next_target_presentation_time_ = resolved->target_presentation_time;
   wakeup_time_ = resolved->wakeup_time;
 
@@ -157,7 +157,7 @@ void DefaultFrameScheduler::RequestFrame(const WakeupCandidates& candidates) {
                  wakeup_time_.get() / 1'000'000, "now", now.get() / 1'000'000, "has_asap",
                  candidates.asap_requested_time.has_value(), "has_predicted",
                  candidates.predicted_requested_time.has_value(), "has_vsync_edge_barrier",
-                 next.wait_for_vsync_edge.has_value());
+                 next.vsync_edge_barrier.has_value());
 
   // Output target and wakeup times in nanoseconds.
   // Logging the first few frames to find common startup bugs.
@@ -171,27 +171,30 @@ void DefaultFrameScheduler::RequestFrame(const WakeupCandidates& candidates) {
   }
 
   // If there is no render waiting we should schedule a frame. Likewise, if the candidate precedes
-  // the current wakeup (or an immediate non-barrier candidate preempts an overdue barrier),
-  // reschedule so `next_target_presentation_time_` does not stay pointed at a later VSync or stall
-  // behind a late hardware edge. If an armed barrier still wins but the candidate needs an earlier
-  // deterministic wakeup, tighten `wakeup_time_` to preserve its fallback render budget.
+  // the current wakeup (or an immediate non-barrier candidate preempts an overdue non-paced
+  // barrier), reschedule so `next_target_presentation_time_` does not stay pointed at a later
+  // VSync or stall behind a late hardware edge. If an armed non-paced barrier still wins but the
+  // candidate needs an earlier deterministic wakeup, tighten `wakeup_time_` to preserve its
+  // fallback render budget.
   const ScheduledFrameTimes current{
       .wakeup_time = wakeup_time_,
       .target_presentation_time = next_target_presentation_time_,
-      .wait_for_vsync_edge = pending_vsync_edge_barrier_,
+      .vsync_edge_barrier = pending_vsync_edge_barrier_,
   };
   const bool was_pending = frame_render_task_.is_pending();
   if (!was_pending || next.ShouldPreempt(current, now)) {
     frame_render_task_.Cancel();
 
     next_target_presentation_time_ = next.target_presentation_time;
-    wakeup_time_ = (was_pending && next.wait_for_vsync_edge.has_value())
-                       ? std::min(next.wakeup_time, current.wakeup_time)
-                       : next.wakeup_time;
-    pending_vsync_edge_barrier_ = next.wait_for_vsync_edge;
+    const bool tighten_non_paced_barrier = was_pending && next.vsync_edge_barrier.has_value() &&
+                                           !next.vsync_edge_barrier->is_in_flight_paced;
+    wakeup_time_ = tighten_non_paced_barrier ? std::min(next.wakeup_time, current.wakeup_time)
+                                             : next.wakeup_time;
+    pending_vsync_edge_barrier_ = next.vsync_edge_barrier;
     frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
-  } else if (pending_vsync_edge_barrier_.has_value() && next.wakeup_time < wakeup_time_) {
-    // `next.wait_for_vsync_edge` may still be set here because `ComputeNextWakeup()` folds a
+  } else if (pending_vsync_edge_barrier_.has_value() &&
+             !pending_vsync_edge_barrier_->is_in_flight_paced && next.wakeup_time < wakeup_time_) {
+    // `next.vsync_edge_barrier` may still be set here because `ComputeNextWakeup()` folds a
     // competing predicted session's earlier `wakeup_time` into the winning barrier candidate.
     frame_render_task_.Cancel();
 
@@ -398,21 +401,15 @@ void DefaultFrameScheduler::ScheduleUpdateForSession(zx::time requested_presenta
                          TA_UINT64(id_pair.present_id));
   }
 
-  const zx::time snapped_presentation_time = FramePredictor::SnapRequestedPresentationTime(
-      requested_presentation_time, vsync_timing_->last_vsync_time(),
-      vsync_timing_->vsync_interval());
-
   // Logging the first few frames to find common startup bugs.
   if (frame_number_ < kNumDebugFrames) {
     FX_LOGS(DEBUG) << "FrameScheduler::ScheduleUpdateForSession() session_id=" << id_pair.session_id
                    << "  present_id=" << id_pair.present_id
-                   << "  requested_presentation_time=" << requested_presentation_time.get()
-                   << "  snapped_presentation_time=" << snapped_presentation_time.get();
+                   << "  requested_presentation_time=" << requested_presentation_time.get();
   } else {
     FLATLAND_VERBOSE_LOG << "FrameScheduler::ScheduleUpdateForSession() session_id="
                          << id_pair.session_id << "  present_id=" << id_pair.present_id
-                         << "  requested_presentation_time=" << requested_presentation_time.get()
-                         << "  snapped_presentation_time=" << snapped_presentation_time.get();
+                         << "  requested_presentation_time=" << requested_presentation_time.get();
   }
 
   const trace_flow_id_t flow_id = trace_enabled ? TRACE_NONCE() : 0;
@@ -420,7 +417,7 @@ void DefaultFrameScheduler::ScheduleUpdateForSession(zx::time requested_presenta
     TRACE_FLOW_BEGIN("gfx", "request_to_render", flow_id);
   }
   pending_present_requests_.emplace(std::make_pair(
-      id_pair, PresentRequest{.requested_presentation_time = snapped_presentation_time,
+      id_pair, PresentRequest{.requested_presentation_time = requested_presentation_time,
                               .flow_id = flow_id,
                               .squashable = squashable,
                               .schedule_asap = schedule_asap}));
@@ -468,17 +465,23 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
   }
 
   const bool frame_dropped = timestamps.actual_presentation_time == kTimeDropped;
+  const std::optional<ScheduledFrameTimes> pending_wakeup =
+      frame_render_task_.is_pending()
+          ? std::optional<ScheduledFrameTimes>({
+                .wakeup_time = wakeup_time_,
+                .target_presentation_time = next_target_presentation_time_,
+                .vsync_edge_barrier = pending_vsync_edge_barrier_,
+            })
+          : std::nullopt;
   const bool cancel_pending_wakeup = scheduling_policy_->OnFramePresented({
       .actual_presentation_time =
           frame_dropped ? std::nullopt
                         : std::optional<zx::time>(timestamps.actual_presentation_time),
-      .pending_target_presentation_time =
-          frame_render_task_.is_pending() ? std::optional<zx::time>(next_target_presentation_time_)
-                                          : std::nullopt,
+      .pending_wakeup = pending_wakeup,
   });
   if (cancel_pending_wakeup) {
     // Cancel explicitly instead of relying on `RequestFrame()`, which only replaces a pending
-    // wakeup with an earlier `(wakeup_time, target_presentation_time)`.
+    // wakeup with an earlier `(effective_wakeup_time, target_presentation_time)`.
     frame_render_task_.Cancel();
     pending_vsync_edge_barrier_.reset();
   }
@@ -545,6 +548,7 @@ void DefaultFrameScheduler::RemoveSession(SessionId session_id) {
 DefaultFrameScheduler::CollectedUpdates DefaultFrameScheduler::CollectUpdatesForThisFrame(
     zx::time target_presentation_time) {
   CollectedUpdates result;
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
 
   SessionId current_session = scheduling::kInvalidSessionId;
   bool hit_limit = false;
@@ -559,7 +563,13 @@ DefaultFrameScheduler::CollectedUpdates DefaultFrameScheduler::CollectUpdatesFor
       preceding_update_is_squashable = true;
     }
 
-    if (!hit_limit && present_request.requested_presentation_time <= target_presentation_time &&
+    // Snap against `target_presentation_time` rather than `last_vsync_time` so any request within
+    // the snap threshold past `target_presentation_time` is still collected even if a later VSync
+    // arrived with positive jitter before wakeup.
+    const zx::time snapped_requested_presentation_time =
+        FramePredictor::SnapRequestedPresentationTime(present_request.requested_presentation_time,
+                                                      target_presentation_time, vsync_interval);
+    if (!hit_limit && snapped_requested_presentation_time <= target_presentation_time &&
         preceding_update_is_squashable &&
         !sessions_with_unsquashable_updates_pending_presentation_.contains(id_pair.session_id)) {
       if (present_request.flow_id) {

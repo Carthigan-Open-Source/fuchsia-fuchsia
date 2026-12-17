@@ -191,28 +191,28 @@ TEST(FrameSchedulingPolicyTest, ComputeNextWakeupBarrierTieAndOverduePreemption)
   both.AddPredicted(zx::time(0));
 
   // Direct tie check: deterministic predicted timer beats VSync-edge barrier sharing the same
-  // `(effective_wakeup_time(), target_presentation_time)` and clears `wait_for_vsync_edge`.
+  // `(effective_wakeup_time(), target_presentation_time)` and clears `vsync_edge_barrier`.
   {
     StubSchedulingPolicy policy(
         /*asap_times=*/
         {
             .wakeup_time = zx::time(0) + zx::msec(24),
             .target_presentation_time = zx::time(0) + zx::msec(32),
-            .wait_for_vsync_edge = zx::time(0) + zx::msec(16),
+            .vsync_edge_barrier = VsyncEdgeBarrier{.edge_time = zx::time(0) + zx::msec(16)},
         },
         /*predicted_times=*/{
             .wakeup_time = zx::time(0) + zx::msec(16),
             .target_presentation_time = zx::time(0) + zx::msec(32),
         });
     const ScheduledFrameTimes result = policy.ComputeNextWakeup(zx::time(0) + zx::msec(2), both);
-    EXPECT_FALSE(result.wait_for_vsync_edge.has_value());
+    EXPECT_FALSE(result.vsync_edge_barrier.has_value());
     EXPECT_EQ(result.wakeup_time, zx::time(0) + zx::msec(16));
     EXPECT_EQ(result.target_presentation_time, zx::time(0) + zx::msec(32));
   }
 
   // Immediate predicted candidate with a later target (`wakeup = 5ms <= now`, `target = 12ms`)
   // preempts an overdue barrier (`barrier = 4ms <= now`, `target = 8ms`, `fallback = 6ms`) inside
-  // `ComputeNextWakeup()` and clears `wait_for_vsync_edge`.
+  // `ComputeNextWakeup()` and clears `vsync_edge_barrier`.
   {
     auto vsync_timing = std::make_shared<VsyncTiming>();
     vsync_timing->set_vsync_interval(zx::msec(4));
@@ -220,7 +220,7 @@ TEST(FrameSchedulingPolicyTest, ComputeNextWakeupBarrierTieAndOverduePreemption)
     FixedRateSchedulingPolicy policy(vsync_timing,
                                      std::make_unique<ConstantFramePredictor>(zx::msec(7)));
     const ScheduledFrameTimes result = policy.ComputeNextWakeup(zx::time(0) + zx::msec(5), both);
-    EXPECT_FALSE(result.wait_for_vsync_edge.has_value());
+    EXPECT_FALSE(result.vsync_edge_barrier.has_value());
     EXPECT_EQ(result.wakeup_time, zx::time(0) + zx::msec(5));
     EXPECT_EQ(result.target_presentation_time, zx::time(0) + zx::msec(12));
   }
@@ -268,7 +268,7 @@ TEST(VrrSchedulingPolicyTest, OnFramePresentedInvalidationMatrix) {
   policy.OnFrameRenderStarted(zx::time(0) + zx::msec(8));
   EXPECT_FALSE(policy.OnFramePresented({
       .actual_presentation_time = std::nullopt,
-      .pending_target_presentation_time = zx::time(0) + zx::msec(12),
+      .pending_wakeup = ScheduledFrameTimes{.target_presentation_time = zx::time(0) + zx::msec(12)},
   }));
 
   // 2) Late present with no pending wakeup: returns false (nothing to cancel), while recording
@@ -276,23 +276,22 @@ TEST(VrrSchedulingPolicyTest, OnFramePresentedInvalidationMatrix) {
   policy.OnFrameRenderStarted(zx::time(0) + zx::msec(8));
   EXPECT_FALSE(policy.OnFramePresented({
       .actual_presentation_time = zx::time(0) + zx::msec(12),
-      .pending_target_presentation_time = std::nullopt,
+      .pending_wakeup = std::nullopt,
   }));
 
   // 2b) Dropped frame after a non-zero presentation (`last_actual = 12ms`, earliest allowed
-  // `18ms`):
-  //     must still return false even when pending target (`16ms`) < `18ms`.
+  //     `18ms`): must still return false even when pending target (`16ms`) < `18ms`.
   policy.OnFrameRenderStarted(zx::time(0) + zx::msec(16));
   EXPECT_FALSE(policy.OnFramePresented({
       .actual_presentation_time = std::nullopt,
-      .pending_target_presentation_time = zx::time(0) + zx::msec(16),
+      .pending_wakeup = ScheduledFrameTimes{.target_presentation_time = zx::time(0) + zx::msec(16)},
   }));
 
   // 3) On-time present with a valid pending wakeup (`28ms >= 20ms + 8ms - 2ms = 26ms`): preserved.
   policy.OnFrameRenderStarted(zx::time(0) + zx::msec(20));
   EXPECT_FALSE(policy.OnFramePresented({
       .actual_presentation_time = zx::time(0) + zx::msec(20),
-      .pending_target_presentation_time = zx::time(0) + zx::msec(28),
+      .pending_wakeup = ScheduledFrameTimes{.target_presentation_time = zx::time(0) + zx::msec(28)},
   }));
 
   // 3b) Boundary case where `pending_target == earliest_allowed_present_time`
@@ -300,14 +299,14 @@ TEST(VrrSchedulingPolicyTest, OnFramePresentedInvalidationMatrix) {
   policy.OnFrameRenderStarted(zx::time(0) + zx::msec(20));
   EXPECT_FALSE(policy.OnFramePresented({
       .actual_presentation_time = zx::time(0) + zx::msec(22),
-      .pending_target_presentation_time = zx::time(0) + zx::msec(28),
+      .pending_wakeup = ScheduledFrameTimes{.target_presentation_time = zx::time(0) + zx::msec(28)},
   }));
 
   // 4) Late present with a stale pending wakeup (`28ms < 24ms + 8ms - 2ms = 30ms`): invalidated.
   policy.OnFrameRenderStarted(zx::time(0) + zx::msec(20));
   EXPECT_TRUE(policy.OnFramePresented({
       .actual_presentation_time = zx::time(0) + zx::msec(24),
-      .pending_target_presentation_time = zx::time(0) + zx::msec(28),
+      .pending_wakeup = ScheduledFrameTimes{.target_presentation_time = zx::time(0) + zx::msec(28)},
   }));
 }
 
@@ -337,7 +336,7 @@ TEST(FixedRateSchedulingPolicyTest, IgnoresMinVsyncMultipleAcrossOperations) {
 
   EXPECT_FALSE(policy.OnFramePresented({
       .actual_presentation_time = zx::time(0) + zx::msec(8),
-      .pending_target_presentation_time = zx::time(0) + zx::msec(12),
+      .pending_wakeup = ScheduledFrameTimes{.target_presentation_time = zx::time(0) + zx::msec(12)},
   }));
 
   // Subsequent ASAP and predicted wakeups still land on the next 4ms tick (`12ms`), not `16ms`.
