@@ -1,0 +1,31 @@
+# Verify that a socket can be released through the result of bpf_sk_fullsock(), and that
+# it is released through the original pointer when bpf_sk_fullsock() returns null.
+-- asm
+# Zero-initialize a tuple on the stack.
+stdw [%r10-8], 0
+stdw [%r10-16], 0
+mov %r2, %r10
+add %r2, -16
+mov %r3, 12
+mov %r4, 0
+mov %r5, 0
+# r0 = bpf_sk_lookup_tcp(skb, tuple, sizeof(tuple->ipv4), 0, 0)
+call 84
+jeq %r0, 0, +11
+mov %r6, %r0
+# r7 = bpf_sk_fullsock(r6)
+mov %r1, %r6
+call 95
+mov %r7, %r0
+jeq %r7, 0, +4
+# r0 = r7->family
+ldxw %r0, [%r7+4]
+# bpf_sk_release(r7)
+mov %r1, %r7
+call 86
+ja +2
+# bpf_sk_release(r6)
+mov %r1, %r6
+call 86
+mov %r0, 0
+exit
