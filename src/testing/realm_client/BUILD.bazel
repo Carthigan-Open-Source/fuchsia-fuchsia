@@ -12,5 +12,6 @@ exports_files(
         "//src/diagnostics:__subpackages__",
         "//src/hwinfo/mock/integration/tests:__pkg__",
         "//src/testing/realm_client/rust:__pkg__",
+        "//src/zircon/bin/role_manager/tests/integration:__pkg__",
     ],
 )

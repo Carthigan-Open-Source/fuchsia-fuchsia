@@ -83,4 +83,5 @@ fx_package(
         "//src/zircon/bin/role_manager:role_manager",
     ],
     resources = [":profile-config-files"],
+    visibility = ["//src/zircon/bin/role_manager/tests/integration:__pkg__"],
 )
