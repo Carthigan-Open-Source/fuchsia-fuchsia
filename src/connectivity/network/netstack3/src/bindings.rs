@@ -1581,6 +1581,10 @@ impl NetstackSeed {
                 inspector.root().create_lazy_child("Filtering State", move || {
                     futures::future::ok(inspect::filtering_state(&mut filter_ctx.clone())).boxed()
                 });
+            let power_ctx = netstack.ctx.clone();
+            let power = inspector.root().create_lazy_child("Power", move || {
+                futures::future::ok(inspect::power(&power_ctx)).boxed()
+            });
             (
                 health,
                 sockets,
@@ -1590,6 +1594,7 @@ impl NetstackSeed {
                 neighbors,
                 counters,
                 filtering_state,
+                power,
             )
         };
 
@@ -1804,7 +1809,7 @@ impl NetstackSeed {
                     }),
                 Service::WakeGroupProvider(waker) => services_handle
                     .spawn_request_stream_handler(waker, |rs| {
-                        netstack.ctx.bindings_ctx().wake_groups.clone().serve_provider(rs)
+                        waker::WakeGroups::serve_provider(netstack.ctx.bindings_ctx().clone(), rs)
                     }),
             })
             .collect::<()>();

@@ -17,9 +17,10 @@ use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use log::{debug, info, warn};
 use netdevice_client::RxLease;
 use netstack3_core::CounterContext;
+use netstack3_core::inspect::{Inspectable, Inspector};
 
 use crate::bindings::BindingsCtx;
-use crate::bindings::counters::PowerCounters;
+use crate::bindings::counters::{PowerCounters, WakeGroupCounters};
 use crate::bindings::sync::CoreMutex;
 use crate::bindings::util::{DataNotifier, DataWatcher, ResultExt as _};
 
@@ -62,6 +63,107 @@ struct WakeGroupInputs<C: CounterContext<PowerCounters>> {
     data_notifier: DataNotifier,
     rx_leases: mpsc::UnboundedSender<Arc<DelegatedRxLease<C>>>,
     suspend_events: mpsc::UnboundedSender<SuspendEvent>,
+    metrics: Arc<WakeGroupMetrics>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LiveWakeGroupState {
+    Awake,
+    Asleep,
+    Waking { holding_rx_lease: bool },
+    SystemSuspended,
+}
+
+impl LiveWakeGroupState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Awake => "Awake",
+            Self::Asleep => "Asleep",
+            Self::Waking { holding_rx_lease: true } => "WakingWithLease",
+            Self::Waking { holding_rx_lease: false } => "WakingWithoutLease",
+            Self::SystemSuspended => "SystemSuspended",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WakeGroupSnapshot {
+    state: LiveWakeGroupState,
+    last_transition_boot_nanos: i64,
+}
+
+#[derive(Debug)]
+struct WakeGroupMetrics {
+    name: String,
+    koid: zx::Koid,
+    live: CoreMutex<WakeGroupSnapshot>,
+    counters: WakeGroupCounters,
+}
+
+impl WakeGroupMetrics {
+    fn new(name: String, koid: zx::Koid) -> Self {
+        Self {
+            name,
+            koid,
+            live: CoreMutex::new(WakeGroupSnapshot {
+                state: LiveWakeGroupState::Awake,
+                last_transition_boot_nanos: fasync::BootInstant::now().into_nanos(),
+            }),
+            counters: WakeGroupCounters::default(),
+        }
+    }
+
+    fn set_state(&self, state: LiveWakeGroupState) {
+        let Self { name: _, koid: _, live, counters: _ } = self;
+
+        *live.lock() = WakeGroupSnapshot {
+            state,
+            last_transition_boot_nanos: fasync::BootInstant::now().into_nanos(),
+        };
+    }
+
+    fn update_counters(
+        &self,
+        ctx: &impl CounterContext<PowerCounters>,
+        update: impl Fn(&WakeGroupCounters),
+    ) {
+        let Self { name: _, koid: _, live: _, counters } = self;
+
+        for counters in [counters, &ctx.counters().wake_groups] {
+            update(counters);
+        }
+    }
+
+    fn record_rx_lease_retained(&self, ctx: &impl CounterContext<PowerCounters>) {
+        let Self { name: _, koid: _, live, counters: _ } = self;
+
+        {
+            let mut live = live.lock();
+            match &mut live.state {
+                LiveWakeGroupState::Waking { holding_rx_lease } => {
+                    *holding_rx_lease = true;
+                }
+                state @ (LiveWakeGroupState::Awake
+                | LiveWakeGroupState::Asleep
+                | LiveWakeGroupState::SystemSuspended) => {
+                    unreachable!("retained rx lease in unexpected wake group state: {state:?}");
+                }
+            }
+        }
+        self.update_counters(ctx, |c| c.rx_leases_retained.increment());
+    }
+}
+
+impl Inspectable for WakeGroupMetrics {
+    fn record<I: Inspector>(&self, inspector: &mut I) {
+        let Self { name, koid: _, live, counters } = self;
+        let WakeGroupSnapshot { state, last_transition_boot_nanos } = *live.lock();
+
+        inspector.record_str("Name", name);
+        inspector.record_str("State", state.as_str());
+        inspector.record_int("LastTransitionBootNanos", last_transition_boot_nanos);
+        inspector.record_inspectable("Counters", counters);
+    }
 }
 
 enum SuspendEvent {
@@ -69,6 +171,26 @@ enum SuspendEvent {
     /// has handled the notice.
     Suspending(oneshot::Sender<()>),
     Resumed,
+}
+
+impl<C: CounterContext<PowerCounters>> Inspectable for WakeGroups<C> {
+    fn record<I: Inspector>(&self, inspector: &mut I) {
+        let Self(inner) = self;
+
+        let groups = inner
+            .lock()
+            .wake_groups
+            .values()
+            .map(
+                |WakeGroupInputs { data_notifier: _, rx_leases: _, suspend_events: _, metrics }| {
+                    Arc::clone(metrics)
+                },
+            )
+            .collect::<Vec<_>>();
+        for metrics in groups {
+            inspector.record_inspectable(&metrics.koid.raw_koid().to_string(), &*metrics);
+        }
+    }
 }
 
 impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
@@ -83,15 +205,17 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
             .lock()
             .wake_groups
             .values()
-            .map(|WakeGroupInputs { data_notifier: _, rx_leases: _, suspend_events }| {
-                let (sender, receiver) = oneshot::channel();
-                // The group's task may have been dropped before it started
-                // serving, in which case the dropped sender resolves the ack as
-                // canceled.
-                let _: Result<(), mpsc::TrySendError<SuspendEvent>> =
-                    suspend_events.unbounded_send(SuspendEvent::Suspending(sender));
-                receiver
-            })
+            .map(
+                |WakeGroupInputs { data_notifier: _, rx_leases: _, suspend_events, metrics: _ }| {
+                    let (sender, receiver) = oneshot::channel();
+                    // The group's task may have been dropped before it started
+                    // serving, in which case the dropped sender resolves the ack as
+                    // canceled.
+                    let _: Result<(), mpsc::TrySendError<SuspendEvent>> =
+                        suspend_events.unbounded_send(SuspendEvent::Suspending(sender));
+                    receiver
+                },
+            )
             .collect::<Vec<_>>();
         // A group that shuts down before acknowledging no longer cares about
         // suspension.
@@ -100,7 +224,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
 
     pub(crate) fn resume(&self) {
         let Self(inner) = self;
-        for WakeGroupInputs { data_notifier: _, rx_leases: _, suspend_events } in
+        for WakeGroupInputs { data_notifier: _, rx_leases: _, suspend_events, metrics: _ } in
             inner.lock().wake_groups.values()
         {
             // The group's task may have been dropped before it started
@@ -133,6 +257,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
             data_notifier,
             rx_leases: rx_leases_sender,
             suspend_events: suspend_events_sender,
+            metrics: Arc::clone(&wake_group.metrics),
         };
         assert!(
             inner.lock().wake_groups.insert(id.koid, inputs).is_none(),
@@ -150,7 +275,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
     pub(crate) fn data_notifier(&self, wake_group: &WakeGroupId) -> Option<DataNotifier> {
         let Self(inner) = self;
         let wake_groups = &inner.lock().wake_groups;
-        let Some(WakeGroupInputs { data_notifier, rx_leases: _, suspend_events: _ }) =
+        let Some(WakeGroupInputs { data_notifier, rx_leases: _, suspend_events: _, metrics: _ }) =
             wake_groups.get(&wake_group.koid)
         else {
             warn!("could not attach socket to nonexistent wake group {wake_group:?}");
@@ -171,8 +296,8 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
     /// processed to avoid lost wakeups (see [`wait_for_data`]).
     pub(crate) fn delegate_rx_lease(&self, lease: RxLease, ctx: C) {
         let Self(inner) = self;
-        let lease = Arc::new(DelegatedRxLease { _lease: lease, ctx });
-        for WakeGroupInputs { data_notifier: _, rx_leases, suspend_events: _ } in
+        let lease = Arc::new(DelegatedRxLease::new(lease, ctx));
+        for WakeGroupInputs { data_notifier: _, rx_leases, suspend_events: _, metrics: _ } in
             inner.lock().wake_groups.values()
         {
             // The group's task may have been dropped before it started
@@ -185,7 +310,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
 
 impl WakeGroups<BindingsCtx> {
     pub(crate) async fn serve_provider(
-        self,
+        ctx: BindingsCtx,
         mut stream: fnet_power::WakeGroupProviderRequestStream,
     ) -> Result<(), fidl::Error> {
         while let Some(request) = stream.try_next().await? {
@@ -200,7 +325,7 @@ impl WakeGroups<BindingsCtx> {
                 static COUNTER: AtomicUsize = AtomicUsize::new(0);
                 format!("wake-group-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
             });
-            let id = self.create_wake_group(debug_name, wake_watcher);
+            let id = ctx.wake_groups.create_wake_group(ctx.clone(), debug_name, wake_watcher);
 
             responder
                 .send(fnet_power::CreateWakeGroupResponse {
@@ -212,15 +337,21 @@ impl WakeGroups<BindingsCtx> {
         Ok(())
     }
 
-    fn create_wake_group(&self, debug_name: String, wake_watcher: zx::EventPair) -> WakeGroupId {
+    fn create_wake_group(
+        &self,
+        ctx: BindingsCtx,
+        debug_name: String,
+        wake_watcher: zx::EventPair,
+    ) -> WakeGroupId {
         let (wake_group, id) = self.register_wake_group(debug_name, wake_watcher);
 
-        info!("creating wake group '{}' {id:?}", wake_group.name);
+        info!("creating wake group '{}' {id:?}", wake_group.metrics.name);
 
         let wake_groups = self.clone();
         let _: fasync::JoinHandle<()> = fasync::Scope::current().spawn(async move {
-            let name = wake_group.name.clone();
-            let Err(reason) = wake_group.serve(wake_groups).await;
+            let metrics = Arc::clone(&wake_group.metrics);
+            let Err(reason) = wake_group.serve(wake_groups, ctx).await;
+            let name = &metrics.name;
             match reason {
                 WakeGroupShutdownReason::WakeWatcherClosed => {
                     debug!("wake group '{name}' closing because of client closure");
@@ -274,11 +405,19 @@ impl From<fnet_resources::WakeGroupToken> for WakeGroupId {
     }
 }
 
-/// An [`RxLease`] delegated to the netstack, which counts itself as dropped
-/// once it is relinquished.
+/// An [`RxLease`] delegated to the netstack, which counts itself as
+/// delegated on creation and dropped once relinquished.
 struct DelegatedRxLease<C: CounterContext<PowerCounters>> {
     _lease: RxLease,
     ctx: C,
+}
+
+impl<C: CounterContext<PowerCounters>> DelegatedRxLease<C> {
+    fn new(lease: RxLease, ctx: C) -> Self {
+        ctx.counters().delegated_rx_leases.increment();
+
+        Self { _lease: lease, ctx }
+    }
 }
 
 impl<C: CounterContext<PowerCounters>> Drop for DelegatedRxLease<C> {
@@ -313,7 +452,7 @@ impl Drop for WakeSignalGuard<'_> {
 
 #[derive(Debug)]
 struct WakeGroup<C: CounterContext<PowerCounters>> {
-    name: String,
+    metrics: Arc<WakeGroupMetrics>,
     id: WakeGroupId,
     data_watcher: DataWatcher,
     wake_watcher: zx::EventPair,
@@ -406,11 +545,20 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
         rx_leases: mpsc::UnboundedReceiver<Arc<DelegatedRxLease<C>>>,
         suspend_events: mpsc::UnboundedReceiver<SuspendEvent>,
     ) -> Self {
-        Self { name, id: WakeGroupId::new(), data_watcher, wake_watcher, rx_leases, suspend_events }
+        let id = WakeGroupId::new();
+        let metrics = Arc::new(WakeGroupMetrics::new(name, id.koid));
+
+        Self { metrics, id, data_watcher, wake_watcher, rx_leases, suspend_events }
     }
 
-    async fn serve(self, wake_groups: WakeGroups<C>) -> Result<!, WakeGroupShutdownReason> {
-        let Self { name, id, data_watcher, wake_watcher, mut rx_leases, mut suspend_events } = self;
+    async fn serve(
+        self,
+        wake_groups: WakeGroups<C>,
+        ctx: impl CounterContext<PowerCounters>,
+    ) -> Result<!, WakeGroupShutdownReason> {
+        let Self { metrics, id, data_watcher, wake_watcher, mut rx_leases, mut suspend_events } =
+            self;
+        let name = &metrics.name;
         let WakeGroupId { token, koid: _ } = &id;
 
         enum WakeGroupState<'a, L> {
@@ -447,6 +595,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                             res?;
 
                             data_watcher.reset();
+                            metrics.set_state(LiveWakeGroupState::Asleep);
 
                             WakeGroupState::Asleep
                         }
@@ -460,6 +609,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                                     // on resume if we haven't seen the client
                                     // suspend yet.
                                     data_watcher.reset();
+                                    metrics.set_state(LiveWakeGroupState::SystemSuspended);
                                     // Completing the sender may fail on
                                     // shutdown because the power worker
                                     // teardown isn't synchronized with us.
@@ -486,9 +636,20 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                             res?;
 
                             // The other side woke up without us. Nothing left to do here.
+                            metrics.set_state(LiveWakeGroupState::Awake);
+                            metrics.update_counters(&ctx, |c| c.spontaneous_wakeups.increment());
+
                             WakeGroupState::Awake
                         }
                         lease = wait_for_data(&data_watcher, &mut rx_leases).fuse() => {
+                            let holding_rx_lease = lease.is_some();
+                            metrics.set_state(LiveWakeGroupState::Waking { holding_rx_lease });
+                            metrics.update_counters(&ctx, |c| {
+                                c.data_wakeups.increment();
+                                if holding_rx_lease {
+                                    c.rx_leases_retained.increment();
+                                }
+                            });
                             // Assert the wake signal to wake up the other side.
                             let signal = WakeSignalGuard::raise(token);
                             debug!("notified wake group '{name}' {id:?} of incoming data");
@@ -509,6 +670,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                         res = wait_for_client_state(&wake_watcher, ClientState::Awake).fuse() => {
                             res?;
 
+                            metrics.set_state(LiveWakeGroupState::Awake);
                             // Deassert wake signal. When the other side is awake, we
                             // assume they're capable of staying awake until they're
                             // done processing the incoming data.
@@ -530,8 +692,15 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                         // Hold just the first lease and drop the rest.
                         lease = rx_leases.next() => {
                             let lease = lease.expect("rx lease channel outlives wake group task");
+                            let held_lease = match held_lease {
+                                Some(existing) => Some(existing),
+                                None => {
+                                    metrics.record_rx_lease_retained(&ctx);
+                                    Some(lease)
+                                }
+                            };
 
-                            WakeGroupState::Waking(signal, held_lease.or(Some(lease)))
+                            WakeGroupState::Waking(signal, held_lease)
                         }
                     }
                 }
@@ -548,7 +717,11 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                         // The Asleep state checks for an awake client before
                         // acting on pending data, so an awake client moves
                         // on to Awake without raising the wake signal.
-                        SuspendEvent::Resumed => WakeGroupState::Asleep,
+                        SuspendEvent::Resumed => {
+                            metrics.set_state(LiveWakeGroupState::Asleep);
+
+                            WakeGroupState::Asleep
+                        }
                     }
                 }
             }
@@ -562,6 +735,12 @@ pub(crate) mod testutils {
 
     use futures::task::Poll;
     use zx::Peered as _;
+
+    impl CounterContext<PowerCounters> for Arc<PowerCounters> {
+        fn counters(&self) -> &PowerCounters {
+            self
+        }
+    }
 
     pub(crate) fn assert_wake_signal_clear(token: &zx::Event) {
         let observed = token
@@ -596,6 +775,17 @@ pub(crate) mod testutils {
             wake_groups: &WakeGroups<C>,
             name: &str,
         ) -> Self {
+            Self::new_with_counters(wake_groups, name, Arc::<PowerCounters>::default())
+        }
+
+        pub(super) fn new_with_counters<
+            C: CounterContext<PowerCounters> + Send + Sync + 'static,
+            CC: CounterContext<PowerCounters> + 'static,
+        >(
+            wake_groups: &WakeGroups<C>,
+            name: &str,
+            ctx: CC,
+        ) -> Self {
             let (wake_watcher_observer, signaller) = zx::EventPair::create();
             // Clients start out awake.
             signaller.signal_peer(zx::Signals::NONE, WAITER_AWAKE_SIGNAL).unwrap();
@@ -608,7 +798,7 @@ pub(crate) mod testutils {
                 signaller: Some(signaller),
                 id,
                 notifier,
-                serve_fut: wake_group.serve(wake_groups.clone()).boxed_local(),
+                serve_fut: wake_group.serve(wake_groups.clone(), ctx).boxed_local(),
             }
         }
 
@@ -639,6 +829,10 @@ pub(crate) mod testutils {
             self.signaller()
                 .signal_peer(zx::Signals::NONE, WAITER_AWAKE_SIGNAL | WAITER_ASLEEP_SIGNAL)
                 .unwrap();
+        }
+
+        pub(super) fn koid(&self) -> zx::Koid {
+            self.id.koid
         }
 
         pub(super) fn is_registered(&self, wake_groups: &WakeGroups<Arc<PowerCounters>>) -> bool {
@@ -674,12 +868,6 @@ mod tests {
     use crate::bindings::waker::testutils::{
         TestWakeGroup, assert_wake_signal_clear, assert_wake_signal_set,
     };
-
-    impl CounterContext<PowerCounters> for Arc<PowerCounters> {
-        fn counters(&self) -> &PowerCounters {
-            self
-        }
-    }
 
     type WakeGroups = super::WakeGroups<Arc<PowerCounters>>;
 
@@ -1029,5 +1217,242 @@ mod tests {
             exec.run_until_stalled(&mut wait_for_data(&watcher, &mut leases)),
             Poll::Ready(Some(_))
         );
+    }
+
+    #[test]
+    fn wake_group_inspect_counters_and_live_state() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_boot_to_mono_offset(zx::BootDuration::from_seconds(10));
+        let created_nanos = fasync::BootInstant::now().into_nanos();
+
+        let counters = Arc::<PowerCounters>::default();
+        let wake_groups = WakeGroups::default();
+        let mut group1 =
+            TestWakeGroup::new_with_counters(&wake_groups, "dup", Arc::clone(&counters));
+        let mut group2 =
+            TestWakeGroup::new_with_counters(&wake_groups, "dup", Arc::clone(&counters));
+        group1.run_until_stalled(&mut exec);
+        group2.run_until_stalled(&mut exec);
+
+        let inspect_tree = |wake_groups: &WakeGroups, counters: &PowerCounters| {
+            let inspector = fuchsia_inspect::Inspector::default();
+            let mut fuchsia_inspector =
+                diagnostics_traits::FuchsiaInspector::<()>::new(inspector.root());
+            fuchsia_inspector.record_inspectable("Counters", counters);
+            fuchsia_inspector.record_inspectable("WakeGroups", wake_groups);
+
+            inspector
+        };
+
+        let koid1 = group1.koid().raw_koid();
+        let koid2 = group2.koid().raw_koid();
+        assert_ne!(koid1, koid2);
+
+        // Self-loops do not advance LastTransitionBootNanos.
+        let step = zx::MonotonicDuration::from_seconds(1);
+        exec.set_fake_time(exec.now() + step);
+        let dropped_while_awake = delegate_rx_lease(&wake_groups, &counters);
+        group1.run_until_stalled(&mut exec);
+        group2.run_until_stalled(&mut exec);
+        assert_lease_relinquished(&dropped_while_awake);
+
+        let inspector = inspect_tree(&wake_groups, &counters);
+        let koid1_str = koid1.to_string();
+        let koid2_str = koid2.to_string();
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": {
+            "Counters": {
+                DelegatedRxLeases: 1u64,
+                DroppedRxLeases: 1u64,
+                "WakeGroups": {
+                    RxLeasesRetained: 0u64,
+                    DataWakeups: 0u64,
+                    SpontaneousWakeups: 0u64,
+                },
+            },
+            "WakeGroups": {
+                koid1_str.clone() => {
+                    Name: "dup",
+                    State: "Awake",
+                    LastTransitionBootNanos: created_nanos,
+                    "Counters": {
+                        RxLeasesRetained: 0u64,
+                        DataWakeups: 0u64,
+                        SpontaneousWakeups: 0u64,
+                    },
+                },
+                koid2_str.clone() => {
+                    Name: "dup",
+                    State: "Awake",
+                    LastTransitionBootNanos: created_nanos,
+                    "Counters": {
+                        RxLeasesRetained: 0u64,
+                        DataWakeups: 0u64,
+                        SpontaneousWakeups: 0u64,
+                    },
+                },
+            },
+        });
+
+        // Awake -> Asleep -> Awake (spontaneous wakeup).
+        exec.set_fake_time(exec.now() + step);
+        group1.suspend_client();
+        group1.run_until_stalled(&mut exec);
+        let asleep_nanos = fasync::BootInstant::now().into_nanos();
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "WakeGroups": contains {
+                koid1_str.clone() => contains {
+                    State: "Asleep",
+                    LastTransitionBootNanos: asleep_nanos,
+                },
+            },
+        });
+
+        exec.set_fake_time(exec.now() + step);
+        group1.wake_client();
+        group1.run_until_stalled(&mut exec);
+        let spontaneous_nanos = fasync::BootInstant::now().into_nanos();
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "WakeGroups": contains {
+                koid1_str.clone() => contains {
+                    State: "Awake",
+                    LastTransitionBootNanos: spontaneous_nanos,
+                    "Counters": contains {
+                        SpontaneousWakeups: 1u64,
+                    },
+                },
+            },
+        });
+
+        // Awake -> SystemSuspended -> Asleep.
+        let suspend_fut = wake_groups.suspend();
+        group1.run_until_stalled(&mut exec);
+        group2.run_until_stalled(&mut exec);
+        assert_eq!(suspend_fut.now_or_never(), Some(()));
+
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "WakeGroups": contains {
+                koid1_str.clone() => contains {
+                    State: "SystemSuspended",
+                },
+            },
+        });
+
+        exec.set_fake_time(exec.now() + step);
+        wake_groups.resume();
+        group1.suspend_client();
+        group1.run_until_stalled(&mut exec);
+        group2.run_until_stalled(&mut exec);
+        let resumed_nanos = fasync::BootInstant::now().into_nanos();
+
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "WakeGroups": contains {
+                koid1_str.clone() => contains {
+                    State: "Asleep",
+                    LastTransitionBootNanos: resumed_nanos,
+                },
+            },
+        });
+
+        // Asleep -> Waking without a lease.
+        exec.set_fake_time(exec.now() + step);
+        group1.notifier.notify();
+        group1.run_until_stalled(&mut exec);
+        let waking_nanos = fasync::BootInstant::now().into_nanos();
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "WakeGroups": contains {
+                koid1_str.clone() => contains {
+                    State: "WakingWithoutLease",
+                    LastTransitionBootNanos: waking_nanos,
+                    "Counters": {
+                        RxLeasesRetained: 0u64,
+                        DataWakeups: 1u64,
+                        SpontaneousWakeups: 1u64,
+                    },
+                },
+            },
+        });
+
+        // Latch first lease while Waking, then ignore second lease without
+        // advancing LastTransitionBootNanos.
+        exec.set_fake_time(exec.now() + step);
+        let first_lease = delegate_rx_lease(&wake_groups, &counters);
+        let second_lease = delegate_rx_lease(&wake_groups, &counters);
+        group1.run_until_stalled(&mut exec);
+        group2.run_until_stalled(&mut exec);
+        assert_lease_held(&first_lease);
+        assert_lease_relinquished(&second_lease);
+
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "Counters": contains {
+                DelegatedRxLeases: 3u64,
+                DroppedRxLeases: 2u64,
+            },
+            "WakeGroups": contains {
+                koid1_str.clone() => contains {
+                    State: "WakingWithLease",
+                    LastTransitionBootNanos: waking_nanos,
+                    "Counters": {
+                        RxLeasesRetained: 1u64,
+                        DataWakeups: 1u64,
+                        SpontaneousWakeups: 1u64,
+                    },
+                },
+            },
+        });
+
+        // Waking -> Awake drops the lease and returns to Awake.
+        exec.set_fake_time(exec.now() + step);
+        group1.wake_client();
+        group1.run_until_stalled(&mut exec);
+        let awake_nanos = fasync::BootInstant::now().into_nanos();
+        assert_lease_relinquished(&first_lease);
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": contains {
+            "Counters": contains {
+                DelegatedRxLeases: 3u64,
+                DroppedRxLeases: 3u64,
+            },
+            "WakeGroups": contains {
+                koid1_str => contains {
+                    State: "Awake",
+                    LastTransitionBootNanos: awake_nanos,
+                },
+            },
+        });
+
+        // Close group1: live node disappears while aggregate counters persist.
+        group1.close_client();
+        group1.run_until_shutdown(&mut exec, WakeGroupShutdownReason::WakeWatcherClosed);
+
+        let inspector = inspect_tree(&wake_groups, &counters);
+        diagnostics_assertions::assert_data_tree!(@executor exec, inspector, "root": {
+            "Counters": {
+                DelegatedRxLeases: 3u64,
+                DroppedRxLeases: 3u64,
+                "WakeGroups": {
+                    RxLeasesRetained: 1u64,
+                    DataWakeups: 1u64,
+                    SpontaneousWakeups: 2u64,
+                },
+            },
+            "WakeGroups": {
+                koid2_str => {
+                    Name: "dup",
+                    State: "Awake",
+                    LastTransitionBootNanos: resumed_nanos,
+                    "Counters": {
+                        RxLeasesRetained: 0u64,
+                        DataWakeups: 0u64,
+                        SpontaneousWakeups: 1u64,
+                    },
+                },
+            },
+        });
     }
 }
