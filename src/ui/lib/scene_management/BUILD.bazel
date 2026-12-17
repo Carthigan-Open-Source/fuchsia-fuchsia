@@ -95,7 +95,10 @@ rustc_test(
     name = "scene_management_test",
     crate = ":scene_management",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.scenic.scheduling:fuchsia.scenic.scheduling_rust",
+        "//src/lib/fuchsia",
+    ],
 )
 
 fx_unittest_package(

@@ -14,6 +14,8 @@ use std::cell::{Cell, RefCell};
 pub struct MockSceneManager {
     was_present_root_view_called: Cell<bool>,
     was_set_root_view_called: Cell<bool>,
+    set_root_view_display_id: Cell<Option<Option<u64>>>,
+    set_root_view_error: Cell<bool>,
     set_root_view_viewport_token: Cell<Option<ui_views::ViewportCreationToken>>,
     set_root_view_view_ref: Cell<Option<ViewRef>>,
     tasks: RefCell<Vec<fasync::Task<()>>>,
@@ -24,10 +26,22 @@ impl MockSceneManager {
         MockSceneManager {
             was_present_root_view_called: Cell::new(false),
             was_set_root_view_called: Cell::new(false),
+            set_root_view_display_id: Cell::new(None),
+            set_root_view_error: Cell::new(false),
             set_root_view_viewport_token: Cell::new(None),
             set_root_view_view_ref: Cell::new(None),
             tasks: RefCell::new(vec![]),
         }
+    }
+
+    pub fn set_root_view_should_fail(&self, should_fail: bool) {
+        self.set_root_view_error.set(should_fail);
+    }
+
+    pub fn get_set_root_view_display_id(&self) -> Option<u64> {
+        self.set_root_view_display_id.take().expect(
+            "Expected to have a display_id from a previous call to set_root_view_for_display.",
+        )
     }
 
     pub fn assert_present_root_view_called(&self) {
@@ -60,9 +74,24 @@ impl SceneManagerTrait for MockSceneManager {
         view_ref: Option<ui_views::ViewRef>,
     ) -> Result<(), Error> {
         self.was_set_root_view_called.set(true);
+        self.set_root_view_display_id.set(None);
         self.set_root_view_viewport_token.set(Some(viewport_creation_token));
         self.set_root_view_view_ref.set(view_ref);
+        if self.set_root_view_error.get() {
+            return Err(anyhow::anyhow!("MockSceneManager configured to fail set_root_view"));
+        }
         Ok(())
+    }
+
+    async fn set_root_view_for_display(
+        &self,
+        display_id: Option<u64>,
+        viewport_creation_token: ui_views::ViewportCreationToken,
+        view_ref: Option<ui_views::ViewRef>,
+    ) -> Result<(), Error> {
+        let res = self.set_root_view(viewport_creation_token, view_ref).await;
+        self.set_root_view_display_id.set(Some(display_id));
+        res
     }
 
     // Leave everything else unimplemented.

@@ -8,7 +8,7 @@ use crate::lib::light_sensor::Configuration as LightSensorConfiguration;
 use crate::lib::{Dispatcher, Incoming};
 use crate::scene_management::{SceneManager, SceneManagerTrait, ViewingDistance};
 use anyhow::{Context, Error};
-use fidl::endpoints::ClientEnd;
+use fidl::endpoints::{ClientEnd, create_proxy};
 use fidl_fuchsia_accessibility::{ColorTransformHandlerMarker, ColorTransformProxy};
 use fidl_fuchsia_accessibility_scene as a11y_view;
 use fidl_fuchsia_element::{
@@ -26,6 +26,7 @@ use fidl_fuchsia_ui_brightness::{
     ColorAdjustmentHandlerRequestStream, ColorAdjustmentRequestStream,
 };
 use fidl_fuchsia_ui_composition as flatland;
+use fidl_fuchsia_ui_composition_internal as flatland_internal;
 use fidl_fuchsia_ui_display_color as color;
 use fidl_fuchsia_ui_display_singleton as singleton_display;
 use fidl_fuchsia_ui_focus::FocusChainProviderRequestStream;
@@ -44,6 +45,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::{error, info, warn};
 use scene_manager_structured_config::Config;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::rc::Rc;
@@ -78,6 +80,197 @@ async fn get_platform_input_ownership_event(
         })
 }
 
+trait DisplayRegistryHost {
+    fn set_primary_display_id(&self, display_id: u64);
+    fn connect_flatland(&self) -> Result<flatland::FlatlandProxy, Error>;
+    async fn add_secondary_display(
+        &self,
+        display_id: u64,
+        display: flatland::FlatlandDisplayProxy,
+        metrics: singleton_display::Metrics,
+        root_flatland: flatland::FlatlandProxy,
+        pointerinjector_flatland: flatland::FlatlandProxy,
+        scene_flatland: flatland::FlatlandProxy,
+    ) -> Result<(), Error>;
+    fn remove_secondary_display(&self, display_id: u64);
+}
+
+impl<T: DisplayRegistryHost> DisplayRegistryHost for &T {
+    fn set_primary_display_id(&self, display_id: u64) {
+        (**self).set_primary_display_id(display_id);
+    }
+
+    fn connect_flatland(&self) -> Result<flatland::FlatlandProxy, Error> {
+        (**self).connect_flatland()
+    }
+
+    async fn add_secondary_display(
+        &self,
+        display_id: u64,
+        display: flatland::FlatlandDisplayProxy,
+        metrics: singleton_display::Metrics,
+        root_flatland: flatland::FlatlandProxy,
+        pointerinjector_flatland: flatland::FlatlandProxy,
+        scene_flatland: flatland::FlatlandProxy,
+    ) -> Result<(), Error> {
+        (**self)
+            .add_secondary_display(
+                display_id,
+                display,
+                metrics,
+                root_flatland,
+                pointerinjector_flatland,
+                scene_flatland,
+            )
+            .await
+    }
+
+    fn remove_secondary_display(&self, display_id: u64) {
+        (**self).remove_secondary_display(display_id);
+    }
+}
+
+struct SceneManagerDisplayRegistryHost {
+    scene_manager: Rc<SceneManager>,
+    incoming: Rc<Incoming>,
+    display_rotation: u64,
+}
+
+impl DisplayRegistryHost for SceneManagerDisplayRegistryHost {
+    fn set_primary_display_id(&self, display_id: u64) {
+        self.scene_manager.set_primary_display_id(display_id);
+    }
+
+    fn connect_flatland(&self) -> Result<flatland::FlatlandProxy, Error> {
+        self.incoming.connect_protocol::<flatland::FlatlandProxy>()
+    }
+
+    async fn add_secondary_display(
+        &self,
+        display_id: u64,
+        display: flatland::FlatlandDisplayProxy,
+        metrics: singleton_display::Metrics,
+        root_flatland: flatland::FlatlandProxy,
+        pointerinjector_flatland: flatland::FlatlandProxy,
+        scene_flatland: flatland::FlatlandProxy,
+    ) -> Result<(), Error> {
+        self.scene_manager
+            .add_secondary_display(
+                display_id,
+                display,
+                metrics,
+                root_flatland,
+                pointerinjector_flatland,
+                scene_flatland,
+                self.display_rotation,
+                None,
+                None,
+            )
+            .await
+    }
+
+    fn remove_secondary_display(&self, display_id: u64) {
+        let _ = self.scene_manager.remove_secondary_display(display_id);
+    }
+}
+
+async fn sync_displays_once(
+    display_registry: &flatland_internal::DisplayRegistryProxy,
+    host: &impl DisplayRegistryHost,
+    registered_secondary_ids: &mut HashSet<u64>,
+) -> Result<(), fidl::Error> {
+    let resp = display_registry.watch_displays().await?;
+    let mut current_secondary_ids = HashSet::new();
+
+    if let Some(displays) = resp.displays {
+        for desc in displays {
+            let Some(display_id) = desc.display_id else {
+                continue;
+            };
+            if desc.is_primary.unwrap_or(false) {
+                host.set_primary_display_id(display_id.value);
+                continue;
+            }
+            current_secondary_ids.insert(display_id.value);
+            if registered_secondary_ids.contains(&display_id.value) {
+                continue;
+            }
+            let Some(metrics) = desc.metrics else {
+                continue;
+            };
+            let (secondary_display, secondary_display_server) =
+                create_proxy::<flatland::FlatlandDisplayMarker>();
+            match display_registry
+                .create_flatland_display(&display_id, secondary_display_server)
+                .await
+            {
+                Ok(Ok(())) => {
+                    let (Ok(sec_root), Ok(sec_pi), Ok(sec_scene)) =
+                        (host.connect_flatland(), host.connect_flatland(), host.connect_flatland())
+                    else {
+                        warn!(
+                            "Failed to connect Flatland proxies for secondary display {}",
+                            display_id.value
+                        );
+                        continue;
+                    };
+                    match host
+                        .add_secondary_display(
+                            display_id.value,
+                            secondary_display,
+                            metrics,
+                            sec_root,
+                            sec_pi,
+                            sec_scene,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            registered_secondary_ids.insert(display_id.value);
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Failed to initialize secondary display {}: {e:?}",
+                                display_id.value
+                            );
+                        }
+                    }
+                }
+                Ok(Err(status)) => {
+                    warn!(
+                        "CreateFlatlandDisplay({}) failed: {:?}",
+                        display_id.value,
+                        zx::Status::err_from_raw(status)
+                    );
+                }
+                Err(e) => {
+                    warn!("CreateFlatlandDisplay({}) FIDL error: {e:?}", display_id.value);
+                }
+            }
+        }
+    }
+
+    let removed_ids: Vec<u64> =
+        registered_secondary_ids.difference(&current_secondary_ids).copied().collect();
+    for removed_id in removed_ids {
+        host.remove_secondary_display(removed_id);
+        registered_secondary_ids.remove(&removed_id);
+    }
+
+    Ok(())
+}
+
+async fn watch_displays_loop(
+    display_registry: flatland_internal::DisplayRegistryProxy,
+    host: impl DisplayRegistryHost,
+    mut registered_secondary_ids: HashSet<u64>,
+) {
+    while let Ok(()) =
+        sync_displays_once(&display_registry, &host, &mut registered_secondary_ids).await
+    {}
+    info!("DisplayRegistry watch loop ended.");
+}
+
 pub async fn start(
     incoming: Incoming,
     outgoing_dir: fidl::endpoints::ServerEnd<fidl_fuchsia_io::DirectoryMarker>,
@@ -89,6 +282,7 @@ pub async fn start(
         warn!(e:%; "failed to set vmar role");
     }
 
+    let incoming = Rc::new(incoming);
     let mut fs = ServiceFs::new_local();
 
     // Create an inspector that's large enough to store 10 seconds of touchpad
@@ -197,7 +391,7 @@ pub async fn start(
 
     if prefetch {
         let file_proxy = fuchsia_component::directory::open_file_async(
-            &incoming,
+            &*incoming,
             binary_path,
             fidl_fuchsia_io::Rights::READ_BYTES | fidl_fuchsia_io::Rights::EXECUTE,
         )
@@ -255,7 +449,7 @@ pub async fn start(
     } else {
         None
     };
-    let scene_manager: Rc<dyn SceneManagerTrait> = Rc::new(
+    let scene_manager_impl = Rc::new(
         SceneManager::new(
             flatland_display,
             singleton_display_info,
@@ -270,6 +464,37 @@ pub async fn start(
         .await?,
     );
 
+    // If Scenic exposes DisplayRegistry (EnableMultiDisplay = true), register boot-time
+    // secondary displays before serving the outgoing directory, then keep watching for
+    // hotplug/removal updates.
+    let display_registry_host = SceneManagerDisplayRegistryHost {
+        scene_manager: Rc::clone(&scene_manager_impl),
+        incoming: Rc::clone(&incoming),
+        display_rotation,
+    };
+    let mut display_registry_watch_state = None;
+    if let Ok(display_registry) =
+        incoming.connect_protocol::<flatland_internal::DisplayRegistryProxy>()
+    {
+        let mut registered_secondary_ids = HashSet::new();
+        match sync_displays_once(
+            &display_registry,
+            &display_registry_host,
+            &mut registered_secondary_ids,
+        )
+        .await
+        {
+            Ok(()) => {
+                display_registry_watch_state = Some((display_registry, registered_secondary_ids));
+            }
+            Err(e) => {
+                info!("DisplayRegistry unavailable (single-display mode): {e:?}");
+            }
+        }
+    }
+
+    let scene_manager: Rc<dyn SceneManagerTrait> = scene_manager_impl;
+
     let (focus_chain_publisher, focus_chain_stream_handler) =
         focus_chain_provider::make_publisher_and_stream_handler();
 
@@ -281,7 +506,7 @@ pub async fn start(
     #[allow(clippy::collection_is_never_read)]
     let mut _input_tasks = Vec::new();
     if let Ok((input_pipeline, tasks)) = crate::input_pipeline::handle_input(
-        &incoming,
+        &*incoming,
         scene_manager.clone(),
         input_device_registry_request_stream_receiver,
         light_sensor_request_stream_receiver,
@@ -311,7 +536,7 @@ pub async fn start(
     };
 
     let color_transform_manager =
-        create_color_transform_manager(&incoming, attach_a11y_view, Rc::clone(&scene_manager))
+        create_color_transform_manager(&*incoming, attach_a11y_view, Rc::clone(&scene_manager))
             .await?;
 
     fs.serve_connection(outgoing_dir).context("serve outgoing dir")?;
@@ -319,6 +544,13 @@ pub async fn start(
     // Concurrency note: spawn a local task in the match branch if the protocol must serve more
     // than a single client at a time.
     let mut service_tasks = FuturesUnordered::new();
+    if let Some((display_registry, registered_secondary_ids)) = display_registry_watch_state {
+        service_tasks.push(fasync::Task::local(watch_displays_loop(
+            display_registry,
+            display_registry_host,
+            registered_secondary_ids,
+        )));
+    }
     let mut fs = fs.fuse();
     loop {
         futures::select! {
@@ -569,13 +801,15 @@ pub async fn handle_graphical_presenter_request_stream(
                         viewport_creation_token: Some(viewport_creation_token),
                         view_holder_token: None,
                         view_ref: None,
+                        display_id,
                         ..
                     } => {
                         info!(
-                            "Processing fuchsia.element.GraphicalPresenter/PresentView() with Flatland view tokens."
+                            "Processing fuchsia.element.GraphicalPresenter/PresentView() with Flatland view tokens (display_id={:?}).",
+                            display_id
                         );
                         let set_root_view_result = scene_manager
-                            .set_root_view(viewport_creation_token, None)
+                            .set_root_view_for_display(display_id, viewport_creation_token, None)
                             .await
                             .map_err(|e| {
                                 error!("Failed to PresentView() - Flatland: {}", e);
@@ -653,12 +887,17 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that handle_graphical_presenter_request_stream, when receiving a Flatland present_view request, passes the viewport_creation_token and None to set_root_view().
-    #[fuchsia::test]
-    async fn handle_graphical_presenter_request_stream_presents_view_flatland() -> Result<(), Error>
-    {
+    /// Shared helper for testing Flatland `GraphicalPresenter::PresentView()` handling.
+    async fn run_present_view_flatland_test(
+        display_id: Option<u64>,
+        should_fail: bool,
+    ) -> Result<
+        (Result<(), PresentViewError>, Rc<MockSceneManager>, Result<zx::Koid, zx::Status>),
+        Error,
+    > {
         let (proxy, stream) = create_proxy_and_stream::<GraphicalPresenterMarker>();
         let scene_manager = Rc::new(MockSceneManager::new());
+        scene_manager.set_root_view_should_fail(should_fail);
         let mock_scene_manager = Rc::clone(&scene_manager);
         let _presenter_task = fasync::Task::local(handle_graphical_presenter_request_stream(
             stream,
@@ -670,25 +909,321 @@ mod tests {
             view_creation_token_pair.viewport_creation_token.value.koid();
         let view_spec = ViewSpec {
             viewport_creation_token: Some(view_creation_token_pair.viewport_creation_token),
+            display_id,
             ..Default::default()
         };
 
-        let _ = proxy
-            .present_view(
-                view_spec, /* annotation controller */ None, /* view controller */ None,
-            )
-            .await;
+        let res = proxy.present_view(view_spec, None, None).await?;
+        Ok((res, scene_manager, expected_viewport_creation_token_koid))
+    }
+
+    /// Tests that handle_graphical_presenter_request_stream, when receiving a Flatland present_view request, passes the viewport_creation_token and None to set_root_view_for_display().
+    #[fuchsia::test]
+    async fn handle_graphical_presenter_request_stream_presents_view_flatland() -> Result<(), Error>
+    {
+        let (res, scene_manager, expected_koid) =
+            run_present_view_flatland_test(None, false).await?;
+        assert_eq!(res, Ok(()));
 
         let (recorded_viewport_creation_token, recorded_view_ref) =
             scene_manager.get_set_root_view_called_args();
-        assert_eq!(
-            recorded_viewport_creation_token.value.koid(),
-            expected_viewport_creation_token_koid
-        );
-
+        assert_eq!(recorded_viewport_creation_token.value.koid(), expected_koid);
         assert_eq!(recorded_view_ref, None);
+        assert_eq!(scene_manager.get_set_root_view_display_id(), None);
 
         Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn handle_graphical_presenter_request_stream_presents_view_flatland_with_display_id()
+    -> Result<(), Error> {
+        let (res, scene_manager, expected_koid) =
+            run_present_view_flatland_test(Some(2), false).await?;
+        assert_eq!(res, Ok(()));
+
+        let (recorded_viewport_creation_token, recorded_view_ref) =
+            scene_manager.get_set_root_view_called_args();
+        assert_eq!(recorded_viewport_creation_token.value.koid(), expected_koid);
+        assert_eq!(recorded_view_ref, None);
+        assert_eq!(scene_manager.get_set_root_view_display_id(), Some(2));
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn handle_graphical_presenter_request_stream_present_view_flatland_error()
+    -> Result<(), Error> {
+        let (res, scene_manager, _expected_koid) =
+            run_present_view_flatland_test(Some(99), true).await?;
+        assert_eq!(res, Err(PresentViewError::InvalidArgs));
+        assert_eq!(scene_manager.get_set_root_view_display_id(), Some(99));
+
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct FakeDisplayRegistryHost {
+        primary_display_ids: RefCell<Vec<u64>>,
+        added_secondary_ids: RefCell<Vec<u64>>,
+        removed_secondary_ids: RefCell<Vec<u64>>,
+        fail_add_ids: RefCell<HashSet<u64>>,
+    }
+
+    impl DisplayRegistryHost for FakeDisplayRegistryHost {
+        fn set_primary_display_id(&self, display_id: u64) {
+            self.primary_display_ids.borrow_mut().push(display_id);
+        }
+
+        fn connect_flatland(&self) -> Result<flatland::FlatlandProxy, Error> {
+            let (proxy, _server) = create_proxy::<flatland::FlatlandMarker>();
+            Ok(proxy)
+        }
+
+        async fn add_secondary_display(
+            &self,
+            display_id: u64,
+            _display: flatland::FlatlandDisplayProxy,
+            _metrics: singleton_display::Metrics,
+            _root_flatland: flatland::FlatlandProxy,
+            _pointerinjector_flatland: flatland::FlatlandProxy,
+            _scene_flatland: flatland::FlatlandProxy,
+        ) -> Result<(), Error> {
+            if self.fail_add_ids.borrow().contains(&display_id) {
+                return Err(anyhow::anyhow!("injected add_secondary_display error"));
+            }
+            self.added_secondary_ids.borrow_mut().push(display_id);
+            Ok(())
+        }
+
+        fn remove_secondary_display(&self, display_id: u64) {
+            self.removed_secondary_ids.borrow_mut().push(display_id);
+        }
+    }
+
+    fn make_descriptor(
+        id: Option<u64>,
+        is_primary: bool,
+        with_metrics: bool,
+        power_mode: Option<singleton_display::PowerMode>,
+    ) -> flatland_internal::DisplayDescriptor {
+        flatland_internal::DisplayDescriptor {
+            display_id: id.map(|value| fidl_fuchsia_hardware_display_types::DisplayId { value }),
+            is_primary: Some(is_primary),
+            metrics: with_metrics.then(|| singleton_display::Metrics {
+                extent_in_px: Some(fidl_fuchsia_math::SizeU { width: 1080, height: 2400 }),
+                ..Default::default()
+            }),
+            power_mode,
+            ..Default::default()
+        }
+    }
+
+    #[fuchsia::test]
+    async fn sync_displays_once_closed_channel_falls_back() {
+        let (proxy, stream) = create_proxy_and_stream::<flatland_internal::DisplayRegistryMarker>();
+        drop(stream);
+        let host = FakeDisplayRegistryHost::default();
+        let mut registered = HashSet::new();
+        assert!(sync_displays_once(&proxy, &host, &mut registered).await.is_err());
+        assert!(host.primary_display_ids.borrow().is_empty());
+        assert!(host.added_secondary_ids.borrow().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn sync_displays_once_empty_and_none_displays() {
+        for displays in [None, Some(vec![])] {
+            let (proxy, mut stream) =
+                create_proxy_and_stream::<flatland_internal::DisplayRegistryMarker>();
+            let host = FakeDisplayRegistryHost::default();
+            let mut registered = HashSet::new();
+            let server = async move {
+                match stream.next().await {
+                    Some(Ok(flatland_internal::DisplayRegistryRequest::WatchDisplays {
+                        responder,
+                    })) => {
+                        responder
+                            .send(&flatland_internal::DisplayRegistryWatchDisplaysResponse {
+                                displays,
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            };
+            let (res, ()) =
+                futures::join!(sync_displays_once(&proxy, &host, &mut registered), server);
+            assert!(res.is_ok());
+            assert!(host.primary_display_ids.borrow().is_empty());
+            assert!(host.added_secondary_ids.borrow().is_empty());
+        }
+    }
+
+    #[fuchsia::test]
+    async fn sync_displays_once_primary_only_does_not_create_flatland_display() {
+        let (proxy, mut stream) =
+            create_proxy_and_stream::<flatland_internal::DisplayRegistryMarker>();
+        let host = FakeDisplayRegistryHost::default();
+        let mut registered = HashSet::new();
+        let server = async move {
+            while let Some(Ok(req)) = stream.next().await {
+                match req {
+                    flatland_internal::DisplayRegistryRequest::WatchDisplays { responder } => {
+                        responder
+                            .send(&flatland_internal::DisplayRegistryWatchDisplaysResponse {
+                                displays: Some(vec![make_descriptor(Some(1), true, true, None)]),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    }
+                    flatland_internal::DisplayRegistryRequest::CreateFlatlandDisplay { .. } => {
+                        panic!("CreateFlatlandDisplay should not be called for primary display");
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let client = async {
+            sync_displays_once(&proxy, &host, &mut registered).await.unwrap();
+            drop(proxy);
+        };
+        futures::join!(client, server);
+        assert_eq!(*host.primary_display_ids.borrow(), vec![1]);
+        assert!(host.added_secondary_ids.borrow().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn sync_displays_once_skips_incomplete_and_continues_after_errors() {
+        let (proxy, mut stream) =
+            create_proxy_and_stream::<flatland_internal::DisplayRegistryMarker>();
+        let host = FakeDisplayRegistryHost::default();
+        host.fail_add_ids.borrow_mut().insert(4);
+        let mut registered = HashSet::new();
+        let create_calls = Rc::new(RefCell::new(Vec::new()));
+        let create_calls_srv = Rc::clone(&create_calls);
+
+        let server = async move {
+            while let Some(Ok(req)) = stream.next().await {
+                match req {
+                    flatland_internal::DisplayRegistryRequest::WatchDisplays { responder } => {
+                        responder
+                            .send(&flatland_internal::DisplayRegistryWatchDisplaysResponse {
+                                displays: Some(vec![
+                                    make_descriptor(None, false, true, None),
+                                    make_descriptor(Some(1), true, true, None),
+                                    make_descriptor(Some(2), false, false, None),
+                                    make_descriptor(Some(3), false, true, None),
+                                    make_descriptor(Some(4), false, true, None),
+                                    make_descriptor(Some(5), false, true, None),
+                                ]),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    }
+                    flatland_internal::DisplayRegistryRequest::CreateFlatlandDisplay {
+                        display_id,
+                        responder,
+                        ..
+                    } => {
+                        create_calls_srv.borrow_mut().push(display_id.value);
+                        if display_id.value == 3 {
+                            responder.send(Err(zx::Status::INTERNAL.into_raw())).unwrap();
+                        } else {
+                            responder.send(Ok(())).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let client = async {
+            sync_displays_once(&proxy, &host, &mut registered).await.unwrap();
+            drop(proxy);
+        };
+        futures::join!(client, server);
+
+        assert_eq!(*host.primary_display_ids.borrow(), vec![1]);
+        assert_eq!(*create_calls.borrow(), vec![3, 4, 5]);
+        assert_eq!(*host.added_secondary_ids.borrow(), vec![5]);
+        assert!(registered.contains(&5));
+        assert!(!registered.contains(&3));
+        assert!(!registered.contains(&4));
+    }
+
+    #[fuchsia::test]
+    async fn watch_displays_loop_hotplug_power_mode_remove_and_replug() {
+        let (proxy, mut stream) =
+            create_proxy_and_stream::<flatland_internal::DisplayRegistryMarker>();
+        let host = FakeDisplayRegistryHost::default();
+        let create_calls = Rc::new(RefCell::new(Vec::new()));
+        let create_calls_srv = Rc::clone(&create_calls);
+
+        let snapshots = vec![
+            // 1. Initial primary-only.
+            vec![make_descriptor(Some(1), true, true, Some(singleton_display::PowerMode::On))],
+            // 2. Secondary display added.
+            vec![
+                make_descriptor(Some(1), true, true, Some(singleton_display::PowerMode::On)),
+                make_descriptor(Some(2), false, true, Some(singleton_display::PowerMode::Off)),
+            ],
+            // 3. Power-mode change on already-registered secondary display (must not recreate).
+            vec![
+                make_descriptor(Some(1), true, true, Some(singleton_display::PowerMode::Off)),
+                make_descriptor(Some(2), false, true, Some(singleton_display::PowerMode::On)),
+            ],
+            // 4. Secondary display removed.
+            vec![make_descriptor(Some(1), true, true, Some(singleton_display::PowerMode::On))],
+            // 5. Secondary display replugged under the same ID.
+            vec![
+                make_descriptor(Some(1), true, true, Some(singleton_display::PowerMode::On)),
+                make_descriptor(Some(2), false, true, Some(singleton_display::PowerMode::On)),
+            ],
+        ];
+
+        let server = async move {
+            let mut iter = snapshots.into_iter();
+            while let Some(Ok(req)) = stream.next().await {
+                match req {
+                    flatland_internal::DisplayRegistryRequest::WatchDisplays { responder } => {
+                        let Some(displays) = iter.next() else {
+                            break;
+                        };
+                        responder
+                            .send(&flatland_internal::DisplayRegistryWatchDisplaysResponse {
+                                displays: Some(displays),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    }
+                    flatland_internal::DisplayRegistryRequest::CreateFlatlandDisplay {
+                        display_id,
+                        responder,
+                        ..
+                    } => {
+                        create_calls_srv.borrow_mut().push(display_id.value);
+                        responder.send(Ok(())).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let client = async {
+            let mut registered = HashSet::new();
+            sync_displays_once(&proxy, &host, &mut registered).await.unwrap();
+            assert_eq!(*host.primary_display_ids.borrow(), vec![1]);
+            assert!(host.added_secondary_ids.borrow().is_empty());
+            watch_displays_loop(proxy, &host, registered).await;
+        };
+
+        futures::join!(client, server);
+
+        // Secondary display 2 should be created exactly twice (snapshot 2 and snapshot 5),
+        // not recreated on snapshot 3's power-mode change, and removed once on snapshot 4.
+        assert_eq!(*create_calls.borrow(), vec![2, 2]);
+        assert_eq!(*host.added_secondary_ids.borrow(), vec![2, 2]);
+        assert_eq!(*host.removed_secondary_ids.borrow(), vec![2]);
     }
 
     #[fuchsia::test]

@@ -57,6 +57,9 @@
                 // Used for power integration if configured.
                 "fuchsia.power.system.ActivityGovernor",
                 "fuchsia.scheduler.RoleManager",
+
+                // Used when Scenic multi-display is enabled.
+                "fuchsia.ui.composition.internal.DisplayRegistry",
             ],
             availability: "optional",
         },
