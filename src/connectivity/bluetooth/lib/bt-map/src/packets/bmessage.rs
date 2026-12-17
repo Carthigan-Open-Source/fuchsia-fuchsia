@@ -13,7 +13,7 @@ use nom::error::{ErrorKind, FromExternalError, ParseError};
 use nom::multi::{many_till, many0, many0_count, many1};
 use nom::sequence::{delimited, preceded, separated_pair, terminated};
 use nom::{IResult, Parser as NomParser};
-use objects::{ObexObjectError as Error, Parser};
+use objects::{Builder, ObexObjectError as Error, Parser};
 use std::fmt;
 use std::str::FromStr;
 
@@ -93,6 +93,72 @@ impl BMessage {
     /// Parses a MAP v1.4.2 Section 3.1.3.1 bMessage v1.0 object from raw bytes.
     pub fn parse_bytes(input: &[u8]) -> Result<Self, Error> {
         finish(parse_bmessage(input))
+    }
+
+    /// Serializes this bMessage v1.0 object into MAP v1.4.2 Section 3.1.3.1 wire bytes.
+    ///
+    /// Per MAP v1.4.2 Section 3.1.3.1, vCard 2.1 omits `FN:` (emitting only `VERSION`, `N`, `TEL`,
+    /// and `EMAIL`), whereas vCard 3.0 always emits both `N:` and `FN:`.
+    pub fn build_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.message_type == MessageType::Im {
+            return Err(Error::invalid_data("TYPE:IM requires bMessage version 1.1"));
+        }
+
+        let folder = self.folder.as_deref().unwrap_or("");
+        validate_header_value(folder)?;
+        if folder.len() > 512 {
+            return Err(Error::invalid_data("bMessage FOLDER exceeds 512 bytes"));
+        }
+
+        // Minimum fixed framing tags for an empty v1.0 bMessage (BEGIN/END tags, VERSION, STATUS,
+        // TYPE, FOLDER, LENGTH, and empty MSG block).
+        const MIN_BMESSAGE_BYTES: usize = 146;
+        let mut out = Vec::with_capacity(MIN_BMESSAGE_BYTES + folder.len() + self.body.len());
+        out.extend_from_slice(b"BEGIN:BMSG\r\nVERSION:1.0\r\n");
+        let status = if self.read { "READ" } else { "UNREAD" };
+        out.extend_from_slice(format!("STATUS:{status}\r\n").as_bytes());
+        out.extend_from_slice(format!("TYPE:{}\r\n", self.message_type).as_bytes());
+        out.extend_from_slice(format!("FOLDER:{folder}\r\n").as_bytes());
+
+        if let Some(originator) = &self.originator {
+            write_vcard(originator, &mut out)?;
+        }
+
+        out.extend_from_slice(b"BEGIN:BENV\r\n");
+        for recipient in &self.recipients {
+            write_vcard(recipient, &mut out)?;
+        }
+
+        out.extend_from_slice(b"BEGIN:BBODY\r\n");
+        if let Some(encoding) = self.encoding {
+            out.extend_from_slice(format!("ENCODING:{encoding}\r\n").as_bytes());
+        }
+        if let Some(charset) = self.charset {
+            out.extend_from_slice(format!("CHARSET:{charset}\r\n").as_bytes());
+        }
+
+        let mut body_block = Vec::with_capacity(self.body.len() + 22);
+        body_block.extend_from_slice(b"BEGIN:MSG\r\n");
+        escape_end_msg(&self.body, &mut body_block);
+        body_block.extend_from_slice(b"\r\nEND:MSG\r\n");
+        out.extend_from_slice(format!("LENGTH:{}\r\n", body_block.len()).as_bytes());
+        out.extend_from_slice(&body_block);
+        out.extend_from_slice(b"END:BBODY\r\nEND:BENV\r\nEND:BMSG\r\n");
+
+        Ok(out)
+    }
+}
+
+impl Builder for BMessage {
+    type Error = Error;
+
+    fn mime_type(&self) -> String {
+        "x-bt/message".to_string()
+    }
+
+    fn build<W: std::io::Write>(&self, mut buf: W) -> Result<(), Self::Error> {
+        let bytes = self.build_bytes()?;
+        buf.write_all(&bytes).map_err(Error::invalid_data)
     }
 }
 
@@ -640,6 +706,62 @@ fn unescape_end_msg(input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn validate_header_value(value: &str) -> Result<(), Error> {
+    if value.contains(['\r', '\n']) {
+        return Err(Error::invalid_data("bMessage header field contains line break"));
+    }
+    Ok(())
+}
+
+fn write_vcard(vcard: &VCard, out: &mut Vec<u8>) -> Result<(), Error> {
+    out.extend_from_slice(b"BEGIN:VCARD\r\n");
+    out.extend_from_slice(format!("VERSION:{}\r\n", vcard.version).as_bytes());
+
+    let name = vcard.name.as_deref().unwrap_or("");
+    validate_header_value(name)?;
+    out.extend_from_slice(format!("N:{name}\r\n").as_bytes());
+
+    if vcard.version == VCardVersion::V3_0 {
+        let formatted_name = vcard.formatted_name.as_deref().unwrap_or("");
+        validate_header_value(formatted_name)?;
+        out.extend_from_slice(format!("FN:{formatted_name}\r\n").as_bytes());
+    }
+
+    for (tag, entries) in [("TEL", &vcard.phone_numbers), ("EMAIL", &vcard.emails)] {
+        for entry in entries {
+            if entry.is_empty() {
+                return Err(Error::invalid_data(format!("empty {tag} in vCard")));
+            }
+            validate_header_value(entry)?;
+            out.extend_from_slice(format!("{tag}:{entry}\r\n").as_bytes());
+        }
+    }
+
+    out.extend_from_slice(b"END:VCARD\r\n");
+    Ok(())
+}
+
+fn escape_end_msg(body: &[u8], out: &mut Vec<u8>) {
+    out.reserve(body.len());
+    let mut i = 0;
+    let mut at_line_start = true;
+    while i < body.len() {
+        let rem = &body[i..];
+        if at_line_start && (is_end_msg_line(rem) || is_escaped_end_msg(rem)) {
+            out.push(b'/');
+        }
+        if rem.starts_with(b"\r\n") {
+            out.extend_from_slice(b"\r\n");
+            i += 2;
+            at_line_start = true;
+        } else {
+            out.push(body[i]);
+            i += 1;
+            at_line_start = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1190,231 @@ mod tests {
         ] {
             assert!(matches!(BMessage::parse_bytes(&invalid), Err(Error::InvalidData(_))));
         }
+    }
+
+    fn empty_vcard(version: VCardVersion) -> VCard {
+        VCard { version, name: None, formatted_name: None, phone_numbers: vec![], emails: vec![] }
+    }
+
+    fn minimal_bmessage(message_type: MessageType, body: Vec<u8>) -> BMessage {
+        BMessage {
+            read: false,
+            message_type,
+            folder: None,
+            originator: None,
+            recipients: vec![],
+            encoding: None,
+            charset: None,
+            body,
+        }
+    }
+
+    #[fuchsia::test]
+    fn build_exact_wire_output_and_builder_trait() {
+        let msg = BMessage {
+            recipients: vec![VCard {
+                formatted_name: Some("Ignored in 2.1".to_string()),
+                phone_numbers: vec!["+15550100".to_string()],
+                ..empty_vcard(VCardVersion::V2_1)
+            }],
+            charset: Some(MessageCharset::Utf8),
+            ..minimal_bmessage(MessageType::SmsGsm, "Café 😀".as_bytes().to_vec())
+        };
+
+        let body_text = "Café 😀";
+        let expected_body_len = b"BEGIN:MSG\r\n".len() + body_text.len() + b"\r\nEND:MSG\r\n".len();
+        let expected = format!(
+            "BEGIN:BMSG\r\n\
+            VERSION:1.0\r\n\
+            STATUS:UNREAD\r\n\
+            TYPE:SMS_GSM\r\n\
+            FOLDER:\r\n\
+            BEGIN:BENV\r\n\
+            BEGIN:VCARD\r\n\
+            VERSION:2.1\r\n\
+            N:\r\n\
+            TEL:+15550100\r\n\
+            END:VCARD\r\n\
+            BEGIN:BBODY\r\n\
+            CHARSET:UTF-8\r\n\
+            LENGTH:{expected_body_len}\r\n\
+            BEGIN:MSG\r\n\
+            {body_text}\r\n\
+            END:MSG\r\n\
+            END:BBODY\r\n\
+            END:BENV\r\n\
+            END:BMSG\r\n"
+        );
+
+        let built = msg.build_bytes().expect("build should succeed");
+        assert_eq!(built, expected.as_bytes());
+        assert_eq!(msg.mime_type(), "x-bt/message");
+
+        let mut trait_out = Vec::new();
+        msg.build(&mut trait_out).expect("objects::Builder::build should succeed");
+        assert_eq!(trait_out, built);
+
+        let reparsed =
+            BMessage::parse(std::io::Cursor::new(&trait_out)).expect("reparse should succeed");
+        assert_eq!(reparsed.recipients[0].formatted_name, None);
+        assert_eq!(reparsed.body, body_text.as_bytes());
+    }
+
+    #[fuchsia::test]
+    fn build_and_parse_roundtrips() {
+        let cases = [
+            BMessage {
+                read: true,
+                message_type: MessageType::Email,
+                folder: Some("telecom/msg/outbox".to_string()),
+                originator: Some(VCard {
+                    name: Some("Orig;Jane;;;".to_string()),
+                    formatted_name: Some("Jane Orig".to_string()),
+                    emails: vec!["orig@example.com".to_string()],
+                    ..empty_vcard(VCardVersion::V3_0)
+                }),
+                recipients: vec![VCard {
+                    name: Some("Recip;Two;;;".to_string()),
+                    formatted_name: Some("Two Recip".to_string()),
+                    emails: vec!["two@example.com".to_string()],
+                    ..empty_vcard(VCardVersion::V3_0)
+                }],
+                encoding: Some(MessageEncoding::EightBit),
+                charset: Some(MessageCharset::Utf8),
+                body: b"Email body".to_vec(),
+            },
+            BMessage {
+                recipients: vec![VCard {
+                    phone_numbers: vec!["+15550199".to_string()],
+                    ..empty_vcard(VCardVersion::V2_1)
+                }],
+                charset: Some(MessageCharset::Utf8),
+                ..minimal_bmessage(MessageType::SmsCdma, "Hola 😀".as_bytes().to_vec())
+            },
+            minimal_bmessage(MessageType::SmsGsm, Vec::new()),
+            BMessage {
+                encoding: Some(MessageEncoding::EightBit),
+                ..minimal_bmessage(MessageType::Mms, b"\x00\x80\xFF\r\nEND:MSG\r\n\xFE".to_vec())
+            },
+        ];
+
+        for msg in cases {
+            let built = msg.build_bytes().expect("bMessage should build");
+            assert_eq!(BMessage::parse_bytes(&built).expect("built bMessage should reparse"), msg);
+        }
+    }
+
+    #[fuchsia::test]
+    fn build_escapes_end_msg_and_preserves_bare_lf() {
+        for payload in [
+            b"END:MSG".as_slice(),
+            b"/END:MSG".as_slice(),
+            b"\r\nEND:MSG".as_slice(),
+            b"END:MSG\r\nEND:MSG".as_slice(),
+            b"foo\r\nEND:MSG\r\nbar".as_slice(),
+            b"foo\r\n/END:MSG".as_slice(),
+            b"foo\r\n//END:MSG".as_slice(),
+            b"END:MSGfoo".as_slice(),
+            b"foo\nEND:MSG\r\nEND:MSG".as_slice(),
+        ] {
+            let msg = BMessage {
+                encoding: Some(MessageEncoding::EightBit),
+                charset: Some(MessageCharset::Utf8),
+                ..minimal_bmessage(MessageType::Email, payload.to_vec())
+            };
+            let built = msg.build_bytes().expect("build should escape cleanly");
+            assert_eq!(BMessage::parse_bytes(&built).expect("should reparse").body, payload);
+        }
+    }
+
+    #[fuchsia::test]
+    fn build_rejects_invalid_inputs() {
+        assert!(matches!(
+            minimal_bmessage(MessageType::Im, Vec::new()).build_bytes(),
+            Err(Error::InvalidData(_))
+        ));
+
+        let valid_base = minimal_bmessage(MessageType::Email, Vec::new());
+        assert!(
+            BMessage { folder: Some("a".repeat(512)), ..valid_base.clone() }.build_bytes().is_ok()
+        );
+        assert!(matches!(
+            BMessage { folder: Some("a".repeat(513)), ..valid_base.clone() }.build_bytes(),
+            Err(Error::InvalidData(_))
+        ));
+
+        for bad_line in ["bad\r\ninject", "bad\ninject", "bad\rinject"] {
+            assert!(matches!(
+                BMessage { folder: Some(bad_line.to_string()), ..valid_base.clone() }.build_bytes(),
+                Err(Error::InvalidData(_))
+            ));
+            assert!(matches!(
+                BMessage {
+                    originator: Some(VCard {
+                        name: Some(bad_line.to_string()),
+                        ..empty_vcard(VCardVersion::V2_1)
+                    }),
+                    ..valid_base.clone()
+                }
+                .build_bytes(),
+                Err(Error::InvalidData(_))
+            ));
+            assert!(matches!(
+                BMessage {
+                    originator: Some(VCard {
+                        formatted_name: Some(bad_line.to_string()),
+                        ..empty_vcard(VCardVersion::V3_0)
+                    }),
+                    ..valid_base.clone()
+                }
+                .build_bytes(),
+                Err(Error::InvalidData(_))
+            ));
+            assert!(matches!(
+                BMessage {
+                    recipients: vec![VCard {
+                        phone_numbers: vec![bad_line.to_string()],
+                        ..empty_vcard(VCardVersion::V2_1)
+                    }],
+                    ..valid_base.clone()
+                }
+                .build_bytes(),
+                Err(Error::InvalidData(_))
+            ));
+            assert!(matches!(
+                BMessage {
+                    recipients: vec![VCard {
+                        emails: vec![bad_line.to_string()],
+                        ..empty_vcard(VCardVersion::V2_1)
+                    }],
+                    ..valid_base.clone()
+                }
+                .build_bytes(),
+                Err(Error::InvalidData(_))
+            ));
+        }
+
+        assert!(matches!(
+            BMessage {
+                recipients: vec![VCard {
+                    phone_numbers: vec![String::new()],
+                    ..empty_vcard(VCardVersion::V2_1)
+                }],
+                ..valid_base.clone()
+            }
+            .build_bytes(),
+            Err(Error::InvalidData(_))
+        ));
+        assert!(matches!(
+            BMessage {
+                recipients: vec![VCard {
+                    emails: vec![String::new()],
+                    ..empty_vcard(VCardVersion::V2_1)
+                }],
+                ..valid_base
+            }
+            .build_bytes(),
+            Err(Error::InvalidData(_))
+        ));
     }
 }
