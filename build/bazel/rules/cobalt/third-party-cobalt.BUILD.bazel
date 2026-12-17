@@ -63,6 +63,18 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "logging",
+    hdrs = [
+        "src/logging.h",
+    ],
+    includes = ["."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "@@//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_cc_library(
     name = "buckets_config",
     srcs = [
         "src/lib/client/cpp/buckets_config.cc",
@@ -77,12 +89,123 @@ fx_cc_library(
         "TQ_COBALT_USE_TINK",
     ],
     includes = ["."],
-    textual_hdrs = [
-        "src/logging.h",
-    ],
     visibility = ["@//:__subpackages__"],
     deps = [
         ":cobalt_registry_proto",
-        "@@//sdk/lib/syslog/cpp",
+        ":logging",
+    ],
+)
+
+fx_cc_library(
+    name = "status",
+    srcs = [
+        "src/public/lib/status.cc",
+        "src/public/lib/status_codes.cc",
+    ],
+    hdrs = [
+        "src/public/lib/status.h",
+        "src/public/lib/status_codes.h",
+        "third_party/cobalt/src/public/lib/status.h",
+        "third_party/cobalt/src/public/lib/status_codes.h",
+    ],
+    copts = [
+        "-Wno-deprecated-declarations",
+        "-Wno-deprecated-pragma",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "statusor",
+    srcs = [
+        "src/public/lib/statusor/status_macros.cc",
+        "src/public/lib/statusor/statusor.cc",
+    ],
+    hdrs = [
+        "src/public/lib/statusor/status_macros.h",
+        "src/public/lib/statusor/statusor.h",
+        "src/public/lib/statusor/statusor_internals.h",
+        "third_party/cobalt/src/public/lib/statusor/status_macros.h",
+        "third_party/cobalt/src/public/lib/statusor/statusor.h",
+        "third_party/cobalt/src/public/lib/statusor/statusor_internals.h",
+    ],
+    copts = ["-Wno-deprecated-declarations"],
+    implementation_deps = [
+        "@@//third_party/glog",
+        "@abseil-cpp//absl/strings",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+    deps = [
+        ":status",
+    ],
+)
+
+fx_cc_library(
+    name = "http_client",
+    hdrs = [
+        "src/public/lib/http_client.h",
+        "third_party/cobalt/src/public/lib/http_client.h",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+    deps = [
+        ":status",
+        ":statusor",
+    ],
+)
+
+fx_cc_library(
+    name = "compat_clock",
+    hdrs = [
+        "src/public/lib/compat/clock.h",
+    ],
+    includes = ["."],
+    deps = [
+        ":logging",
+    ],
+)
+
+fx_cc_library(
+    name = "clock_interfaces",
+    hdrs = [
+        "src/public/lib/clock_interfaces.h",
+        "third_party/cobalt/src/public/lib/clock_interfaces.h",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+    deps = [
+        ":compat_clock",
+        ":statusor",
+    ],
+)
+
+fx_cc_library(
+    name = "report_spec",
+    hdrs = [
+        "src/public/lib/report_spec.h",
+        "third_party/cobalt/src/public/lib/report_spec.h",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "datetime_util",
+    srcs = [
+        "src/lib/util/datetime_util.cc",
+    ],
+    hdrs = [
+        "src/lib/util/datetime_util.h",
+        "third_party/cobalt/src/lib/util/datetime_util.h",
+    ],
+    copts = ["-Wno-deprecated-declarations"],
+    includes = ["."],
+    visibility = ["@//src/cobalt/bin/testapp:__pkg__"],
+    deps = [
+        ":clock_interfaces",
+        ":cobalt_registry_proto",
+        ":statusor",
     ],
 )
