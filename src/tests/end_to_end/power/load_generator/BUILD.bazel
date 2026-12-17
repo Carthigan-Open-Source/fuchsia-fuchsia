@@ -2,18 +2,55 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
 )
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
+fx_cc_binary(
+    name = "bin",
+    srcs = ["main.cc"],
+    deps = [
+        ":params",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "load_generator_bin",
+    binary = ":bin",
+    binary_name = "load_generator",
+)
+
 fx_component_manifest(
     name = "manifest",
     component_name = "load_generator",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/load_generator.cml",
 )
-# LINT.ThenChange(BUILD.gn)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "params",
+    cm_label = ":manifest",
+)
+
+fx_component(
+    name = "load_generator_component",
+    compiled_manifest = ":manifest",
+    deps = [":load_generator_bin"],
+)
+
+fx_package(
+    name = "load_generator",
+    components = [":load_generator_component"],
+)
