@@ -155,21 +155,26 @@ enum InodeDataUnion {
     DataBlkAddrPlain(u32),
     DataBlkAddrInline(u32),
     CompressedBlocks(u32),
+    /// Encoded 32-bit Linux `new_encode_dev` device number for `S_IFCHR`/`S_IFBLK`, or `0` for
+    /// `S_IFIFO`/`S_IFSOCK`.
+    Rdev(u32),
 }
 
 impl InodeDataUnion {
-    fn parse(data: [u8; 4], format: InodeFormat) -> Self {
-        match format.data_layout {
-            InodeDataLayout::FlatPlain => {
-                InodeDataUnion::DataBlkAddrPlain(u32::from_le_bytes(data))
-            }
-            // Technically this is only valid for inline data where the size is more than a block.
-            InodeDataLayout::FlatInline => {
-                InodeDataUnion::DataBlkAddrInline(u32::from_le_bytes(data))
-            }
-            InodeDataLayout::CompressedFull | InodeDataLayout::CompressedCompact => {
-                InodeDataUnion::CompressedBlocks(u32::from_le_bytes(data))
-            }
+    fn parse(data: [u8; 4], format: InodeFormat, mode: u16) -> Self {
+        let raw = u32::from_le_bytes(data);
+        match u32::from(mode) & S_IFMT {
+            S_IFCHR | S_IFBLK => InodeDataUnion::Rdev(raw),
+            S_IFIFO | S_IFSOCK => InodeDataUnion::Rdev(0),
+            _ => match format.data_layout {
+                InodeDataLayout::FlatPlain => InodeDataUnion::DataBlkAddrPlain(raw),
+                // Technically this is only valid for inline data where the size is more than a
+                // block.
+                InodeDataLayout::FlatInline => InodeDataUnion::DataBlkAddrInline(raw),
+                InodeDataLayout::CompressedFull | InodeDataLayout::CompressedCompact => {
+                    InodeDataUnion::CompressedBlocks(raw)
+                }
+            },
         }
     }
 }
@@ -214,7 +219,7 @@ impl NodeInner {
                 debug_assert!(self.size / block_size > 0);
                 Some(addr.into())
             }
-            InodeDataUnion::CompressedBlocks(_) => None,
+            InodeDataUnion::CompressedBlocks(_) | InodeDataUnion::Rdev(_) => None,
         }
     }
 
@@ -258,18 +263,20 @@ impl NodeInner {
     /// Offset of the start of the logical cluster index table.
     fn index_table_offset(&self) -> Result<u64, ParsingError> {
         let map_header_offset = self.map_header_offset()?;
-        match self.format.data_layout {
-            InodeDataLayout::CompressedFull => {
-                Ok(map_header_offset + format::LEGACY_MAP_HEADER_SIZE)
-            }
+        let header_size = match self.format.data_layout {
+            InodeDataLayout::CompressedFull => format::LEGACY_MAP_HEADER_SIZE,
             InodeDataLayout::CompressedCompact => {
-                Ok(map_header_offset + std::mem::size_of::<format::CompressionMapHeader>() as u64)
+                std::mem::size_of::<format::CompressionMapHeader>() as u64
             }
-            _ => Err(ParsingError::UnexpectedInodeDataLayout(self.format.data_layout)),
+            _ => return Err(ParsingError::UnexpectedInodeDataLayout(self.format.data_layout)),
+        };
+        if self.compression_header.is_none() {
+            return Err(ParsingError::MissingCompressionHeader);
         }
+        map_header_offset.checked_add(header_size).ok_or(ParsingError::Overflow)
     }
 
-    /// Returns the compression header for this node, if it has a compressed data layout.
+    /// Returns the compression header for this node, if one was parsed.
     pub fn compression_header(&self) -> Option<&CompressionHeader> {
         self.compression_header.as_ref()
     }
@@ -396,10 +403,24 @@ impl NodeInner {
         self.mode
     }
 
+    /// Returns the decoded 64-bit Linux `dev_t` device number for character and block device
+    /// nodes, or `0` for FIFOs, sockets, and non-special nodes.
+    ///
+    /// EROFS stores `i_u` using Linux's 32-bit `new_encode_dev` format (12-bit major, 20-bit
+    /// minor), whose bit layout already matches the lower 32 bits of 64-bit userspace `dev_t`
+    /// (`makedev`).
+    pub fn rdev(&self) -> u64 {
+        match self.data_union {
+            InodeDataUnion::Rdev(raw) => u64::from(raw),
+            _ => 0,
+        }
+    }
+
     /// Returns the storage size in bytes taken up by this node on disk.
     pub fn storage_size(&self, block_size: u64) -> u64 {
         match self.data_union {
             InodeDataUnion::CompressedBlocks(blocks) => (blocks as u64) * block_size,
+            InodeDataUnion::Rdev(_) => 0,
             _ => self.size,
         }
     }
@@ -559,13 +580,21 @@ pub enum Node {
 }
 
 impl Node {
+    /// Validates the inode's `S_IFMT` bits and wraps `inner` in the matching `Node` variant.
+    ///
+    /// Special files (`S_IFIFO`, `S_IFCHR`, `S_IFBLK`, `S_IFSOCK`) currently share [`Node::File`]
+    /// with regular files, have their reported size forced to `0`, and return before reading any
+    /// compression header even when the on-disk layout is compressed.
     fn new(mut inner: NodeInner, reader: &dyn Reader) -> Result<Self, ErofsError> {
         let construct: fn(NodeInner) -> Node = match inner.file_type_mode() {
             S_IFDIR => |node| Node::Directory(DirectoryNode(node)),
             S_IFLNK => |node| Node::Symlink(SymlinkNode(node)),
-            // Special file types currently share `Node::File` with regular files.
+            S_IFREG => |node| Node::File(FileNode(node)),
             // TODO(https://fxbug.dev/597366501): Split special file types into Node::Special.
-            S_IFREG | S_IFIFO | S_IFCHR | S_IFBLK | S_IFSOCK => |node| Node::File(FileNode(node)),
+            S_IFIFO | S_IFCHR | S_IFBLK | S_IFSOCK => {
+                inner.size = 0;
+                return Ok(Node::File(FileNode(inner)));
+            }
             _ => return Err(ParsingError::InvalidInodeMode(inner.mode).into()),
         };
         if matches!(
@@ -586,11 +615,12 @@ impl Node {
         build_time_ns: u64,
         reader: &dyn Reader,
     ) -> Result<Self, ErofsError> {
-        let data_union = InodeDataUnion::parse(inode.i_u, format);
+        let mode = inode.mode.get();
+        let data_union = InodeDataUnion::parse(inode.i_u, format, mode);
         let inner = NodeInner {
             inode_offset,
             format,
-            mode: inode.mode.get(),
+            mode,
             size: inode.size.get().into(),
             data_union,
             ino: inode.ino.get(),
@@ -612,7 +642,8 @@ impl Node {
         inode: format::InodeExtended,
         reader: &dyn Reader,
     ) -> Result<Self, ErofsError> {
-        let data_union = InodeDataUnion::parse(inode.i_u, format);
+        let mode = inode.mode.get();
+        let data_union = InodeDataUnion::parse(inode.i_u, format, mode);
         let mtime_ns = inode
             .mtime
             .get()
@@ -622,7 +653,7 @@ impl Node {
         let inner = NodeInner {
             inode_offset,
             format,
-            mode: inode.mode.get(),
+            mode,
             size: inode.size.get(),
             data_union,
             ino: inode.ino.get(),
@@ -3147,5 +3178,143 @@ mod tests {
             ErofsError::Parse(ParsingError::InvalidInodeMode(0x31a4)),
         );
         assert_eq!(reader.take_reads().len(), 2);
+    }
+
+    fn new_encode_dev(major: u32, minor: u32) -> u32 {
+        (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & 0xfff00) << 12)
+    }
+
+    fn linux_makedev(major: u32, minor: u32) -> u64 {
+        let major = u64::from(major);
+        let minor = u64::from(minor);
+        ((major & 0xffff_f000) << 32)
+            | ((major & 0xfff) << 8)
+            | ((minor & 0xffff_ff00) << 12)
+            | (minor & 0xff)
+    }
+
+    fn assert_special_node(buf: Vec<u8>, mode: u16, layout: InodeDataLayout, expected_rdev: u64) {
+        let reader = CountingReader::new(buf);
+        let node = Node::from_nid(0, 0, 0, &reader)
+            .expect("special node should parse without compression header");
+        // Only the 2-byte format peek and the inode struct itself should be read.
+        assert_eq!(reader.take_reads().len(), 2);
+        assert_eq!(node.rdev(), expected_rdev);
+        let Node::File(special) = node else {
+            panic!("expected Node::File for mode 0x{mode:04X}");
+        };
+        assert_eq!(special.rdev(), expected_rdev);
+        assert_eq!(special.size(), 0);
+        let block_size = MODE_TEST_BLOCK_SIZE as u64;
+        assert_eq!(special.storage_size(block_size), 0);
+        assert!(special.compression_header().is_none());
+        assert_eq!(special.blkaddr_offset(block_size, 0), Err(ParsingError::InvalidUValue));
+        let expected_index_err = match layout {
+            InodeDataLayout::CompressedFull | InodeDataLayout::CompressedCompact => {
+                ParsingError::MissingCompressionHeader
+            }
+            _ => ParsingError::UnexpectedInodeDataLayout(layout),
+        };
+        assert_eq!(special.index_table_offset(), Err(expected_index_err.clone()));
+        assert_eq!(special.index_end_offset(block_size), Err(expected_index_err));
+    }
+
+    #[test_case(InodeVersion::Compact ; "compact inode")]
+    #[test_case(InodeVersion::Extended ; "extended inode")]
+    #[fuchsia::test]
+    fn test_special_inode_rdev_and_metadata(version: InodeVersion) {
+        let inode_size = match version {
+            InodeVersion::Compact => std::mem::size_of::<format::InodeCompact>(),
+            InodeVersion::Extended => std::mem::size_of::<format::InodeExtended>(),
+        };
+        let dev_cases =
+            [(0u32, 0u32), (1, 3), (8, 0), (259, 0x12345), (0xabc, 0x100), (0xfff, 0xfffff)];
+
+        for layout in [
+            InodeDataLayout::FlatPlain,
+            InodeDataLayout::FlatInline,
+            InodeDataLayout::CompressedFull,
+            InodeDataLayout::CompressedCompact,
+        ] {
+            for file_type in [S_IFCHR, S_IFBLK] {
+                let mode = make_mode(file_type, 0o600);
+                for &(major, minor) in &dev_cases {
+                    let raw_rdev = new_encode_dev(major, minor);
+                    let mut buf = vec![0u8; inode_size];
+                    write_test_inode(&mut buf, 0, version, layout, mode, u32::MAX, raw_rdev, 1);
+                    assert_special_node(buf, mode, layout, linux_makedev(major, minor));
+                }
+            }
+
+            for file_type in [S_IFIFO, S_IFSOCK] {
+                let mode = make_mode(file_type, 0o644);
+                let mut buf = vec![0u8; inode_size];
+                write_test_inode(&mut buf, 0, version, layout, mode, u32::MAX, 0xdead_beef, 1);
+                assert_special_node(buf, mode, layout, 0);
+            }
+        }
+
+        // Non-special nodes always report rdev == 0 even with non-zero i_u.
+        for file_type in [S_IFREG, S_IFDIR, S_IFLNK] {
+            let mode = make_mode(file_type, 0o644);
+            let mut buf = vec![0u8; inode_size];
+            write_test_inode(
+                &mut buf,
+                0,
+                version,
+                InodeDataLayout::FlatPlain,
+                mode,
+                16,
+                0x1234_5678,
+                1,
+            );
+            let node = Node::from_nid(0, 0, 0, &VecReader::new(buf)).expect("valid non-special");
+            assert_eq!(node.rdev(), 0);
+        }
+    }
+
+    #[test_case(InodeDataLayout::CompressedFull ; "compressed full")]
+    #[test_case(InodeDataLayout::CompressedCompact ; "compressed compact")]
+    #[fuchsia::test]
+    fn test_extended_special_inode_clamps_max_size_and_skips_corrupt_header(
+        layout: InodeDataLayout,
+    ) {
+        let inode_size = std::mem::size_of::<format::InodeExtended>();
+        let map_header_size = std::mem::size_of::<format::CompressionMapHeader>();
+        let raw_rdev = new_encode_dev(511, 0x20001);
+        let expected_rdev = linux_makedev(511, 0x20001);
+
+        for file_type in [S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK] {
+            let mode = make_mode(file_type, 0o600);
+            let mut buf = vec![0u8; inode_size + map_header_size];
+            let inode = format::InodeExtended {
+                format: LEU16::new(encode_inode_format(InodeVersion::Extended, layout)),
+                xattr_icount: LEU16::new(0),
+                mode: LEU16::new(mode),
+                reserved_1: [0; 2],
+                size: LEU64::new(u64::MAX),
+                i_u: raw_rdev.to_le_bytes(),
+                ino: LEU32::new(7),
+                uid: LEU32::new(0),
+                gid: LEU32::new(0),
+                mtime: LEU64::new(0),
+                mtime_ns: LEU32::new(0),
+                link_count: LEU32::new(1),
+                reserved_2: [0; 16],
+            };
+            buf[..inode_size].copy_from_slice(inode.as_bytes());
+            let bad_header = format::CompressionMapHeader {
+                reserved_1: [0; 2],
+                inline_data_size: LEU16::new(0),
+                advisory_flags: LEU16::new(0),
+                algorithm_type: 2,
+                lcluster_bits: 0,
+            };
+            buf[inode_size..].copy_from_slice(bad_header.as_bytes());
+
+            let expected =
+                if file_type == S_IFCHR || file_type == S_IFBLK { expected_rdev } else { 0 };
+            assert_special_node(buf, mode, layout, expected);
+        }
     }
 }
