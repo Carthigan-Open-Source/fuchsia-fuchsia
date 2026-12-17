@@ -119,7 +119,7 @@ TEST(PDevTest, GetMmios) {
     ASSERT_OK(mmio.status_value());
     ASSERT_EQ(kMmioOffset, mmio->offset);
     ASSERT_EQ(kMmioSize, mmio->size);
-    ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetMmio(4).status_value());
+    ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetMmio(4).status_value());
   }
 
   // Verify that an mmio can be retrieved using its name.
@@ -128,7 +128,8 @@ TEST(PDevTest, GetMmios) {
     ASSERT_OK(mmio.status_value());
     ASSERT_EQ(kMmioOffset, mmio->offset);
     ASSERT_EQ(kMmioSize, mmio->size);
-    ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetMmio("unknown-name").status_value());
+    ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetMmio("unknown-name").status_value());
+    ASSERT_EQ(ZX_ERR_INVALID_ARGS, pdev.GetMmio("").status_value());
   }
 }
 
@@ -173,7 +174,7 @@ TEST(PDevTest, GetMmioBuffer) {
                                              nullptr));
   ASSERT_EQ(vmo_koid, info.koid);
 
-  ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetMmio(4).status_value());
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetMmio(4).status_value());
 }
 
 TEST(PDevTest, InvalidMmioHandle) {
@@ -218,52 +219,107 @@ TEST(PDevTest, GetIrqs) {
 
   // Verify that an interrupt can be retrieved using its ID.
   ASSERT_OK(pdev.GetInterrupt(kIrqId, 0).status_value());
-  ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetInterrupt(4, 0).status_value());
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetInterrupt(4, 0).status_value());
 
   // Verify that an interrupt can be retrieved using its name.
   ASSERT_OK(pdev.GetInterrupt(kIrqName, 0).status_value());
-  ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetInterrupt("unknown-name", 0).status_value());
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetInterrupt("unknown-name", 0).status_value());
+  ASSERT_EQ(ZX_ERR_INVALID_ARGS, pdev.GetInterrupt("", 0).status_value());
 }
 
 TEST(PDevTest, GetBtis) {
   constexpr uint32_t kBtiId = 5;
+  constexpr std::string_view kBtiName = "test-name";
   std::map<uint32_t, zx::bti> btis;
   {
     zx::result bti = fake_bti::CreateFakeBti();
     ASSERT_OK(bti);
     btis[kBtiId] = std::move(bti.value());
   }
+  fdf_fake::FakePDev::ResourceNamesMap bti_names = {{std::string(kBtiName), kBtiId}};
 
   FakePDevWithThread infra;
   zx::result client_channel = infra.Start({
       .btis = std::move(btis),
+      .bti_names = std::move(bti_names),
   });
   ASSERT_OK(client_channel);
 
   fdf::PDev pdev{std::move(client_channel.value())};
   ASSERT_OK(pdev.GetBti(kBtiId).status_value());
-  ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetBti(4).status_value());
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetBti(4).status_value());
+
+  {
+    auto res =
+        fidl::WireCall(pdev.borrow())->GetBtiByName(fidl::StringView::FromExternal(kBtiName));
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_ok());
+  }
+  {
+    auto res = fidl::WireCall(pdev.borrow())->GetBtiByName("unknown-name");
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_error());
+    ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, res->error_value());
+  }
+  {
+    auto res = fidl::WireCall(pdev.borrow())->GetBtiByName("");
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_error());
+    ASSERT_EQ(ZX_ERR_INVALID_ARGS, res->error_value());
+  }
 }
 
 TEST(PDevTest, GetSmc) {
   constexpr uint32_t kSmcId = 5;
+  constexpr std::string_view kSmcName = "test-name";
   std::map<uint32_t, zx::resource> smcs;
   {
     zx::resource smc;
     ASSERT_OK(fake_resource_create(ZX_RSRC_KIND_SMC, smc.reset_and_get_address()));
     smcs[kSmcId] = std::move(smc);
   }
+  fdf_fake::FakePDev::ResourceNamesMap smc_names = {{std::string(kSmcName), kSmcId}};
 
   FakePDevWithThread infra;
   zx::result client_channel = infra.Start({
       .smcs = std::move(smcs),
+      .smc_names = std::move(smc_names),
   });
   ASSERT_OK(client_channel);
 
   fdf::PDev pdev{std::move(client_channel.value())};
-  zx::resource smc;
   ASSERT_OK(pdev.GetSmc(kSmcId).status_value());
-  ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetSmc(4).status_value());
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetSmc(4).status_value());
+
+  {
+    auto res =
+        fidl::WireCall(pdev.borrow())->GetSmcByName(fidl::StringView::FromExternal(kSmcName));
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_ok());
+  }
+  {
+    auto res = fidl::WireCall(pdev.borrow())->GetSmcByName("unknown-name");
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_error());
+    ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, res->error_value());
+  }
+  {
+    auto res = fidl::WireCall(pdev.borrow())->GetSmcByName("");
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_error());
+    ASSERT_EQ(ZX_ERR_INVALID_ARGS, res->error_value());
+  }
+}
+
+TEST(PDevTest, GetIommuErrors) {
+  FakePDevWithThread infra;
+  zx::result client_channel = infra.Start({});
+  ASSERT_OK(client_channel);
+
+  fdf::PDev pdev{std::move(client_channel.value())};
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, pdev.GetIommu(4).status_value());
+  ASSERT_EQ(ZX_ERR_NOT_FOUND, pdev.GetIommu("unknown-name").status_value());
+  ASSERT_EQ(ZX_ERR_INVALID_ARGS, pdev.GetIommu("").status_value());
 }
 
 TEST(PDevTest, GetDeviceInfo) {

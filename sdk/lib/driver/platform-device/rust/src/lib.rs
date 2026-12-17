@@ -191,17 +191,20 @@ mod tests {
         fn take_mmio_by_id(&mut self, id: u32) -> Result<fpdev::Mmio, Status> {
             self.mmios
                 .get_mut(id as usize)
-                .ok_or(Status::NOT_FOUND)?
+                .ok_or(Status::OUT_OF_RANGE)?
                 .1
                 .take()
                 .ok_or(Status::ALREADY_BOUND)
         }
 
         fn take_mmio_by_name(&mut self, name: &str) -> Result<fpdev::Mmio, Status> {
+            if name.is_empty() {
+                return Err(Status::INVALID_ARGS);
+            }
             self.mmios
                 .iter_mut()
                 .find(|(n, _)| *n == name)
-                .ok_or(Status::NOT_FOUND)?
+                .ok_or(Status::OUT_OF_RANGE)?
                 .1
                 .take()
                 .ok_or(Status::ALREADY_BOUND)
@@ -398,7 +401,15 @@ mod tests {
         );
         assert_eq!(
             client.map_mmio_by_id(2).await.err().map(|e| e.log_to_status()),
-            Some(Status::NOT_FOUND)
+            Some(Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            client.map_mmio_by_name("unknown").await.err().map(|e| e.log_to_status()),
+            Some(Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            client.map_mmio_by_name("").await.err().map(|e| e.log_to_status()),
+            Some(Status::INVALID_ARGS)
         );
         assert_eq!(
             client.map_mmio_by_name("dev").await.err().map(|e| e.log_to_status()),

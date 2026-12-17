@@ -3159,7 +3159,7 @@ class FakePdev final
 
   void GetMmioById(GetMmioByIdRequestView request, GetMmioByIdCompleter::Sync& completer) override {
     if (mock_device_ == nullptr || request->index != 0) {
-      completer.ReplyError(ZX_ERR_NOT_FOUND);
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
     fidl::Arena arena;
@@ -3172,7 +3172,7 @@ class FakePdev final
 
   void GetBtiById(GetBtiByIdRequestView request, GetBtiByIdCompleter::Sync& completer) override {
     if (mock_device_ == nullptr || request->index != 0) {
-      completer.ReplyError(ZX_ERR_NOT_FOUND);
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
     completer.ReplySuccess(mock_device_->GetFakeBti());
@@ -3181,7 +3181,7 @@ class FakePdev final
   void GetInterruptById(GetInterruptByIdRequestView request,
                         GetInterruptByIdCompleter::Sync& completer) override {
     if (mock_device_ == nullptr || request->index != 0) {
-      completer.ReplyError(ZX_ERR_NOT_FOUND);
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
     completer.ReplySuccess(mock_device_->GetIrq());
