@@ -9,6 +9,7 @@ use fuchsia_hash::Hash;
 use futures::future::{BoxFuture, join_all};
 use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use storage_profile::{BlobMessage, FileMessage, Message};
 use storage_units::page_size;
 
@@ -26,7 +27,18 @@ struct ReplayRequest {
     offset: u64,
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct ReplayHandle {
+    // Dropped before `cache_task` so dropping `ReplayHandle` without calling `stop()` signals
+    // cancellation before aborting `cache_task`.
+    cancelled: CancelOnDrop,
     replay_threads: BoxFuture<'static, ()>,
     // Holds the task that opens blobs and keeps their child VMOs cached in `local_cache` during
     // replay. Aborting or dropping this `fasync::Task` cancels pending opens and drops
@@ -47,6 +59,7 @@ impl ReplayHandle {
             })?;
 
         let (sender, receiver) = async_channel::unbounded::<ReplayRequest>();
+        let cancelled = Arc::new(AtomicBool::new(false));
 
         // Create async_channel. An async task reads the profile, opens the blobs, and populates
         // the channel, then `REPLAY_THREADS` blocking threads consume it and prefetch pages.
@@ -54,15 +67,14 @@ impl ReplayHandle {
         let page_size = page_size().get();
         for _ in 0..REPLAY_THREADS {
             let receiver = receiver.clone();
+            let cancelled = cancelled.clone();
             replay_threads.push(fasync::unblock(move || {
-                while let Ok(request) = receiver.recv_blocking() {
-                    // `sender.close()` below closes the channel while keeping `sender` alive
-                    // (`sender_count() == 1`) so replay threads finish draining queued requests.
-                    // If `ReplayHandle` is stopped or dropped early, `cache_task` is aborted along
-                    // with `sender` (`sender_count() == 0`), causing replay threads to exit without
-                    // starting further prefetches.
-                    if receiver.sender_count() == 0 {
-                        return;
+                while !cancelled.load(Ordering::Acquire) {
+                    let Ok(request) = receiver.recv_blocking() else {
+                        break;
+                    };
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
                     }
                     if let Err(error) =
                         request.vmo.op_range(zx::VmoOp::PREFETCH, request.offset, page_size)
@@ -81,12 +93,17 @@ impl ReplayHandle {
         });
 
         let cache_clone = cache.clone();
+        let task_cancelled = CancelOnDrop(cancelled.clone());
         let cache_task = cache
             .scope
             .spawn(async move {
                 // Hold the blobs in cache until replay is stopped. Optional as None indicates
                 // that the blob could not be opened, and we want to cache that failure.
                 let mut local_cache: HashMap<Hash, Option<Arc<zx::Vmo>>> = HashMap::new();
+                // Bound after `local_cache` so a scope-driven abort sets `cancelled` before
+                // dropping `local_cache` and `sender`, while remaining alive at `pending().await`
+                // so normal replay finishes draining queued requests.
+                let _task_cancelled = task_cancelled;
                 let mut prefetch_requests: usize = 0;
                 for msg in messages {
                     if msg.is_open_marker() {
@@ -126,7 +143,7 @@ impl ReplayHandle {
                     prefetch_requests += 1;
                 }
                 drop(cache_clone);
-                sender.close();
+                drop(sender);
                 let opened_blobs = local_cache.values().filter(|entry| entry.is_some()).count();
                 log::info!(
                     opened_blobs,
@@ -139,15 +156,15 @@ impl ReplayHandle {
             })
             .into();
 
-        Ok(Self { replay_threads, cache_task })
+        Ok(Self { cancelled: CancelOnDrop(cancelled), replay_threads, cache_task })
     }
 
     /// Cancels any pending replay work, releases replay-pinned blobs, and waits for in-flight
     /// replay threads to exit cleanly.
     async fn stop(self) {
-        // Abort `cache_task` first so `sender` is dropped (`sender_count() == 0`), signaling
-        // replay threads to exit after their current prefetch instead of draining remaining queued
-        // requests, and unpinning `local_cache`.
+        // Signal cancellation before aborting `cache_task` so replay threads exit after their
+        // current prefetch instead of racing `cache_task` drop to dequeue more requests.
+        drop(self.cancelled);
         let _ = self.cache_task.abort().await;
         self.replay_threads.await;
     }
@@ -644,15 +661,19 @@ mod tests {
         (cache, pager, port_dup)
     }
 
-    #[fuchsia::test(threads = 4)]
-    async fn test_profile_stop_cancels_pending_replay() {
+    enum ReplayCancelMethod {
+        Stop,
+        Drop,
+    }
+
+    async fn assert_cancel_pending_replay(cancel_method: ReplayCancelMethod) {
         let (mapping_session, mut session_stream) =
             fidl::endpoints::create_proxy_and_stream::<fmapping::MappingSessionMarker>();
         let scope = fasync::Scope::new();
         let (cache, pager, port) = new_test_cache(mapping_session, &scope);
 
         // 5 readable blobs (2 fill the replay threads, 3 stay queued) plus 1 stalled blob so
-        // `cache_task` remains blocked mid-replay until `stop()` aborts it.
+        // `cache_task` remains blocked mid-replay until cancellation aborts it.
         let stalled_hash = [0xffu8; 32];
         let entries: Vec<BlobMessage> = (1u8..6)
             .map(|i| BlobMessage { id: Hash::from([i; 32]), offset: 0 })
@@ -706,10 +727,19 @@ mod tests {
         .await;
         let stalled_key = stalled_rx.await.unwrap();
 
-        // Start `stop()`, wait for `cache_task` to abort (rolling back `stalled_key` via `Close`),
+        // Cancel replay, wait for `cache_task` to abort (rolling back `stalled_key` via `Close`),
         // then unblock only the 2 in-flight prefetches.
-        let stop_task = fasync::Task::spawn(replay.stop());
-        while close_rx.next().await.unwrap() != stalled_key {}
+        let stop_task = match cancel_method {
+            ReplayCancelMethod::Stop => Some(fasync::Task::spawn(replay.stop())),
+            ReplayCancelMethod::Drop => {
+                drop(replay);
+                None
+            }
+        };
+        let mut closed_keys = HashSet::new();
+        while !closed_keys.contains(&stalled_key) {
+            closed_keys.insert(close_rx.next().await.unwrap());
+        }
 
         for key in in_flight_keys {
             let vmo = match cache.state.lock().blob_states_by_key.get(&key) {
@@ -721,7 +751,14 @@ mod tests {
             let aux = zx::Vmo::create(4096).unwrap();
             pager.supply_pages(&vmo, 0..4096, &aux, 0).unwrap();
         }
-        stop_task.await;
+        if let Some(stop_task) = stop_task {
+            stop_task.await;
+        }
+        // Wait for all replay-pinned blobs (in-flight and queued) to be evicted once the replay
+        // threads exit and drop their receiver clones and VMO handles.
+        while closed_keys.len() < entries.len() {
+            closed_keys.insert(close_rx.next().await.unwrap());
+        }
 
         // No additional page-read requests should have been issued for the 3 queued blobs (ignore
         // `ZX_PAGER_VMO_COMPLETE` packets emitted when cancelled blobs are evicted).
@@ -739,5 +776,15 @@ mod tests {
         drop(cache);
         scope.cancel().await;
         session_task.await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_profile_stop_cancels_pending_replay() {
+        assert_cancel_pending_replay(ReplayCancelMethod::Stop).await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_profile_drop_cancels_pending_replay() {
+        assert_cancel_pending_replay(ReplayCancelMethod::Drop).await;
     }
 }
