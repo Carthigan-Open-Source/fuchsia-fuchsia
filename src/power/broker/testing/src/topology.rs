@@ -1241,10 +1241,6 @@ impl FakeTopology {
             None => ControlBacking::StaticDependencies(dependencies),
         };
 
-        if payload.lessor_channel.is_some() {
-            log::warn!("FakeTopology ignoring deprecated ElementSchema.lessor_channel");
-        }
-
         let satisfy_initial_lease_on_reach =
             match (auto_satisfy_leases, &initial_lease_token, has_runner) {
                 (true, Some(_), true) => true,
@@ -1871,13 +1867,12 @@ mod tests {
     }
 
     // Verify minimal ElementSchema omitting element_control, initial_current_level, and
-    // valid_levels preserves static dependencies and closes any deprecated lessor_channel.
+    // valid_levels preserves static dependencies.
     #[fuchsia::test]
-    async fn topology_minimal_schema_static_deps_and_drops_lessor_channel() {
+    async fn topology_minimal_schema_preserves_static_deps() {
         let (topology, proxy) = FakeTopology::spawn();
         let dep_token = fpb::DependencyToken::create();
         let dep_koid = dep_token.koid().unwrap();
-        let (lessor_client, lessor_server) = create_endpoints::<fpb::LessorMarker>();
 
         proxy
             .add_element(fpb::ElementSchema {
@@ -1888,7 +1883,6 @@ mod tests {
                     requires_level_by_preference: Some(vec![1]),
                     ..Default::default()
                 }]),
-                lessor_channel: Some(lessor_server),
                 ..Default::default()
             })
             .await
@@ -1909,7 +1903,6 @@ mod tests {
                 remove_with_required_element: None,
             }]
         );
-        assert!(lessor_client.into_proxy().lease(1).await.unwrap_err().is_closed());
     }
 
     // Verify FakeElement::dependencies reflects dynamic AddDependency and RemoveDependency calls.

@@ -99,12 +99,8 @@ type ElementSchema = resource table {
     /// List of dependencies for this element's power levels.
     /// Note: dependencies UPON this element's levels cannot be added here.
     4: dependencies vector<LevelDependency>:MAX_DEPENDENCIES_IN_ADD_ELEMENT;
-    /// REMOVED: 7: level_control_channels, use `element_runner` instead (see below).
-    ///
-    /// DEPRECATED. Use `Topology.Lease` instead.
-    /// Optional. If passed, Leases for this element can be requested via this
-    /// channel.
-    8: lessor_channel server_end:Lessor;
+    // REMOVED: 7: level_control_channels, use `element_runner` instead (see below).
+    // REMOVED: 8: lessor_channel, use `Topology.Lease` instead.
     /// Caller-provided ElementControl channel to be passed to Power Broker.
     /// When this channel is dropped, the element will be removed from the
     /// topology. All channels associated with this element will be
@@ -293,31 +289,6 @@ type Permissions = strict bits : uint32 {
     MODIFY_DEPENDENCY = 0b00000100;
 };
 
-/// DEPRECATED. Use `Topology.Lease` instead.
-/// Provides element-scoped access to request leases to raise the levels of an
-/// element previously added via Topology.AddElement.
-open protocol Lessor {
-    /// Request made to indicate the client wants the element raised to the given
-    /// level. When the call returns, this **does** **not** mean the
-    /// corresponding element is at the requested level, only that the requested
-    /// level is valid and request is being worked on.
-    ///
-    /// Fulfilling the request will raise the level of all the level's direct
-    /// and transitive power dependencies to their required levels. When
-    /// `LeaseControl.WatchStatus` reports `LeaseStatus::SATISFIED` this means
-    /// given element is at the level specified by the lease.
-    ///
-    /// Requesting an invalid level returns `LeaseError::INVALID_LEVEL`.
-    flexible Lease(resource struct {
-        /// Power level of this element to be raised to.
-        level PowerLevel;
-    }) -> (resource struct {
-        /// Channel for actions to be taken on the lease.
-        /// When this channel is closed, the lease will be dropped.
-        lease_control client_end:LeaseControl;
-    }) error LeaseError;
-};
-
 type LeaseError = flexible enum {
     INTERNAL = 1;
     NOT_AUTHORIZED = 2;
@@ -325,6 +296,7 @@ type LeaseError = flexible enum {
     INVALID_ARGUMENT = 4;
 };
 
+// TODO(https://fxbug.dev/333947976): Remove once `fuchsia.power.topology.test` stops using it.
 type LeaseStatus = flexible enum {
     UNKNOWN = 0;
     /// The lease has been received by Power Broker, and the upward power
@@ -343,24 +315,6 @@ type LeaseStatus = flexible enum {
     /// The lease has been removed, and all resulting power transitions have
     /// been completed.
     VACATED = 4;
-};
-
-/// Provides lease-scoped access to actions that can be taken on a lease
-/// previously acquired via Lessor.Lease. Closing this control channel drops
-/// the lease.
-/// TODO(https://fxbug.dev/339474151): Switch from a protocol to an eventpair.
-open protocol LeaseControl {
-    /// Get the current status of the lease.
-    /// If last_status is UNKNOWN, the call will return immediately
-    /// with the current status. Otherwise, the call will block
-    /// until the current status differs from last_status.
-    // TODO(b/333947976): Remove this method once unused.
-    @available(added=HEAD)
-    flexible WatchStatus(struct {
-        last_status LeaseStatus;
-    }) -> (struct {
-        status LeaseStatus;
-    });
 };
 
 /// Provides read-only access to the current PowerLevel of an element and the

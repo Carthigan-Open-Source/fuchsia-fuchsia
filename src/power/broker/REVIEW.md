@@ -179,18 +179,14 @@ dependent.assert_no_set_level(&mut executor);
 
 ---
 
-## Removed and Deprecated Mechanisms
-
-`Lessor` (`ElementSchema.lessor_channel`, `Lessor.Lease`) is deprecated
-([fxr/1603730](https://fuchsia-review.googlesource.com/c/fuchsia/+/1603730)) and
-`LeaseControl.WatchStatus` is slated for removal
-([fxr/1056073](https://fuchsia-review.googlesource.com/c/fuchsia/+/1056073)):
-Power Broker still serves them for existing callers, so do not flag maintenance
-of the server implementation, but require new client code to use
-`Topology.Lease` with `LeaseToken` (`zx::EventPair`).
+## Removed Mechanisms
 
 The following Power Broker mechanisms have been removed completely. Do **not**
 ask authors to handle them, and flag any change that reintroduces them:
+- **`Lessor` & `LeaseControl`** (`ElementSchema.lessor_channel`,
+  `Lessor.Lease`, `LeaseControl.WatchStatus`): Removed
+  ([fxbug.dev/491936570](https://fxbug.dev/491936570)). Clients use
+  `Topology.Lease` with `LeaseToken` (`zx::EventPair`).
 - **Opportunistic / passive dependencies & lease contingency**: Removed
   ([fxr/1425756](https://fuchsia-review.googlesource.com/c/fuchsia/+/1425756),
   [fxr/1469140](https://fuchsia-review.googlesource.com/c/fuchsia/+/1469140),
