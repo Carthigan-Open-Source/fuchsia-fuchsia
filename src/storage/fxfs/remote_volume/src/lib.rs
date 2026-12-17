@@ -1909,31 +1909,35 @@ mod tests {
         let query =
             fio::NodeAttributesQuery::ENCRYPTION_POLICY | fio::NodeAttributesQuery::CASEFOLD;
         let expected_encrypted = fio::FscryptPolicy {
-            key_identifier: WRAPPING_KEY_ID,
-            flags: fio::FscryptPolicyFlags::PAD_16,
+            key_identifier: Some(WRAPPING_KEY_ID),
+            flags: Some(fio::FscryptPolicyFlags::PAD_16),
+            ..Default::default()
         };
         let dir = root
             .open(ENCRYPTED_DIR_PATH, fio::PERM_READABLE, None, query, TestFactory)
             .expect("open encrypted dir failed")
             .expect_directory();
         assert_eq!(
-            dir.attributes().and_then(|a| a.mutable_attributes.encryption_policy),
-            Some(expected_encrypted)
+            dir.attributes().and_then(|a| a.mutable_attributes.encryption_policy.clone()),
+            Some(expected_encrypted.clone())
         );
         assert_eq!(dir.attributes().and_then(|a| a.mutable_attributes.casefold), Some(false));
         let (mutable, _) = dir.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
         assert_eq!(mutable.encryption_policy, Some(expected_encrypted));
         assert_eq!(mutable.casefold, Some(false));
 
-        let expected_casefold =
-            fio::FscryptPolicy { key_identifier: CASEFOLD_WRAPPING_KEY_ID, flags: CASEFOLD_FLAGS };
+        let expected_casefold = fio::FscryptPolicy {
+            key_identifier: Some(CASEFOLD_WRAPPING_KEY_ID),
+            flags: Some(CASEFOLD_FLAGS),
+            ..Default::default()
+        };
         let casefold_dir = root
             .open(ENCRYPTED_CASEFOLD_DIR_PATH, fio::PERM_READABLE, None, query, TestFactory)
             .expect("open encrypted casefold dir failed")
             .expect_directory();
         assert_eq!(
-            casefold_dir.attributes().and_then(|a| a.mutable_attributes.encryption_policy),
-            Some(expected_casefold)
+            casefold_dir.attributes().and_then(|a| a.mutable_attributes.encryption_policy.clone()),
+            Some(expected_casefold.clone())
         );
         assert_eq!(
             casefold_dir.attributes().and_then(|a| a.mutable_attributes.casefold),

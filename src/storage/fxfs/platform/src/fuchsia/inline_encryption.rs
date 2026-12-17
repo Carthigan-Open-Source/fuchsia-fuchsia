@@ -224,9 +224,11 @@ mod tests {
             transaction,
             Some(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier,
-                    flags: fio::FscryptPolicyFlags::PAD_16
-                        | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    key_identifier: Some(key_identifier),
+                    flags: Some(
+                        fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    ),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -328,9 +330,11 @@ mod tests {
             transaction,
             Some(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier,
-                    flags: fio::FscryptPolicyFlags::PAD_16
-                        | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    key_identifier: Some(key_identifier),
+                    flags: Some(
+                        fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    ),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -465,9 +469,12 @@ mod tests {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier,
-                        flags: fio::FscryptPolicyFlags::PAD_16
-                            | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                        key_identifier: Some(key_identifier),
+                        flags: Some(
+                            fio::FscryptPolicyFlags::PAD_16
+                                | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                        ),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -513,7 +520,7 @@ mod tests {
                 .await
                 .expect("get_attributes failed");
             assert_eq!(
-                attributes.mutable_attributes.encryption_policy.map(|p| p.key_identifier),
+                attributes.mutable_attributes.encryption_policy.and_then(|p| p.key_identifier),
                 Some(key_identifier)
             );
         }
@@ -566,9 +573,11 @@ mod tests {
             transaction,
             Some(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier,
-                    flags: fio::FscryptPolicyFlags::PAD_16
-                        | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    key_identifier: Some(key_identifier),
+                    flags: Some(
+                        fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    ),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),

@@ -485,8 +485,11 @@ async fn update_attributes_directory_with_sufficient_rights() {
         encryption_policy: supported_attrs
             .contains(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
             .then_some(fio::FscryptPolicy {
-                key_identifier: [0; 16],
-                flags: fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                key_identifier: Some([0; 16]),
+                flags: Some(
+                    fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                ),
+                ..Default::default()
             }),
         ..Default::default()
     };

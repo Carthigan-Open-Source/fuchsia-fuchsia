@@ -3129,8 +3129,9 @@ mod tests {
                         },
                         fio::MutableNodeAttributes {
                             encryption_policy: Some(fio::FscryptPolicy {
-                                key_identifier: [0u8; 16],
-                                flags: fio::FscryptPolicyFlags::empty(),
+                                key_identifier: Some([0u8; 16]),
+                                flags: Some(fio::FscryptPolicyFlags::empty()),
+                                ..Default::default()
                             }),
                             ..Default::default()
                         },

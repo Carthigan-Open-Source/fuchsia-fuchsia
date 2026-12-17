@@ -980,20 +980,22 @@ impl From<WrappingKeyId> for FscryptDirInfo {
     }
 }
 
-impl From<fidl_fuchsia_io::FscryptPolicy> for FscryptDirInfo {
-    fn from(policy: fidl_fuchsia_io::FscryptPolicy) -> Self {
-        Self {
-            wrapping_key_id: policy.key_identifier,
-            flags: FscryptPolicyFlags::from(policy.flags),
-        }
+impl TryFrom<&fidl_fuchsia_io::FscryptPolicy> for FscryptDirInfo {
+    type Error = FxfsError;
+
+    fn try_from(policy: &fidl_fuchsia_io::FscryptPolicy) -> Result<Self, Self::Error> {
+        let wrapping_key_id = policy.key_identifier.ok_or(FxfsError::InvalidArgs)?;
+        let flags = policy.flags.map(FscryptPolicyFlags::from).unwrap_or_default();
+        Ok(Self { wrapping_key_id, flags })
     }
 }
 
 impl From<FscryptDirInfo> for fidl_fuchsia_io::FscryptPolicy {
     fn from(info: FscryptDirInfo) -> Self {
         fidl_fuchsia_io::FscryptPolicy {
-            key_identifier: info.wrapping_key_id,
-            flags: info.flags.into(),
+            key_identifier: Some(info.wrapping_key_id),
+            flags: Some(info.flags.into()),
+            ..Default::default()
         }
     }
 }
@@ -1583,8 +1585,8 @@ impl std::fmt::Display for AttributeId {
 #[cfg(test)]
 mod tests {
     use super::{
-        AttributeId, AttributeKey, DirType, EncryptionKey, EncryptionKeyV56, ObjectKey,
-        ObjectValue, PosixOwner, TimestampV49,
+        AttributeId, AttributeKey, DirType, EncryptionKey, EncryptionKeyV56, FscryptDirInfo,
+        FscryptPolicyFlags, ObjectKey, ObjectValue, PosixOwner, TimestampV49,
     };
     use crate::errors::FxfsError;
     use crate::lsm_tree::types::{
@@ -1999,5 +2001,22 @@ mod tests {
         let a = BytesAndNodes { bytes: 100, nodes: -5 };
         let b = BytesAndNodes { bytes: -40, nodes: 12 };
         assert_eq!(a + b, BytesAndNodes { bytes: 60, nodes: 7 });
+    }
+
+    #[test]
+    fn test_fscrypt_dir_info_try_from_policy() {
+        let key_id = [0x42; 16];
+        let minimal =
+            fidl_fuchsia_io::FscryptPolicy { key_identifier: Some(key_id), ..Default::default() };
+        assert_eq!(
+            FscryptDirInfo::try_from(&minimal).expect("minimal policy should succeed"),
+            FscryptDirInfo { wrapping_key_id: key_id, flags: FscryptPolicyFlags::empty() }
+        );
+
+        let missing_key = fidl_fuchsia_io::FscryptPolicy {
+            flags: Some(fidl_fuchsia_io::FscryptPolicyFlags::PAD_16),
+            ..Default::default()
+        };
+        assert!(matches!(FscryptDirInfo::try_from(&missing_key), Err(FxfsError::InvalidArgs)));
     }
 }

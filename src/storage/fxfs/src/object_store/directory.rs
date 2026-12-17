@@ -1437,7 +1437,7 @@ impl<S: LocalHandleOwner> Directory<S> {
             if let Some(fio::MutableNodeAttributes { encryption_policy: Some(policy), .. }) =
                 node_attributes
             {
-                let info = FscryptDirInfo::from(*policy);
+                let info = FscryptDirInfo::try_from(policy)?;
                 Some((info, self.set_wrapping_key(&mut transaction, info).await?))
             } else {
                 None
@@ -2545,8 +2545,9 @@ mod tests {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -2633,8 +2634,9 @@ mod tests {
                     transaction,
                     Some(&fio::MutableNodeAttributes {
                         encryption_policy: Some(fio::FscryptPolicy {
-                            key_identifier: WRAPPING_KEY_ID,
-                            flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                            key_identifier: Some(WRAPPING_KEY_ID),
+                            flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     }),
@@ -2778,8 +2780,9 @@ mod tests {
                 &mut transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -4052,8 +4055,9 @@ mod tests {
                     transaction,
                     Some(&fio::MutableNodeAttributes {
                         encryption_policy: Some(fio::FscryptPolicy {
-                            key_identifier: WRAPPING_KEY_ID,
-                            flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                            key_identifier: Some(WRAPPING_KEY_ID),
+                            flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     }),

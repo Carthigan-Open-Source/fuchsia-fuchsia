@@ -907,8 +907,9 @@ impl<I: SyncIo> BaseNode<I> {
             casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
             encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
                 info.encryption_policy.map(|p| fio::FscryptPolicy {
-                    key_identifier: p.key_identifier,
-                    flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
+                    key_identifier: Some(p.key_identifier),
+                    flags: Some(fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits())),
+                    ..Default::default()
                 })
             } else {
                 None
@@ -1538,10 +1539,14 @@ fn update_info_from_fidl(
     if let Some(casefold) = mutable.casefold {
         info.casefold = casefold;
     }
-    if let Some(policy) = mutable.encryption_policy {
+    if let Some(policy) = &mutable.encryption_policy
+        && let Some(key_identifier) = policy.key_identifier
+    {
         info.encryption_policy = Some(crate::vfs::FscryptNodePolicy {
-            key_identifier: policy.key_identifier,
-            flags: crate::vfs::FscryptPolicyFlags::from_bits_retain(policy.flags.bits()),
+            key_identifier,
+            flags: crate::vfs::FscryptPolicyFlags::from_bits_retain(
+                policy.flags.unwrap_or_default().bits(),
+            ),
         });
     }
 }
