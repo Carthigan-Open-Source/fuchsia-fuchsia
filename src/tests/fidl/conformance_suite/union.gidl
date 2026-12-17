@@ -120,7 +120,7 @@ success("FlexibleUnionUnknownValueStored") {
 
 decode_success("FlexibleUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -176,7 +176,7 @@ success("FlexibleResourceUnionUnknownValueStored") {
 
 decode_success("FlexibleResourceUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     value = TestFlexibleResourceUnionInStruct{
         xu: SampleResourceUnion{
             1234: null,
@@ -245,7 +245,7 @@ success("FlexibleResourceUnionUnknownValueWithHandlesStored") {
 
 decode_success("FlexibleResourceUnionUnknownValueWithHandles") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -363,7 +363,7 @@ decode_failure("FlexibleUnionUnknownValueWithHandles") {
 
 decode_success("FlexibleUnionUnknownValueWithHandlesCloseHandles") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -524,7 +524,7 @@ success("UnionEnvelopeInlining_HandleValue_Inlined") {
 
 decode_success("UnionEnvelopeInlining_UnknownSmallValue_Inlined") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     value = EnvelopeInliningTestUnionStruct{
         u: EnvelopeInliningTestUnion{
             10: null,
@@ -541,7 +541,7 @@ decode_success("UnionEnvelopeInlining_UnknownSmallValue_Inlined") {
 
 decode_success("UnionEnvelopeInlining_UnknownLargeValue_Outlined") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     value = EnvelopeInliningTestUnionStruct{
         u: EnvelopeInliningTestUnion{
             10: null,
@@ -561,7 +561,7 @@ decode_success("UnionEnvelopeInlining_UnknownLargeValue_Outlined") {
 
 decode_success("UnionEnvelopeInlining_UnknownHandleValue_Inlined") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = event(),
     },
@@ -1049,7 +1049,7 @@ decode_success("EmptyFlexibleUnionDecodesUnknownSmallValueStored") {
 
 decode_success("EmptyFlexibleUnionDecodesUnknownSmallValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     value = StructOfEmptyFlexibleUnion{
         empty: EmptyFlexibleUnion{
             1: null,
@@ -1090,7 +1090,7 @@ decode_success("EmptyFlexibleUnionDecodesUnknownLargeValueStored") {
 
 decode_success("EmptyFlexibleUnionDecodesUnknownLargeValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
     value = StructOfEmptyFlexibleUnion{
         empty: EmptyFlexibleUnion{
             1: null,
