@@ -16,16 +16,30 @@
 
 namespace block_client {
 
+namespace {
+
+zx::vmo CreateDeviceVmo(uint64_t size) {
+  zx::vmo vmo;
+  ZX_ASSERT(zx::vmo::create(size, ZX_VMO_RESIZABLE, &vmo) == ZX_OK);
+  return vmo;
+}
+
+}  // namespace
+
 FakeBlockDevice::FakeBlockDevice(const FakeBlockDevice::Config& config)
+    : FakeBlockDevice(config, CreateDeviceVmo(config.block_count * config.block_size),
+                      config.supports_trim ? fuchsia_storage_block::wire::DeviceFlag::kTrimSupport
+                                           : fuchsia_storage_block::wire::DeviceFlag{}) {}
+
+FakeBlockDevice::FakeBlockDevice(const FakeBlockDevice::Config& config, zx::vmo vmo,
+                                 fuchsia_storage_block::wire::DeviceFlag block_info_flags)
     : block_count_(config.block_count),
       block_size_(config.block_size),
-      max_transfer_size_(config.max_transfer_size) {
-  ZX_ASSERT(zx::vmo::create(block_count_ * block_size_, ZX_VMO_RESIZABLE, &block_device_) == ZX_OK);
+      block_info_flags_(block_info_flags),
+      max_transfer_size_(config.max_transfer_size),
+      block_device_(std::move(vmo)) {
   ZX_ASSERT(max_transfer_size_ == fuchsia_storage_block::wire::kMaxTransferUnbounded ||
             max_transfer_size_ % block_size_ == 0);
-  if (config.supports_trim) {
-    block_info_flags_ |= fuchsia_storage_block::wire::DeviceFlag::kTrimSupport;
-  }
 }
 
 zx::result<zx::vmo> FakeBlockDevice::VmoChildReference() const {
@@ -36,6 +50,24 @@ zx::result<zx::vmo> FakeBlockDevice::VmoChildReference() const {
     return zx::error(status);
   }
   return zx::ok(std::move(vmo));
+}
+
+zx::result<std::unique_ptr<FakeBlockDevice>> FakeBlockDevice::Snapshot() const {
+  std::lock_guard lock(lock_);
+  zx::vmo vmo;
+  const uint64_t size = block_count_ * block_size_;
+  if (zx_status_t status =
+          block_device_.create_child(ZX_VMO_CHILD_SNAPSHOT | ZX_VMO_CHILD_RESIZABLE, 0, size, &vmo);
+      status != ZX_OK) {
+    return zx::error(status);
+  }
+  Config config{
+      .block_count = block_count_,
+      .block_size = block_size_,
+      .max_transfer_size = max_transfer_size_,
+  };
+  return zx::ok(std::unique_ptr<FakeBlockDevice>(
+      new FakeBlockDevice(config, std::move(vmo), block_info_flags_)));
 }
 
 void FakeBlockDevice::Pause() {

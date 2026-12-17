@@ -841,5 +841,56 @@ TEST(FakeFVMBlockDeviceTest, ExtendOutOfRange) {
   EXPECT_EQ(ZX_ERR_OUT_OF_RANGE, device->VolumeShrink(fvm::kMaxVSlices, 1));
 }
 
+TEST(FakeBlockDeviceTest, SnapshotIsolatesWrites) {
+  auto base = std::make_unique<FakeBlockDevice>(FakeBlockDevice::Config{
+      .block_count = kBlockCountDefault,
+      .block_size = kBlockSizeDefault,
+      .supports_trim = true,
+      .max_transfer_size = kBlockSizeDefault * 4,
+  });
+  const auto expected_flags = fuchsia_storage_block::wire::DeviceFlag::kTrimSupport |
+                              fuchsia_storage_block::wire::DeviceFlag::kReadonly |
+                              fuchsia_storage_block::wire::DeviceFlag::kFuaSupport;
+  base->SetInfoFlags(expected_flags);
+
+  zx::result base_vmo = base->VmoChildReference();
+  ASSERT_EQ(base_vmo.status_value(), ZX_OK);
+
+  const uint8_t kOriginal[4] = {1, 2, 3, 4};
+  ASSERT_EQ(base_vmo->write(kOriginal, 0, sizeof(kOriginal)), ZX_OK);
+
+  zx::result clone = base->Snapshot();
+  ASSERT_EQ(clone.status_value(), ZX_OK);
+
+  fuchsia_storage_block::wire::BlockInfo clone_info = {};
+  ASSERT_EQ((*clone)->BlockGetInfo(&clone_info), ZX_OK);
+  EXPECT_EQ(clone_info.block_count, kBlockCountDefault);
+  EXPECT_EQ(clone_info.block_size, kBlockSizeDefault);
+  EXPECT_EQ(clone_info.max_transfer_size, kBlockSizeDefault * 4);
+  EXPECT_EQ(clone_info.flags, expected_flags);
+
+  zx::result clone_vmo = (*clone)->VmoChildReference();
+  ASSERT_EQ(clone_vmo.status_value(), ZX_OK);
+
+  uint8_t buf[4] = {};
+  ASSERT_EQ(clone_vmo->read(buf, 0, sizeof(buf)), ZX_OK);
+  EXPECT_EQ(memcmp(buf, kOriginal, sizeof(kOriginal)), 0);
+
+  // Writes to the snapshot must not mutate the base device.
+  const uint8_t kMutated[4] = {9, 8, 7, 6};
+  ASSERT_EQ(clone_vmo->write(kMutated, 0, sizeof(kMutated)), ZX_OK);
+
+  ASSERT_EQ(base_vmo->read(buf, 0, sizeof(buf)), ZX_OK);
+  EXPECT_EQ(memcmp(buf, kOriginal, sizeof(kOriginal)), 0);
+
+  // Subsequent writes to the base device must not mutate untouched pages in the snapshot.
+  const uint8_t kBaseMutated[4] = {5, 4, 3, 2};
+  ASSERT_EQ(base_vmo->write(kBaseMutated, kBlockSizeDefault, sizeof(kBaseMutated)), ZX_OK);
+
+  const uint8_t kZeros[4] = {};
+  ASSERT_EQ(clone_vmo->read(buf, kBlockSizeDefault, sizeof(buf)), ZX_OK);
+  EXPECT_EQ(memcmp(buf, kZeros, sizeof(kZeros)), 0);
+}
+
 }  // namespace
 }  // namespace block_client
