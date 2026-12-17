@@ -62,7 +62,7 @@ fn checked_frames_from_duration(
     let seconds = nanos / 1_000_000_000;
     let subsec_nanos = nanos % 1_000_000_000;
     let frames = seconds.checked_mul(fps)?;
-    let frames_partial = ((subsec_nanos as f64 / 1e9) * frames_per_second as f64) as u128;
+    let frames_partial = subsec_nanos.checked_mul(fps)? / 1_000_000_000;
     usize::try_from(frames.checked_add(frames_partial)?).ok()
 }
 
@@ -641,6 +641,36 @@ pub(crate) mod tests {
         assert_eq!(72000, frames_from_duration(FPS, zx::MonotonicDuration::from_millis(1500)));
 
         assert_eq!(10660, frames_from_duration(FPS, zx::MonotonicDuration::from_nanos(222084000)));
+    }
+
+    #[fuchsia::test]
+    fn test_frames_from_duration_roundtrip() {
+        let duration_for_frames = |fps: usize, frames: usize| -> zx::MonotonicDuration {
+            let nanos = (frames as u128 * 1_000_000_000).div_ceil(fps as u128);
+            zx::MonotonicDuration::from_nanos(i64::try_from(nanos).unwrap())
+        };
+
+        for (fps, samples) in [
+            (8000usize, &[1usize, 3, 27, 60, 120, 8000, 12000][..]),
+            (16000, &[1, 3, 27, 120, 240, 16000, 24000]),
+            (44100, &[1, 3, 441, 4410, 15435, 30870, 44100, 88200]),
+            (48000, &[1, 3, 27, 54, 108, 480, 4800, 48000, 96000]),
+            (96000, &[1, 3, 27, 54, 108, 960, 96000, 144000]),
+        ] {
+            for &frames in samples {
+                let dur = duration_for_frames(fps, frames);
+                assert_eq!(
+                    frames,
+                    frames_from_duration(fps, dur),
+                    "fps={fps}, frames={frames}, dur={dur:?}"
+                );
+                assert_eq!(
+                    frames - 1,
+                    frames_from_duration(fps, dur - zx::MonotonicDuration::from_nanos(1)),
+                    "fps={fps}, frames={frames}, dur-1ns"
+                );
+            }
+        }
     }
 
     #[fuchsia::test]
