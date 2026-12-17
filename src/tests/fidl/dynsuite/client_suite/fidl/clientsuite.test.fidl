@@ -828,6 +828,7 @@ type Test = flexible enum : uint32 {
     RECEIVE_EPITAPH_V1 = 82;
     ONE_WAY_CALL_AFTER_EPITAPH = 83;
     EPITAPH_BROADCAST_TO_CONCURRENT_TWO_WAY_CALLS = 84;
+    RECEIVE_EPITAPH_HEADER_ONLY = 157;
 
     // ////////////////////////////////////////////////////////////////////////
     // handle_rights_tests.cc
@@ -879,5 +880,5 @@ type Test = flexible enum : uint32 {
     MULTIPLE_EVENTS_INTERLEAVED_DURING_TWO_WAY_CALL = 155;
     ASYNC_CLIENT_CLOSES_CHANNEL_ON_WRITE_FAILURE = 156;
 
-    // next available: 157
+    // next available: 158
 };
