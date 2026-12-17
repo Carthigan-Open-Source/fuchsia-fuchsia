@@ -12043,10 +12043,6 @@ mod tests {
         let server = net.with_context(REMOTE, |ctx| {
             let mut api = ctx.tcp_api::<I>();
             let server = api.create(Default::default());
-            api.with_socket_options_mut(&server, |so| {
-                so.send_drs_enabled = true;
-                so.receive_drs_enabled = true;
-            });
             if let Some(size) = listener_recv_buf {
                 api.set_receive_buffer_size(&server, size);
             }
@@ -12064,10 +12060,6 @@ mod tests {
         let client = net.with_context(LOCAL, |ctx| {
             let mut api = ctx.tcp_api::<I>();
             let socket = api.create(ProvidedBuffers::Buffers(client_ends.clone()));
-            api.with_socket_options_mut(&socket, |so| {
-                so.send_drs_enabled = true;
-                so.receive_drs_enabled = true;
-            });
             if let Some(size) = client_send_buf {
                 api.set_send_buffer_size(&socket, size);
             }
