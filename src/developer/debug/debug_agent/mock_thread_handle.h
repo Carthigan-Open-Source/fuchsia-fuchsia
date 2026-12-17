@@ -58,7 +58,7 @@ class MockThreadHandle final : public ThreadHandle {
   bool is_suspended() const { return suspend_count() > 0 || is_process_suspended(); }
 
   // Attaches a shared process-level suspend count from MockProcessHandle so process suspension
-  // is reflected live in GetState(), is_suspended(), and WaitForSuspensionSignal().
+  // is reflected live in GetState() and is_suspended().
   void set_process_suspend_count(std::shared_ptr<int> count) {
     process_suspend_count_ = std::move(count);
   }
@@ -87,7 +87,6 @@ class MockThreadHandle final : public ThreadHandle {
   debug_ipc::ThreadRecord GetThreadRecord(zx_koid_t process_koid) const override;
   std::unique_ptr<SuspendHandle> Suspend() override;
   bool WaitForSuspension(TickTimePoint deadline) const override;
-  bool WaitForSuspensionSignal(TickTimePoint deadline) const override;
   std::optional<GeneralRegisters> GetGeneralRegisters() const override;
   void SetGeneralRegisters(const GeneralRegisters& regs) override;
   std::optional<DebugRegisters> GetDebugRegisters() const override;

@@ -8,6 +8,7 @@
 #include <lib/fit/function.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/process.h>
+#include <lib/zx/time.h>
 #include <zircon/syscalls/exception.h>
 #include <zircon/syscalls/object.h>
 
@@ -187,9 +188,16 @@ TEST_F(ZirconProcessHandleTest, SuspendSuspendsAndResumesChildProcess) {
 
   std::vector<std::unique_ptr<ThreadHandle>> threads = child.handle->GetChildThreads();
   ASSERT_EQ(threads.size(), 1u);
-  EXPECT_TRUE(threads[0]->WaitForSuspensionSignal(std::chrono::steady_clock::now() +
-                                                  std::chrono::seconds(10)));
-  EXPECT_EQ(threads[0]->GetState().state, debug_ipc::ThreadRecord::State::kSuspended);
+  EXPECT_TRUE(
+      threads[0]->WaitForSuspension(std::chrono::steady_clock::now() + std::chrono::seconds(10)));
+  EXPECT_ZX_EQ(threads[0]->GetNativeHandle().wait_one(ZX_THREAD_SUSPENDED,
+                                                      zx::time::infinite_past(), nullptr),
+               ZX_OK);
+  // WaitForSuspension() returns as soon as ZX_THREAD_SUSPENDED asserts, even if an ancestor job
+  // debugger still briefly holds the thread in ZX_EXCP_PROCESS_STARTING.
+  const ThreadHandle::State state = threads[0]->GetState();
+  EXPECT_TRUE(state.state == debug_ipc::ThreadRecord::State::kSuspended ||
+              state.is_blocked_on_exception());
 
   suspend.reset();
   EXPECT_ZX_EQ(

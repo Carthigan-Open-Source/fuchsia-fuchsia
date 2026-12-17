@@ -215,9 +215,9 @@ Callers and implementations must preserve these invariants:
   When `suspend_new_threads_` is false, hold `ZX_EXCP_THREAD_STARTING` until
   `SendRunningThreadNotification` sends a `State::kRunning` record with
   `StackAmount::kNone`. When `suspend_new_threads_` is true, call
-  `ClientSuspend(false)` before `exception.reset()`, then call
-  `WaitForSuspensionSignal` to wait for the suspended signal without accepting a
-  blocked exception state.
+  `ClientSuspend(true)` before `exception.reset()` so `ZX_THREAD_SUSPENDED` is
+  asserted before closing the start exception synchronously transitions
+  `ZX_INFO_THREAD` to `ZX_THREAD_STATE_SUSPENDED`.
 - `DebuggedProcess::ClientSuspendAllThreads` discovers untracked threads during
   suspension only when `ProcessHandle::SupportsSuspendTimeThreadDiscovery` is
   true (true on Zircon; false on Linux, where `GetChildThreads` returns
