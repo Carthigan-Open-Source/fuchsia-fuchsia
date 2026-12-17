@@ -5,7 +5,13 @@
 #include "src/devices/bin/driver_runtime/arena.h"
 
 #include <lib/fdf/cpp/arena.h>
+#include <lib/fidl/cpp/wire/vector_view.h>
+#include <zircon/fidl.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
 #include <unordered_set>
 
 #include <zxtest/zxtest.h>
@@ -210,4 +216,121 @@ TEST(fdf_arena, FidlArenaAllocationsAreFreed) {
     auto ptr = arena.Allocate(kAllocSize, kAllocCount, nullptr);
     ASSERT_NOT_NULL(ptr);
   }
+}
+
+namespace {
+
+constexpr size_t kSizeMax = std::numeric_limits<size_t>::max();
+constexpr size_t kMaxAligned = kSizeMax & ~(FIDL_ALIGNMENT - 1);
+
+// Mirror fdf::Arena::FidlArena::{Destructor,Block::Header} layouts from
+// sdk/lib/driver/runtime/include/lib/fdf/cpp/arena.h without exposing private
+// members in the public SDK header.
+struct ExpectedFidlArenaDestructor {
+  ExpectedFidlArenaDestructor* next;
+  size_t count;
+  void (*destructor)(uint8_t*, size_t);
+};
+
+struct ExpectedFidlArenaBlockHeader {
+  void* next_block;
+  size_t size;
+};
+
+constexpr size_t kAlignedDestructorSize =
+    static_cast<size_t>(FIDL_ALIGN(sizeof(ExpectedFidlArenaDestructor)));
+constexpr size_t kAlignedBlockHeaderSize =
+    static_cast<size_t>(FIDL_ALIGN(sizeof(ExpectedFidlArenaBlockHeader)));
+
+void NoOpDestructor(uint8_t*, size_t) {}
+
+struct NonTrivialByte {
+  uint8_t value = 0;
+  ~NonTrivialByte() {}
+};
+static_assert(sizeof(NonTrivialByte) == 1);
+static_assert(!std::is_trivially_destructible_v<NonTrivialByte>);
+
+}  // namespace
+
+TEST(fdf_arena, FidlArenaZeroSizeOrCountDoesNotOverflow) {
+  fdf::Arena arena('TEST');
+  // FidlArena starts with no inline buffer, so zero-sized allocations without a
+  // destructor return nullptr until a block has been allocated.
+  EXPECT_NULL(arena.Allocate(0, kSizeMax, nullptr));
+  EXPECT_NULL(arena.Allocate(kSizeMax, 0, nullptr));
+  EXPECT_NOT_NULL(arena.Allocate(0, kSizeMax, &NoOpDestructor));
+  EXPECT_NOT_NULL(arena.Allocate(kSizeMax, 0, &NoOpDestructor));
+  EXPECT_NOT_NULL(arena.Allocate(0, kSizeMax, nullptr));
+  EXPECT_NOT_NULL(arena.Allocate(kSizeMax, 0, nullptr));
+}
+
+TEST(fdf_arena, FidlArenaMultiplicationOverflowWrapsToZero) {
+  fdf::Arena arena('TEST');
+  constexpr size_t kSize = 8;
+  constexpr size_t kCount = (kSizeMax / kSize) + 1;
+  static_assert(kSize * kCount == 0);
+  ASSERT_DEATH([&] { (void)arena.Allocate(kSize, kCount, nullptr); });
+}
+
+TEST(fdf_arena, FidlArenaMultiplicationOverflowWrapsToSmallNonZero) {
+  fdf::Arena arena('TEST');
+  // Wraps to a value >= kSize (which a naive `block_size >= size` check misses).
+  constexpr size_t kPow2Size = 4;
+  constexpr size_t kPow2Count = (kSizeMax / kPow2Size) + 2;
+  static_assert(kPow2Size * kPow2Count == kPow2Size);
+  ASSERT_DEATH([&] { (void)arena.Allocate(kPow2Size, kPow2Count, nullptr); });
+
+  constexpr size_t kOddSize = 3;
+  constexpr size_t kOddCount = (kSizeMax / kOddSize) + 2;
+  static_assert(kOddSize * kOddCount >= kOddSize);
+  static_assert(kOddSize * kOddCount < kOddSize * 2);
+  ASSERT_DEATH([&] { (void)arena.Allocate(kOddSize, kOddCount, nullptr); });
+}
+
+TEST(fdf_arena, FidlArenaAlignmentRoundingOverflow) {
+  fdf::Arena arena('TEST');
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kSizeMax, nullptr); });
+  // Smallest value whose alignment rounding (`+ (FIDL_ALIGNMENT - 1)`) wraps.
+  constexpr size_t kMinAlignOverflow = kSizeMax - (FIDL_ALIGNMENT - 2);
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMinAlignOverflow, nullptr); });
+  ASSERT_DEATH([&] { (void)arena.Allocate(3, kSizeMax / 3, nullptr); });
+}
+
+TEST(fdf_arena, FidlArenaDestructorHeaderAdditionOverflow) {
+  fdf::Arena arena('TEST');
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMaxAligned, &NoOpDestructor); });
+  // Smallest value that rounds up to a block_size which overflows when adding
+  // the aligned Destructor header.
+  constexpr size_t kMinDestructorOverflow = kMaxAligned - kAlignedDestructorSize + 1;
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMinDestructorOverflow, &NoOpDestructor); });
+}
+
+TEST(fdf_arena, FidlArenaBlockHeaderAdditionOverflow) {
+  fdf::Arena arena('TEST');
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMaxAligned, nullptr); });
+  constexpr size_t kMinBlockOverflow = kMaxAligned - kAlignedBlockHeaderSize + 1;
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMinBlockOverflow, nullptr); });
+
+  // Passes destructor addition, then overflows when adding the Block header.
+  constexpr size_t kMaxWithDestructor = kMaxAligned - kAlignedDestructorSize;
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMaxWithDestructor, &NoOpDestructor); });
+  constexpr size_t kMinBlockOverflowWithDestructor =
+      kMaxWithDestructor - kAlignedBlockHeaderSize + 1;
+  ASSERT_DEATH([&] { (void)arena.Allocate(1, kMinBlockOverflowWithDestructor, &NoOpDestructor); });
+
+  // Overflow paths must not have mutated arena state (e.g. available_size_).
+  EXPECT_NOT_NULL(arena.Allocate(16, 1, nullptr));
+}
+
+TEST(fdf_arena, FidlArenaAllocateVectorAndVectorViewOverflow) {
+  fdf::Arena arena('TEST');
+  constexpr size_t kMinAlignOverflow = kSizeMax - (FIDL_ALIGNMENT - 2);
+  ASSERT_DEATH([&] { (void)arena.AllocateVector<uint8_t>(kSizeMax); });
+  ASSERT_DEATH([&] { (void)arena.AllocateVector<uint8_t>(kMinAlignOverflow); });
+  ASSERT_DEATH([&] { (void)arena.AllocateVector<uint8_t>(kMaxAligned); });
+  ASSERT_DEATH([&] { (void)arena.AllocateVector<NonTrivialByte>(kMaxAligned); });
+
+  constexpr size_t kMulOverflowCount = (kSizeMax / sizeof(uint32_t)) + 2;
+  ASSERT_DEATH([&] { (void)fidl::VectorView<uint32_t>(arena, kMulOverflowCount); });
 }
