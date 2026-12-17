@@ -194,9 +194,11 @@ impl std::fmt::Display for Error {
             Self::FDomain(e) => write_fdomain_error(e, f),
             Self::Protocol(e) => write!(f, "Protocol error: {e}"),
             Self::Transport(Some(e)) => write!(f, "Transport error: {e}"),
+            // LINT.IfChange(fdomain_connection_lost_token)
             Self::Transport(None) => {
                 write!(f, "Transport error: Connection to the device has been lost")
             }
+            // LINT.ThenChange(//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_cable_breaker.py:fdomain_connection_lost_token)
             Self::ConnectionMismatch => {
                 write!(
                     f,

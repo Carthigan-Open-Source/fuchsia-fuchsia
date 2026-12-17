@@ -185,6 +185,7 @@ py_library(
         "honeydew/auxiliary_devices/power_switch/power_switch_using_synaccess.py",
         "honeydew/auxiliary_devices/usb_power_hub/__init__.py",
         "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub.py",
+        "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_cable_breaker.py",
         "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_dmc.py",
 
         # LINT.IfChange

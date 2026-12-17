@@ -351,6 +351,90 @@ class UsbTests(unittest.TestCase):
             self.usb_obj.set_role(usb_power_hub_interface.UsbRole.DEBUG)
         self.assertIs(ctx.exception.__cause__, cause)
 
+    def test_disconnect_connect_success(self) -> None:
+        """Verifies disconnect_connect() disconnects on entry and reconnects on exit."""
+        call_order: list[str] = []
+        with (
+            mock.patch.object(
+                self.usb_obj,
+                "disconnect",
+                side_effect=lambda timeout=None: call_order.append(
+                    f"disconnect:{timeout}"
+                ),
+            ),
+            mock.patch.object(
+                self.usb_obj,
+                "connect",
+                side_effect=lambda timeout=None: call_order.append(
+                    f"connect:{timeout}"
+                ),
+            ),
+        ):
+            with self.usb_obj.disconnect_connect(
+                disconnect_timeout=15.0,
+                connect_timeout=25.0,
+            ):
+                call_order.append("inside_context")
+
+        self.assertEqual(
+            call_order,
+            ["disconnect:15.0", "inside_context", "connect:25.0"],
+        )
+
+    def test_disconnect_connect_reconnects_on_body_exception(self) -> None:
+        """Verifies disconnect_connect() still calls connect() when body raises."""
+        with (
+            mock.patch.object(self.usb_obj, "disconnect") as mock_disconnect,
+            mock.patch.object(self.usb_obj, "connect") as mock_connect,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with self.usb_obj.disconnect_connect():
+                    raise RuntimeError("boom")
+
+        mock_disconnect.assert_called_once_with(
+            timeout=usb._DEFAULT_USB_DISCONNECT_TIMEOUT_SECS  # pylint: disable=protected-access
+        )
+        mock_connect.assert_called_once_with(
+            timeout=usb._DEFAULT_USB_CONNECT_TIMEOUT_SECS  # pylint: disable=protected-access
+        )
+
+    def test_disconnect_connect_reconnects_when_disconnect_fails(self) -> None:
+        """Verifies disconnect_connect() calls connect() even if disconnect() raises."""
+        with (
+            mock.patch.object(
+                self.usb_obj,
+                "disconnect",
+                side_effect=usb_errors.UsbError("wait_for_offline timed out"),
+            ),
+            mock.patch.object(self.usb_obj, "connect") as mock_connect,
+        ):
+            with self.assertRaises(usb_errors.UsbError):
+                with self.usb_obj.disconnect_connect():
+                    self.fail("body should not run if disconnect() raises")
+
+        mock_connect.assert_called_once_with(
+            timeout=usb._DEFAULT_USB_CONNECT_TIMEOUT_SECS  # pylint: disable=protected-access
+        )
+
+    def test_disconnect_connect_without_power_hub_raises_not_supported_error(
+        self,
+    ) -> None:
+        """Verifies disconnect_connect() raises NotSupportedError when power_hub is None."""
+        usb_without_hub = usb.USB(
+            device_name=_DEVICE_NAME,
+            ffx=self.mock_ffx,
+            fuchsia_controller=self.mock_fc,
+            reboot_affordance=self.mock_reboot_affordance,
+            device_address_change=self.mock_device_address_change,
+            health_check=self.mock_health_check,
+        )
+        with mock.patch.object(usb_without_hub, "connect") as mock_connect:
+            with self.assertRaises(errors.NotSupportedError):
+                with usb_without_hub.disconnect_connect():
+                    self.fail("body should not execute without power_hub")
+
+        mock_connect.assert_not_called()
+
     def test_register_and_call_before_disconnect(self) -> None:
         """Verifies before_disconnect() calls notify_intentional_disconnect() and all registered callbacks in order."""
         calls: list[str] = []

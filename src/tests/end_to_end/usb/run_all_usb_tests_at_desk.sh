@@ -116,7 +116,7 @@ REMOTE_USB_TESTS=(
   functional_tests/fastboot_test.sh
   functional_tests/fastboot_using_serial_test.sh
   functional_tests/usb_test.sh
-  functional_tests/test_usb_power_hub_using_dmc.sh
+  functional_tests/usb_power_hub_test.sh
 )
 
 REMOTE_ADB_TESTS=(
