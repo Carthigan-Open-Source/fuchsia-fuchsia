@@ -17,4 +17,4 @@ call 104
 mov %r0, 0
 exit
 -- error
-access to released resource
+at PC 9: access to released resource

@@ -13,4 +13,4 @@ call 111
 mov %r0, 0
 exit
 -- error
-reading unwritten value from the stack
+at PC 9: reading unwritten value from the stack

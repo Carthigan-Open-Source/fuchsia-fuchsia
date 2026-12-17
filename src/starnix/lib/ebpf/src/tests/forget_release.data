@@ -13,4 +13,4 @@ exit
 -- mem
 00
 -- error
-some resources have not been released at exit time at pc 10
+at PC 10: some resources have not been released at exit time

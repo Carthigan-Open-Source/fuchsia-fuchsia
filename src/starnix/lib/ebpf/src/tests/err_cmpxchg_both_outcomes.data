@@ -27,4 +27,4 @@ exit
 00000000000000000000000000000000
 00000000000000000000000000000000
 -- error
-out of bound access
+at PC 16: out of bounds memory access

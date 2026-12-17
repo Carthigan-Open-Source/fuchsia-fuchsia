@@ -16,4 +16,4 @@ mov %r0, %r6
 # Verification must fail at exit because %r0 contains an uninitialized value.
 exit
 -- error
-register 0 is incorrect at exit time at pc 6
+at PC 6: register 0 is incorrect at exit time

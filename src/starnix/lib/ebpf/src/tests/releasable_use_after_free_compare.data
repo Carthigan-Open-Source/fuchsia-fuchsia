@@ -17,4 +17,4 @@ jeq %r6, 0, +1
 mov %r0, 0
 exit
 -- error
-Access to released resource at pc 8
+at PC 8: access to released resource

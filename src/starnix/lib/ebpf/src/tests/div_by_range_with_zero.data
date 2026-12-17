@@ -37,4 +37,4 @@ call 104
 mov %r0, 0
 exit
 -- error
-memory access out of bounds
+at PC 16: out of bounds memory access

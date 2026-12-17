@@ -8,4 +8,4 @@ stb [%r10-8], 0
 ldxdw %r0, [%r10-8]
 exit
 -- error
-reading unwritten value from the stack
+at PC 4: reading unwritten value from the stack

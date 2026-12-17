@@ -790,15 +790,30 @@ mod test {
         arg1
     }
 
+    struct TestData {
+        content: &'static str,
+        check_error_message: bool,
+    }
+
     macro_rules! ubpf_test_data {
         ($file_name:tt) => {
-            include_str!(concat!("../../../../../third_party/ubpf/src/tests/", $file_name))
+            TestData {
+                content: include_str!(concat!(
+                    "../../../../../third_party/ubpf/src/tests/",
+                    $file_name
+                )),
+                // Upstream uBPF test files expect uBPF-specific error strings.
+                check_error_message: false,
+            }
         };
     }
 
     macro_rules! local_test_data {
         ($file_name:tt) => {
-            include_str!(concat!("tests/", $file_name))
+            TestData {
+                content: include_str!(concat!("tests/", $file_name)),
+                check_error_message: true,
+            }
         };
     }
 
@@ -1064,8 +1079,8 @@ mod test {
     #[test_case(local_test_data!("stack_oob_off_by_one.data"))]
     #[test_case(local_test_data!("subtract_distinct_pointers.data"))]
     #[test_case(local_test_data!("write_only_helper.data"))]
-    fn test_ebpf_conformance(content: &str) {
-        let mut test_case = TestCase::parse(content);
+    fn test_ebpf_conformance(test_data: TestData) {
+        let mut test_case = TestCase::parse(test_data.content);
         let Some(expected) = test_case.expected.take() else {
             // Special case that only tests the assembler.
             assert!(test_case.has_asm_and_raw, "missing `-- result` or `-- error` section");
@@ -1111,20 +1126,28 @@ mod test {
             &mut NullVerifierLogger,
         );
 
-        if let Expected::Result(value) = expected {
-            let verified_program = verified_program.expect("program must be loadable");
-            let make_maps = || {
-                verified_program
-                    .maps()
-                    .iter()
-                    .map(|schema| TestMap { schema: *schema })
-                    .collect::<Vec<_>>()
-            };
-            let run_program = |program: &crate::EbpfProgram<
-                TestEbpfProgramContext,
-                crate::DynamicTypeChecker,
-            >,
-                               buffer: TestBuffer| {
+        let value = match expected {
+            Expected::Result(value) => value,
+            Expected::Error(expected_error) => {
+                let err = verified_program.expect_err("program must be rejected by verifier");
+                if test_data.check_error_message {
+                    assert_eq!(err.to_string(), expected_error);
+                }
+                return;
+            }
+        };
+
+        let verified_program = verified_program.expect("program must be loadable");
+        let make_maps = || {
+            verified_program
+                .maps()
+                .iter()
+                .map(|schema| TestMap { schema: *schema })
+                .collect::<Vec<_>>()
+        };
+        let run_program =
+            |program: &crate::EbpfProgram<TestEbpfProgramContext, crate::DynamicTypeChecker>,
+             buffer: TestBuffer| {
                 let data = if buffer.ptr.is_null() {
                     std::ptr::NonNull::<u8>::dangling().as_ptr() as u64
                 } else {
@@ -1140,29 +1163,26 @@ mod test {
                 (result, context.map_value, context.test_struct.mutable_field)
             };
 
-            let program =
-                link_program_dynamic::<TestEbpfProgramContext>(&verified_program, make_maps())
-                    .expect("failed to link a test program");
-            let (result, map_value, mutable_field) = run_program(&program, test_memory);
-            assert_eq!(result, value);
+        let program =
+            link_program_dynamic::<TestEbpfProgramContext>(&verified_program, make_maps())
+                .expect("failed to link a test program");
+        let (result, map_value, mutable_field) = run_program(&program, test_memory);
+        assert_eq!(result, value);
 
-            if crate::jit::IS_SUPPORTED {
-                let jit_test_memory = TestBuffer::new(&mut jit_memory);
-                let jit_program = crate::program::test::link_program_jit_for_test::<
-                    TestEbpfProgramContext,
-                    crate::DynamicTypeChecker,
-                >(&verified_program, make_maps())
-                .expect("failed to JIT-link test program");
+        if crate::jit::IS_SUPPORTED {
+            let jit_test_memory = TestBuffer::new(&mut jit_memory);
+            let jit_program = crate::program::test::link_program_jit_for_test::<
+                TestEbpfProgramContext,
+                crate::DynamicTypeChecker,
+            >(&verified_program, make_maps())
+            .expect("failed to JIT-link test program");
 
-                let (jit_result, jit_map_value, jit_mutable_field) =
-                    run_program(&jit_program, jit_test_memory);
-                assert_eq!(jit_result, value);
-                assert_eq!(jit_map_value, map_value);
-                assert_eq!(jit_mutable_field, mutable_field);
-                assert_eq!(jit_memory, test_case.memory);
-            }
-        } else {
-            assert!(verified_program.is_err());
+            let (jit_result, jit_map_value, jit_mutable_field) =
+                run_program(&jit_program, jit_test_memory);
+            assert_eq!(jit_result, value);
+            assert_eq!(jit_map_value, map_value);
+            assert_eq!(jit_mutable_field, mutable_field);
+            assert_eq!(jit_memory, test_case.memory);
         }
     }
 }

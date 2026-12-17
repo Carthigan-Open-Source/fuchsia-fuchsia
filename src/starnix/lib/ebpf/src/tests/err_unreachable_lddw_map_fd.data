@@ -6,4 +6,4 @@
 0x0000000000001118
 0x0000000000000000
 -- error
-unsupported lddw source
+at PC 2: unsupported lddw source 1
