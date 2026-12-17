@@ -30,9 +30,8 @@ use sdmmc_spec::{
     CqhciCqCtlRegister, CqhciCqInterruptStatusRegister, CqhciCqTaskErrorRegister,
     EXT_CSD_BARRIER_SUPPORT, EXT_CSD_BARRIER_SUPPORT_MASK, EXT_CSD_CACHE_CTRL,
     EXT_CSD_CACHE_EN_MASK, EXT_CSD_CACHE_FLUSH_POLICY, EXT_CSD_CACHE_FLUSH_POLICY_FIFO,
-    EXT_CSD_PARTITION_ACCESS_MASK, EXT_CSD_PARTITION_CONFIG, EXT_CSD_SEC_FEATURE_SUPPORT,
-    EXT_CSD_SEC_FEATURE_SUPPORT_SEC_GB_CL_EN, MMC_BLOCK_SIZE, MmcCommand, SDHCI_IS_OFFSET,
-    SdhciInterruptStatusRegister, TransferAct, TransferBytes,
+    EXT_CSD_PARTITION_ACCESS_MASK, EXT_CSD_PARTITION_CONFIG, MMC_BLOCK_SIZE, MmcCommand,
+    SDHCI_IS_OFFSET, SdhciInterruptStatusRegister, TransferAct, TransferBytes,
 };
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -45,7 +44,6 @@ pub struct FakeCqhciOptions {
     pub parent_supports_inline_crypto: bool,
     pub max_crypto_slots: usize,
     pub evict_key_slot_supported: bool,
-    pub supports_trim: bool,
 }
 
 impl Default for FakeCqhciOptions {
@@ -55,7 +53,6 @@ impl Default for FakeCqhciOptions {
             parent_supports_inline_crypto: true,
             max_crypto_slots: 256,
             evict_key_slot_supported: false,
-            supports_trim: true,
         }
     }
 }
@@ -428,10 +425,8 @@ impl CommandQueueHost for TestCommandQueueHost {
         // Advertise all features, which make the driver take more interesting paths.
         ext_csd[EXT_CSD_CACHE_CTRL] = EXT_CSD_CACHE_EN_MASK;
         ext_csd[EXT_CSD_BARRIER_SUPPORT] = EXT_CSD_BARRIER_SUPPORT_MASK;
+        ext_csd[EXT_CSD_CACHE_CTRL] = EXT_CSD_CACHE_EN_MASK;
         ext_csd[EXT_CSD_CACHE_FLUSH_POLICY] = EXT_CSD_CACHE_FLUSH_POLICY_FIFO;
-        if self.0.task_handler.state.lock().supports_trim {
-            ext_csd[EXT_CSD_SEC_FEATURE_SUPPORT] = EXT_CSD_SEC_FEATURE_SUPPORT_SEC_GB_CL_EN;
-        }
         Ok(CqhciHostInfo {
             sdmmc_host_info: SdmmcHostInfo {
                 max_transfer_size: u32::MAX,
@@ -595,7 +590,6 @@ struct FakeHardwareState {
     parent_supports_inline_crypto: bool,
     max_crypto_slots: usize,
     evict_key_slot_supported: bool,
-    supports_trim: bool,
     evicted_crypto_slots: Vec<u8>,
     inline_crypto_connections: usize,
     closed_inline_crypto_connections: usize,
@@ -895,7 +889,6 @@ impl FakeTaskHandler {
                 parent_supports_inline_crypto: options.parent_supports_inline_crypto,
                 max_crypto_slots: options.max_crypto_slots,
                 evict_key_slot_supported: options.evict_key_slot_supported,
-                supports_trim: options.supports_trim,
                 evicted_crypto_slots: Vec::new(),
                 inline_crypto_connections: 0,
                 closed_inline_crypto_connections: 0,

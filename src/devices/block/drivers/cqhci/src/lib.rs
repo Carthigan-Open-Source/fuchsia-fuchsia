@@ -413,14 +413,14 @@ impl Driver for CqhciDriver {
             cqhci,
             rpmb,
             host_info,
-            move |weak_cq, host_info, ext_csd| {
+            move |weak_cq, host_info, device_flags| {
                 let mut partitions = BTreeMap::new();
                 for partition in &host_info.partitions {
                     let block_info = fblock::BlockInfo {
                         block_count: partition.block_count,
                         block_size: partition.block_size,
                         max_transfer_size: host_info.sdmmc_host_info.max_transfer_size,
-                        flags: ext_csd.device_flags(partition.id),
+                        flags: device_flags,
                     };
                     let partition_server =
                         Arc::new(PartitionServer::new(block_info, partition.id, weak_cq.clone()));
