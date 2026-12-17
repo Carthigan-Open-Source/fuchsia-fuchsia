@@ -807,7 +807,11 @@ impl Journal {
                 device_range,
                 owner_object_id,
             }) => {
+                // `ChecksumList::mark_deallocated` (via `update_checksum_list`) requires
+                // `device_range` to be aligned to `block_size` (otherwise its `debug_assert!`
+                // panics and per-block checksum indexing would truncate partial blocks).
                 return !device_range.is_empty()
+                    && block_size.is_aligned(&device_range.0)
                     && *owner_object_id != INVALID_OBJECT_ID
                     && device_range.end <= device_size;
             }
@@ -829,7 +833,13 @@ impl Journal {
         true
     }
 
-    // Assumes that `mutation` has been validated.
+    /// Updates `checksum_list` for a single validated journal mutation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mutation` has not passed `validate_mutation` (specifically, in debug builds if a
+    /// `Deallocate` range is not aligned to `block_size`, or if `MarkForDeletion` carries
+    /// `INVALID_OBJECT_ID`).
     fn update_checksum_list(
         &self,
         journal_offset: u64,
@@ -839,6 +849,7 @@ impl Journal {
         match mutation {
             Mutation::ObjectStore(_) => {}
             Mutation::Allocator(AllocatorMutation::Deallocate { device_range, .. }) => {
+                // Cannot panic on unaligned ranges: callers validate with `validate_mutation`.
                 checksum_list.mark_deallocated(journal_offset, device_range.clone().into());
             }
             Mutation::Allocator(AllocatorMutation::MarkForDeletion(owner_object_id)) => {
@@ -949,9 +960,9 @@ impl Journal {
             .context("Reading transactions for replay")?;
 
         // Validate all the mutations.
-        let mut checksum_list = ChecksumList::new(device_flushed_offset);
-        let mut valid_to = reader.journal_file_checkpoint().file_offset;
         let device_size = device.size();
+        let mut checksum_list = ChecksumList::new(device_flushed_offset, block_size, device_size);
+        let mut valid_to = reader.journal_file_checkpoint().file_offset;
         'bad_replay: for JournaledTransaction {
             checkpoint,
             root_parent_mutations,
@@ -984,12 +995,17 @@ impl Journal {
                     valid_to = checkpoint.file_offset;
                     break 'bad_replay;
                 }
+                // `validate_mutation` above guarantees `update_checksum_list`'s preconditions
+                // (including `block_size` alignment for `Deallocate`).
                 self.update_checksum_list(checkpoint.file_offset, &mutation, &mut checksum_list)?;
             }
         }
 
         // Validate the checksums. Note if barriers are enabled, there will be no checksums in
         // practice to verify.
+        // This won't panic: `checksum_list` was created above with `filesystem.block_size()`
+        // (which is a multiple of `device.block_size()` and fits in `device`'s transfer buffer
+        // allocator) and `device.size()`.
         let valid_to = checksum_list
             .verify(device.as_ref(), valid_to)
             .await
@@ -3600,6 +3616,7 @@ mod tests {
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
+            let bs = fs.block_size().get();
             {
                 let mut inner = fs.journal().inner.lock();
                 assert!(std::mem::take(&mut inner.output_reset_version));
@@ -3607,7 +3624,7 @@ mod tests {
                 inner
                     .writer
                     .write_record(&JournalRecordV59::DataChecksums(
-                        512..1024,
+                        bs..bs * 2,
                         Checksums::fletcher(vec![0]),
                         false,
                     ))
@@ -3626,13 +3643,14 @@ mod tests {
         {
             let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
             let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+            let bs = fs.block_size().get();
             {
                 let mut inner = fs.journal().inner.lock();
                 inner
                     .writer
                     .write_record(&JournalRecord::DataChecksums(
                         INVALID_OBJECT_ID,
-                        512..1024,
+                        bs..bs * 2,
                         Checksums::fletcher(vec![0]),
                         false,
                     ))
@@ -3654,6 +3672,7 @@ mod tests {
         {
             let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
             let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+            let bs = fs.block_size().get();
             {
                 let mut inner = fs.journal().inner.lock();
                 inner
@@ -3668,7 +3687,7 @@ mod tests {
                     .writer
                     .write_record(&JournalRecord::DataChecksums(
                         99,
-                        512..1024,
+                        bs..bs * 2,
                         Checksums::fletcher(vec![0]),
                         false,
                     ))
@@ -3683,6 +3702,39 @@ mod tests {
                 .await
                 .err()
                 .expect("expected DataChecksums for deleted store to fail");
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+        }
+
+        // 4. DataChecksums records with invalid ranges or wrong checksum counts are rejected.
+        for (range, checksums) in [
+            (u64::MAX..u64::MAX, vec![0]),
+            (0..0x1000_0000_0000, vec![0]),
+            (512..1024, vec![0]),
+            (4096..12288, vec![0]),
+        ] {
+            let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+            let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+            {
+                let mut inner = fs.journal().inner.lock();
+                inner
+                    .writer
+                    .write_record(&JournalRecord::DataChecksums(
+                        fs.root_store().store_object_id(),
+                        range.clone(),
+                        Checksums::fletcher(checksums),
+                        true,
+                    ))
+                    .unwrap();
+                inner.writer.write_record(&JournalRecord::Commit).unwrap();
+            }
+            fs.close().await.expect("close failed");
+            let device = fs.take_device().await;
+            device.reopen(false);
+
+            let err = FxFilesystem::open(device)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected DataChecksums {range:?} to fail"));
             assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
         }
     }

@@ -56,18 +56,24 @@ impl JournalWriter {
         record: &T,
     ) -> Result<(), Error> {
         let buf_len = self.buf.len();
-        record.serialize_into(&mut *self).unwrap(); // Our write implementation cannot fail at the
-        // moment.
+        let last_checksum = self.last_checksum;
+        // Our `Write` impl cannot fail, but `serialize_into` enforces `Versioned`'s
+        // `max_serialized_size` limit; return the error instead of unwrapping and roll back any
+        // partial bytes and checksum updates.
+        if let Err(err) = record.serialize_into(&mut *self) {
+            self.buf.truncate(buf_len);
+            self.last_checksum = last_checksum;
+            return Err(err);
+        }
 
         // For now, our reader cannot handle records that are bigger than a block.
-        if self.buf.len() - buf_len <= self.block_size.get() as usize {
+        let record_len = self.buf.len() - buf_len;
+        if record_len <= self.block_size.get() as usize {
             Ok(())
         } else {
-            Err(anyhow!(
-                "Serialized record too big ({} bytes): {:?}",
-                self.buf.len() - buf_len,
-                record
-            ))
+            self.buf.truncate(buf_len);
+            self.last_checksum = last_checksum;
+            Err(anyhow!("Serialized record too big ({record_len} bytes): {record:?}"))
         }
     }
 
@@ -363,5 +369,38 @@ mod tests {
                 prev_checksum ^ RESET_XOR
             )
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_write_record_error_rolls_back_state() {
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        struct BigRecord(Vec<u32>);
+        impl Versioned for BigRecord {}
+
+        let mut writer = JournalWriter::new(TEST_BLOCK_SIZE, 0x1234);
+        writer.write_record(&42u32).unwrap();
+        let checkpoint_before = writer.journal_file_checkpoint();
+
+        // Exceeds DEFAULT_MAX_SERIALIZED_RECORD_SIZE (and spans multiple 512B blocks).
+        let over_limit = BigRecord(vec![0xdead_beef; DEFAULT_MAX_SERIALIZED_RECORD_SIZE as usize]);
+        writer.write_record(&over_limit).expect_err("expected size limit error");
+        assert_eq!(writer.journal_file_checkpoint(), checkpoint_before);
+
+        // Fits in DEFAULT_MAX_SERIALIZED_RECORD_SIZE, but exceeds TEST_BLOCK_SIZE (512B).
+        let over_block = BigRecord(vec![0xcafe_babe; 200]);
+        writer.write_record(&over_block).expect_err("expected record-too-big error");
+        assert_eq!(writer.journal_file_checkpoint(), checkpoint_before);
+
+        // Writer remains usable with an intact running checksum.
+        writer.write_record(&99u32).unwrap();
+        writer.pad_to_block().unwrap();
+        let object = Arc::new(FakeObject::new());
+        let handle = FakeObjectHandle::new(object);
+        let mut buf = handle.allocate_buffer(writer.flushable_bytes()).await;
+        writer.take_flushable(buf.as_mut());
+        let block = buf.to_vec();
+        let bs = TEST_BLOCK_SIZE.get() as usize;
+        let stored = LittleEndian::read_u64(&block[bs - std::mem::size_of::<Checksum>()..]);
+        assert_eq!(stored, fletcher64(&block[..bs - std::mem::size_of::<Checksum>()], 0x1234));
     }
 }
