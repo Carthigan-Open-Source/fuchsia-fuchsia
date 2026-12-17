@@ -15,6 +15,7 @@ static_library("zbitl") {
   # Includes //src/sys/early_boot_instrumentation.
   # Includes //src/graphics/display/drivers/intel-display.
   # Includes //src/firmware/lib/zbi/test.
+  # Includes //src/virtualization/bin/vmm.
   public_deps = [ ":headers" ]
   sources = [
     "checking.cc",

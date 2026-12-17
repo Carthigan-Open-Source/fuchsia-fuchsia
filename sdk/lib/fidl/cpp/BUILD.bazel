@@ -126,6 +126,7 @@ idk_cc_source_library(
         "//src/ui/testing/util:__pkg__",
         "//src/ui/tests/conformance_input_tests:__pkg__",
         "//src/ui/tests/integration_input_tests/touch/touch-flatland-client:__pkg__",
+        "//src/virtualization/bin/vmm:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
