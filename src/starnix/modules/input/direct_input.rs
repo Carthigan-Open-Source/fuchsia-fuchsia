@@ -4,6 +4,7 @@
 
 use crate::input_device::{DeviceInfo, InputDevice, InputDeviceInfo, InputDeviceInfoHandle};
 use crate::input_event_relay::{INPUT_RELAY_ROLE_NAME, OpenedFiles};
+use crate::lid_touch_gate::{LidTouchGate, LidTouchGateConfig, SharedLidState};
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_input_report as fir;
 use fidl_fuchsia_ui_input_internal as fuii;
@@ -495,6 +496,8 @@ pub(crate) struct DirectInputDevice {
     /// Whether the device reports switches (e.g. the lid). The reader of such a device keeps
     /// running while direct input is paused, to keep reporting the state of its switches.
     pub(crate) has_switches: bool,
+    /// Lid-based touch gating for this device.
+    pub(crate) lid_gate: LidTouchGate,
 }
 
 impl DirectInputDevice {
@@ -651,6 +654,10 @@ pub struct DirectInputManager {
     executor_thread: std::thread::ThreadId,
     _scope_guard: Option<fasync::Scope>,
     _shutdown_tx: Option<futures::channel::oneshot::Sender<()>>,
+    /// Shared lid switch state observed by switch-reporting devices, used by [`LidTouchGate`].
+    lid: SharedLidState,
+    /// Configuration specifying which touchscreens are gated in each lid state.
+    lid_gate_config: Arc<LidTouchGateConfig>,
 }
 
 impl std::fmt::Debug for DirectInputManager {
@@ -721,6 +728,7 @@ impl DirectInputManager {
         executor_thread: std::thread::ThreadId,
         scope_guard: Option<fasync::Scope>,
         shutdown_tx: Option<futures::channel::oneshot::Sender<()>>,
+        lid_gate_config: LidTouchGateConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             kernel,
@@ -743,6 +751,8 @@ impl DirectInputManager {
             executor_thread,
             _scope_guard: scope_guard,
             _shutdown_tx: shutdown_tx,
+            lid: SharedLidState::default(),
+            lid_gate_config: Arc::new(lid_gate_config),
         })
     }
 
@@ -787,6 +797,7 @@ impl DirectInputManager {
             std::thread::current().id(),
             Some(scope),
             None,
+            LidTouchGateConfig::default(),
         );
 
         if let Some(event) = ownership_event {
@@ -828,6 +839,7 @@ impl DirectInputManager {
             std::thread::current().id(),
             Some(scope),
             None,
+            LidTouchGateConfig::default(),
         );
 
         if let (Some(proxy), Some(view_ref)) = (ownership_proxy, view_ref) {
@@ -874,6 +886,7 @@ impl DirectInputManager {
         kernel: Weak<Kernel>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         view_ref: Option<fuiviews::ViewRef>,
+        lid_gate_config: LidTouchGateConfig,
         connect_ownership: F,
     ) -> Arc<Self>
     where
@@ -924,6 +937,7 @@ impl DirectInputManager {
             executor_thread,
             None,
             Some(shutdown_tx),
+            lid_gate_config,
         );
         if let Some(view_ref) = view_ref {
             let this = Arc::downgrade(&manager);
@@ -952,9 +966,25 @@ impl DirectInputManager {
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         view_ref: Option<fuiviews::ViewRef>,
     ) -> Arc<Self> {
-        let manager = Self::start_on_kthread(kernel, shortcut_handler, view_ref, || {
-            fuchsia_component::client::connect_to_protocol::<fuii::InputOwnershipMarker>().ok()
-        });
+        Self::connect_and_start_with_lid_gate(
+            kernel,
+            shortcut_handler,
+            view_ref,
+            LidTouchGateConfig::default(),
+        )
+    }
+
+    /// Like [`Self::connect_and_start`], configuring lid-switch-based touch gating.
+    pub fn connect_and_start_with_lid_gate(
+        kernel: Weak<Kernel>,
+        shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
+        view_ref: Option<fuiviews::ViewRef>,
+        lid_gate_config: LidTouchGateConfig,
+    ) -> Arc<Self> {
+        let manager =
+            Self::start_on_kthread(kernel, shortcut_handler, view_ref, lid_gate_config, || {
+                fuchsia_component::client::connect_to_protocol::<fuii::InputOwnershipMarker>().ok()
+            });
         manager.spawn_service_watcher();
         manager
     }
@@ -966,9 +996,13 @@ impl DirectInputManager {
         ownership_client_end: Option<ClientEnd<fuii::InputOwnershipMarker>>,
         view_ref: Option<fuiviews::ViewRef>,
     ) -> Arc<Self> {
-        Self::start_on_kthread(kernel, shortcut_handler, view_ref, move || {
-            ownership_client_end.map(ClientEnd::into_proxy)
-        })
+        Self::start_on_kthread(
+            kernel,
+            shortcut_handler,
+            view_ref,
+            LidTouchGateConfig::default(),
+            move || ownership_client_end.map(ClientEnd::into_proxy),
+        )
     }
 
     /// Spawns the driver service watcher on the manager's spawner.
@@ -1075,6 +1109,17 @@ impl DirectInputManager {
         !self.state.lock().devices.is_empty()
     }
 
+    /// Returns the shared lid switch state kept up to date by switch-reporting readers.
+    pub(crate) fn lid_state(&self) -> SharedLidState {
+        self.lid.clone()
+    }
+
+    /// Returns the lid touch gate configuration for touchscreens managed by this instance and any
+    /// attached input relay.
+    pub(crate) fn lid_gate_config(&self) -> Arc<LidTouchGateConfig> {
+        self.lid_gate_config.clone()
+    }
+
     /// Pauses all direct reader loops, flushes synthetic release events for any active
     /// touches/buttons, and then marks direct input ownership inactive.
     pub(crate) fn pause(&self) {
@@ -1135,6 +1180,7 @@ impl DirectInputManager {
             OpenedFiles,
             Option<InputDeviceInfoHandle>,
             Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+            LidTouchGate,
             Option<(Arc<SharedSourceDevices>, u64)>,
         )> = state
             .devices
@@ -1147,6 +1193,7 @@ impl DirectInputManager {
                     dev.open_files.clone(),
                     dev.device_info.clone(),
                     dev.converter.clone(),
+                    dev.lid_gate.clone(),
                     dev.source_device_id().map(|_| (self.shared_source_devices.clone(), 0)),
                 )
             })
@@ -1158,6 +1205,7 @@ impl DirectInputManager {
             open_files,
             device_info,
             converter,
+            lid_gate,
             correlated_display_sync,
         ) in to_spawn
         {
@@ -1167,6 +1215,7 @@ impl DirectInputManager {
                 open_files,
                 device_info,
                 converter,
+                lid_gate,
                 correlated_display_sync,
             );
             state.abort_handles.insert(device_id, handle);
@@ -1370,6 +1419,7 @@ impl DirectInputManager {
             .source_device_id
             .map(|_| (self.shared_source_devices.clone(), display_size_seq));
         let has_switches = descriptor_has_switches(&descriptor);
+        let lid_gate = LidTouchGate::new(&descriptor, self.lid.clone(), &self.lid_gate_config);
         {
             let mut state = self.state.lock();
             conv.paused = state.is_paused;
@@ -1384,6 +1434,7 @@ impl DirectInputManager {
                 device_proxy: device_proxy.clone(),
                 converter: converter.clone(),
                 has_switches,
+                lid_gate: lid_gate.clone(),
             };
 
             state.devices.insert(device_id, direct_device);
@@ -1397,6 +1448,7 @@ impl DirectInputManager {
                     open_files,
                     device_info,
                     converter,
+                    lid_gate,
                     correlated_display_sync,
                 );
                 state.abort_handles.insert(device_id, handle);
@@ -1493,6 +1545,7 @@ impl DirectInputManager {
         open_files: OpenedFiles,
         device_info: Option<InputDeviceInfoHandle>,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+        lid_gate: LidTouchGate,
         correlated_display_sync: Option<(Arc<SharedSourceDevices>, u64)>,
     ) -> AbortHandle {
         let this_weak = Arc::downgrade(self);
@@ -1518,6 +1571,7 @@ impl DirectInputManager {
                         open_files,
                         device_info,
                         converter,
+                        lid_gate,
                         ownership_active,
                         shortcut_handler,
                         spawner,
@@ -1554,6 +1608,7 @@ impl DirectInputManager {
         open_files: OpenedFiles,
         device_info: Option<InputDeviceInfoHandle>,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+        lid_gate: LidTouchGate,
         ownership_active: Arc<LockGuarded<AtomicBool, DirectInputState>>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         spawner: TaskSpawner,
@@ -1569,6 +1624,9 @@ impl DirectInputManager {
                     reports,
                     last_report_stamp,
                 }) => {
+                    for report in &reports {
+                        lid_gate.observe(report);
+                    }
                     if ownership_active.load(Ordering::SeqCst) {
                         fuchsia_trace::duration!("input", "input-device-process-reports");
                         if let Some((shared, last_seq)) = correlated_display_sync.as_mut() {
@@ -1586,8 +1644,9 @@ impl DirectInputManager {
                             if let Some(trace_id) = report.trace_id {
                                 fuchsia_trace::flow_end!("input", "input_report", trace_id.into());
                             }
+                            let gated = lid_gate.gate(report);
                             process_input_report(
-                                report,
+                                gated.as_ref().unwrap_or(report),
                                 &converter,
                                 &open_files,
                                 device_info.as_ref(),

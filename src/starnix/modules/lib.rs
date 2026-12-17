@@ -51,7 +51,8 @@ use starnix_modules_inotify::inotify::inotify_init;
 pub use starnix_modules_input::serve_input_device_registry;
 use starnix_modules_input::uinput::register_uinput_device;
 use starnix_modules_input::{
-    EventProxyMode, StartRelaysArgs, get_or_init_direct_input, new_input_relay,
+    EventProxyMode, StartRelaysArgs, get_or_init_direct_input_with_lid_gate, new_input_relay,
+    parse_lid_touch_gate_args,
 };
 use starnix_modules_kgsl::kgsl_device_init;
 pub use starnix_modules_layeredfs::{LayeredFsBuilder, LayeredFsMounts};
@@ -150,7 +151,7 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
         }))
         .register(FnModule::with_args(
             "framebuffer",
-            starnix_modules_framebuffer::validate_args,
+            validate_framebuffer_module_args,
             |kernel, args| {
                 init_framebuffer_module(
                     kernel,
@@ -293,15 +294,21 @@ pub fn default_registry() -> ModuleRegistry {
     registry
 }
 
+fn validate_framebuffer_module_args(args: &[&str]) -> Result<(), Error> {
+    let (_, framebuffer_args) = parse_lid_touch_gate_args(args)?;
+    starnix_modules_framebuffer::validate_args(&framebuffer_args)
+}
+
 fn init_framebuffer_module(
     kernel: &Kernel,
     args: &[&str],
     enable_visual_debugging: bool,
     initial_view_id_annotation: &str,
 ) -> Result<(), Error> {
+    let (lid_gate_config, framebuffer_args) = parse_lid_touch_gate_args(args)?;
     let framebuffer = Framebuffer::device_init(
         kernel,
-        args,
+        &framebuffer_args,
         enable_visual_debugging,
         initial_view_id_annotation.to_string(),
     )
@@ -343,7 +350,8 @@ fn init_framebuffer_module(
     };
 
     let (input_events_relay, input_events_relay_handle) = new_input_relay();
-    let direct_input_manager = get_or_init_direct_input(kernel, direct_input_view_ref);
+    let direct_input_manager =
+        get_or_init_direct_input_with_lid_gate(kernel, direct_input_view_ref, lid_gate_config);
     let input_events_relay = input_events_relay.with_direct_input_manager(direct_input_manager);
     input_events_relay.start_relays(
         kernel,
