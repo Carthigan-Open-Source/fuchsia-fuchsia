@@ -1,0 +1,7 @@
+# Verify a backward jump targeting before PC 0 (PC -1) is rejected as out of bounds.
+-- asm
+mov %r0, 0
+ja -3
+exit
+-- error
+at PC 1: jump outside of program

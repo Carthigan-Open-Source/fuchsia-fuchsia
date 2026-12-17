@@ -3959,10 +3959,10 @@ impl ComputationContext {
     /// program is reported by the main verification loop. Use `checked_jump_with_offset` for
     /// explicit jumps.
     fn jump_with_offset(&self, offset: i16) -> Result<Self, VerifierErrorKind> {
-        let Some(step1) = checked_add_signed_usize(self.pc, offset as isize) else {
+        let Some(next_pc) = self.pc.checked_add(1) else {
             return Err(VerifierErrorKind::JumpOutOfBounds);
         };
-        let Some(pc) = step1.checked_add(1) else {
+        let Some(pc) = checked_add_signed_usize(next_pc, offset as isize) else {
             return Err(VerifierErrorKind::JumpOutOfBounds);
         };
         Ok(Self {
