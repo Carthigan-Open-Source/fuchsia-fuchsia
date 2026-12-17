@@ -190,6 +190,7 @@ filegroup(
         "//build/bazel/rules/cc/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
+        "//build/bazel/rules/host_tests/tests/host_test_data:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist/disallowed:analysis_tests",
         "//build/bazel/rules/host_tests/tests/environments:analysis_tests",

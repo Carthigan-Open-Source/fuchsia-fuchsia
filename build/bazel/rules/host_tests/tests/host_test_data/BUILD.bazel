@@ -2,13 +2,47 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for verity that host_test_data() works as expected."""
+"""Tests to verify that host_test_data() rules work as expected."""
 
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
-load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files", "host_test_data_map")
+load(
+    "//build/bazel/rules/host_tests:host_test_data.bzl",
+    "host_test_data_files",
+    "host_test_data_map",
+)
+load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+load(":host_test_data_test.bzl", "host_test_data_info_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+# Built in the host configuration by //build/bazel/rules/tests:quick_tests.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":data_basename_only_info_test",
+        ":data_empty_dest_dir_info_test",
+        ":data_pkg_relative_empty_dest_dir_info_test",
+        ":data_pkg_relative_info_test",
+        ":data_repo_relative_info_test",
+        ":data_strip_prefix_info_test",
+        ":invalid_abs_dest_dir_failure_test",
+        ":invalid_collision_failure_test",
+        ":invalid_empty_srcs_failure_test",
+        ":invalid_external_pkg_rel_failure_test",
+        ":invalid_external_repo_rel_failure_test",
+        ":invalid_outside_package_failure_test",
+        ":invalid_parent_dest_dir_failure_test",
+        ":invalid_pkg_rel_and_repo_rel_failure_test",
+        ":invalid_pkg_rel_and_strip_prefix_failure_test",
+        ":invalid_repo_rel_and_strip_prefix_failure_test",
+        ":invalid_strip_prefix_mismatch_failure_test",
+        ":invalid_strip_prefix_partial_segment_failure_test",
+        ":invalid_subpackage_source_failure_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
 
 # A common C++ binary used to run all the tests. Its first argument determines which
 # set of runtime dep files to check. Used by multiple host_test() targets below that
@@ -60,11 +94,82 @@ host_test_data_map(
     },
 )
 
+# Preserves package-relative subdirectories under `dest_dir` (matching GN
+# `{{source_target_relative}}`).
+host_test_data_files(
+    name = "data.pkg_relative",
+    testonly = True,
+    srcs = [
+        "subdir/nested/test_data_3.txt",
+        "subdir/test_data_2.txt",
+        "test_data_1.txt",
+        ":test_artifact",
+    ],
+    dest_dir = "pkg_rel",
+    preserve_package_relative_paths = True,
+)
+
+# Strips a package-relative prefix while preserving remaining subdirectories.
+host_test_data_files(
+    name = "data.strip_prefix",
+    testonly = True,
+    srcs = [
+        "subdir/nested/test_data_3.txt",
+        "subdir/test_data_2.txt",
+    ],
+    dest_dir = "stripped",
+    strip_prefix = "subdir",
+)
+
+# Preserves repository-relative paths under `dest_dir` (matching GN
+# `{{source_root_relative_dir}}/{{source_file_part}}`), including cross-package sources.
+host_test_data_files(
+    name = "data.repo_relative",
+    testonly = True,
+    srcs = [
+        "subdir/nested/test_data_3.txt",
+        "test_data_1.txt",
+        "//build/bazel/scripts:runfiles_utils.py",
+    ],
+    dest_dir = "repo_rel",
+    preserve_repo_relative_paths = True,
+)
+
+# Default mode flattens all sources into `dest_dir` by basename (matching GN
+# `{{source_file_part}}`).
+host_test_data_files(
+    name = "data.basename_only",
+    testonly = True,
+    srcs = [
+        "subdir/nested/test_data_3.txt",
+        "subdir/test_data_2.txt",
+        "test_data_1.txt",
+        ":test_artifact",
+    ],
+    dest_dir = "flat",
+)
+
+# Transitive `deps` forwarding between `host_test_data_files()` targets.
+host_test_data_files(
+    name = "data.with_transitive_dep",
+    testonly = True,
+    srcs = ["test_data_1.txt"],
+    dest_dir = "top",
+    deps = [":data.strip_prefix"],
+)
+
 # This target generates an artifact that is used by some of the tests below.
 genrule(
     name = "test_artifact",
     outs = ["artifact.txt"],
     cmd = "echo 'artifact' > $@",
+)
+
+genrule(
+    name = "duplicate_basename_artifact",
+    testonly = True,
+    outs = ["subdir/test_data_1.txt"],
+    cmd = "echo 'dup' > $@",
 )
 
 # First test just checks that $runtime_dir/test_bin.txt has the right content.
@@ -84,7 +189,7 @@ host_test(
 
 # Third test is the same as the second one, but the runtime dependencies come
 # through filegroup() intermediate targets. This verifies that aspect collection
-# works correctly
+# works correctly.
 host_test(
     name = "test_data_filegroup_deps",
     binary = ":test_bin",
@@ -111,4 +216,316 @@ host_test(
     binary = ":test_bin",
     data = [":data.files_list_with_dest_dir"],
     test_args = ["dest_dir"],
+)
+
+host_test(
+    name = "test_pkg_relative",
+    binary = ":test_bin",
+    data = [":data.pkg_relative"],
+    test_args = ["pkg_relative"],
+)
+
+host_test(
+    name = "test_strip_prefix",
+    binary = ":test_bin",
+    data = [":data.strip_prefix"],
+    test_args = ["strip_prefix"],
+)
+
+host_test(
+    name = "test_repo_relative",
+    binary = ":test_bin",
+    data = [":data.repo_relative"],
+    test_args = ["repo_relative"],
+)
+
+host_test(
+    name = "test_basename_only",
+    binary = ":test_bin",
+    data = [":data.basename_only"],
+    test_args = ["basename_only"],
+)
+
+host_test(
+    name = "test_transitive_dep",
+    binary = ":test_bin",
+    data = [":data.with_transitive_dep"],
+    test_args = ["transitive_dep"],
+)
+
+# Analysis tests verifying exact FuchsiaHostTestDataInfo paths and error cases.
+
+host_test_data_info_test(
+    name = "data_pkg_relative_info_test",
+    expected_paths = [
+        "pkg_rel/artifact.txt",
+        "pkg_rel/subdir/nested/test_data_3.txt",
+        "pkg_rel/subdir/test_data_2.txt",
+        "pkg_rel/test_data_1.txt",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":data.pkg_relative",
+)
+
+host_test_data_info_test(
+    name = "data_strip_prefix_info_test",
+    expected_paths = [
+        "stripped/nested/test_data_3.txt",
+        "stripped/test_data_2.txt",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":data.strip_prefix",
+)
+
+host_test_data_info_test(
+    name = "data_repo_relative_info_test",
+    expected_paths = [
+        "repo_rel/build/bazel/rules/host_tests/tests/host_test_data/subdir/nested/test_data_3.txt",
+        "repo_rel/build/bazel/rules/host_tests/tests/host_test_data/test_data_1.txt",
+        "repo_rel/build/bazel/scripts/runfiles_utils.py",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":data.repo_relative",
+)
+
+host_test_data_info_test(
+    name = "data_basename_only_info_test",
+    expected_paths = [
+        "flat/artifact.txt",
+        "flat/test_data_1.txt",
+        "flat/test_data_2.txt",
+        "flat/test_data_3.txt",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":data.basename_only",
+)
+
+host_test_data_info_test(
+    name = "data_empty_dest_dir_info_test",
+    expected_paths = [
+        "artifact.txt",
+        "test_data_1.txt",
+        "test_data_2.txt",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":data.files_list",
+)
+
+host_test_data_files(
+    name = "data.pkg_relative_empty_dest_dir",
+    testonly = True,
+    srcs = [
+        "subdir/test_data_2.txt",
+        "test_data_1.txt",
+    ],
+    preserve_package_relative_paths = True,
+)
+
+host_test_data_info_test(
+    name = "data_pkg_relative_empty_dest_dir_info_test",
+    expected_paths = [
+        "subdir/test_data_2.txt",
+        "test_data_1.txt",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":data.pkg_relative_empty_dest_dir",
+)
+
+host_test_data_files(
+    name = "invalid_pkg_rel_and_strip_prefix",
+    testonly = True,
+    srcs = ["subdir/test_data_2.txt"],
+    preserve_package_relative_paths = True,
+    strip_prefix = "subdir",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_pkg_rel_and_strip_prefix_failure_test",
+    expected_message = "cannot set both `preserve_package_relative_paths = True` and `strip_prefix`",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_pkg_rel_and_strip_prefix",
+)
+
+host_test_data_files(
+    name = "invalid_pkg_rel_and_repo_rel",
+    testonly = True,
+    srcs = ["test_data_1.txt"],
+    preserve_package_relative_paths = True,
+    preserve_repo_relative_paths = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_pkg_rel_and_repo_rel_failure_test",
+    expected_message = "cannot set both `preserve_package_relative_paths = True` and `preserve_repo_relative_paths = True`",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_pkg_rel_and_repo_rel",
+)
+
+host_test_data_files(
+    name = "invalid_repo_rel_and_strip_prefix",
+    testonly = True,
+    srcs = ["subdir/test_data_2.txt"],
+    preserve_repo_relative_paths = True,
+    strip_prefix = "subdir",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_repo_rel_and_strip_prefix_failure_test",
+    expected_message = "cannot set both `preserve_repo_relative_paths = True` and `strip_prefix`",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_repo_rel_and_strip_prefix",
+)
+
+host_test_data_files(
+    name = "invalid_abs_dest_dir",
+    testonly = True,
+    srcs = ["test_data_1.txt"],
+    dest_dir = "/abs/path",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_abs_dest_dir_failure_test",
+    expected_message = "`dest_dir` must be a relative path",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_abs_dest_dir",
+)
+
+host_test_data_files(
+    name = "invalid_parent_dest_dir",
+    testonly = True,
+    srcs = ["test_data_1.txt"],
+    dest_dir = "foo/../bar",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_parent_dest_dir_failure_test",
+    expected_message = "`dest_dir` contains invalid path segment '..'",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_parent_dest_dir",
+)
+
+host_test_data_files(
+    name = "invalid_empty_srcs",
+    testonly = True,
+    srcs = [],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_empty_srcs_failure_test",
+    expected_message = "requires at least one file in `srcs`",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_empty_srcs",
+)
+
+host_test_data_files(
+    name = "invalid_strip_prefix_mismatch",
+    testonly = True,
+    srcs = ["test_data_1.txt"],
+    strip_prefix = "subdir",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_strip_prefix_mismatch_failure_test",
+    expected_message = "does not start with `strip_prefix` 'subdir'",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_strip_prefix_mismatch",
+)
+
+host_test_data_files(
+    name = "invalid_strip_prefix_partial_segment",
+    testonly = True,
+    srcs = ["subdir/test_data_2.txt"],
+    strip_prefix = "sub",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_strip_prefix_partial_segment_failure_test",
+    expected_message = "does not start with `strip_prefix` 'sub'",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_strip_prefix_partial_segment",
+)
+
+host_test_data_files(
+    name = "invalid_external_repo_rel",
+    testonly = True,
+    srcs = ["@bazel_skylib//:LICENSE"],
+    preserve_repo_relative_paths = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_external_repo_rel_failure_test",
+    expected_message = "does not support external repository source",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_external_repo_rel",
+)
+
+host_test_data_files(
+    name = "invalid_external_pkg_rel",
+    testonly = True,
+    srcs = ["@bazel_skylib//:LICENSE"],
+    preserve_package_relative_paths = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_external_pkg_rel_failure_test",
+    expected_message = "does not support external repository source",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_external_pkg_rel",
+)
+
+host_test_data_files(
+    name = "invalid_outside_package",
+    testonly = True,
+    srcs = ["//build/bazel/scripts:runfiles_utils.py"],
+    preserve_package_relative_paths = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_outside_package_failure_test",
+    expected_message = "is outside package",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_outside_package",
+)
+
+host_test_data_files(
+    name = "invalid_subpackage_source",
+    testonly = True,
+    srcs = ["//build/bazel/rules/host_tests/tests/host_test_data/subpkg:subpkg_data.txt"],
+    preserve_package_relative_paths = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_subpackage_source_failure_test",
+    expected_message = "is outside package",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_subpackage_source",
+)
+
+host_test_data_files(
+    name = "invalid_collision",
+    testonly = True,
+    srcs = [
+        "test_data_1.txt",
+        ":duplicate_basename_artifact",
+    ],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_collision_failure_test",
+    expected_message = "maps multiple sources to 'test_data_1.txt'",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":invalid_collision",
 )

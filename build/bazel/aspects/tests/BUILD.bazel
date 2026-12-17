@@ -126,6 +126,14 @@ host_test_data_files(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
+host_test_data_files(
+    name = "pyrefly_data_files_with_deps",
+    testonly = True,
+    srcs = [":pyrefly_non_python_bin"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":pyrefly_data_files"],
+)
+
 host_test_data_map(
     name = "pyrefly_data_map",
     testonly = True,
@@ -146,6 +154,14 @@ host_test(
     testonly = True,
     binary = ":pyrefly_non_python_bin",
     data = [":pyrefly_data_files"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test(
+    name = "pyrefly_host_test_data_files_with_deps",
+    testonly = True,
+    binary = ":pyrefly_non_python_bin",
+    data = [":pyrefly_data_files_with_deps"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 

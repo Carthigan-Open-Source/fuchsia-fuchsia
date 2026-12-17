@@ -161,10 +161,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/rules/host_tests/host_test_data.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/rules/idk/idk_atom.bzl",
             "bug": "https://fxbug.dev/570203009"
         },

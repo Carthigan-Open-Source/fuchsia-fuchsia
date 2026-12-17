@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
 
   static const char kDataText1[] = "data1\n";
   static const char kDataText2[] = "data2\n";
+  static const char kDataText3[] = "data3\n";
   static const char kDataArtifactText[] = "artifact\n";
 
   // Keep this in check with BUILD.bazel.
@@ -91,6 +92,45 @@ int main(int argc, char** argv) {
     ReadAndCompareFile("obj/artifact", kDataArtifactText);
   };
 
+  auto check_pkg_relative = [] {
+    ReadAndCompareFile("pkg_rel/test_data_1.txt", kDataText1);
+    ReadAndCompareFile("pkg_rel/subdir/test_data_2.txt", kDataText2);
+    ReadAndCompareFile("pkg_rel/subdir/nested/test_data_3.txt", kDataText3);
+    ReadAndCompareFile("pkg_rel/artifact.txt", kDataArtifactText);
+  };
+
+  auto check_strip_prefix = [] {
+    ReadAndCompareFile("stripped/test_data_2.txt", kDataText2);
+    ReadAndCompareFile("stripped/nested/test_data_3.txt", kDataText3);
+  };
+
+  auto check_repo_relative = [] {
+    ReadAndCompareFile("repo_rel/build/bazel/rules/host_tests/tests/host_test_data/test_data_1.txt",
+                       kDataText1);
+    ReadAndCompareFile(
+        "repo_rel/build/bazel/rules/host_tests/tests/host_test_data/subdir/nested/test_data_3.txt",
+        kDataText3);
+    // Verify the cross-package source file was staged at its repository-relative path.
+    std::string script = ReadFile("repo_rel/build/bazel/scripts/runfiles_utils.py");
+    if (script.empty()) {
+      fputs("ERROR: staged cross-package file is empty\n", stderr);
+      exit(1);
+    }
+  };
+
+  auto check_basename_only = [] {
+    ReadAndCompareFile("flat/test_data_1.txt", kDataText1);
+    ReadAndCompareFile("flat/test_data_2.txt", kDataText2);
+    ReadAndCompareFile("flat/test_data_3.txt", kDataText3);
+    ReadAndCompareFile("flat/artifact.txt", kDataArtifactText);
+  };
+
+  auto check_transitive_dep = [] {
+    ReadAndCompareFile("top/test_data_1.txt", kDataText1);
+    ReadAndCompareFile("stripped/test_data_2.txt", kDataText2);
+    ReadAndCompareFile("stripped/nested/test_data_3.txt", kDataText3);
+  };
+
   const TestMap test_map = {
       // First test only checks for test_bin.txt above.
       // clang-format off
@@ -99,6 +139,11 @@ int main(int argc, char** argv) {
       {"data_filegroup_deps", check_files_list},
       {"explicit_map", check_explicit_map},
       {"dest_dir", check_files_list_with_dest_dir},
+      {"pkg_relative", check_pkg_relative},
+      {"strip_prefix", check_strip_prefix},
+      {"repo_relative", check_repo_relative},
+      {"basename_only", check_basename_only},
+      {"transitive_dep", check_transitive_dep},
       // clang-format on
   };
 
