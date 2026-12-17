@@ -2590,6 +2590,71 @@ impl CurrentTask {
         Ok(target_mm.and_then(MemoryManager::into_live))
     }
 
+    /// Resolves `targetfd` from `target`'s file descriptor table while serializing against
+    /// concurrent `execve()` address-space and credential publication via
+    /// `ThreadGroup::exec_update_lock`, and enforces ptrace access checks against the same
+    /// snapshot.
+    ///
+    /// - The `self.pid == target.pid` (same thread group / TGID) fast path skips
+    ///   `exec_update_lock` and ptrace checks because `execve()` requires a single-threaded
+    ///   thread group (or terminates sibling threads before `finish_exec()` swaps `mm` and
+    ///   credentials).
+    /// - Samples `running_state.mm` before `running_state.files` (paired with
+    ///   `release_running_state()`, which clears `files` under `TaskFilesLock` before detaching
+    ///   `mm` with an `AcqRel` swap). Observing `target_mm == None` via the `Acquire` RCU load
+    ///   synchronizes with that detach, so a concurrent exit of a task sharing its `FdTable`
+    ///   cannot yield `Ok(files)` alongside `target_mm == None` and bypass the `dumpable` check.
+    /// - Looks up `targetfd` before running the ptrace access check so a concurrent
+    ///   `prctl(PR_SET_DUMPABLE, 0)` or `set_creds()` followed by opening a file cannot be paired
+    ///   with a stale dumpable or credential observation (release-acquire on `FdTable` entry
+    ///   publication orders the earlier `dumpable` and credential stores before the check).
+    /// - Returns the ptrace access error (`EPERM`/`EACCES`) before `EBADF`/`ESRCH` from the file
+    ///   lookup, matching Linux `pidfd_getfd(2)` error precedence without revealing whether a
+    ///   descriptor is open in an inaccessible task.
+    /// - Allows `O_PATH` descriptors (matching Linux `pidfd_getfd(2)`) and drops `Arc<FdTable>`,
+    ///   `FileHandle`, and (via [`register_delayed_call`]) `Arc<MemoryManager>` after releasing
+    ///   `exec_update_lock`, so no resource teardown runs while holding `TaskExecUpdateLock`.
+    pub fn file_access(
+        &self,
+        mode: PtraceAccessMode,
+        target: &Task,
+        targetfd: FdNumber,
+    ) -> Result<FileHandle, Errno> {
+        if self.pid == target.pid {
+            return target.files()?.get_allowing_opath(targetfd);
+        }
+        let (target_files, target_file, target_mm, access_result) = {
+            let _exec_update_guard = target.thread_group.exec_update_lock.read();
+            let (target_mm, target_files) = {
+                let _scope = RcuReadScope::new();
+                match target.running_state() {
+                    Ok(rs) => {
+                        // Load `mm` (`Acquire`) before reading `files` to pair with
+                        // `release_running_state()`, which clears `files` before swapping `mm` to
+                        // `None` (`AcqRel`).
+                        let target_mm = rs.mm.upgrade();
+                        let target_files = rs.files();
+                        (target_mm, target_files)
+                    }
+                    Err(err) => (None, Err(err)),
+                }
+            };
+            let target_file = match &target_files {
+                Ok(files) => files.get_allowing_opath(targetfd),
+                Err(err) => Err(err.clone()),
+            };
+            let access_result =
+                self.check_ptrace_access_mode_internal(mode, target, target_mm.as_deref());
+            (target_files, target_file, target_mm, access_result)
+        };
+        std::mem::drop(target_files);
+        if let Some(mm) = target_mm {
+            register_delayed_call(move |_| std::mem::drop(mm));
+        }
+        access_result?;
+        target_file
+    }
+
     fn check_ptrace_access_mode_internal(
         &self,
         mode: PtraceAccessMode,
@@ -2597,7 +2662,7 @@ impl CurrentTask {
         target_mm: Option<&MemoryManager>,
     ) -> Result<(), Errno> {
         // (1)  If the calling thread and the target thread are in the same
-        //      thread group, access is always allowed. Both callers short-circuit
+        //      thread group, access is always allowed. Callers short-circuit
         //      this case before invoking `check_ptrace_access_mode_internal`.
         debug_assert_ne!(self.pid, target.pid);
 
@@ -2835,7 +2900,7 @@ mod tests {
         DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
     };
     use starnix_uapi::CLONE_FS;
-    use starnix_uapi::auth::{Credentials, PTRACE_MODE_READ_FSCREDS};
+    use starnix_uapi::auth::{Credentials, PTRACE_MODE_ATTACH_REALCREDS, PTRACE_MODE_READ_FSCREDS};
     use starnix_uapi::seal_flags::SealFlags;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
@@ -3259,6 +3324,269 @@ mod tests {
                 .expect("target should have new mm");
             assert!(Arc::ptr_eq(&observed_mm, &new_mm));
             std::mem::drop(observed_mm);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_access_serializes_with_exec_update_lock() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_ATTACH_REALCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let unused_fd = FdNumber::from_raw(9999);
+
+            let mut target_task = create_task(&current_task.kernel(), "file_access_exec_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            target_task.mm().unwrap().dumpable.store(DumpPolicy::User);
+
+            // Pre-exec: unprivileged matching caller can access an open fd and receives `EBADF`
+            // for an unopened fd (including a reserved slot not yet installed).
+            let pre_exec_file =
+                new_memfd(&target_task, b"pre_exec".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd pre_exec");
+            let pre_exec_fd = target_task
+                .add_file(pre_exec_file.clone(), FdFlags::empty())
+                .expect("add pre_exec_fd");
+            let reserved_post_exec_fd =
+                target_task.files().reserve(&target_task).expect("reserve post_exec_fd");
+            let post_exec_fd = reserved_post_exec_fd.fd();
+
+            let pre_observed = current_task
+                .override_creds(unpriv_creds.clone(), || {
+                    current_task.file_access(mode, &target_task.task, pre_exec_fd)
+                })
+                .expect("pre-exec file_access should succeed");
+            assert!(Arc::ptr_eq(&pre_observed, &pre_exec_file));
+            std::mem::drop(pre_observed);
+
+            let pre_missing = current_task.override_creds(unpriv_creds.clone(), || {
+                current_task.file_access(mode, &target_task.task, post_exec_fd)
+            });
+            assert_eq!(pre_missing.err(), Some(errno!(EBADF)));
+
+            // Prepare simulated SUID `execve()` state: non-dumpable `new_mm`, elevated credentials
+            // (`euid = 0`, `saved_uid = 0`), and a post-exec file handle.
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                target_task.thread_group().root_vmar.unowned(),
+                target_task.mm().ok().cloned(),
+                target_task.fs().root(),
+                &mut old_mappings,
+            )
+            .expect("MemoryManager::exec");
+            new_mm.dumpable.store(DumpPolicy::Disable);
+            let post_exec_file =
+                new_memfd(&target_task, b"post_exec".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd post_exec");
+            let mut elevated_creds = Credentials::with_ids(1000, 1000);
+            elevated_creds.euid = 0;
+            elevated_creds.saved_uid = 0;
+
+            // Hold `exec_update_lock.write()` so the concurrent `file_access()` blocks until the
+            // new `mm`, credentials, and post-exec fd are published.
+            let serialized_target = Arc::clone(&target_task.task);
+            let caller_creds = unpriv_creds.clone();
+            let write_guard = target_task.task.thread_group.exec_update_lock.write();
+            let entered = Arc::new(Barrier::new(2));
+            let finished = Arc::new(AtomicBool::new(false));
+            let entered_clone = Arc::clone(&entered);
+            let finished_clone = Arc::clone(&finished);
+            let (thread, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |caller: &CurrentTask| {
+                    entered_clone.wait();
+                    let res = caller.override_creds(caller_creds, || {
+                        caller.file_access(mode, &serialized_target, post_exec_fd)
+                    });
+                    finished_clone.store(true, Ordering::Release);
+                    res.map(|file| Arc::as_ptr(&file) as usize)
+                })
+                .build_with_async_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req);
+
+            entered.wait();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(
+                !finished.load(Ordering::Acquire),
+                "file_access must block while exec_update_lock is held for write"
+            );
+
+            reserved_post_exec_fd.install(post_exec_file.clone(), FdFlags::empty());
+            target_task.running_state().mm.update(new_mm.clone());
+            target_task.publish_creds(Arc::new(elevated_creds));
+            std::mem::drop(write_guard);
+            target_task.mm = Some(new_mm);
+            std::mem::drop(old_mappings);
+
+            assert_eq!(thread.await.expect("join thread"), error!(EPERM));
+            assert!(finished.load(Ordering::Acquire));
+
+            // Access denial (`EPERM`) must take precedence over `EBADF` for unopened descriptors.
+            let denied_missing = current_task.override_creds(unpriv_creds, || {
+                current_task.file_access(mode, &target_task.task, unused_fd)
+            });
+            assert_eq!(denied_missing.err(), Some(errno!(EPERM)));
+
+            // A privileged caller (`CAP_SYS_PTRACE`) can still inspect the post-exec fd.
+            let root_observed = current_task
+                .file_access(mode, &target_task.task, post_exec_fd)
+                .expect("root file_access after swap");
+            assert!(Arc::ptr_eq(&root_observed, &post_exec_file));
+            std::mem::drop(root_observed);
+            current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_access_self_fast_path_opath_and_exited_precedence() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_ATTACH_REALCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let other_creds = Arc::new(Credentials::with_ids(2000, 2000));
+
+            let target_task = create_task(&current_task.kernel(), "file_access_self_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(target_task.mm().unwrap().dumpable.load(), DumpPolicy::Disable);
+
+            let regular_file =
+                new_memfd(&target_task, b"self".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            let regular_fd = target_task
+                .add_file(regular_file.clone(), FdFlags::empty())
+                .expect("add regular_fd");
+            let opath_file =
+                target_task.open_file("/".into(), OpenFlags::PATH).expect("open_file O_PATH");
+            let opath_fd = target_task.add_file(opath_file, FdFlags::empty()).expect("add opath");
+
+            // `self.pid == target.pid` fast path skips `exec_update_lock` and `creds_lock` and
+            // succeeds even when non-dumpable, including for `O_PATH` descriptors.
+            let self_creds_guard = target_task.write_creds().expect("write self creds");
+            let self_exec_guard = target_task.thread_group.exec_update_lock.write();
+            let self_file = target_task
+                .file_access(mode, &target_task.task, regular_fd)
+                .expect("self file_access should succeed");
+            assert!(Arc::ptr_eq(&self_file, &regular_file));
+            std::mem::drop(self_file);
+            let self_opath = target_task
+                .file_access(mode, &target_task.task, opath_fd)
+                .expect("self file_access O_PATH should succeed");
+            assert!(self_opath.flags().contains(OpenFlags::PATH));
+            std::mem::drop(self_opath);
+            std::mem::drop(self_exec_guard);
+            std::mem::drop(self_creds_guard);
+
+            // Non-dumpable target denies unprivileged callers with `EPERM` even for `O_PATH`.
+            let denied_opath = current_task.override_creds(unpriv_creds.clone(), || {
+                current_task.file_access(mode, &target_task.task, opath_fd)
+            });
+            assert_eq!(denied_opath.err(), Some(errno!(EPERM)));
+
+            // Once dumpable, `O_PATH` succeeds and preserves `OpenFlags::PATH`.
+            target_task.mm().unwrap().dumpable.store(DumpPolicy::User);
+            let allowed_opath = current_task
+                .override_creds(unpriv_creds.clone(), || {
+                    current_task.file_access(mode, &target_task.task, opath_fd)
+                })
+                .expect("dumpable file_access O_PATH should succeed");
+            assert!(allowed_opath.flags().contains(OpenFlags::PATH));
+            std::mem::drop(allowed_opath);
+
+            // Exited target: `EPERM` for mismatched callers takes precedence over `ESRCH`, while
+            // permitted callers receive `ESRCH`.
+            let exited_task_ref = Arc::clone(&target_task.task);
+            std::mem::drop(target_task);
+            let denied_exited = current_task.override_creds(other_creds, || {
+                current_task.file_access(mode, &exited_task_ref, regular_fd)
+            });
+            assert_eq!(denied_exited.err(), Some(errno!(EPERM)));
+            let allowed_exited = current_task.override_creds(unpriv_creds, || {
+                current_task.file_access(mode, &exited_task_ref, regular_fd)
+            });
+            assert_eq!(allowed_exited.err(), Some(errno!(ESRCH)));
+            current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_access_samples_mm_before_files_on_shared_fd_table_exit() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_ATTACH_REALCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+
+            let owner_task = create_task(&current_task.kernel(), "file_access_shared_owner");
+            owner_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(owner_task.mm().unwrap().dumpable.load(), DumpPolicy::Disable);
+            let secret_file =
+                new_memfd(&owner_task, b"secret".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            let secret_fd =
+                owner_task.add_file(secret_file.clone(), FdFlags::empty()).expect("add secret_fd");
+
+            let mut exiting_task = owner_task.clone_task_for_test(
+                (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND | CLONE_FILES) as u64,
+                None,
+            );
+            assert!(Arc::ptr_eq(&owner_task.files(), &exiting_task.files()));
+
+            // Hold `exiting_task.running_state().files` so a concurrent `file_access()` blocks on
+            // `rs.files()` after sampling `rs.mm.upgrade()`. Waiting for the shared
+            // `MemoryManager`'s strong count to rise proves deterministically (without timing
+            // assumptions) that `rs.mm.upgrade()` already ran while `files` was locked; clearing
+            // `mm` before releasing `files` (leaving `files` populated) would let a same-UID
+            // caller bypass the `dumpable` check if `rs.files()` ran first.
+            let weak_mm = Arc::downgrade(owner_task.mm().unwrap());
+            let baseline_mm_refs = weak_mm.strong_count();
+            let target_ref = Arc::clone(&exiting_task.task);
+            let caller_creds = unpriv_creds.clone();
+            let files_guard = exiting_task.running_state().files.lock();
+            let finished = Arc::new(AtomicBool::new(false));
+            let finished_clone = Arc::clone(&finished);
+            let (thread, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |caller: &CurrentTask| {
+                    let res = caller.override_creds(caller_creds, || {
+                        caller.file_access(mode, &target_ref, secret_fd)
+                    });
+                    finished_clone.store(true, Ordering::Release);
+                    res.map(|file| Arc::as_ptr(&file) as usize)
+                })
+                .build_with_async_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while weak_mm.strong_count() == baseline_mm_refs {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for file_access to upgrade mm before blocking on files"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                !finished.load(Ordering::Acquire),
+                "file_access must block while running_state.files is locked"
+            );
+
+            // `owner_task` keeps the shared `MemoryManager` active (`active_users > 1`), so
+            // detaching `exiting_task`'s `mm` does not drop it or run AIO teardown under lock.
+            exiting_task.running_state().mm.update_for_exit(&exiting_task);
+            std::mem::drop(files_guard);
+
+            assert_eq!(thread.await.expect("join thread"), error!(EPERM));
+            assert!(finished.load(Ordering::Acquire));
+
+            // Completing `release_running_state()` on `exiting_task` keeps `secret_fd` open in
+            // the shared `FdTable` owned by `owner_task`, while `file_access()` on `exiting_task`
+            // fails with `ESRCH` instead of duplicating it.
+            let target_ref = Arc::clone(&exiting_task.task);
+            exiting_task.release_running_state();
+            assert!(Arc::ptr_eq(&owner_task.get_file(secret_fd).unwrap(), &secret_file));
+            let after_release = current_task.override_creds(unpriv_creds, || {
+                current_task.file_access(mode, &target_ref, secret_fd)
+            });
+            assert_eq!(after_release.err(), Some(errno!(ESRCH)));
+            std::mem::drop(exiting_task);
+            std::mem::drop(owner_task);
+            current_task.trigger_delayed_releaser();
         })
         .await;
     }

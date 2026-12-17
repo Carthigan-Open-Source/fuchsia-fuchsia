@@ -153,7 +153,10 @@ syscall_tests_etc = [
   },
   {
     name = "suid_test"
-    executables = [ ":print_uid_gid_exec_child" ]
+    executables = [
+      ":print_uid_gid_exec_child",
+      "test_programs:suid_open_file_helper",
+    ]
   },
   {
     name = "signal_handling_test"
@@ -476,6 +479,7 @@ resource_from_executables("test_helper_executables") {
     "test_programs:print_helper",
     "test_programs:signal_handling_test_exec_parent_after_exit",
     "test_programs:signal_handling_test_exec_parent_before_exit",
+    "test_programs:suid_open_file_helper",
 
     # go/keep-sorted end
   ]

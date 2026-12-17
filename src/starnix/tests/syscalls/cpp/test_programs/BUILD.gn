@@ -154,3 +154,15 @@ if (is_linux && !is_host) {
     emit_tool_path = false
   }
 }
+if (is_linux && !is_host) {
+  executable("suid_open_file_helper") {
+    testonly = true
+    sources = [ "suid_open_file_helper.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls/*",
+    ]
+    emit_tool_path = false
+  }
+}

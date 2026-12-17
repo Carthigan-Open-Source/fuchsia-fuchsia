@@ -979,6 +979,17 @@ int PidFdOpen(pid_t pid, unsigned int flags) {
   return static_cast<int>(syscall(SYS_pidfd_open, pid, flags));
 }
 
+int PidFdGetFd(int pidfd, int targetfd, unsigned int flags) {
+#ifndef SYS_pidfd_getfd
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv)
+#define SYS_pidfd_getfd 438
+#else
+#error SYS_pidfd_getfd needs a definition for this architecture.
+#endif
+#endif
+  return static_cast<int>(syscall(SYS_pidfd_getfd, pidfd, targetfd, flags));
+}
+
 // Attempts to read a byte from the given memory address.
 // Returns whether the read succeeded or not.
 bool TryRead(uintptr_t addr) {

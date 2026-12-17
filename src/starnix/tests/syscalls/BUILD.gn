@@ -67,6 +67,7 @@ _syscall_deps_inputs =
       "$_target_linux_out_dir/signal_handling_test_exec_child",
       "$_target_linux_out_dir/signal_handling_test_exec_parent_after_exit",
       "$_target_linux_out_dir/signal_handling_test_exec_parent_before_exit",
+      "$_target_linux_out_dir/suid_open_file_helper",
       "$_target_linux_out_dir/syscall_test_exec_child",
       "$_target_linux_out_dir/timers_test_exec_child",
 
@@ -102,6 +103,7 @@ _test_helper_executables = [
   "cpp/test_programs:print_helper",
   "cpp/test_programs:signal_handling_test_exec_parent_after_exit",
   "cpp/test_programs:signal_handling_test_exec_parent_before_exit",
+  "cpp/test_programs:suid_open_file_helper",
   "rust:fscrypt_test_bin",
 ]
 

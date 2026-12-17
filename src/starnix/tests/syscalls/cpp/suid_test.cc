@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/poll.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -448,6 +450,129 @@ TEST_F(SuidTestBase, ChmodRaceCond) {
     EXPECT_EQ(creds.egid, kUser1Gid) << "iteration " << i;
     EXPECT_EQ(creds.sgid, kUser1Gid) << "iteration " << i;
   }
+}
+
+// Regression test for https://fxbug.dev/445688629: calling pidfd_getfd()
+// concurrently with a child execve()-ing a set-user-ID root binary that opens a
+// root-only file must never duplicate the privileged file descriptor.
+TEST_F(SuidTestBase, SuidExecPidFdGetFdRace) {
+  constexpr int kSecretFd = 100;
+  constexpr int kIterations = 20;
+  constexpr char kSecretContent[] = "root-only-secret";
+
+  std::string secret_path = files::JoinPath(temp_dir_.path(), "secret");
+  ASSERT_TRUE(files::WriteFile(secret_path, kSecretContent));
+  ASSERT_THAT(chown(secret_path.c_str(), kRootUid, kRootGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(secret_path.c_str(), S_IRUSR), SyscallSucceeds());
+
+  std::string helper_src = test_helper::GetTestResourcePath("suid_open_file_helper");
+  std::string suid_helper = files::JoinPath(temp_dir_.path(), "suid_open_file_helper");
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::copy_file(helper_src, suid_helper, ec)) << ec.message();
+  ASSERT_THAT(chown(suid_helper.c_str(), kRootUid, kRootGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(suid_helper.c_str(), S_ISUID | S_IRWXU | S_IXOTH), SyscallSucceeds());
+
+  test_helper::ForkHelper attacker_helper;
+  attacker_helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid));
+    // Re-enable dumpability after dropping from root so the child starts traceable before execve
+    // and only becomes inaccessible once the set-user-ID transition commits.
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+
+    // Confirm the unprivileged caller cannot open the root-only file directly.
+    EXPECT_THAT(open(secret_path.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+
+    std::string secret_fd_str = std::to_string(kSecretFd);
+    for (int i = 0; i < kIterations; ++i) {
+      test_helper::ScopedPipe ready_pipe;
+      test_helper::ScopedPipe exit_pipe;
+      test_helper::Rendezvous exec_start = test_helper::MakeRendezvous();
+
+      pid_t child_pid = fork();
+      ASSERT_THAT(child_pid, SyscallSucceeds()) << "iteration " << i;
+      if (child_pid == 0) {
+        if (dup2(ready_pipe.WriteSide().get(), STDOUT_FILENO) < 0 ||
+            dup2(exit_pipe.ReadSide().get(), STDIN_FILENO) < 0) {
+          _exit(10);
+        }
+        ready_pipe.ReadSide().reset();
+        ready_pipe.WriteSide().reset();
+        exit_pipe.ReadSide().reset();
+        exit_pipe.WriteSide().reset();
+        close(kSecretFd);
+
+        exec_start.poker = {};
+        exec_start.holder.hold();
+        exec_start.holder = {};
+        char *const argv[] = {
+            const_cast<char *>(suid_helper.c_str()),
+            const_cast<char *>(secret_path.c_str()),
+            const_cast<char *>(secret_fd_str.c_str()),
+            nullptr,
+        };
+        execve(suid_helper.c_str(), argv, nullptr);
+        _exit(11);
+      }
+
+      ready_pipe.WriteSide().reset();
+      exit_pipe.ReadSide().reset();
+      exec_start.holder = {};
+
+      fbl::unique_fd pidfd(test_helper::PidFdOpen(child_pid, 0));
+      ASSERT_TRUE(pidfd.is_valid()) << strerror(errno);
+
+      exec_start.poker.poke();
+
+      pollfd ready_pfd = {.fd = ready_pipe.ReadSide().get(), .events = POLLIN};
+      while (true) {
+        int dup_fd = test_helper::PidFdGetFd(pidfd.get(), kSecretFd, 0);
+        if (dup_fd >= 0) {
+          std::string leaked;
+          files::ReadFileDescriptorToString(dup_fd, &leaked);
+          close(dup_fd);
+          ADD_FAILURE() << "pidfd_getfd unexpectedly duplicated secret fd on iteration " << i
+                        << " (content: \"" << leaked << "\")";
+          break;
+        }
+        if (errno != EBADF && errno != EPERM && errno != EACCES) {
+          ADD_FAILURE() << "unexpected errno " << errno << " (" << strerror(errno)
+                        << ") on iteration " << i;
+          break;
+        }
+
+        int poll_res = HANDLE_EINTR(poll(&ready_pfd, 1, 0));
+        ASSERT_THAT(poll_res, SyscallSucceeds());
+        if (poll_res > 0) {
+          break;
+        }
+        sched_yield();
+      }
+
+      char ready_byte = 0;
+      ssize_t nread = HANDLE_EINTR(read(ready_pipe.ReadSide().get(), &ready_byte, 1));
+      EXPECT_EQ(nread, 1) << "SUID helper exited before signaling readiness on iteration " << i;
+      EXPECT_EQ(ready_byte, 'R') << "iteration " << i;
+
+      // While the SUID child holds `kSecretFd` open, pidfd_getfd must be denied.
+      if (nread == 1) {
+        int post_exec_fd = test_helper::PidFdGetFd(pidfd.get(), kSecretFd, 0);
+        if (post_exec_fd >= 0) {
+          close(post_exec_fd);
+          ADD_FAILURE() << "pidfd_getfd succeeded after SUID exec on iteration " << i;
+        } else {
+          EXPECT_TRUE(errno == EPERM || errno == EACCES)
+              << "unexpected post-exec errno " << errno << " (" << strerror(errno) << ")";
+        }
+      }
+
+      exit_pipe.WriteSide().reset();
+      int status = 0;
+      ASSERT_THAT(HANDLE_EINTR(waitpid(child_pid, &status, 0)), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+          << "iteration " << i << " status=" << status;
+    }
+  });
+  ASSERT_TRUE(attacker_helper.WaitForChildren());
 }
 
 INSTANTIATE_TEST_SUITE_P(SuidTest, SuidTest, ::testing::Values(0, MS_NOSUID));

@@ -748,6 +748,9 @@ int MemFdCreate(const char *name, unsigned int flags);
 // Wrapper for the pidfd_open system call.
 int PidFdOpen(pid_t pid, unsigned int flags);
 
+// Wrapper for the pidfd_getfd system call.
+int PidFdGetFd(int pidfd, int targetfd, unsigned int flags);
+
 // Wait until the target process indicates a sleeping (S) or traced sleeping (t) state.
 testing::AssertionResult WaitUntilBlocked(pid_t target, bool ignore_tracer);
 

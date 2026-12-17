@@ -273,6 +273,7 @@ lock_ordering! {
     TaskCredsLock => ThreadGroupMutableStateLock,
     TaskCredsLock => UninterruptibleLock,
     TaskExecUpdateLock => SeLinuxQueryCacheResetLock,
+    TaskExecUpdateLock => TaskFilesLock,
     TaskExecUpdateLock => ThreadGroupMutableStateLock,
     TaskFilesLock => FdTableMutableStateLock,
     TaskMutableStateLock => EpollWaitableStateLock,
