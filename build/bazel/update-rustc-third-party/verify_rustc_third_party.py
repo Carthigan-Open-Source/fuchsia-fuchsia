@@ -217,9 +217,15 @@ def verify_postprocess_crates_vendor(
     1. Every `group_visibility` variable declared under `[gn.package]` in
        `Cargo.toml` has a matching `package_group` in
        `third_party/rust_crates/BUILD.bazel`.
-    2. Restricted crates set `default_visibility` to
+    2. Restricted crates under `vendor/` set `default_visibility` to
        `//third_party/rust_crates:__subpackages__` in their `BUILD.bazel`, while
        unrestricted crates under `vendor/` keep `//visibility:public`.
+       Non-vendor `@generated` crates (`ask2patch/`, `empty/`, `forks/`,
+       `intree/`) omit `default_visibility` from `package()` and set explicit
+       per-target `visibility` on exported crate targets
+       (`expected_per_target_visibility`: `//third_party/rust_crates:__subpackages__`
+       if restricted, scoped package-prefix lists from
+       `PACKAGE_PREFIX_TARGET_VISIBILITIES`, else `//:__subpackages__`).
     3. Crates under `vendor/` with a lowercase `license` file do not have a
        colliding `:license` target name.
     4. Every `alias()` in `third_party/rust_crates/vendor/BUILD.bazel` points to
@@ -335,7 +341,8 @@ def verify_postprocess_crates_vendor(
             )
         )
 
-    for sub in ("forks", "intree"):
+    checked_per_target: set[pathlib.Path] = set()
+    for sub in postprocess_crates_vendor.NON_VENDOR_CRATE_SUBDIRS:
         sub_dir = fuchsia_dir / "third_party/rust_crates" / sub
         if not sub_dir.is_dir():
             continue
@@ -345,14 +352,39 @@ def verify_postprocess_crates_vendor(
             if "BUILD.bazel" in filenames
         ):
             rel_sub_pkg = build_file.parent.relative_to(fuchsia_dir).as_posix()
+            rel_build = build_file.relative_to(fuchsia_dir).as_posix()
+            content = build_file.read_text()
             findings.extend(
                 _check_crate_license_rules(
                     build_file,
                     fuchsia_dir,
-                    build_file.read_text(),
+                    content,
                     license_file_overrides.get(rel_sub_pkg),
                 )
             )
+            if postprocess_crates_vendor.should_use_per_target_visibility(
+                build_file, fuchsia_dir, content
+            ):
+                checked_per_target.add(build_file.resolve())
+                expected_target_vis = (
+                    postprocess_crates_vendor.expected_per_target_visibility(
+                        build_file, fuchsia_dir, pkg_path_to_vis
+                    )
+                )
+                for (
+                    vis_err
+                ) in postprocess_crates_vendor.check_per_target_visibility(
+                    content, expected_target_vis
+                ):
+                    findings.append(
+                        Finding(
+                            filepath=rel_build,
+                            message=(
+                                f"{rel_build} {vis_err} "
+                                "Run `fx update-rustc-third-party`."
+                            ),
+                        )
+                    )
 
     for pkg_path in sorted(fuchsia_license_pkgs):
         build_file = fuchsia_dir / pkg_path / "BUILD.bazel"
@@ -377,8 +409,29 @@ def verify_postprocess_crates_vendor(
         build_file = fuchsia_dir / pkg_path / "BUILD.bazel"
         if not build_file.is_file():
             continue
+        if build_file.resolve() in checked_per_target:
+            continue
         rel_build = str(build_file.relative_to(fuchsia_dir))
         content = build_file.read_text()
+        if postprocess_crates_vendor.should_use_per_target_visibility(
+            build_file, fuchsia_dir, content
+        ):
+            for (
+                vis_err
+            ) in postprocess_crates_vendor.check_per_target_visibility(
+                content,
+                [postprocess_crates_vendor.RESTRICTED_TARGET_VISIBILITY],
+            ):
+                findings.append(
+                    Finding(
+                        filepath=rel_build,
+                        message=(
+                            f"Restricted crate {pkg_path} {vis_err} "
+                            "Run `fx update-rustc-third-party`."
+                        ),
+                    )
+                )
+            continue
         if (
             postprocess_crates_vendor._RESTRICTED_DEFAULT_VISIBILITY
             not in content
@@ -1273,7 +1326,7 @@ def verify_bazel_files(
     }
 
     bazel_files = list(vendor_dir.glob("*/BUILD.bazel"))
-    for sub in ("ask2patch", "empty", "forks", "intree"):
+    for sub in postprocess_crates_vendor.NON_VENDOR_CRATE_SUBDIRS:
         sub_dir = fuchsia_dir / "third_party/rust_crates" / sub
         if sub_dir.is_dir():
             bazel_files.extend(sub_dir.rglob("BUILD.bazel"))

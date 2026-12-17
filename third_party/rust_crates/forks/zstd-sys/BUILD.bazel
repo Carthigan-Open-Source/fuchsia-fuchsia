@@ -14,7 +14,6 @@ package(
         "//:license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -68,6 +67,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "2.1.3+zstd.1.5.7",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
     ],

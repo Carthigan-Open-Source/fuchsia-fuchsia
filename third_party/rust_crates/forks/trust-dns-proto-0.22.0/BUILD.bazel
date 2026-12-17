@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -80,6 +79,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.22.0",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor/cfg-if-1.0.5:cfg_if",
         "//third_party/rust_crates/vendor/data-encoding-2.11.1:data_encoding",

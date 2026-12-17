@@ -16,7 +16,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -71,6 +70,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "4.0.0",
+    visibility = ["//:__subpackages__"],
     deps = [
         ":build_script_build",
         "//third_party/rust_crates/vendor/addr-0.15.6:addr",

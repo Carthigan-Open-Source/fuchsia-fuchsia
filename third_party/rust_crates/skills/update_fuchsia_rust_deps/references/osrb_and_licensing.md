@@ -100,9 +100,7 @@ Do not alter existing copyright notices or license file texts (per
   `//third_party/rust_crates/ask2patch/README.md`), add `OWNERS` and
   `README.fuchsia` (`shac.textproto` ignores only `vendor/`, not `ask2patch/` or
   `forks/`), and register `<new_crate> = { path = "ask2patch/<new_crate>" }`
-  under `[patch.crates-io]`. Note that `postprocess_crates_vendor.py` skips
-  `ask2patch/`, so `license_files` overrides are not auto-applied to
-  `ask2patch/<new_crate>/BUILD.bazel`.
+  under `[patch.crates-io]`.
 - **Local edits, license removal, or subset imports (`forks/`):** If OSRB
   requires deleting unapproved license files, editing `Cargo.toml` (and
   `Cargo.toml.orig`) to narrow `license`, importing a subset of files, or making
