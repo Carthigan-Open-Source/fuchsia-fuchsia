@@ -878,7 +878,7 @@ async fn send_vendor_dependent_command_internal(
                 .next()
                 .on_timeout(deadline, || Some(Err(AvctpError::Timeout)))
                 .await
-                .ok_or(Error::CommandFailed)??;
+                .unwrap_or(Err(AvctpError::PeerDisconnected))?;
             trace!("vendor response {:?}", response);
             match (response.response_type(), command.command_type()) {
                 (AvcResponseType::Interim, _) => continue,
@@ -942,12 +942,11 @@ async fn send_browse_command_internal(
         .record_command_sent(LoggedCommand::browse_from_raw(pdu_id), fasync::BootInstant::now());
 
     // Wait for result.
-    let result = stream
+    let response = stream
         .next()
         .on_timeout(COMMAND_RESPONSE_TIMEOUT, || Some(Err(AvctpError::Timeout)))
         .await
-        .ok_or(Error::CommandFailed)?;
-    let response = result.map_err(Error::AvctpError)?;
+        .unwrap_or(Err(AvctpError::PeerDisconnected))?;
     trace!("AVRCP response {:?}", response);
 
     match BrowsePreamble::decode(response.body()) {
@@ -1083,28 +1082,28 @@ impl RemotePeerHandle {
         async move {
             let avc_peer = avc_peer_result?;
             let response_fut = avc_peer.start_avc_passthrough_command(payload).map_err(|e| {
-                warn!("Error sending avc command to {:?}: {:?}", peer_id, e);
-                Error::CommandFailed
+                warn!(peer_id:%; "Error sending avc passthrough command: {e:?}");
+                Error::AvctpError(e)
             })?;
             peer.write().inspect.record_command_sent(logged_command, fasync::BootInstant::now());
             let response = response_fut.await;
             match response {
                 Ok(AvcCommandResponse(AvcResponseType::Accepted, _)) => Ok(()),
-                Ok(AvcCommandResponse(AvcResponseType::Rejected, _)) => {
-                    info!("Command rejected for {:?}: {:?}", peer_id, response);
+                Ok(AvcCommandResponse(AvcResponseType::NotImplemented, _)) => {
+                    info!(peer_id:%; "Passthrough command not implemented: {response:?}");
                     Err(Error::CommandNotSupported)
                 }
-                Err(AvctpError::Timeout) => {
-                    warn!("Timeout sending avc command to {:?}", peer_id);
-                    Err(Error::AvctpError(AvctpError::Timeout))
+                Ok(AvcCommandResponse(AvcResponseType::Rejected, _)) => {
+                    info!(peer_id:%; "Passthrough command rejected: {response:?}");
+                    Err(Error::CommandFailed)
+                }
+                Ok(other) => {
+                    warn!(peer_id:%; "Unhandled passthrough response: {other:?}");
+                    Err(Error::UnexpectedResponse)
                 }
                 Err(e) => {
-                    warn!("Error sending avc command to {:?}: {:?}", peer_id, e);
-                    Err(Error::CommandFailed)
-                }
-                _ => {
-                    warn!("Unhandled response for {:?}: {:?}", peer_id, response);
-                    Err(Error::CommandFailed)
+                    warn!(peer_id:%; "Error sending avc passthrough command: {e:?}");
+                    Err(Error::AvctpError(e))
                 }
             }
         }
@@ -3163,7 +3162,7 @@ pub(crate) mod tests {
         drop(cmd);
         assert_matches!(
             exec.run_until_stalled(&mut play_release_fut),
-            Poll::Ready(Err(Error::CommandNotSupported))
+            Poll::Ready(Err(Error::CommandFailed))
         );
 
         // 3. Unknown passthrough key that times out; still recorded at send time.
@@ -3253,7 +3252,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
         assert_matches!(
             exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&passthrough_play))),
-            Poll::Ready(Err(Error::CommandFailed))
+            Poll::Ready(Err(Error::AvctpError(AvctpError::PeerWrite(zx::Status::PEER_CLOSED))))
         );
         assert_matches!(
             exec.run_until_stalled(&mut pin!(peer_handle.send_vendor_dependent_command(&vol_cmd))),
@@ -3360,13 +3359,13 @@ pub(crate) mod tests {
             pending.push(fut);
         }
 
-        // Next passthrough command fails immediately with TX label exhaustion (`OutOfRange`) and
-        // must NOT be recorded in `commands`.
+        // Next passthrough command fails immediately with TX label exhaustion
+        // (`OutOfTransactionLabels`) and must NOT be recorded in `commands`.
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000_000));
         let pause_payload = [AvcPanelCommand::Pause.into_primitive(), 0x00];
         assert_matches!(
             exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&pause_payload))),
-            Poll::Ready(Err(Error::CommandFailed))
+            Poll::Ready(Err(Error::AvctpError(AvctpError::OutOfTransactionLabels)))
         );
 
         assert_data_tree!(@executor exec, inspect, root: {
@@ -5039,5 +5038,152 @@ pub(crate) mod tests {
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
         expect_no_connect(&mut exec, &mut profile_server);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn send_avc_passthrough_responses(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+        let (local_avc, remote_avc) = create_test_channels(transport);
+        let remote_avc_peer = AvcPeer::new(remote_avc);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        peer_handle.set_control_connection(AvcPeer::new(local_avc));
+
+        let payload = [AvcPanelCommand::Play.into_primitive(), 0x00];
+
+        // Accepted -> Ok(())
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::Accepted, &[]).expect("send response");
+            assert_matches!(exec.run_until_stalled(&mut fut).expect("ready"), Ok(()));
+        }
+
+        // NotImplemented -> Err(Error::CommandNotSupported)
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::NotImplemented, &[]).expect("send response");
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::CommandNotSupported)
+            );
+        }
+
+        // Rejected -> Err(Error::CommandFailed)
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::Rejected, &[]).expect("send response");
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::CommandFailed)
+            );
+        }
+
+        // Unhandled response -> Err(Error::UnexpectedResponse)
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::ImplementedStable, &[]).expect("send response");
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::UnexpectedResponse)
+            );
+        }
+
+        // Timeout -> Err(Error::AvctpError(bt_avctp::Error::Timeout))
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let _cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+            let _ = exec.wake_expired_timers();
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::AvctpError(bt_avctp::Error::Timeout))
+            );
+        }
+
+        // PeerDisconnected -> Err(Error::AvctpError(bt_avctp::Error::PeerDisconnected))
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            drop(cmd);
+            drop(avc_cmd_stream);
+            drop(remote_avc_peer);
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::AvctpError(bt_avctp::Error::PeerDisconnected))
+            );
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_peer_disconnect_returns_peer_disconnected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(2));
+        let (local_avc, remote_avc) = create_test_channels(transport);
+        let remote_avc_peer = AvcPeer::new(remote_avc);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        peer_handle.set_control_connection(AvcPeer::new(local_avc));
+
+        let cmd = GetPlayStatusCommand::new();
+        let mut fut = pin!(peer_handle.send_vendor_dependent_command(&cmd));
+        exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+        let received = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        drop(received);
+        drop(avc_cmd_stream);
+        drop(remote_avc_peer);
+        assert_matches!(
+            exec.run_until_stalled(&mut fut).expect("ready"),
+            Err(Error::AvctpError(AvctpError::PeerDisconnected))
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn browse_command_peer_disconnect_returns_peer_disconnected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(3));
+        let (local_avc, _remote_avc) = create_test_channels(transport);
+        peer_handle.set_control_connection(AvcPeer::new(local_avc));
+        let (local_browse, remote_browse) = create_test_channels(transport);
+        let remote_avctp_peer = AvctpPeer::new(remote_browse);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        peer_handle.set_browse_connection(local_browse);
+
+        let mut fut = pin!(peer_handle.send_browse_command(u8::from(&PduId::GetFolderItems), &[]));
+        exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+        let received = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);
+
+        drop(received);
+        drop(avctp_cmd_stream);
+        drop(remote_avctp_peer);
+        assert_matches!(
+            exec.run_until_stalled(&mut fut).expect("ready"),
+            Err(Error::AvctpError(AvctpError::PeerDisconnected))
+        );
     }
 }
