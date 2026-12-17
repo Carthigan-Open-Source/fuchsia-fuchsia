@@ -42,6 +42,10 @@ pub(crate) const DEFAULT_T_RP_VALUE_CHANGE: zx::BootDuration = zx::BootDuration:
 /// Minimum `tErrorRecovery` in USB Type-C R2.5 Table 4-34 (`25ms`).
 const T_ERROR_RECOVERY_MIN: zx::BootDuration = zx::BootDuration::from_millis(25);
 
+/// Minimum `tErrorRecovery` after a Source was sourcing VCONN in the previous state (`240ms`,
+/// USB Type-C R2.5 Table 4-34).
+pub(crate) const T_ERROR_RECOVERY_VCONN_MIN: zx::BootDuration = zx::BootDuration::from_millis(240);
+
 /// Default `tErrorRecovery` (`100ms`; `25ms` minimum in R2.5 Table 4-34): how long CC stays open
 /// in `ErrorRecovery` or after [`crate::TypecExt::set_enabled`]`(false)` so slower partners
 /// reliably observe a detach.
@@ -416,7 +420,9 @@ impl fmt::Debug for TypecPort {
                 .field("drp_try", &state.machine.drp_try)
                 .field("try_snk_cooldown", &state.machine.try_snk_cooldown)
                 .field("port_type", &state.machine.port_type)
-                .field("sink_debug_accessory_mode", &state.machine.sink_debug_accessory_mode);
+                .field("sink_debug_accessory_mode", &state.machine.sink_debug_accessory_mode)
+                .field("vconn_source", &state.machine.vconn_source)
+                .field("vconn_enabled", &state.runner.hw.is_vconn_enabled());
             Some(state.machine.telemetry.last_updated_time)
         } else {
             debug.field("state", &"<locked>");
@@ -447,8 +453,8 @@ impl TypecPort {
     /// 170ms, `tPDDebounce` 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery`
     /// 100ms, `tDRPTry` 100ms, `tTryCCDebounce` 15ms, `TryWait.SRC` debounce 170ms), a 650ms
     /// discharge bound, a 275ms bulk-discharge bound, bounded detection retries (3 attempts: 250ms,
-    /// 500ms, 1s), no `vSafe0V` debounce, a 500ms `Try.SNK` cooldown, and `DebugAccessory.SNK`
-    /// disabled.
+    /// 500ms, 1s), no `vSafe0V` debounce, a 500ms `Try.SNK` cooldown, `DebugAccessory.SNK` and
+    /// VCONN sourcing disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
@@ -532,9 +538,10 @@ impl TypecPort {
     /// Configures `tErrorRecovery`: how long CC stays open in `ErrorRecovery` or after
     /// [`crate::TypecExt::set_enabled`]`(false)` so the partner observes a detach.
     ///
-    /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34), and logs a warning below
-    /// `25ms`. Shorter durations (such as `0ms`) are accepted without clamping for deterministic unit
-    /// tests.
+    /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34, raised to `240ms` since
+    /// VCONN was last sourced or failed to start until the next `Unattached` or `ErrorRecovery`
+    /// settle unless `error_recovery` is `0ms`), and logs a warning below `25ms`. Shorter durations
+    /// (such as `0ms`) are accepted without clamping for deterministic unit tests.
     pub fn with_error_recovery(mut self, error_recovery: zx::BootDuration) -> Self {
         if error_recovery < T_ERROR_RECOVERY_MIN {
             log::warn!(
@@ -643,6 +650,15 @@ impl TypecPort {
     /// cable; disabled by default).
     pub fn with_sink_debug_accessory_mode(self, enabled: bool) -> Self {
         self.state.lock().machine.sink_debug_accessory_mode = enabled;
+        self
+    }
+
+    /// Enables or disables VCONN sourcing in `Attached.SRC` when `SRC.Ra` is present on the
+    /// inactive CC pin (disabled by default).
+    ///
+    /// Enabling this requires [`crate::PortController::write_vconn`] to be implemented.
+    pub fn with_vconn_source(self, enabled: bool) -> Self {
+        self.state.lock().machine.vconn_source = enabled;
         self
     }
 }

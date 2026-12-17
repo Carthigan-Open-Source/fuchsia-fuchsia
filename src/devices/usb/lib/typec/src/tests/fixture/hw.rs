@@ -15,6 +15,7 @@ pub(in crate::tests) enum HwWrite {
     Sink(bool),
     Discharge(bool),
     Source(bool),
+    Vconn(Option<fconnector::Orientation>),
 }
 
 /// Fault injection schedule for a [`super::FakeTcpc`] operation.
@@ -75,6 +76,8 @@ pub(in crate::tests) struct Faults {
     pub(in crate::tests) sink: Fault,
     pub(in crate::tests) source_enable: Fault,
     pub(in crate::tests) source_disable: Fault,
+    pub(in crate::tests) vconn_enable: Fault,
+    pub(in crate::tests) vconn_disable: Fault,
     pub(in crate::tests) attach: Fault,
 }
 
@@ -91,6 +94,8 @@ impl Faults {
             sink,
             source_enable,
             source_disable,
+            vconn_enable,
+            vconn_disable,
             attach,
         } = self;
         for fault in [
@@ -104,6 +109,8 @@ impl Faults {
             sink,
             source_enable,
             source_disable,
+            vconn_enable,
+            vconn_disable,
             attach,
         ] {
             fault.clear_on_reset();
@@ -121,6 +128,7 @@ pub(super) struct WriteLog {
     sink_since: usize,
     discharge_since: usize,
     source_since: usize,
+    vconn_since: usize,
 }
 
 impl WriteLog {
@@ -184,15 +192,34 @@ impl WriteLog {
         self.source_since = self.entries.len();
     }
 
+    pub(super) fn vconn_writes(&self) -> Vec<Option<fconnector::Orientation>> {
+        self.collect_writes(self.vconn_since, |w| match w {
+            HwWrite::Vconn(orientation) => Some(*orientation),
+            _ => None,
+        })
+    }
+
+    pub(super) fn clear_vconn_writes(&mut self) {
+        self.vconn_since = self.entries.len();
+    }
+
     pub(super) fn clear_all(&mut self) {
-        let Self { entries, all_since, role_since, sink_since, discharge_since, source_since } =
-            self;
+        let Self {
+            entries,
+            all_since,
+            role_since,
+            sink_since,
+            discharge_since,
+            source_since,
+            vconn_since,
+        } = self;
         entries.clear();
         *all_since = 0;
         *role_since = 0;
         *sink_since = 0;
         *discharge_since = 0;
         *source_since = 0;
+        *vconn_since = 0;
     }
 }
 
@@ -210,6 +237,9 @@ pub(super) struct HwHooks {
         Option<Box<dyn FnMut(RoleControl, &mut HwState) -> Option<Result<()>> + Send>>,
     pub(super) write_vbus_source:
         Option<Box<dyn FnMut(bool, &mut HwState) -> Option<Result<()>> + Send>>,
+    pub(super) write_vconn: Option<
+        Box<dyn FnMut(Option<fconnector::Orientation>, &mut HwState) -> Option<Result<()>> + Send>,
+    >,
 }
 
 impl HwHooks {
@@ -266,6 +296,7 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) hw_role: Option<RoleControl>,
     pub(in crate::tests) hw_sink: Option<bool>,
     pub(in crate::tests) hw_discharge: Option<bool>,
+    pub(in crate::tests) hw_vconn: Option<bool>,
     pub(in crate::tests) hw_discharge_bleeding: bool,
     pub(super) writes: WriteLog,
     pub(super) events: Vec<CallbackEvent>,
@@ -293,6 +324,7 @@ impl HwState {
             hw_role: None,
             hw_sink: None,
             hw_discharge: None,
+            hw_vconn: None,
             hw_discharge_bleeding: false,
             writes: WriteLog::default(),
             events: Vec::new(),
@@ -323,6 +355,7 @@ impl HwState {
         self.sink_mode = PowerRailMode::Normal;
         self.faults = Faults::default();
         self.hw_discharge = None;
+        self.hw_vconn = None;
         self.hw_discharge_bleeding = false;
         self.hw_sink = None;
         self.hw_role = None;

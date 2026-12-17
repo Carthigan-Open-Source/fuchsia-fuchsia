@@ -167,10 +167,13 @@ fn test_typec_state_predicates() {
         .debounce_timer(),
         None
     );
-    assert_eq!(Phase::AttachedSrc { cc_status: cc, disconnecting: false }.debounce_timer(), None);
+    assert_eq!(
+        Phase::AttachedSrc { cc_status: cc, vconn: false, disconnecting: false }.debounce_timer(),
+        None
+    );
     assert_eq!(Phase::ErrorRecovery.debounce_timer(), None);
     assert_eq!(
-        Phase::AttachedSrc { cc_status: cc, disconnecting: true }.debounce_timer(),
+        Phase::AttachedSrc { cc_status: cc, vconn: false, disconnecting: true }.debounce_timer(),
         Some(DebounceTimer::SrcDisconnect)
     );
     assert_eq!(
@@ -271,12 +274,15 @@ fn test_machine_phase_projections_and_lifecycle_controls() {
     assert_eq!(machine.telemetry.debounce_cancelled_count, 2);
 
     machine.cc_status = CcStatus::default();
-    machine.set_phase(Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true });
+    machine.set_phase(Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true });
     assert_eq!(machine.typec_state(), TypecState::AttachedSrc);
     assert_eq!(machine.orientation(), Some(Orientation::Reverse));
     assert_eq!(machine.uncommitted_debounce_direction(), Some(DebounceDirection::Disconnect));
     machine.cancel_debounce();
-    assert_eq!(machine.phase, Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false });
+    assert_eq!(
+        machine.phase,
+        Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false }
+    );
     assert_eq!(machine.visible_cc_status(), src_cc2);
     assert_eq!(machine.uncommitted_debounce_direction(), None);
     assert_eq!(machine.telemetry.debounce_cancelled_count, 3);
@@ -359,7 +365,7 @@ fn test_machine_vbus_action() {
     assert_eq!(machine.vbus_action(), VbusAction::NoTransition);
     assert!(machine.set_disabled(false));
 
-    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
+    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false };
     assert_eq!(machine.vbus_action(), VbusAction::NoTransition);
 }
 
@@ -723,7 +729,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: src_cc1, vbus_ready: true },
-            next: Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false },
             step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source))),
             deltas: Deltas::NONE,
         },
@@ -1061,18 +1067,18 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(src_dbg),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(ra_cc2),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
@@ -1085,55 +1091,71 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             step: Step::Advanced(None),
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(searching),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             step: Step::Advanced(None),
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             step: Step::Advanced(None),
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: true, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: true, disconnecting: true },
+            step: Step::Advanced(None),
+            deltas: Deltas::NONE,
+        },
+        Case {
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: true, disconnecting: true },
+            sink_debug: false,
+            event: Event::CcChanged(src_cc2),
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: true, disconnecting: false },
+            step: Step::Advanced(None),
+            deltas: Deltas { cancelled: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
+            sink_debug: false,
+            event: Event::CcChanged(open),
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             sink_debug: false,
             event: Event::CcChanged(src_cc2),
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             step: Step::Advanced(None),
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: src_cc2, vbus_ready: false },
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             step: Step::Advanced(None),
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: open, vbus_ready: false },
             next: Phase::Unattached(PowerRole::Sink),
@@ -1144,7 +1166,7 @@ fn test_transition_table_arms() {
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: src_cc1, vbus_ready: false },
             next: Phase::Unattached(PowerRole::Sink),
@@ -1155,10 +1177,10 @@ fn test_transition_table_arms() {
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             sink_debug: false,
             event: Event::VbusChanged { cc: open, vbus_ready: false },
-            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc2, vconn: false, disconnecting: false },
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
@@ -1166,6 +1188,7 @@ fn test_transition_table_arms() {
 
     for (idx, case) in cases.iter().enumerate() {
         let mut machine = drp_machine();
+        machine.vconn_source = matches!(case.initial, Phase::AttachedSrc { vconn: true, .. });
         machine.phase = case.initial;
         machine.cc_status = match case.initial {
             Phase::AttachWait {
@@ -1752,7 +1775,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     // 1. Holding a disconnecting `AttachedSrc` partner for `VbusFault` cancels `tSRCDisconnect`,
     // restores the committed `cc_status`, and stays un-retryable.
     let mut machine = drp_machine();
-    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: true };
+    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: true };
     machine.cc_status = open;
     assert!(machine.hold_source_partner(HoldReason::VbusFault));
     assert_eq!(machine.telemetry.debounce_cancelled_count, 1);
@@ -1767,7 +1790,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     // `WaitingForVbus`, `rehold_waiting_source` while still waiting, and rejects disabled or
     // unattachable states.
     let mut machine = drp_machine();
-    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
+    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false };
     machine.cc_status = src_cc1;
     assert!(!machine.hold_source_partner(HoldReason::SupplyLost));
     assert_eq!(machine.partner_held_reason(), "supply_lost");
@@ -1789,7 +1812,8 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     // Holding a detached Source after a failed `FORCE_OPEN` disable tags `DisableFailed`, which
     // rejects both `retry_held_source_attach` and `has_faultable_source_session`.
     let mut disable_held = drp_machine();
-    disable_held.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
+    disable_held.phase =
+        Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false };
     disable_held.cc_status = src_cc1;
     disable_held.hold_detached_source();
     assert_eq!(disable_held.hold_reason(), Some(HoldReason::DisableFailed));
@@ -2355,7 +2379,7 @@ fn test_try_wait_src_transition_table_arms() {
             stage: TryWaitSrcStage::Debouncing { rd_seen: true },
             prev_cc: src_cc1,
             event: Event::DebounceExpired { cc: src_cc1, vbus_ready: true },
-            next: Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false },
             step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source))),
             expected_cc: src_cc1,
         },
@@ -2396,7 +2420,7 @@ fn test_try_wait_src_transition_table_arms() {
             stage: TryWaitSrcStage::WaitingForVbus,
             prev_cc: src_cc1,
             event: Event::VbusChanged { cc: src_cc1, vbus_ready: true },
-            next: Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false },
+            next: Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false },
             step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source))),
             expected_cc: src_cc1,
         },

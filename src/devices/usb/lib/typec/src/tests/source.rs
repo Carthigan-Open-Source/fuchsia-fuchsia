@@ -74,7 +74,7 @@ async fn test_failed_source_attach_holds_partner_until_unplug() {
 
     // 2. Partial enable failure that energized VBUS before returning `Err` cuts VBUS at once,
     // bleeds residual VBUS, and stops local sourcing; if the recovery cut also fails, the port
-    // self-disables (`Disabled(VbusSourceStuck)`) with `is_vbus_source_enabled() == true` until
+    // self-disables (`Disabled(SourceStuck)`) with `is_vbus_source_enabled() == true` until
     // cleared and re-enabled.
     tcpc.clear_source_writes();
     tcpc.on_write_vbus_source(|enable, hw| {
@@ -99,7 +99,7 @@ async fn test_failed_source_attach_holds_partner_until_unplug() {
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 1);
     tcpc.clear_hooks();
     tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.set_enabled(false, None).await.unwrap();
@@ -130,7 +130,7 @@ async fn test_failed_source_attach_holds_partner_until_unplug() {
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 2);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 2);
     tcpc.hw().faults.source_enable = Fault::Ok;
     tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.set_cc(OPEN);
@@ -746,7 +746,7 @@ async fn test_sync_initial_state_cuts_bootloader_vbus_source() {
     assert_ne!(boot_sourced.hw().hw_sink, Some(true));
 
     // 2. If cutting bootloader VBUS fails during `sync_initial_state`, the call returns `Err`,
-    // records `is_vbus_source_enabled() == true`, and self-disables (`Disabled(VbusSourceStuck)`)
+    // records `is_vbus_source_enabled() == true`, and self-disables (`Disabled(SourceStuck)`)
     // without opening the sink path, then clears cleanly on `set_enabled(false)`.
     let boot_stuck = FakeTcpc::new(&scope, SNK_CC1);
     boot_stuck.hw().vbus.local_sourced = true;
@@ -757,7 +757,7 @@ async fn test_sync_initial_state_cuts_bootloader_vbus_source() {
     assert!(boot_stuck.is_vbus_source_enabled());
     assert_eq!(boot_stuck.typec_state(), TypecState::Disabled);
     assert_eq!(boot_stuck.role_control(), Some(RoleControl::FORCE_OPEN));
-    assert_eq!(boot_stuck.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(boot_stuck.telemetry().source_stuck_count, 1);
     assert_ne!(boot_stuck.hw().hw_sink, Some(true));
 
     boot_stuck.hw().faults.source_disable = Fault::Ok;
@@ -1466,7 +1466,7 @@ fn test_source_attach_wait_and_attach_hw_write_order() {
     h.cancel_scope();
 }
 
-/// Verifies that a stuck VBUS source self-disables (`Disabled(VbusSourceStuck)`) with
+/// Verifies that a stuck VBUS source self-disables (`Disabled(SourceStuck)`) with
 /// `FORCE_OPEN` and never opens the sink path (even across `SNK_CC1` alerts or while lingering
 /// local ~5 V remains after the cut), attaching a Source partner once `vSafe0V` clears, partner
 /// VBUS arrives, and `set_enabled(true)` succeeds.
@@ -1489,7 +1489,7 @@ async fn test_stuck_vbus_source_self_disables_and_blocks_sink_path() {
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 1);
 
     // Source partner CC alerts while stuck disabled keep the port `Disabled` and never open sink.
     tcpc.clear_sink_writes();
@@ -1528,7 +1528,7 @@ async fn test_stuck_vbus_source_self_disables_and_blocks_sink_path() {
     assert_eq!(tcpc.hw().hw_sink, Some(true));
 }
 
-/// Verifies that a stuck VBUS source in `Disabled(VbusSourceStuck)` is automatically retried on
+/// Verifies that a stuck VBUS source in `Disabled(SourceStuck)` is automatically retried on
 /// both VBUS alerts (arming residual discharge until `vSafe0V`) and CC alerts.
 #[fuchsia::test(logging = false)]
 async fn test_stuck_vbus_source_retried_on_vbus_and_cc_alerts() {
@@ -1573,7 +1573,7 @@ async fn test_stuck_vbus_source_retried_on_vbus_and_cc_alerts() {
 }
 
 /// Verifies that a stuck VBUS source on `set_port_type(PortType::Sink)` or `set_enabled(false)`
-/// self-disables (`Disabled(VbusSourceStuck)`), refuses `set_enabled(true)` while sourcing remains
+/// self-disables (`Disabled(SourceStuck)`), refuses `set_enabled(true)` while sourcing remains
 /// stuck, and retries on `set_enabled(false)` before re-enabling with the requested `port_type`.
 #[fuchsia::test(logging = false)]
 async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
@@ -1590,12 +1590,12 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 1);
     tcpc.assert_has_event(|e| {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::VbusSourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck { detached_partner: true },
                 ..
             }
         )
@@ -1633,12 +1633,12 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 2);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 2);
     tcpc.assert_has_event(|e| {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::VbusSourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck { detached_partner: true },
                 ..
             }
         )
@@ -1674,7 +1674,7 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::VbusSourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck { detached_partner: true },
                 ..
             }
         )
@@ -1689,14 +1689,14 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::VbusSourceStuck { detached_partner: false },
+                reason: DisableReason::SourceStuck { detached_partner: false },
                 ..
             }
         )
     });
 }
 
-/// Verifies that when self-disabling on a stuck VBUS source (`Disabled(VbusSourceStuck)`) fails to
+/// Verifies that when self-disabling on a stuck VBUS source (`Disabled(SourceStuck)`) fails to
 /// write `RoleControl::FORCE_OPEN`, `role_control_synced()` becomes `false` so a subsequent VBUS
 /// alert rewrites `FORCE_OPEN` and anchors the `tErrorRecovery` hold from that resync time.
 #[fuchsia::test(logging = false)]
@@ -1747,7 +1747,7 @@ fn test_stuck_vbus_source_force_open_failure_marks_unsynced_and_resyncs() {
 
 /// Verifies that a first runtime `handle_cc_status` or `handle_vbus_change` alert (without prior
 /// `sync_initial_state`) cuts an `Unknown` bootloader VBUS source, and self-disables with
-/// `VbusSourceStuck` before opening the sink path if the cut fails.
+/// `SourceStuck` before opening the sink path if the cut fails.
 #[fuchsia::test(logging = false)]
 async fn test_first_runtime_alert_cuts_unknown_boot_vbus_source() {
     let scope = fasync::Scope::new();
@@ -1771,7 +1771,7 @@ async fn test_first_runtime_alert_cuts_unknown_boot_vbus_source() {
     assert!(cc_stuck.is_vbus_source_enabled());
     assert_eq!(cc_stuck.typec_state(), TypecState::Disabled);
     assert_eq!(cc_stuck.role_control(), Some(RoleControl::FORCE_OPEN));
-    assert_eq!(cc_stuck.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(cc_stuck.telemetry().source_stuck_count, 1);
     assert_ne!(cc_stuck.hw().hw_sink, Some(true));
 
     // 3. First runtime `handle_vbus_change` cuts unknown VBUS source, and self-disables if stuck.
@@ -1789,13 +1789,13 @@ async fn test_first_runtime_alert_cuts_unknown_boot_vbus_source() {
     assert!(vbus_stuck.is_vbus_source_enabled());
     assert_eq!(vbus_stuck.typec_state(), TypecState::Disabled);
     assert_eq!(vbus_stuck.role_control(), Some(RoleControl::FORCE_OPEN));
-    assert_eq!(vbus_stuck.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(vbus_stuck.telemetry().source_stuck_count, 1);
     assert_ne!(vbus_stuck.hw().hw_sink, Some(true));
 }
 
 /// Verifies that `recover_from_reset` does not self-disable when `vbus_source` was already
 /// confirmed `Off` before the reset even if the post-reset `write_vbus_source(false)` fails,
-/// whereas it still self-disables (`VbusSourceStuck`) when sourcing was enabled or `Unknown`.
+/// whereas it still self-disables (`SourceStuck`) when sourcing was enabled or `Unknown`.
 #[fuchsia::test(logging = false)]
 async fn test_recover_from_reset_preserves_confirmed_off_source_state() {
     let scope = fasync::Scope::new();
@@ -1811,10 +1811,10 @@ async fn test_recover_from_reset_preserves_confirmed_off_source_state() {
     assert!(!tcpc.is_disabled());
     assert!(!tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 0);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 0);
 
     // 2. Actively sourcing before reset: post-reset cut failure self-disables with
-    // `VbusSourceStuck`.
+    // `SourceStuck`.
     tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.set_cc(OPEN);
     tcpc.set_vbus_present(false);
@@ -1828,15 +1828,15 @@ async fn test_recover_from_reset_preserves_confirmed_off_source_state() {
     assert!(tcpc.recover_from_reset(None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 1);
 
-    // 3. `Unknown` before reset: post-reset cut failure also self-disables with `VbusSourceStuck`.
+    // 3. `Unknown` before reset: post-reset cut failure also self-disables with `SourceStuck`.
     let unknown = FakeTcpc::new(&scope, OPEN);
     unknown.hw().faults.source_disable = Fault::Always;
     assert!(unknown.recover_from_reset(None).await.is_err());
     assert_eq!(unknown.typec_state(), TypecState::Disabled);
     assert!(unknown.is_vbus_source_enabled());
-    assert_eq!(unknown.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(unknown.telemetry().source_stuck_count, 1);
 }
 
 /// Verifies that a second `sync_initial_state` while already in `Attached.SRC` returns `None` from

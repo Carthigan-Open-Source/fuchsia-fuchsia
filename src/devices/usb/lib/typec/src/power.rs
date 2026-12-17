@@ -115,6 +115,8 @@ pub(crate) struct HardwareState {
     pub(crate) last_role_write_at: Option<fasync::BootInstant>,
     /// Cached state written through [`crate::PortController::write_vbus_source`].
     pub(crate) vbus_source: SourceState,
+    /// Cached state written through [`crate::PortController::write_vconn`].
+    pub(crate) vconn: SourceState,
     /// Cached state of [`crate::PortController::write_vbus_discharge`].
     pub(crate) vbus_discharge: PowerPathState,
     /// Cached state of [`crate::PortController::write_vbus_sink`].
@@ -133,6 +135,7 @@ impl HardwareState {
             role_control: None,
             last_role_write_at: None,
             vbus_source: SourceState::Unknown,
+            vconn: SourceState::Unknown,
             vbus_discharge: PowerPathState::Unknown,
             vbus_sink: PowerPathState::Unknown,
             vbus_seen_below_present: false,
@@ -144,19 +147,34 @@ impl HardwareState {
         matches!(self.vbus_source, SourceState::Enabled)
     }
 
+    pub(crate) const fn is_vconn_enabled(&self) -> bool {
+        matches!(self.vconn, SourceState::Enabled)
+    }
+
+    pub(crate) const fn is_any_source_enabled(&self) -> bool {
+        self.is_source_enabled() || self.is_vconn_enabled()
+    }
+
     pub(crate) const fn is_source_confirmed_off(&self) -> bool {
         matches!(self.vbus_source, SourceState::Off)
     }
 
+    pub(crate) const fn is_vconn_confirmed_off(&self) -> bool {
+        matches!(self.vconn, SourceState::Off)
+    }
+
     /// Invalidates cached hardware power-path and termination assumptions after a controller
     /// register reset, preserving [`SourceState::Enabled`] so recovery still cuts an active VBUS
-    /// source and resetting other states to [`SourceState::Unknown`] so recovery re-confirms
-    /// sourcing is off.
+    /// source or VCONN rail and resetting non-enabled VBUS/VCONN states to
+    /// [`SourceState::Unknown`] so recovery re-confirms sourcing is off.
     pub(crate) fn invalidate_after_controller_reset(&mut self) {
         self.role_control = None;
         self.last_role_write_at = None;
         if self.vbus_source != SourceState::Enabled {
             self.vbus_source = SourceState::Unknown;
+        }
+        if self.vconn != SourceState::Enabled {
+            self.vconn = SourceState::Unknown;
         }
         self.vbus_discharge = PowerPathState::Unknown;
         self.vbus_sink = PowerPathState::Unknown;
@@ -566,13 +584,19 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Retries stopping a stuck VBUS source outside `Attached.SRC`, arming residual discharge and
-    /// `vSafe0V` monitoring once cut.
-    pub(crate) async fn retry_stuck_vbus_source(self, context: &str) {
-        if !self.is_vbus_source_enabled() || self.typec_state() == TypecState::AttachedSrc {
+    /// Retries stopping a stuck VBUS or VCONN source outside `Attached.SRC`, arming residual
+    /// discharge and `vSafe0V` monitoring once a stuck VBUS source is cut.
+    pub(crate) async fn retry_stuck_sources(self, context: &str) {
+        let retry_vconn = self.is_vconn_enabled() && !self.state().machine.should_source_vconn();
+        let retry_vbus = self.is_vbus_source_enabled() && !self.typec_state().is_sourcing_vbus();
+        if !retry_vconn && !retry_vbus {
             return;
         }
-        if self.ensure_vbus_source_off().await.is_ok()
+        if retry_vconn {
+            let _ = self.ensure_vconn_off().await;
+        }
+        if retry_vbus
+            && self.ensure_vbus_source_off().await.is_ok()
             && self.state().machine.allows_vsafe0v_disarm()
         {
             let _ = self.arm_residual_vbus_discharge(context).await;
@@ -588,6 +612,20 @@ impl<T: Typec> PortActor<'_, T> {
         retry_once("stop sourcing VBUS", || self.set_vbus_source(false))
             .await
             .inspect_err(|e| log::error!("Failed to stop sourcing VBUS: {e:?}"))
+    }
+
+    /// Ensures VCONN sourcing is off ([`SourceState::Off`]), retrying once on a transient error.
+    pub(crate) async fn ensure_vconn_off(self) -> Result<()> {
+        let (vconn, vconn_source) = {
+            let state = self.state();
+            (state.runner.hw.vconn, state.machine.vconn_source)
+        };
+        if vconn == SourceState::Off || (vconn == SourceState::Unknown && !vconn_source) {
+            return Ok(());
+        }
+        retry_once("stop sourcing VCONN", || self.disable_vconn())
+            .await
+            .inspect_err(|e| log::error!("Failed to stop sourcing VCONN: {e:?}"))
     }
 
     /// Bleeds residual VBUS on our own rail toward `vSafe0V` (`was_sourcing`, an already-armed
@@ -606,8 +644,8 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     /// Cuts VBUS this port was sourcing and starts discharging residual VBUS toward `vSafe0V`
-    /// before partner callbacks run (R2.5 §4.5.2.2.9.2: VBUS must be off within `tVBUSOFF` of
-    /// leaving `Attached.SRC`), returning whether VBUS sourcing is now off.
+    /// (R2.5 §4.5.2.2.9.2: VBUS must be off within `tVBUSOFF`), returning whether VBUS sourcing is
+    /// now off.
     pub(crate) async fn cut_sourced_vbus(self, context: &str) -> bool {
         if !self.is_vbus_source_enabled() {
             return true;
@@ -618,6 +656,85 @@ impl<T: Typec> PortActor<'_, T> {
         } else {
             false
         }
+    }
+
+    /// Cuts VCONN and VBUS this port was sourcing and starts discharging residual VBUS toward
+    /// `vSafe0V` before partner callbacks run (R2.5 §4.5.2.2.9.2: VBUS must be off within `tVBUSOFF`
+    /// of leaving `Attached.SRC`), returning whether both VCONN and VBUS sourcing are now off.
+    pub(crate) async fn cut_sourced_power(self, context: &str) -> bool {
+        let vconn_off = self.ensure_vconn_off().await.is_ok();
+        let vbus_off = self.cut_sourced_vbus(context).await;
+        vconn_off && vbus_off
+    }
+
+    /// Disables VCONN sourcing through [`crate::PortController::write_vconn`]`(None)`.
+    ///
+    /// If disabling fails from [`SourceState::Unknown`], promotes state to [`SourceState::Enabled`]
+    /// and keeps the 240 ms VCONN recovery floor armed. Once a stuck VCONN rail turns off while
+    /// `Disabled`, refreshes `disabled_at` so `tErrorRecovery` starts after VCONN stops.
+    async fn disable_vconn(self) -> Result<()> {
+        debug_assert_ne!(self.state().runner.hw.vconn, SourceState::Off);
+        if let Err(e) = self.write_vconn(None).await {
+            let mut state = self.state();
+            if state.runner.hw.vconn == SourceState::Unknown {
+                state.runner.hw.vconn = SourceState::Enabled;
+                state.runner.was_sourcing_vconn = true;
+            }
+            return Err(e);
+        }
+        let mut state = self.state();
+        let was_enabled = state.runner.hw.vconn == SourceState::Enabled;
+        state.runner.hw.vconn = SourceState::Off;
+        if was_enabled && state.machine.is_disabled() {
+            // R2.5 §4.5.2.2.2.1 & Table 4-34: `ErrorRecovery` must not drive VCONN, so the
+            // 240 ms recovery hold starts once stuck VCONN actually turns off.
+            state.runner.disabled_at = Some(fasync::BootInstant::now());
+        }
+        Ok(())
+    }
+
+    /// Enables VCONN sourcing for `orientation` through [`crate::PortController::write_vconn`].
+    ///
+    /// If enabling fails, performs a best-effort `write_vconn(None)` in case the hardware began
+    /// sourcing VCONN before returning an error, marking [`SourceState::Off`] if that recovery cut
+    /// succeeds or [`SourceState::Enabled`] if it fails.
+    pub(crate) async fn enable_vconn(self, orientation: Orientation) -> Result<()> {
+        if self.state().runner.hw.vconn == SourceState::Enabled {
+            return Ok(());
+        }
+        debug_assert_eq!(self.state().machine.vconn_orientation(), Some(orientation));
+        if !self.is_role_control_synced() {
+            return Err(anyhow::anyhow!(
+                "refusing to source VCONN while ROLE_CONTROL is not synchronized"
+            ));
+        }
+        if self.role_control().is_none_or(|rc| !rc.is_static_rp()) {
+            return Err(anyhow::anyhow!(
+                "refusing to source VCONN without static Rp/Rp ROLE_CONTROL"
+            ));
+        }
+        if let Err(e) = self.write_vconn(Some(orientation)).await {
+            match retry_once("stop sourcing VCONN after failed enable", || self.write_vconn(None))
+                .await
+            {
+                Ok(()) => {
+                    let mut state = self.state();
+                    state.runner.hw.vconn = SourceState::Off;
+                    state.runner.was_sourcing_vconn = true;
+                }
+                Err(stop_err) => {
+                    log::error!("Failed to stop sourcing VCONN after failed enable: {stop_err:?}");
+                    let mut state = self.state();
+                    state.runner.hw.vconn = SourceState::Enabled;
+                    state.runner.was_sourcing_vconn = true;
+                }
+            }
+            return Err(e);
+        }
+        let mut state = self.state();
+        state.runner.hw.vconn = SourceState::Enabled;
+        state.runner.was_sourcing_vconn = true;
+        Ok(())
     }
 
     /// Enables or disables VBUS sourcing through [`crate::PortController::write_vbus_source`].

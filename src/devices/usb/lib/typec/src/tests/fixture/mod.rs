@@ -58,6 +58,14 @@ impl FakeTcpc {
         self.hw().writes.clear_source_writes();
     }
 
+    pub(in crate::tests) fn vconn_writes(&self) -> Vec<Option<fconnector::Orientation>> {
+        self.hw().writes.vconn_writes()
+    }
+
+    pub(in crate::tests) fn clear_vconn_writes(&self) {
+        self.hw().writes.clear_vconn_writes();
+    }
+
     pub(in crate::tests) fn clear_sink_writes(&self) {
         self.hw().writes.clear_sink_writes();
     }
@@ -163,6 +171,18 @@ impl FakeTcpc {
         hook: impl FnMut(bool, &mut HwState) -> Option<Result<()>> + Send + 'static,
     ) {
         self.hooks().write_vbus_source = Some(Box::new(hook));
+    }
+
+    /// Installs an override for `write_vconn`. Runs with `hooks` and `state` locked (calling
+    /// `FakeTcpc` methods inside the hook deadlocks); returning `Some(res)` short-circuits
+    /// `hw_vconn` updates and `WriteLog` recording.
+    pub(in crate::tests) fn on_write_vconn(
+        &self,
+        hook: impl FnMut(Option<fconnector::Orientation>, &mut HwState) -> Option<Result<()>>
+        + Send
+        + 'static,
+    ) {
+        self.hooks().write_vconn = Some(Box::new(hook));
     }
 
     pub(in crate::tests) fn clear_hooks(&self) {
@@ -282,6 +302,9 @@ impl FakeTcpc {
             } else {
                 assert_ne!(hw_sink, Some(true));
             }
+        }
+        if self.is_vconn_enabled() {
+            assert!(matches!(state, TypecState::AttachedSrc | TypecState::Disabled), "{state:?}");
         }
         match state {
             TypecState::AttachedSrc => {
@@ -478,6 +501,37 @@ impl PortController for FakeTcpc {
         Ok(())
     }
 
+    async fn write_vconn(&self, orientation: Option<fconnector::Orientation>) -> Result<()> {
+        let mut hooks = self.hooks();
+        let mut hw = self.hw();
+        if let Some(orientation) = orientation {
+            assert!(
+                hw.hw_role.is_some_and(|rc| !rc.drp && rc.is_static_rp())
+                    && !hw.presented_role.drp
+                    && hw.presented_role.is_static_rp(),
+                "cannot source VCONN without static Rp/Rp ROLE_CONTROL (hw={:?}, presented={:?})",
+                hw.hw_role,
+                hw.presented_role
+            );
+            assert_eq!(
+                hw.raw_cc.orientation(),
+                Some(orientation),
+                "VCONN orientation {orientation:?} must match committed CC orientation"
+            );
+            hw.faults.vconn_enable.check("simulated VCONN enable failure")?;
+        } else {
+            hw.faults.vconn_disable.check("simulated VCONN disable failure")?;
+        }
+        if let Some(hook) = hooks.write_vconn.as_mut()
+            && let Some(res) = hook(orientation, &mut hw)
+        {
+            return res;
+        }
+        hw.hw_vconn = Some(orientation.is_some());
+        hw.writes.push(HwWrite::Vconn(orientation));
+        Ok(())
+    }
+
     async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {
         let mut hw = self.hw();
         if enable {
@@ -560,7 +614,11 @@ impl Typec for FakeTcpc {
             fasync::yield_now().await;
         }
         let source_enabled = self.is_vbus_source_enabled();
+        let vconn_enabled = self.is_vconn_enabled();
         let mut hw = self.hw();
+        if vconn_enabled {
+            assert_eq!(hw.hw_vconn, Some(true));
+        }
         hw.source_enabled_at_attach = Some(source_enabled);
         hw.faults.attach.check("simulated attach failure")?;
         hw.events.push(CallbackEvent::Attached { role, lease: wake_lease.is_some() });
@@ -612,6 +670,7 @@ impl Typec for FakeTcpc {
         hw.faults.clear_until_reset();
         hw.toggling = false;
         hw.hw_discharge = None;
+        hw.hw_vconn = None;
         hw.hw_discharge_bleeding = false;
         hw.hw_sink = None;
         hw.hw_role = None;

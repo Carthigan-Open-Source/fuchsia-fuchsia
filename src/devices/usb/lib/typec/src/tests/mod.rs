@@ -16,6 +16,7 @@ mod spec;
 mod try_snk;
 mod vbus;
 mod vbus_discharge;
+mod vconn;
 
 pub(in crate::tests) use crate::port::{
     DEFAULT_DETECTION_RETRY, DEFAULT_DISCHARGE_TIMEOUT, DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_DRP_TRY,

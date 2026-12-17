@@ -162,7 +162,7 @@ async fn test_disable_failure_preserves_sink_session() {
     tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortEnabling { .. }), 0);
 }
 
-/// Verifies that when `FORCE_OPEN` fails during `Attached.SRC`, `cut_sourced_vbus` and
+/// Verifies that when `FORCE_OPEN` fails during `Attached.SRC`, `cut_sourced_power` and
 /// `on_partner_detached` stop VBUS and hold the partner in `AttachWait.SRC` without resampling,
 /// re-sourcing VBUS, or issuing `Look4Connection` against stale terminations.
 #[fuchsia::test(logging = false)]
@@ -353,7 +353,7 @@ async fn test_recover_from_reset_with_stuck_source_disables_port() {
             CallbackEvent::Detached { lease: false },
             CallbackEvent::PortReset { source: true, role_writes, lease: false },
             CallbackEvent::PortDisabled {
-                reason: DisableReason::VbusSourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck { detached_partner: true },
                 role: Some(RoleControl::FORCE_OPEN),
                 lease: false,
             },
@@ -511,7 +511,7 @@ async fn test_recover_from_reset_retries_vbus_source_cut_and_surfaces_persistent
     tcpc.assert_has_event(|e| matches!(e, CallbackEvent::PortReset { source: true, .. }));
 
     // 2. Persistent `write_vbus_source(false)` failure while enabled forces the port into
-    // `Disabled(VbusSourceStuck)` with `FORCE_OPEN` so `Rp` is removed from CC.
+    // `Disabled(SourceStuck)` with `FORCE_OPEN` so `Rp` is removed from CC.
     settle_cc(&tcpc, SRC_CC1).await;
     tcpc.set_cc(OPEN);
     tcpc.set_vsafe0v(false);
@@ -523,7 +523,7 @@ async fn test_recover_from_reset_retries_vbus_source_cut_and_surfaces_persistent
     assert!(!tcpc.is_vbus_discharge_armed());
     assert!(!tcpc.discharge_writes().contains(&true));
     assert_eq!(tcpc.telemetry().reset_recovery_count, 1);
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 1);
 
     // 3. Persistent `write_vbus_source(false)` failure on an already-disabled port with a stuck
     // VBUS source also returns `Err` and skips `reset_recovery_count`.
@@ -634,7 +634,7 @@ async fn test_disable_failure_when_vbus_source_stays_on() {
     tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortEnabling { .. }), 0);
     tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortDisabled { .. }), 1);
     let telemetry = tcpc.telemetry();
-    assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
+    assert_eq!((telemetry.disconnect_count, telemetry.source_stuck_count), (1, 1));
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert!(tcpc.is_vbus_source_enabled());
     assert!(tcpc.set_enabled(true, None).await.is_err());
@@ -778,7 +778,7 @@ async fn test_disabled_state_and_reenable() {
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
-        vbus_source_stuck_count: 0u64,
+        source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,

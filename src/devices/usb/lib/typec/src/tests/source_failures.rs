@@ -685,13 +685,13 @@ async fn test_failed_vbus_cut_disables_port() {
     tcpc.assert_has_event(|e| matches!(e, CallbackEvent::Detached { .. }));
     tcpc.assert_has_event(|e| {
         *e == CallbackEvent::PortDisabled {
-            reason: DisableReason::VbusSourceStuck { detached_partner: true },
+            reason: DisableReason::SourceStuck { detached_partner: true },
             role: Some(RoleControl::FORCE_OPEN),
             lease: false,
         }
     });
     let telemetry = tcpc.telemetry();
-    assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
+    assert_eq!((telemetry.disconnect_count, telemetry.source_stuck_count), (1, 1));
 
     tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.set_enabled(true, None).await.unwrap();
@@ -739,7 +739,7 @@ async fn test_vbus_fault_with_stuck_source_disables_port() {
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.sink_writes().is_empty());
     let telemetry = tcpc.telemetry();
-    assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
+    assert_eq!((telemetry.disconnect_count, telemetry.source_stuck_count), (1, 1));
     tcpc.hw().faults.source_disable = Fault::Ok;
 }
 
@@ -780,7 +780,7 @@ async fn test_vbus_fault_while_disabled_with_stuck_source_cuts_and_discharges() 
     assert!(tcpc.is_vbus_discharge_armed());
     assert!(tcpc.events().is_empty());
     let telemetry = tcpc.telemetry();
-    assert_eq!((telemetry.vbus_fault_count, telemetry.vbus_source_stuck_count), (2, 1));
+    assert_eq!((telemetry.vbus_fault_count, telemetry.source_stuck_count), (2, 1));
 
     // With VBUS sourcing now off, another fault alert while disabled is a no-op.
     tcpc.handle_vbus_fault(None).await.unwrap();
@@ -1032,7 +1032,7 @@ fn test_attach_wait_src_disarm_retry_reentry_full_window_and_single_count() {
 }
 
 /// Verifies that `recover_from_reset` while already `Disabled` with stuck VBUS (not confirmed off
-/// before reset) avoids double-counting `vbus_source_stuck_count`, keeps the port disabled, and
+/// before reset) avoids double-counting `source_stuck_count`, keeps the port disabled, and
 /// recovers on a later alert or `set_enabled(true)`.
 #[fuchsia::test(logging = false)]
 fn test_recover_from_reset_while_disabled_with_stuck_source_retries_cut_on_alert() {
@@ -1045,20 +1045,20 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_retries_cut_on_alert
     h.sync(None).unwrap();
 
     // 1. Client `set_enabled(false)` leaves VBUS stuck (`Enabled`); a controller reset retries the
-    // cut without double-counting `vbus_source_stuck_count`, and a later VBUS alert stops it
+    // cut without double-counting `source_stuck_count`, and a later VBUS alert stops it
     // while keeping the port disabled.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     h.tcpc.hw().faults.source_disable = Fault::Always;
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
-    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(h.tcpc.telemetry().source_stuck_count, 1);
 
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.is_vbus_source_enabled());
-    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(h.tcpc.telemetry().source_stuck_count, 1);
 
     h.tcpc.hw().faults.source_disable = Fault::Ok;
     h.vbus_alert(None).unwrap();
@@ -1066,7 +1066,7 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_retries_cut_on_alert
     assert!(h.tcpc.is_disabled());
     assert_eq!(h.tcpc.pending_timer(), "none");
 
-    // 2. `VbusSourceStuck` self-disable preserves `vbus_source_stuck_count` across a reset and
+    // 2. `SourceStuck` self-disable preserves `source_stuck_count` across a reset and
     // recovers cleanly on `set_enabled(true)`.
     h.tcpc.set_cc(OPEN);
     let tcpc = Arc::clone(&h.tcpc);
@@ -1075,12 +1075,12 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_retries_cut_on_alert
     h.tcpc.hw().faults.source_disable = Fault::Always;
     h.cc_alert(OPEN, None).unwrap();
     assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 2);
+    assert_eq!(h.tcpc.telemetry().source_stuck_count, 2);
 
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
     assert!(h.tcpc.is_disabled());
-    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 2);
+    assert_eq!(h.tcpc.telemetry().source_stuck_count, 2);
 
     h.tcpc.hw().faults.source_disable = Fault::Ok;
     let tcpc = Arc::clone(&h.tcpc);
@@ -1545,12 +1545,12 @@ fn test_pre_sync_boot_source_cut_failure_blocks_enable_hold() {
         }
         assert!(h.tcpc.is_disabled());
         assert!(h.tcpc.is_vbus_source_enabled());
-        assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
+        assert_eq!(h.tcpc.telemetry().source_stuck_count, 1);
         let inspector = fuchsia_inspect::Inspector::default();
         h.tcpc.record_typec_inspect(inspector.root());
         h.run(async {
             assert_data_tree!(inspector, root: contains {
-                disabled_reason: "vbus_source_stuck",
+                disabled_reason: "source_stuck",
             });
         });
         assert_eq!(h.tcpc.pending_timer(), "none");
@@ -1603,8 +1603,8 @@ fn test_reset_during_enable_hold_refreshes_hold_and_preserves_lease() {
 }
 
 /// Verifies that calling `set_enabled(true)` while enabled-but-unsynced with a failing boot
-/// VBUS-source cut self-disables (`VbusSourceStuck`) and increments `enable_failure_count` and
-/// `vbus_source_stuck_count`, and that retrying `set_enabled(true)` once the fault clears cuts
+/// VBUS-source cut self-disables (`SourceStuck`) and increments `enable_failure_count` and
+/// `source_stuck_count`, and that retrying `set_enabled(true)` once the fault clears cuts
 /// VBUS before entering `EnableHold` and completes after `tErrorRecovery`.
 #[fuchsia::test(logging = false)]
 fn test_enabled_unsynced_enable_boot_source_cut_failure_self_disables() {
@@ -1628,17 +1628,17 @@ fn test_enabled_unsynced_enable_boot_source_cut_failure_self_disables() {
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.telemetry().enable_failure_count, enable_failures_before + 1);
-    assert_eq!(h.tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(h.tcpc.telemetry().source_stuck_count, 1);
     let inspector = fuchsia_inspect::Inspector::default();
     h.tcpc.record_typec_inspect(inspector.root());
     h.run(async {
         assert_data_tree!(inspector, root: contains {
-            disabled_reason: "vbus_source_stuck",
+            disabled_reason: "source_stuck",
         });
     });
     assert!(matches!(
         h.tcpc.events().last(),
-        Some(CallbackEvent::PortDisabled { reason: DisableReason::VbusSourceStuck { .. }, .. })
+        Some(CallbackEvent::PortDisabled { reason: DisableReason::SourceStuck { .. }, .. })
     ));
     assert_eq!(h.tcpc.pending_timer(), "none");
 

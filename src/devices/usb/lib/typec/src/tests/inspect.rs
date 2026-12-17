@@ -79,7 +79,7 @@ async fn test_inspect_sink_rp_level() {
         sink_attach_failure_count: 0u64,
         sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
-        vbus_source_stuck_count: 0u64,
+        source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
@@ -264,6 +264,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         port_type: "drp",
         try_role: "none",
         vbus_source_enabled: false,
+        vconn_enabled: false,
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
@@ -277,8 +278,9 @@ async fn test_port_config_and_minimal_trait_impl() {
         sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
         vbus_fault_count: 0u64,
+        vconn_fault_count: 0u64,
         source_supply_lost_count: 0u64,
-        vbus_source_stuck_count: 0u64,
+        source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
@@ -471,7 +473,7 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
 }
 
 /// Verifies that Inspect exports `disabled_reason` (`requested`, `enable_failed`,
-/// `vbus_source_stuck`), preserves `vbus_source_stuck` if an alert clears the stuck source while
+/// `source_stuck`), preserves `source_stuck` if an alert clears the stuck source while
 /// disabled, updates it on an explicit `set_enabled(false)`, and omits it once enabled.
 #[fuchsia::test(logging = false)]
 async fn test_inspect_disabled_reason_tracks_disable_causes() {
@@ -502,14 +504,14 @@ async fn test_inspect_disabled_reason_tracks_disable_causes() {
     let hierarchy = fuchsia_inspect::reader::read(&reenabled).await.expect("read Inspect");
     assert!(hierarchy.get_property("disabled_reason").is_none());
 
-    // 3. Stuck VBUS source reports `"vbus_source_stuck"` and keeps it across alert recovery while
+    // 3. Stuck VBUS source reports `"source_stuck"` and keeps it across alert recovery while
     // disabled until an explicit `set_enabled(false)` or `set_enabled(true)` succeeds.
     settle_cc(&tcpc, SRC_CC1).await;
     tcpc.hw().faults.source_disable = Fault::Always;
     settle_cc(&tcpc, OPEN).await;
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
         typec_state: "Disabled",
-        disabled_reason: "vbus_source_stuck",
+        disabled_reason: "source_stuck",
     });
 
     tcpc.hw().faults.source_disable = Fault::Ok;
@@ -517,7 +519,7 @@ async fn test_inspect_disabled_reason_tracks_disable_causes() {
     assert!(!tcpc.is_vbus_source_enabled());
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
         typec_state: "Disabled",
-        disabled_reason: "vbus_source_stuck",
+        disabled_reason: "source_stuck",
     });
 
     tcpc.set_enabled(false, None).await.unwrap();

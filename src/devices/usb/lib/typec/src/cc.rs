@@ -357,6 +357,16 @@ impl CcStatus {
             )
     }
 
+    /// Returns `true` when one CC pin senses `SRC.Rd` and the other senses `SRC.Ra` (active-cable
+    /// `VCONN` load in `Attached.SRC`, R2.5 §4.5.2.2.9.1).
+    pub(crate) const fn has_rd_and_ra(self) -> bool {
+        !self.looking4connection
+            && matches!(
+                (self.cc1, self.cc2),
+                (CcPinState::SrcRd, CcPinState::SrcRa) | (CcPinState::SrcRa, CcPinState::SrcRd)
+            )
+    }
+
     /// Returns `true` if `SRC.Rd` is sensed on one or both CC pins without mixed Sink states and
     /// the port is not toggling (R2.5 §4.5.2.2.13.2).
     pub(crate) const fn has_rd(self) -> bool {
