@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import typing
+from collections.abc import Collection
 from typing import Any
 
 from honeydew import errors as honeydew_errors
@@ -56,6 +57,12 @@ _BAD_XHCI_PREFIXES = (
     "not bound (or inspect unavailable)",
     "unknown",
 )
+# Legacy dashboard tags that are always errors even when no USB functions are
+# active (where Connected on Cable and Powered / Address 0 on USB Peripheral
+# are expected).
+_EMPTY_BAD_HEALTH_TAGS = ("[ERROR]", "[UNKNOWN]", "[DISCONN]", "[SUSPENDED]")
+_EMPTY_BAD_CONTROLLER_TAGS = ("[CONNECTED]", "[ADDRESS]")
+_EMPTY_FUNCTION_LABELS = ("ADB", "CDC Ethernet", "VSOCK")
 # EP0 OUT and IN. Control endpoints stall by design to reject requests.
 _DWC3_EP0 = ("endpoint-0x00", "endpoint-0x01")
 # How `usb-cli diag` prints a DWC3 endpoint type, e.g. "2 (Bulk)".
@@ -176,6 +183,91 @@ def find_diag_problems(output: str) -> list[str]:
         if _is_bad_dashboard_line(line)
     ]
     return errors + find_stuck_endpoints(parse_dwc3_endpoints(output))
+
+
+def _is_bad_empty_dashboard_line(line: str) -> bool:
+    """Returns True if a dashboard line reports an error for an empty USB config.
+
+    Matches both legacy bracketed status tags and the tag-free ``Key: Value``
+    dashboard format emitted by ``usb-cli``.
+    """
+    if any(tag in line for tag in _EMPTY_BAD_HEALTH_TAGS):
+        return True
+    if "USB Controller:" in line and any(
+        tag in line for tag in _EMPTY_BAD_CONTROLLER_TAGS
+    ):
+        return True
+    key, colon, raw_value = line.strip().partition(":")
+    if not colon:
+        return False
+    value = raw_value.strip()
+    value_lower = value.lower()
+    if key == "Cable":
+        return value in ("Disconnected", "Unknown")
+    if key == "Data Role":
+        return value in ("None", "Unknown")
+    if key in ("USB Peripheral", "USB Controller"):
+        return not (
+            value_lower == "powered" or value_lower.startswith("powered ")
+        )
+    if key in _EMPTY_FUNCTION_LABELS:
+        return value_lower.startswith(_BAD_FUNCTION_PREFIXES)
+    if key == "xHCI Host":
+        return value_lower.startswith(_BAD_XHCI_PREFIXES)
+    return False
+
+
+def _function_is_not_configured(
+    dashboard_lines: list[str], fn_label: str
+) -> bool:
+    """Returns True if `fn_label` reports Not configured (or legacy [DISABLED])."""
+    expected_key = fn_label.rstrip(":")
+    for line in dashboard_lines:
+        key, colon, raw_value = line.strip().partition(":")
+        if not colon:
+            continue
+        value = raw_value.strip()
+        if key == expected_key and (
+            value == "Not configured" or value.startswith("Not configured ")
+        ):
+            return True
+        if f"{expected_key}:" in line and "[DISABLED]" in line:
+            return True
+    return False
+
+
+def find_empty_diag_problems(
+    output: str,
+    function_labels: Collection[str] = _EMPTY_FUNCTION_LABELS,
+) -> list[str]:
+    """Returns problems in `usb-cli diag` output for an empty USB config."""
+    dashboard = KERNEL_LOG_RE.sub("", output).split(_DIAG_INSPECT_HEADER)[0]
+    dashboard_lines = dashboard.splitlines()
+    problems = [
+        stripped
+        for line in dashboard_lines
+        if _is_bad_empty_dashboard_line(line) and (stripped := line.strip())
+    ]
+    for fn_label in function_labels:
+        expected_key = fn_label.rstrip(":")
+        if not _function_is_not_configured(dashboard_lines, expected_key):
+            problems.append(
+                f"Expected {expected_key} to report Not configured in empty"
+                " config"
+            )
+    endpoints = parse_dwc3_endpoints(output)
+    problems.extend(find_stuck_endpoints(endpoints))
+    enabled_eps = [
+        name
+        for name in sorted(endpoints)
+        if _get(endpoints, name).get("enabled") is True
+    ]
+    if enabled_eps:
+        problems.append(
+            "Expected all DWC3 endpoints disabled in empty config, got "
+            f"{enabled_eps}"
+        )
+    return problems
 
 
 def find_stuck_endpoints(endpoints: dict[str, Any]) -> list[str]:
@@ -401,4 +493,37 @@ def find_dut_diag_problems(
         problems = []
     if problems:
         _LOGGER.warning("usb-cli diag output: %s", output)
+    return problems, output
+
+
+def find_dut_empty_diag_problems(
+    dut: Any,
+    *,
+    timeout_sec: float = DIAG_TIMEOUT_SEC,
+    function_labels: Collection[str] = _EMPTY_FUNCTION_LABELS,
+) -> tuple[list[str], str]:
+    """Runs `usb-cli diag` over serial and returns empty-config problems.
+
+    Retries up to `_MAX_DIAG_ATTEMPTS` times so interleaved serial log lines do
+    not cause false positives on a single read.
+    """
+    output = ""
+    problems: list[str] = []
+    for attempt in range(1, _MAX_DIAG_ATTEMPTS + 1):
+        if attempt > 1:
+            time.sleep(_DIAG_RETRY_DELAY_SEC)
+        output = run_usb_cli_diag(dut, over_ffx=False, timeout_sec=timeout_sec)
+        problems = find_empty_diag_problems(
+            output, function_labels=function_labels
+        )
+        if not problems:
+            return [], output
+        _LOGGER.warning(
+            "Empty-config usb-cli diag check failed on attempt %d/%d "
+            "(retrying in case of interleaved serial log lines): %s",
+            attempt,
+            _MAX_DIAG_ATTEMPTS,
+            problems,
+        )
+    _LOGGER.warning("usb-cli diag output: %s", output)
     return problems, output

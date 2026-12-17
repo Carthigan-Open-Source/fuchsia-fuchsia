@@ -54,6 +54,21 @@ class UsbConfigTest(unittest.TestCase):
         dut.reboot.assert_not_called()
         dut.ffx.run_shell_cmd.assert_not_called()
 
+    def test_set_usb_config_empty_and_none_dispatch(self) -> None:
+        for config_arg, expected_cmd in (
+            ("", "usb-cli set-config ''"),
+            ("none", "usb-cli set-config none"),
+        ):
+            with self.subTest(config_arg=config_arg):
+                dut = mock.MagicMock()
+                dut.serial.send_and_recv.return_value = "[usb-cli:DONE]"
+                usb_config.set_usb_config(dut, config_arg)
+                dut.serial.send_and_recv.assert_called_once_with(
+                    cmd=expected_cmd,
+                    stop_tokens=("[usb-cli:DONE]", "[usb-cli:ERROR]"),
+                    timeout_sec=8.0,
+                )
+
     def test_notify_intentional_disconnect_notifies_all_transports(
         self,
     ) -> None:

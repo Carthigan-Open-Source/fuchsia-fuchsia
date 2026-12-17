@@ -2,14 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Switches the DUT through every USB peripheral config.
+"""Switches the DUT through every USB peripheral config, including empty.
 
 Starting from the config the DUT boots with, e.g. `cdc,adb,vsock`, the test
 runs `usb-cli set-config` for every non-empty subset of those functions, in
 every order. After each switch it checks that the DUT reports the new config,
-that the host sees the right interfaces, that CDC and ADB carry traffic, and
-that `usb-cli diag` shows no health errors or stuck DWC3 endpoints. Finally it
-restores the starting config.
+that the host sees the right interfaces, that FFX and ADB carry traffic, and
+that `usb-cli diag` shows no health errors or stuck DWC3 endpoints. It then
+clears all functions via both `""` and `"none"`, checking host de-enumeration,
+empty `get-config`, and serial `usb-cli diag`, and restores both a single
+function and the starting config.
 
 This guards against a bug where each DWC3 endpoint kept the TRB ring that it
 got when first enabled after boot. An endpoint that was Interrupt then wedged
@@ -38,6 +40,7 @@ from usb_lib import sysfs_usb
 from usb_lib.sysfs_usb import find_host_device
 from usb_lib.usb_cli_diag import (
     find_dut_diag_problems,
+    find_dut_empty_diag_problems,
     get_endpoint_bytes,
     get_endpoint_types,
     parse_dwc3_endpoints,
@@ -152,6 +155,21 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         for config in matrix:
             self._switch_to(config)
             self._check(config)
+
+        # Verify clearing all USB peripheral functions via both "" and "none",
+        # checking host de-enumeration, empty get-config, and serial diag, and
+        # restoring both a single function and the full starting configuration.
+        self._switch_to_empty("")
+        self._check_empty()
+        self._switch_to([self._initial[0]])
+        self._check([self._initial[0]])
+        self._switch_to_empty("none")
+        self._check_empty()
+        self._switch_to(self._initial)
+        errors_before = expects.recorder.error_count
+        self._check(self._initial)
+        if expects.recorder.error_count == errors_before:
+            self._switched = False
         if self._triggers:
             _LOGGER.info(
                 "DWC3 endpoints that were Interrupt when first seen and then "
@@ -258,6 +276,75 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
             ) from e
         _LOGGER.info("Switched to %s in %.1fs", label, time.monotonic() - start)
 
+    def _switch_to_empty(self, config_arg: str = "") -> None:
+        """Clears all USB functions via `set-config` and waits for host detach.
+
+        Args:
+            config_arg: Empty-config argument to pass to `usb-cli set-config`
+                (e.g. `""` or `"none"`).
+
+        Raises:
+            signals.TestFailure: If the host still sees the USB device after
+                `_ENUMERATION_TIMEOUT_SEC`.
+        """
+        prev_label = ",".join(self._current) or "<empty>"
+        _LOGGER.info(
+            "Switching USB config from %s to <empty> (arg=%r)",
+            prev_label,
+            config_arg,
+        )
+        start = time.monotonic()
+        self._current = []
+        self._switched = True
+        set_usb_config(self.dut, config_arg)
+        self._set_transports_for_config([])
+
+        deadline = time.monotonic() + _ENUMERATION_TIMEOUT_SEC
+        while True:
+            device = find_host_device(self._serial)
+            if device is None:
+                break
+            if time.monotonic() > deadline:
+                raise signals.TestFailure(
+                    f"The host still saw {self._serial} ({device}) "
+                    f"{_ENUMERATION_TIMEOUT_SEC}s after switching to empty "
+                    f"({config_arg!r}). "
+                    f"{self._describe_diag('<empty>', empty=True)}. "
+                    "Host devices: "
+                    f"{sysfs_usb.describe_usb_devices(target_vid=GOOGLE_USB_VID)}"
+                )
+            time.sleep(0.5)
+        _LOGGER.info(
+            "Cleared USB config (%r) in %.1fs",
+            config_arg,
+            time.monotonic() - start,
+        )
+
+    def _check_empty(self) -> None:
+        """Checks that the empty USB config is reported cleanly and detached."""
+        with _expect_no_raises("[<empty>] usb-cli get-config"):
+            reported = self._get_config()
+            asserts.assert_equal(
+                reported.get("configurations"), [], "configurations"
+            )
+            asserts.assert_equal(
+                (reported.get("id_vendor"), reported.get("id_product")),
+                (GOOGLE_USB_VID, 0),
+                "VID, PID",
+            )
+        with _expect_no_raises("[<empty>] host de-enumerated"):
+            asserts.assert_is_none(
+                find_host_device(self._serial),
+                "Expected host USB device to remain de-enumerated",
+            )
+        with _expect_no_raises("[<empty>] usb-cli diag"):
+            self._check_empty_diag()
+
+    def _check_empty_diag(self) -> None:
+        """Checks `usb-cli diag` over serial when no USB functions are configured."""
+        problems = self._run_diag("<empty>", over_ffx=False, empty=True)
+        asserts.assert_false(problems, f"usb-cli diag: {problems}")
+
     def _check(self, config: list[str]) -> None:
         """Checks that `config` works. Records failures and carries on."""
         label = ",".join(config)
@@ -325,26 +412,33 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         )
         asserts.assert_false(problems, f"usb-cli diag: {problems}")
 
-    def _describe_diag(self, label: str) -> str:
+    def _describe_diag(self, label: str, *, empty: bool = False) -> str:
         """Runs `usb-cli diag` over serial, and says what it shows.
 
         For when the DUT doesn't come back, so it skips FFX, and it doesn't
         raise if the serial command fails.
         """
         try:
-            problems = self._run_diag(label, over_ffx=False)
+            problems = self._run_diag(label, over_ffx=False, empty=empty)
         except honeydew_errors.HoneydewError as e:
             return f"usb-cli diag over serial failed too: {e}"
         if not problems:
             return "usb-cli diag over serial shows no problems"
         return f"usb-cli diag over serial: {problems}"
 
-    def _run_diag(self, label: str, over_ffx: bool) -> list[str]:
+    def _run_diag(
+        self, label: str, over_ffx: bool, *, empty: bool = False
+    ) -> list[str]:
         """Runs `usb-cli diag`, and returns the problems that it shows.
 
         Also logs the DWC3 endpoint types.
         """
-        problems, output = find_dut_diag_problems(self.dut, over_ffx=over_ffx)
+        if empty:
+            problems, output = find_dut_empty_diag_problems(self.dut)
+        else:
+            problems, output = find_dut_diag_problems(
+                self.dut, over_ffx=over_ffx
+            )
         self._log_endpoint_types(label, output)
         return problems
 
