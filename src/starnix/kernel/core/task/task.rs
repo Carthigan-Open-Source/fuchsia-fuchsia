@@ -380,6 +380,10 @@ impl TaskMutableState {
         matches!(self.run_state, RunState::Frozen(_))
     }
 
+    pub fn has_pending_freeze(&self) -> bool {
+        self.kernel_signals.iter().any(|sig| matches!(sig, KernelSignal::Freeze(_)))
+    }
+
     #[cfg(test)]
     pub fn kernel_signals_for_test(&self) -> &VecDeque<KernelSignal> {
         &self.kernel_signals

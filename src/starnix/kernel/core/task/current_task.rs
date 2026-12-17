@@ -2026,13 +2026,6 @@ impl CurrentTask {
         let pid;
         let mut pids = kernel.pids.lock();
 
-        // Lock the cgroup process hierarchy so that the parent process cannot move to a different
-        // cgroup while a new task or thread_group is created. This may be unnecessary if
-        // CLONE_INTO_CGROUP is implemented and passed in.
-        let mut cgroup2_pid_table = kernel.cgroups.lock_cgroup2_pid_table();
-        // Create a `KernelSignal::Freeze` to put onto the new task, if the cgroup is frozen.
-        let child_freeze_signal = cgroup2_pid_table.maybe_create_freeze_signal(&self.pid);
-
         let command;
         let creds;
         let scheduler_state;
@@ -2111,17 +2104,10 @@ impl CurrentTask {
                 std::mem::drop(caller_state);
 
                 task_info.thread_group.attach_to_parent(&parent, creator_task, &pids);
-                cgroup2_pid_table.inherit_cgroup(self.thread_group(), &task_info.thread_group);
 
                 task_info
             }
         };
-
-        // Drop the lock on the cgroup pid_table before creating the TaskBuilder.
-        // If the TaskBuilder creation fails, the TaskBuilder is dropped, which calls
-        // ThreadGroup::remove. ThreadGroup::remove takes the cgroup pid_table lock, causing
-        // a cyclic lock dependency.
-        std::mem::drop(cgroup2_pid_table);
 
         // Only create the vfork event when the caller requested CLONE_VFORK.
         let vfork_event = if clone_vfork { Some(Arc::new(zx::Event::create())) } else { None };
@@ -2158,68 +2144,74 @@ impl CurrentTask {
             None,
         ));
         child.security_state = security::task_alloc_current_state(self);
-        let parent_cpuset_path = self.read().cpuset_path.clone();
-        {
-            let mut child_state = child.task.write();
-            child_state.cpuset_path = parent_cpuset_path;
-            if let Some(freeze_signal) = child_freeze_signal {
-                child_state.enqueue_kernel_signal(freeze_signal);
-            }
-        }
 
         release_on_error!(child, {
             // Sync seccomp before `pids.add_task()` in both branches so lock-free readers (like
             // `/proc/<pid>/status`) never see `child` without its inherited `no_new_privs` and
             // seccomp state.
             //
-            // Drop the pids lock as soon as possible after publishing the child. Destroying the
-            // child and removing it from the pids table itself requires the pids lock, so an early
-            // exit would cause a self deadlock.
-            if clone_thread {
-                // Hold the thread group write lock across syncing seccomp and adding `child` to the
-                // thread group, so a concurrent `SECCOMP_FILTER_FLAG_TSYNC` either runs before the
-                // sync (and `child` inherits its filter) or sees `child` in the thread group.
-                let mut tg_state = self.thread_group().write();
-                child.sync_seccomp_from(&self.task, tg_state.as_ref());
-                pids.add_task(pid, Arc::clone(&child.task));
-                tg_state.add_task(&child.task)?;
-                std::mem::drop(tg_state);
-                std::mem::drop(pids);
-            } else {
-                {
-                    let caller_state = self.thread_group().read();
-                    child.sync_seccomp_from(&self.task, caller_state.as_ref());
-                    // Copy `next_seccomp_filter_id` here under `caller_state` rather than in
-                    // `ThreadGroup::new()`. `add_seccomp_filter()` allocates filter IDs before
-                    // taking the thread group write lock, so reading it after `sync_seccomp_from()`
-                    // keeps the child's counter ahead of any filter installed by a concurrent
-                    // `TSYNC`.
-                    child
-                        .thread_group()
-                        .next_seccomp_filter_id
-                        .add(self.thread_group().next_seccomp_filter_id.get());
+            // Hold `cgroup2_pid_table` across publication so concurrent cgroup v2 migrations
+            // can't miss `child`, race ahead of `inherit_cgroup`, or leave its `cpuset_path`
+            // stale. Keep this guard inside `release_on_error!`: the macro runs its body in a
+            // closure, so locals drop before `child.release()` calls `ThreadGroup::remove`
+            // (which re-acquires `cgroup2_pid_table` and `pids`).
+            //
+            // Drop both locks as soon as possible after publishing the child.
+            {
+                let mut cgroup2_pid_table = kernel.cgroups.lock_cgroup2_pid_table();
+                let cpuset_path = self.read().cpuset_path.clone();
+                child.write().cpuset_path = cpuset_path;
+                if clone_thread {
+                    {
+                        // Hold the thread group write lock across syncing seccomp and adding
+                        // `child` to the thread group, so a concurrent `SECCOMP_FILTER_FLAG_TSYNC`
+                        // either runs before the sync (and `child` inherits its filter) or sees
+                        // `child` in the thread group.
+                        let mut tg_state = self.thread_group().write();
+                        child.sync_seccomp_from(&self.task, tg_state.as_ref());
+                        pids.add_task(pid, Arc::clone(&child.task));
+                        tg_state.add_task(&child.task)?;
+                    }
+                    cgroup2_pid_table.maybe_freeze_new_task(&child);
+                } else {
+                    {
+                        let caller_state = self.thread_group().read();
+                        child.sync_seccomp_from(&self.task, caller_state.as_ref());
+                        // Copy `next_seccomp_filter_id` here under `caller_state` rather than in
+                        // `ThreadGroup::new()`. `add_seccomp_filter()` allocates filter IDs before
+                        // taking the thread group write lock, so reading it after
+                        // `sync_seccomp_from()` keeps the child's counter ahead of any filter
+                        // installed by a concurrent `TSYNC`.
+                        child
+                            .thread_group()
+                            .next_seccomp_filter_id
+                            .add(self.thread_group().next_seccomp_filter_id.get());
+                    }
+
+                    pids.add_task(pid, Arc::clone(&child.task));
+
+                    #[cfg(any(test, debug_assertions))]
+                    {
+                        // Take the lock on the thread group and its child in the correct order to
+                        // ensure any wrong ordering will trigger the tracing-mutex at the right
+                        // call site.
+                        let _l1 = self.thread_group().read();
+                        // This allow_subclass is safe because locking parent then child strictly
+                        // follows the top-down traversal of the thread group tree, which cannot
+                        // form cycles.
+                        let _token = starnix_sync::allow_subclass();
+                        let _l2 = child.thread_group().read();
+                    }
+
+                    child.thread_group().add(Arc::clone(&child.task))?;
+                    pids.attach_pgid(&child.thread_group().pgid(), child.thread_group());
+                    pids.attach_sid(&sid_pid, child.thread_group());
+                    cgroup2_pid_table.inherit_cgroup(self.thread_group(), &child);
                 }
+            }
+            std::mem::drop(pids);
 
-                pids.add_task(pid, Arc::clone(&child.task));
-
-                #[cfg(any(test, debug_assertions))]
-                {
-                    // Take the lock on the thread group and its child in the correct order to
-                    // ensure any wrong ordering will trigger the tracing-mutex at the right call
-                    // site.
-                    let _l1 = self.thread_group().read();
-                    // This allow_subclass is safe because locking parent then child strictly
-                    // follows the top-down traversal of the thread group tree, which cannot form
-                    // cycles.
-                    let _token = starnix_sync::allow_subclass();
-                    let _l2 = child.thread_group().read();
-                }
-
-                child.thread_group().add(Arc::clone(&child.task))?;
-                pids.attach_pgid(&child.thread_group().pgid(), child.thread_group());
-                pids.attach_sid(&sid_pid, child.thread_group());
-                std::mem::drop(pids);
-
+            if !clone_thread {
                 // Inherit `controlling_terminal` from the parent now that `child` is attached to
                 // `sid_pid`. Holding `child.thread_group().write()` across `terminal.read()`
                 // ensures any concurrent terminal disassociation or steal either already updated

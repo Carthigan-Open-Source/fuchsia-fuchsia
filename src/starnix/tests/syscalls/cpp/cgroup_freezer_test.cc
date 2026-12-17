@@ -2,12 +2,24 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <new>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -404,6 +416,173 @@ TEST_F(CgroupFreezerTest, MoveProcess) {
   mask_helper_.waitForSignal(SIGUSR1);
 
   EXPECT_TRUE(fork_helper_->WaitForChildren());
+}
+
+// Waits until `cgroup_path` reports frozen and `counter` stays unchanged across a quiescent
+// interval, returning false if `counter` continues advancing past `timeout`.
+bool WaitForFrozenQuiescence(const std::string& cgroup_path, const std::atomic<uint64_t>& counter,
+                             std::chrono::milliseconds timeout) {
+  constexpr auto kQuiescentWindow = std::chrono::milliseconds(15);
+  auto deadline = std::chrono::steady_clock::now() + timeout;
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (!IsCgroupFrozen(cgroup_path)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    uint64_t before = counter.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(kQuiescentWindow);
+    uint64_t after = counter.load(std::memory_order_relaxed);
+    if (before == after) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct ConcurrentFreezeState {
+  std::atomic<bool> stop{false};
+  std::atomic<bool> round_active{false};
+  std::atomic<bool> worker_failed{false};
+  std::atomic<uint64_t> started{0};
+  std::atomic<uint64_t> ticks{0};
+};
+
+template <typename RunRoundFn>
+void RunConcurrentFreezeStress(const std::string& cgroup_path, const char* failure_subject,
+                               RunRoundFn&& run_round) {
+  auto shared_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(
+      sizeof(ConcurrentFreezeState), PROT_READ | PROT_WRITE, MAP_SHARED));
+  auto* shared = new (shared_map.mapping()) ConcurrentFreezeState();
+
+  test_helper::EventFdSem round_start(0);
+  test_helper::EventFdSem round_done(0);
+
+  constexpr int kRounds = 25;
+
+  // Declare after `shared_map` and before `cleanup` so ~ForkHelper() kills and reaps children
+  // (including any reparented grandchildren) after `cleanup` thaws the cgroup and before
+  // `shared_map` is unmapped.
+  test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
+
+  pid_t worker_pid = fork_helper.RunInForkedProcess([&] {
+    auto notify_failed = fit::defer([&] {
+      shared->worker_failed.store(true, std::memory_order_release);
+      round_done.Notify(1);
+    });
+    while (true) {
+      if (round_start.Wait() != 0) {
+        ADD_FAILURE() << "round_start.Wait() failed";
+        return;
+      }
+      if (shared->stop.load(std::memory_order_acquire)) {
+        notify_failed.cancel();
+        break;
+      }
+      if (!run_round(shared)) {
+        return;
+      }
+      round_done.Notify(1);
+    }
+  });
+  ASSERT_THAT(worker_pid, SyscallSucceeds());
+
+  auto cleanup = fit::defer([&] {
+    shared->round_active.store(false, std::memory_order_release);
+    shared->stop.store(true, std::memory_order_release);
+    files::WriteFile(freeze_path(cgroup_path), "0");
+    round_start.Notify(1);
+  });
+
+  AddProcToCgroup(worker_pid, cgroup_path);
+
+  for (int round = 0; round < kRounds; ++round) {
+    shared->started.store(0, std::memory_order_relaxed);
+    shared->round_active.store(true, std::memory_order_release);
+    ASSERT_EQ(round_start.Notify(1), 0);
+
+    // Freeze as soon as the first spawned task starts so remaining creations race with `freeze`.
+    while (shared->started.load(std::memory_order_acquire) == 0 &&
+           !shared->worker_failed.load(std::memory_order_acquire)) {
+      sched_yield();
+    }
+    ASSERT_FALSE(shared->worker_failed.load(std::memory_order_acquire));
+    FreezeCgroup(cgroup_path);
+
+    EXPECT_TRUE(
+        WaitForFrozenQuiescence(cgroup_path, shared->ticks, std::chrono::milliseconds(5000)))
+        << failure_subject << " continued running while cgroup was frozen (round " << round << ")";
+
+    shared->round_active.store(false, std::memory_order_release);
+    ThawCgroup(cgroup_path);
+    ASSERT_EQ(round_done.Wait(), 0);
+    ASSERT_FALSE(shared->worker_failed.load(std::memory_order_acquire));
+  }
+
+  cleanup.cancel();
+  shared->stop.store(true, std::memory_order_release);
+  ASSERT_EQ(round_start.Notify(1), 0);
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(CgroupFreezerTest, ConcurrentThreadCreationAndFreeze) {
+  constexpr int kMaxThreadsPerRound = 32;
+  RunConcurrentFreezeStress(
+      test_cgroup_path(), "Newly cloned thread", [](ConcurrentFreezeState* shared) {
+        std::vector<std::thread> threads;
+        threads.reserve(kMaxThreadsPerRound);
+        for (int i = 0;
+             i < kMaxThreadsPerRound && shared->round_active.load(std::memory_order_acquire); ++i) {
+          threads.emplace_back([shared] {
+            shared->started.fetch_add(1, std::memory_order_release);
+            while (shared->round_active.load(std::memory_order_acquire)) {
+              syscall(SYS_getpid);
+              shared->ticks.fetch_add(1, std::memory_order_relaxed);
+            }
+          });
+        }
+        for (auto& t : threads) {
+          t.join();
+        }
+        return true;
+      });
+}
+
+TEST_F(CgroupFreezerTest, ConcurrentForkAndFreeze) {
+  constexpr int kMaxChildrenPerRound = 8;
+  RunConcurrentFreezeStress(
+      test_cgroup_path(), "Newly forked child", [](ConcurrentFreezeState* shared) {
+        test_helper::ForkHelper child_helper;
+        child_helper.OnlyWaitForForkedChildren();
+        child_helper.KillChildrenOnDestroy();
+        pid_t worker_self = getpid();
+
+        int forked = 0;
+        for (int i = 0;
+             i < kMaxChildrenPerRound && shared->round_active.load(std::memory_order_acquire);
+             ++i) {
+          pid_t pid = child_helper.RunInForkedProcess([shared, worker_self] {
+            shared->started.fetch_add(1, std::memory_order_release);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (getppid() != worker_self) {
+              return;
+            }
+            while (shared->round_active.load(std::memory_order_acquire)) {
+              syscall(SYS_getpid);
+              shared->ticks.fetch_add(1, std::memory_order_relaxed);
+            }
+          });
+          if (pid > 0) {
+            ++forked;
+          }
+        }
+        if (forked == 0) {
+          return false;
+        }
+        EXPECT_TRUE(child_helper.WaitForChildren());
+        return true;
+      });
 }
 
 }  // namespace

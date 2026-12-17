@@ -388,37 +388,32 @@ impl DerefMut for CgroupPidTable {
 }
 
 impl CgroupPidTable {
-    /// Add a newly created `ThreadGroup` to the same cgroup as its parent. Assumes that
-    /// `ThreadGroup` does not have any `Task` associated with it.
-    pub fn inherit_cgroup(&mut self, parent: &ThreadGroup, child: &ThreadGroup) {
-        assert!(child.read().tasks_count() == 0, "threadgroup must be newly created");
+    /// Add a newly published child process to the same cgroup as its parent, enqueuing a
+    /// freeze signal onto its leader task if the cgroup is frozen.
+    pub fn inherit_cgroup(&mut self, parent: &ThreadGroup, child: &Task) {
+        debug_assert!(child.is_leader());
+        let child_tg = child.thread_group();
         if let Some(weak_cgroup) = self.0.get(&parent.leader).cloned() {
             let Some(cgroup) = weak_cgroup.upgrade() else {
                 log_warn!("ignored attempt to inherit a non-existant cgroup");
                 return;
             };
+            let mut state = cgroup.state.lock();
             assert!(
-                self.0.insert(child.leader.clone(), weak_cgroup).is_none(),
+                self.0.insert(child_tg.leader.clone(), weak_cgroup).is_none(),
                 "child pid should not exist when inheriting"
             );
-            // Skip freezer propagation because the `ThreadGroup` is newly created and has no tasks.
-            cgroup.state.lock().processes.insert(child.leader.clone());
+            state.processes.insert(child_tg.leader.clone());
+            state.maybe_freeze_new_task(child);
         }
     }
 
-    /// Creates a new `KernelSignal` for a new `Task`, if that `Task` is added to a frozen cgroup.
-    pub fn maybe_create_freeze_signal(&self, pid: &Pid) -> Option<KernelSignal> {
-        let Some(weak_cgroup) = self.0.get(pid) else {
-            return None;
+    /// Enqueues a freeze signal onto a newly published thread if its process's cgroup is frozen.
+    pub fn maybe_freeze_new_task(&self, child: &Task) {
+        let Some(cgroup) = self.0.get(&child.pid).and_then(Weak::upgrade) else {
+            return;
         };
-        let Some(cgroup) = weak_cgroup.upgrade() else {
-            return None;
-        };
-        let state = cgroup.state.lock();
-        if state.get_effective_freezer_state() != FreezerState::Frozen {
-            return None;
-        }
-        Some(KernelSignal::Freeze(state.create_freeze_waiter()))
+        cgroup.state.lock().maybe_freeze_new_task(child);
     }
 
     /// Remove a `ThreadGroup` from the root cgroup pid table and from the cgroup it is in.
@@ -871,6 +866,22 @@ impl CgroupState {
         {
             send_freeze_signal(&task, self.create_freeze_waiter())
                 .expect("sending freeze signal should not fail");
+        }
+    }
+
+    fn maybe_freeze_new_task(&self, child: &Task) {
+        if self.get_effective_freezer_state() != FreezerState::Frozen {
+            return;
+        }
+        // Create the waiter before locking `child` so we don't nest `WaitQueueImplLock` inside
+        // `TaskMutableStateLock`.
+        let waiter = self.create_freeze_waiter();
+        let mut child_state = child.write();
+        // Check `has_pending_freeze()` too: for `clone_thread`, the child is already in the
+        // thread group, so a concurrent `freeze_thread_group` may have already enqueued one.
+        debug_assert!(child.is_running() && !child_state.is_frozen());
+        if !child.flags().contains(TaskFlags::EXITED) && !child_state.has_pending_freeze() {
+            child_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter));
         }
     }
 
