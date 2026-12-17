@@ -17,7 +17,7 @@ visibility([
     "//products/...",
     "//src/developer/ffx/lib/e2e_emu",
     "//tools/emulator/emulatortest",
-    "//vendor/google/products/...",
+    "//vendor/google/...",
 ])
 
 def _package_from_fuchsia_platform_impl(ctx):
