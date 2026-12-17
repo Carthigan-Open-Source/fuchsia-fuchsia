@@ -805,6 +805,10 @@ impl Header {
     /// for the encoded data length.
     const MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES: usize = 3;
 
+    /// All Body and EndOfBody headers have 3 bytes (1 byte HI, 2 bytes Length) preceding the
+    /// payload.
+    pub(crate) const BODY_PREFIX_LENGTH_BYTES: usize = 3;
+
     pub fn identifier(&self) -> HeaderIdentifier {
         match &self {
             Self::Count(_) => HeaderIdentifier::Count,

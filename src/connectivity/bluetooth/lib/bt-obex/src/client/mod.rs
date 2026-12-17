@@ -34,16 +34,6 @@ pub(crate) trait SrmOperation {
     /// Sets SRM to the provided `mode`.
     fn set_srm(&mut self, mode: SingleResponseMode);
 
-    /// Attempts to enable SRM for the operation by updating the provided `headers` with the SRM
-    /// header.
-    /// Returns Error if `headers` couldn't be updated with SRM, Ok otherwise.
-    fn try_enable_srm(&mut self, headers: &mut HeaderSet) -> Result<(), Error> {
-        let requested_srm = headers.try_add_srm(self.get_srm())?;
-        self.set_srm(requested_srm);
-        trace!(operation:? = Self::OPERATION_TYPE; "Requesting SRM {requested_srm:?}");
-        Ok(())
-    }
-
     /// Checks the provided response `headers` for the SRM flag and updates the local SRM state
     /// for the operation.
     fn check_response_for_srm(&mut self, headers: &HeaderSet) {
@@ -258,7 +248,7 @@ impl ObexClient {
         let mut headers = HeaderSet::new();
         headers.try_add_connection_id(&self.connection_id())?;
 
-        Ok(PutOperation::new(headers, &mut self.transport))
+        Ok(PutOperation::new(headers, &mut self.transport, self.max_tx_packet_size))
     }
 
     /// Initializes a SETPATH Operation to set the current folder on the remote OBEX Server.
