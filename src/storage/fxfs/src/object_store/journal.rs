@@ -6545,6 +6545,112 @@ mod tests {
             h.fs.close().await.unwrap();
         }
     }
+
+    #[fuchsia::test]
+    async fn test_fuzz_journal_oversized_inputs() {
+        // Inputs larger than the preallocated journal extent (256 KiB) must not cause the fuzzer
+        // harness's `fs.close()` flush to fail.
+        super::fuzz_helpers::run_fuzz_journal_bytes(&vec![0u8; 512 * 1024]).await;
+        super::fuzz_helpers::run_fuzz_journal(&vec![JournalRecord::Commit; 300_000]).await;
+
+        // Oversized records near the end of the journal extent (both just over a block after
+        // checksum injection and exceeding `bincode`'s limit) must be rolled back without pushing
+        // `fs.close()` past the preallocated extent.
+        let just_over_block =
+            JournalRecord::DataChecksums(0, 0..4096, Checksums::fletcher(vec![0; 510]), false);
+        let over_bincode_limit =
+            JournalRecord::DataChecksums(0, 0..4096, Checksums::fletcher(vec![0; 1024]), false);
+        let mut check_writer = super::JournalWriter::new(super::BLOCK_SIZE, 0);
+        assert!(check_writer.write_record(&just_over_block).is_err());
+        assert!(check_writer.write_record(&over_bincode_limit).is_err());
+        assert_eq!(check_writer.journal_file_checkpoint().file_offset, 0);
+
+        let mut records = Vec::new();
+        for _ in 0..260 {
+            records.extend(std::iter::repeat_n(JournalRecord::Commit, 1020));
+            records.push(just_over_block.clone());
+            records.push(over_bincode_limit.clone());
+        }
+        super::fuzz_helpers::run_fuzz_journal(&records).await;
+    }
+}
+
+#[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+mod fuzz_helpers {
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes"))]
+    use super::Checksum;
+    #[cfg(any(test, fuzz_target = "fuzz_journal"))]
+    use super::JournalRecord;
+    use super::{BLOCK_SIZE, FxFilesystem, JournalWriter, ReadObjectHandle};
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes"))]
+    use std::io::Write;
+    use storage_device::DeviceHolder;
+    use storage_device::fake_device::FakeDevice;
+
+    async fn run_fuzz_journal_with(write_journal: impl FnOnce(&mut JournalWriter, u64)) {
+        let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        {
+            let journal = fs.journal();
+            let max_offset = journal.handle.get().unwrap().get_size();
+            let mut inner = journal.inner.lock();
+            write_journal(&mut inner.writer, max_offset);
+        }
+        // This won't panic because `write_journal` keeps all buffered bytes within the
+        // preallocated journal extent (`max_offset`), so `Journal::flush` during `close()` cannot
+        // run out of extent space.
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        if let Ok(fs) = FxFilesystem::open(device).await {
+            // `close()` can fail if there were objects to be tombstoned. If the said object is
+            // corrupted, there will be an error when we compact the journal.
+            let _ = fs.close().await;
+        }
+    }
+
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes"))]
+    pub(super) async fn run_fuzz_journal_bytes(input: &[u8]) {
+        run_fuzz_journal_with(|writer, max_offset| {
+            // Writing directly to `writer` bypasses `Journal::pre_commit()`, which normally
+            // extends the journal when approaching the end of its preallocated extent.  Cap the
+            // payload so `writer` (including per-block checksums and `pad_to_block()` on close)
+            // stays within the preallocated extent.
+            let block_size = BLOCK_SIZE.get();
+            let payload_per_block = block_size - std::mem::size_of::<Checksum>() as u64;
+            let offset = writer.journal_file_checkpoint().file_offset;
+            let remaining_in_block = if offset >= max_offset || offset % block_size == 0 {
+                0
+            } else {
+                payload_per_block.saturating_sub(offset % block_size)
+            };
+            let full_blocks = BLOCK_SIZE
+                .align_up(offset)
+                .map_or(0, |aligned| max_offset.saturating_sub(aligned) / block_size);
+            let max_bytes = (remaining_in_block + full_blocks * payload_per_block) as usize;
+            let len = input.len().min(max_bytes);
+            writer.write_all(&input[..len]).expect("write failed");
+        })
+        .await;
+    }
+
+    #[cfg(any(test, fuzz_target = "fuzz_journal"))]
+    pub(super) async fn run_fuzz_journal(input: &[JournalRecord]) {
+        run_fuzz_journal_with(|writer, max_offset| {
+            for record in input {
+                // Writing directly to `writer` bypasses `Journal::pre_commit()`.  `write_record()`
+                // rejects and rolls back any record larger than `BLOCK_SIZE` (including per-block
+                // checksums), and `pad_to_block()` on close pads up to the next block boundary, so
+                // stopping when fewer than `BLOCK_SIZE` bytes remain keeps `writer` within
+                // `max_offset`.
+                if writer.journal_file_checkpoint().file_offset + BLOCK_SIZE.get() > max_offset {
+                    break;
+                }
+                let _ = writer.write_record(record);
+            }
+        })
+        .await;
+    }
 }
 
 #[cfg(fuzz)]
@@ -6552,52 +6658,19 @@ mod fuzz {
     use fuzz::fuzz;
 
     #[fuzz]
-    fn fuzz_journal_bytes(input: Vec<u8>) {
-        use crate::filesystem::FxFilesystem;
-        use fuchsia_async as fasync;
-        use std::io::Write;
-        use storage_device::DeviceHolder;
-        use storage_device::fake_device::FakeDevice;
-
-        fasync::SendExecutorBuilder::new().num_threads(4).build().run(async move {
-            let device = DeviceHolder::new(FakeDevice::new(32768, 512));
-            let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-            fs.journal().inner.lock().writer.write_all(&input).expect("write failed");
-            fs.close().await.expect("close failed");
-            let device = fs.take_device().await;
-            device.reopen(false);
-            if let Ok(fs) = FxFilesystem::open(device).await {
-                // `close()` can fail if there were objects to be tombstoned. If the said object is
-                // corrupted, there will be an error when we compact the journal.
-                let _ = fs.close().await;
-            }
-        });
+    fn fuzz_journal_bytes(input: &[u8]) {
+        let input = input.to_vec();
+        fuchsia_async::SendExecutorBuilder::new()
+            .num_threads(4)
+            .build()
+            .run(async move { super::fuzz_helpers::run_fuzz_journal_bytes(&input).await });
     }
 
     #[fuzz]
     fn fuzz_journal(input: Vec<super::JournalRecord>) {
-        use crate::filesystem::FxFilesystem;
-        use fuchsia_async as fasync;
-        use storage_device::DeviceHolder;
-        use storage_device::fake_device::FakeDevice;
-
-        fasync::SendExecutorBuilder::new().num_threads(4).build().run(async move {
-            let device = DeviceHolder::new(FakeDevice::new(32768, 512));
-            let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-            {
-                let mut inner = fs.journal().inner.lock();
-                for record in &input {
-                    let _ = inner.writer.write_record(record);
-                }
-            }
-            fs.close().await.expect("close failed");
-            let device = fs.take_device().await;
-            device.reopen(false);
-            if let Ok(fs) = FxFilesystem::open(device).await {
-                // `close()` can fail if there were objects to be tombstoned. If the said object is
-                // corrupted, there will be an error when we compact the journal.
-                let _ = fs.close().await;
-            }
-        });
+        fuchsia_async::SendExecutorBuilder::new()
+            .num_threads(4)
+            .build()
+            .run(async move { super::fuzz_helpers::run_fuzz_journal(&input).await });
     }
 }
