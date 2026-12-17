@@ -519,6 +519,14 @@ group("core_realm") {
   deps = [ "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg" ]
 }
 
+group("build_info") {
+  deps = []
+}
+
+group("build_info_vx") {
+  deps = []
+}
+
 group("heapdump_global_collector") {
   deps = []
 }
