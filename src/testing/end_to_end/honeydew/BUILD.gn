@@ -137,7 +137,6 @@ group("functional_tests") {
   if (host_os != "mac") {
     public_deps += [
       ":bazel_functional_tests",
-      "honeydew/affordances/android_diagnostics/tests/functional_tests:tests",
       "honeydew/affordances/android_idle/tests/functional_tests:tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
@@ -173,8 +172,12 @@ group("functional_tests") {
   }
 }
 
+# Honeydew Mobly E2E tests migrated to Bazel. They're excluded from
+# //src/testing:bazel_tests so they only run where :functional_tests is
+# included.
 bazel_test_suite("bazel_functional_tests") {
   tests = [
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
