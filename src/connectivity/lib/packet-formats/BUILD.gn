@@ -127,7 +127,6 @@ rustc_library("packet-formats") {
   deps = [
     "//src/connectivity/lib/internet-checksum",
     "//src/connectivity/lib/net-types",
-    "//src/connectivity/network/lib/explicit",
     "//src/lib/network/packet",
     "//third_party/rust_crates:byteorder",
     "//third_party/rust_crates:either",
@@ -175,7 +174,6 @@ rustc_test("packet-formats_test") {
   deps = [
            "//src/connectivity/lib/internet-checksum",
            "//src/connectivity/lib/net-types",
-           "//src/connectivity/network/lib/explicit",
            "//src/lib/network/packet",
            "//third_party/rust_crates:byteorder",
            "//third_party/rust_crates:either",

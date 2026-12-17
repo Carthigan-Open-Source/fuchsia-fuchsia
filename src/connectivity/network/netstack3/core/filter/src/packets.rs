@@ -2904,7 +2904,11 @@ impl<'a, I: IpExt> ParsedTransportHeaderMut<'a, I> {
 
     fn update_pseudo_header_address(&mut self, old: I::Addr, new: I::Addr) {
         match self {
-            Self::Tcp(segment) => segment.update_checksum_pseudo_header_address(old, new),
+            Self::Tcp(segment) => {
+                if let Some(mut hdr) = segment.header_prefix_mut() {
+                    hdr.update_checksum_pseudo_header_address(old, new);
+                }
+            }
             Self::Udp(packet) => {
                 packet.update_checksum_pseudo_header_address(old, new);
             }

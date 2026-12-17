@@ -60,7 +60,6 @@ rustc_library(
     deps = [
         "//src/connectivity/lib/internet-checksum",
         "//src/connectivity/lib/net-types",
-        "//src/connectivity/network/lib/explicit",
         "//src/lib/network/packet",
         "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:either",
