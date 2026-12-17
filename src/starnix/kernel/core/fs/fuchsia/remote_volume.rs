@@ -643,13 +643,14 @@ mod test {
     use crate::task::KernelFeatures;
     use crate::task::container_namespace::ContainerNamespace;
     use crate::testing::{
-        spawn_kernel_and_run, spawn_kernel_with_namespace_and_features_and_run,
-        spawn_kernel_with_namespace_and_run,
+        spawn_kernel_and_run, spawn_kernel_with_features_and_run,
+        spawn_kernel_with_namespace_and_features_and_run, spawn_kernel_with_namespace_and_run,
     };
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::{
-        CheckAccessReason, LookupContext, Namespace, NamespaceNode, PosixAcl, PosixAclEntry,
-        PosixAclKind, PosixAclTag, XattrOp,
+        CheckAccessReason, DirectoryMode, FscryptNodePolicy, LookupContext, Namespace,
+        NamespaceNode, PosixAcl, PosixAclEntry, PosixAclKind, PosixAclTag, RenameFlags, UnlinkKind,
+        WhatToMount, XattrOp,
     };
     use bstr::ByteSlice;
     use fidl::endpoints::Proxy;
@@ -659,12 +660,18 @@ mod test {
     use fidl_fuchsia_hardware_inlineencryption::DeviceRequestStream as InlineEncryptionDeviceRequestStream;
     use futures::TryStreamExt;
     use fxfs_testing::{TestFixture, TestFixtureOptions};
+    use starnix_sync::Mutex;
     use starnix_uapi::auth::Credentials;
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::{Access, FileMode, mode};
+    use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::unmount_flags::UnmountFlags;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
+    use sync_io_client::{
+        AllocateMode, Factory, RemoteDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
+    };
 
     fn assert_check_access(
         current_task: &CurrentTask,
@@ -1713,5 +1720,488 @@ mod test {
         .await;
 
         fixture.close().await;
+    }
+
+    #[derive(Default)]
+    struct IoCounters {
+        open_count: AtomicUsize,
+        /// One-shot error consumed by the next `open` call on any node sharing these counters.
+        inject_open_err: Mutex<Option<zx::Status>>,
+    }
+
+    impl IoCounters {
+        fn take_opens(&self) -> usize {
+            self.open_count.swap(0, Ordering::SeqCst)
+        }
+    }
+
+    struct CountingFactory<F> {
+        inner: F,
+        counters: Arc<IoCounters>,
+    }
+
+    impl<F: Factory<CountingRemoteIo>> Factory<RemoteIo> for CountingFactory<F> {
+        type Result = F::Result;
+
+        fn create_node(self, io: RemoteIo, info: fio::NodeInfo) -> Self::Result {
+            self.inner.create_node(CountingRemoteIo { inner: io, counters: self.counters }, info)
+        }
+        fn create_directory(self, io: RemoteIo, info: fio::DirectoryInfo) -> Self::Result {
+            self.inner
+                .create_directory(CountingRemoteIo { inner: io, counters: self.counters }, info)
+        }
+        fn create_file(self, io: RemoteIo, info: fio::FileInfo) -> Self::Result {
+            self.inner.create_file(CountingRemoteIo { inner: io, counters: self.counters }, info)
+        }
+        fn create_symlink(self, io: RemoteIo, info: fio::SymlinkInfo) -> Self::Result {
+            self.inner.create_symlink(CountingRemoteIo { inner: io, counters: self.counters }, info)
+        }
+    }
+
+    struct CountingRemoteIo {
+        inner: RemoteIo,
+        counters: Arc<IoCounters>,
+    }
+
+    // In `RemoteNode`, `lookup` uses `open`, `lookup_pipelined` uses `open_pipelined`, and
+    // create uses `open` with create flags, while `link_into`, `unlink`, `rename`, and
+    // `create_symlink` do not resolve names for the VFS. Counting `open` and `open_pipelined`
+    // is therefore sufficient to verify that cached negatives skip backing pre-lookups.
+    impl SyncIo for CountingRemoteIo {
+        type Directory = RemoteDirectory;
+
+        fn attr_get(
+            &self,
+            query: fio::NodeAttributesQuery,
+        ) -> Result<(fio::MutableNodeAttributes, fio::ImmutableNodeAttributes), zx::Status>
+        {
+            self.inner.attr_get(query)
+        }
+        fn attr_set(&self, attributes: fio::MutableNodeAttributes) -> Result<(), zx::Status> {
+            self.inner.attr_set(attributes)
+        }
+        fn query_filesystem(&self) -> Result<fio::FilesystemInfo, zx::Status> {
+            self.inner.query_filesystem()
+        }
+        fn open<F: Factory<Self>>(
+            &self,
+            path: &str,
+            flags: fio::Flags,
+            create_attributes: Option<fio::MutableNodeAttributes>,
+            query: fio::NodeAttributesQuery,
+            factory: F,
+        ) -> Result<F::Result, zx::Status> {
+            self.counters.open_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(status) = self.counters.inject_open_err.lock().take() {
+                return Err(status);
+            }
+            self.inner.open(
+                path,
+                flags,
+                create_attributes,
+                query,
+                CountingFactory { inner: factory, counters: Arc::clone(&self.counters) },
+            )
+        }
+        fn open_pipelined<F: Factory<Self>>(
+            &self,
+            paths: &[&str],
+            flags: fio::Flags,
+            query: fio::NodeAttributesQuery,
+            mut factory_fn: impl FnMut() -> F,
+        ) -> impl Iterator<Item = Result<F::Result, zx::Status>> {
+            self.counters.open_count.fetch_add(paths.len(), Ordering::SeqCst);
+            let counters = Arc::clone(&self.counters);
+            self.inner.open_pipelined(paths, flags, query, move || CountingFactory {
+                inner: factory_fn(),
+                counters: Arc::clone(&counters),
+            })
+        }
+        fn link_into(&self, target_dir: &Self, name: &str) -> Result<(), zx::Status> {
+            self.inner.link_into(&target_dir.inner, name)
+        }
+        fn unlink(&self, name: &str, flags: fio::UnlinkFlags) -> Result<(), zx::Status> {
+            self.inner.unlink(name, flags)
+        }
+        fn rename(
+            &self,
+            old_path: &str,
+            new_directory: &Self,
+            new_path: &str,
+        ) -> Result<(), zx::Status> {
+            self.inner.rename(old_path, &new_directory.inner, new_path)
+        }
+        fn create_symlink(&self, name: &str, target: &[u8]) -> Result<Self, zx::Status> {
+            Ok(CountingRemoteIo {
+                inner: self.inner.create_symlink(name, target)?,
+                counters: Arc::clone(&self.counters),
+            })
+        }
+        fn read_partial(&self, offset: u64, max: usize) -> Result<(Vec<u8>, bool), zx::Status> {
+            self.inner.read_partial(offset, max)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> Result<usize, zx::Status> {
+            self.inner.write(offset, data)
+        }
+        fn supports_vectored(&self) -> bool {
+            self.inner.supports_vectored()
+        }
+        fn discard_stream(&mut self) {
+            self.inner.discard_stream();
+        }
+        unsafe fn readv(
+            &self,
+            offset: u64,
+            iovecs: &mut [zx::sys::zx_iovec_t],
+        ) -> Result<usize, zx::Status> {
+            // SAFETY: Forwarding to `RemoteIo::readv` with the caller's invariants.
+            unsafe { self.inner.readv(offset, iovecs) }
+        }
+        fn writev(&self, offset: u64, iovecs: &[zx::sys::zx_iovec_t]) -> Result<usize, zx::Status> {
+            self.inner.writev(offset, iovecs)
+        }
+        fn truncate(&self, length: u64) -> Result<(), zx::Status> {
+            self.inner.truncate(length)
+        }
+        fn vmo_get(&self, flags: zx::VmarFlags) -> Result<zx::Vmo, zx::Status> {
+            self.inner.vmo_get(flags)
+        }
+        fn sync(&self) -> Result<(), zx::Status> {
+            self.inner.sync()
+        }
+        fn enable_verity(&self, descriptor: &zxio_fsverity_descriptor_t) -> Result<(), zx::Status> {
+            self.inner.enable_verity(descriptor)
+        }
+        fn allocate(&self, offset: u64, len: u64, mode: AllocateMode) -> Result<(), zx::Status> {
+            self.inner.allocate(offset, len, mode)
+        }
+        fn xattr_get(&self, name: &[u8]) -> Result<Vec<u8>, zx::Status> {
+            self.inner.xattr_get(name)
+        }
+        fn xattr_set(
+            &self,
+            name: &[u8],
+            value: &[u8],
+            mode: XattrSetMode,
+        ) -> Result<(), zx::Status> {
+            self.inner.xattr_set(name, value, mode)
+        }
+        fn xattr_remove(&self, name: &[u8]) -> Result<(), zx::Status> {
+            self.inner.xattr_remove(name)
+        }
+        fn xattr_list(&self) -> Result<Vec<Vec<u8>>, zx::Status> {
+            self.inner.xattr_list()
+        }
+        fn open_directory(&self) -> Result<Self::Directory, zx::Status> {
+            self.inner.open_directory()
+        }
+    }
+
+    fn new_cached_counting_remote_volume(
+        current_task: &CurrentTask,
+        client: zx::Channel,
+        params: &[u8],
+    ) -> (FileSystemHandle, Arc<IoCounters>) {
+        let counters = Arc::new(IoCounters::default());
+        let kernel = current_task.kernel();
+        let fs = RemoteVolume::new_fs(
+            kernel,
+            CountingRemoteIo {
+                inner: RemoteIo::new(fio::NodeSynchronousProxy::new(client)),
+                counters: Arc::clone(&counters),
+            },
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+            MountedVolume::new(
+                RemoteVolumeBackend::Fidl(fio::DirectorySynchronousProxy::new(
+                    zx::Channel::create().0,
+                )),
+                None,
+            ),
+            RemoteVolumeMount {
+                crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
+                supports_hw_wrapped_keys: false,
+                options: FileSystemOptions {
+                    params: MountParams::parse(params.into()).expect("parse params"),
+                    ..Default::default()
+                },
+                cache_mode: CacheMode::Cached(kernel.fs_cache_config()),
+            },
+        )
+        .expect("RemoteVolume::new_fs failed");
+        counters.take_opens();
+        (fs, counters)
+    }
+
+    fn assert_lookup_err(
+        current_task: &CurrentTask,
+        dir: &NamespaceNode,
+        name: &str,
+        expected: Errno,
+    ) {
+        assert_eq!(
+            dir.lookup_child(current_task, &mut LookupContext::default(), name.into())
+                .expect_err("expected lookup error"),
+            expected
+        );
+    }
+
+    /// Runs `f` against an isolated Starnix test kernel with a cached counting `RemoteVolume`
+    /// mounted at `/vol`. The kernel task runs on its own thread (`fasync::unblock`) while the
+    /// `#[::fuchsia::test(threads = 2)]` executor runs the Fxfs `TestFixture` server (matching the
+    /// other Fxfs-backed tests in this file). Inside the test kernel a single task runs with no
+    /// background lookups or dcache purges touching `/vol`, keeping `Open` counts deterministic.
+    /// After `f` returns, `/vol` is unmounted and delayed releases are drained before
+    /// `fixture.close()`.
+    async fn run_cached_counting_remote_volume_test<F>(mount_params: &'static [u8], f: F)
+    where
+        F: FnOnce(&mut CurrentTask, FileSystemHandle, NamespaceNode, Arc<IoCounters>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let (fs, counters) =
+                    new_cached_counting_remote_volume(current_task, client, mount_params);
+                let fs_weak = Arc::downgrade(&fs);
+                let task_root = current_task.fs().root();
+                task_root.entry.create_dir_for_testing(current_task, "vol".into()).unwrap();
+                task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "vol".into())
+                    .unwrap()
+                    .mount(WhatToMount::Fs(fs.clone()), MountpointFlags::empty())
+                    .unwrap();
+                let root = task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "vol".into())
+                    .unwrap();
+                f(current_task, fs, root, counters);
+
+                // Drain delayed releases, unmount `/vol`, and drain again so every `RemoteNode`
+                // flushes pending metadata updates (e.g. symlink atime) and forgets before
+                // `fixture.close()`.
+                current_task.trigger_delayed_releaser();
+                task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "vol".into())
+                    .expect("lookup /vol")
+                    .unmount(UnmountFlags::empty())
+                    .expect("unmount /vol");
+                current_task.trigger_delayed_releaser();
+                assert!(fs_weak.upgrade().is_none(), "RemoteVolume FileSystem still alive");
+            },
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
+        )
+        .await;
+
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_negative_dentry_lookup_and_errors() {
+        run_cached_counting_remote_volume_test(b"", |current_task, _fs, root, counters| {
+            // 1. Repeated missing lookup hits the negative cache (1 backing Open total).
+            assert_lookup_err(current_task, &root, "missing", errno!(ENOENT));
+            assert_lookup_err(current_task, &root, "missing", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "repeated missing lookup hits negative cache");
+
+            // 2. Non-ENOENT lookup errors must not be cached as negative entries.
+            *counters.inject_open_err.lock() = Some(zx::Status::IO);
+            assert_lookup_err(current_task, &root, "io_err", errno!(EIO));
+            assert_eq!(counters.take_opens(), 1, "injected EIO lookup reaches backing");
+            assert_lookup_err(current_task, &root, "io_err", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "lookup after EIO must not hit negative cache");
+            assert_lookup_err(current_task, &root, "io_err", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "subsequent ENOENT hits negative cache");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_negative_dentry_create_mkdir_symlink_link() {
+        run_cached_counting_remote_volume_test(b"", |current_task, _fs, root, counters| {
+            // 1. create_node over a cached negative skips pre-lookup and invalidates negative.
+            assert_lookup_err(current_task, &root, "file", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed negative for create_node");
+            let file_node = root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create over negative");
+            assert_eq!(counters.take_opens(), 1, "create_node over negative skips pre-lookup");
+            root.lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup created file");
+            assert_eq!(counters.take_opens(), 0, "post-create file lookup hits dcache");
+
+            // 2. mkdir over a cached negative, followed by rmdir seeding negative.
+            assert_lookup_err(current_task, &root, "sub", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed negative for mkdir");
+            root.create_node(current_task, "sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("mkdir over negative");
+            assert_eq!(counters.take_opens(), 1, "mkdir over negative skips pre-lookup");
+            root.unlink(current_task, "sub".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir");
+            assert_lookup_err(current_task, &root, "sub", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "lookup after rmdir hits seeded negative");
+
+            // 3. create_symlink over a cached negative, followed by unlink seeding negative.
+            assert_lookup_err(current_task, &root, "sym", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed negative for create_symlink");
+            root.create_symlink(current_task, "sym".into(), "file".into())
+                .expect("symlink over negative");
+            assert_eq!(counters.take_opens(), 0, "create_symlink over negative skips pre-lookup");
+            root.lookup_child(current_task, &mut LookupContext::default(), "sym".into())
+                .expect("lookup symlink");
+            assert_eq!(counters.take_opens(), 0, "post-create symlink lookup hits dcache");
+            root.unlink(
+                current_task,
+                "sym".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink symlink");
+            assert_lookup_err(current_task, &root, "sym", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "lookup after symlink unlink hits negative");
+
+            // 4. Hard link over a cached negative, followed by unlink seeding negative.
+            assert_lookup_err(current_task, &root, "hlink", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed negative for hard link");
+            root.link(current_task, "hlink".into(), &file_node).expect("hardlink over negative");
+            assert_eq!(counters.take_opens(), 0, "hard link over negative skips pre-lookup");
+            root.lookup_child(current_task, &mut LookupContext::default(), "hlink".into())
+                .expect("lookup hardlink");
+            assert_eq!(counters.take_opens(), 0, "post-link lookup hits dcache");
+            root.unlink(
+                current_task,
+                "hlink".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink hardlink");
+            assert_lookup_err(current_task, &root, "hlink", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "lookup after hardlink unlink hits negative");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_negative_dentry_rename() {
+        run_cached_counting_remote_volume_test(b"", |current_task, _fs, root, counters| {
+            root.create_node(current_task, "src".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create src");
+            assert_eq!(counters.take_opens(), 2, "create src (lookup + create open)");
+
+            // Rename over a cached target negative invalidates dst negative and seeds src negative.
+            assert_lookup_err(current_task, &root, "dst", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed negative for rename dst");
+            NamespaceNode::rename(
+                current_task,
+                &root,
+                "src".into(),
+                &root,
+                "dst".into(),
+                RenameFlags::empty(),
+            )
+            .expect("rename over negative");
+            assert_eq!(counters.take_opens(), 0, "rename over negative skips pre-lookup");
+            root.lookup_child(current_task, &mut LookupContext::default(), "dst".into())
+                .expect("lookup renamed dst");
+            assert_eq!(counters.take_opens(), 0, "post-rename dst lookup hits dcache");
+            assert_lookup_err(current_task, &root, "src", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "post-rename src lookup hits seeded negative");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_negative_dentry_casefold_and_drop_caches() {
+        run_cached_counting_remote_volume_test(b"casefold", |current_task, _fs, root, counters| {
+            // 1. Casefolded directory canonicalizes negative hits and create invalidation.
+            let cf = root
+                .create_node(current_task, "cf".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("mkdir cf");
+            cf.entry.set_casefold(current_task, true).expect("set_casefold");
+            assert_eq!(counters.take_opens(), 2, "mkdir cf (lookup + create open) + set_casefold");
+            assert_lookup_err(current_task, &cf, "MiXeD", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed casefolded negative");
+            assert_lookup_err(current_task, &cf, "mixed", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "casefolded negative hit on alternate case");
+            cf.create_node(current_task, "MIXED".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create casefolded over negative");
+            assert_eq!(
+                counters.take_opens(),
+                1,
+                "create over casefolded negative skips pre-lookup"
+            );
+            cf.lookup_child(current_task, &mut LookupContext::default(), "mixed".into())
+                .expect("lookup casefolded created file");
+            assert_eq!(counters.take_opens(), 0, "post-create casefolded lookup hits dcache");
+
+            // 2. drop_caches purges cached negative entries so subsequent lookup hits Fxfs.
+            assert_lookup_err(current_task, &root, "before_drop", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed negative before drop_caches");
+            assert_lookup_err(current_task, &root, "before_drop", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 0, "negative hit before drop_caches");
+            current_task.kernel().mounts.drop_caches(current_task);
+            assert_lookup_err(current_task, &root, "before_drop", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "lookup after drop_caches misses cache");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_negative_dentry_fscrypt_starnix_gating() {
+        // Exercises Starnix-side CryptService gating on a cached RemoteVolume. The test fixture's
+        // Fxfs volume uses its own unlinked InsecureCrypt, so end-to-end Fxfs lock-mode agreement
+        // is verified separately in syscall tests (`fscrypt_test.rs`).
+        run_cached_counting_remote_volume_test(b"", |current_task, fs, root, counters| {
+            let crypt_service = fs.crypt_service().expect("RemoteVolume exposes CryptService");
+            let enc_dir = root
+                .create_node(current_task, "enc".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("mkdir enc");
+            let raw_key = [0x42u8; 64];
+            let key_id = crypt_service.add_wrapping_key(&raw_key, 0).expect("add key");
+            enc_dir.entry.node.update_info(|info| {
+                info.encryption_policy =
+                    Some(FscryptNodePolicy { key_identifier: key_id, ..Default::default() });
+            });
+            assert_eq!(counters.take_opens(), 2, "mkdir enc (lookup + create open)");
+
+            // While unlocked in CryptService, misses are cached as negative entries.
+            assert_lookup_err(current_task, &enc_dir, "absent", errno!(ENOENT));
+            assert_lookup_err(current_task, &enc_dir, "absent", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "unlocked miss hits negative cache");
+            assert_lookup_err(current_task, &enc_dir, "absent_swept", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "seed second negative before lock");
+
+            // Removing the key locks the directory on the Starnix side. Even *before*
+            // `forget_dir_entry_uses()` sweeps the dcache, stale cached negatives must be bypassed
+            // via `fail_if_locked` and new misses must not be cached.
+            crypt_service.forget_wrapping_key(key_id, 0).expect("forget key");
+            assert_lookup_err(current_task, &enc_dir, "absent", errno!(ENOENT));
+            assert_lookup_err(current_task, &enc_dir, "absent", errno!(ENOENT));
+            assert_eq!(
+                counters.take_opens(),
+                2,
+                "locked lookups bypass stale negative before forget_dir_entry_uses and do not cache"
+            );
+
+            // Mirroring `FS_IOC_REMOVE_ENCRYPTION_KEY`'s dcache sweep clears untouched negatives
+            // (`absent_swept`) as well; re-adding the key re-enables negative caching.
+            fs.forget_dir_entry_uses();
+            let key_id2 = crypt_service.add_wrapping_key(&raw_key, 0).expect("re-add key");
+            assert_eq!(key_id2, key_id);
+            assert_lookup_err(current_task, &enc_dir, "absent_swept", errno!(ENOENT));
+            assert_lookup_err(current_task, &enc_dir, "absent_swept", errno!(ENOENT));
+            assert_eq!(
+                counters.take_opens(),
+                1,
+                "swept negative misses once after unlock then caches"
+            );
+            assert_lookup_err(current_task, &enc_dir, "absent", errno!(ENOENT));
+            assert_lookup_err(current_task, &enc_dir, "absent", errno!(ENOENT));
+            assert_eq!(counters.take_opens(), 1, "re-unlocked directory caches negative again");
+        })
+        .await;
     }
 }
