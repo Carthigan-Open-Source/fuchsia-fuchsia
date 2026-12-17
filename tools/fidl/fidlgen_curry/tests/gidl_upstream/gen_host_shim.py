@@ -3240,8 +3240,6 @@ def main():
         "#[unsafe(no_mangle)]",
         'pub extern "C" fn zx_port_wait() -> ZxStatus { -2 }',
         "#[unsafe(no_mangle)]",
-        'pub extern "C" fn zx_port_cancel() -> ZxStatus { -2 }',
-        "#[unsafe(no_mangle)]",
         'pub extern "C" fn zx_port_cancel_key() -> ZxStatus { -2 }',
         "#[unsafe(no_mangle)]",
         'pub extern "C" fn zx_clock_get_monotonic() -> i64 { 0 }',

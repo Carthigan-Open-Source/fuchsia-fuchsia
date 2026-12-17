@@ -354,17 +354,6 @@ pub extern "C" fn zx_channel_write_etc(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zx_port_cancel(port: ZxHandle, source: ZxHandle, key: u64) -> ZxStatus {
-    with_kernel(|k| {
-        if !k.live.contains_key(&port) || !k.live.contains_key(&source) {
-            return ZX_ERR_BAD_HANDLE;
-        }
-        k.waits.retain(|w| !(w.port == port && w.handle == source && w.key == key));
-        ZX_OK
-    })
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn zx_port_cancel_key(port: ZxHandle, _options: u32, key: u64) -> ZxStatus {
     with_kernel(|k| {
         if !k.live.contains_key(&port) {

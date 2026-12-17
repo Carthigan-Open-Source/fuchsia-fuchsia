@@ -59,7 +59,7 @@ thread 2 pause
    65 m_syscall zx_port_create 60 2 1
    66 m_syscall zx_port_queue 61 2 1
  ▶ 67 m_syscall zx_port_wait 62 3 0
-   68 m_syscall zx_port_cancel 63 3 1
+   68 m_syscall zx_port_cancel_key 63 3 1
    69 m_syscall zx_timer_create 64 3 1
 ```
 

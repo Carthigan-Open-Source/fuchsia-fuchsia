@@ -525,8 +525,6 @@ unsafe extern "C" {
 
     pub fn zx_pmt_unpin(handle: zx_handle_t) -> zx_status_t;
 
-    pub fn zx_port_cancel(handle: zx_handle_t, source: zx_handle_t, key: u64) -> zx_status_t;
-
     pub fn zx_port_cancel_key(handle: zx_handle_t, options: u32, key: u64) -> zx_status_t;
 
     pub fn zx_port_create(options: u32, out: *mut zx_handle_t) -> zx_status_t;

@@ -99,7 +99,6 @@
     "zx_pager_query_vmo_stats",
     "zx_pager_supply_pages",
     "zx_pmt_unpin",
-    "zx_port_cancel",
     "zx_port_cancel_key",
     "zx_port_create",
     "zx_port_queue",
