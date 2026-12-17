@@ -26,17 +26,23 @@ Specifically, it exercises:
 """
 
 import asyncio
+import datetime
 import logging
 import os
 import subprocess
 import tempfile
+from collections.abc import Sequence
+from typing import IO, Any
 
 import fuchsia_base_test
+from honeydew import errors as honeydew_errors
 from honeydew.affordances.connectivity.netstack.types import PortClass
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.transports.ffx.types import MachineFormat
 from honeydew.typing import custom_types
-from mobly import asserts, test_runner
+from honeydew.utils import deadline as honeydew_deadline
+from mobly import asserts, signals, test_runner
+from usb_lib import cdc_ssh
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -50,8 +56,20 @@ _CDC_ROUTING_TIMEOUT_SEC: float = 60.0
 # Timeout for each transient SSH probe during reconnection polling.
 _SSH_PROBE_TIMEOUT_SEC: float = 10.0
 
-# Timeout for SSH readiness check during network settle verification.
-_NETWORK_SETTLED_SSH_TIMEOUT_SEC: float = 10.0
+# Per-probe OpenSSH ConnectTimeout during reconnection polling.
+_SSH_CONNECT_TIMEOUT_SEC: int = 3
+
+# Rediscover CDC endpoint after this many consecutive direct SSH probe failures.
+_REDISCOVER_EVERY_N_PROBE_FAILURES: int = 3
+
+# Timeout for individual Netstack list_interfaces FIDL calls.
+_LIST_INTERFACES_TIMEOUT_SEC: float = 10.0
+
+# Overall timeout for network settle verification (Netstack + discovery + SSH).
+_NETWORK_SETTLED_TIMEOUT_SEC: float = 60.0
+
+# Maximum time to wait for target to go offline after cutting USB VBUS power.
+_POWER_OFFLINE_TIMEOUT_SEC: float = 30.0
 
 # Maximum time to wait for target to re-enumerate and come online after
 # a USB VBUS power cycle.
@@ -65,27 +83,21 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
         """Called once before running test cases in the class."""
         await super().setup_class()
         self._cdc_iface_name: str | None = None
+        self._cdc_endpoint: cdc_ssh.CdcEndpoint | None = None
+        self._ssh_key_paths: Sequence[str] = ()
         self._reconnect_failed: bool = False
         self._is_usb_target: bool = isinstance(
             self.dut.ffx.get_target_address(), custom_types.UsbAddress
         )
-        if not self._is_usb_target:
-            await self._wait_for_network_settled()
+        await self._wait_for_network_settled()
 
     async def setup_test(self) -> None:
         """Called before each test case."""
-        if self._is_usb_target:
-            asserts.skip(
-                "CDC Ethernet stress test is not supported when target is "
-                "connected via USB."
-            )
         await super().setup_test()
         self._reconnect_failed = False
 
     async def teardown_test(self) -> None:
         """Called after each test case."""
-        if self._is_usb_target:
-            return
         if self._reconnect_failed:
             _LOGGER.warning(
                 "Skipping FuchsiaBaseTest teardown checks because DUT failed "
@@ -93,6 +105,79 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             )
             return
         await super().teardown_test()
+
+    def _get_ssh_key_paths(self) -> Sequence[str]:
+        """Resolve and cache non-empty SSH private key paths for CDC SSH."""
+        if not self._ssh_key_paths:
+            keys = cdc_ssh.resolve_ssh_key_paths(self.dut)
+            if keys:
+                self._ssh_key_paths = keys
+            return keys
+        return self._ssh_key_paths
+
+    async def _run_target_shell(
+        self, remote_cmd: str, *, timeout_sec: float = 120.0
+    ) -> str:
+        """Run a shell command over CDC direct SSH when configured."""
+        if self._cdc_endpoint is not None:
+            ssh_key_paths = await asyncio.to_thread(self._get_ssh_key_paths)
+            ssh_auth_sock = cdc_ssh.resolve_ssh_auth_sock(self.dut)
+            result = await asyncio.to_thread(
+                cdc_ssh.run_cdc_ssh_cmd,
+                self._cdc_endpoint,
+                remote_cmd,
+                ssh_key_paths=ssh_key_paths,
+                ssh_auth_sock=ssh_auth_sock,
+                timeout_sec=timeout_sec,
+                text=True,
+                check=True,
+            )
+            return str(result.stdout)
+        return await asyncio.to_thread(
+            self.dut.ffx.run_shell_cmd, remote_cmd, timeout=timeout_sec
+        )
+
+    async def _run_target_ssh_process(
+        self,
+        remote_cmd: str,
+        *,
+        stdin_file: IO[bytes] | IO[str] | None = None,
+        timeout_sec: float = 120.0,
+        text: bool = True,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[Any]:
+        """Run a target SSH subprocess over CDC direct SSH or FFX."""
+        if self._cdc_endpoint is not None:
+            ssh_key_paths = await asyncio.to_thread(self._get_ssh_key_paths)
+            ssh_auth_sock = cdc_ssh.resolve_ssh_auth_sock(self.dut)
+            return await asyncio.to_thread(
+                cdc_ssh.run_cdc_ssh_cmd,
+                self._cdc_endpoint,
+                remote_cmd,
+                ssh_key_paths=ssh_key_paths,
+                ssh_auth_sock=ssh_auth_sock,
+                stdin_file=stdin_file,
+                timeout_sec=timeout_sec,
+                text=text,
+                check=check,
+            )
+
+        ffx_cmd = self.dut.ffx.generate_ffx_cmd(
+            cmd=["target", "ssh", remote_cmd],
+            include_target=True,
+            machine=MachineFormat.RAW,
+        )
+        stdin = stdin_file if stdin_file is not None else subprocess.DEVNULL
+        return await asyncio.to_thread(
+            subprocess.run,
+            ffx_cmd,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_sec,
+            text=text,
+            check=check,
+        )
 
     async def _wait_for_online_bounded(
         self, timeout_sec: float, failure_msg: str
@@ -124,17 +209,55 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 log_status_on_failure=False,
                 disable_controlmaster=True,
             )
+        except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+            raise
         except Exception as e:
             self._reconnect_failed = True
             asserts.fail(f"{failure_msg}: {e}")
 
-    async def _wait_for_ssh_ready(self, timeout_sec: float = 60.0) -> None:
+    async def _probe_ssh_once(
+        self,
+        remaining: float,
+        ssh_key_paths: Sequence[str],
+        ssh_auth_sock: str | None = None,
+    ) -> None:
+        """Run a single bounded SSH readiness probe against the target."""
+        if self._is_usb_target:
+            assert self._cdc_endpoint is not None
+            probe_timeout = min(_SSH_PROBE_TIMEOUT_SEC, max(1.0, remaining))
+            connect_timeout = max(
+                1, min(_SSH_CONNECT_TIMEOUT_SEC, int(remaining))
+            )
+            await asyncio.to_thread(
+                cdc_ssh.run_cdc_ssh_cmd,
+                self._cdc_endpoint,
+                ":",
+                ssh_key_paths=ssh_key_paths,
+                ssh_auth_sock=ssh_auth_sock,
+                timeout_sec=probe_timeout,
+                connect_timeout_sec=connect_timeout,
+                check=True,
+            )
+            return
+
+        await asyncio.to_thread(
+            self.dut.ffx.run,
+            ["target", "ssh", ":"],
+            timeout=min(_SSH_PROBE_TIMEOUT_SEC, max(1.0, remaining)),
+            log_status_on_failure=False,
+            machine=MachineFormat.RAW,
+        )
+
+    async def _wait_for_ssh_ready(self, timeout_sec: float) -> None:
         """Actively polls until the target SSH daemon accepts a new connection.
 
         Uses ``log_status_on_failure=False`` and a short per-probe timeout to
         bypass Honeydew's default failure triage routine (which runs a 30s
         ``ffx target status`` command on every failed probe and would otherwise
-        exhaust the polling window on a single transient failure).
+        exhaust the polling window on a single transient failure). On
+        ``UsbAddress`` targets, probes the CDC Ethernet endpoint directly and
+        periodically re-discovers it on repeated failures within the same
+        overall deadline.
 
         Args:
             timeout_sec: Maximum time in seconds to poll for SSH readiness.
@@ -143,38 +266,93 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             TimeoutError: If the target SSH daemon does not accept connections
                 within ``timeout_sec`` seconds.
         """
-        start_time = asyncio.get_running_loop().time()
-        while asyncio.get_running_loop().time() - start_time < timeout_sec:
+        overall_deadline = honeydew_deadline.Deadline.from_timeout(
+            datetime.timedelta(seconds=timeout_sec)
+        )
+        last_error: str | None = None
+        probe_failures = 0
+        ssh_key_paths: Sequence[str] = ()
+        ssh_auth_sock: str | None = None
+        if self._is_usb_target:
+            ssh_key_paths = await asyncio.to_thread(self._get_ssh_key_paths)
+            ssh_auth_sock = cdc_ssh.resolve_ssh_auth_sock(self.dut)
+
+        while True:
+            remaining = overall_deadline.remaining_seconds()
+            if remaining is None or remaining <= 0:
+                break
+
+            if self._is_usb_target and (
+                self._cdc_endpoint is None
+                or (
+                    probe_failures > 0
+                    and probe_failures % _REDISCOVER_EVERY_N_PROBE_FAILURES == 0
+                )
+            ):
+                try:
+                    self._cdc_endpoint = await cdc_ssh.discover_cdc_endpoint(
+                        self.dut, deadline=overall_deadline
+                    )
+                    self._cdc_iface_name = self._cdc_endpoint.dut_iface_name
+                except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                    raise
+                except (
+                    honeydew_errors.HoneydewError,
+                    TimeoutError,
+                    OSError,
+                    RuntimeError,
+                ) as err:
+                    last_error = cdc_ssh.format_ssh_error(err)
+                    if self._cdc_endpoint is None:
+                        break
+
+                remaining = overall_deadline.remaining_seconds()
+                if remaining is None or remaining <= 0:
+                    break
+
             try:
-                await asyncio.to_thread(
-                    self.dut.ffx.run,
-                    ["target", "ssh", ":"],
-                    timeout=_SSH_PROBE_TIMEOUT_SEC,
-                    log_status_on_failure=False,
-                    machine=MachineFormat.RAW,
+                await self._probe_ssh_once(
+                    remaining, ssh_key_paths, ssh_auth_sock
                 )
                 return
-            except Exception:
-                # Brief sleep before retrying SSH connection to avoid hammering
-                # sshd during reconnection.
-                await asyncio.sleep(0.5)
+            except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                raise
+            except (
+                honeydew_errors.HoneydewError,
+                subprocess.SubprocessError,
+                TimeoutError,
+                OSError,
+                RuntimeError,
+            ) as err:
+                probe_failures += 1
+                last_error = cdc_ssh.format_ssh_error(err)
+                remaining_after = overall_deadline.remaining_seconds() or 0.0
+                sleep_sec = min(0.5, max(0.0, remaining_after))
+                if sleep_sec > 0:
+                    # Brief sleep before retrying SSH connection to avoid
+                    # hammering sshd during reconnection.
+                    await asyncio.sleep(sleep_sec)
+
         raise TimeoutError(
             f"Timed out after {timeout_sec}s waiting for target SSH daemon "
-            "to accept connections."
+            f"to accept connections (last error: {last_error or 'none'})."
         )
 
     async def _wait_for_network_settled(
-        self, timeout_sec: float = 30.0
+        self, timeout_sec: float = _NETWORK_SETTLED_TIMEOUT_SEC
     ) -> None:
         """Waits until Netstack registers the CDC interface and SSH is ready.
 
+        Shares a single overall deadline across Netstack polling, CDC endpoint
+        discovery, and SSH readiness probing.
+
         Args:
-            timeout_sec: Maximum time in seconds to wait for Netstack to
-                report an active CDC Ethernet interface with IP addresses.
+            timeout_sec: Maximum time in seconds for Netstack stabilization,
+                endpoint discovery, and SSH readiness combined.
 
         Raises:
             TimeoutError: If the CDC Ethernet interface or SSH transport fails
-                to stabilize within the configured timeout.
+                to stabilize within `timeout_sec`.
             mobly.signals.TestFailure: If the device fails to come online
                 before polling Netstack.
         """
@@ -190,38 +368,62 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             ),
         )
         self.dut.health_check()
-        start_time = asyncio.get_running_loop().time()
-        cdc_ready = False
-        while asyncio.get_running_loop().time() - start_time < timeout_sec:
-            try:
-                interfaces = await asyncio.wait_for(
-                    self.dut.netstack.list_interfaces(), timeout=5.0
-                )
-                cdc_ready = any(
-                    iface.port_class == PortClass.ETHERNET
-                    and bool(iface.ipv6_addresses or iface.ipv4_addresses)
-                    for iface in interfaces
-                )
-                if cdc_ready:
-                    break
-            except Exception:
-                pass
-            # Brief sleep before polling again to allow Netstack to update.
-            await asyncio.sleep(0.5)
-
-        if not cdc_ready:
-            raise TimeoutError(
-                f"Timed out after {timeout_sec}s waiting for CDC Ethernet "
-                "interface to stabilize."
-            )
-
-        await self._wait_for_ssh_ready(
-            timeout_sec=_NETWORK_SETTLED_SSH_TIMEOUT_SEC
+        overall_deadline = honeydew_deadline.Deadline.from_timeout(
+            datetime.timedelta(seconds=timeout_sec)
         )
+
+        if self._is_usb_target:
+            self._cdc_endpoint = await cdc_ssh.discover_cdc_endpoint(
+                self.dut, deadline=overall_deadline
+            )
+            self._cdc_iface_name = self._cdc_endpoint.dut_iface_name
+        else:
+            cdc_ready = False
+            while not overall_deadline.is_due():
+                try:
+                    list_timeout = min(
+                        5.0,
+                        max(0.1, overall_deadline.remaining_seconds() or 0.0),
+                    )
+                    interfaces = await asyncio.wait_for(
+                        self.dut.netstack.list_interfaces(),
+                        timeout=list_timeout,
+                    )
+                    cdc_ready = any(
+                        iface.port_class == PortClass.ETHERNET
+                        and bool(iface.ipv6_addresses or iface.ipv4_addresses)
+                        for iface in interfaces
+                    )
+                    if cdc_ready:
+                        break
+                except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                    raise
+                except (
+                    honeydew_errors.HoneydewError,
+                    TimeoutError,
+                    OSError,
+                ):
+                    pass
+                sleep_sec = min(
+                    0.5, max(0.0, overall_deadline.remaining_seconds() or 0.0)
+                )
+                if sleep_sec <= 0:
+                    break
+                # Brief sleep before polling again to allow Netstack to update.
+                await asyncio.sleep(sleep_sec)
+
+            if not cdc_ready:
+                raise TimeoutError(
+                    f"Timed out after {timeout_sec}s waiting for CDC Ethernet "
+                    "interface to stabilize."
+                )
+
+        remaining_ssh = max(1.0, overall_deadline.remaining_seconds() or 0.0)
+        await self._wait_for_ssh_ready(timeout_sec=remaining_ssh)
         _LOGGER.info("CDC Ethernet interface and SSH transport stabilized.")
 
     async def _verify_cdc_routing(self) -> None:
-        """Verifies via FIDL that FFX SSH traffic uses the USB CDC adapter."""
+        """Verifies CDC Ethernet interface and direct SSH routing."""
         await self._wait_for_online_bounded(
             timeout_sec=_POWER_RECOVERY_TIMEOUT_SEC,
             failure_msg=(
@@ -229,15 +431,53 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 f"{_POWER_RECOVERY_TIMEOUT_SEC}s during CDC routing check"
             ),
         )
+        routing_deadline = honeydew_deadline.Deadline.from_timeout(
+            datetime.timedelta(seconds=_CDC_ROUTING_TIMEOUT_SEC)
+        )
+        target_addr = self.dut.ffx.get_target_address()
+        if isinstance(target_addr, custom_types.UsbAddress):
+            endpoint = self._cdc_endpoint
+            if endpoint is None:
+                endpoint = await cdc_ssh.discover_cdc_endpoint(
+                    self.dut, deadline=routing_deadline
+                )
+            list_timeout = max(1.0, routing_deadline.remaining_seconds() or 0.0)
+            interfaces = await asyncio.wait_for(
+                self.dut.netstack.list_interfaces(), timeout=list_timeout
+            )
+            wlan_ips = [
+                str(ip).split("/")[0].split("%")[0]
+                for iface in interfaces
+                if iface.port_class == PortClass.WLAN_CLIENT
+                for ip in (iface.ipv4_addresses + iface.ipv6_addresses)
+            ]
+            asserts.assert_not_in(
+                endpoint.dut_ipv6,
+                wlan_ips,
+                f"Pre-flight check failed: Discovered CDC IP "
+                f"'{endpoint.dut_ipv6}' overlaps WLAN IPs ({wlan_ips}).",
+            )
+            _LOGGER.info(
+                "FFX uses %r; verified scoped CDC Ethernet SSH endpoint %s "
+                "(DUT iface: %s | WLAN IPs: %s).",
+                target_addr,
+                endpoint.target_addr,
+                endpoint.dut_iface_name,
+                wlan_ips,
+            )
+            self._cdc_endpoint = endpoint
+            self._cdc_iface_name = endpoint.dut_iface_name
+            return
+
+        self._cdc_endpoint = None
         cdc_ips: list[str] = []
-        wlan_ips: list[str] = []
+        wlan_ips = []
         cdc_iface_name: str | None = None
-        start_time = asyncio.get_running_loop().time()
-        while (
-            asyncio.get_running_loop().time() - start_time
-            < _CDC_ROUTING_TIMEOUT_SEC
-        ):
-            interfaces = await self.dut.netstack.list_interfaces()
+        while not routing_deadline.is_due():
+            list_timeout = max(1.0, routing_deadline.remaining_seconds() or 0.0)
+            interfaces = await asyncio.wait_for(
+                self.dut.netstack.list_interfaces(), timeout=list_timeout
+            )
             cdc_ips = []
             wlan_ips = []
             cdc_iface_name = None
@@ -262,9 +502,14 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                         wlan_ips.extend(ip_strs)
             if cdc_ips:
                 break
+            sleep_sec = min(
+                0.5, max(0.0, routing_deadline.remaining_seconds() or 0.0)
+            )
+            if sleep_sec <= 0:
+                break
             # Brief sleep before re-querying interfaces to allow Netstack to
             # complete IP address assignment.
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(sleep_sec)
 
         asserts.assert_true(
             bool(cdc_ips),
@@ -273,10 +518,10 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
         )
         self._cdc_iface_name = cdc_iface_name
 
-        target_addr = self.dut.ffx.get_target_address()
         asserts.assert_true(
             isinstance(target_addr, custom_types.IpPort),
-            "Pre-flight check failed: Unable to obtain FFX SSH target address.",
+            "Pre-flight check failed: Unable to obtain FFX SSH target "
+            f"address (got {target_addr!r}).",
         )
         assert isinstance(
             target_addr, custom_types.IpPort
@@ -321,13 +566,15 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             try:
                 # Stream large payload over SSH across link-local virtual Ethernet IP
                 large_payload = "CDC_STRAIN_TEST_" + ("X" * 10000)
-                ssh_output = await asyncio.to_thread(
-                    self.dut.ffx.run_shell_cmd,
-                    f"echo '{large_payload}'",
+                ssh_output = await self._run_target_shell(
+                    f"echo '{large_payload}'"
                 )
+            except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                raise
             except Exception as e:
                 asserts.fail(
-                    f"CDC network stack failed during packet transfer iteration {i}: {e}"
+                    f"CDC network stack failed during packet transfer "
+                    f"iteration {i}: {cdc_ssh.format_ssh_error(e)}"
                 )
 
             asserts.assert_equal(
@@ -360,6 +607,7 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         await self._verify_cdc_routing()
 
+        transfer_timeout_sec = max(120.0, float(transfer_mb) * 30.0)
         for i in range(1, num_iterations + 1):
             _LOGGER.info(
                 "Target->Host large file transfer stress iteration %d/%d (%d MB)",
@@ -368,13 +616,16 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 transfer_mb,
             )
             try:
-                ssh_output = await asyncio.to_thread(
-                    self.dut.ffx.run_shell_cmd,
+                ssh_output = await self._run_target_shell(
                     f'printf "X%{expected_bytes - 2}sX" ""',
+                    timeout_sec=transfer_timeout_sec,
                 )
+            except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                raise
             except Exception as e:
                 asserts.fail(
-                    f"CDC network stack failed during Target->Host large file transfer iteration {i}: {e}"
+                    f"CDC network stack failed during Target->Host large file "
+                    f"transfer iteration {i}: {cdc_ssh.format_ssh_error(e)}"
                 )
 
             actual_bytes = len(ssh_output)
@@ -432,6 +683,7 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             with open(host_payload_path, "wb") as f:
                 f.write(payload)
 
+            transfer_timeout_sec = max(120.0, float(transfer_mb) * 30.0)
             for i in range(1, num_iterations + 1):
                 _LOGGER.info(
                     "Host->Target large file transfer stress iteration %d/%d (%d MB)",
@@ -440,41 +692,30 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                     transfer_mb,
                 )
                 try:
-                    # Stream payload into /boot/bin/sh on target which executes no-op colons across all chunks
-                    ffx_cmd = self.dut.ffx.generate_ffx_cmd(
-                        cmd=[
-                            "target",
-                            "ssh",
-                            "/boot/bin/sh",
-                        ],
-                        include_target=True,
-                        machine=MachineFormat.RAW,
-                    )
+                    # Stream payload into /boot/bin/sh on target which executes
+                    # no-op colons across all chunks.
                     with open(host_payload_path, "rb") as f:
-                        result = await asyncio.to_thread(
-                            subprocess.run,
-                            ffx_cmd,
-                            stdin=f,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
+                        await self._run_target_ssh_process(
+                            "/boot/bin/sh",
+                            stdin_file=f,
+                            timeout_sec=transfer_timeout_sec,
+                            text=False,
                             check=True,
                         )
 
                     _LOGGER.info(
-                        "Iteration %d successfully streamed %d bytes from Host->Target over CDC link.",
+                        "Iteration %d successfully streamed %d bytes from "
+                        "Host->Target over CDC link.",
                         i,
                         expected_bytes,
                     )
-                except subprocess.CalledProcessError as e:
-                    err_msg = str(e)
-                    if e.stderr:
-                        err_msg += f" (stderr: {e.stderr.decode('utf-8', errors='replace')})"
-                    asserts.fail(
-                        f"CDC network stack failed during Host->Target large file transfer iteration {i}: {err_msg}"
-                    )
+                except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                    raise
                 except Exception as e:
                     asserts.fail(
-                        f"CDC network stack failed during Host->Target large file transfer iteration {i}: {e}"
+                        f"CDC network stack failed during Host->Target large "
+                        f"file transfer iteration {i}: "
+                        f"{cdc_ssh.format_ssh_error(e)}"
                     )
 
         _LOGGER.info(
@@ -533,21 +774,22 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             'echo "ALL_PACKET_SIZES_PASSED"\n'
         )
 
-        cmd = ["target", "ssh", batch_script]
-        ffx_cmd = self.dut.ffx.generate_ffx_cmd(
-            cmd=cmd, include_target=True, machine=MachineFormat.RAW
+        batch_timeout_sec = max(
+            120.0, len(packet_sizes) * (burst_count * 0.2 + 15.0)
         )
         try:
-            result = await asyncio.to_thread(
-                subprocess.run,
-                ffx_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            result = await self._run_target_ssh_process(
+                batch_script,
+                timeout_sec=batch_timeout_sec,
                 text=True,
+                check=False,
             )
+        except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+            raise
         except Exception as e:
             asserts.fail(
-                f"CDC network stack failed during varying packet size stress: {e}"
+                "CDC network stack failed during varying packet size "
+                f"stress: {cdc_ssh.format_ssh_error(e)}"
             )
 
         if (
@@ -604,11 +846,15 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             cdc_iface_found = False
             try:
                 # Query network interfaces via native FIDL netstack affordance
-                # (invokes fuchsia.net.interfaces/State.GetWatcher over Overnet).
-                interfaces = await self.dut.netstack.list_interfaces()
+                # (invokes fuchsia.net.interfaces/State.GetWatcher over
+                # Overnet).
+                interfaces = await asyncio.wait_for(
+                    self.dut.netstack.list_interfaces(),
+                    timeout=_LIST_INTERFACES_TIMEOUT_SEC,
+                )
                 for iface in interfaces:
-                    # Filter for non-loopback interfaces with active IPv4 or IPv6 addresses (CDC Ethernet link).
-                    if iface.name != "lo" and bool(
+                    is_cdc = iface.port_class == PortClass.ETHERNET
+                    if is_cdc and bool(
                         iface.ipv6_addresses or iface.ipv4_addresses
                     ):
                         cdc_iface_found = True
@@ -620,6 +866,8 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                             iface.mac,
                         )
                         break
+            except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                raise
             except Exception as e:
                 asserts.fail(
                     f"CDC network stack failed during FIDL interface polling iteration {i}: {e}"
@@ -674,43 +922,72 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 ),
             )
 
+            disconnect_completed = False
+            disconnect_failed = False
             try:
-                # Cut physical VBUS power via hardware USB hub
-                self.dut.ffx.notify_intentional_disconnect()
+                # Cut physical VBUS power via hardware USB hub. Clear the
+                # cached CDC endpoint so a stale IPv6/interface is never reused
+                # after re-enumeration.
+                self._cdc_endpoint = None
+                self.dut.usb.before_disconnect()
                 hub.power_off()
                 _LOGGER.info("Powered off USB port. Waiting for offline...")
-                await asyncio.to_thread(self.dut.wait_for_offline)
+                await asyncio.to_thread(
+                    self.dut.wait_for_offline,
+                    timeout=_POWER_OFFLINE_TIMEOUT_SEC,
+                )
 
                 if disconnect_duration > 0:
                     # Keep VBUS power removed for the configured duration to
                     # simulate a sustained physical disconnect.
                     await asyncio.sleep(disconnect_duration)
+                disconnect_completed = True
+            except signals.TestAbortSignal:
+                raise
+            except Exception:
+                disconnect_failed = True
+                raise
             finally:
-                # Restore VBUS power and verify CDC Ethernet network
-                # re-enumeration
+                # Restore VBUS power unconditionally, even on cancellation.
                 hub.power_on()
-                _LOGGER.info(
-                    "Powered on USB port. Waiting for CDC network recovery..."
-                )
-                await self._wait_for_online_bounded(
-                    timeout_sec=_POWER_RECOVERY_TIMEOUT_SEC,
-                    failure_msg=(
-                        f"Iteration {i}: Device {self.dut.device_name} failed "
-                        f"to re-enumerate and come online within "
-                        f"{_POWER_RECOVERY_TIMEOUT_SEC}s after restoring USB "
-                        "VBUS power"
-                    ),
-                )
-                await self.dut.on_device_boot()
+                if disconnect_completed or disconnect_failed:
+                    _LOGGER.info(
+                        "Powered on USB port. Waiting for CDC network "
+                        "recovery..."
+                    )
+                    try:
+                        # Run on main thread: health_check() sets SIGALRM.
+                        self.dut.usb.after_connect(
+                            timeout=_POWER_RECOVERY_TIMEOUT_SEC
+                        )
+                        await self.dut.on_device_boot()
+                    except signals.TestAbortSignal:
+                        self._reconnect_failed = True
+                        raise
+                    except Exception as rec_err:
+                        self._reconnect_failed = True
+                        if not disconnect_failed:
+                            raise
+                        _LOGGER.warning(
+                            "Best-effort recovery after disconnect failure "
+                            "errored: %s",
+                            rec_err,
+                        )
 
             # Wait for network interface and SSH transport to settle after
             # recovery
             await self._wait_for_network_settled()
 
             # Verify network connectivity is fully functional after recovery
-            ssh_check = await asyncio.to_thread(
-                self.dut.ffx.run_shell_cmd, "echo 'cdc_recovered'"
-            )
+            try:
+                ssh_check = await self._run_target_shell("echo 'cdc_recovered'")
+            except (signals.TestSignal, honeydew_errors.FatalDeviceError):
+                raise
+            except Exception as e:
+                asserts.fail(
+                    f"Iteration {i}: CDC network link failed to transmit data "
+                    f"after power recovery: {cdc_ssh.format_ssh_error(e)}"
+                )
             asserts.assert_in(
                 "cdc_recovered",
                 ssh_check,

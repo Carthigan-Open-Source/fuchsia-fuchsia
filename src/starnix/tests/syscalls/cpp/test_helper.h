@@ -46,20 +46,6 @@
     retval;                                                                         \
   })
 
-// TODO(https://fxbug.dev/317285180) don't skip on baseline
-#define SAFE_SYSCALL_SKIP_ON_EPERM(X)                                          \
-  ({                                                                           \
-    auto retval = (X);                                                         \
-    if (retval < 0) {                                                          \
-      if (errno == EPERM) {                                                    \
-        GTEST_SKIP() << "Permission denied for " << #X << ", skipping tests."; \
-      } else {                                                                 \
-        FAIL() << #X << " failed: " << strerror(errno) << "(" << errno << ")"; \
-      }                                                                        \
-    }                                                                          \
-    retval;                                                                    \
-  })
-
 #define ASSERT_RESULT_SUCCESS_AND_RETURN(S)          \
   ({                                                 \
     auto retval = (S);                               \
@@ -139,9 +125,10 @@ class ForkHelper {
   // Wait for all children of the current process, and return results on each.
   std::vector<ForkResult> WaitForChildrenWithResults();
 
-  // For the current process and execute the given |action| inside the child,
-  // then exit with a status equals to the number of failed expectation and
-  // assertion. Return immediately with the pid of the child.
+  // Fork the current process and execute the given |action| inside the child,
+  // then exit non-zero if any expectation/assertion fails or |GTEST_SKIP()| is
+  // called (skipping inside child lambdas is treated as a failure). Return
+  // immediately with the pid of the child.
   pid_t RunInForkedProcess(fit::function<void()> action);
 
   // If called, checks for process termination by the given signal, instead of expecting
@@ -187,9 +174,10 @@ class CloneHelper {
   // no errors and return the new process ID.
   int runInClonedChild(unsigned int cloneFlags, int (*childFunction)(void *));
 
-  // Call clone and execute the given |action| inside the child,
-  // then exit with a status equal to the number of failed expectations and
-  // assertions. Return immediately with the pid of the child.
+  // Call clone and execute the given |action| inside the child, then exit
+  // non-zero if any expectation/assertion fails or |GTEST_SKIP()| is called
+  // (skipping inside child lambdas is treated as a failure). Return immediately
+  // with the pid of the child.
   int runInClonedChild(unsigned int cloneFlags, std::function<void()> action);
 
   // Handy trivial function for passing clone when we want the child to

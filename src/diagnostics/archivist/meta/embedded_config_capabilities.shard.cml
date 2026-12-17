@@ -47,6 +47,13 @@
             default: [],
         },
         {
+            config: "fuchsia.diagnostics.AllowUnfilteredPipelines",
+            key: "allow_unfiltered_pipelines",
+            availability: "transitional",
+            type: "bool",
+            default: true,
+        },
+        {
             config: "fuchsia.diagnostics.ComponentInitialInterests",
             key: "component_initial_interests",
             availability: "transitional",

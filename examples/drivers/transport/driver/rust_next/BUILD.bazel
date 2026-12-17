@@ -1,0 +1,77 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_package(
+    name = "pkg",
+    package_name = "driver_transport_rust_next",
+    components = [
+        "//examples/drivers/transport/driver/rust_next/child:component",
+        "//examples/drivers/transport/driver/rust_next/parent:component",
+    ],
+)
+
+rustc_test(
+    name = "realm-test",
+    srcs = ["realm_test.rs"],
+    crate_name = "driver_rust_next_driver_realm_test",
+    crate_root = "realm_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "realm-test-component",
+    binary = ":realm-test",
+    component_name = "driver-rust-next-driver-realm-test",
+)
+
+fx_package(
+    name = "realm-test-pkg",
+    package_name = "driver-rust-next-driver-realm-test",
+    testonly = True,
+    components = [
+        # Parent and child driver
+        "//examples/drivers/transport/driver/rust_next/child:component",
+        "//examples/drivers/transport/driver/rust_next/parent:component",
+
+        # Test root
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    # Test component
+    test_components = [":realm-test-component"],
+)
+
+# There's expected error logs that happen due to races in driver enumeration.
+fx_test(
+    name = "driver-rust-next-driver-realm-test",
+    max_log_severity = "ERROR",
+    package = ":realm-test-pkg",
+)

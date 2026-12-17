@@ -62,6 +62,7 @@ group_with_no_dir_target_deps("workbench_x64_unstable_tests") {
     "//src/memory/attribution/monitor/tests/e2e:memory_monitor2_traces_e2e_test($host_toolchain)",
     "//src/power/bench:tests",
     "//src/storage/blackout/host:blackout_emulator_unstable",
+    "//src/tests/end_to_end/reboot_reason:reboot_reason_test($host_toolchain)",
   ]
 }
 
@@ -97,6 +98,7 @@ group_with_no_dir_target_deps("workbench_vim3_unstable_tests") {
     "//src/memory/tools:components_sql_test($host_toolchain)",
     "//src/power/bench:tests",
     "//src/storage/blackout/host:blackout_workbench_vim3_unstable",
+    "//src/tests/end_to_end/reboot_reason:reboot_reason_test($host_toolchain)",
 
     # Do not run this test in CQ (stable_tests) until b/412361464 is fixed
     "//src/tests/end_to_end/rtc:rtc_conformance_test($host_toolchain)",

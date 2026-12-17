@@ -143,6 +143,21 @@ impl From<TargetInfo> for discovery::Description {
     }
 }
 
+impl TargetInfo {
+    /// Converts a `Product`-state `TargetInfo` into a product [`discovery::TargetHandle`],
+    /// returning `None` for non-Product targets.
+    pub fn into_product_target_handle(self) -> Option<discovery::TargetHandle> {
+        let state = match self.target_state {
+            TargetState::Product => discovery::TargetState::Product {
+                addrs: self.addresses,
+                serial: self.serial_number,
+            },
+            TargetState::Unknown | TargetState::Fastboot | TargetState::Zedboot => return None,
+        };
+        Some(discovery::TargetHandle { node_name: self.nodename, state, manual: self.is_manual })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +181,38 @@ mod tests {
         assert_eq!(info.target_state, TargetState::Product);
         assert_eq!(info.addresses, vec![addr]);
         assert_eq!(info.serial_number.as_deref(), Some("sn12345"));
+    }
+
+    #[test]
+    fn test_target_info_into_product_target_handle() {
+        let addr = TargetAddr::UsbCtx(7);
+        let base = TargetInfo {
+            nodename: Some("usb-node".to_string()),
+            addresses: vec![addr.clone()],
+            serial_number: Some("SER123".to_string()),
+            is_manual: true,
+            ..Default::default()
+        };
+
+        let mut info = base.clone();
+        info.target_state = TargetState::Product;
+        let handle = info.into_product_target_handle().unwrap();
+        assert_eq!(handle.node_name.as_deref(), Some("usb-node"));
+        assert_eq!(
+            handle.state,
+            discovery::TargetState::Product {
+                addrs: vec![addr.clone()],
+                serial: Some("SER123".to_string()),
+            }
+        );
+        assert!(handle.manual);
+
+        assert!(TargetInfo::default().into_product_target_handle().is_none());
+
+        for state in [TargetState::Unknown, TargetState::Fastboot, TargetState::Zedboot] {
+            let mut info = base.clone();
+            info.target_state = state;
+            assert!(info.into_product_target_handle().is_none());
+        }
     }
 }

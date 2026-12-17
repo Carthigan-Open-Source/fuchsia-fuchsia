@@ -56,6 +56,14 @@ zx::result<> LoaderServiceObjectRequest(  //
 zx::result<zx::result<zx::vmo>> LoaderServiceObjectCall(  //
     zx::unowned_channel channel, std::string_view name);
 
+// Makes a fuchsia.ldsvc.Loader/Clone call synchronously, creating a new
+// channel pair and sending the server end to `channel`.  The error result is
+// for a channel creation, transport, or encoding error (including
+// ZX_ERR_IO_INVALID on protocol violation).  The success result's inner result
+// is the error or success reported by the service, returning the new client
+// channel on success.
+zx::result<zx::result<zx::channel>> LoaderServiceClone(zx::unowned_channel channel);
+
 // Blocks for a reply to a previous LoaderServiceObjectRequest() call.  An
 // error result is a transport error meaning the channel as a whole failed.  A
 // reply for a previous LoaderServiceConfig() call will be read and ignored.

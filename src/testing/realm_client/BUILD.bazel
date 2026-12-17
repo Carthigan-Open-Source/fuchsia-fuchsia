@@ -8,6 +8,7 @@ exports_files(
     ["meta/realm_client.shard.cml"],
     visibility = [
         "//sdk/ctf/tests:__subpackages__",
+        "//src/devices/tests/ctf/basic_driver:__pkg__",
         "//src/diagnostics:__subpackages__",
         "//src/hwinfo/mock/integration/tests:__pkg__",
         "//src/testing/realm_client/rust:__pkg__",

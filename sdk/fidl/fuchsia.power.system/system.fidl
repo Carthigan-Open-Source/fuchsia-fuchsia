@@ -7,13 +7,12 @@
 /// also allows observers to watch for suspend/resume transitions of the
 /// platform.
 ///
-/// Other components can create dependencies on SAG's power elements with
-/// [`fuchsia.power.broker/ElementControl`] to influence SAG's behavior
-/// including preventing system suspension.
+/// Other components influence SAG's behavior, including preventing system
+/// suspension, through the leases described under "Usage" below.
 ///
 /// The power elements that SAG creates and manages are as follows:
 /// * [`fuchsia.power.system/ExecutionState`]
-/// * [`fuchsia.power.system/ApplicationActivity`]
+/// * `ApplicationActivity`
 /// * [`fuchsia.power.system/Cpu`]
 ///
 /// # Internal Dependency Diagram
@@ -40,13 +39,20 @@
 ///
 /// # Usage
 ///
-/// To prevent system suspension, a component can create an assertive dependency
-/// using the `assertive_dependency_token` from `ApplicationActivity`. If the
-/// dependency causes the power level of `ApplicationActivity` to be raised to
-/// [`fuchsia.power.system/ApplicationActivityPowerLevel.ACTIVE`], SAG will not
-/// trigger system suspension until their power levels drop to `INACTIVE`.
+/// To prevent system suspension, a component can call
+/// [`fuchsia.power.system/ActivityGovernor.AcquireWakeLease`].
 ///
-/// Alternatively, components can call [`fuchsia.power.system/ActivityGovernor.AcquireWakeLease`].
+/// To keep the system fully active, a component can call
+/// [`fuchsia.power.system/ActivityGovernor.TakeApplicationActivityLease`].
+/// While such a lease is held, the power level of `ApplicationActivity` is
+/// [`fuchsia.power.system/ApplicationActivityLevel.ACTIVE`] and SAG will not
+/// trigger system suspension.
+///
+/// SAG does not hand out a dependency token for `ApplicationActivity`: a
+/// lease taken from SAG is the only way to raise it, so that SAG can account
+/// for every holder. An element that `ApplicationActivity` should depend on
+/// is registered with
+/// [`fuchsia.power.system/ExecutionStateManager.AddApplicationActivityDependency`].
 @available(added=26)
 library fuchsia.power.system;
 
@@ -109,20 +115,13 @@ type CpuLevel = flexible enum : uint8 {
     ACTIVE = 1;
 };
 
-/// Holds tokens to the application activity power element.
-///
-/// [`fuchsia.power.system/ApplicationActivityLevel`] defines the power levels supported by this power element.
-@available(added=HEAD)
-type ApplicationActivity = resource table {
-    1: assertive_dependency_token fuchsia.power.broker.DependencyToken;
-};
-
 /// Application activity power levels
 ///
-/// Elements that need to keep the system from suspending should take an assertive
-/// dependency on `ApplicationActivityLevel::ACTIVE`. When these components are
-/// performing work, they should request a lease to ensure the system remains
-/// active, and drop the lease when they are done.
+/// Components that need to keep the system fully active while they perform
+/// work should hold a lease from
+/// [`fuchsia.power.system/ActivityGovernor.TakeApplicationActivityLease`],
+/// which holds the element at `ApplicationActivityLevel::ACTIVE`, and drop the
+/// lease when they are done.
 @available(added=HEAD)
 type ApplicationActivityLevel = flexible enum : uint8 {
     INACTIVE = 0;
@@ -130,10 +129,21 @@ type ApplicationActivityLevel = flexible enum : uint8 {
 };
 
 /// A collection of power elements that are managed by the activity governor.
-@available(added=HEAD)
-type PowerElements = resource table {
-    3: application_activity ApplicationActivity;
-};
+///
+/// Deprecated: this table is empty and will be removed together with
+/// `ActivityGovernor.GetPowerElements`.
+///
+/// It used to hold a dependency token for the Application Activity element
+/// (ordinal 3, which should not be reused). The token was removed so that the
+/// element can only be raised with a lease taken from
+/// [`fuchsia.power.system/ActivityGovernor`], which lets SAG account for
+/// every holder.
+// TODO(https://fxbug.dev/596405598): Remove this table.
+@available(
+        added=HEAD,
+        deprecated=HEAD,
+        note="No power elements are exposed; tracked by https://fxbug.dev/596405598")
+type PowerElements = resource table {};
 
 /// Error codes for responses from `AddExecutionStateDependency` in
 /// [`fuchsia.power.system/CpuElementManager`].
@@ -220,16 +230,18 @@ open protocol SuspendBlocker {
 @available(added=26)
 @discoverable
 open protocol ActivityGovernor {
-    // TODO(b/315994898): Provide tokens more granularly once client usage
-    // patterns are better understood.
-
     /// Gets the power elements owned by the activity governor.
     ///
-    /// If an error occurs while the server is registering a power element with
-    /// the power broker or an error occurs while creating a token for a power
-    /// element, then the channel to `ActivityGovernor` will be closed by the
-    /// server and no response will be returned.
-    @available(added=HEAD)
+    /// Deprecated: do not add new callers. No power element is exposed this
+    /// way any more, so the response is always an empty table; see
+    /// [`fuchsia.power.system/PowerElements`]. The response is sent once the
+    /// server has registered its power elements with the power broker.
+    // TODO(https://fxbug.dev/596405598): Remove this method and
+    // `PowerElements` once the remaining test callers and fakes are migrated.
+    @available(
+            added=HEAD,
+            deprecated=HEAD,
+            note="No power elements are exposed; tracked by https://fxbug.dev/596405598")
     flexible GetPowerElements() -> (PowerElements);
 
     /// Creates a lease that blocks suspension of the hardware platform.
@@ -338,6 +350,8 @@ open protocol ActivityGovernor {
     /// Creates a lease that blocks the system from dropping below the Application
     /// Activity 'Active' state. In particular, this blocks suspension of the
     /// hardware platform.
+    ///
+    /// The response is sent once the lease is satisfied.
     ///
     /// This method is _not_ safe to call during SuspendBlocker.BeforeSuspend.
     ///

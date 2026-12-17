@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+# "last_reboot_info_provider_unittest" is also used by feedback-data.
+fx_cc_test_binary(
+    name = "last_reboot_info_provider_unittest_exe",
+    srcs = ["last_reboot_info_provider_unittest.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/last_reboot:last_reboot_info_provider",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "reporter_unittest_exe",
+    srcs = ["reporter_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/last_reboot:reporter",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/developer/forensics/testing/stubs:crash_reporter",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_unittest_component(
+    name = "last_reboot_info_provider_unittest",
+    binary = ":last_reboot_info_provider_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "reporter_unittest",
+    binary = ":reporter_unittest_exe",
+    tags = ["manual"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "last-reboot-tests.package",
+    package_name = "last-reboot-tests",
+    testonly = True,
+    tags = ["manual"],
+    test_components = [
+        ":last_reboot_info_provider_unittest",
+        ":reporter_unittest",
+    ],
+)
+
+fx_test(
+    name = "last-reboot-tests",
+    max_log_severity = "ERROR",
+    package = ":last-reboot-tests.package",
+)

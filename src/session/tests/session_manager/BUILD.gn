@@ -4,6 +4,7 @@
 
 import("//build/components.gni")
 import("//build/rust/rustc_test.gni")
+import("//sdk/lib/c/experimental.gni")
 
 group("session_manager") {
   testonly = true
@@ -21,7 +22,6 @@ rustc_test("test") {
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
     "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_rust",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
     "//sdk/fidl/fuchsia.power.suspend:fuchsia.power.suspend_rust",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//sdk/fidl/fuchsia.session:fuchsia.session_rust",
@@ -73,6 +73,7 @@ fuchsia_component("use-configuration") {
 }
 
 fuchsia_test_package("package") {
+  forward_variables_from(experimental_libc_package_args, "*")
   package_name = "session-manager-integration-tests"
   test_components = [ ":component" ]
   subpackages = [

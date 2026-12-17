@@ -306,6 +306,7 @@ static void brcmf_fweh_handle_event(brcmf_pub* drvr, struct brcmf_fweh_queue_ite
   emsg.datalen = be32toh(emsg_be->datalen);
   memcpy(emsg.addr, emsg_be->addr, ETH_ALEN);
   memcpy(emsg.ifname, emsg_be->ifname, sizeof(emsg.ifname));
+  emsg.ifname[sizeof(emsg.ifname) - 1] = '\0';
   emsg.ifidx = emsg_be->ifidx;
   emsg.bsscfgidx = emsg_be->bsscfgidx;
 

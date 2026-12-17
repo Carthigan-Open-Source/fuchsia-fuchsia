@@ -26,5 +26,8 @@ package_group(
         # Formal verification host tests that invoke Lean/Aeneas/Charon proofs.
         "//src/starnix/lib/ebpf/verification",
         "//src/sys/pkg/lib/fuchsia-merkle/verification",
+        # Fastboot functional tests that can hit long delays on hardware errors
+        # (https://fxbug.dev/486840780).
+        "//src/testing/end_to_end/honeydew/honeydew/transports/fastboot/tests/functional_tests",
     ],
 )

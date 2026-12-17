@@ -32,9 +32,11 @@ class ImportedImage;
 enum class ImportImageError : uint32_t {
   kUnknownCollection = 1,
   kInvalidVmoIndex = 2,
-  // Image extents fall outside sysmem's `[min_size, max_size]`,
-  // `per_buffer_bytes()` is 0, or Vulkan allocation/binding failed with
-  // `memory_requirements.size > per_buffer_bytes()`.
+  // Image extents or byte size violate Sysmem `ImageFormatConstraints` or
+  // `buffer_settings.size_bytes`, an extent exceeds `INT32_MAX`,
+  // `Renderer::CreateGpuImage()` is passed `per_buffer_bytes == 0`, or
+  // `vkGetImageMemoryRequirements().size > per_buffer_bytes` (checked before
+  // `vkAllocateMemory()` on non-virtual GPUs).
   kImageTooLarge = 3,
   kCollectionFailed = 4,
   kGpuImportFailed = 5,

@@ -659,6 +659,11 @@ fuchsia.microbenchmarks: Timer/1msWait/SlackEarly0us
 fuchsia.microbenchmarks: Timer/1msWait/SlackEarly500us
 fuchsia.microbenchmarks: Timer/1msWait/SlackLate0us
 fuchsia.microbenchmarks: Timer/1msWait/SlackLate500us
+fuchsia.microbenchmarks: TraceReader/ContextSwitch
+fuchsia.microbenchmarks: TraceReader/Event/0Args
+fuchsia.microbenchmarks: TraceReader/Event/2Args
+fuchsia.microbenchmarks: TraceReader/Event/4Args
+fuchsia.microbenchmarks: TraceReader/KernelObject
 fuchsia.microbenchmarks: Tracing/BeginEndDurationEvent
 fuchsia.microbenchmarks: Tracing/InstantEvent
 fuchsia.microbenchmarks: Tracing/InstantEventArgs

@@ -113,29 +113,13 @@ tools to analyze the code before making changes.
 
 ### Rust Development
 
-When working with Rust (`.rs`), a common pitfall is specifying the wrong
-"edition" in new targets defined in `BUILD.gn` files. The current correct
-edition is "2024".
+When authoring or reviewing Rust (`.rs`) code, follow the
+[`rust-best-practices`](.agents/skills/rust_best_practices/SKILL.md) skill.
 
 When changing Rust code, consider whether you should use one of the existing
 third-party dependencies in `third_party/rust_crates` (see
 `third_party/rust_crates/Cargo.toml` and `third_party/rust_crates/BUILD.gn`)
 instead of writing duplicate functionality.
-
-**Common Agent Pitfalls in Rust:**
-
-*   **Do not use `fuchsia_zircon`**: The `fuchsia_zircon` crate no longer exists.
-    Do not try to `use fuchsia_zircon as zx;` or `use zx as zx;`. This will fail
-    to compile.
-*   **Do not use `zx::AsHandleRef`**: You no longer need to include
-    `zx::AsHandleRef` to call methods on zx objects. Including it will cause
-    compilation failures.
-*   **Do not use `lazy_static!`**: The `lazy_static` crate has been removed
-    from the Fuchsia tree. Use `std::sync::LazyLock` from the standard library
-    instead.
-*   **Do not detach tasks**: Do not use
-    `fuchsia_async::Task::spawn(...).detach();`. Detaching tasks is considered
-    bad style and can lead to bugs. Use `scope.spawn(...);` instead.
 
 ### Python Development
 

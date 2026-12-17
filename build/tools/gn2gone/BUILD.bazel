@@ -10,6 +10,13 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
+# Shared with //scripts/shac/bazel_lint/checks/migration_unused_bazel2gn_metadata.py
+# so gn2gone unsync and the shac lint check use a single table of GN-only attrs.
+exports_files(
+    ["gn_only_bazel_attrs.json"],
+    visibility = ["//scripts/shac/bazel_lint/checks:__pkg__"],
+)
+
 go_library(
     name = "gn2gone_lib",
     srcs = [
@@ -21,6 +28,9 @@ go_library(
         "scan.go",
         "testwiring.go",
         "unsync.go",
+    ],
+    embedsrcs = [
+        "gn_only_bazel_attrs.json",
     ],
     importpath = "go.fuchsia.dev/fuchsia/build/tools/gn2gone",
     target_compatible_with = HOST_OS_CONSTRAINTS,

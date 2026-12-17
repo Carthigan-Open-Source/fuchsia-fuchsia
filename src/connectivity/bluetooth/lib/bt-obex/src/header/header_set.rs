@@ -117,21 +117,19 @@ impl HeaderSet {
         Ok(())
     }
 
-    /// Removes and returns the payload for the Body Header from the set.
-    /// If `final_` is set, then the EndOfBody header payload is returned.
-    /// Returns Error if the expected Header is not present in the collection.
-    pub fn remove_body(&mut self, final_: bool) -> Result<Vec<u8>, Error> {
-        if final_ {
-            let Some(Header::EndOfBody(end_of_body)) = self.remove(&HeaderIdentifier::EndOfBody)
-            else {
-                return Err(PacketError::data("missing end of body header").into());
-            };
-            Ok(end_of_body)
-        } else {
-            let Some(Header::Body(body)) = self.remove(&HeaderIdentifier::Body) else {
-                return Err(PacketError::data("missing body header").into());
-            };
-            Ok(body)
+    /// Removes and returns the payload for the `Body` header if present.
+    pub fn remove_body(&mut self) -> Option<Vec<u8>> {
+        match self.remove(&HeaderIdentifier::Body) {
+            Some(Header::Body(body)) => Some(body),
+            _ => None,
+        }
+    }
+
+    /// Removes and returns the payload for the `EndOfBody` header if present.
+    pub fn remove_end_of_body(&mut self) -> Option<Vec<u8>> {
+        match self.remove(&HeaderIdentifier::EndOfBody) {
+            Some(Header::EndOfBody(end_of_body)) => Some(end_of_body),
+            _ => None,
         }
     }
 
@@ -159,6 +157,9 @@ impl HeaderSet {
         if let Some(Header::SingleResponseMode(srm)) =
             self.get(&HeaderIdentifier::SingleResponseMode)
         {
+            if let SingleResponseMode::Unsupported(raw) = *srm {
+                return Err(Error::other(format!("unsupported SRM value {raw:#x}")));
+            }
             // Current set requests to enable SRM, but it is not supported locally.
             if *srm == SingleResponseMode::Enable && local != SingleResponseMode::Enable {
                 return Err(Error::SrmNotSupported);
@@ -368,26 +369,19 @@ mod tests {
         let mut body_header = HeaderSet::from_header(Header::Body(vec![1, 2]));
         let mut end_of_body_header = HeaderSet::from_header(Header::EndOfBody(vec![7, 8, 9]));
 
-        let eob = end_of_body_header.remove_body(true).expect("end of body exists");
-        assert_eq!(eob, vec![7, 8, 9]);
-        // Trying to get it again is an Error since it no longer exists in the collection.
-        assert_matches!(
-            end_of_body_header.remove_body(true),
-            Err(Error::Packet(PacketError::Data(_)))
-        );
+        assert_eq!(end_of_body_header.remove_end_of_body(), Some(vec![7, 8, 9]));
+        assert_eq!(end_of_body_header.remove_end_of_body(), None);
 
-        let b = body_header.remove_body(false).expect("body exists");
-        assert_eq!(b, vec![1, 2]);
-        // Trying to get it again is an Error since it no longer exists in the collection.
-        assert_matches!(body_header.remove_body(false), Err(Error::Packet(PacketError::Data(_))));
+        assert_eq!(body_header.remove_body(), Some(vec![1, 2]));
+        assert_eq!(body_header.remove_body(), None);
 
-        // Body exists, but user wants EOB.
-        let mut headers = HeaderSet::from_headers(vec![Header::Body(vec![1])]).unwrap();
-        assert_matches!(headers.remove_body(true), Err(Error::Packet(PacketError::Data(_))));
+        // Body exists, but caller requests EndOfBody.
+        let mut headers = HeaderSet::from_header(Header::Body(vec![1]));
+        assert_eq!(headers.remove_end_of_body(), None);
 
-        // EOB exists, but user wants Body.
-        let mut headers = HeaderSet::from_headers(vec![Header::EndOfBody(vec![1])]).unwrap();
-        assert_matches!(headers.remove_body(false), Err(Error::Packet(PacketError::Data(_))));
+        // EndOfBody exists, but caller requests Body.
+        let mut headers = HeaderSet::from_header(Header::EndOfBody(vec![1]));
+        assert_eq!(headers.remove_body(), None);
     }
 
     #[fuchsia::test]
@@ -446,6 +440,14 @@ mod tests {
         assert_matches!(
             headers.get(&HeaderIdentifier::SingleResponseMode),
             Some(Header::SingleResponseMode(SingleResponseMode::Enable))
+        );
+
+        let mut headers = HeaderSet::from_header(SingleResponseMode::Unsupported(0x02).into());
+        let result = headers.try_add_srm(SingleResponseMode::Enable);
+        assert_matches!(result, Err(Error::Other(_)));
+        assert_matches!(
+            headers.get(&HeaderIdentifier::SingleResponseMode),
+            Some(Header::SingleResponseMode(SingleResponseMode::Unsupported(0x02)))
         );
     }
 

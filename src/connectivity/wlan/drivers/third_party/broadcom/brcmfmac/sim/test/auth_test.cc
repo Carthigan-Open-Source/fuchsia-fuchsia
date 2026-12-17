@@ -172,6 +172,7 @@ class AuthTest : public SimTest {
   SaeAuthState sae_auth_state_ = COMMIT;
   wlan_fullmac_wire::SaeFrame* sae_commit_frame = nullptr;
   bool sae_ignore_confirm = false;
+  wlan_ieee80211::StatusCode sae_handshake_resp_status_ = wlan_ieee80211::StatusCode::kSuccess;
 
   size_t auth_frame_count_ = 0;
 
@@ -607,12 +608,18 @@ void AuthTest::OnSaeFrameRx(const wlan_fullmac_wire::SaeFrame* frame) {
 
     auto resp =
         wlan_fullmac_wire::WlanFullmacImplSaeHandshakeRespRequest::Builder(client_ifc_.test_arena_)
-            .status_code(wlan_ieee80211::StatusCode::kSuccess)
+            .status_code(sae_handshake_resp_status_)
             .peer_sta_address(mac_addr)
             .Build();
 
-    auto result = client_ifc_.client_.buffer(client_ifc_.test_arena_)->SaeHandshakeResp(resp);
-    EXPECT_TRUE(result.ok());
+    // On a failed handshake the driver calls ConnectConf before SaeHandshakeResp returns, which
+    // can't be served while this ifc callback is running. Send the response from the sim instead.
+    env_->ScheduleNotification(
+        [this, resp]() {
+          auto result = client_ifc_.client_.buffer(client_ifc_.test_arena_)->SaeHandshakeResp(resp);
+          EXPECT_TRUE(result.ok());
+        },
+        zx::msec(1));
     sae_auth_state_ = DONE;
   }
 }
@@ -925,6 +932,21 @@ TEST_F(AuthTest, WPA3SupplicantIgnoreTest) {
 
   EXPECT_EQ(connect_status_, wlan_ieee80211::StatusCode::kRejectedSequenceTimeout);
   EXPECT_EQ(sae_auth_state_, CONFIRM);
+}
+
+// Verify that the connection fails when the external supplicant reports a failed SAE handshake.
+TEST_F(AuthTest, WPA3SaeHandshakeFailure) {
+  Init();
+  sec_type_ = SEC_TYPE_WPA3;
+  ap_.SetSecurity({.auth_handling_mode = simulation::AUTH_TYPE_SAE,
+                   .sec_type = simulation::SEC_PROTO_TYPE_WPA3});
+  sae_handshake_resp_status_ = wlan_ieee80211::StatusCode::kChallengeFailure;
+  env_->ScheduleNotification(std::bind(&AuthTest::StartConnect, this), zx::msec(10));
+  env_->Run(kTestDuration);
+
+  EXPECT_EQ(connect_status_, wlan_ieee80211::StatusCode::kChallengeFailure);
+  EXPECT_EQ(ap_.GetNumAssociatedClient(), 0U);
+  EXPECT_EQ(sae_auth_state_, DONE);
 }
 
 // Verify that the AP will not reply to the sae frame with non-success status code, firmware will

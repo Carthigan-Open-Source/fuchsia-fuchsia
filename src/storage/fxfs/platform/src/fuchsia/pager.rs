@@ -756,10 +756,13 @@ impl<T: PagerBacked> MarkDirtyRange<T> {
     }
 
     /// Allows the kernel to dirty this range of pages. See `ZX_PAGER_OP_DIRTY` for more
-    /// information.
-    pub fn dirty_pages(mut self) -> Result<(), zx::Status> {
+    /// information. Returns the [`OpenedNode`] so callers holding locks can drop it after
+    /// releasing their lock.
+    #[must_use]
+    pub fn dirty_pages(mut self) -> (Result<(), zx::Status>, OpenedNode<T>) {
         let inner = self.inner.take().unwrap();
-        inner.file.pager().dirty_pages(inner.file.vmo(), self.range.clone())
+        let res = inner.file.pager().dirty_pages(inner.file.vmo(), self.range.clone());
+        (res, inner.file)
     }
 }
 

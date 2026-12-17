@@ -229,10 +229,14 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
   fuchsia_sysmem2::BufferCollectionInfo buffer_collection_info =
       CreateBufferCollectionInfoWithConstraints(std::move(constraints), collection_id);
 
-  // Buffer collection id mismatch.
+  // Buffer collection id mismatch. A valid identifier and dimensions ensure the import fails on the
+  // collection lookup rather than on earlier metadata checks.
   {
     allocation::ImageMetadata metadata;
     metadata.collection_id = allocation::GenerateUniqueBufferCollectionId();
+    metadata.identifier = allocation::GenerateUniqueImageId();
+    metadata.width = kWidth;
+    metadata.height = kHeight;
     auto promise = importer_->ImportBufferImage(metadata);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
@@ -249,6 +253,7 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
   {
     allocation::ImageMetadata metadata;
     metadata.collection_id = collection_id;
+    metadata.identifier = allocation::GenerateUniqueImageId();
     metadata.width = 0;
     metadata.height = 0;
     auto promise = importer_->ImportBufferImage(metadata);
@@ -259,9 +264,22 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
   {
     allocation::ImageMetadata metadata;
     metadata.collection_id = collection_id;
+    metadata.identifier = allocation::GenerateUniqueImageId();
     metadata.width = 32;
     metadata.height = 32;
     metadata.vmo_index = 3;
+    auto promise = importer_->ImportBufferImage(metadata);
+    EXPECT_FALSE(RunPromise(std::move(promise)));
+  }
+
+  // Image dimensions exceed the allocated buffer collection dimensions (32x32).
+  {
+    allocation::ImageMetadata metadata;
+    metadata.collection_id = collection_id;
+    metadata.identifier = allocation::GenerateUniqueImageId();
+    metadata.width = kWidth * 2;
+    metadata.height = kHeight * 2;
+    metadata.vmo_index = 0;
     auto promise = importer_->ImportBufferImage(metadata);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
@@ -565,6 +583,54 @@ TEST_F(ScreenCaptureBufferCollectionMockTest, ResetRenderTargetsForReadback_Fall
   }
 
   EXPECT_FALSE(RunPromise(importer_->ImportBufferImage(metadata)));
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+}
+
+// An image whose dimensions do not fit the allocated buffers must be rejected before any renderer
+// import, so it cannot trigger the readback fallback (which would release the original
+// `kRenderTarget` collection and allocate a fallback one of the requested size).
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       ImportBufferImageRejectsOversizedDimensionsWithoutResettingRenderTargets) {
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  constexpr uint32_t kAllocatedWidth = 32;
+  constexpr uint32_t kAllocatedHeight = 32;
+  constexpr uint32_t kBufferCount = 1;
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kAllocatedWidth, kAllocatedHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ImportBufferCollection(testing::_, testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(testing::_, testing::_)).Times(0);
+  const allocation::ImageMetadata oversized_image = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 64,
+      .height = 64,
+  };
+  EXPECT_FALSE(RunPromise(importer_->ImportBufferImage(oversized_image)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // A subsequent import with the allocated 32x32 dimensions still succeeds directly on the original
+  // `kRenderTarget` collection and releases the unused `kReadback` registration.
+  const allocation::ImageMetadata valid_image = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kAllocatedWidth,
+      .height = kAllocatedHeight,
+  };
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(valid_image, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(integration_tests::ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback));
+  EXPECT_TRUE(RunPromise(importer_->ImportBufferImage(valid_image)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
 
   EXPECT_CALL(*mock_renderer_,
               ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));

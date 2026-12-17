@@ -13,9 +13,76 @@ use futures::stream::StreamExt;
 use log::{debug, error, warn};
 use std::collections::VecDeque;
 
-use crate::packets::PlaybackStatus as PacketPlaybackStatus;
+use crate::packets::{PlaybackStatus as PacketPlaybackStatus, UNKNOWN_PLAYBACK_POSITION_MS};
 use crate::peer::{Controller, ControllerEvent as PeerControllerEvent, PositionChangeSubscription};
 use crate::types::PeerError;
+
+const MS_PER_SECOND: u32 = 1000;
+
+/// Per-client `TRACK_POS` notification subscription and throttling state.
+///
+/// Present while `Notifications::TRACK_POS` is enabled in `ControllerService::notification_filter`.
+/// Dropping this value automatically unsubscribes from the peer.
+struct PositionNotificationState {
+    subscription: PositionChangeSubscription,
+    interval_secs: u32,
+    last_notified: Option<(fasync::MonotonicInstant, u32)>,
+}
+
+impl PositionNotificationState {
+    fn new(subscription: PositionChangeSubscription, interval_secs: u32) -> Self {
+        Self { subscription, interval_secs, last_notified: None }
+    }
+
+    /// Updates the requested notification interval and clears throttling state.
+    fn set_interval(&mut self, interval_secs: u32) {
+        self.interval_secs = interval_secs;
+        self.last_notified = None;
+        self.subscription.set_interval(interval_secs);
+    }
+
+    /// Clears throttling state so the next playback position event delivers immediately.
+    fn reset(&mut self) {
+        self.last_notified = None;
+    }
+
+    /// Records a playback position accepted for delivery at `now`.
+    fn record_notified(&mut self, now: fasync::MonotonicInstant, pos: u32) {
+        self.last_notified = Some((now, pos));
+    }
+
+    /// Returns true if a playback position update should be delivered at `now`.
+    fn should_notify(&self, pos: u32, now: fasync::MonotonicInstant) -> bool {
+        should_notify_playback_pos(self.interval_secs, self.last_notified, pos, now)
+    }
+}
+
+/// Evaluates whether a `TRACK_POS` update should be delivered given the requested interval in
+/// seconds and the most recently delivered `(timestamp, position_ms)` pair.
+fn should_notify_playback_pos(
+    interval_secs: u32,
+    last_notified: Option<(fasync::MonotonicInstant, u32)>,
+    pos: u32,
+    now: fasync::MonotonicInstant,
+) -> bool {
+    if interval_secs == 0 {
+        return true;
+    }
+    let Some((last_time, last_pos)) = last_notified else {
+        return true;
+    };
+    if (last_pos == UNKNOWN_PLAYBACK_POSITION_MS) != (pos == UNKNOWN_PLAYBACK_POSITION_MS) {
+        return true;
+    }
+    let min_interval = zx::MonotonicDuration::from_seconds(i64::from(interval_secs));
+    if now - last_time >= min_interval {
+        return true;
+    }
+    if last_pos == UNKNOWN_PLAYBACK_POSITION_MS {
+        return false;
+    }
+    pos.abs_diff(last_pos) >= interval_secs.saturating_mul(MS_PER_SECOND)
+}
 
 impl From<PeerError> for ControllerError {
     fn from(e: PeerError) -> Self {
@@ -61,9 +128,9 @@ pub struct ControllerService {
     /// Notification state last update timestamp.
     notification_state_timestamp: i64,
 
-    /// Active peer subscription for `TRACK_POS` notifications while `TRACK_POS` is enabled in
-    /// `notification_filter`. Dropping this automatically unsubscribes from the peer.
-    position_subscription: Option<PositionChangeSubscription>,
+    /// Active `TRACK_POS` subscription and per-client throttling state while `TRACK_POS` is
+    /// enabled in `notification_filter`.
+    position_notifications: Option<PositionNotificationState>,
 }
 
 impl ControllerService {
@@ -78,7 +145,7 @@ impl ControllerService {
             notification_queue: VecDeque::new(),
             notification_state: Notification::default(),
             notification_state_timestamp: 0,
-            position_subscription: None,
+            position_notifications: None,
         }
     }
 
@@ -153,23 +220,23 @@ impl ControllerService {
             }
             ControllerRequest::SetNotificationFilter {
                 notifications,
-                // TODO(https://fxbug.dev/42120735): throttle per-client position change notifications to the requested interval
                 position_change_interval,
                 control_handle: _,
             } => {
                 self.notification_filter = notifications;
                 if notifications.contains(Notifications::TRACK_POS) {
-                    match &mut self.position_subscription {
-                        Some(subscription) => subscription.set_interval(position_change_interval),
+                    match &mut self.position_notifications {
+                        Some(state) => state.set_interval(position_change_interval),
                         None => {
-                            self.position_subscription = Some(
+                            self.position_notifications = Some(PositionNotificationState::new(
                                 self.controller.subscribe_position_change(position_change_interval),
-                            );
+                                position_change_interval,
+                            ));
                         }
                     }
                     self.notification_state.pos = self.controller.cached_playback_position();
                 } else {
-                    self.position_subscription = None;
+                    self.position_notifications = None;
                     self.notification_state.pos = None;
                 }
                 self.send_notification_cache()?;
@@ -277,6 +344,16 @@ impl ControllerService {
     fn cache_controller_notification_state(&mut self, event: &PeerControllerEvent) {
         self.notification_state_timestamp = fuchsia_runtime::utc_time().into_nanos();
         Self::update_notification_from_controller_event(&mut self.notification_state, &event);
+        if matches!(
+            event,
+            PeerControllerEvent::PlaybackStatusChanged(_)
+                | PeerControllerEvent::TrackIdChanged(_)
+                | PeerControllerEvent::AddressedPlayerChanged(_)
+        ) {
+            if let Some(state) = &mut self.position_notifications {
+                state.reset();
+            }
+        }
     }
 
     fn send_notification_cache(&mut self) -> Result<(), Error> {
@@ -293,8 +370,11 @@ impl ControllerService {
                 notification.track_id = self.notification_state.track_id;
             }
 
-            if self.notification_filter.contains(Notifications::TRACK_POS) {
+            if let Some(state) = &mut self.position_notifications {
                 notification.pos = self.notification_state.pos;
+                if let Some(pos) = notification.pos {
+                    state.record_notified(fasync::MonotonicInstant::now(), pos);
+                }
             }
 
             if self.notification_filter.contains(Notifications::VOLUME) {
@@ -338,9 +418,29 @@ impl ControllerService {
         }
     }
 
+    /// Returns true if `event` passes both the client's notification filter and per-client
+    /// `TRACK_POS` interval throttling, updating throttling state when a position event is
+    /// accepted.
+    fn accept_controller_event(&mut self, event: &PeerControllerEvent) -> bool {
+        if !self.filter_controller_event(event) {
+            return false;
+        }
+        if let PeerControllerEvent::PlaybackPosChanged(pos) = *event {
+            let Some(state) = &mut self.position_notifications else {
+                return false;
+            };
+            let now = fasync::MonotonicInstant::now();
+            if !state.should_notify(pos, now) {
+                return false;
+            }
+            state.record_notified(now, pos);
+        }
+        true
+    }
+
     async fn process_controller_event(&mut self, event: PeerControllerEvent) -> Result<(), Error> {
         self.cache_controller_notification_state(&event);
-        if self.filter_controller_event(&event) {
+        if self.accept_controller_event(&event) {
             let timestamp = fuchsia_runtime::utc_time().into_nanos();
             if self.notification_window_counter > Self::EVENT_WINDOW_LIMIT {
                 self.notification_queue.push_back((timestamp, event));
@@ -470,7 +570,7 @@ mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use bt_avctp::{AvcPeer, AvcResponseType, AvctpPeer};
+    use bt_avctp::{AvcCommand, AvcCommandStream, AvcPeer, AvcResponseType, AvctpPeer};
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
@@ -481,6 +581,7 @@ mod tests {
     };
     use fuchsia_bluetooth::types::PeerId;
     use packet_encoding::Decodable;
+    use std::collections::HashMap;
     use std::pin::pin;
     use std::sync::Arc;
     use test_case::test_case;
@@ -1105,5 +1206,434 @@ mod tests {
         let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
         let (pdu_id, _) = decode_avc_vendor_command(&command).expect("should be ok");
         assert_eq!(pdu_id, PduId::GetElementAttributes);
+    }
+
+    #[track_caller]
+    fn expect_pos_notification(
+        exec: &mut fasync::TestExecutor,
+        proxy: &ControllerProxy,
+        events: &mut ControllerEventStream,
+        expected_pos: u32,
+    ) {
+        let event = exec
+            .run_until_stalled(&mut events.next())
+            .expect("expected OnNotification")
+            .expect("event stream open")
+            .expect("valid FIDL event");
+        assert_matches!(
+            event,
+            ControllerEvent::OnNotification { notification, .. } if notification.pos == Some(expected_pos)
+        );
+        proxy.notify_notification_handled().expect("ack notification");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+    }
+
+    #[track_caller]
+    fn expect_no_fidl_notification(
+        exec: &mut fasync::TestExecutor,
+        events: &mut ControllerEventStream,
+    ) {
+        exec.run_until_stalled(&mut events.next()).expect_pending("expected no OnNotification");
+    }
+
+    fn advance_pos_registration(
+        exec: &mut fasync::TestExecutor,
+        avc_cmd_stream: &mut AvcCommandStream,
+        in_flight: AvcCommand,
+        expected_interval: u32,
+        new_pos_ms: u32,
+    ) -> AvcCommand {
+        send_pos_notification(&in_flight, AvcResponseType::Changed, new_pos_ms);
+        let (next_cmd, register) = expect_register_notification(exec, avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), expected_interval);
+        send_pos_notification(&next_cmd, AvcResponseType::Interim, new_pos_ms);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        next_cmd
+    }
+
+    #[fuchsia::test]
+    fn set_notification_filter_registers_requested_position_interval() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+
+        let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+            &mut exec,
+            PeerId(0x2),
+            &[NotificationEventId::EventPlaybackPosChanged],
+        );
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let _service_task = spawn_service(peer.get_controller(), server);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        proxy
+            .set_notification_filter(Notifications::TRACK_POS, 5)
+            .expect("set_notification_filter");
+        let (pos_cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), 5);
+
+        // Clearing TRACK_POS unsubscribes so the peer stops re-registering after CHANGED.
+        proxy
+            .set_notification_filter(Notifications::empty(), 0)
+            .expect("clear notification filter");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        send_pos_notification(&pos_cmd, AvcResponseType::Changed, 5_000);
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+    }
+
+    #[test_case(0, Some((0, 10_000)), 10_000, 0, true ; "zero interval always notifies")]
+    #[test_case(0, Some((0, UNKNOWN_PLAYBACK_POSITION_MS)), UNKNOWN_PLAYBACK_POSITION_MS, 0, true ; "zero interval notifies duplicate sentinel")]
+    #[test_case(5, None, 10_000, 0, true ; "no prior notification notifies immediately")]
+    #[test_case(5, Some((0, 10_000)), 10_000, 4_999, false ; "elapsed just below interval suppressed")]
+    #[test_case(5, Some((0, 10_000)), 10_000, 5_000, true ; "elapsed equal to interval notifies")]
+    #[test_case(5, Some((0, 10_000)), 14_999, 1_000, false ; "forward seek just below threshold suppressed")]
+    #[test_case(5, Some((0, 10_000)), 15_000, 1_000, true ; "forward seek at threshold notifies")]
+    #[test_case(5, Some((0, 10_000)), 5_001, 1_000, false ; "backward seek just below threshold suppressed")]
+    #[test_case(5, Some((0, 10_000)), 5_000, 1_000, true ; "backward seek at threshold notifies")]
+    #[test_case(5, Some((0, 10_000)), UNKNOWN_PLAYBACK_POSITION_MS, 1_000, true ; "transition into unknown sentinel notifies immediately")]
+    #[test_case(5, Some((0, UNKNOWN_PLAYBACK_POSITION_MS)), 500, 1_000, true ; "transition out of unknown sentinel notifies immediately")]
+    #[test_case(5, Some((0, UNKNOWN_PLAYBACK_POSITION_MS)), UNKNOWN_PLAYBACK_POSITION_MS, 4_999, false ; "duplicate unknown sentinel within interval suppressed")]
+    #[test_case(5, Some((0, UNKNOWN_PLAYBACK_POSITION_MS)), UNKNOWN_PLAYBACK_POSITION_MS, 5_000, true ; "duplicate unknown sentinel at interval notifies")]
+    #[test_case(u32::MAX, Some((0, 0)), u32::MAX - 1, 1_000, false ; "max interval saturates seek threshold without overflow")]
+    #[test_case(u32::MAX, Some((0, 0)), 0, i64::from(u32::MAX) * 1_000 - 1, false ; "max interval elapsed just below suppressed")]
+    #[test_case(u32::MAX, Some((0, 0)), 0, i64::from(u32::MAX) * 1_000, true ; "max interval elapsed at boundary notifies")]
+    #[test_case(u32::MAX, Some((0, 0)), UNKNOWN_PLAYBACK_POSITION_MS, 1_000, true ; "max interval still notifies transition into unknown sentinel")]
+    #[fuchsia::test]
+    fn should_notify_playback_pos_cases(
+        interval_secs: u32,
+        last_notified: Option<(i64, u32)>,
+        pos: u32,
+        now_ms: i64,
+        expected: bool,
+    ) {
+        let base = fasync::MonotonicInstant::from_nanos(10_000_000_000);
+        let last = last_notified.map(|(ms, p)| (base + zx::MonotonicDuration::from_millis(ms), p));
+        let now = base + zx::MonotonicDuration::from_millis(now_ms);
+        assert_eq!(should_notify_playback_pos(interval_secs, last, pos, now), expected);
+    }
+
+    #[fuchsia::test]
+    fn playback_pos_throttling_and_reset_events() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+
+        let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+            &mut exec,
+            PeerId(0x2),
+            &[
+                NotificationEventId::EventPlaybackPosChanged,
+                NotificationEventId::EventPlaybackStatusChanged,
+                NotificationEventId::EventTrackChanged,
+                NotificationEventId::EventAddressedPlayerChanged,
+            ],
+        );
+
+        // Drain the three non-position notification registrations that start automatically.
+        let mut other_cmds: HashMap<NotificationEventId, AvcCommand> = HashMap::new();
+        for _ in 0..3 {
+            let (cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+            let _ = other_cmds.insert(*register.event_id(), cmd);
+        }
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut fidl_events = proxy.take_event_stream();
+        let _service_task = spawn_service(peer.get_controller(), server);
+
+        proxy
+            .set_notification_filter(Notifications::TRACK_POS, 5)
+            .expect("set_notification_filter");
+        let (pos_cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), 5);
+
+        // Initial INTERIM position is always delivered.
+        send_pos_notification(&pos_cmd, AvcResponseType::Interim, 10_000);
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 10_000);
+
+        // Rapid update (< 5s elapsed and < 5000ms position delta) is suppressed.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 5, 12_000);
+        expect_no_fidl_notification(&mut exec, &mut fidl_events);
+
+        // Once monotonic elapsed time reaches 5s (even with small position delta), deliver.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(3).after_now());
+        let mut pos_cmd =
+            Some(advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 5, 13_000));
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 13_000);
+
+        // TrackIdChanged, PlaybackStatusChanged, and AddressedPlayerChanged each reset throttle
+        // state so the next small position update delivers immediately even when only TRACK_POS is
+        // in the client filter.
+        let mut assert_reset_event =
+            |event_id: NotificationEventId, encoded_pkt: Vec<u8>, next_pos: u32| {
+                exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
+                let cmd = other_cmds.remove(&event_id).unwrap();
+                cmd.send_response(AvcResponseType::Interim, &encoded_pkt[..]).unwrap();
+                let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+                let in_flight = pos_cmd.take().unwrap();
+                pos_cmd = Some(advance_pos_registration(
+                    &mut exec,
+                    &mut avc_cmd_stream,
+                    in_flight,
+                    5,
+                    next_pos,
+                ));
+                expect_pos_notification(&mut exec, &proxy, &mut fidl_events, next_pos);
+            };
+
+        assert_reset_event(
+            NotificationEventId::EventTrackChanged,
+            TrackChangedNotificationResponse::new(2).encode_packet().unwrap(),
+            13_100,
+        );
+        assert_reset_event(
+            NotificationEventId::EventPlaybackStatusChanged,
+            PlaybackStatusChangedNotificationResponse::new(PacketPlaybackStatus::Paused)
+                .encode_packet()
+                .unwrap(),
+            13_200,
+        );
+        assert_reset_event(
+            NotificationEventId::EventAddressedPlayerChanged,
+            AddressedPlayerChangedNotificationResponse::new(2, 1).encode_packet().unwrap(),
+            13_300,
+        );
+    }
+
+    #[fuchsia::test]
+    fn two_controller_services_coalesce_and_throttle_independently() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+
+        let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+            &mut exec,
+            PeerId(0x2),
+            &[NotificationEventId::EventPlaybackPosChanged],
+        );
+
+        let (slow_proxy, slow_server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut slow_events = slow_proxy.take_event_stream();
+        let _slow_task = spawn_service(peer.get_controller(), slow_server);
+
+        let (fast_proxy, fast_server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut fast_events = fast_proxy.take_event_stream();
+        let mut fast_task = spawn_service(peer.get_controller(), fast_server);
+
+        // Slow client subscribes at 10s -> peer registers 10s.
+        slow_proxy
+            .set_notification_filter(Notifications::TRACK_POS, 10)
+            .expect("slow set_notification_filter");
+        let (pos_cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), 10);
+
+        // Fast client subscribes at 2s while 10s registration is in flight.
+        fast_proxy
+            .set_notification_filter(Notifications::TRACK_POS, 2)
+            .expect("fast set_notification_filter");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Both clients receive the initial INTERIM position.
+        send_pos_notification(&pos_cmd, AvcResponseType::Interim, 1_000);
+        expect_pos_notification(&mut exec, &slow_proxy, &mut slow_events, 1_000);
+        expect_pos_notification(&mut exec, &fast_proxy, &mut fast_events, 1_000);
+
+        // Completing the in-flight registration re-registers at the coalesced 2s interval.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+        let mut pos_cmd =
+            advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 2, 3_000);
+        expect_pos_notification(&mut exec, &fast_proxy, &mut fast_events, 3_000);
+        expect_no_fidl_notification(&mut exec, &mut slow_events);
+
+        // Intermediate 2s updates go only to the fast client.
+        for pos_ms in [5_000, 7_000, 9_000] {
+            exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+            pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 2, pos_ms);
+            expect_pos_notification(&mut exec, &fast_proxy, &mut fast_events, pos_ms);
+            expect_no_fidl_notification(&mut exec, &mut slow_events);
+        }
+
+        // At +10s elapsed, both fast and slow clients receive the update.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+        pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 2, 11_000);
+        expect_pos_notification(&mut exec, &fast_proxy, &mut fast_events, 11_000);
+        expect_pos_notification(&mut exec, &slow_proxy, &mut slow_events, 11_000);
+
+        // Closing the fast client tears down its ControllerService and drops its subscription, so
+        // the next re-registration switches back to the slow client's 10s interval.
+        drop(fast_events);
+        drop(fast_proxy);
+        exec.run_until_stalled(&mut fast_task).expect("fast service task should exit on close");
+
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+        let _pos_cmd =
+            advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 10, 13_000);
+        expect_no_fidl_notification(&mut exec, &mut slow_events);
+    }
+
+    #[fuchsia::test]
+    fn set_notification_filter_syncs_live_cache_and_zero_interval_unthrottled() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+
+        let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+            &mut exec,
+            PeerId(0x2),
+            &[NotificationEventId::EventPlaybackPosChanged],
+        );
+
+        let (client_a, server_a) = create_proxy_and_stream::<ControllerMarker>();
+        let mut events_a = client_a.take_event_stream();
+        let mut task_a = spawn_service(peer.get_controller(), server_a);
+
+        // Client B connects before Client A subscribes, so Client B sees A's events in its local
+        // cache even while Client B's notification filter is empty.
+        let (client_b, server_b) = create_proxy_and_stream::<ControllerMarker>();
+        let mut events_b = client_b.take_event_stream();
+        let _task_b = spawn_service(peer.get_controller(), server_b);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // Client A subscribes with interval 0 -> clamped to 1s on the wire, unthrottled locally.
+        client_a
+            .set_notification_filter(Notifications::TRACK_POS, 0)
+            .expect("client_a set_notification_filter");
+        let (pos_cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), 1);
+
+        send_pos_notification(&pos_cmd, AvcResponseType::Interim, 5_000);
+        expect_pos_notification(&mut exec, &client_a, &mut events_a, 5_000);
+        expect_no_fidl_notification(&mut exec, &mut events_b);
+
+        // With interval 0, a small sub-second update is delivered immediately to Client A.
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 1, 5_200);
+        expect_pos_notification(&mut exec, &client_a, &mut events_a, 5_200);
+
+        // Client C joins while Client A is still active and gets the live cached position (5_200),
+        // which also initializes Client C's throttle window.
+        let (client_c, server_c) = create_proxy_and_stream::<ControllerMarker>();
+        let mut events_c = client_c.take_event_stream();
+        let mut task_c = spawn_service(peer.get_controller(), server_c);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        client_c
+            .set_notification_filter(Notifications::TRACK_POS, 5)
+            .expect("client_c set_notification_filter");
+        expect_pos_notification(&mut exec, &client_c, &mut events_c, 5_200);
+
+        // Rapid update right after cached delivery is suppressed for Client C (5s interval).
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 1, 5_400);
+        expect_pos_notification(&mut exec, &client_a, &mut events_a, 5_400);
+        expect_no_fidl_notification(&mut exec, &mut events_c);
+
+        // Drop both active subscribers (A and C) -> peer clears cached playback position and parks
+        // after CHANGED.
+        drop(events_a);
+        drop(client_a);
+        drop(events_c);
+        drop(client_c);
+        exec.run_until_stalled(&mut task_a).expect("task_a should exit");
+        exec.run_until_stalled(&mut task_c).expect("task_c should exit");
+        send_pos_notification(&pos_cmd, AvcResponseType::Changed, 5_600);
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Client B now subscribes: its local notification_state.pos must sync from the cleared
+        // peer cache (None) rather than delivering the stale 5_400 from earlier.
+        client_b
+            .set_notification_filter(Notifications::TRACK_POS, 5)
+            .expect("client_b set_notification_filter");
+        let (pos_cmd_b, register_b) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register_b.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register_b.playback_interval(), 5);
+
+        // If a cached OnNotification frame was emitted due to earlier events, its pos must be None.
+        if let std::task::Poll::Ready(Some(Ok(ControllerEvent::OnNotification {
+            notification,
+            ..
+        }))) = exec.run_until_stalled(&mut events_b.next())
+        {
+            assert_eq!(notification.pos, None);
+            client_b.notify_notification_handled().expect("ack cache frame");
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        }
+
+        // Fresh INTERIM arrives and is delivered immediately to Client B.
+        send_pos_notification(&pos_cmd_b, AvcResponseType::Interim, 9_000);
+        expect_pos_notification(&mut exec, &client_b, &mut events_b, 9_000);
+    }
+
+    #[fuchsia::test]
+    fn set_notification_filter_updates_interval_in_place() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+
+        let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+            &mut exec,
+            PeerId(0x2),
+            &[NotificationEventId::EventPlaybackPosChanged],
+        );
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut fidl_events = proxy.take_event_stream();
+        let _service_task = spawn_service(peer.get_controller(), server);
+
+        // Initial subscription at 10s.
+        proxy
+            .set_notification_filter(Notifications::TRACK_POS, 10)
+            .expect("initial set_notification_filter");
+        let (pos_cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), 10);
+
+        send_pos_notification(&pos_cmd, AvcResponseType::Interim, 10_000);
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 10_000);
+
+        // Update within the 10s window is suppressed (while updating cached position to 12_000).
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 10, 12_000);
+        expect_no_fidl_notification(&mut exec, &mut fidl_events);
+
+        // Update the existing TRACK_POS subscription in place to 3s: delivers the cached position
+        // immediately, resets the throttle window, and does not send a concurrent registration.
+        proxy
+            .set_notification_filter(Notifications::TRACK_POS, 3)
+            .expect("update set_notification_filter to 3s");
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 12_000);
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Next CHANGED re-registers with 3s; an update at +1s is suppressed under the new 3s
+        // throttle window.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 3, 13_000);
+        expect_no_fidl_notification(&mut exec, &mut fidl_events);
+
+        // At +3s since the in-place update, the position update is delivered.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 3, 14_000);
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 14_000);
+
+        // Update the existing TRACK_POS subscription in place to a larger 8s interval.
+        proxy
+            .set_notification_filter(Notifications::TRACK_POS, 8)
+            .expect("update set_notification_filter to 8s");
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 14_000);
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Next CHANGED re-registers with 8s; an update at +3s is now suppressed under the 8s
+        // throttle window.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(3).after_now());
+        let pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 8, 17_000);
+        expect_no_fidl_notification(&mut exec, &mut fidl_events);
+
+        // At +8s since the in-place update, the position update is delivered.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(5).after_now());
+        let _pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 8, 18_000);
+        expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 18_000);
     }
 }

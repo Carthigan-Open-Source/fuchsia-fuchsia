@@ -358,9 +358,8 @@ void BtHciBroadcom::Start(fdf::DriverContext context, fdf::StartCompleter comple
     if (power_init_result.is_ok()) {
       fdf::info("Initialized power management");
     } else {
-      fdf::error("Failed to initialize power management: {}", power_init_result);
-      CompleteStart(power_init_result.error_value());
-      return;
+      fdf::error("Failed to initialize power management, continuing without power management: {}",
+                 power_init_result);
     }
   }
 

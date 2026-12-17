@@ -32,7 +32,7 @@ use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect as inspect;
 use fuchsia_runtime as fruntime;
 use futures::channel::oneshot;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt};
 use role_overrides::{RoleOverrides, StringFilter};
 use serde::Deserialize;
 use serde::de::Error as _;
@@ -696,39 +696,27 @@ async fn server_component_controller(
     }
 }
 
-pub async fn create_component_from_stream(
-    mut request_stream: frunner::ComponentRunnerRequestStream,
+pub async fn create_component_from_start_request(
+    start_info: frunner::ComponentStartInfo,
+    controller: ServerEnd<frunner::ComponentControllerMarker>,
     kernel_extra_features: Vec<String>,
     oom_watermarks_mb: OomWatermarksMb,
     module_registry: Arc<ModuleRegistry>,
 ) -> Result<(Container, ContainerServiceConfig), Error> {
-    if let Some(event) = request_stream.try_next().await? {
-        match event {
-            frunner::ComponentRunnerRequest::Start { start_info, controller, .. } => {
-                let request_stream = controller.into_stream();
-                let mut start_info = ContainerStartInfo::new(start_info)?;
-                let (sender, receiver) = oneshot::channel::<TaskResult>();
-                let container = create_container(
-                    &mut start_info,
-                    &kernel_extra_features,
-                    oom_watermarks_mb,
-                    module_registry,
-                    sender,
-                )
-                .await
-                .with_source_context(|| {
-                    format!("creating container \"{}\"", start_info.program.name)
-                })?;
-                let service_config =
-                    ContainerServiceConfig { start_info, request_stream, receiver };
-                return Ok((container, service_config));
-            }
-            frunner::ComponentRunnerRequest::_UnknownMethod { ordinal, .. } => {
-                log_warn!("Unknown ComponentRunner request: {ordinal}");
-            }
-        }
-    }
-    bail!("did not receive Start request");
+    let request_stream = controller.into_stream();
+    let mut start_info = ContainerStartInfo::new(start_info)?;
+    let (sender, receiver) = oneshot::channel::<TaskResult>();
+    let container = create_container(
+        &mut start_info,
+        &kernel_extra_features,
+        oom_watermarks_mb,
+        module_registry,
+        sender,
+    )
+    .await
+    .with_source_context(|| format!("creating container \"{}\"", start_info.program.name))?;
+    let service_config = ContainerServiceConfig { start_info, request_stream, receiver };
+    Ok((container, service_config))
 }
 
 async fn fetch_boot_devicetree_vmo(items: &fboot::ItemsProxy) -> Result<(zx::Vmo, usize), Error> {

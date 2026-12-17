@@ -249,6 +249,114 @@ class UsbPowerHubUsingDmcTests(unittest.TestCase):
         ):
             hub.set_usb_role(usb_power_hub.UsbRole.HOST)
 
+    def test_power_off_for(self) -> None:
+        """Verifies UsbPowerHub.power_off_for() calls power_off, sleep, power_on in order."""
+        call_order: list[str] = []
+
+        def _record_sleep(secs: float) -> None:
+            call_order.append(f"sleep:{secs}")
+
+        with (
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj,
+                "power_off",
+                side_effect=lambda: call_order.append("power_off"),
+            ),
+            mock.patch(
+                "honeydew.auxiliary_devices.usb_power_hub.usb_power_hub.time.sleep",
+                side_effect=_record_sleep,
+            ),
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj,
+                "power_on",
+                side_effect=lambda: call_order.append("power_on"),
+            ),
+        ):
+            self.usb_power_hub_using_dmc_obj.power_off_for(duration=3.5)
+
+        self.assertEqual(
+            call_order,
+            ["power_off", "sleep:3.5", "power_on"],
+        )
+
+    def test_power_off_for_restores_power_on_sleep_interrupt(self) -> None:
+        """Verifies UsbPowerHub.power_off_for() calls power_on() if sleep raises."""
+        with (
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj, "power_off"
+            ) as mock_power_off,
+            mock.patch(
+                "honeydew.auxiliary_devices.usb_power_hub.usb_power_hub.time.sleep",
+                side_effect=KeyboardInterrupt("interrupted"),
+            ),
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj, "power_on"
+            ) as mock_power_on,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.usb_power_hub_using_dmc_obj.power_off_for(duration=3.5)
+
+        mock_power_off.assert_called_once()
+        mock_power_on.assert_called_once()
+
+    @parameterized.expand(
+        [
+            ("zero", 0.0),
+            ("negative", -2.0),
+            ("bool_true", True),
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+        ]
+    )
+    def test_power_off_for_invalid_duration_raises(
+        self,
+        unused_name: str,
+        duration: float,
+    ) -> None:
+        """Verifies UsbPowerHub.power_off_for() rejects invalid durations."""
+        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+            self.usb_power_hub_using_dmc_obj.power_off_for(duration=duration)
+
+    def test_power_off_on(self) -> None:
+        """Verifies UsbPowerHub.power_off_on() powers off on entry and on at exit."""
+        call_order: list[str] = []
+        with (
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj,
+                "power_off",
+                side_effect=lambda: call_order.append("power_off"),
+            ),
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj,
+                "power_on",
+                side_effect=lambda: call_order.append("power_on"),
+            ),
+        ):
+            with self.usb_power_hub_using_dmc_obj.power_off_on():
+                call_order.append("inside_context")
+
+        self.assertEqual(
+            call_order,
+            ["power_off", "inside_context", "power_on"],
+        )
+
+    def test_power_off_on_restores_power_on_exception(self) -> None:
+        """Verifies UsbPowerHub.power_off_on() still calls power_on() if body raises."""
+        with (
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj, "power_off"
+            ) as mock_power_off,
+            mock.patch.object(
+                self.usb_power_hub_using_dmc_obj, "power_on"
+            ) as mock_power_on,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with self.usb_power_hub_using_dmc_obj.power_off_on():
+                    raise RuntimeError("boom")
+
+        mock_power_off.assert_called_once()
+        mock_power_on.assert_called_once()
+
     @mock.patch.object(
         host_shell,
         "run",

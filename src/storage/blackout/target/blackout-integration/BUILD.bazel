@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "blackout-integration-bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "blackout_integration_bin",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/blackout/target/lib:blackout-target",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "blackout-integration-bin_packaged",
+    testonly = True,
+    binary = ":blackout-integration-bin",
+    binary_name = "blackout_integration_bin",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    testonly = True,
+    component_name = "blackout-integration-component",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/storage/blackout/target/lib/meta:blackout.shard",
+    ],
+    manifest = "meta/blackout_integration.cml",
+)
+
+fx_component(
+    name = "blackout-integration-component",
+    testonly = True,
+    compiled_manifest = ":manifest",
+    deps = [":blackout-integration-bin_packaged"],
+)
+
+fx_package(
+    name = "blackout-integration",
+    testonly = True,
+    components = [":blackout-integration-component"],
+)

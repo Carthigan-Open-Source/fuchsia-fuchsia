@@ -2465,7 +2465,7 @@ mod test {
     use super::*;
     use fidl_fuchsia_io as fio;
     use fxfs_testing::{Hooks, TestFixture, TestFixtureOptions};
-    use starnix_core::fs::fuchsia::RemoteFs;
+    use starnix_core::fs::fuchsia::{RemoteFs, new_remotefs_in_root};
     use starnix_core::mm::syscalls::do_mmap;
     use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, ProtectionFlags, VMEX_RESOURCE};
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
@@ -2479,11 +2479,12 @@ mod test {
         fs_node_impl_dir_readonly, fs_node_impl_not_dir,
     };
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
-    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::mount_flags::{FileSystemFlags, MountpointFlags};
     use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGXFSZ;
+    use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{
         MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
@@ -7347,6 +7348,343 @@ mod test {
                 error!(EOPNOTSUPP)
             );
             assert_eq!(overlay_file.entry.node.info().time_status_change, upper_ctime);
+        })
+        .await;
+    }
+
+    struct NegativeCachingOverlayEnv {
+        root: NamespaceNode,
+        tracked_nodes: Vec<(String, WeakFsNodeHandle)>,
+    }
+
+    impl NegativeCachingOverlayEnv {
+        fn track_overlay_node(&mut self, label: impl Into<String>, node: &FsNodeHandle) {
+            let label = label.into();
+            let overlay = OverlayNode::from_fs_node(node).expect("overlay");
+            if let Some(upper) = overlay.upper.get() {
+                self.tracked_nodes
+                    .push((format!("{label} upper"), Arc::downgrade(&upper.entry().node)));
+            }
+            if let Some(lower) = overlay.lower.as_ref() {
+                self.tracked_nodes
+                    .push((format!("{label} lower"), Arc::downgrade(&lower.entry().node)));
+            }
+        }
+
+        fn lookup_enoent(&self, current_task: &CurrentTask, name: &str) {
+            current_task.trigger_delayed_releaser();
+            assert_eq!(
+                self.root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect_err("expected ENOENT"),
+                errno!(ENOENT)
+            );
+        }
+
+        fn read_file(&mut self, current_task: &CurrentTask, name: &str) -> Vec<u8> {
+            // Drain pending file/node releases so the uncached overlay directory does not reuse a
+            // pinned weak child entry and genuinely re-runs overlay and upper-layer lookup.
+            current_task.trigger_delayed_releaser();
+            let entry = self
+                .root
+                .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                .expect("lookup");
+            self.track_overlay_node(name, &entry.entry.node);
+            let f = entry.open(current_task, OpenFlags::RDONLY).expect("open read");
+            let mut out = VecOutputBuffer::new(32);
+            let n = f.read(current_task, &mut out).expect("read");
+            out.data()[..n].to_vec()
+        }
+    }
+
+    async fn run_overlayfs_over_negative_caching_remote_fs_test<F>(f: F)
+    where
+        F: FnOnce(&mut CurrentTask, &mut NegativeCachingOverlayEnv) + Send + Sync + 'static,
+    {
+        let (upper_fixture, upper_client, _, _upper_hooks) = new_fxfs().await;
+        let (lower_fixture, lower_seed_client, _, _lower_hooks) = new_fxfs().await;
+        let (lower_ro_server, lower_ro_client) = zx::Channel::create();
+        lower_fixture.root().clone(lower_ro_server.into()).expect("clone lower root");
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let kernel = current_task.kernel();
+
+                // Seed a file in the lower Fxfs volume and tear down the writable seed filesystem
+                // before mounting the lower layer read-only, so the lower root is immutable when
+                // `new_remotefs_in_root` opens it.
+                let seed_fs_weak = {
+                    let seed_fs = RemoteFs::new_fs(
+                        kernel,
+                        lower_seed_client,
+                        FileSystemOptions::default(),
+                        fio::PERM_READABLE | fio::PERM_WRITABLE,
+                    )
+                    .expect("mount lower seed fs");
+                    let seed_fs_weak = Arc::downgrade(&seed_fs);
+                    let seed_file = Namespace::new(seed_fs)
+                        .root()
+                        .create_node(
+                            current_task,
+                            "lower_only".into(),
+                            mode!(IFREG, 0o644),
+                            DeviceId::NONE,
+                        )
+                        .expect("create lower_only")
+                        .open(current_task, OpenFlags::WRONLY)
+                        .expect("open lower_only");
+                    seed_file
+                        .write(current_task, &mut VecInputBuffer::new(b"from_lower"))
+                        .expect("write lower_only");
+                    seed_fs_weak
+                };
+                current_task.trigger_delayed_releaser();
+                assert!(seed_fs_weak.upgrade().is_none(), "seed RemoteFs still alive");
+
+                // Mount the lower layer through `new_remotefs_in_root` with read-only rights so
+                // write rights are dropped on the channel, `RDONLY` is set, and negative caching
+                // is enabled automatically.
+                let lower_root_proxy = fio::DirectorySynchronousProxy::new(lower_ro_client);
+                let lower_fs = new_remotefs_in_root(
+                    kernel,
+                    &lower_root_proxy,
+                    FileSystemOptions { source: ".".into(), ..Default::default() },
+                    fio::PERM_READABLE,
+                )
+                .expect("new_remotefs_in_root failed");
+                drop(lower_root_proxy);
+                assert!(
+                    lower_fs
+                        .options
+                        .flags
+                        .load(Ordering::Acquire)
+                        .contains(FileSystemFlags::RDONLY)
+                );
+                let lower_fs_weak = Arc::downgrade(&lower_fs);
+
+                // The upper layer is writable and unleased, so enable negative caching explicitly.
+                let upper_fs = {
+                    let options = FileSystemOptions::default();
+                    let (mut remotefs, root_node, info, node_id) = RemoteFs::new(
+                        upper_client,
+                        fio::PERM_READABLE | fio::PERM_WRITABLE,
+                        &options,
+                        "remotefs",
+                    )
+                    .expect("RemoteFs::new failed");
+                    remotefs.set_cache_negative_dentries(true);
+                    let fs = FileSystem::new(
+                        kernel,
+                        CacheMode::Cached(kernel.fs_cache_config()),
+                        remotefs,
+                        options,
+                    )
+                    .expect("FileSystem::new failed");
+                    fs.create_root_with_info(node_id, root_node, info);
+                    fs
+                };
+                let upper_fs_weak = Arc::downgrade(&upper_fs);
+                upper_fs
+                    .root()
+                    .create_dir_for_testing(current_task, "upper".into())
+                    .expect("mkdir upper");
+                upper_fs
+                    .root()
+                    .create_dir_for_testing(current_task, "work".into())
+                    .expect("mkdir work");
+
+                let task_root = current_task.fs().root();
+                task_root.entry.create_dir_for_testing(current_task, "lower".into()).unwrap();
+                task_root.entry.create_dir_for_testing(current_task, "remote".into()).unwrap();
+                task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+                    .unwrap()
+                    .mount(WhatToMount::Fs(lower_fs), MountpointFlags::RDONLY)
+                    .unwrap();
+                task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "remote".into())
+                    .unwrap()
+                    .mount(WhatToMount::Fs(upper_fs), MountpointFlags::empty())
+                    .unwrap();
+
+                let tracked_nodes = {
+                    let params = MountParams::parse(
+                        "lowerdir=/lower,upperdir=/remote/upper,workdir=/remote/work".into(),
+                    )
+                    .unwrap();
+                    let overlay = new_overlay_fs(
+                        current_task,
+                        FileSystemOptions { params, ..Default::default() },
+                    )
+                    .expect("new_overlay_fs failed");
+                    let mut env = NegativeCachingOverlayEnv {
+                        root: Namespace::new(overlay).root(),
+                        tracked_nodes: Vec::new(),
+                    };
+                    f(current_task, &mut env);
+                    env.tracked_nodes
+                };
+
+                // Reading upper files marks `pending_time_access_update`, which
+                // `RemoteNode::forget` flushes via FIDL, so every RemoteFs and tracked backing
+                // node must be gone before `fixture.close()`. The first drain releases files still
+                // pending release (the directories `new_overlay_fs` opened keep both mounts busy
+                // until then), the unmounts drop both filesystems, and the second drain runs
+                // `forget`.
+                current_task.trigger_delayed_releaser();
+                task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+                    .expect("lookup /lower")
+                    .unmount(UnmountFlags::empty())
+                    .expect("unmount /lower");
+                task_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "remote".into())
+                    .expect("lookup /remote")
+                    .unmount(UnmountFlags::empty())
+                    .expect("unmount /remote");
+                current_task.trigger_delayed_releaser();
+                for (label, weak) in tracked_nodes {
+                    assert!(weak.upgrade().is_none(), "{label} node still alive");
+                }
+                assert!(upper_fs_weak.upgrade().is_none(), "upper RemoteFs still alive");
+                assert!(lower_fs_weak.upgrade().is_none(), "lower RemoteFs still alive");
+            },
+            // Small capacity forces NegativePurgeGuard FIFO eviction under OverlayFs LockDep.
+            KernelFeatures { dirent_cache_size: 4, ..Default::default() },
+        )
+        .await;
+
+        upper_fixture.close().await;
+        lower_fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_overlayfs_negative_caching_remote_fs_eviction() {
+        run_overlayfs_over_negative_caching_remote_fs_test(|current_task, env| {
+            // Exceed `dirent_cache_size` (4) so FIFO negative eviction runs inside OverlayFs
+            // lookup under `DirEntryChildrenRecursiveLevel` LockDep.
+            for i in 0..8 {
+                env.lookup_enoent(current_task, &format!("missing_{i}"));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_overlayfs_negative_caching_remote_fs_copy_up() {
+        run_overlayfs_over_negative_caching_remote_fs_test(|current_task, env| {
+            // Looking up a lower-only file primes a negative entry in the upper layer; opening it
+            // for write copies it up into upper and invalidates that negative entry.
+            let lower_entry = env
+                .root
+                .lookup_child(current_task, &mut LookupContext::default(), "lower_only".into())
+                .expect("lookup lower_only");
+            let writer =
+                lower_entry.open(current_task, OpenFlags::WRONLY).expect("open for copy-up");
+            env.track_overlay_node("copied_up", &lower_entry.entry.node);
+            writer
+                .node()
+                .truncate(current_task, &lower_entry.mount, 0)
+                .expect("truncate copied up");
+            writer
+                .write(current_task, &mut VecInputBuffer::new(b"copied_up"))
+                .expect("write copied up");
+            drop(writer);
+            drop(lower_entry);
+
+            assert_eq!(env.read_file(current_task, "lower_only"), b"copied_up");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_overlayfs_negative_caching_remote_fs_whiteout_and_recreate() {
+        run_overlayfs_over_negative_caching_remote_fs_test(|current_task, env| {
+            // Unlinking a lower-backed file installs an upper whiteout; recreating it replaces the
+            // whiteout with a fresh upper file.
+            env.root
+                .unlink(
+                    current_task,
+                    "lower_only".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink lower_only");
+            env.lookup_enoent(current_task, "lower_only");
+
+            let recreated = env
+                .root
+                .create_node(current_task, "lower_only".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("recreate over whiteout");
+            env.track_overlay_node("recreated_whiteout", &recreated.entry.node);
+            let f = recreated.open(current_task, OpenFlags::WRONLY).expect("open recreated");
+            f.write(current_task, &mut VecInputBuffer::new(b"fresh")).expect("write fresh");
+            drop(f);
+            drop(recreated);
+
+            assert_eq!(env.read_file(current_task, "lower_only"), b"fresh");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_overlayfs_negative_caching_remote_fs_upper_only_create_unlink_recreate() {
+        run_overlayfs_over_negative_caching_remote_fs_test(|current_task, env| {
+            // Prime a cached negative in upper, create an upper-only file over it, unlink it
+            // (seeding an upper negative without a whiteout), and recreate it over that negative.
+            env.lookup_enoent(current_task, "upper_only");
+
+            let created = env
+                .root
+                .create_node(current_task, "upper_only".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create over cached negative");
+            env.track_overlay_node("upper_only_first", &created.entry.node);
+            let f = created.open(current_task, OpenFlags::WRONLY).expect("open upper_only");
+            f.write(current_task, &mut VecInputBuffer::new(b"first")).expect("write first");
+            drop(f);
+            drop(created);
+            assert_eq!(env.read_file(current_task, "upper_only"), b"first");
+
+            env.root
+                .unlink(
+                    current_task,
+                    "upper_only".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink upper_only");
+            env.lookup_enoent(current_task, "upper_only");
+
+            let recreated = env
+                .root
+                .create_node(current_task, "upper_only".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("recreate over cached negative");
+            env.track_overlay_node("upper_only_second", &recreated.entry.node);
+            let f = recreated.open(current_task, OpenFlags::WRONLY).expect("open recreated");
+            f.write(current_task, &mut VecInputBuffer::new(b"second")).expect("write second");
+            drop(f);
+            drop(recreated);
+            assert_eq!(env.read_file(current_task, "upper_only"), b"second");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_overlayfs_negative_caching_remote_fs_rename() {
+        run_overlayfs_over_negative_caching_remote_fs_test(|current_task, env| {
+            // Prime a negative entry at the destination, then rename a lower-backed file onto it.
+            env.lookup_enoent(current_task, "renamed_dst");
+            NamespaceNode::rename(
+                current_task,
+                &env.root,
+                "lower_only".into(),
+                &env.root,
+                "renamed_dst".into(),
+                RenameFlags::empty(),
+            )
+            .expect("rename over negative");
+            env.lookup_enoent(current_task, "lower_only");
+            assert_eq!(env.read_file(current_task, "renamed_dst"), b"from_lower");
         })
         .await;
     }

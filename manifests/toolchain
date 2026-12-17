@@ -121,10 +121,18 @@
              path="prebuilt/third_party/rust/{{.OS}}-{{.Arch}}"/>
 
      <!-- rust-bindgen, used for generating rust bindings to c/c++ headers -->
+     <!-- mac platforms added to support CIPD tagging -->
      <package name="fuchsia/third_party/rust_bindgen/${platform}"
               version="git_revisions:a2f8322f88b31c651c2bb57c066a9c52a9e6d695,af6388c513b2fa42aeb09f3aaf4d42742858223d-patch"
-              platforms="linux-amd64,linux-arm64"
+              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
               path="prebuilt/third_party/rust_bindgen/{{.OS}}-{{.Arch}}"/>
+
+     <!-- crubit, used for generating bidirectional rust bindings to and from c/c++ headers -->
+     <!-- mac platforms added to support CIPD tagging -->
+     <package name="fuchsia/third_party/crubit/${platform}"
+              version="git_revisions:21f2b6bf85a1175b07494ab25b82c5ddd7babd58,7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8"
+              platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
+              path="prebuilt/third_party/crubit/{{.OS}}-{{.Arch}}"/>
 
      <!-- rust-analyzer, used for rust editor support -->
      <!-- mac platforms added to support CIPD tagging -->
@@ -147,7 +155,7 @@
 
     <!-- GN from https://gn.googlesource.com/gn/ -->
     <package name="gn/gn/${platform}"
-             version="git_revision:ab7d3c45b71051611fd01912f418e6504c9084d4"
+             version="git_revision:3592282f644d1cad80a621d2789de2b6cf6ce16a"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/gn/{{.OS}}-{{.Arch}}"/>
 

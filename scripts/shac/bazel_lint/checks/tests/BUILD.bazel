@@ -15,6 +15,7 @@ _CHECKS = [
     "host_constraints",
     "load_visibility",
     "migration_bazel2gn_overwrites",
+    "migration_unused_bazel2gn_metadata",
     "no_test_suite_rollups",
     "no_undiscovered_test_targets",
     "package_default_visibility",

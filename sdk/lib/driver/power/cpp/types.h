@@ -63,11 +63,10 @@ struct LevelTuple {
   uint8_t parent_level;
 };
 
-// NOTE: This is _not_ a complete list of SAG elements. This enum only lists the elements supported
-// by the power support library.
+// NOTE: This is _not_ a complete list of SAG elements. Application Activity is deliberately not
+// listed: it can only be claimed with a lease taken from SAG, not through a dependency.
 enum class SagElement : uint32_t {
   kExecutionState = 1,
-  kApplicationActivity = 4,
 };
 
 enum class CpuElement : uint32_t {

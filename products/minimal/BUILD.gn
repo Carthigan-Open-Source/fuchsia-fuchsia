@@ -73,16 +73,6 @@ if (current_cpu == "arm64") {
     bazel_elf_sizes_target = ":elf_sizes.vim3"
     bazel_inputs_from_gn = [ "//boards/vim3:bazel_inputs" ]
   }
-
-  bazel_product_bundle("product_bundle.emac") {
-    testonly = true
-    product_bundle_name = "minimal.emac"
-
-    bazel_product_bundle_target = ":product_bundle.emac"
-    bazel_product_image_target = ":image.emac"
-    bazel_elf_sizes_target = ":elf_sizes.emac"
-    bazel_inputs_from_gn = []
-  }
 }
 
 if (current_cpu == "riscv64") {

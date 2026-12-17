@@ -6,6 +6,7 @@ import("//build/components.gni")
 import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/testing/golden_files.gni")
+import("//sdk/lib/c/experimental.gni")
 import("//third_party/cobalt/metrics_registry.gni")
 
 metrics_registry("session_framework_metrics_registry") {
@@ -37,7 +38,6 @@ rustc_library("lib") {
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
-    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//sdk/fidl/fuchsia.session:fuchsia.session_rust",
     "//sdk/fidl/fuchsia.session.power:fuchsia.session.power_rust",
@@ -69,6 +69,7 @@ rustc_library("lib") {
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:assert_matches",
   ]
+  test_deps += experimental_libc_deps
 
   sources = [
     "src/cobalt.rs",
@@ -105,6 +106,7 @@ rustc_binary("bin") {
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:log",
   ]
+  deps += experimental_libc_deps
 
   sources = [ "src/main.rs" ]
 }
@@ -115,10 +117,12 @@ fuchsia_component("session_manager_comp") {
 }
 
 fuchsia_package("session_manager") {
+  forward_variables_from(experimental_libc_package_args, "*")
   deps = [ ":session_manager_comp" ]
 }
 
 fuchsia_unittest_package("session_manager_tests") {
+  forward_variables_from(experimental_libc_package_args, "*")
   deps = [ ":lib_test" ]
 
   test_specs = {

@@ -79,6 +79,7 @@ idk_cc_source_library(
         "//build/bazel/rules/fidl:__subpackages__",
         "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
         "//sdk/lib/fidl:__subpackages__",
+        "//sdk/lib/ld:__pkg__",
         "//sdk/testing/fidl:__pkg__",
         "//src/devices/testing/driver-unit-test:__pkg__",
         "//src/devices/testing/driver-unit-test/test:__pkg__",

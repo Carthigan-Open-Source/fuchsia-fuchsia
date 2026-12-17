@@ -1109,6 +1109,170 @@ rustc_library(
             self.assertEqual(len(errs_bad), 1, out_bad)
             self.assertIn("zircon/system/public", errs_bad[0]["message"])
 
+    def test_terminal_non_library_public_dep_forwarding_exemption(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        gn_dep_sh = os.path.join(checks_dir, "gn_dep_parity.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+
+            write(
+                "src/dep/BUILD.gn",
+                """
+                config("dep.config") {
+                  include_dirs = [ "include" ]
+                }
+                source_set("dep") {
+                  public_configs = [ ":dep.config" ]
+                }
+                """,
+            )
+            write(
+                "src/pkg/BUILD.gn",
+                """
+                fuchsia_library_fuzzer("fuzz") {
+                  sources = [ "fuzz.cc" ]
+                  public_deps = [ "//src/dep" ]
+                }
+                executable("bin") {
+                  sources = [ "main.cc" ]
+                  public_deps = [ "//src/dep" ]
+                }
+                source_set("lib") {
+                  sources = [ "lib.cc" ]
+                  public_deps = [ "//src/dep" ]
+                }
+                source_set("mixed") {
+                  sources = [ "mixed.cc" ]
+                  public_deps = [ "//src/dep" ]
+                }
+                """,
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/pkg"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            # 1. Terminal-to-terminal targets (fuchsia_library_fuzzer -> cpp_fuzzer,
+            #    executable -> executable) moving public_deps into deps are exempt.
+            write(
+                "src/pkg/BUILD.bazel",
+                """
+                load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+                cc_binary(
+                    name = "fuzz",
+                    srcs = ["fuzz.cc"],
+                    deps = ["//src/dep"],
+                )
+                cc_binary(
+                    name = "bin",
+                    srcs = ["main.cc"],
+                    deps = ["//src/dep"],
+                )
+                cc_library(
+                    name = "lib",
+                    srcs = ["lib.cc"],
+                    deps = ["//src/dep"],
+                )
+                cc_library(
+                    name = "mixed",
+                    srcs = ["mixed.cc"],
+                    deps = ["//src/dep"],
+                )
+                """,
+            )
+            write(
+                "src/pkg/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                cpp_fuzzer("fuzz") {
+                  sources = [ "fuzz.cc" ]
+                  deps = [ "//src/dep" ]
+                }
+                executable("bin") {
+                  sources = [ "main.cc" ]
+                  deps = [ "//src/dep" ]
+                }
+                source_set("lib") {
+                  sources = [ "lib.cc" ]
+                  public_deps = [ "//src/dep" ]
+                }
+                source_set("mixed") {
+                  sources = [ "mixed.cc" ]
+                  public_deps = [ "//src/dep" ]
+                }
+                """,
+            )
+            out_ok = subprocess.check_output([gn_dep_sh], env=env, text=True)
+            errs_ok = [
+                f
+                for f in json.loads(out_ok)
+                if f.get("category") == "public_dep_forwarding_lost"
+            ]
+            self.assertEqual(errs_ok, [], out_ok)
+
+            # 2. Library target and mixed non-terminal -> terminal transition moving
+            #    public_deps into deps still trigger public_dep_forwarding_lost.
+            write(
+                "src/pkg/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                cpp_fuzzer("fuzz") {
+                  sources = [ "fuzz.cc" ]
+                  deps = [ "//src/dep" ]
+                }
+                executable("bin") {
+                  sources = [ "main.cc" ]
+                  deps = [ "//src/dep" ]
+                }
+                static_library("lib") {
+                  sources = [ "lib.cc" ]
+                  deps = [ "//src/dep" ]
+                }
+                executable("mixed") {
+                  sources = [ "mixed.cc" ]
+                  deps = [ "//src/dep" ]
+                }
+                """,
+            )
+            out_bad = subprocess.check_output([gn_dep_sh], env=env, text=True)
+            errs_bad = [
+                f
+                for f in json.loads(out_bad)
+                if f.get("category") == "public_dep_forwarding_lost"
+            ]
+            self.assertEqual(len(errs_bad), 2, out_bad)
+            bad_msgs = "\n".join(f["message"] for f in errs_bad)
+            self.assertIn('`source_set("lib")`', bad_msgs)
+            self.assertIn('`source_set("mixed")`', bad_msgs)
+            self.assertNotIn('"fuzz"', bad_msgs)
+            self.assertNotIn('"bin"', bad_msgs)
+
     def test_rdeps_gni_variable_scoping_and_excluded_lists(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)

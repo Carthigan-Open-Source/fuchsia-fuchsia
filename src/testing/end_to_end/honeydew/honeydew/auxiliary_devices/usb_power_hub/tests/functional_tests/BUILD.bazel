@@ -8,12 +8,31 @@ load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test"
 package(default_applicable_licenses = ["//:license"])
 
 python_mobly_test(
-    name = "test_usb_power_hub_using_dmc",
-    environments = ["//build/testing/environments:sorrel_env"],
+    name = "usb_power_hub_test",
+    environments = ["//build/testing/environments:iris_env"],
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
     ],
-    main = "test_usb_power_hub_using_dmc.py",
+    main = "test_usb_power_hub.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+python_mobly_test(
+    name = "usb_power_hub_test_using_cable_breaker",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = {
+        "auxiliary_devices": {
+            "usb_power_hub": {
+                "reconnect_duration_sec": 10,
+                "use_cable_breaker": True,
+            },
+        },
+    },
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_usb_power_hub.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )

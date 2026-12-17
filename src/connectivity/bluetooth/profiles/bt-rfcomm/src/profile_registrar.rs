@@ -4,8 +4,8 @@
 
 use anyhow::{Error, format_err};
 use async_utils::stream::{StreamItem, StreamWithEpitaph, Tagged, WithEpitaph, WithTag};
-use bt_rfcomm::ServerChannel;
 use bt_rfcomm::frame::mux_commands::RlsError;
+use bt_rfcomm::{Error as RfcommError, OutboundChannelFn, RfcommServer, ServerChannel};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use fidl::endpoints::{RequestStream, create_request_stream};
@@ -27,7 +27,6 @@ use std::ops::RangeFrom;
 
 use crate::fidl_service::Service;
 use crate::profile::*;
-use crate::rfcomm::{Error as RfcommError, OutboundChannelFn, RfcommServer};
 use crate::types::{
     ClientReceiverEvent, ConnectionReceiverClient, ServiceGroup, ServiceGroupHandle, Services,
 };
@@ -758,30 +757,76 @@ impl ProfileRegistrar {
 mod tests {
     use super::*;
 
-    use crate::rfcomm::test_util::{expect_peer_frame, send_peer_frame};
-    use crate::types::tests::{
-        l2cap_protocol, obex_service_definition, other_service_definition,
-        rfcomm_service_definition,
-    };
-
     use assert_matches::assert_matches;
     use async_test_helpers::{
         expect_stream_item, expect_stream_pending, expect_stream_terminated, run_while,
     };
     use async_utils::PollExt;
-    use bt_channel_test_support::{Transport, create_test_channels_with_max_tx};
+    use bt_channel_test_support::{
+        Transport, create_test_channels, create_test_channels_with_max_tx,
+    };
     use bt_rfcomm::frame::mux_commands::{
         CreditBasedFlowHandshake, MuxCommand, MuxCommandParams, ParameterNegotiationParams,
         RemoteLineStatusParams,
     };
-    use bt_rfcomm::frame::{CommandResponse, Frame, FrameData, UIHData};
+    use bt_rfcomm::frame::{CommandResponse, Frame, FrameData, UIHData, UserData};
     use bt_rfcomm::{DLCI, Role};
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fuchsia_bluetooth::profile::{DataElement, l2cap_connect_parameters};
     use fuchsia_bluetooth::types::Channel;
     use futures::{Future, FutureExt, SinkExt};
+    use packet_encoding::Encodable;
     use std::pin::pin;
     use test_case::test_case;
+
+    use crate::types::tests::{
+        l2cap_protocol, obex_service_definition, other_service_definition,
+        rfcomm_service_definition,
+    };
+
+    #[track_caller]
+    fn send_peer_frame(exec: &mut fasync::TestExecutor, remote: &mut Channel, frame: Frame) {
+        let mut buf = vec![0; frame.encoded_len()];
+        assert!(frame.encode(&mut buf[..]).is_ok());
+        let mut write_fut = pin!(remote.send(buf));
+        match exec.run_until_stalled(&mut write_fut) {
+            Poll::Ready(Ok(())) => {}
+            x => panic!("Expected write to complete successfully, got {:?}", x),
+        }
+    }
+
+    #[track_caller]
+    fn expect_peer_frame_inner(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+        credit_based_flow: bool,
+    ) -> Frame {
+        let bytes = exec
+            .run_until_stalled(&mut remote.next())
+            .expect("frame ready")
+            .expect("some bytes")
+            .expect("ok bytes");
+        Frame::parse(Role::Responder, credit_based_flow, &bytes).expect("valid frame")
+    }
+
+    #[track_caller]
+    fn expect_peer_frame(exec: &mut fasync::TestExecutor, remote: &mut Channel) -> Frame {
+        expect_peer_frame_inner(exec, remote, /* credit_based_flow= */ false)
+    }
+
+    #[track_caller]
+    fn expect_peer_frame_with_credits(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+    ) -> Frame {
+        expect_peer_frame_inner(exec, remote, /* credit_based_flow= */ true)
+    }
+
+    #[track_caller]
+    fn assert_user_data_frame(frame: &Frame, expected: UserData, expected_credits: Option<u8>) {
+        assert_eq!(frame.data, FrameData::UnnumberedInfoHeaderCheck(UIHData::User(expected)));
+        assert_eq!(frame.credits, expected_credits);
+    }
 
     /// Returns true if the provided `service` has an assigned Server Channel.
     fn service_def_has_assigned_server_channel(service: &bredr::ServiceDefinition) -> bool {
@@ -2357,6 +2402,7 @@ mod tests {
         upstream_requests: &mut bredr::ProfileRequestStream,
         handler_fut: &mut (impl Future<Output = ()> + Unpin),
         peer_id: PeerId,
+        transport: Transport,
     ) -> (ServerChannel, DLCI, Channel, bredr::Channel, bredr::ConnectionReceiver2RequestStream)
     {
         let client = new_client(exec, service_sender, handler_fut);
@@ -2373,7 +2419,7 @@ mod tests {
         let sc = *server_channels_from_service_definitions(&advertised).iter().next().unwrap();
 
         // Deliver incoming L2CAP connection and establish multiplexer.
-        let (local_l2cap, mut remote_l2cap) = Channel::create_socket_pair();
+        let (local_l2cap, mut remote_l2cap) = create_test_channels(transport);
         let _ = receiver
             .connected(bredr::ConnectionReceiver2ConnectedRequest {
                 peer_id: Some(peer_id.into()),
@@ -2436,6 +2482,7 @@ mod tests {
                 &mut upstream_requests,
                 &mut handler_fut,
                 peer_id,
+                Transport::Socket,
             );
 
         let test_client = new_rfcomm_test_client(&mut exec, service_sender, &mut handler_fut);
@@ -2462,6 +2509,7 @@ mod tests {
                 &mut upstream_requests,
                 &mut handler_fut,
                 peer_id,
+                Transport::Socket,
             );
 
         let test_client = new_rfcomm_test_client(&mut exec, service_sender, &mut handler_fut);
@@ -2492,5 +2540,282 @@ mod tests {
                 command_response: CommandResponse::Command,
             }))
         );
+    }
+
+    fn setup_active_rfcomm_dlc_channel(
+        exec: &mut fasync::TestExecutor,
+        service_sender: mpsc::Sender<Service>,
+        upstream_requests: &mut bredr::ProfileRequestStream,
+        handler_fut: &mut Pin<&mut impl Future<Output = ()>>,
+        peer_id: PeerId,
+        transport: Transport,
+    ) -> (DLCI, Channel, Channel, bredr::ConnectionReceiver2RequestStream) {
+        let (_sc, user_dlci, remote_l2cap, fidl_client_channel, connection_stream) =
+            setup_active_rfcomm_dlc(
+                exec,
+                service_sender,
+                upstream_requests,
+                handler_fut,
+                peer_id,
+                transport,
+            );
+        match transport {
+            Transport::Socket => assert!(fidl_client_channel.socket.is_some()),
+            Transport::Fidl => assert!(fidl_client_channel.connection.is_some()),
+        }
+        let client_channel = Channel::try_from(fidl_client_channel).expect("valid channel");
+        (user_dlci, remote_l2cap, client_channel, connection_stream)
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn rfcomm_dlc_bidirectional_data_and_teardown(transport: Transport) {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let (user_dlci, mut remote_l2cap, mut client_channel, _connection_stream) =
+            setup_active_rfcomm_dlc_channel(
+                &mut exec,
+                service_sender.clone(),
+                &mut upstream_requests,
+                &mut handler_fut,
+                PeerId(88),
+                transport,
+            );
+
+        // Peer -> FIDL client user data (with credits so local client can reply).
+        let rx_payload = vec![0x01, 0x02, 0x03];
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_user_data_frame(
+                Role::Initiator,
+                user_dlci,
+                UserData { information: rx_payload.clone() },
+                Some(2),
+            ),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let received = exec
+            .run_until_stalled(&mut client_channel.next())
+            .expect("client data ready")
+            .expect("some bytes")
+            .expect("ok bytes");
+        assert_eq!(received, rx_payload);
+
+        // Drain the empty credit-replenishment UIH frame sent because remote started at 0 credits.
+        let replenish_frame = expect_peer_frame_with_credits(&mut exec, &mut remote_l2cap);
+        assert_eq!(replenish_frame.dlci, user_dlci);
+        assert_user_data_frame(&replenish_frame, UserData::empty(), Some(15));
+
+        // FIDL client -> peer user data.
+        let tx_payload = vec![0x09, 0x08, 0x07, 0x06];
+        let mut send_fut = pin!(client_channel.send(tx_payload.clone()));
+        exec.run_until_stalled(&mut send_fut).expect("client send ready").expect("client send ok");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let outgoing_frame = expect_peer_frame_with_credits(&mut exec, &mut remote_l2cap);
+        assert_eq!(outgoing_frame.dlci, user_dlci);
+        assert_user_data_frame(&outgoing_frame, UserData { information: tx_payload }, None);
+
+        // Local client drops its channel -> peer receives DISC(user_dlci).
+        drop(client_channel);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+        let disc = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(disc.dlci, user_dlci);
+        assert_eq!(disc.data, FrameData::Disconnect);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn rfcomm_dlc_peer_disc_closes_client_channel(transport: Transport) {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let (user_dlci, mut remote_l2cap, mut client_channel, _connection_stream) =
+            setup_active_rfcomm_dlc_channel(
+                &mut exec,
+                service_sender.clone(),
+                &mut upstream_requests,
+                &mut handler_fut,
+                PeerId(89),
+                transport,
+            );
+
+        // Peer sends DISC(user_dlci) -> local responds with UA(user_dlci) and closes the
+        // delivered client channel.
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_disc_command(Role::Initiator, user_dlci),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let ua = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(ua.dlci, user_dlci);
+        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
+        assert_matches!(exec.run_until_stalled(&mut client_channel.next()), Poll::Ready(None));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn rfcomm_dlc_burst_and_credit_replenishment(transport: Transport) {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let (user_dlci, mut remote_l2cap, mut client_channel, _connection_stream) =
+            setup_active_rfcomm_dlc_channel(
+                &mut exec,
+                service_sender.clone(),
+                &mut upstream_requests,
+                &mut handler_fut,
+                PeerId(90),
+                transport,
+            );
+
+        // Peer sends a burst of 10 frames (granting 2 initial local credits on the first frame).
+        for i in 0u8..10 {
+            let credits = (i == 0).then_some(2);
+            send_peer_frame(
+                &mut exec,
+                &mut remote_l2cap,
+                Frame::make_user_data_frame(
+                    Role::Initiator,
+                    user_dlci,
+                    UserData { information: vec![i; 4] },
+                    credits,
+                ),
+            );
+        }
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // All 10 frames arrive in order on the client channel.
+        for i in 0u8..10 {
+            let received = exec
+                .run_until_stalled(&mut client_channel.next())
+                .expect("client burst frame ready")
+                .expect("some bytes")
+                .expect("ok bytes");
+            assert_eq!(received, vec![i; 4]);
+        }
+
+        // Peer receives initial replenishment (HIGH_CREDIT_WATERMARK - 1 = 15) from frame 0;
+        // the next 9 leave 6 credits, still above LOW_CREDIT_WATERMARK (4).
+        let replenish = expect_peer_frame_with_credits(&mut exec, &mut remote_l2cap);
+        assert_eq!(replenish.dlci, user_dlci);
+        assert_user_data_frame(&replenish, UserData::empty(), Some(15));
+        expect_stream_pending(&mut exec, &mut remote_l2cap);
+
+        // Local client sends 4 packets while only 2 local credits are available: the first 2 are
+        // transmitted immediately, and the remaining 2 wait until the peer replenishes credits.
+        for i in 0u8..4 {
+            let mut send_fut = pin!(client_channel.send(vec![0xA0 + i]));
+            exec.run_until_stalled(&mut send_fut)
+                .expect("client send ready")
+                .expect("client send ok");
+        }
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        for i in 0u8..2 {
+            let frame = expect_peer_frame_with_credits(&mut exec, &mut remote_l2cap);
+            assert_eq!(frame.dlci, user_dlci);
+            assert_user_data_frame(&frame, UserData { information: vec![0xA0 + i] }, None);
+        }
+        expect_stream_pending(&mut exec, &mut remote_l2cap);
+
+        // Peer grants 2 more credits -> the remaining 2 buffered packets flush in order.
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_user_data_frame(Role::Initiator, user_dlci, UserData::empty(), Some(2)),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        for i in 2u8..4 {
+            let frame = expect_peer_frame_with_credits(&mut exec, &mut remote_l2cap);
+            assert_eq!(frame.dlci, user_dlci);
+            assert_user_data_frame(&frame, UserData { information: vec![0xA0 + i] }, None);
+        }
+        expect_stream_pending(&mut exec, &mut remote_l2cap);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn rfcomm_session_peer_disc_mux_teardown(transport: Transport) {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let (user_dlci, mut remote_l2cap, mut client_channel, _connection_stream) =
+            setup_active_rfcomm_dlc_channel(
+                &mut exec,
+                service_sender.clone(),
+                &mut upstream_requests,
+                &mut handler_fut,
+                PeerId(91),
+                transport,
+            );
+
+        // Peer sends user data immediately followed by DISC(0) to tear down the whole session.
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_user_data_frame(
+                Role::Initiator,
+                user_dlci,
+                UserData { information: payload.clone() },
+                None,
+            ),
+        );
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_disc_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Peer receives UA(0) on Socket (possibly preceded by a credit replenishment frame) and
+        // the L2CAP channel terminates. `FidlClientConnection::write` flushes asynchronously and
+        // may be cancelled when `peer_processing_task` drops the L2CAP channel upon exiting.
+        let mut saw_ua = false;
+        loop {
+            match exec.run_until_stalled(&mut remote_l2cap.next()) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    let frame = Frame::parse(Role::Responder, true, &bytes).expect("valid frame");
+                    if frame.dlci == DLCI::MUX_CONTROL_DLCI
+                        && frame.data == FrameData::UnnumberedAcknowledgement
+                    {
+                        saw_ua = true;
+                    }
+                }
+                Poll::Ready(None) => break,
+                other => panic!("expected L2CAP frame or stream termination, got {other:?}"),
+            }
+        }
+        if matches!(transport, Transport::Socket) {
+            assert!(saw_ua, "expected UA on mux control DLCI");
+        }
+
+        // Drain any delivered in-flight data and verify the client channel closes cleanly.
+        loop {
+            match exec.run_until_stalled(&mut client_channel.next()) {
+                Poll::Ready(Some(Ok(bytes))) => assert_eq!(bytes, payload),
+                Poll::Ready(None) => break,
+                other => panic!("expected client payload or stream termination, got {other:?}"),
+            }
+        }
     }
 }

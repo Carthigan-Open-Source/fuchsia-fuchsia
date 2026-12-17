@@ -4,7 +4,6 @@
 
 use anyhow::{Context as _, Result};
 use fidl::endpoints::create_request_stream;
-use fidl_fuchsia_power_broker as fbroker;
 use fidl_fuchsia_power_system as fsystem;
 use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
@@ -40,31 +39,12 @@ impl SuspendBlocker {
 
 #[fuchsia::test]
 async fn wake_lease_blocks_system_suspend_until_release() -> Result<()> {
-    let topology = connect_to_protocol::<fbroker::TopologyMarker>()?;
     let sag = connect_to_protocol::<fsystem::ActivityGovernorMarker>()?;
     let boot_control = connect_to_protocol::<fsystem::BootControlMarker>()?;
 
-    // Fetch the dependency token for ApplicationActivity.
-    let power_elements = sag.get_power_elements().await?;
-    let activity_token =
-        power_elements.application_activity.unwrap().assertive_dependency_token.unwrap();
-
-    // Take an assertive lease on ApplicationActivity to indicate boot completion.
+    // Take a lease on ApplicationActivity to indicate boot completion.
     // System Activity Governor waits for this signal before handling suspend or resume.
-    let (lease_token, activity_lease) = fbroker::LeaseToken::create();
-    topology
-        .lease(fbroker::LeaseSchema {
-            lease_token: Some(lease_token),
-            lease_name: Some("boot-complete-lease".into()),
-            dependencies: Some(vec![fbroker::LeaseDependency {
-                requires_token: Some(activity_token),
-                requires_level: Some(fsystem::ApplicationActivityLevel::Active.into_primitive()),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        })
-        .await?
-        .map_err(|e| anyhow::anyhow!("Lease error: {e:?}"))?;
+    let activity_lease = sag.take_application_activity_lease("boot-complete-lease").await?;
     let _ = boot_control.set_boot_complete().await?;
 
     // Create and take a wake lease, ensuring the system doesn't suspend.

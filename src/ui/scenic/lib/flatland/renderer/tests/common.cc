@@ -12,21 +12,38 @@
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 
 namespace flatland {
+namespace {
+
+std::unique_ptr<escher::Escher> CreateEscher(bool use_protected_memory) {
+  if (use_protected_memory) {
+    return escher::test::CreateEscherWithProtectedMemoryEnabled();
+  }
+  auto* env = escher::test::EscherEnvironment::GetGlobalTestEnvironment();
+  return std::make_unique<escher::Escher>(env->GetVulkanDevice(), env->GetFilesystem(),
+                                          /*gpu_allocator=*/nullptr);
+}
+
+}  // namespace
+
+std::pair<std::unique_ptr<escher::Escher>, std::unique_ptr<VkRenderer>> CreateEscherAndRenderer(
+    bool use_protected_memory) {
+  TRACE_DURATION("gfx", "CreateEscherAndRenderer");
+
+  auto escher = CreateEscher(use_protected_memory);
+  if (!escher) {
+    return {nullptr, nullptr};
+  }
+  auto renderer = std::make_unique<VkRenderer>(escher->GetWeakPtr());
+  return {std::move(escher), std::move(renderer)};
+}
 
 std::pair<std::unique_ptr<escher::Escher>, std::unique_ptr<VkRenderer>>
 CreateEscherAndPrewarmedRenderer(bool use_protected_memory) {
   TRACE_DURATION("gfx", "CreateEscherAndPrewarmedRenderer");
 
-  auto env = escher::test::EscherEnvironment::GetGlobalTestEnvironment();
-  std::unique_ptr<escher::Escher> escher;
-  if (use_protected_memory) {
-    escher = escher::test::CreateEscherWithProtectedMemoryEnabled();
-    if (!escher) {
-      return {nullptr, nullptr};
-    }
-  } else {
-    escher = std::make_unique<escher::Escher>(env->GetVulkanDevice(), env->GetFilesystem(),
-                                              /*gpu_allocator*/ nullptr);
+  auto escher = CreateEscher(use_protected_memory);
+  if (!escher) {
+    return {nullptr, nullptr};
   }
 
   {

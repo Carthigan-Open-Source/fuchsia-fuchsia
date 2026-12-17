@@ -4,10 +4,8 @@
 
 use crate::task::CurrentTask;
 use crate::task::syscalls::do_clone;
-use crate::vfs::FdNumber;
-use crate::vfs::syscalls::sys_renameat2;
 use starnix_uapi::errors::Errno;
-use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{CSIGNAL, clone_args, tid_t};
 
 /// The parameter order for `clone` varies by architecture.
@@ -34,14 +32,4 @@ pub fn sys_clone(
             ..Default::default()
         },
     )
-}
-
-pub fn sys_renameat(
-    current_task: &CurrentTask,
-    old_dir_fd: FdNumber,
-    old_user_path: UserCString,
-    new_dir_fd: FdNumber,
-    new_user_path: UserCString,
-) -> Result<(), Errno> {
-    sys_renameat2(current_task, old_dir_fd, old_user_path, new_dir_fd, new_user_path, 0)
 }

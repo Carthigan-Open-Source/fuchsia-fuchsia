@@ -135,8 +135,7 @@ newline-delimited JSON events (`TetherMessage`):
 ```
 
 Sending `SIGINT` or `SIGTERM` triggers graceful teardown: drops target interface
-and route handles, restores saved target DNS servers, and re-enables any
-preempted `fnp*` interfaces.
+and route handles and re-enables any preempted `fnp*` interfaces.
 
 ## Building and Testing
 

@@ -35,10 +35,6 @@
             from: "#test-system-activity-governor",
         },
         {
-            protocol: [ "fuchsia.power.broker.Topology" ],
-            from: "#test-power-broker",
-        },
-        {
             service: "fuchsia.power.broker.ElementInfoProviderService",
             from: "#test-system-activity-governor",
         },

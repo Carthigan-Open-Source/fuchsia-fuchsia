@@ -20,6 +20,9 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "fidl_cpp_wire_wire_type_api_tests_bin",
     srcs = [
+        # Kept here (rather than fidl_cpp_wire_builder_tests) because death
+        # tests require fuchsia.process.Launcher on Fuchsia.
+        "arena_overflow_test.cc",
         "bits_test.cc",
         "enum_test.cc",
         "serializable_test.cc",
@@ -42,6 +45,7 @@ fx_cc_test_binary(
         "//conditions:default": [],
     }),
     deps = [
+        "//sdk/lib/fidl/cpp/wire",
         "//sdk/lib/fidl/cpp/wire/tests:arena_checker",
         "//sdk/testing/fidl/types_tests:test.types_cpp",
         "//src/lib/fxl/test:gtest_main",

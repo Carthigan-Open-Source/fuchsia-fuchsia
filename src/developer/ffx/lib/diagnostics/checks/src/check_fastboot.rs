@@ -46,7 +46,7 @@ where
         .check_with_notifier(device, notifier)
         .await
         .map_err(|e| fho::Error::User(e.into()))?;
-    let colors = termio::Colors::current();
+    let colors = crate::colors_for_context(context);
     let safe_info = safe_string::TermSafe::from_str_escaped(&info);
     notifier.on_success(format!("Got device info: {}{safe_info}{}", colors.green, colors.reset))?;
     Ok(())

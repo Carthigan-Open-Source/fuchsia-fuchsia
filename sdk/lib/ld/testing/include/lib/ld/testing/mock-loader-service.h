@@ -83,6 +83,12 @@ class MockLoaderService {
   // `expected_result`.
   void ExpectConfig(std::string_view name, zx::result<> expected_result);
 
+  // Tell the mock server to expect a Clone request and to return
+  // `expected_result`.  When `expected_result` is ok, the cloned server end is
+  // bound to the same mock server so subsequent requests on the cloned client
+  // channel match expectations on this MockLoaderService.
+  void ExpectClone(zx::result<> expected_result);
+
   fidl::ClientEnd<fuchsia_ldsvc::Loader>& client() { return mock_client_; }
 
  private:

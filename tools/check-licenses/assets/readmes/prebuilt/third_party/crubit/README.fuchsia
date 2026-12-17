@@ -1,0 +1,8 @@
+Name: Crubit
+URL: https://github.com/google/crubit
+
+License: Apache-2.0-with-LLVM-Exception, Unicode-DFS-2015
+License File: linux-x64/LICENSE
+
+Description:
+  C++/Rust Bidirectional Interop Tool

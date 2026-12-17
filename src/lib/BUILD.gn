@@ -145,4 +145,10 @@ bazel_test_suite("bazel_tests") {
   if (experimental_libc_opt_in) {
     exclude_tests += [ "//src/lib/ffl:ffl-rust-test-pkg" ]
   }
+
+  # TODO(https://fxbug.dev/570694755): VkLayer_khronos_validation fails
+  # remote CppCompile on core.arm64-hwasan.
+  if (is_hwasan) {
+    exclude_tests += [ "//src/lib/vulkan/tests:image-pipe-swapchain-tests" ]
+  }
 }

@@ -4,37 +4,36 @@
 
 #include "src/ui/testing/ui_test_realm/ui_test_realm.h"
 
-#include <fidl/fuchsia.ui.input.internal/cpp/fidl.h>
-#include <fuchsia/accessibility/cpp/fidl.h>
-#include <fuchsia/accessibility/scene/cpp/fidl.h>
-#include <fuchsia/accessibility/semantics/cpp/fidl.h>
-#include <fuchsia/input/injection/cpp/fidl.h>
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <fuchsia/intl/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
-#include <fuchsia/scheduler/cpp/fidl.h>
-#include <fuchsia/session/scene/cpp/fidl.h>
-#include <fuchsia/settings/cpp/fidl.h>
-#include <fuchsia/sysmem/cpp/fidl.h>
-#include <fuchsia/sysmem2/cpp/fidl.h>
-#include <fuchsia/tracing/provider/cpp/fidl.h>
-#include <fuchsia/ui/app/cpp/fidl.h>
-#include <fuchsia/ui/composition/cpp/fidl.h>
-#include <fuchsia/ui/focus/cpp/fidl.h>
-#include <fuchsia/ui/input/cpp/fidl.h>
-#include <fuchsia/ui/observation/scope/cpp/fidl.h>
-#include <fuchsia/ui/observation/test/cpp/fidl.h>
-#include <fuchsia/ui/pointer/augment/cpp/fidl.h>
-#include <fuchsia/ui/pointerinjector/configuration/cpp/fidl.h>
-#include <fuchsia/ui/pointerinjector/cpp/fidl.h>
-#include <fuchsia/ui/policy/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <fuchsia/vulkan/loader/cpp/fidl.h>
+#include <fidl/fuchsia.accessibility.scene/cpp/markers.h>
+#include <fidl/fuchsia.accessibility.semantics/cpp/markers.h>
+#include <fidl/fuchsia.accessibility/cpp/markers.h>
+#include <fidl/fuchsia.input.injection/cpp/markers.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/markers.h>
+#include <fidl/fuchsia.intl/cpp/markers.h>
+#include <fidl/fuchsia.logger/cpp/markers.h>
+#include <fidl/fuchsia.scheduler/cpp/markers.h>
+#include <fidl/fuchsia.session.scene/cpp/markers.h>
+#include <fidl/fuchsia.settings/cpp/markers.h>
+#include <fidl/fuchsia.sysmem/cpp/markers.h>
+#include <fidl/fuchsia.sysmem2/cpp/markers.h>
+#include <fidl/fuchsia.tracing.provider/cpp/markers.h>
+#include <fidl/fuchsia.ui.app/cpp/markers.h>
+#include <fidl/fuchsia.ui.composition/cpp/markers.h>
+#include <fidl/fuchsia.ui.focus/cpp/markers.h>
+#include <fidl/fuchsia.ui.input.internal/cpp/markers.h>
+#include <fidl/fuchsia.ui.input/cpp/markers.h>
+#include <fidl/fuchsia.ui.input3/cpp/markers.h>
+#include <fidl/fuchsia.ui.observation.scope/cpp/markers.h>
+#include <fidl/fuchsia.ui.observation.test/cpp/markers.h>
+#include <fidl/fuchsia.ui.pointer.augment/cpp/markers.h>
+#include <fidl/fuchsia.ui.pointerinjector/cpp/markers.h>
+#include <fidl/fuchsia.ui.policy/cpp/markers.h>
+#include <fidl/fuchsia.vulkan.loader/cpp/markers.h>
+#include <fidl/test.accessibility/cpp/markers.h>
+#include <lib/fidl/cpp/wire/connect_service.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <math.h>
-
-#include <test/accessibility/cpp/fidl.h>
 
 #include "sdk/lib/syslog/cpp/macros.h"
 
@@ -88,12 +87,12 @@ constexpr auto kIntl = "intl";
 // Set of low-level system services that components in the realm can consume
 // from parent (test_manager).
 std::vector<std::string> DefaultSystemServices() {
-  return {fuchsia::logger::LogSink::Name_,
-          fuchsia::scheduler::RoleManager::Name_,
-          fuchsia::sysmem::Allocator::Name_,
-          fuchsia::sysmem2::Allocator::Name_,
-          fuchsia::tracing::provider::Registry::Name_,
-          fuchsia::vulkan::loader::Loader::Name_};
+  return {fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>,
+          fidl::DiscoverableProtocolName<fuchsia_scheduler::RoleManager>,
+          fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>,
+          fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>,
+          fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>,
+          fidl::DiscoverableProtocolName<fuchsia_vulkan_loader::Loader>};
 }
 
 // List of scenic services available in the test realm.
@@ -103,13 +102,13 @@ std::vector<std::string> ScenicServices(const UITestRealm::Config& config) {
   // used for out-of-tree tests, we'll want to add a flag to
   // UITestRealm::Config to control whether we expose internal-only APIs to
   // the client subrealm.
-  return {fuchsia::ui::observation::test::Registry::Name_,
-          fuchsia::ui::observation::scope::Registry::Name_,
-          fuchsia::ui::pointer::augment::LocalHit::Name_,
-          fuchsia::ui::composition::Allocator::Name_,
-          fuchsia::ui::composition::Flatland::Name_,
-          fuchsia::ui::composition::FlatlandFactory::Name_,
-          fuchsia::ui::composition::FlatlandDisplay::Name_};
+  return {fidl::DiscoverableProtocolName<fuchsia_ui_observation_test::Registry>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_observation_scope::Registry>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_pointer_augment::LocalHit>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandDisplay>};
 }
 
 // List of a11y services available in the test realm.
@@ -118,20 +117,21 @@ std::vector<std::string> AccessibilityServices(const UITestRealm::Config& config
     return {};
   }
 
-  return {fuchsia::accessibility::semantics::SemanticsManager::Name_,
-          fuchsia::accessibility::ColorTransform::Name_, fuchsia::accessibility::Magnifier::Name_};
+  return {fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>,
+          fidl::DiscoverableProtocolName<fuchsia_accessibility::ColorTransform>,
+          fidl::DiscoverableProtocolName<fuchsia_accessibility::Magnifier>};
 }
 
 // List of scene owner services available in the test realm.
 std::vector<std::string> SceneOwnerServices(const UITestRealm::Config& config) {
   if (!config.use_scene_owner) {
-    return {fuchsia::ui::pointerinjector::Registry::Name_};
+    return {fidl::DiscoverableProtocolName<fuchsia_ui_pointerinjector::Registry>};
   }
 
-  return {fuchsia::session::scene::Manager::Name_,
-          fuchsia::input::injection::InputDeviceRegistry::Name_,
-          fuchsia::ui::input::DeviceListenerRegistry::Name_,
-          fuchsia::ui::policy::DeviceListenerRegistry::Name_};
+  return {fidl::DiscoverableProtocolName<fuchsia_session_scene::Manager>,
+          fidl::DiscoverableProtocolName<fuchsia_input_injection::InputDeviceRegistry>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_input::DeviceListenerRegistry>,
+          fidl::DiscoverableProtocolName<fuchsia_ui_policy::DeviceListenerRegistry>};
 }
 
 // Returns a mapping from ui service name to the component that vends the
@@ -153,11 +153,14 @@ std::map<std::string, std::string> GetServiceToComponentMap(UITestRealm::Config 
 
   // Additional input services specific to the scene_manager scene.
   if (config.use_scene_owner) {
-    service_to_component[fuchsia::ui::input::ImeService::Name_] = kTextManagerName;
-    service_to_component[fuchsia::ui::input3::Keyboard::Name_] = kTextManagerName;
-    service_to_component[fuchsia::input::virtualkeyboard::ControllerCreator::Name_] =
-        kVirtualKeyboardManagerName;
-    service_to_component[fuchsia::input::virtualkeyboard::Manager::Name_] =
+    service_to_component[fidl::DiscoverableProtocolName<fuchsia_ui_input::ImeService>] =
+        kTextManagerName;
+    service_to_component[fidl::DiscoverableProtocolName<fuchsia_ui_input3::Keyboard>] =
+        kTextManagerName;
+    service_to_component
+        [fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::ControllerCreator>] =
+            kVirtualKeyboardManagerName;
+    service_to_component[fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::Manager>] =
         kVirtualKeyboardManagerName;
   }
 
@@ -238,7 +241,7 @@ void UITestRealm::ConfigureClientSubrealm() {
 
   // Route ViewProvider to parent if the client specifies a scene owner.
   if (config_.use_scene_owner) {
-    RouteServices({fuchsia::ui::app::ViewProvider::Name_},
+    RouteServices({fidl::DiscoverableProtocolName<fuchsia_ui_app::ViewProvider>},
                   /* source = */ ChildRef{kClientSubrealmName},
                   /* targets = */ {ParentRef()});
   }
@@ -250,18 +253,17 @@ void UITestRealm::ConfigureClientSubrealm() {
   //
   // NOTE: The client must offer the "config-data" capability to #realm_builder in
   // its test .cml file.
-  realm_builder_.AddRoute({.capabilities =
-                               {
-                                   Directory{.name = "config-data",
-                                             .rights = fuchsia::io::R_STAR_DIR,
-                                             .path = "/config/data"},
+  realm_builder_.AddRoute(
+      {.capabilities = {
+           Directory{
+               .name = "config-data", .rights = fuchsia::io::R_STAR_DIR, .path = "/config/data"},
 
-                                   Directory{.name = "tzdata-icu",
-                                             .rights = fuchsia::io::R_STAR_DIR,
-                                             .path = "/config/tzdata/icu"},
-                               },
-                           .source = ParentRef(),
-                           .targets = {ChildRef{kClientSubrealmName}}});
+           Directory{.name = "tzdata-icu",
+                     .rights = fuchsia::io::R_STAR_DIR,
+                     .path = "/config/tzdata/icu"},
+       },
+       .source = ParentRef(),
+       .targets = {ChildRef{kClientSubrealmName}}});
 }
 
 void UITestRealm::ConfigureAccessibility() {
@@ -288,42 +290,43 @@ void UITestRealm::ConfigureAccessibility() {
   }
 
   realm_builder_.AddChild(kA11yManagerName, a11y_manager_url);
-  RouteServices({fuchsia::logger::LogSink::Name_},
+  RouteServices({fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>},
                 /* source = */ ParentRef(),
                 /* targets = */ {ChildRef{kA11yManagerName}});
   // TODO(https://fxbug.dev/559810783): Drop Flatland once production a11y_manager
   // is migrated to FlatlandFactory.
-  RouteServices(
-      {fuchsia::ui::composition::Flatland::Name_, fuchsia::ui::composition::FlatlandFactory::Name_,
-       fuchsia::ui::observation::scope::Registry::Name_,
-       fuchsia::ui::pointer::augment::LocalHit::Name_},
-      /* source = */ ChildRef{kScenicName},
-      /* targets = */ {ChildRef{kA11yManagerName}});
-  RouteServices({fuchsia::accessibility::semantics::SemanticsManager::Name_,
-                 test::accessibility::Magnifier::Name_},
+  RouteServices({fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>,
+                 fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>,
+                 fidl::DiscoverableProtocolName<fuchsia_ui_observation_scope::Registry>,
+                 fidl::DiscoverableProtocolName<fuchsia_ui_pointer_augment::LocalHit>},
+                /* source = */ ChildRef{kScenicName},
+                /* targets = */ {ChildRef{kA11yManagerName}});
+  RouteServices({fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>,
+                 fidl::DiscoverableProtocolName<test_accessibility::Magnifier>},
                 /* source = */ ChildRef{kA11yManagerName},
                 /* targets = */ {ParentRef()});
 
   if (config_.use_scene_owner) {
-    RouteServices({fuchsia::tracing::provider::Registry::Name_},
+    RouteServices({fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>},
                   /* source = */ ParentRef(),
                   /* targets = */ {ChildRef{kA11yManagerName}});
-    RouteServices({fuchsia::ui::focus::FocusChainListenerRegistry::Name_},
+    RouteServices({fidl::DiscoverableProtocolName<fuchsia_ui_focus::FocusChainListenerRegistry>},
                   /* source = */ ChildRef{kScenicName},
                   /* targets = */ {ChildRef{kA11yManagerName}});
-    RouteServices({fuchsia::accessibility::scene::Provider::Name_,
-                   fuchsia::accessibility::ColorTransform::Name_},
+    RouteServices({fidl::DiscoverableProtocolName<fuchsia_accessibility_scene::Provider>,
+                   fidl::DiscoverableProtocolName<fuchsia_accessibility::ColorTransform>},
                   /* source = */ ChildRef{kA11yManagerName},
                   /* targets = */ {ChildRef{kSceneManagerName}});
   }
 
   if (use_real_a11y_manager) {
     realm_builder_.AddChild(kSetUIAccessibility, kSetUIAccessibilityUrl);
-    RouteServices({fuchsia::settings::Accessibility::Name_},
+    RouteServices({fidl::DiscoverableProtocolName<fuchsia_settings::Accessibility>},
                   /* source = */ ChildRef{kSetUIAccessibility},
                   /* targets = */ {ChildRef{kA11yManagerName}});
     realm_builder_.AddChild(kIntl, kIntlUrl);
-    RouteServices({fuchsia::intl::PropertyProvider::Name_}, /* source = */ ChildRef{kIntl},
+    RouteServices({fidl::DiscoverableProtocolName<fuchsia_intl::PropertyProvider>},
+                  /* source = */ ChildRef{kIntl},
                   /* targets = */ {ChildRef{kA11yManagerName}});
   }
 }
@@ -459,13 +462,12 @@ void UITestRealm::ConfigureSceneOwner() {
   });
   realm_builder_.AddConfiguration(std::move(configurations));
   realm_builder_.AddRoute({
-      .capabilities =
-          {
-              component_testing::Config{.name = "fuchsia.ui.DisplayPixelDensity"},
-              component_testing::Config{.name = "fuchsia.scenic.DisplayRotation"},
-              component_testing::Config{.name = "fuchsia.power.SuspendEnabled"},
-              component_testing::Config{.name = "fuchsia.ui.IdleThresholdMs"},
-          },
+      .capabilities = {
+          component_testing::Config{.name = "fuchsia.ui.DisplayPixelDensity"},
+          component_testing::Config{.name = "fuchsia.scenic.DisplayRotation"},
+          component_testing::Config{.name = "fuchsia.power.SuspendEnabled"},
+          component_testing::Config{.name = "fuchsia.ui.IdleThresholdMs"},
+      },
       .source = component_testing::SelfRef{},
       .targets = {component_testing::ChildRef{kSceneManagerName}},
   });

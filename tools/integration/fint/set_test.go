@@ -608,6 +608,16 @@ func TestGenArgs(t *testing.T) {
 			},
 		},
 		{
+			name: "crubit",
+			contextSpec: &fintpb.Context{
+				CrubitDir: "/tmp/crubit",
+			},
+			staticSpec: &fintpb.Static{},
+			expectedArgs: []string{
+				`crubit_prefix="/tmp/crubit"`,
+			},
+		},
+		{
 			name: "test durations file",
 			staticSpec: &fintpb.Static{
 				TestDurationsFile:        "test_durations/foo.json",

@@ -19,7 +19,6 @@ mod memory_regular;
 mod namespace;
 mod posix_acl;
 mod record_locks;
-mod splice;
 mod symlink_node;
 mod wd_number;
 mod xattr;
@@ -39,6 +38,7 @@ pub mod pipe;
 pub mod pseudo;
 pub mod rw_queue;
 pub mod socket;
+pub mod splice;
 pub mod syscalls;
 
 pub use access_check::*;

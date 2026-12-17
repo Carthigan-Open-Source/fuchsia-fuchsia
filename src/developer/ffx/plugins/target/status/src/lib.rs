@@ -125,4 +125,29 @@ mod tests {
             }
         );
     }
+
+    #[fuchsia::test]
+    async fn test_status_strict_missing_target_emits_schema_valid_json_no_ansi() {
+        let strict_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .unwrap();
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::<StatusUpdate>::new_test(Some(Format::Json), &buffers);
+        let tool =
+            Status { cmd: args::TargetStatus { proxy_connect_timeout: 2.0 }, ctx: strict_ctx };
+
+        let err = tool.main(writer).await.expect_err("strict mode without --target should fail");
+        assert!(err.to_string().contains("Diagnostics failed"), "Got: {err}");
+
+        let stdout = buffers.into_stdout_str();
+        assert!(!stdout.contains('\x1b'), "strict JSON output must not contain ANSI escapes");
+        let lines: Vec<_> = stdout.lines().collect();
+        assert!(!lines.is_empty(), "expected at least one StatusUpdate JSON line");
+        for line in lines {
+            let val: serde_json::Value = serde_json::from_str(line).unwrap();
+            VerifiedMachineWriter::<StatusUpdate>::verify_schema(&val).unwrap();
+        }
+    }
 }

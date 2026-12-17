@@ -223,7 +223,8 @@ impl<'a> DataTransfer<'a> {
     }
 }
 
-/// Read-buffer range whose CPU data cache must be invalidated after `DeviceToHost` DMA.
+/// Read-buffer range whose CPU data cache must be invalidated after `DeviceToHost` DMA on
+/// non-coherent hosts.
 #[derive(Debug)]
 pub struct ReadBack {
     vmo: Arc<zx::Vmo>,
@@ -236,9 +237,6 @@ impl ReadBack {
         if self.length == 0 {
             return Ok(());
         }
-        // TODO(https://fxbug.dev/595324786): Skip client data-VMO cache clean-invalidate when
-        // `io_coherent_dma` is enabled (safe to keep for now since client data VMOs are
-        // page-aligned).
         self.vmo.op_range(zx::VmoOp::CACHE_CLEAN_INVALIDATE, self.offset, u64::from(self.length))
     }
 }
@@ -319,12 +317,15 @@ impl<'a, M: Mmio> DeferredCompletions<'a, M> {
     unsafe fn complete_after_dma(mut self) {
         let processor = self.processor;
         for DeferredCompletion { read_back, pmt, completion, mut outcome } in self.drain() {
-            if let Some(rb) = read_back
-                && let Err(err) = rb.invalidate_cache()
-            {
-                warn!(err:%; "Failed to invalidate transfer buffer cache after read");
-                if matches!(outcome, ScsiOutcome::Good) {
-                    outcome = ScsiOutcome::Fail(UfsError::IoError);
+            if let Some(rb) = read_back {
+                #[cfg(test)]
+                // ORDERING: Standalone monotonic counter read by tests.
+                processor.data_vmo_cache_ops.fetch_add(1, Ordering::Relaxed);
+                if let Err(err) = rb.invalidate_cache() {
+                    warn!(err:%; "Failed to invalidate transfer buffer cache after read");
+                    if matches!(outcome, ScsiOutcome::Good) {
+                        outcome = ScsiOutcome::Fail(UfsError::IoError);
+                    }
                 }
             }
             // SAFETY: Guaranteed by the caller.
@@ -648,6 +649,8 @@ pub struct TransferRequestProcessor<M: Mmio> {
     request_list: Mutex<RequestList>,
     /// System page size cached at creation time.
     page_size: u64,
+    /// Whether host-controller DMA is hardware-coherent with CPU caches.
+    io_coherent_dma: bool,
     /// Serializes Query/NOP requests on the admin slot across `DeviceManager` and `UfsServer`, and
     /// excludes them from [`PowerGuard::stop_for_power_down`].
     admin_lock: AsyncMutex<()>,
@@ -662,6 +665,9 @@ pub struct TransferRequestProcessor<M: Mmio> {
     /// Overdue data-slot diagnostic log count recorded in unit tests.
     #[cfg(test)]
     data_timeout_logs: AtomicU64,
+    /// Client data-VMO cache maintenance syscall count recorded in unit tests.
+    #[cfg(test)]
+    data_vmo_cache_ops: AtomicU64,
     /// Data-slot diagnostic reporting interval and admin slot timeout in nanoseconds.
     command_timeout_ns: AtomicI64,
     /// Wakes [`Self::run_io_timeout_task`] when a request is scheduled with an earlier deadline or
@@ -701,31 +707,23 @@ impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
 }
 
 impl<M: Mmio> TransferRequestProcessor<M> {
-    /// Creates a processor with [`SDB_SLOTS`] uncached UCD slots; [`ADMIN_SLOT`] is reserved as
-    /// the admin slot.
+    /// Creates a processor with [`SDB_SLOTS`] UCD slots; [`ADMIN_SLOT`] is reserved as the admin
+    /// slot.
+    ///
+    /// When `io_coherent_dma` is `true`, descriptors are mapped with [`zx::CachePolicy::Cached`]
+    /// and client data-VMO cache maintenance is skipped. Must only be `true` when host-controller
+    /// DMA is hardware-coherent with CPU caches.
     ///
     /// # Errors
     ///
     /// Returns the DMA allocation or handle duplication error.
-    #[cfg(test)]
-    pub fn new(bti: &zx::Bti, controller: Arc<UfsController<M>>) -> Result<Self, zx::Status> {
-        Self::new_with_cache_policy(bti, controller, zx::CachePolicy::UnCached)
-    }
-
-    /// Creates a processor with [`SDB_SLOTS`] UCD slots mapped with `descriptor_cache_policy`;
-    /// [`ADMIN_SLOT`] is reserved as the admin slot.
-    ///
-    /// [`zx::CachePolicy::Cached`] must only be passed when host-controller DMA is
-    /// hardware-coherent with CPU caches.
-    ///
-    /// # Errors
-    ///
-    /// Returns the DMA allocation or handle duplication error.
-    pub fn new_with_cache_policy(
+    pub fn new(
         bti: &zx::Bti,
         controller: Arc<UfsController<M>>,
-        descriptor_cache_policy: zx::CachePolicy,
+        io_coherent_dma: bool,
     ) -> Result<Self, zx::Status> {
+        let descriptor_cache_policy =
+            if io_coherent_dma { zx::CachePolicy::Cached } else { zx::CachePolicy::UnCached };
         let request_list =
             RequestList::new_with_cache_policy(bti, SDB_SLOTS as u8, descriptor_cache_policy)?;
 
@@ -734,6 +732,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             controller,
             request_list: Mutex::new(request_list),
             page_size: zx::system_get_page_size() as u64,
+            io_coherent_dma,
             admin_lock: AsyncMutex::new(()),
             slot_available: Condvar::new(),
             io_completer: OnceLock::new(),
@@ -741,6 +740,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             quarantined_pmt_count: AtomicU64::new(0),
             #[cfg(test)]
             data_timeout_logs: AtomicU64::new(0),
+            #[cfg(test)]
+            data_vmo_cache_ops: AtomicU64::new(0),
             command_timeout_ns: AtomicI64::new(COMMAND_TIMEOUT.into_nanos()),
             timeout_waker: AtomicWaker::new(),
             blocked_reservers: AtomicUsize::new(0),
@@ -900,11 +901,17 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     /// Writes `bytes` into `slot`'s pending `DeviceToHost` transfer buffer to simulate read DMA.
+    ///
+    /// Requires `io_coherent_dma == false`, because coherent reads do not allocate a [`ReadBack`].
     #[cfg(test)]
     pub fn write_slot_read_buffer(&self, slot: u8, bytes: &[u8]) {
         let list = self.request_list.lock();
-        let read_back =
-            list.slot(slot).unwrap().read_back.as_ref().expect("slot has no pending read buffer");
+        let read_back = list
+            .slot(slot)
+            .unwrap()
+            .read_back
+            .as_ref()
+            .expect("slot has no pending read buffer (requires io_coherent_dma == false)");
         assert_eq!(bytes.len(), read_back.length as usize);
         read_back.vmo.write(bytes, read_back.offset).unwrap();
     }
@@ -1333,8 +1340,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
     }
 
-    /// Pins `transfer` outside `request_list.lock()`, cleans/invalidates the CPU cache before DMA,
-    /// and invokes `f` with the prepared PRDT and PMT (unpinning if `f` fails before scheduling).
+    /// Pins `transfer` outside `request_list.lock()`, cleans/invalidates the CPU cache before DMA
+    /// on non-coherent hosts, and invokes `f` with the prepared PRDT and PMT (unpinning if `f`
+    /// fails before scheduling).
     fn with_prepared_transfer<'a, R>(
         &self,
         transfer: Option<DataTransfer<'a>>,
@@ -1405,23 +1413,28 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     return Err(e);
                 }
             }
-            // TODO(https://fxbug.dev/595324786): Skip client data-VMO cache maintenance when
-            // `io_coherent_dma` is enabled (safe to keep for now since client data VMOs are
-            // page-aligned).
-            let cache_op = match data.direction {
-                TransferDirection::Read => zx::VmoOp::CACHE_CLEAN_INVALIDATE,
-                TransferDirection::Write => zx::VmoOp::CACHE_CLEAN,
-            };
-            if let Err(s) = vmo.op_range(cache_op, data.offset, u64::from(data.length)) {
-                error!(status:% = s; "Failed to clean/invalidate transfer buffer cache");
-                // SAFETY: The pinned addresses were never written into a descriptor.
-                unsafe { unpin_pmt(Some(pinned)) };
-                return Err(UfsError::IoError);
+            // Hardware IO-coherent DMA snoops CPU caches, so client data VMOs need neither
+            // pre-DMA cache maintenance nor post-read `ReadBack` invalidation; `pinned` (`zx::Pmt`)
+            // retains the kernel reference to the VMO pages until DMA completes.
+            if !self.io_coherent_dma {
+                let cache_op = match data.direction {
+                    TransferDirection::Read => zx::VmoOp::CACHE_CLEAN_INVALIDATE,
+                    TransferDirection::Write => zx::VmoOp::CACHE_CLEAN,
+                };
+                #[cfg(test)]
+                // ORDERING: Standalone monotonic counter read by tests.
+                self.data_vmo_cache_ops.fetch_add(1, Ordering::Relaxed);
+                if let Err(s) = vmo.op_range(cache_op, data.offset, u64::from(data.length)) {
+                    error!(status:% = s; "Failed to clean/invalidate transfer buffer cache");
+                    // SAFETY: The pinned addresses were never written into a descriptor.
+                    unsafe { unpin_pmt(Some(pinned)) };
+                    return Err(UfsError::IoError);
+                }
+                if data.direction == TransferDirection::Read && data.length > 0 {
+                    read_back = Some(ReadBack { vmo, offset: data.offset, length: data.length });
+                }
             }
             direction = data.direction.to_data_direction();
-            if data.direction == TransferDirection::Read && data.length > 0 {
-                read_back = Some(ReadBack { vmo, offset: data.offset, length: data.length });
-            }
             pmt = Some(pinned);
         } else if let Some(ref inline) = inline_data {
             direction = match inline {
@@ -3307,12 +3320,8 @@ mod tests {
         let controller =
             Arc::new(UfsController::new(FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)));
         let processor = Arc::new(
-            TransferRequestProcessor::new_with_cache_policy(
-                &bti,
-                controller,
-                zx::CachePolicy::Cached,
-            )
-            .expect("Failed to create cached TransferRequestProcessor"),
+            TransferRequestProcessor::new(&bti, controller, true)
+                .expect("Failed to create cached TransferRequestProcessor"),
         );
         processor.init().unwrap();
         {
@@ -3402,6 +3411,89 @@ mod tests {
         assert_eq!(read_rx.await.unwrap().io_status(), Ok(()));
         assert_eq!(write_rx.await.unwrap().io_status(), Ok(()));
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_io_coherent_dma_skips_data_vmo_cache_maintenance() {
+        for io_coherent_dma in [false, true] {
+            let bti = fake_bti::FakeBti::create().expect("Failed to create fake bti");
+            let mmio_vmo = zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap();
+            mmio_vmo
+                .write(
+                    &crate::testing::fake_ufs::HCS_ACTIVE_LINK.to_le_bytes(),
+                    HostControllerStatusReg::OFFSET as u64,
+                )
+                .unwrap();
+            let controller =
+                Arc::new(UfsController::new(FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)));
+            let processor = Arc::new(
+                TransferRequestProcessor::new(&bti, controller, io_coherent_dma)
+                    .expect("Failed to create TransferRequestProcessor"),
+            );
+            processor.init().unwrap();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+
+            // Read transfer: non-coherent performs submit + completion cache maintenance and keeps
+            // a ReadBack; IO-coherent skips both while keeping the PMT pinned until completion.
+            let (read_cb, read_rx) = io_callback();
+            processor.submit_io(
+                0,
+                ScsiOpcode::build_read_10_cdb(0, 1),
+                Some(DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)),
+                read_cb,
+            );
+            let read_slot = wait_for_any_doorbell(&utp);
+            {
+                let list = processor.request_list().lock();
+                let slot = list.slot(read_slot).unwrap();
+                assert!(slot.pmt.is_some());
+                assert_eq!(slot.read_back.is_some(), !io_coherent_dma);
+            }
+            // ORDERING: Standalone monotonic counter read by tests.
+            assert_eq!(
+                processor.data_vmo_cache_ops.load(Ordering::Relaxed),
+                u64::from(!io_coherent_dma)
+            );
+            utp.complete(read_slot, scsi_response(read_slot, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(read_rx.await.unwrap().io_status(), Ok(()));
+            // ORDERING: Standalone monotonic counter read by tests.
+            assert_eq!(
+                processor.data_vmo_cache_ops.load(Ordering::Relaxed),
+                if io_coherent_dma { 0 } else { 2 }
+            );
+            assert!(!slot_pinned(&processor, read_slot));
+
+            // Write transfer: non-coherent performs submit cache clean; IO-coherent skips it while
+            // keeping the PMT pinned until completion.
+            let (write_cb, write_rx) = io_callback();
+            processor.submit_io(
+                0,
+                ScsiOpcode::build_write_10_cdb(1, 1),
+                Some(DataTransfer::write(data_vmo, 0, PAGE_SIZE as u32)),
+                write_cb,
+            );
+            let write_slot = wait_for_any_doorbell(&utp);
+            {
+                let list = processor.request_list().lock();
+                let slot = list.slot(write_slot).unwrap();
+                assert!(slot.pmt.is_some());
+                assert!(slot.read_back.is_none());
+            }
+            // ORDERING: Standalone monotonic counter read by tests.
+            assert_eq!(
+                processor.data_vmo_cache_ops.load(Ordering::Relaxed),
+                if io_coherent_dma { 0 } else { 3 }
+            );
+            utp.complete(write_slot, scsi_response(write_slot, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(write_rx.await.unwrap().io_status(), Ok(()));
+            // ORDERING: Standalone monotonic counter read by tests.
+            assert_eq!(
+                processor.data_vmo_cache_ops.load(Ordering::Relaxed),
+                if io_coherent_dma { 0 } else { 3 }
+            );
+            assert!(!slot_pinned(&processor, write_slot));
+        }
     }
 
     #[fuchsia::test]

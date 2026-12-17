@@ -40,9 +40,15 @@ pub enum EmptyBehavior {
 impl PipelineConfig {
     /// Read a pipeline config from the given directory.
     ///
-    /// empty_behavior instructs this config on what to do when there are no configuration files
-    /// found.
-    pub fn from_directory(dir: impl AsRef<Path>, empty_behavior: EmptyBehavior) -> Self {
+    /// `empty_behavior` instructs this config on what to do when there are no configuration files
+    /// found. When `allow_disable_filtering` is false (e.g. on `user` builds), both
+    /// `DISABLE_FILTERING.txt` and `EmptyBehavior::DoNotFilter` are ignored so filtering stays
+    /// enabled (fail-closed).
+    pub fn from_directory(
+        dir: impl AsRef<Path>,
+        empty_behavior: EmptyBehavior,
+        allow_disable_filtering: bool,
+    ) -> Self {
         let suffix = std::ffi::OsStr::new("cfg");
         let disable_filter_file_name = std::ffi::OsStr::new(DISABLE_FILTER_FILE_NAME);
         let mut inspect_configs = BTreeMap::new();
@@ -83,13 +89,22 @@ impl PipelineConfig {
                             }
                         }
                     } else if path.file_name() == Some(disable_filter_file_name) {
-                        disable_filtering = true;
+                        if allow_disable_filtering {
+                            disable_filtering = true;
+                        } else {
+                            errors.push(format!(
+                                "Ignoring {DISABLE_FILTER_FILE_NAME} because unfiltered pipelines are disallowed"
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        if inspect_configs.is_empty() && empty_behavior == EmptyBehavior::DoNotFilter {
+        if inspect_configs.is_empty()
+            && empty_behavior == EmptyBehavior::DoNotFilter
+            && allow_disable_filtering
+        {
             inspect_selectors = None;
             disable_filtering = true;
         }
@@ -153,7 +168,7 @@ mod tests {
         let config_path = dir.path().join("config");
         fs::create_dir(config_path).unwrap();
 
-        let config = PipelineConfig::from_directory("config/missing", EmptyBehavior::Disable);
+        let config = PipelineConfig::from_directory("config/missing", EmptyBehavior::Disable, true);
 
         let inspector = inspect::Inspector::default();
         config.record_to_inspect(inspector.root());
@@ -179,7 +194,7 @@ mod tests {
         fs::write(config_path.join("ignored.txt"), "This file is ignored").unwrap();
         fs::write(config_path.join("bad.cfg"), "This file fails to parse").unwrap();
 
-        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable);
+        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable, true);
 
         let inspector = inspect::Inspector::default();
         config.record_to_inspect(inspector.root());
@@ -212,7 +227,7 @@ mod tests {
         fs::write(config_path.join("also_ok.cfg"), "my_component:root:a\nmy_component:root/b:c\n")
             .unwrap();
 
-        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable);
+        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable, true);
 
         let inspector = inspect::Inspector::default();
         config.record_to_inspect(inspector.root());
@@ -240,7 +255,8 @@ mod tests {
         let config_path = dir.path().join("config");
         fs::create_dir(&config_path).unwrap();
 
-        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::DoNotFilter);
+        let mut config =
+            PipelineConfig::from_directory(&config_path, EmptyBehavior::DoNotFilter, true);
 
         let inspector = inspect::Inspector::default();
         config.record_to_inspect(inspector.root());
@@ -267,7 +283,7 @@ mod tests {
         fs::write(config_path.join("also_ok.cfg"), "my_component:root:a\nmy_component:root/b:c\n")
             .unwrap();
 
-        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable);
+        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable, true);
 
         let inspector = inspect::Inspector::default();
         config.record_to_inspect(inspector.root());
@@ -296,7 +312,7 @@ mod tests {
         fs::write(config_path.join("glob.cfg"), "core/a/**:root:status").unwrap();
         fs::write(config_path.join("ok.cfg"), "core/b:root:status").unwrap();
 
-        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable);
+        let mut config = PipelineConfig::from_directory(&config_path, EmptyBehavior::Disable, true);
 
         let inspector = inspect::Inspector::default();
         config.record_to_inspect(inspector.root());
@@ -319,6 +335,88 @@ mod tests {
         });
 
         assert!(!config.disable_filtering);
+        assert_eq!(1, config.take_inspect_selectors().unwrap_or_default().len());
+    }
+
+    #[fuchsia::test]
+    async fn parse_disallow_empty_do_not_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        fs::create_dir(&config_path).unwrap();
+
+        let mut config =
+            PipelineConfig::from_directory(&config_path, EmptyBehavior::DoNotFilter, false);
+
+        let inspector = inspect::Inspector::default();
+        config.record_to_inspect(inspector.root());
+        assert_data_tree!(inspector, root: {
+            filtering_enabled: true,
+            selector_count: 0u64,
+            config_files: {}
+        });
+
+        assert!(!config.disable_filtering);
+        assert_eq!(Some(vec![]), config.take_inspect_selectors());
+    }
+
+    #[fuchsia::test]
+    async fn parse_disallow_disable_filtering_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        fs::create_dir(&config_path).unwrap();
+        fs::write(config_path.join("DISABLE_FILTERING.txt"), "This file disables filtering.")
+            .unwrap();
+        fs::write(config_path.join("ok.cfg"), "my_component:root:status").unwrap();
+
+        let mut config =
+            PipelineConfig::from_directory(&config_path, EmptyBehavior::DoNotFilter, false);
+
+        let inspector = inspect::Inspector::default();
+        config.record_to_inspect(inspector.root());
+        assert_data_tree!(inspector, root: {
+            filtering_enabled: true,
+            selector_count: 1u64,
+            errors: {
+                "0": {
+                    message: "Ignoring DISABLE_FILTERING.txt because unfiltered pipelines are disallowed"
+                }
+            },
+            config_files: {
+                ok: {
+                    selector_count: 1u64,
+                },
+            }
+        });
+
+        assert!(!config.disable_filtering);
+        assert_eq!(1, config.take_inspect_selectors().unwrap_or_default().len());
+    }
+
+    #[fuchsia::test]
+    async fn parse_allow_disable_filtering_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        fs::create_dir(&config_path).unwrap();
+        fs::write(config_path.join("DISABLE_FILTERING.txt"), "This file disables filtering.")
+            .unwrap();
+        fs::write(config_path.join("ok.cfg"), "my_component:root:status").unwrap();
+
+        let mut config =
+            PipelineConfig::from_directory(&config_path, EmptyBehavior::DoNotFilter, true);
+
+        let inspector = inspect::Inspector::default();
+        config.record_to_inspect(inspector.root());
+        assert_data_tree!(inspector, root: {
+            filtering_enabled: false,
+            selector_count: 1u64,
+            config_files: {
+                ok: {
+                    selector_count: 1u64,
+                },
+            }
+        });
+
+        assert!(config.disable_filtering);
         assert_eq!(1, config.take_inspect_selectors().unwrap_or_default().len());
     }
 }

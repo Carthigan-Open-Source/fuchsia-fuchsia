@@ -464,7 +464,8 @@ fn decode_handle(
     nullable: bool,
     rights: Option<Rights>,
 ) -> impl Fn(&[u8]) -> DResult<'_, Defer<'static>> {
-    decode_handle_with(handle_type, nullable, &Value::Handle, None, rights)
+    let constrain_type = (handle_type != ObjectType::None).then_some(handle_type);
+    decode_handle_with(handle_type, nullable, &Value::Handle, constrain_type, rights)
 }
 
 fn decode_handle_with<T: Clone + 'static>(
@@ -900,5 +901,87 @@ pub fn decode<'a>(
         Err(Error::DecodeError(format!("{} handles left over.", handles.len())))
     } else {
         Ok(value)
+    }
+}
+
+#[cfg(all(test, feature = "pure"))]
+mod tests {
+    use super::*;
+    use fidl_data_zx::RIGHTS_BASIC;
+
+    fn run_decode_handle(
+        expected_type: ObjectType,
+        expected_rights: Option<Rights>,
+        actual_type: ObjectType,
+        actual_rights: Rights,
+    ) -> Result<Value> {
+        let bytes = ALLOC_PRESENT_U32.to_le_bytes();
+        let (rest, defer) = decode_handle(expected_type, false, expected_rights).parse(&bytes)?;
+        let mut handles =
+            vec![HandleInfo::new(NullableHandle::from_raw(1), actual_type, actual_rights)];
+        let (rest, value) = defer.complete(rest, &mut handles, RecursionCounter::new())?;
+        assert!(rest.is_empty());
+        assert!(handles.is_empty());
+        Ok(value)
+    }
+
+    #[test]
+    fn decode_handle_validates_subtype() {
+        assert_eq!(
+            run_decode_handle(
+                ObjectType::Event,
+                Some(RIGHTS_BASIC),
+                ObjectType::Event,
+                Rights::SAME_RIGHTS,
+            )
+            .unwrap(),
+            Value::Handle(
+                NullableHandle::from_raw(1),
+                ObjectType::Event,
+                Some(Rights::SAME_RIGHTS)
+            ),
+        );
+
+        for (actual_type, actual_rights) in [
+            (ObjectType::Channel, Rights::SAME_RIGHTS),
+            (ObjectType::Channel, Rights::TRANSFER),
+            (ObjectType::None, Rights::SAME_RIGHTS),
+        ] {
+            let err = run_decode_handle(
+                ObjectType::Event,
+                Some(RIGHTS_BASIC),
+                actual_type,
+                actual_rights,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::DecodeError(ref msg) if msg == "Wrong handle type"),
+                "expected Wrong handle type for ({actual_type:?}, {actual_rights:?}), got {err:?}",
+            );
+        }
+
+        let err = run_decode_handle(
+            ObjectType::Event,
+            Some(RIGHTS_BASIC),
+            ObjectType::Event,
+            Rights::TRANSFER,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::DecodeError(ref msg) if msg.starts_with("Insufficient handle rights")),
+            "expected Insufficient handle rights, got {err:?}",
+        );
+
+        for actual_type in [ObjectType::Channel, ObjectType::Event, ObjectType::None] {
+            assert_eq!(
+                run_decode_handle(ObjectType::None, None, actual_type, Rights::SAME_RIGHTS)
+                    .unwrap(),
+                Value::Handle(
+                    NullableHandle::from_raw(1),
+                    ObjectType::None,
+                    Some(Rights::SAME_RIGHTS),
+                ),
+            );
+        }
     }
 }

@@ -48,6 +48,8 @@ const MAX_REASSOCIATIONS_WITHOUT_LINK_UP: u32 = 5;
 /// IEEE 802.11-2020 12.5.2.4: two Michael MIC failures within 60 seconds trigger TKIP
 /// countermeasures.
 const MIC_FAILURE_WINDOW: zx::BootDuration = zx::BootDuration::from_seconds(60);
+/// IEEE 802.11-2020 12.5.2.4.1: block TKIP networks for 60 seconds after countermeasures trigger.
+const TKIP_COUNTERMEASURES_DURATION: zx::BootDuration = zx::BootDuration::from_seconds(60);
 
 const IDLE_STATE: &str = "IdleState";
 const DISCONNECTING_STATE: &str = "DisconnectingState";
@@ -1279,6 +1281,7 @@ impl Associated {
                 ind.key_type, bssid
             );
             context.last_mic_failure_time = None;
+            context.tkip_countermeasures_until = Some(now + TKIP_COUNTERMEASURES_DURATION);
             Err(Box::new(associated.start_tkip_countermeasures(state_change_ctx, context)))
         } else {
             warn!(
@@ -7807,6 +7810,10 @@ mod tests {
         );
         assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
         assert_eq!(h.context.last_mic_failure_time, None);
+        assert_eq!(
+            h.context.tkip_countermeasures_until,
+            Some(zx::BootInstant::from_nanos(0) + zx::BootDuration::from_seconds(181)),
+        );
     }
 
     #[test_case(
@@ -7963,6 +7970,7 @@ mod tests {
                 security_support: fake_security_support(),
                 power_manager: fake_power_manager.clone(),
                 last_mic_failure_time: None,
+                tkip_countermeasures_until: None,
             };
             TestHelper {
                 mlme_stream,

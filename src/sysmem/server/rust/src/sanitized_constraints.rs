@@ -280,7 +280,8 @@ pub fn has_alpha_or_x(pixel_format: fimages2::PixelFormat) -> bool {
         | fimages2::PixelFormat::R8
         | fimages2::PixelFormat::R8G8
         | fimages2::PixelFormat::P010
-        | fimages2::PixelFormat::R8G8B8 => false,
+        | fimages2::PixelFormat::R8G8B8
+        | fimages2::PixelFormat::R16 => false,
         other => {
             log::error!("has_alpha_or_x missing case for value: {}", other.into_primitive());
             false

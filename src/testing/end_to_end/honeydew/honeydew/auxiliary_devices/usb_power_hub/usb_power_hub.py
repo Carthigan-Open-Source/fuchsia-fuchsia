@@ -4,9 +4,12 @@
 """Abstract base class for controlling usb power hub hardware."""
 
 import abc
+import contextlib
 import enum
 import logging
-from collections.abc import Mapping
+import math
+import time
+from collections.abc import Iterator, Mapping
 
 from honeydew import errors
 from honeydew.auxiliary_devices import config as aux_config
@@ -109,4 +112,55 @@ class UsbPowerHub(abc.ABC):
         raise errors.NotSupportedError(
             f"{type(self).__name__} does not support setting USB role "
             f"(requested: {role})"
+        )
+
+    def power_off_for(self, duration: float) -> None:
+        """Turns off USB power for `duration` seconds and then turns it on.
+
+        Args:
+            duration: Positive duration in seconds to keep USB power off.
+
+        Raises:
+            UsbPowerHubError: If `duration` is invalid, or if powering off/on
+                fails.
+        """
+        validate_power_off_duration(duration)
+        with self.power_off_on():
+            time.sleep(duration)
+
+    @contextlib.contextmanager
+    def power_off_on(self) -> Iterator[None]:
+        """Context manager that turns off USB power on entry and back on at exit.
+
+        Calls `power_off()` on entry and guarantees `power_on()` is called on
+        exit in a `finally` block.
+
+        Raises:
+            UsbPowerHubError: If powering off or powering on fails.
+        """
+        try:
+            self.power_off()
+            yield
+        finally:
+            self.power_on()
+
+
+def validate_power_off_duration(duration: float) -> None:
+    """Validates a `power_off_for()` duration in seconds.
+
+    Args:
+        duration: Duration in seconds. Must be a positive finite number.
+
+    Raises:
+        UsbPowerHubError: If `duration` is invalid.
+    """
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or not math.isfinite(duration)
+        or duration <= 0
+    ):
+        raise UsbPowerHubError(
+            f"Invalid power-off duration '{duration}': expected a positive "
+            "finite number of seconds."
         )

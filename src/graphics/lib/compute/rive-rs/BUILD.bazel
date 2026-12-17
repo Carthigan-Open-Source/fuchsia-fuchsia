@@ -129,7 +129,6 @@ rustc_library(
         "//src/graphics/lib/compute:__pkg__",
         "//src/lib/ui/carnelian:__pkg__",
         "//src/recovery/lib/recovery-ui:__pkg__",
-        "//src/recovery/progress-ui:__pkg__",
         "//src/recovery/system:__subpackages__",
     ],
     deps = [

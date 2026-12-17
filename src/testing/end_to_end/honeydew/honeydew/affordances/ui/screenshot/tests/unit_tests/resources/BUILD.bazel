@@ -10,14 +10,11 @@ package(default_applicable_licenses = ["//:license"])
 py_library(
     name = "resources",
     testonly = True,
-    # rules_python py_library only accepts .py files in srcs and takes non-Python
-    # package resource files in data, whereas GN python_library bundles them via sources.
-    srcs = ["__init__.py"],  # @bazel2gn:raw_overwrite:[ "__init__.py", "one_by_one_green.bgra", "one_by_one_green.png" ]
-    # Non-Python resource files are listed in sources in GN via the raw_overwrite above.
+    srcs = ["__init__.py"],
     data = [
         "one_by_one_green.bgra",
         "one_by_one_green.png",
-    ],  # @bazel2gn:skip
+    ],
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests:__pkg__"],

@@ -20,6 +20,7 @@
     offer: [
         {
             config: [
+                "fuchsia.display.EnableCapture",
                 "fuchsia.display.FallbackHorizontalSizeMm",
                 "fuchsia.display.FallbackVerticalSizeMm",
                 "fuchsia.power.RuntimeProcessorPowerManagementEnabled",

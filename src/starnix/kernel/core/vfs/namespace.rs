@@ -1284,7 +1284,7 @@ impl Mount {
     }
 
     /// Whether this [`Mount`] has been unmounted from the mount table.
-    pub(super) fn is_detached(&self, _mounts_guard: &MountsWriteToken) -> bool {
+    pub fn is_detached(&self, _mounts_guard: &MountsWriteToken) -> bool {
         // Distinguishes an unmounted submount (`MountpointState::Detached`) from a `Namespace`'s
         // `root_mount` (`MountpointState::Root`). Because
         // `MountRelations::detach_submounts_recursive` transitions all submounts beneath a lazily
@@ -1601,6 +1601,42 @@ fn snapshot_root_and_namespace(
     Ok(task_fs.root_and_namespace())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcMountFieldKind {
+    PathOrOptions,
+    SourceOrType,
+}
+
+/// Writes `input` to `sink`, octal-escaping bytes that break `/proc/<pid>/mounts` and
+/// `/proc/<pid>/mountinfo` parsing (`' '`, `'\t'`, `'\n'`, `'\\'`, and `'#'` for
+/// [`ProcMountFieldKind::SourceOrType`]) without allocating or replacing non-UTF-8 bytes.
+fn write_escaped_proc_mount_field(
+    sink: &mut DynamicFileBuf,
+    input: &[u8],
+    kind: ProcMountFieldKind,
+) {
+    let escape_hash = kind == ProcMountFieldKind::SourceOrType;
+    let needs_escape =
+        |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\\') || (escape_hash && *b == b'#');
+    if !input.iter().any(needs_escape) {
+        sink.write(input);
+        return;
+    }
+    sink.write_iter(
+        input
+            .iter()
+            .flat_map(|b| match *b {
+                b' ' => &b"\\040"[..],
+                b'\t' => &b"\\011"[..],
+                b'\n' => &b"\\012"[..],
+                b'\\' => &b"\\134"[..],
+                b'#' if escape_hash => &b"\\043"[..],
+                _ => std::slice::from_ref(b),
+            })
+            .copied(),
+    );
+}
+
 struct ProcMountsFileSource {
     root: NamespaceNode,
     namespace: Arc<Namespace>,
@@ -1613,17 +1649,21 @@ impl DynamicFileSource for ProcMountsFileSource {
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
         for_each_visible_mount(&self.root, &self.namespace, &mut |mount, _parent, path| {
-            write!(
+            let source = mount.fs.options.source_for_display();
+            let options = mount.fs.format_options(current_task.kernel())?;
+            write_escaped_proc_mount_field(sink, source.as_ref(), ProcMountFieldKind::SourceOrType);
+            sink.write(b" ");
+            write_escaped_proc_mount_field(sink, path.as_ref(), ProcMountFieldKind::PathOrOptions);
+            sink.write(b" ");
+            write_escaped_proc_mount_field(sink, mount.fs.name(), ProcMountFieldKind::SourceOrType);
+            // Report the union of the FileSystem and Mount flags, as well as any FileSystem-
+            // or LSM-specific options.
+            write!(sink, " {}", mount.flags())?;
+            write_escaped_proc_mount_field(
                 sink,
-                "{} {} {} {}{}",
-                mount.fs.options.source_for_display(),
-                path,
-                mount.fs.name(),
-                // Report the union of the FileSystem and Mount flags, as well as any FileSystem-
-                // or LSM-specific options.
-                mount.flags(),
-                mount.fs.format_options(current_task.kernel())?,
-            )?;
+                options.as_ref(),
+                ProcMountFieldKind::PathOrOptions,
+            );
             writeln!(sink, " 0 0")?;
             Ok(())
         })
@@ -1703,32 +1743,37 @@ impl DynamicFileSource for ProcMountinfoFile {
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
         for_each_visible_mount(&self.root, &self.namespace, &mut |mount, parent, path| {
-            write!(
+            let fs_root = path_from_fs_root(&mount.root);
+            let source = mount.fs.options.source_for_display();
+            let options = mount.fs.format_options(current_task.kernel())?;
+            write!(sink, "{} {} {} ", mount.id, parent.id, mount.root.node.fs().dev_id)?;
+            write_escaped_proc_mount_field(
                 sink,
-                "{} {} {} {} {} {}",
-                mount.id,
-                parent.id,
-                mount.root.node.fs().dev_id,
-                path_from_fs_root(&mount.root),
-                path,
-                mount.mount_flags(),
-            )?;
+                fs_root.as_ref(),
+                ProcMountFieldKind::PathOrOptions,
+            );
+            sink.write(b" ");
+            write_escaped_proc_mount_field(sink, path.as_ref(), ProcMountFieldKind::PathOrOptions);
+            write!(sink, " {}", mount.mount_flags())?;
             if let Some(peer_group) = mount.peer_group() {
                 write!(sink, " shared:{}", peer_group.id)?;
             }
             if let Some(upstream) = mount.upstream() {
                 write!(sink, " master:{}", upstream.id)?;
             }
-            writeln!(
+            sink.write(b" - ");
+            write_escaped_proc_mount_field(sink, mount.fs.name(), ProcMountFieldKind::SourceOrType);
+            sink.write(b" ");
+            write_escaped_proc_mount_field(sink, source.as_ref(), ProcMountFieldKind::SourceOrType);
+            // Options (including LSM options) are associated with the FileSystem rather than
+            // the Mount.
+            write!(sink, " {}", mount.fs_flags())?;
+            write_escaped_proc_mount_field(
                 sink,
-                " - {} {} {}{}",
-                mount.fs.name(),
-                mount.fs.options.source_for_display(),
-                mount.fs_flags(),
-                // Options (including LSM options) are associated with the FileSystem rather than
-                // the Mount.
-                mount.fs.format_options(current_task.kernel())?,
-            )?;
+                options.as_ref(),
+                ProcMountFieldKind::PathOrOptions,
+            );
+            sink.write(b"\n");
             Ok(())
         })
     }
@@ -5165,5 +5210,28 @@ mod test {
             assert_eq!(passive_a.mount.active_clients(), 0);
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_write_escaped_proc_mount_field() {
+        let escape = |input: &[u8], kind: super::ProcMountFieldKind| -> Vec<u8> {
+            let mut buf = super::DynamicFileBuf::default();
+            super::write_escaped_proc_mount_field(&mut buf, input, kind);
+            Vec::from(buf)
+        };
+
+        let plain = b"/plain/mount-path";
+        assert_eq!(escape(plain, super::ProcMountFieldKind::PathOrOptions), plain);
+        assert_eq!(escape(plain, super::ProcMountFieldKind::SourceOrType), plain);
+
+        let special = b"/a b\tc\nd\\e#f\xff (deleted)";
+        assert_eq!(
+            escape(special, super::ProcMountFieldKind::PathOrOptions),
+            b"/a\\040b\\011c\\012d\\134e#f\xff\\040(deleted)"
+        );
+        assert_eq!(
+            escape(special, super::ProcMountFieldKind::SourceOrType),
+            b"/a\\040b\\011c\\012d\\134e\\043f\xff\\040(deleted)"
+        );
     }
 }

@@ -202,6 +202,12 @@ class Bindgen:
                 .strip()
             )
             args += ["-resource-dir", clang_resource_dir]
+            # Set InstalledDir explicitly so libclang does not default it to ""
+            # and probe host /../lib/gcc directories.
+            args += [
+                "-ccc-install-dir",
+                os.path.dirname(os.path.abspath(CLANG_PATH)),
+            ]
 
             if not self.enable_stdlib_include_dirs:
                 args += ["-nostdlibinc"]

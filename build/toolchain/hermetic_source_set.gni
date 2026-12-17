@@ -108,9 +108,12 @@ template("hermetic_source_set") {
   if (defined(invoker.undefined_symbols)) {
     undefined_symbols = invoker.undefined_symbols
   }
-  if (undefined_symbols != true && undefined_symbols != false) {
+  if (type(undefined_symbols) == "list") {
     # Some special symbols are always allowed to be undefined.
     undefined_symbols += builtins_linkage_symbols
+  } else {
+    assert(type(undefined_symbols) == "boolean",
+           "hermetic_source_set() `undefined_symbols` must be a list or bool")
   }
 
   if (defined(invoker.allow_init)) {
@@ -233,7 +236,8 @@ template("hermetic_source_set") {
     # check is added below.
     if (undefined_symbols == true) {
       configs -= [ "//build/config:symbol_no_undefined" ]
-    } else if (linker == "" && undefined_symbols != false) {  # Presumed BFD.
+    } else if (linker == "" &&
+               type(undefined_symbols) == "list") {  # Presumed BFD.
       # TODO(https://fxbug.dev/343794592): LLD doesn't have this switch yet.
       # Nor does Gold, only BFD.  When LLD gets the switch (if Gold still
       # lacks it), change the check to `linker != "gold"`.
@@ -306,7 +310,7 @@ template("hermetic_source_set") {
       }
       if (undefined_symbols == true) {
         args += [ "--ignore-all-unresolved-symbols" ]
-      } else if (undefined_symbols != true) {
+      } else if (type(undefined_symbols) == "list") {
         foreach(symbol, undefined_symbols) {
           args += [ "--ignore-unresolved-symbol=$symbol" ]
         }

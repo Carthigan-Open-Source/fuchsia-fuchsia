@@ -21,6 +21,7 @@ cml_shard(
         "//src/graphics/tests/vkconnect:__pkg__",
         "//src/graphics/tests/vkpriority:__pkg__",
         "//src/lib/ui/fuchsia-vulkan:__pkg__",
+        "//src/lib/vulkan/swapchain:__pkg__",
         "//src/sys/runners/dso:__pkg__",
         "//src/ui/bin/system_monitor:__pkg__",
         "//src/ui/examples/flatland-rainbow:__pkg__",

@@ -66,14 +66,12 @@ impl From<PowerElement> for fidl_power::PowerElement {
 #[derive(Deserialize, Debug)]
 enum SagElement {
     ExecutionState,
-    ApplicationActivity,
 }
 
 impl From<SagElement> for fidl_power::SagElement {
     fn from(value: SagElement) -> Self {
         match value {
             SagElement::ExecutionState => fidl_power::SagElement::ExecutionState,
-            SagElement::ApplicationActivity => fidl_power::SagElement::ApplicationActivity,
         }
     }
 }

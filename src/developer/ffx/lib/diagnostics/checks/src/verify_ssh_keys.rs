@@ -45,14 +45,17 @@ impl SshKeyVerifier for DefaultKeyVerifier {
             .await?;
         let MatchingKeysInfo { keys, dirs_searched, io_errors } =
             ffx_ssh::keys::find_matching_ssh_keys(context, addr).await?;
-        notifier.info(format!(
-            "Searched for ssh keys in ssh-agent and in [{}]",
-            dirs_searched
-                .into_iter()
-                .map(|d| format!("{}", d.display()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))?;
+        let searched_locs = dirs_searched
+            .into_iter()
+            .map(|d| format!("{}", d.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if context.is_strict() {
+            notifier.info(format!("Searched for ssh keys in [{searched_locs}]"))?;
+        } else {
+            notifier
+                .info(format!("Searched for ssh keys in ssh-agent and in [{searched_locs}]"))?;
+        }
         if !io_errors.is_empty() {
             notifier.info(format!(
                 "Unable to read the following files/dirs: [{}]",

@@ -39,6 +39,14 @@
             service: "fuchsia.hardware.gpio.Service",
         },
         {
+            config: "fuchsia.display.EnableCapture",
+            from: "parent",
+            key: "enable_capture",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
             config: "fuchsia.display.VisualDebuggingLevel",
             from: "parent",
             key: "visual_debugging_level",

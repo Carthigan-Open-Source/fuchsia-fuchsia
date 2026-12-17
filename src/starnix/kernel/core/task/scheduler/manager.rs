@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::task::{Kernel, Task};
+use crate::task::Task;
+use crate::task::pid_table::Pid;
 use fidl_fuchsia_scheduler::{
     RoleManagerGetProfileForRoleRequest, RoleManagerMarker, RoleManagerSetRoleRequest,
     RoleManagerSynchronousProxy, RoleName, RoleTarget, RoleType,
@@ -12,13 +13,16 @@ use fuchsia_rcu::{RcuBox, RcuReadScope};
 use role_overrides::RoleOverrides;
 use starnix_logging::{impossible_error, log_debug, log_error, log_warn, track_stub};
 use starnix_rcu::RcuHashMap;
-use starnix_sync::{LockDepMutex, ProfileHandleCacheLock, SystemModeLock};
+use starnix_sync::{
+    LockDepMutex, ProfileHandleCacheLock, SystemModeDependentTasksLock, SystemModeLock,
+};
 use starnix_task_command::TaskCommand;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{
     SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RESET_ON_FORK,
     SCHED_RR, errno, error, sched_param,
 };
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 /// Maximum Linux utilization clamp value (`SCHED_CAPACITY_SCALE`, 1024 = 100% capacity).
@@ -36,12 +40,74 @@ const ROLE_MANAGER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_
 /// only ever added: a role's profile does not change once `RoleManager` has returned it.
 type ProfileHandleCache = RcuHashMap<String, Arc<zx::Profile>, ProfileHandleCacheLock>;
 
+/// Minimum tracked-set size before registration triggers a lazy sweep of exited tasks.
+const MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD: usize = 64;
+
+/// Tracks tasks whose resolved role override depends on `system_mode`, lazily pruning exited
+/// entries on mode transitions and when registrations cross a growth watermark.
+struct SystemModeDependentTasks {
+    tasks: HashSet<Pid>,
+    gc_threshold: usize,
+}
+
+impl Default for SystemModeDependentTasks {
+    fn default() -> Self {
+        Self { tasks: HashSet::new(), gc_threshold: MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD }
+    }
+}
+
+impl SystemModeDependentTasks {
+    fn update_gc_threshold(&mut self) {
+        self.gc_threshold =
+            self.tasks.len().saturating_mul(2).max(MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD);
+    }
+
+    fn insert(&mut self, task: &Task) {
+        let swept = if self.tasks.len() >= self.gc_threshold {
+            let scope = RcuReadScope::new();
+            // Check liveness via `has_task` instead of `get_task` so we never upgrade and drop
+            // a final `Arc<Task>` while holding `Terminal(SystemModeDependentTasksLock)`.
+            self.tasks.retain(|pid| pid.has_task(&scope));
+            true
+        } else {
+            false
+        };
+        self.tasks.insert(task.tid.clone());
+        if swept {
+            self.update_gc_threshold();
+        }
+    }
+
+    fn remove(&mut self, task: &Task) {
+        self.tasks.remove(&task.tid);
+    }
+
+    fn collect_live(&mut self) -> Vec<Arc<Task>> {
+        let _scope = RcuReadScope::new();
+        let mut tasks = Vec::new();
+        self.tasks.retain(|pid| {
+            if let Ok(task) = pid.get_task() {
+                tasks.push(task);
+                true
+            } else {
+                false
+            }
+        });
+        self.update_gc_threshold();
+        tasks
+    }
+}
+
 pub struct SchedulerManager {
     role_manager: Option<RoleManagerSynchronousProxy>,
     role_overrides: RoleOverrides,
     profile_handle_cache: ProfileHandleCache,
     system_mode: RcuBox<String>,
     system_mode_update_lock: LockDepMutex<(), SystemModeLock>,
+    /// Tracks only tasks whose resolved role override depends on `system_mode`.
+    /// Avoids scanning every running task in `kernel.pids` on each `set_system_mode` transition.
+    system_mode_dependent_tasks:
+        LockDepMutex<SystemModeDependentTasks, SystemModeDependentTasksLock>,
 }
 
 impl Default for SchedulerManager {
@@ -52,6 +118,7 @@ impl Default for SchedulerManager {
             profile_handle_cache: ProfileHandleCache::new(),
             system_mode: RcuBox::new(DEFAULT_SYSTEM_MODE.to_string()),
             system_mode_update_lock: Default::default(),
+            system_mode_dependent_tasks: Default::default(),
         }
     }
 }
@@ -112,7 +179,7 @@ impl SchedulerManager {
     // TODO(https://fxbug.dev/576068113): Delegate system_mode transitions to
     // fuchsia.scheduler.RoleManager once the 2D profile matrix mode API
     // (https://fxbug.dev/323263024) lands.
-    pub fn set_system_mode(&self, kernel: &Kernel, mode: impl Into<String>) -> Result<(), Errno> {
+    pub fn set_system_mode(&self, mode: impl Into<String>) -> Result<(), Errno> {
         let new_mode = mode.into();
         let _update_guard = self.system_mode_update_lock.lock();
         let previous_mode = self.system_mode.cloned();
@@ -133,15 +200,9 @@ impl SchedulerManager {
         }
 
         self.system_mode.update(new_mode);
-        let tasks: Vec<_> = {
-            let scope = RcuReadScope::new();
-            kernel.pids.running_task_ids(&scope).filter_map(|pid| pid.get_task().ok()).collect()
-        };
+        let tasks = self.collect_system_mode_dependent_tasks();
         for task in &tasks {
-            if !task.scheduler_state.lock().is_system_mode_dependent {
-                continue;
-            }
-            if let Err(err) = task.sync_scheduler_state_to_role() {
+            if let Err(err) = self.sync_system_mode_dependent_task(task) {
                 log_warn!(
                     tid:% = task.tid,
                     err:?,
@@ -149,19 +210,9 @@ impl SchedulerManager {
                     "Failed to update thread role on system mode change, rolling back"
                 );
                 self.system_mode.update(previous_mode);
-                let rollback_tasks: Vec<_> = {
-                    let scope = RcuReadScope::new();
-                    kernel
-                        .pids
-                        .running_task_ids(&scope)
-                        .filter_map(|pid| pid.get_task().ok())
-                        .collect()
-                };
+                let rollback_tasks = self.collect_system_mode_dependent_tasks();
                 for updated_task in &rollback_tasks {
-                    if !updated_task.scheduler_state.lock().is_system_mode_dependent {
-                        continue;
-                    }
-                    if let Err(rollback_err) = updated_task.sync_scheduler_state_to_role() {
+                    if let Err(rollback_err) = self.sync_system_mode_dependent_task(updated_task) {
                         log_error!(
                             tid:% = updated_task.tid,
                             rollback_err:?;
@@ -173,6 +224,35 @@ impl SchedulerManager {
             }
         }
         Ok(())
+    }
+
+    fn sync_system_mode_dependent_task(&self, task: &Task) -> Result<(), Errno> {
+        let mut scheduler_state = task.scheduler_state.lock();
+        // Re-check under the task lock in case the task switched to a mode-independent role or
+        // exited since `collect_system_mode_dependent_tasks` snapshotted it.
+        if !scheduler_state.is_system_mode_dependent {
+            return Ok(());
+        }
+        self.commit_thread_role(task, &mut scheduler_state)
+    }
+
+    /// Collects live tasks currently tracked as system-mode-dependent and prunes exited entries.
+    fn collect_system_mode_dependent_tasks(&self) -> Vec<Arc<Task>> {
+        self.system_mode_dependent_tasks.lock().collect_live()
+    }
+
+    fn mark_system_mode_dependent(&self, task: &Task, scheduler_state: &mut SchedulerState) {
+        if !scheduler_state.is_system_mode_dependent {
+            self.system_mode_dependent_tasks.lock().insert(task);
+            scheduler_state.is_system_mode_dependent = true;
+        }
+    }
+
+    fn clear_system_mode_dependent(&self, task: &Task, scheduler_state: &mut SchedulerState) {
+        if scheduler_state.is_system_mode_dependent {
+            self.system_mode_dependent_tasks.lock().remove(task);
+            scheduler_state.is_system_mode_dependent = false;
+        }
     }
 
     /// Return the currently active role name for this task. Requires read access to `task`'s state,
@@ -284,44 +364,58 @@ impl SchedulerManager {
         task: &Task,
         scheduler_state: &mut SchedulerState,
     ) -> Result<(), Errno> {
+        self.commit_thread_role_with_before_register_hook(task, scheduler_state, || {})
+    }
+
+    fn commit_thread_role_with_before_register_hook(
+        &self,
+        task: &Task,
+        scheduler_state: &mut SchedulerState,
+        before_register: impl FnOnce(),
+    ) -> Result<(), Errno> {
         let Some(role_manager) = self.role_manager.as_ref() else {
             log_debug!("no role manager for setting role");
             return Ok(());
         };
 
-        let (role_name, is_system_mode_dependent) = self.resolve_task_role(task, scheduler_state);
-        if scheduler_state.committed_role_name.as_deref() == Some(role_name) {
-            scheduler_state.is_system_mode_dependent = is_system_mode_dependent;
+        let Some(zircon_thread) =
+            task.running_state().ok().and_then(|running_state| running_state.thread.get().cloned())
+        else {
+            self.clear_system_mode_dependent(task, scheduler_state);
+            log_debug!("thread role update requested for task without live thread, skipping");
             return Ok(());
-        }
-
-        let zircon_thread = {
-            let running_state = match task.running_state() {
-                Ok(live) => live,
-                Err(_) => {
-                    scheduler_state.is_system_mode_dependent = is_system_mode_dependent;
-                    log_debug!(
-                        "thread role update requested for task without live state, skipping"
-                    );
-                    return Ok(());
-                }
-            };
-            let Some(zircon_thread) = running_state.thread.get() else {
-                scheduler_state.is_system_mode_dependent = is_system_mode_dependent;
-                log_debug!("thread role update requested for task without thread, skipping");
-                return Ok(());
-            };
-            zircon_thread.clone()
         };
 
-        Self::set_zx_thread_role(
-            role_manager,
-            &zircon_thread.thread,
-            role_name,
-            &self.profile_handle_cache,
-        )?;
-        scheduler_state.committed_role_name = Some(role_name.to_string());
-        scheduler_state.is_system_mode_dependent = is_system_mode_dependent;
+        let (mut role_name, mut is_system_mode_dependent) =
+            self.resolve_task_role(task, scheduler_state);
+        let newly_registered =
+            is_system_mode_dependent && !scheduler_state.is_system_mode_dependent;
+        if newly_registered {
+            before_register();
+            self.mark_system_mode_dependent(task, scheduler_state);
+            // Re-resolve after insertion: a `set_system_mode` that collected before the insert
+            // has already published its new mode, and any later one will observe this task.
+            (role_name, is_system_mode_dependent) = self.resolve_task_role(task, scheduler_state);
+        }
+
+        if scheduler_state.committed_role_name.as_deref() != Some(role_name) {
+            Self::set_zx_thread_role(
+                role_manager,
+                &zircon_thread.thread,
+                role_name,
+                &self.profile_handle_cache,
+            )
+            .inspect_err(|_| {
+                if newly_registered {
+                    self.clear_system_mode_dependent(task, scheduler_state);
+                }
+            })?;
+            scheduler_state.committed_role_name = Some(role_name.to_string());
+        }
+
+        if !is_system_mode_dependent {
+            self.clear_system_mode_dependent(task, scheduler_state);
+        }
 
         Ok(())
     }
@@ -987,7 +1081,7 @@ mod tests {
     use starnix_sync::Mutex;
     use starnix_uapi::signals::{SIGCHLD, Signal};
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
 
     #[fuchsia::test]
@@ -1206,33 +1300,17 @@ mod tests {
         .await;
     }
 
+    #[track_caller]
+    fn assert_tracked_system_mode_tasks(scheduler: &SchedulerManager, expected: &[&Task]) {
+        let tracked = scheduler.system_mode_dependent_tasks.lock();
+        assert_eq!(tracked.tasks.len(), expected.len());
+        for task in expected {
+            assert!(tracked.tasks.contains(&task.tid), "tid {} not tracked", task.tid);
+        }
+    }
+
     #[fuchsia::test]
     async fn set_system_mode_updates_matching_task_roles() {
-        let committed_roles = Arc::new(Mutex::new(Vec::<String>::new()));
-        let committed_roles_server = committed_roles.clone();
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
-        let server_thread = thread::spawn(move || {
-            let mut executor = LocalExecutor::default();
-            executor.run_singlethreaded(async move {
-                let mut stream = server_end.into_stream().take_until(stop_rx);
-                while let Some(Ok(request)) = stream.next().await {
-                    match request {
-                        RoleManagerRequest::GetProfileForRole { responder, .. } => {
-                            let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
-                        }
-                        RoleManagerRequest::SetRole { payload, responder } => {
-                            if let Some(role) = payload.role {
-                                committed_roles_server.lock().push(role.role);
-                            }
-                            let _ = responder.send(Ok(RoleManagerSetRoleResponse::default()));
-                        }
-                        _ => panic!("unexpected RoleManagerRequest"),
-                    }
-                }
-            });
-        });
-
         let mut builder = RoleOverrides::new();
         builder
             .add("launch_boost_role")
@@ -1241,122 +1319,371 @@ mod tests {
             .system_modes(["LAUNCH", "LAUNCH_EXTEND"]);
         builder.add("default_app_role").processes(["app_proc"]).threads(["app_proc"]);
         builder.add("default_app_role").processes(["static_proc"]).threads(["static_proc"]);
-        let overrides = builder.build().unwrap();
-        let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
-        spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, move |current_task| {
-            current_task.set_command_name(TaskCommand::new(b"app_proc"));
+        run_with_recording_role_manager(
+            builder.build().unwrap(),
+            None,
+            |current_task, committed_roles| {
+                current_task.set_command_name(TaskCommand::new(b"app_proc"));
 
-            let kernel = current_task.kernel();
-            let current_role = || {
-                let state = current_task.scheduler_state.lock().clone();
-                kernel.scheduler.role_name(current_task, &state)
-            };
-            assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
-            assert_eq!(current_role(), "default_app_role");
-            assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some("default_app_role")
-            );
-            assert_eq!(committed_roles.lock().last().map(String::as_str), Some("default_app_role"));
-            let baseline_calls = committed_roles.lock().len();
+                let kernel = current_task.kernel();
+                let current_role = || {
+                    let state = current_task.scheduler_state.lock().clone();
+                    kernel.scheduler.role_name(current_task, &state)
+                };
+                assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
+                assert_eq!(current_role(), "default_app_role");
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert_eq!(
+                    committed_roles.lock().last().map(String::as_str),
+                    Some("default_app_role")
+                );
+                let baseline_calls = committed_roles.lock().len();
 
-            kernel.scheduler.set_system_mode(kernel, "LAUNCH").expect("set LAUNCH");
-            assert_eq!(kernel.scheduler.system_mode(), "LAUNCH");
-            assert_eq!(current_role(), "launch_boost_role");
-            assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some("launch_boost_role")
-            );
-            assert_eq!(committed_roles.lock().len(), baseline_calls + 1);
-            assert_eq!(
-                committed_roles.lock().last().map(String::as_str),
-                Some("launch_boost_role")
-            );
+                kernel.scheduler.set_system_mode("LAUNCH").expect("set LAUNCH");
+                assert_eq!(kernel.scheduler.system_mode(), "LAUNCH");
+                assert_eq!(current_role(), "launch_boost_role");
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+                assert_eq!(committed_roles.lock().len(), baseline_calls + 1);
+                assert_eq!(
+                    committed_roles.lock().last().map(String::as_str),
+                    Some("launch_boost_role")
+                );
 
-            // Transitioning between two modes that match the same rule ("LAUNCH" ->
-            // "LAUNCH_EXTEND") updates system_mode without re-committing task roles.
-            kernel.scheduler.set_system_mode(kernel, "LAUNCH_EXTEND").expect("set LAUNCH_EXTEND");
-            assert_eq!(kernel.scheduler.system_mode(), "LAUNCH_EXTEND");
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some("launch_boost_role")
-            );
-            assert_eq!(committed_roles.lock().len(), baseline_calls + 1);
+                // Transitioning between two modes that match the same rule ("LAUNCH" ->
+                // "LAUNCH_EXTEND") updates system_mode without re-committing task roles.
+                kernel.scheduler.set_system_mode("LAUNCH_EXTEND").expect("set LAUNCH_EXTEND");
+                assert_eq!(kernel.scheduler.system_mode(), "LAUNCH_EXTEND");
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+                assert_eq!(committed_roles.lock().len(), baseline_calls + 1);
 
-            kernel
-                .scheduler
-                .set_system_mode(kernel, DEFAULT_SYSTEM_MODE)
-                .expect("set DEFAULT_SYSTEM_MODE");
-            assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some("default_app_role")
-            );
-            assert_eq!(committed_roles.lock().len(), baseline_calls + 2);
-            assert_eq!(committed_roles.lock().last().map(String::as_str), Some("default_app_role"));
+                kernel
+                    .scheduler
+                    .set_system_mode(DEFAULT_SYSTEM_MODE)
+                    .expect("set DEFAULT_SYSTEM_MODE");
+                assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert_eq!(committed_roles.lock().len(), baseline_calls + 2);
+                assert_eq!(
+                    committed_roles.lock().last().map(String::as_str),
+                    Some("default_app_role")
+                );
 
-            // Renaming to a task that only matches an unconditional rule with the same role
-            // clears `is_system_mode_dependent` even when `committed_role_name` is unchanged,
-            // so subsequent system_mode transitions skip the task.
-            current_task.set_command_name(TaskCommand::new(b"static_proc"));
-            assert!(!current_task.scheduler_state.lock().is_system_mode_dependent);
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some("default_app_role")
-            );
-            kernel.scheduler.set_system_mode(kernel, "LAUNCH").expect("set LAUNCH");
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some("default_app_role")
-            );
-            assert_eq!(committed_roles.lock().len(), baseline_calls + 2);
-            kernel
-                .scheduler
-                .set_system_mode(kernel, DEFAULT_SYSTEM_MODE)
-                .expect("set DEFAULT_SYSTEM_MODE");
+                // Renaming to a task that only matches an unconditional rule with the same role
+                // clears `is_system_mode_dependent` even when `committed_role_name` is unchanged,
+                // so subsequent system_mode transitions skip the task.
+                current_task.set_command_name(TaskCommand::new(b"static_proc"));
+                assert!(!current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[]);
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                kernel.scheduler.set_system_mode("LAUNCH").expect("set LAUNCH");
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert_eq!(committed_roles.lock().len(), baseline_calls + 2);
+                kernel
+                    .scheduler
+                    .set_system_mode(DEFAULT_SYSTEM_MODE)
+                    .expect("set DEFAULT_SYSTEM_MODE");
 
-            current_task.set_command_name(TaskCommand::new(b"app_proc"));
-            assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                current_task.set_command_name(TaskCommand::new(b"app_proc"));
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
 
-            // Verify rapid transitions (ending on distinct modes DEFAULT_SYSTEM_MODE vs
-            // "LAUNCH_EXTEND") are serialized so committed_role_name and the RoleManager server
-            // always match the winning final system_mode.
-            let barrier = Barrier::new(3);
-            let barrier_ref = &barrier;
-            thread::scope(|scope| {
-                scope.spawn(move || {
+                // Renaming to a mode-independent rule whose role differs from the currently
+                // committed role must commit the new role and unregister afterward.
+                kernel.scheduler.set_system_mode("LAUNCH").expect("set LAUNCH");
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+                current_task.set_command_name(TaskCommand::new(b"static_proc"));
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert!(!current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[]);
+                let calls_after_unregister = committed_roles.lock().len();
+                kernel
+                    .scheduler
+                    .set_system_mode(DEFAULT_SYSTEM_MODE)
+                    .expect("set DEFAULT_SYSTEM_MODE");
+                assert_eq!(committed_roles.lock().len(), calls_after_unregister);
+
+                current_task.set_command_name(TaskCommand::new(b"app_proc"));
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+
+                // Verify rapid transitions (ending on distinct modes DEFAULT_SYSTEM_MODE vs
+                // "LAUNCH_EXTEND") are serialized so committed_role_name and the RoleManager server
+                // always match the winning final system_mode.
+                let barrier = Barrier::new(3);
+                let barrier_ref = &barrier;
+                thread::scope(|scope| {
+                    scope.spawn(move || {
+                        barrier_ref.wait();
+                        for mode in ["LAUNCH", "LAUNCH_EXTEND", DEFAULT_SYSTEM_MODE] {
+                            kernel.scheduler.set_system_mode(mode).expect("set_system_mode");
+                        }
+                    });
+                    scope.spawn(move || {
+                        barrier_ref.wait();
+                        for mode in [DEFAULT_SYSTEM_MODE, "LAUNCH", "LAUNCH_EXTEND"] {
+                            kernel.scheduler.set_system_mode(mode).expect("set_system_mode");
+                        }
+                    });
                     barrier_ref.wait();
-                    for mode in ["LAUNCH", "LAUNCH_EXTEND", DEFAULT_SYSTEM_MODE] {
-                        kernel.scheduler.set_system_mode(kernel, mode).expect("set_system_mode");
-                    }
                 });
-                scope.spawn(move || {
-                    barrier_ref.wait();
-                    for mode in [DEFAULT_SYSTEM_MODE, "LAUNCH", "LAUNCH_EXTEND"] {
-                        kernel.scheduler.set_system_mode(kernel, mode).expect("set_system_mode");
-                    }
-                });
-                barrier_ref.wait();
-            });
 
-            let final_mode = kernel.scheduler.system_mode();
-            let expected_role = if final_mode == DEFAULT_SYSTEM_MODE {
-                "default_app_role"
-            } else {
-                "launch_boost_role"
+                let final_mode = kernel.scheduler.system_mode();
+                let expected_role = if final_mode == DEFAULT_SYSTEM_MODE {
+                    "default_app_role"
+                } else {
+                    "launch_boost_role"
+                };
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some(expected_role)
+                );
+                assert_eq!(committed_roles.lock().last().map(String::as_str), Some(expected_role));
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn set_system_mode_concurrent_registration_commits_winning_mode_role() {
+        let mut builder = RoleOverrides::new();
+        builder.add("launch_boost_role").cgroups(["/app"]).system_modes(["LAUNCH"]);
+        builder.add("default_app_role").cgroups(["/app"]);
+
+        run_with_recording_role_manager(
+            builder.build().unwrap(),
+            None,
+            |current_task, committed_roles| {
+                let kernel = current_task.kernel();
+                assert!(!current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[]);
+
+                // Move into the mode-dependent cgroup without syncing yet, then pause right before
+                // registration while another thread transitions to `"LAUNCH"` with an empty
+                // tracking set so the post-insert re-resolve must observe `"LAUNCH"`.
+                current_task.write().cpuset_path = "/app".to_string();
+                kernel
+                    .scheduler
+                    .commit_thread_role_with_before_register_hook(
+                        current_task,
+                        &mut current_task.scheduler_state.lock(),
+                        || {
+                            thread::scope(|scope| {
+                                scope.spawn(|| {
+                                    kernel.scheduler.set_system_mode("LAUNCH").expect("set LAUNCH");
+                                });
+                            });
+                        },
+                    )
+                    .expect("commit_thread_role");
+
+                assert_eq!(kernel.scheduler.system_mode(), "LAUNCH");
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+                assert_eq!(
+                    committed_roles.lock().last().map(String::as_str),
+                    Some("launch_boost_role")
+                );
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn system_mode_dependent_task_tracks_sibling_lifecycle() {
+        let mut builder = RoleOverrides::new();
+        builder
+            .add("launch_boost_role")
+            .processes(["app_proc"])
+            .threads(["app_proc"])
+            .system_modes(["LAUNCH"]);
+        builder.add("default_app_role").processes(["app_proc"]).threads(["app_proc"]);
+
+        run_with_recording_role_manager(
+            builder.build().unwrap(),
+            None,
+            |current_task, committed_roles| {
+                current_task.set_command_name(TaskCommand::new(b"app_proc"));
+                let kernel = current_task.kernel();
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+                let calls_before_threadless = committed_roles.lock().len();
+
+                // A newly cloned sibling without a Zircon thread must skip registration and role
+                // commits until its thread is attached.
+                let sibling = current_task.clone_task_for_test(
+                    (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
+                    Some(SIGCHLD),
+                );
+                assert!(sibling.running_state().thread.get().is_none());
+                sibling.set_command_name(TaskCommand::new(b"app_proc"));
+
+                assert!(!sibling.scheduler_state.lock().is_system_mode_dependent);
+                assert_eq!(sibling.scheduler_state.lock().committed_role_name, None);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+                assert_eq!(committed_roles.lock().len(), calls_before_threadless);
+
+                // Once the Zircon thread is attached, syncing registers and commits the role.
+                let leader_thread = current_task.running_state().thread.get().unwrap().clone();
+                sibling.running_state().thread.set(leader_thread).unwrap();
+                sibling.sync_scheduler_state_to_role().expect("sync role");
+
+                assert!(sibling.scheduler_state.lock().is_system_mode_dependent);
+                assert_eq!(
+                    sibling.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task, &sibling]);
+                assert_eq!(
+                    &committed_roles.lock()[calls_before_threadless..],
+                    &["default_app_role".to_string()]
+                );
+
+                kernel.scheduler.set_system_mode("LAUNCH").expect("set LAUNCH");
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+                assert_eq!(
+                    sibling.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+
+                // Task exit does not lock `system_mode_dependent_tasks`; the stale entry remains
+                // until lazily pruned on the next mode transition (or registration GC sweep).
+                let sibling_task = sibling.task.clone();
+                drop(sibling);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task, &sibling_task]);
+
+                let calls_before_transition = committed_roles.lock().len();
+                kernel
+                    .scheduler
+                    .set_system_mode(DEFAULT_SYSTEM_MODE)
+                    .expect("set DEFAULT_SYSTEM_MODE");
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+                assert_eq!(
+                    &committed_roles.lock()[calls_before_transition..],
+                    &["default_app_role".to_string()]
+                );
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+
+                let calls_before_post_exit_commit = committed_roles.lock().len();
+                assert_eq!(
+                    kernel.scheduler.commit_thread_role(
+                        &sibling_task,
+                        &mut sibling_task.scheduler_state.lock()
+                    ),
+                    Ok(())
+                );
+                assert_eq!(committed_roles.lock().len(), calls_before_post_exit_commit);
+                assert!(!sibling_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn system_mode_dependent_tasks_prunes_exited_entries_at_gc_threshold() {
+        spawn_kernel_and_run_sync(|current_task| {
+            let clone_sibling = || {
+                current_task.clone_task_for_test(
+                    (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
+                    Some(SIGCHLD),
+                )
             };
-            assert_eq!(
-                current_task.scheduler_state.lock().committed_role_name.as_deref(),
-                Some(expected_role)
-            );
-            assert_eq!(committed_roles.lock().last().map(String::as_str), Some(expected_role));
+
+            let mut tracked = SystemModeDependentTasks::default();
+            tracked.insert(current_task);
+
+            // Keep one exited `Arc<Task>` alive across the sweep to cover pruning while a task
+            // reference outlives exit.
+            let held_exited = clone_sibling();
+            tracked.insert(&held_exited);
+            let held_exited_task = held_exited.task.clone();
+            drop(held_exited);
+
+            for _ in 0..(MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD - tracked.tasks.len()) {
+                let exited = clone_sibling();
+                tracked.insert(&exited);
+                drop(exited);
+            }
+            assert_eq!(tracked.tasks.len(), MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD);
+
+            // Crossing the watermark sweeps exited tasks and keeps the threshold at the floor.
+            let survivor = clone_sibling();
+            tracked.insert(&survivor);
+            assert_eq!(tracked.tasks.len(), 2);
+            assert!(tracked.tasks.contains(&current_task.tid));
+            assert!(tracked.tasks.contains(&survivor.tid));
+            assert!(!tracked.tasks.contains(&held_exited_task.tid));
+            drop(held_exited_task);
+            assert_eq!(tracked.gc_threshold, MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD);
+
+            // When live tasks exceed half the minimum threshold, the next sweep raises the
+            // watermark to `2 * live` and `collect_live` lowers it back when they exit.
+            let extra_live_count = MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD / 2 - 1;
+            let mut extra_live = Vec::with_capacity(extra_live_count);
+            for _ in 0..extra_live_count {
+                let live = clone_sibling();
+                tracked.insert(&live);
+                extra_live.push(live);
+            }
+            for _ in 0..(MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD - tracked.tasks.len()) {
+                let exited = clone_sibling();
+                tracked.insert(&exited);
+                drop(exited);
+            }
+            assert_eq!(tracked.tasks.len(), MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD);
+
+            let trigger = clone_sibling();
+            tracked.insert(&trigger);
+            let expected_live = 2 + extra_live.len() + 1;
+            assert_eq!(tracked.tasks.len(), expected_live);
+            assert_eq!(tracked.gc_threshold, expected_live * 2);
+
+            drop(extra_live);
+            drop(trigger);
+            let live_tasks = tracked.collect_live();
+            assert_eq!(live_tasks.len(), 2);
+            assert_eq!(tracked.tasks.len(), 2);
+            assert_eq!(tracked.gc_threshold, MIN_SYSTEM_MODE_TRACKED_TASKS_GC_THRESHOLD);
         })
         .await;
-        let _ = stop_tx.send(());
-        server_thread.join().unwrap();
     }
 
     #[fuchsia::test]
@@ -1416,7 +1743,7 @@ mod tests {
             get_profile_calls.lock().clear();
             let baseline_set_role_calls = set_role_calls.lock().len();
 
-            assert_eq!(kernel.scheduler.set_system_mode(kernel, "LAUNCH"), error!(EINVAL));
+            assert_eq!(kernel.scheduler.set_system_mode("LAUNCH"), error!(EINVAL));
             assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
             assert_eq!(
                 current_task.scheduler_state.lock().committed_role_name.as_deref(),
@@ -1527,11 +1854,14 @@ mod tests {
         let committed_roles = Arc::new(Mutex::new(Vec::<String>::new()));
         let committed_roles_server = committed_roles.clone();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (second_launch_tx, second_launch_rx) = mpsc::channel::<()>();
+        let second_launch_rx = Mutex::new(second_launch_rx);
         let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
         let server_thread = thread::spawn(move || {
             let mut executor = LocalExecutor::default();
             executor.run_singlethreaded(async move {
                 let mut launch_attempts = 0usize;
+                let mut parked_responder = None;
                 let mut stream = server_end.into_stream().take_until(stop_rx);
                 while let Some(Ok(request)) = stream.next().await {
                     match request {
@@ -1543,7 +1873,18 @@ mod tests {
                             if role == "launch_boost_role" {
                                 launch_attempts += 1;
                                 if launch_attempts == 2 {
-                                    let _ = responder.send(Err(zx::Status::INTERNAL.into_raw()));
+                                    parked_responder = Some(responder);
+                                    let _ = second_launch_tx.send(());
+                                    continue;
+                                }
+                                if launch_attempts == 3 {
+                                    committed_roles_server.lock().push(role);
+                                    let _ =
+                                        responder.send(Ok(RoleManagerSetRoleResponse::default()));
+                                    let _ = parked_responder
+                                        .take()
+                                        .expect("second launch responder parked")
+                                        .send(Err(zx::Status::INTERNAL.into_raw()));
                                     continue;
                                 }
                             }
@@ -1563,15 +1904,18 @@ mod tests {
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
         spawn_kernel_with_scheduler_and_run_sync(scheduler_manager, move |current_task| {
-            let sibling = current_task.clone_task_for_test(
+            // Fork a separate thread-backed task before renaming `current_task` so it starts
+            // untracked and registers concurrently while the second `"LAUNCH"` update is parked.
+            let late_task = clone_task_with_thread_for_test(current_task, 0, Some(SIGCHLD));
+            let sibling = clone_task_with_thread_for_test(
+                current_task,
                 (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64,
                 Some(SIGCHLD),
             );
-            let leader_thread = current_task.running_state().thread.get().unwrap().clone();
-            sibling.running_state().thread.set(leader_thread).unwrap();
             sibling.set_command_name(TaskCommand::new(b"worker"));
             current_task.set_command_name(TaskCommand::new(b"app_proc"));
 
+            let kernel = current_task.kernel();
             assert_eq!(
                 current_task.scheduler_state.lock().committed_role_name.as_deref(),
                 Some("default_app_role")
@@ -1580,10 +1924,23 @@ mod tests {
                 sibling.scheduler_state.lock().committed_role_name.as_deref(),
                 Some("default_app_role")
             );
+            assert!(!late_task.scheduler_state.lock().is_system_mode_dependent);
+            assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task, &sibling]);
             committed_roles.lock().clear();
 
-            let kernel = current_task.kernel();
-            assert_eq!(kernel.scheduler.set_system_mode(kernel, "LAUNCH"), error!(EINVAL));
+            let late_task_ref = &late_task.task;
+            let second_launch_rx = &second_launch_rx;
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    second_launch_rx
+                        .lock()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("second launch SetRole signal");
+                    late_task_ref.set_command_name(TaskCommand::new(b"app_proc"));
+                });
+                assert_eq!(kernel.scheduler.set_system_mode("LAUNCH"), error!(EINVAL));
+            });
+
             assert_eq!(kernel.scheduler.system_mode(), DEFAULT_SYSTEM_MODE);
             assert_eq!(
                 current_task.scheduler_state.lock().committed_role_name.as_deref(),
@@ -1594,8 +1951,22 @@ mod tests {
                 Some("default_app_role")
             );
             assert_eq!(
+                late_task.scheduler_state.lock().committed_role_name.as_deref(),
+                Some("default_app_role")
+            );
+            assert!(late_task.scheduler_state.lock().is_system_mode_dependent);
+            assert_tracked_system_mode_tasks(
+                &kernel.scheduler,
+                &[current_task, &sibling, &late_task],
+            );
+            assert_eq!(
                 committed_roles.lock().as_slice(),
-                &["launch_boost_role".to_string(), "default_app_role".to_string()]
+                &[
+                    "launch_boost_role".to_string(),
+                    "launch_boost_role".to_string(),
+                    "default_app_role".to_string(),
+                    "default_app_role".to_string(),
+                ]
             );
         })
         .await;
@@ -1633,13 +2004,25 @@ mod tests {
     #[fuchsia::test]
     async fn commit_thread_role_failure_does_not_update_committed_role_name() {
         spawn_kernel_and_run_sync(|current_task| {
+            let mut builder = RoleOverrides::new();
+            builder
+                .add("launch_boost_role")
+                .processes(["app_proc"])
+                .threads(["app_proc"])
+                .system_modes(["LAUNCH"]);
+            builder.add("default_app_role").processes(["app_proc"]).threads(["app_proc"]);
+            let overrides = builder.build().unwrap();
             let (role_manager, server_end) =
                 fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
             drop(server_end);
 
+            let profile_handle_cache = cache_with_profile_for_test("fuchsia.starnix.fair.16");
+            profile_handle_cache
+                .insert("default_app_role".to_string(), Arc::new(invalid_profile_for_test()));
             let manager = SchedulerManager {
                 role_manager: Some(role_manager),
-                profile_handle_cache: cache_with_profile_for_test("fuchsia.starnix.fair.16"),
+                role_overrides: overrides,
+                profile_handle_cache,
                 ..Default::default()
             };
 
@@ -1650,6 +2033,13 @@ mod tests {
             );
             assert_eq!(current_task.scheduler_state.lock().committed_role_name, None);
 
+            // Failing a first-time commit for a mode-dependent override must leave
+            // `committed_role_name` unchanged and roll back the newly added tracking entry.
+            current_task.set_command_name(TaskCommand::new(b"app_proc"));
+            assert_eq!(
+                manager.resolve_task_role(current_task, &current_task.scheduler_state.lock()),
+                ("default_app_role", true)
+            );
             current_task.scheduler_state.lock().committed_role_name =
                 Some("previous_role".to_string());
             assert_eq!(
@@ -1660,7 +2050,64 @@ mod tests {
                 current_task.scheduler_state.lock().committed_role_name.as_deref(),
                 Some("previous_role")
             );
+            assert!(!current_task.scheduler_state.lock().is_system_mode_dependent);
+            assert_tracked_system_mode_tasks(&manager, &[]);
         })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn commit_thread_role_failure_retains_existing_mode_dependent_registration() {
+        let mut builder = RoleOverrides::new();
+        builder.add("bg_app_role").processes(["app_proc"]).threads(["app_proc"]).min_nice(1);
+        builder
+            .add("launch_boost_role")
+            .processes(["app_proc"])
+            .threads(["app_proc"])
+            .system_modes(["LAUNCH"]);
+        builder.add("default_app_role").processes(["app_proc"]).threads(["app_proc"]);
+
+        run_with_recording_role_manager(
+            builder.build().unwrap(),
+            Some("bg_app_role"),
+            |current_task, committed_roles| {
+                current_task.set_command_name(TaskCommand::new(b"app_proc"));
+                let kernel = current_task.kernel();
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+
+                // Failing a transition to a mode-independent role (`bg_app_role`) rolls back the
+                // scheduler state and preserves the existing mode-dependent tracking registration.
+                assert_eq!(
+                    current_task.set_scheduler_nice(NormalPriority::from_setpriority_syscall(10)),
+                    error!(EINVAL)
+                );
+                assert_eq!(
+                    current_task.scheduler_state.lock().normal_priority,
+                    NormalPriority::default()
+                );
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("default_app_role")
+                );
+                assert!(current_task.scheduler_state.lock().is_system_mode_dependent);
+                assert_tracked_system_mode_tasks(&kernel.scheduler, &[current_task]);
+
+                kernel.scheduler.set_system_mode("LAUNCH").expect("set LAUNCH");
+                assert_eq!(
+                    current_task.scheduler_state.lock().committed_role_name.as_deref(),
+                    Some("launch_boost_role")
+                );
+                assert_eq!(
+                    committed_roles.lock().last().map(String::as_str),
+                    Some("launch_boost_role")
+                );
+            },
+        )
         .await;
     }
 
@@ -2073,10 +2520,13 @@ mod tests {
         );
     }
 
-    async fn run_with_fake_role_manager(
+    async fn run_with_recording_role_manager(
         overrides: RoleOverrides,
-        callback: impl FnOnce(&mut CurrentTask) + Send + Sync + 'static,
+        failing_role: Option<&'static str>,
+        callback: impl FnOnce(&mut CurrentTask, &Arc<Mutex<Vec<String>>>) + Send + Sync + 'static,
     ) {
+        let committed_roles = Arc::new(Mutex::new(Vec::<String>::new()));
+        let committed_roles_server = committed_roles.clone();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
         let server_thread = thread::spawn(move || {
@@ -2088,8 +2538,14 @@ mod tests {
                         RoleManagerRequest::GetProfileForRole { responder, .. } => {
                             let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
                         }
-                        RoleManagerRequest::SetRole { responder, .. } => {
-                            let _ = responder.send(Ok(RoleManagerSetRoleResponse::default()));
+                        RoleManagerRequest::SetRole { payload, responder } => {
+                            let role = payload.role.map(|r| r.role).unwrap_or_default();
+                            if failing_role == Some(role.as_str()) {
+                                let _ = responder.send(Err(zx::Status::INTERNAL.into_raw()));
+                            } else {
+                                committed_roles_server.lock().push(role);
+                                let _ = responder.send(Ok(RoleManagerSetRoleResponse::default()));
+                            }
                         }
                         _ => panic!("unexpected RoleManagerRequest"),
                     }
@@ -2098,9 +2554,20 @@ mod tests {
         });
 
         let manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
-        spawn_kernel_with_scheduler_and_run_sync(manager, callback).await;
+        spawn_kernel_with_scheduler_and_run_sync(manager, move |current_task| {
+            callback(current_task, &committed_roles);
+        })
+        .await;
         let _ = stop_tx.send(());
         server_thread.join().unwrap();
+    }
+
+    async fn run_with_fake_role_manager(
+        overrides: RoleOverrides,
+        callback: impl FnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    ) {
+        run_with_recording_role_manager(overrides, None, |current_task, _| callback(current_task))
+            .await;
     }
 
     fn clone_task_with_thread_for_test(

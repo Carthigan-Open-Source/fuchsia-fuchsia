@@ -7,7 +7,7 @@
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use f2fs_reader::{
     AdviseFlags, BLOCK_SIZE as F2FS_BLOCK_SIZE, F2fsReader, FileType, Flags, FsVerityDescriptor,
-    InlineFlags, Inode, NEW_ADDR, NULL_ADDR, XattrEntry, XattrIndex,
+    InlineFlags, Inode, InodeExtraAttr, NEW_ADDR, NULL_ADDR, XattrEntry, XattrIndex,
 };
 use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::object_handle::{ObjectHandle, ObjectProperties};
@@ -20,8 +20,8 @@ use fxfs::object_store::{
     ExtentValue, FSCRYPT_KEY_ID, FscryptDirInfo, FscryptPolicyFlags, FsverityMetadata,
     HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE,
     NewChildStoreOptions, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore,
-    ObjectStoreTrait, ObjectValue, PosixAttributes, SetExtendedAttributeMode, StoreObjectHandle,
-    StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
+    ObjectStoreTrait, ObjectValue, PosixAttributes, ProjectId, SetExtendedAttributeMode,
+    StoreObjectHandle, StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
 };
 use fxfs_crypto::{Crypt, EncryptionKey, MAX_SYMLINK_LEN};
 use std::collections::HashSet;
@@ -42,12 +42,25 @@ fn clamp_timestamp(secs: i64, nsecs: u32) -> Timestamp {
     }
 }
 
+/// Extracts a non-zero Fxfs `ProjectId` from an F2FS inode's extra attributes if covered by
+/// `extra_size`.
+fn extract_project_id(extra: &InodeExtraAttr) -> Option<ProjectId> {
+    let min_size = std::mem::offset_of!(InodeExtraAttr, project_id) + std::mem::size_of::<u32>();
+    (extra.extra_size as usize >= min_size)
+        .then(|| ProjectId::new(extra.project_id as u64))
+        .flatten()
+}
+
 fn inode_to_object_attributes(inode: &Inode) -> ObjectAttributes {
     let mode = inode.header.mode;
     ObjectAttributes {
         creation_time: clamp_timestamp(inode.header.ctime, inode.header.ctime_nanos),
         modification_time: clamp_timestamp(inode.header.mtime, inode.header.mtime_nanos),
-        project_id: None,
+        project_id: if mode.is_symlink() {
+            None
+        } else {
+            inode.extra.as_ref().and_then(extract_project_id)
+        },
         posix_attributes: Some(PosixAttributes {
             mode: mode.bits() as u32,
             uid: inode.header.uid,
@@ -964,6 +977,17 @@ pub async fn verify(
                          {xattr_allocated_size}",
                         entry.filename
                     );
+                    let fxfs_project_id = dir
+                        .owner()
+                        .get_project_for_node(object_id)
+                        .await
+                        .context("get_project_for_node")?;
+                    ensure!(
+                        fxfs_project_id == object_attributes.project_id,
+                        "project_id mismatch for {}: fxfs {fxfs_project_id:?}, f2fs {:?}",
+                        entry.filename,
+                        object_attributes.project_id
+                    );
 
                     stack.push((entry.ino, dir));
                 }
@@ -999,6 +1023,17 @@ pub async fn verify(
                         "properties mismatch for {}: fxfs {fxfs_properties:?}, f2fs \
                          {f2fs_properties:?}",
                         entry.filename
+                    );
+                    let fxfs_project_id = dir
+                        .owner()
+                        .get_project_for_node(object_id)
+                        .await
+                        .context("get_project_for_node")?;
+                    ensure!(
+                        fxfs_project_id == object_attributes.project_id,
+                        "project_id mismatch for {}: fxfs {fxfs_project_id:?}, f2fs {:?}",
+                        entry.filename,
+                        object_attributes.project_id
                     );
 
                     if check_file_contents {
@@ -1524,6 +1559,29 @@ pub async fn migrate_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_project_id() {
+        let extra_too_small = InodeExtraAttr {
+            extra_size: 4,
+            inline_xattr_size: 0,
+            project_id: 42,
+            inode_checksum: 0,
+            creation_time: 0,
+            creation_time_nanos: 0,
+            compressed_blocks: 0,
+            compression_algorithm: 0,
+            log_cluster_size: 0,
+            compression_flags: 0,
+        };
+        assert_eq!(extract_project_id(&extra_too_small), None);
+
+        let extra_zero = InodeExtraAttr { extra_size: 8, project_id: 0, ..extra_too_small };
+        assert_eq!(extract_project_id(&extra_zero), None);
+
+        let extra_valid = InodeExtraAttr { extra_size: 8, project_id: 42, ..extra_too_small };
+        assert_eq!(extract_project_id(&extra_valid), ProjectId::new(42));
+    }
 
     #[test]
     fn test_clamp_timestamp() {

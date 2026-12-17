@@ -531,6 +531,7 @@ mod tests {
         fimages2::PixelFormat::A2R10G10B10,
         fimages2::PixelFormat::A2B10G10R10,
         fimages2::PixelFormat::R8G8B8,
+        fimages2::PixelFormat::R16,
         fimages2::PixelFormat::Yuy2,
     ];
 

@@ -25,7 +25,6 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
-# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "realtek-8211f-driver",
     srcs = [
@@ -52,7 +51,6 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
 deprecated_do_not_use_legacy_dfv1_driver_component(
     name = "realtek-8211f",
     dml = ":realtek-8211f-dml",
-    visibility = ["//src/connectivity/ethernet:__pkg__"],
     deps = [
         ":realtek-8211f-driver",
         ":rtl8211f_bind",

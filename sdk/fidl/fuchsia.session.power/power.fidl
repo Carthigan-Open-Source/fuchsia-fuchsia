@@ -19,7 +19,7 @@ open protocol Handoff {
     flexible Take() -> (resource struct {
         /// A lease on the power element.
         ///
-        /// This is secretly a `fuchsia.power.broker.LeaseToken` eventpair, but
+        /// This is secretly a `fuchsia.power.system.LeaseToken` eventpair, but
         /// we'd like to avoid exposing that to `ffx`. The lease is held until
         /// all handles to it are closed.
         lease zx.Handle;

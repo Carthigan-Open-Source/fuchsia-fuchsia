@@ -2,88 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-fuchsia_component("echo_gtest_client_component") {
-  testonly = true
-  manifest = "meta/echo_gtest_client.cml"
-  component_name = "echo_gtest_client"
-  deps = [ ":echo_gtest_client" ]
-}
-
-fuchsia_component("death_gtest_component") {
-  testonly = true
-  manifest = "meta/death_gtest.cml"
-  component_name = "death_gtest"
-  deps = [ ":death_gtest" ]
-}
-
-fuchsia_component("empty_test_component") {
-  testonly = true
-  manifest = "meta/empty_test.cml"
-  component_name = "empty_test"
-  deps = [ ":gtest_runner_no_tests" ]
-}
-
-fuchsia_unittest_component("gtest_setup_failure_component") {
-  component_name = "gtest_setup_failure"
-  deps = [ ":gtest_setup_failure" ]
-}
-
-fuchsia_component("gtest_runner_sample_tests_component") {
-  testonly = true
-  manifest = "meta/sample_tests.cml"
-  component_name = "sample_tests"
-  deps = [ ":gtest_runner_sample_tests" ]
-}
-
-fuchsia_component("gtest_runner_test_with_custom_args_component") {
-  testonly = true
-  manifest = "meta/test_with_custom_args.cml"
-  component_name = "test_with_custom_args"
-  deps = [ ":gtest_runner_test_with_custom_args" ]
-}
-
-fuchsia_component("gtest_runner_test_with_environ_component") {
-  testonly = true
-  manifest = "meta/test_with_environ.cml"
-  component_name = "test_with_environ"
-  deps = [ ":gtest_runner_test_with_environ" ]
-}
-
-fuchsia_component("huge_gtest_component") {
-  testonly = true
-  manifest = "meta/huge_gtest.cml"
-  component_name = "huge_gtest"
-  deps = [ ":gtest_huge_runner_example" ]
-}
-
-fuchsia_component("concurrency_test_driver_component") {
-  testonly = true
-  manifest = "meta/concurrency-test-driver.cml"
-  component_name = "concurrency-test-driver"
-  deps = [ ":concurrency_test_driver_gtest" ]
-}
-
-fuchsia_unittest_component("zxtest_success_component") {
-  component_name = "zxtest_success"
-  deps = [ ":zxtest_success" ]
-}
-
-fuchsia_unittest_component("zxtest_failure_component") {
-  component_name = "zxtest_failure"
-  deps = [ ":zxtest_failure" ]
-}
-
-fuchsia_unittest_component("zxtest_setup_failure_component") {
-  component_name = "zxtest_setup_failure"
-  deps = [ ":zxtest_setup_failure" ]
-}
-
-fuchsia_unittest_component("zxtest_env_setup_failure_component") {
-  component_name = "zxtest_env_setup_failure"
-  deps = [ ":zxtest_env_setup_failure" ]
-}
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 # Retained in BUILD.gn for `//src/sys/test_runners/gtest:gtest-runner-tests`
 # (`bazel2gn` does not translate `filegroup`).
@@ -107,39 +26,21 @@ group("gtest_all_bins") {
 
 # LINT.ThenChange(BUILD.bazel:gtest_all_bins)
 
-fuchsia_component("echo_test_realm") {
+# Kept in GN because `//src/sys/test_manager/tests` still subpackages
+# `:gtest-runner-example-tests` in GN.
+bazel_fuchsia_package("gtest-runner-example-tests") {
   testonly = true
-  manifest = "meta/echo_test_realm.cml"
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_component("concurrency_test_component") {
-  testonly = true
-  component_name = "concurrency-test"
-  manifest = "meta/concurrency-test.cml"
+# Preserve GN's `../../` __FILE__ prefix expected by golden events
+# (sample_tests_golden_events.rsf) and integration tests shared with gunit.
+# LINT.IfChange(legacy_file_prefix)
+config("legacy_file_prefix") {
+  cflags = [ "-fmacro-prefix-map=src/sys/test_runners/gtest/test_data/=../../src/sys/test_runners/gtest/test_data/" ]
 }
 
-fuchsia_package("gtest-runner-example-tests") {
-  testonly = true
-  deps = [
-    ":concurrency_test_component",
-    ":concurrency_test_driver_component",
-    ":death_gtest_component",
-    ":echo_gtest_client_component",
-    ":echo_test_realm",
-    ":empty_test_component",
-    ":gtest_runner_sample_tests_component",
-    ":gtest_runner_test_with_custom_args_component",
-    ":gtest_runner_test_with_environ_component",
-    ":gtest_setup_failure_component",
-    ":huge_gtest_component",
-    ":zxtest_env_setup_failure_component",
-    ":zxtest_failure_component",
-    ":zxtest_setup_failure_component",
-    ":zxtest_success_component",
-    "//src/sys/component_manager/testing/echo_server",
-    "//src/sys/test_runners:echo_server_for_concurrency_test",
-  ]
-}
+# LINT.ThenChange(BUILD.bazel:legacy_file_prefix)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -233,7 +134,10 @@ executable("gtest_setup_failure") {
 executable("gtest_runner_sample_tests") {
   testonly = true
   sources = [ "sample_tests.cc" ]
-  configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
+  configs += [
+    ":legacy_file_prefix",
+    "//build/config/lto:no-fat-lto-objects-linking",
+  ]
   deps = [
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",

@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use super::akm::{self, AKM_OWE, AKM_PSK, AKM_SAE};
-use super::cipher::{self, CIPHER_CCMP_128, CIPHER_GCMP_256};
+use super::cipher::{
+    self, CIPHER_CCMP_128, CIPHER_CCMP_256, CIPHER_GCMP_128, CIPHER_GCMP_256, CIPHER_TKIP,
+};
 use super::suite_filter::DEFAULT_GROUP_MGMT_CIPHER;
 use super::{pmkid, suite_selector};
 
@@ -268,17 +270,19 @@ impl Rsne {
             cap
         });
 
-        // CCMP-128 is better than TKIP
-        let pairwise_cipher_suites =
-            vec![match self.pairwise_cipher_suites.iter().max_by_key(|cipher_suite| {
-                match **cipher_suite {
-                    CIPHER_CCMP_128 => 1,
-                    _ => 0,
-                }
-            }) {
-                Some(cipher_suite) => cipher_suite.clone(),
-                None => return Err(Error::NoPairwiseCipherSuite),
-            }];
+        // CCMP-128 is better than TKIP. Other ciphers are not allowed.
+        let pairwise_cipher_suites = vec![
+            self.pairwise_cipher_suites
+                .iter()
+                .filter_map(|c| match *c {
+                    CIPHER_CCMP_128 => Some((2, *c)),
+                    CIPHER_TKIP => Some((1, *c)),
+                    _ => None,
+                })
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, c)| c)
+                .ok_or(Error::NoPairwiseCipherSuite)?,
+        ];
 
         Ok(Rsne {
             group_data_cipher_suite: self.group_data_cipher_suite.clone(),
@@ -320,7 +324,7 @@ impl Rsne {
 
     /// Constructs Supplicant's RSNE with:
     /// Group Data Cipher: same as A-RSNE (CCMP-128 or GCMP-256)
-    /// Pairwise Cipher: same as A-RSNE (prefer GCMP-256 > CCMP-128 > the rest)
+    /// Pairwise Cipher: same as A-RSNE (prefer GCMP-256 > CCMP-128 > CCMP-256 > GCMP-128)
     /// AKM: OWE
     pub fn derive_owe_s_rsne(
         &self,
@@ -330,18 +334,23 @@ impl Rsne {
             return Err(Error::CannotDeriveOweRsne);
         }
 
-        // GCMP-256 > CCMP-128 > the rest (which are uncommon configurations)
-        let pairwise_cipher_suites =
-            vec![match self.pairwise_cipher_suites.iter().max_by_key(|cipher_suite| {
-                match **cipher_suite {
-                    CIPHER_GCMP_256 => 2,
-                    CIPHER_CCMP_128 => 1,
-                    _ => 0,
-                }
-            }) {
-                Some(cipher_suite) => cipher_suite.clone(),
-                None => return Err(Error::NoPairwiseCipherSuite),
-            }];
+        // Prefer standard WFA OWE ciphers (GCMP-256 > CCMP-128) over uncommon
+        // fallbacks (CCMP-256 > GCMP-128). Other ciphers are not allowed.
+        // After CCMP-256 support is verified, CCMP-256 should be ranked over CCMP-128.
+        let pairwise_cipher_suites = vec![
+            self.pairwise_cipher_suites
+                .iter()
+                .filter_map(|c| match *c {
+                    CIPHER_GCMP_256 => Some((4, *c)),
+                    CIPHER_CCMP_128 => Some((3, *c)),
+                    CIPHER_CCMP_256 => Some((2, *c)),
+                    CIPHER_GCMP_128 => Some((1, *c)),
+                    _ => None,
+                })
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, c)| c)
+                .ok_or(Error::NoPairwiseCipherSuite)?,
+        ];
 
         let rsn_capabilities = self.rsn_capabilities.clone().map(|cap| cap.with_ocvc(false));
 
@@ -544,16 +553,12 @@ impl Rsne {
     /// Pairwise Cipher: CCMP-128, TKIP
     /// AKM: PSK, SAE
     pub fn is_wpa2_rsn_compatible(&self, security_support: &fidl_common::SecuritySupport) -> bool {
-        let group_data_supported = self.group_data_cipher_suite.as_ref().is_some_and(|c| {
-            // IEEE allows TKIP usage only for compatibility reasons.
-            c.has_known_usage() && [cipher::CCMP_128, cipher::TKIP].contains(&c.suite_type)
-        });
-
-        let pairwise_supported = self.pairwise_cipher_suites.iter().any(|c| {
-            c.has_known_usage() && [cipher::CCMP_128, cipher::TKIP].contains(&c.suite_type)
-        });
-        let akm_supported =
-            self.akm_suites.iter().any(|a| a.has_known_algorithm() && a.suite_type == akm::PSK);
+        // IEEE allows TKIP usage only for compatibility reasons.
+        let group_data_supported =
+            matches!(self.group_data_cipher_suite, Some(CIPHER_CCMP_128 | CIPHER_TKIP));
+        let pairwise_supported =
+            self.pairwise_cipher_suites.iter().any(|c| matches!(*c, CIPHER_CCMP_128 | CIPHER_TKIP));
+        let akm_supported = self.akm_suites.contains(&AKM_PSK);
         let caps_supported =
             self.rsn_capabilities.as_ref().map_or(true, RsnCapabilities::is_wpa2_compatible);
         let features_supported = self
@@ -579,18 +584,10 @@ impl Rsne {
         // Per the WFA WPA3 Specification, TKIP is not allowed for any BSS that supports WPA-3. This
         // includes WPA3 Transition mode. See section 3.3 of
         // https://www.wi-fi.org/system/files/WPA3%20Specification%20v4.0.pdf.
-        let group_data_supported = self
-            .group_data_cipher_suite
-            .as_ref()
-            .is_some_and(|c| c.has_known_usage() && c.suite_type == cipher::CCMP_128);
-        let pairwise_supported = self
-            .pairwise_cipher_suites
-            .iter()
-            .any(|c| c.has_known_usage() && c.suite_type == cipher::CCMP_128);
-        let sae_supported =
-            self.akm_suites.iter().any(|a| a.has_known_algorithm() && a.suite_type == akm::SAE);
-        let wpa2_compatibility_mode =
-            self.akm_suites.iter().any(|a| a.has_known_algorithm() && a.suite_type == akm::PSK);
+        let group_data_supported = self.group_data_cipher_suite == Some(CIPHER_CCMP_128);
+        let pairwise_supported = self.pairwise_cipher_suites.contains(&CIPHER_CCMP_128);
+        let sae_supported = self.akm_suites.contains(&AKM_SAE);
+        let wpa2_compatibility_mode = self.akm_suites.contains(&AKM_PSK);
         let caps_supported = self
             .rsn_capabilities
             .as_ref()
@@ -612,14 +609,10 @@ impl Rsne {
     }
 
     pub fn is_owe_rsn_compatible(&self, security_support: &fidl_common::SecuritySupport) -> bool {
-        let group_data_supported = self.group_data_cipher_suite.as_ref().is_some_and(|cipher| {
-            cipher.has_known_usage()
-                && [cipher::CCMP_128, cipher::GCMP_256].contains(&cipher.suite_type)
-        });
-        let pairwise_supported = self.pairwise_cipher_suites.iter().any(|cipher| {
-            cipher.has_known_usage()
-                && [cipher::CCMP_128, cipher::GCMP_256, cipher::CCMP_256, cipher::GCMP_128]
-                    .contains(&cipher.suite_type)
+        let group_data_supported =
+            matches!(self.group_data_cipher_suite, Some(CIPHER_CCMP_128 | CIPHER_GCMP_256));
+        let pairwise_supported = self.pairwise_cipher_suites.iter().any(|c| {
+            matches!(*c, CIPHER_CCMP_128 | CIPHER_GCMP_256 | CIPHER_CCMP_256 | CIPHER_GCMP_128)
         });
         let akm_supported = self.akm_suites.contains(&AKM_OWE);
         let caps_supported =
@@ -1004,6 +997,95 @@ mod tests {
         let mut a_rsne = Rsne::wpa2_rsne();
         a_rsne.group_data_cipher_suite = Some(CIPHER_GCMP_256);
         assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    // WEP_40 is not one of the accepted ciphers for OWE and should be filtered out.
+    #[test_case(vec![CIPHER_GCMP_128, cipher::Cipher::new_dot11(cipher::WEP_40)], CIPHER_GCMP_128)]
+    // Vendor-specific OUI::MSFT ciphers are disallowed even with an otherwise-valid suite type.
+    #[test_case(
+        vec![CIPHER_GCMP_128, cipher::Cipher { oui: Oui::MSFT, suite_type: cipher::GCMP_256 }],
+        CIPHER_GCMP_128
+    )]
+    // Verify OWE cipher preference order: GCMP-256 > CCMP-128 > CCMP-256 > GCMP-128.
+    // Higher-ranked ciphers are placed first so max_by_key's last-element tie-breaking
+    // also catches accidental duplicate scores.
+    #[test_case(vec![CIPHER_CCMP_256, CIPHER_GCMP_128], CIPHER_CCMP_256)]
+    #[test_case(vec![CIPHER_CCMP_128, CIPHER_CCMP_256], CIPHER_CCMP_128)]
+    #[test_case(vec![CIPHER_GCMP_256, CIPHER_CCMP_128], CIPHER_GCMP_256)]
+    fn test_pairwise_owe_cipher_downgrade(
+        pairwise_ciphers: Vec<cipher::Cipher>,
+        expected_cipher: cipher::Cipher,
+    ) {
+        let a_rsne = Rsne { pairwise_cipher_suites: pairwise_ciphers, ..Rsne::common_owe_rsne() };
+        assert!(a_rsne.is_owe_rsn_compatible(&MFP_SUPPORT_ONLY));
+
+        let s_rsne = a_rsne
+            .derive_owe_s_rsne(&MFP_SUPPORT_ONLY)
+            .expect("could not derive OWE Supplicant RSNE");
+        assert_eq!(s_rsne.pairwise_cipher_suites, vec![expected_cipher]);
+    }
+
+    // WEP_40 is not one of the accepted ciphers for WPA2 and should be filtered out.
+    #[test_case(vec![CIPHER_TKIP, cipher::Cipher::new_dot11(cipher::WEP_40)], CIPHER_TKIP)]
+    // The OUI::MSFT cipher is vendor-specific and can't be used when creating the RSNE.
+    // CIPHER_TKIP is valid for WPA2 and can be accepted.
+    #[test_case(vec![CIPHER_TKIP, cipher::Cipher { oui: Oui::MSFT, suite_type: cipher::CCMP_128 }], CIPHER_TKIP)]
+    // CCMP_128 is ranked higher than TKIP. If both are available, CCMP_128 should be selected.
+    #[test_case(vec![CIPHER_CCMP_128, CIPHER_TKIP], CIPHER_CCMP_128)]
+    fn test_pairwise_wpa2_cipher_downgrades(
+        pairwise_ciphers: Vec<cipher::Cipher>,
+        expected_cipher: cipher::Cipher,
+    ) {
+        let a_rsne = Rsne { pairwise_cipher_suites: pairwise_ciphers, ..Rsne::wpa2_rsne() };
+        assert!(a_rsne.is_wpa2_rsn_compatible(&fake_security_support_empty()));
+
+        let s_rsne = a_rsne
+            .derive_wpa2_s_rsne(&fake_security_support_empty())
+            .expect("could not derive WPA2 Supplicant RSNE");
+        assert_eq!(s_rsne.pairwise_cipher_suites, vec![expected_cipher]);
+    }
+
+    #[test]
+    fn test_pairwise_ciphers_invalid() {
+        let a_rsne = Rsne {
+            // OUI::MSFT is vendor-specific and disallowed. WEP_40 is not accepted for WPA2.
+            pairwise_cipher_suites: vec![
+                cipher::Cipher { oui: Oui::MSFT, suite_type: cipher::CCMP_128 },
+                cipher::Cipher::new_dot11(cipher::WEP_40),
+            ],
+            ..Rsne::wpa2_rsne()
+        };
+        assert!(!a_rsne.is_wpa2_rsn_compatible(&fake_security_support_empty()));
+    }
+
+    #[test]
+    fn test_group_vendor_specific_cipher_invalid() {
+        let a_rsne = Rsne {
+            group_data_cipher_suite: Some(cipher::Cipher {
+                oui: Oui::MSFT,
+                suite_type: cipher::CCMP_128,
+            }),
+            pairwise_cipher_suites: vec![CIPHER_CCMP_128],
+            ..Rsne::wpa3_rsne()
+        };
+        assert!(!a_rsne.is_wpa3_rsn_compatible(&MFP_SUPPORT_ONLY));
+    }
+
+    #[test]
+    fn test_vendor_specific_akm_exclusion() {
+        let wpa2_rsne = Rsne {
+            akm_suites: vec![akm::Akm { oui: Oui::MSFT, suite_type: akm::PSK }],
+            ..Rsne::wpa2_rsne()
+        };
+        assert!(!wpa2_rsne.is_wpa2_rsn_compatible(&fake_security_support_empty()));
+
+        // Vendor-specific PSK must not enable WPA3 transition mode (wpa2_compatibility_mode)
+        // when mgmt_frame_protection_req is false.
+        let wpa3_transition_rsne = Rsne {
+            akm_suites: vec![AKM_SAE, akm::Akm { oui: Oui::MSFT, suite_type: akm::PSK }],
+            ..Rsne::wpa2_wpa3_rsne()
+        };
+        assert!(!wpa3_transition_rsne.is_wpa3_rsn_compatible(&MFP_SUPPORT_ONLY));
     }
 
     #[test]

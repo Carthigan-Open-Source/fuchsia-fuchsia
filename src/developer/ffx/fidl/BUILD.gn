@@ -40,12 +40,8 @@ fidl("fuchsia.developer.ffx") {
   ]
   visibility = [
     ":*",
-    "//build/sdk/meta:*",
     "//src/developer/ffx/*",
     "//src/developer/fuchsia-controller/*",
-    "//src/sys/pkg/lib/*",
     "//tools/fidl/fidlgen_python/tests/*",
-    "//vendor/google/tools/*",
   ]
-  public_deps = [ "//sdk/fidl/fuchsia.net" ]
 }

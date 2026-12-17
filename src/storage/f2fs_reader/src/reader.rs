@@ -699,6 +699,18 @@ mod test {
         assert_eq!(uid, 999);
         assert_eq!(gid, 999);
 
+        let projected_ino =
+            resolve_inode_path(&f2fs, "/a/b/c/projected").await.expect("resolve projected");
+        let inode = Inode::try_load(&f2fs, projected_ino).await.expect("load inode");
+        let project_id = inode.extra.as_ref().expect("extra attr").project_id;
+        assert_eq!(project_id, 123);
+
+        let projected_dir_ino =
+            resolve_inode_path(&f2fs, "/a/b/c/projected_dir").await.expect("resolve projected_dir");
+        let inode = Inode::try_load(&f2fs, projected_dir_ino).await.expect("load inode");
+        let project_id = inode.extra.as_ref().expect("extra attr").project_id;
+        assert_eq!(project_id, 456);
+
         let large_dir = resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
         assert_eq!(f2fs.readdir(large_dir).await.expect("readdir").len(), 2001);
 
@@ -822,24 +834,24 @@ mod test {
         //   $ ls /mnt/fscrypt -lR
 
         // /fscrypt/<a>/<b>/<symlink>
-        let str_a = "1DZZqgAAAADZERBOG5FjADeeW1by2GGc";
-        let str_b = "soKrYAAAAACNxIURAopu1_EibvFnI2AD";
-        let str_symlink = "bthgxgAAAABbTLAdp8BVp4ewUz7x39hJ";
-        let bytes_symlink_content = b"AAAAAAAAAAB7pPeh_urOtrJghrt2aqfN";
-        let str_long_symlink = "c5rW7wAAAABjwCNcpFULs6WZpyOlDfl0";
-        let bytes_long_symlink_content = b"AAAAAAAAAAAphBtRJnru785-4e7kPNzx1IABbsJVqJic_P6yuVpblxo0-34GXRF7dZYFtsXuMkQ_fERFJryG_psJsuwtY4XMNeLJtFQ-_eKHB_Qkw5uq4cuY2Tq9GUwEcj5zbRsr8JY1h0SaZ0TgR-6EO5GhzaAcK5BWKqaHUKoM3vTtgvFPU3zM_-RphKZNvu_c8V-dschsGFtKiy-QfBvnrXVIg0K9cKuy25z46f414XEHcNPYoJR-jD0h";
+        let str_a = "w9QHNwAAAADMmAApjboFfJeuFTnJTa3v";
+        let str_b = "znmS9wAAAAAW5D_suWOBEYkQbf4jGUfQ";
+        let str_symlink = "mzQ2pQAAAABEPa__Thwj6cAtL3SKZOfI";
+        let bytes_symlink_content = b"AAAAAAAAAAALLlmBtUUH0E46j9sAujdC";
+        let str_long_symlink = "DT4BmwAAAABNwEO6qhKXkMMCs34xp3aJ";
+        let bytes_long_symlink_content = b"AAAAAAAAAABKabiVJgDsllHEtHgbclwrUpAt4AglONzFoLx2vLBJBl1LGs1OtuRDPEGtVVWEBAQQACsWJsbbnjIhSyyCYucMl8iulPc1Uy5uEC4J3-8sKmH5rQrrTOF8Wdk0q71PW7hWju3N3-W3Rkjkw00Mo_IgD5oC4Oxogar7wOoo9kGygcawtG5CHQE9wUSiTfhF2XO9vAiaoyfJnedYefpHmRINgCtvkOmxoQSwLPKdz6oqgejZRgFk";
 
         let mut expected: HashSet<_> = [
             // files in fscrypt/ dir.
-            "1DZZqgAAAADZERBOG5FjADeeW1by2GGc",
-            "5ow9NQAAAAAc5DMOz5DzDpqLdhnqO8CL",
-            "9fAYYgAAAAAF-rLxr_Le0vyuq4EEnhQb",
-            "jn9E8wAAAABapz5rb7RRuThDChPlyX9Eix-vXTElMvhIX0S8kokPfCv-pmTF28iHhiH-koRvEvBwn8TO3LaOPQc4TdSFz_46XGwBmIQ5jlF9sQHdNIuLlrqnYrlCzOuwP43H_o0V7miLqqA8wiCNSS2-G5vVPnx4TMkk6dFyZVGkRj9_JOKH0GhO6sgD1JNa2rrCmxPyp0Fn4E7ALY50jyD7NoqMhLTOMGKi3o4HzG4qsNScpGskmm3LkXbD",
-            "Jy7OvAAAAACZ_hz45tHw-n3TW9F9dnB5",
-            "M3l2ewAAAAC1xHTMOkx-1WBZn6Hp-gMS",
-            "pL7pvwAAAABb97Fc6u7EHo26hnepE0vD",
-            "T1BX2gAAAABBp92s-xpO2WNbaGHQXU0X",
-            "_udlmgAAAAAhZExIFulN4GN1LpRVslEv",
+            "aDsMGQAAAADLWSk16tVZuGzf2yTFiibx",
+            "iKOTNgAAAADx6b5Twce73vdC9dIcqeIe",
+            "KtMKAwAAAAA-BNeVdglihupsf4Wi1ef1",
+            "OFG4XwAAAAAO7fpk-Qoj4AjE7VLkGtyR",
+            "QzN1pgAAAAAhgGQaKRcpxXuv5Ez8c0fR2Efc3MlsEJkJoohww92SM6Su67-USv_hW9a3ii_9vXl_IjnWDYBjYmUBrLgmasJtwKgtz8MKsbc4PpBSUs-eLiTmk_3wbdy6f8OR5xtOQacablc1fHMZhwMCMSiEdKOMzZhNnRTjaN9UsTWy2eh69Pb9xzkkh8L8OZoXK6y4lBs0J1p9C_8BCnZ0dR_M7sefdZqL_OkqUvAChYsYSW14ZOTsz4hd",
+            "SLRchwAAAAA3f8mt_nHSuLTk7SMm89Wx",
+            "T1HDCQAAAACX8w8puSmIfGapMp6LoCZA",
+            "VvOe6gAAAAB2wa93mcL06WqE5RFzfJI_",
+            "w9QHNwAAAADMmAApjboFfJeuFTnJTa3v",
         ]
         .into_iter()
         .collect();

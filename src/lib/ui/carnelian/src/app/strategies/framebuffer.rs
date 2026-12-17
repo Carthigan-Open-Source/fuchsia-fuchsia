@@ -188,6 +188,7 @@ pub(crate) struct DisplayDirectAppStrategy<'a> {
     pub app_sender: UnboundedSender<MessageInternal>,
     pub owned: bool,
     pub primary_display: Option<DisplayInfo>,
+    primary_display_only: bool,
     views: HashMap<DisplayId, Vec<ViewKey>>,
     display_power_modes: HashMap<DisplayId, PowerMode>,
     input_listener: Option<UserInputListener>,
@@ -210,6 +211,7 @@ impl<'a> DisplayDirectAppStrategy<'a> {
             app_sender,
             owned: false,
             primary_display: None,
+            primary_display_only: app_config.primary_display_only,
             views: Default::default(),
             display_power_modes: HashMap::new(),
             input_listener: None,
@@ -273,6 +275,13 @@ impl<'a> DisplayDirectAppStrategy<'a> {
         let display_coordinator = self.display_coordinator.as_ref().expect("display_coordinator");
         for display_id in removed {
             let display_id: DisplayId = display_id.into();
+            if self
+                .primary_display
+                .as_ref()
+                .is_some_and(|primary| DisplayId::from(primary.info.id) == display_id)
+            {
+                self.primary_display = None;
+            }
             self.views.remove(&display_id);
             self.display_power_modes.remove(&display_id);
             self.app_sender
@@ -281,6 +290,9 @@ impl<'a> DisplayDirectAppStrategy<'a> {
         }
 
         for info in added {
+            if self.primary_display_only && self.primary_display.is_some() {
+                continue;
+            }
             let _ = display_coordinator.coordinator.set_vsync_enabled(&info.id, true);
             // We use the preferred mode of the first display as the preferred size.
             // This makes it more likely that input events will translate across
@@ -765,5 +777,68 @@ mod tests {
             Ok(MessageInternal::CloseViewsOnDisplay(id)) if id == display_id
         ));
         assert_eq!(strategy.power_mode_for_display(display_id), PowerMode::On);
+    }
+
+    #[test]
+    fn test_primary_display_only_ignores_secondary_displays() {
+        let _exec = fasync::TestExecutor::new();
+        let (coordinator, _stream) =
+            fidl::endpoints::create_proxy_and_stream::<CoordinatorMarker>();
+        let (app_sender, mut app_receiver) = unbounded::<MessageInternal>();
+        let mut config = Config::default();
+        config.primary_display_only = true;
+        let mut strategy = DisplayDirectAppStrategy::new(
+            Some(DisplayCoordinator { coordinator: Rc::new(coordinator) }),
+            &US_QWERTY,
+            app_sender,
+            &config,
+        );
+
+        let make_info = |id: u64, width: u32, height: u32| fidl_fuchsia_hardware_display::Info {
+            id: fidl_fuchsia_hardware_display_types::DisplayId { value: id },
+            modes: vec![fidl_fuchsia_hardware_display_types::Mode {
+                active_area: fidl_fuchsia_math::SizeU { width, height },
+                refresh_rate_millihertz: 60_000,
+                flags: fidl_fuchsia_hardware_display_types::ModeFlags::empty(),
+            }],
+            mode_vrr_configs: vec![],
+            pixel_format: vec![],
+            manufacturer_name: String::new(),
+            monitor_name: String::new(),
+            monitor_serial: String::new(),
+            horizontal_size_mm: 0,
+            vertical_size_mm: 0,
+            using_fallback_size: false,
+            max_layer_count: 1,
+        };
+
+        let (_proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<CoordinatorListenerMarker>();
+        strategy.handle_display_coordinator_event(CoordinatorListenerRequest::OnDisplaysChanged {
+            added: vec![make_info(1, 800, 600), make_info(2, 1024, 768)],
+            removed: vec![],
+            control_handle: stream.control_handle(),
+        });
+
+        // Only the primary display (id=1) should emit a CreateView message.
+        let first = app_receiver.try_recv().expect("primary CreateView");
+        assert!(matches!(
+            first,
+            MessageInternal::CreateView(ViewStrategyParams::DisplayDirect(params))
+                if params.info.id.value == 1
+        ));
+        assert!(app_receiver.try_recv().is_err(), "secondary display must be ignored");
+
+        // Removing the primary display clears primary_display so a replacement can attach.
+        strategy.handle_display_coordinator_event(CoordinatorListenerRequest::OnDisplaysChanged {
+            added: vec![],
+            removed: vec![fidl_fuchsia_hardware_display_types::DisplayId { value: 1 }],
+            control_handle: stream.control_handle(),
+        });
+        assert!(strategy.primary_display.is_none());
+        assert!(matches!(
+            app_receiver.try_recv(),
+            Ok(MessageInternal::CloseViewsOnDisplay(id)) if id == DisplayId(1)
+        ));
     }
 }

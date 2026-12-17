@@ -35,6 +35,19 @@ use verify_ssh_keys::{DefaultKeyVerifier, VerifySshKeys};
 
 const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) fn colors_for_context(ctx: &EnvironmentContext) -> Colors {
+    if ctx.is_strict() { Colors::disabled() } else { Colors::current() }
+}
+
+pub(crate) fn is_missing_or_strict_ignored_config_err(err: &ffx_config::api::ConfigError) -> bool {
+    matches!(
+        err,
+        ffx_config::api::ConfigError::KeyNotFound
+            | ffx_config::api::ConfigError::NoValueSet(_)
+            | ffx_config::api::ConfigError::BadValue { .. }
+    )
+}
+
 pub async fn ffx_diagnostics_analytics<N>(notifier: &mut N) -> fho::Result<()>
 where
     N: Notifier + std::marker::Unpin,
@@ -166,14 +179,14 @@ pub(crate) fn read_proxy_connect_timeout<N: Notifier>(
 }
 
 pub(crate) fn write_transport_preamble<N: Notifier>(
-    _ctx: &EnvironmentContext,
+    ctx: &EnvironmentContext,
     transport_label: &str,
     input: &TargetHandle,
     notifier: &mut N,
 ) -> anyhow::Result<()> {
     let state_str = ffx_diagnostics_formatting::format_target_state(&input.state);
     if let Some(name) = &input.node_name {
-        let colors = Colors::current();
+        let colors = colors_for_context(ctx);
         let safe_name = TermSafe::from_str_escaped(name);
         notifier.info(format!(
             "Attempting to connect {transport_label} to device node: \"{}{}{}\" {state_str}",
@@ -310,7 +323,7 @@ where
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    let colors = Colors::current();
+    let colors = colors_for_context(env_context);
     if info_bits.is_empty() {
         notifier
             .on_success("Connected to Remote Control Service (device product info unavailable).")?;
@@ -570,6 +583,7 @@ pub(crate) mod test_utils {
 mod test {
     use super::*;
     use fdomain_fuchsia_developer_remotecontrol as fidl_rcs;
+    use ffx_config::environment::ExecutableKind;
     use test_utils::{FakeUsbTargetOptions, spawn_fake_usb_target};
 
     #[fuchsia::test]
@@ -593,6 +607,98 @@ mod test {
         assert!(output.contains("through USB VSOCK"), "Got: {output}");
         assert!(output.contains("usb-product"), "Got: {output}");
         assert!(output.contains("All checks passed."), "Got: {output}");
+    }
+
+    #[fuchsia::test]
+    async fn test_run_diagnostics_strict_usb_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("ffx_usb.sock");
+        let target = spawn_fake_usb_target(socket_path.clone(), FakeUsbTargetOptions::default());
+
+        let config_map = [
+            ("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": socket_path })),
+            (
+                "target".to_owned(),
+                serde_json::json!({ "default": format!("usb:cid:{}", target.cid) }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        run_diagnostics(&strict_ctx, &mut notifier, Duration::from_secs(2))
+            .await
+            .expect("strict usb:cid diagnostics should succeed");
+        let output: String = notifier.into();
+        assert!(!output.contains('\x1b'), "strict output must not contain ANSI escapes");
+        assert!(output.contains("Using explicit target address"), "Got: {output}");
+        assert!(output.contains("usb-product"), "Got: {output}");
+    }
+
+    #[fuchsia::test]
+    async fn test_run_diagnostics_strict_id_from_registered_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("ffx_usb.sock");
+        let target = spawn_fake_usb_target(socket_path.clone(), FakeUsbTargetOptions::default());
+
+        let shared_dir = dir.path().join("shared");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::write(
+            shared_dir.join("targets.json"),
+            serde_json::to_string(&serde_json::json!([{
+                "id": target.serial,
+                "address": format!("usb:cid:{}", target.cid),
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config_map = [
+            ("shared_data".to_owned(), serde_json::json!(shared_dir)),
+            ("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": socket_path })),
+            (
+                "target".to_owned(),
+                serde_json::json!({ "default": format!("id:{}", target.serial) }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        run_diagnostics(&strict_ctx, &mut notifier, Duration::from_secs(2))
+            .await
+            .expect("strict id: resolution via targets.json should succeed");
+        let output: String = notifier.into();
+        assert!(output.contains("Checking registered targets"), "Got: {output}");
+        assert!(output.contains("usb-product"), "Got: {output}");
+    }
+
+    #[fuchsia::test]
+    async fn test_run_diagnostics_strict_serial_without_targets_json_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("ffx_usb.sock");
+        let target = spawn_fake_usb_target(socket_path.clone(), FakeUsbTargetOptions::default());
+
+        let config_map = [
+            ("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": socket_path })),
+            (
+                "target".to_owned(),
+                serde_json::json!({ "default": format!("serial:{}", target.serial) }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        run_diagnostics(&strict_ctx, &mut notifier, Duration::from_secs(2))
+            .await
+            .expect("strict serial: fallback to USB discovery should succeed");
+        let output: String = notifier.into();
+        assert!(output.contains("Got USB VSOCK event"), "Got: {output}");
+        assert!(output.contains("usb-product"), "Got: {output}");
     }
 
     #[fuchsia::test]

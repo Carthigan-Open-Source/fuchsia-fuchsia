@@ -1,7 +1,7 @@
 Name: Scudo, GWP-ASan
 URL: https://github.com/llvm/llvm-project
 Original URL: https://llvm.org/docs/ScudoHardenedAllocator.html
-Revision: 49f3ac17d9c5487200c98738b2c746e949cb1a76
+Revision: ec0ba1537695d6fa25dfebffce5ccfdb5b4ec27d
 Security Critical: yes
 
 License: Apache-2.0-with-LLVM-Exception, MIT, NCSA

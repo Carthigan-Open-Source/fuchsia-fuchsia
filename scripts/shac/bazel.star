@@ -98,6 +98,7 @@ def _run_bazel_lint_check(
         *,
         applies_to_globs,
         descendant_trigger_globs = None,
+        sibling_trigger_globs = None,
         enforcement = _ENFORCEMENT_ALL,
         subrepo_enforcement = None):
     """Runs a Python AST Bazel lint rule on affected files in `ctx`."""
@@ -127,6 +128,23 @@ def _run_bazel_lint_check(
             seen_files = set(files)
             for f in ctx.scm.all_files(glob = descendant_globs + _EXCLUDED_GLOBS):
                 if f not in seen_files:
+                    files.append(f)
+                    seen_files.add(f)
+    if sibling_trigger_globs:
+        trigger_affected = ctx.scm.affected_files(
+            glob = sibling_trigger_globs + _EXCLUDED_GLOBS,
+            include_deleted = True,
+        )
+        trigger_dirs = set([
+            f.rsplit("/", 1)[0] if "/" in f else ""
+            for f, meta in trigger_affected.items()
+            if meta.action
+        ])
+        if trigger_dirs:
+            seen_files = set(files)
+            for f in ctx.scm.all_files(glob = applies_to_globs + _EXCLUDED_GLOBS):
+                d = f.rsplit("/", 1)[0] if "/" in f else ""
+                if d in trigger_dirs and f not in seen_files:
                     files.append(f)
                     seen_files.add(f)
     if not files:
@@ -215,9 +233,9 @@ def _run_bazel_lint_check(
         # to "warning" on untouched files.
         if effective_enforcement == _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY and level == "error":
             if filepath not in affected:
-                # Untouched descendant files added by `descendant_trigger_globs`
-                # stay warnings during rollout so races with pre-existing
-                # descendant violations do not fail unrelated ancestor edits.
+                # Untouched files added by `descendant_trigger_globs` or
+                # `sibling_trigger_globs` stay warnings during rollout so races
+                # with pre-existing violations do not fail unrelated edits.
                 touches_changed_line = False
             elif line:
                 if filepath not in changed_lines_by_file:
@@ -261,6 +279,7 @@ def _make_bazel_lint_check(
         *,
         applies_to_globs,
         descendant_trigger_globs = None,
+        sibling_trigger_globs = None,
         enforcement = _ENFORCEMENT_ALL,
         subrepo_enforcement = None):
     """Creates a shac check that runs a Python AST Bazel lint rule.
@@ -273,6 +292,9 @@ def _make_bazel_lint_check(
         files matching `applies_to_globs` in the same directory or below. This
         should almost never be used; prefer normal affected-file checks unless
         editing an ancestor file can invalidate untouched descendants.
+      sibling_trigger_globs: Optional list of file globs (e.g. `["BUILD.gn"]`)
+        whose modified or deleted files trigger checking all existing files
+        matching `applies_to_globs` in the same directory (including the root).
       enforcement: Controls how findings on unchanged lines and untouched files
         are handled:
         - "all" (default): Enforces the check across whole affected files,
@@ -310,11 +332,16 @@ def _make_bazel_lint_check(
             check_name,
             applies_to_globs = applies_to_globs,
             descendant_trigger_globs = descendant_trigger_globs,
+            sibling_trigger_globs = sibling_trigger_globs,
             enforcement = enforcement,
             subrepo_enforcement = subrepo_enforcement,
         )
 
     return shac.check(_impl, name = check_name, formatter = False)
+
+# Exported for //scripts/shac/bazel_migration.star; see
+# TODO(https://fxbug.dev/565897544) above.
+make_bazel_lint_check = _make_bazel_lint_check
 
 def _bazel_no_repo_rules_canonical_names(ctx):
     """Rejects hardcoded canonical names of `use_repo_rule()` repositories.
@@ -787,4 +814,6 @@ def register_bazel_checks():
     shac.register_check(_bazel_test_visibility)
     shac.register_check(_bazel_vendor_paths)
     shac.register_check(_bazel_visibility_for_public_by_default_types)
+    # Migration-only checks (e.g. `_bazel_migration_unused_bazel2gn_metadata`)
+    # are registered in //scripts/shac/bazel_migration.star.
     # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)

@@ -15,4 +15,5 @@
 pub mod args;
 pub mod egress_policy;
 pub mod host_netstack;
+pub mod target_setup;
 pub mod transport;

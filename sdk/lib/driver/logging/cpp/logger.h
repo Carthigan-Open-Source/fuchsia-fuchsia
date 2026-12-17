@@ -42,7 +42,8 @@
 #define FDF_LOGL(severity, logger, msg...) \
   (logger).logf((FUCHSIA_LOG_##severity), nullptr, __FILE__, __LINE__, msg)
 
-#define FDF_LOG(severity, msg...) FDF_LOGL(severity, *fdf::Logger::GlobalInstance(), msg)
+#define FDF_LOG(severity, msg...) \
+  ::fdf_internal::GlobalLogf((FUCHSIA_LOG_##severity), nullptr, __FILE__, __LINE__, msg)
 
 #if __cplusplus >= 202002L
 
@@ -64,6 +65,43 @@
     }                                                                                    \
   } while (0)
 #endif  // (FUCHSIA_API_LEVEL_AT_LEAST(HEAD) || HOST_LOGGING) && __cplusplus >= 202002L
+
+namespace fdf {
+class Logger;
+}  // namespace fdf
+
+namespace fdf_internal {
+
+// Keeps the global logger in use for as long as this object lives, which is one logging call.
+// `fdf::Logger::SetGlobalInstance()` does not return while such an object still refers to the
+// logger it replaced, so that logger can be destroyed straight afterwards even if other threads
+// were logging through it. The global logging macros and functions use this; code that calls
+// `fdf::Logger::GlobalInstance()` directly does not get this protection.
+class GlobalLoggerRef {
+ public:
+  GlobalLoggerRef();
+  ~GlobalLoggerRef();
+
+  GlobalLoggerRef(const GlobalLoggerRef&) = delete;
+  GlobalLoggerRef& operator=(const GlobalLoggerRef&) = delete;
+
+  fdf::Logger& operator*() const { return *logger_; }
+  fdf::Logger* operator->() const { return logger_; }
+
+ private:
+  fdf::Logger* logger_;
+  uint32_t slot_;
+};
+
+void GlobalLogf(FuchsiaLogSeverity severity, const char* tag, const char* file, int line,
+                const char* msg, ...) __PRINTFLIKE(5, 6);
+
+#if __cplusplus >= 202002L
+void GlobalVlog(FuchsiaLogSeverity severity, const char* tag, const char* file, int line,
+                std::string_view fmt, std::format_args args);
+#endif
+
+}  // namespace fdf_internal
 
 namespace fdf {
 
@@ -107,7 +145,13 @@ class Logger final {
       ZX_DEPRECATED_SINCE(1, 24, "Use Create2 which will return a no-op logger instead of failing");
 #endif  // !HOST_LOGGING
 
+  // Returns the current global logger without guarding against concurrent replacement.
+  // `SetGlobalInstance()` does not wait for callers using the returned pointer, so prefer
+  // `FDF_LOG`, `FDF_SLOG`, `fdf::info` (and friends), or an instance logger instead.
   static Logger* GlobalInstance();
+  // Sets the logger that the logging macros and functions use. Returns once no logging call that
+  // was already in progress on another thread is still using the previous logger, so the caller
+  // may destroy that logger afterwards. Must not be called from within a logging call.
   static void SetGlobalInstance(Logger*);
   static bool HasGlobalInstance();
 
@@ -222,7 +266,9 @@ template <typename... Args>
 struct trace {
   trace(std::format_string<Args...> fmt, Args&&... args,
         const std::source_location& loc = std::source_location::current()) {
-    fdf::Logger::GlobalInstance()->log(FUCHSIA_LOG_TRACE, loc, fmt, std::forward<Args>(args)...);
+    fdf_internal::GlobalVlog(FUCHSIA_LOG_TRACE, nullptr, loc.file_name(),
+                             static_cast<int>(loc.line()), fmt.get(),
+                             std::make_format_args(args...));
   }
 };
 
@@ -233,7 +279,9 @@ template <typename... Args>
 struct debug {
   debug(std::format_string<Args...> fmt, Args&&... args,
         const std::source_location& loc = std::source_location::current()) {
-    fdf::Logger::GlobalInstance()->log(FUCHSIA_LOG_DEBUG, loc, fmt, std::forward<Args>(args)...);
+    fdf_internal::GlobalVlog(FUCHSIA_LOG_DEBUG, nullptr, loc.file_name(),
+                             static_cast<int>(loc.line()), fmt.get(),
+                             std::make_format_args(args...));
   }
 };
 
@@ -244,7 +292,9 @@ template <typename... Args>
 struct info {
   info(std::format_string<Args...> fmt, Args&&... args,
        const std::source_location& loc = std::source_location::current()) {
-    fdf::Logger::GlobalInstance()->log(FUCHSIA_LOG_INFO, loc, fmt, std::forward<Args>(args)...);
+    fdf_internal::GlobalVlog(FUCHSIA_LOG_INFO, nullptr, loc.file_name(),
+                             static_cast<int>(loc.line()), fmt.get(),
+                             std::make_format_args(args...));
   }
 };
 
@@ -255,7 +305,9 @@ template <typename... Args>
 struct warn {
   warn(std::format_string<Args...> fmt, Args&&... args,
        const std::source_location& loc = std::source_location::current()) {
-    fdf::Logger::GlobalInstance()->log(FUCHSIA_LOG_WARNING, loc, fmt, std::forward<Args>(args)...);
+    fdf_internal::GlobalVlog(FUCHSIA_LOG_WARNING, nullptr, loc.file_name(),
+                             static_cast<int>(loc.line()), fmt.get(),
+                             std::make_format_args(args...));
   }
 };
 
@@ -266,7 +318,9 @@ template <typename... Args>
 struct error {
   error(std::format_string<Args...> fmt, Args&&... args,
         const std::source_location& loc = std::source_location::current()) {
-    fdf::Logger::GlobalInstance()->log(FUCHSIA_LOG_ERROR, loc, fmt, std::forward<Args>(args)...);
+    fdf_internal::GlobalVlog(FUCHSIA_LOG_ERROR, nullptr, loc.file_name(),
+                             static_cast<int>(loc.line()), fmt.get(),
+                             std::make_format_args(args...));
   }
 };
 
@@ -277,7 +331,9 @@ template <typename... Args>
 struct fatal {
   fatal(std::format_string<Args...> fmt, Args&&... args,
         const std::source_location& loc = std::source_location::current()) {
-    fdf::Logger::GlobalInstance()->log(FUCHSIA_LOG_ERROR, loc, fmt, std::forward<Args>(args)...);
+    fdf_internal::GlobalVlog(FUCHSIA_LOG_ERROR, nullptr, loc.file_name(),
+                             static_cast<int>(loc.line()), fmt.get(),
+                             std::make_format_args(args...));
   }
 };
 

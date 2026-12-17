@@ -7,6 +7,8 @@
 
 #include <lib/driver/logging/cpp/logger.h>
 
+#include <utility>
+
 namespace fdf_internal {
 
 static inline std::optional<std::string_view> FromCString(const char* value) {
@@ -174,6 +176,13 @@ static void fx_slog(fdf::Logger& logger, FuchsiaLogSeverity severity, const char
   }
   MakeValue(msg, MakeKV<Args...>(std::make_tuple(args...)))
       .LogNew(logger, severity, file, line, nullptr);
+}
+
+template <typename Msg, typename... Args>
+static void fx_slog_global(FuchsiaLogSeverity severity, const char* file, int line, Msg msg,
+                           Args... args) {
+  GlobalLoggerRef logger;
+  fx_slog(*logger, severity, file, line, msg, std::move(args)...);
 }
 
 }  // namespace fdf_internal

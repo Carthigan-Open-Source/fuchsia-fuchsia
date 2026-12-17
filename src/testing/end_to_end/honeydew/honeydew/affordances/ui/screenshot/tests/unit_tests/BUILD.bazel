@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "screenshot_test",
+    testonly = True,
+    srcs = ["screenshot_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/pypng",
+    ],
+)
+
+host_py_test(
+    name = "types_test",
+    testonly = True,
+    srcs = ["types_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests/resources",
+        "//third_party/parameterized",
+        "//third_party/pypng",
+    ],
+)

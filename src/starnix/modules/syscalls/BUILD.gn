@@ -34,14 +34,30 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("syscalls") {
   sources = [
+    "access.rs",
+    "aio.rs",
+    "dir.rs",
+    "epoll.rs",
+    "eventfd.rs",
+    "fd.rs",
+    "file.rs",
+    "io.rs",
     "lib.rs",
     "misc.rs",
     "mm.rs",
+    "mount.rs",
+    "open.rs",
+    "pidfd.rs",
+    "poll.rs",
     "reboot.rs",
     "sched.rs",
     "signals.rs",
+    "splice.rs",
+    "stat.rs",
+    "sync.rs",
     "task.rs",
     "time.rs",
+    "xattr.rs",
   ]
   crate_name = "starnix_modules_syscalls"
   source_root = "lib.rs"
@@ -59,6 +75,7 @@ rustc_library("syscalls") {
     "//src/lib/fuchsia-rcu",
     "//src/lib/fuchsia-runtime",
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/fs_args",
     "//src/starnix/lib/linux_uapi",
     "//src/starnix/lib/starnix_crypto",
     "//src/starnix/lib/starnix_logging",
@@ -74,14 +91,30 @@ rustc_library("syscalls") {
 
 rustc_test("syscalls_test") {
   sources = [
+    "access.rs",
+    "aio.rs",
+    "dir.rs",
+    "epoll.rs",
+    "eventfd.rs",
+    "fd.rs",
+    "file.rs",
+    "io.rs",
     "lib.rs",
     "misc.rs",
     "mm.rs",
+    "mount.rs",
+    "open.rs",
+    "pidfd.rs",
+    "poll.rs",
     "reboot.rs",
     "sched.rs",
     "signals.rs",
+    "splice.rs",
+    "stat.rs",
+    "sync.rs",
     "task.rs",
     "time.rs",
+    "xattr.rs",
   ]
   source_root = "lib.rs"
   edition = "2024"
@@ -94,6 +127,7 @@ rustc_test("syscalls_test") {
     "//src/lib/fuchsia-rcu",
     "//src/lib/fuchsia-runtime",
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/fs_args",
     "//src/starnix/lib/linux_uapi",
     "//src/starnix/lib/starnix_crypto",
     "//src/starnix/lib/starnix_logging",

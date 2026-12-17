@@ -73,6 +73,7 @@ rustc_bindgen(
     name = "test_bindgen_gen",
     testonly = True,
     additional_bindgen_flags = ["--clang-macro-fallback"],
+    additional_clang_flags = ["-Werror"],
     explicit_padding = False,
     fuchsia_api_level = "HEAD",
     headers = ["//build/bazel/rules/rust/tests/test_bindgen.h"],

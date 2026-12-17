@@ -1187,20 +1187,15 @@ impl UfsDriver {
         let scope = fasync::Scope::new();
 
         let controller = Arc::new(UfsController::new(mmio));
-        let descriptor_cache_policy =
-            if io_coherent_dma { zx::CachePolicy::Cached } else { zx::CachePolicy::UnCached };
-        let processor = match TransferRequestProcessor::new_with_cache_policy(
-            &bti,
-            Arc::clone(&controller),
-            descriptor_cache_policy,
-        ) {
-            Ok(processor) => Arc::new(processor),
-            Err(status) => {
-                error!(status:%; "Failed to create transfer request processor");
-                scope.cancel().await;
-                return Err(status.into());
-            }
-        };
+        let processor =
+            match TransferRequestProcessor::new(&bti, Arc::clone(&controller), io_coherent_dma) {
+                Ok(processor) => Arc::new(processor),
+                Err(status) => {
+                    error!(status:%; "Failed to create transfer request processor");
+                    scope.cancel().await;
+                    return Err(status.into());
+                }
+            };
         let device_manager = DeviceManager::new(quirks);
         Self::apply_timeout_config(&processor, &config);
         let power = Arc::new(PowerControl::new(
@@ -2070,7 +2065,7 @@ mod tests {
         vmo.write(&HCS_ACTIVE_LINK.to_le_bytes(), HostControllerStatusReg::OFFSET as u64).unwrap();
         let mmio = map_vmo(&vmo, MMIO_SIZE);
         let controller = Arc::new(UfsController::new(mmio));
-        let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+        let processor = Arc::new(TransferRequestProcessor::new(&bti, controller, false).unwrap());
         processor.init().unwrap();
         (vmo, processor)
     }
@@ -2492,7 +2487,7 @@ mod tests {
         let mmio = crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)
             .with_power_domain(Arc::clone(&phy_powered));
         let controller = Arc::new(UfsController::new(mmio));
-        let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+        let processor = Arc::new(TransferRequestProcessor::new(&bti, controller, false).unwrap());
         processor.init().unwrap();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
@@ -2868,7 +2863,7 @@ mod tests {
             .with_power_domain(Arc::clone(&phy_powered));
         let controller = Arc::new(UfsController::new(mmio));
         let processor =
-            Arc::new(TransferRequestProcessor::new(&bti, Arc::clone(&controller)).unwrap());
+            Arc::new(TransferRequestProcessor::new(&bti, Arc::clone(&controller), false).unwrap());
         let power =
             PowerControl::new(DeviceManager::new(HostQuirks::default()), processor, None, ());
         let mut guard = power.lock().await;
@@ -4245,7 +4240,8 @@ mod tests {
                 crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)
                     .with_power_domain(Arc::clone(&phy_powered));
             let controller = Arc::new(UfsController::new(mmio));
-            let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+            let processor =
+                Arc::new(TransferRequestProcessor::new(&bti, controller, false).unwrap());
             processor.init().unwrap();
             let utp = fake_utp(&mmio_vmo, &processor);
 
@@ -4308,7 +4304,8 @@ mod tests {
                 crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)
                     .with_power_domain(Arc::clone(&phy_powered));
             let controller = Arc::new(UfsController::new(mmio));
-            let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+            let processor =
+                Arc::new(TransferRequestProcessor::new(&bti, controller, false).unwrap());
             processor.init().unwrap();
 
             let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
@@ -4426,7 +4423,7 @@ mod tests {
         let mmio = map_mmio(mmio_vmo, 0, MIN_MMIO_SIZE).unwrap();
         let controller = Arc::new(UfsController::new(mmio));
         let processor =
-            Arc::new(TransferRequestProcessor::new(&bti, Arc::clone(&controller)).unwrap());
+            Arc::new(TransferRequestProcessor::new(&bti, Arc::clone(&controller), false).unwrap());
         processor.init().unwrap();
         let scope = fasync::Scope::new();
         let power = Arc::new(PowerControl::new(
@@ -5020,7 +5017,8 @@ mod tests {
                 crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)
                     .with_power_domain(Arc::clone(&phy_powered));
             let controller = Arc::new(UfsController::new(mmio));
-            let processor2 = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+            let processor2 =
+                Arc::new(TransferRequestProcessor::new(&bti, controller, false).unwrap());
             processor2.init().unwrap();
             assert_eq!(processor2.controller().enable_inline_crypto(), 64);
 

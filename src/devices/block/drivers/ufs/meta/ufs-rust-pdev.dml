@@ -14,12 +14,12 @@
             properties: {
                 // Map the UTP transfer request list and command descriptors with
                 // CachePolicy::Cached and rely on hardware cache coherency with no explicit
-                // descriptor cache maintenance. Must ONLY be enabled when host-controller DMA is
-                // hardware-coherent with CPU caches; enabling it on a non-coherent host risks data
-                // corruption and lost-OCS races on shared cache lines.
+                // descriptor or client data-VMO cache maintenance. Must ONLY be enabled when
+                // host-controller DMA is hardware-coherent with CPU caches; enabling it on a
+                // non-coherent host risks data corruption and lost-OCS races on shared cache lines.
                 io_coherent_dma: {
                     type: "bool",
-                    description: "DMA is coherent with CPU caches; map descriptors cached.",
+                    description: "DMA is coherent with CPU caches; skip cache maintenance.",
                 },
 
                 // Increment local PA_TActivate by 1 PA_Granularity unit after link startup on host

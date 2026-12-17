@@ -12,6 +12,8 @@
 #include <memory>
 #include <optional>
 
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
+
 namespace flatland {
 namespace {
 
@@ -148,30 +150,13 @@ fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetad
     return fpromise::make_error_promise();
   }
 
-  const auto& sysmem_info = collection.GetSysmemInfo();
-  const auto vmo_count = sysmem_info.buffers().value().size();
-  const auto& image_constraints = sysmem_info.settings().value().image_format_constraints().value();
-
-  if (metadata.vmo_index >= vmo_count) {
-    FX_LOGS(ERROR) << "ImportBufferImage failed, vmo_index " << metadata.vmo_index
-                   << " must be less than vmo_count " << vmo_count;
+  const auto constraints = ExtractValidatedSysmemImageConstraints(collection.GetSysmemInfo());
+  if (!constraints.has_value()) {
     return fpromise::make_error_promise();
   }
-
-  if (metadata.width < image_constraints.min_size().value().width() ||
-      metadata.width > image_constraints.max_size().value().width()) {
-    FX_LOGS(ERROR) << "ImportBufferImage failed, width " << metadata.width
-                   << " is not within valid range [" << image_constraints.min_size().value().width()
-                   << "," << image_constraints.max_size().value().width() << "]";
-    return fpromise::make_error_promise();
-  }
-
-  if (metadata.height < image_constraints.min_size().value().height() ||
-      metadata.height > image_constraints.max_size().value().height()) {
-    FX_LOGS(ERROR) << "ImportBufferImage failed, height " << metadata.height
-                   << " is not within valid range ["
-                   << image_constraints.min_size().value().height() << ","
-                   << image_constraints.max_size().value().height() << "]";
+  if (const auto violation = ValidateImageMetadataAgainstConstraints(metadata, *constraints);
+      violation.has_value()) {
+    LogImageConstraintViolation(*violation, metadata, *constraints);
     return fpromise::make_error_promise();
   }
 

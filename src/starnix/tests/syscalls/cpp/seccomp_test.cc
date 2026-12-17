@@ -26,6 +26,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/audit.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 
@@ -38,6 +39,7 @@
 #endif
 
 #include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -294,17 +296,16 @@ TEST(SeccompTest, BadArgs) {
 
 // Test to attempt to install filter without the right caps.
 TEST(SeccompTest, BadNoNewPrivs) {
-  // Skip this test if we are root.
-  if (test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Skipped privs test because running as root";
+  // Running in locked down mode with no new privs already set - skip.
+  if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1) {
+    GTEST_SKIP() << "Skipped privs test because privs already set";
   }
 
   test_helper::ForkHelper helper;
   helper.OnlyWaitForForkedChildren();
   helper.RunInForkedProcess([] {
-    // Running in locked down mode with no new privs already set - skip.
-    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1) {
-      GTEST_SKIP() << "Skipped privs test because privs already set";
+    if (test_helper::HasSysAdmin()) {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
     }
     sock_filter filter[] = {
         // A = seccomp_data.nr

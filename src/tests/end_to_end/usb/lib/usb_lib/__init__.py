@@ -4,6 +4,7 @@
 
 """Fuchsia USB End-to-End Test Common Library."""
 
+from . import cdc_ssh
 from .battery_metrics import (
     AndroidBatteryStatus,
     BatteryStatusSnapshot,
@@ -112,6 +113,7 @@ __all__ = [
     "assert_no_dwc3_unhandled_irq_storm",
     "assert_no_irq_storm",
     "build_config_matrix",
+    "cdc_ssh",
     "check_adb_traffic",
     "check_cdc_traffic",
     "collect_battery_status_with_retry",

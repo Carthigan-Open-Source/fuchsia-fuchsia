@@ -78,6 +78,10 @@ pub enum TransportConnectorProviderError {
     },
     #[error("Target handle does not have a {endpoint_kind}: {state}")]
     MissingEndpoint { endpoint_kind: &'static str, state: discovery::TargetState },
+    #[error(
+        "USB driver socket path ('{key}') is not configured in strict mode. Pass '-c {key}=<path>'."
+    )]
+    SocketPathRequiredInStrictMode { key: &'static str },
     #[error("Failed to read '{key}' from config", key = usb_driver_api::CONFIG_USB_SOCKET_PATH)]
     UsbSocketPathConfig(#[source] ffx_config::api::ConfigError),
     #[error("Failed to create USB connector")]
@@ -163,9 +167,34 @@ impl TransportConnectorProvider for DefaultTransportConnectorProvider {
                     }
                     .into());
                 };
-                let socket_path: PathBuf = ctx
-                    .get(usb_driver_api::CONFIG_USB_SOCKET_PATH)
-                    .map_err(TransportConnectorProviderError::UsbSocketPathConfig)?;
+                let socket_path: PathBuf =
+                    match ctx.get::<PathBuf, _>(usb_driver_api::CONFIG_USB_SOCKET_PATH) {
+                        Ok(path) if !ctx.is_strict() || !path.as_os_str().is_empty() => path,
+                        Ok(_) => {
+                            return Err(
+                                TransportConnectorProviderError::SocketPathRequiredInStrictMode {
+                                    key: usb_driver_api::CONFIG_USB_SOCKET_PATH,
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(err)
+                            if ctx.is_strict()
+                                && crate::is_missing_or_strict_ignored_config_err(&err) =>
+                        {
+                            return Err(
+                                TransportConnectorProviderError::SocketPathRequiredInStrictMode {
+                                    key: usb_driver_api::CONFIG_USB_SOCKET_PATH,
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(err) => {
+                            return Err(
+                                TransportConnectorProviderError::UsbSocketPathConfig(err).into()
+                            );
+                        }
+                    };
                 notifier
                     .info(format!(
                         "Connecting to USB VSOCK CID {cid} via driver socket {}...",
@@ -515,5 +544,65 @@ mod test {
         let output: String = notifier.into();
         assert!(output.contains("Connecting to USB VSOCK CID"), "Got: {output}");
         assert!(output.contains("SUCCESS"), "Got: {output}");
+    }
+
+    #[fuchsia::test]
+    async fn test_connect_usb_strict_requires_socket_path() {
+        let provider = DefaultTransportConnectorProvider::new(DirectTransport::UsbVsock);
+        let handle = TargetHandle {
+            node_name: Some("usb-strict".to_string()),
+            state: TargetState::Product { addrs: vec![TargetAddr::UsbCtx(7)], serial: None },
+            manual: false,
+        };
+
+        for config_map in [
+            ffx_config::ConfigMap::new(),
+            [("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": "" }))]
+                .into_iter()
+                .collect(),
+        ] {
+            let strict_ctx = EnvironmentContext::strict(
+                ffx_config::environment::ExecutableKind::Test,
+                config_map,
+            )
+            .unwrap();
+            let mut notifier = ffx_diagnostics::StringNotifier::new();
+            let err = format!(
+                "{:#}",
+                ConnectTransport::new(&strict_ctx, &provider)
+                    .check_with_notifier(handle.clone(), &mut notifier)
+                    .await
+                    .unwrap_err()
+            );
+            assert!(err.contains(usb_driver_api::CONFIG_USB_SOCKET_PATH), "Got: {err}");
+            assert!(err.contains("strict mode"), "Got: {err}");
+        }
+
+        let invalid_config_map =
+            [("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": 123 }))]
+                .into_iter()
+                .collect();
+        let invalid_strict_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            invalid_config_map,
+        )
+        .unwrap();
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        let err = format!(
+            "{:#}",
+            ConnectTransport::new(&invalid_strict_ctx, &provider)
+                .check_with_notifier(handle, &mut notifier)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.contains(&format!(
+                "Failed to read '{}' from config",
+                usb_driver_api::CONFIG_USB_SOCKET_PATH
+            )),
+            "Got: {err}"
+        );
+        assert!(err.contains("Conversion"), "Got: {err}");
+        assert!(!err.contains("not configured in strict mode"), "Got: {err}");
     }
 }

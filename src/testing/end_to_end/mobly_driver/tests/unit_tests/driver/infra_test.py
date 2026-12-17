@@ -238,6 +238,124 @@ class InfraMoblyDriverTest(unittest.TestCase):
         )
         self.assertNotIn("auxiliary_devices", controllers["AccessPoint"][0])
 
+    @patch.dict(os.environ, {"DMC_PATH": "/tmp/dmc"}, clear=True)
+    @patch("mobly_driver.driver.common.read_json_from_file")
+    def test_generate_test_config_with_dmc_preserves_use_cable_breaker(
+        self,
+        mock_read_json: Any,
+    ) -> None:
+        """Verifies DMC_PATH does not overwrite user-configured cable-breaker usb_power_hub."""
+        mock_read_json.return_value = [
+            {"type": "FuchsiaDevice", "nodename": "dut-1"},
+        ]
+        honeydew_config = {
+            **_HONEYDEW_CONFIG,
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": True,
+                },
+            },
+        }
+        driver = infra.InfraDriver(
+            tb_json_path="tb/json/path",
+            honeydew_config=honeydew_config,
+            output_path="/tmp/out",
+        )
+        parsed = yaml.safe_load(driver.generate_test_config())
+        aux = parsed["TestBeds"][0]["Controllers"]["FuchsiaDevice"][0][
+            "honeydew_config"
+        ]["auxiliary_devices"]
+        self.assertEqual(aux["usb_power_hub"], {"use_cable_breaker": True})
+        self.assertEqual(
+            aux["power_switch"],
+            {
+                "hardware": {"device_name": "dut-1"},
+                "implementation": {
+                    "module": (
+                        "honeydew.auxiliary_devices.power_switch."
+                        "power_switch_using_dmc"
+                    ),
+                    "class": "PowerSwitchUsingDmc",
+                },
+            },
+        )
+
+    @patch.dict(os.environ, {"DMC_PATH": "/tmp/dmc"}, clear=True)
+    @patch("mobly_driver.driver.common.read_json_from_file")
+    def test_generate_test_config_with_dmc_falls_back_when_use_cable_breaker_false(
+        self,
+        mock_read_json: Any,
+    ) -> None:
+        """Verifies DMC_PATH falls back to DMC when use_cable_breaker is False."""
+        mock_read_json.return_value = [
+            {"type": "FuchsiaDevice", "nodename": "dut-1"},
+        ]
+        honeydew_config = {
+            **_HONEYDEW_CONFIG,
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": False,
+                },
+            },
+        }
+        driver = infra.InfraDriver(
+            tb_json_path="tb/json/path",
+            honeydew_config=honeydew_config,
+            output_path="/tmp/out",
+        )
+        parsed = yaml.safe_load(driver.generate_test_config())
+        aux = parsed["TestBeds"][0]["Controllers"]["FuchsiaDevice"][0][
+            "honeydew_config"
+        ]["auxiliary_devices"]
+        self.assertEqual(
+            aux["usb_power_hub"],
+            {
+                "hardware": {"device_name": "dut-1"},
+                "implementation": {
+                    "module": (
+                        "honeydew.auxiliary_devices.usb_power_hub."
+                        "usb_power_hub_using_dmc"
+                    ),
+                    "class": "UsbPowerHubUsingDmc",
+                },
+            },
+        )
+
+    @patch.dict(os.environ, {"DMC_PATH": "/tmp/dmc"}, clear=True)
+    @patch("mobly_driver.driver.common.read_json_from_file")
+    def test_generate_test_config_with_dmc_preserves_explicit_impl_when_use_cable_breaker_false(
+        self,
+        mock_read_json: Any,
+    ) -> None:
+        """Verifies DMC_PATH preserves explicit implementation even if use_cable_breaker is False."""
+        mock_read_json.return_value = [
+            {"type": "FuchsiaDevice", "nodename": "dut-1"},
+        ]
+        explicit_hub_cfg = {
+            "use_cable_breaker": False,
+            "hardware": {"device_name": "custom-hub"},
+            "implementation": {
+                "module": "custom.usb_power_hub",
+                "class": "CustomUsbPowerHub",
+            },
+        }
+        honeydew_config = {
+            **_HONEYDEW_CONFIG,
+            "auxiliary_devices": {
+                "usb_power_hub": explicit_hub_cfg,
+            },
+        }
+        driver = infra.InfraDriver(
+            tb_json_path="tb/json/path",
+            honeydew_config=honeydew_config,
+            output_path="/tmp/out",
+        )
+        parsed = yaml.safe_load(driver.generate_test_config())
+        aux = parsed["TestBeds"][0]["Controllers"]["FuchsiaDevice"][0][
+            "honeydew_config"
+        ]["auxiliary_devices"]
+        self.assertEqual(aux["usb_power_hub"], explicit_hub_cfg)
+
     @patch(
         "mobly_driver.driver.common.read_json_from_file",
         side_effect=common.InvalidFormatException,

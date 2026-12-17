@@ -50,6 +50,11 @@ impl PidEntry {
         self.task.upgrade().ok_or_else(|| errno!(ESRCH))
     }
 
+    /// Returns whether this entry currently points to a live [`Task`] without upgrading it.
+    pub fn has_task(&self, scope: &RcuReadScope) -> bool {
+        self.task.strong_count(scope) > 0
+    }
+
     /// Returns a representative [`Task`] for this process, including when the thread-group
     /// leader has exited or the process is an unreaped zombie.
     pub fn get_process_task(&self) -> Option<Arc<Task>> {
@@ -776,10 +781,7 @@ impl PidTable {
         &'a self,
         scope: &'a RcuReadScope,
     ) -> impl Iterator<Item = &'a Pid> {
-        self.idr
-            .iter(scope)
-            .map(|(_, entry)| entry)
-            .filter(|entry| entry.task.strong_count(scope) > 0)
+        self.idr.iter(scope).map(|(_, entry)| entry).filter(|entry| entry.has_task(scope))
     }
 
     pub fn last_pid(&self) -> pid_t {

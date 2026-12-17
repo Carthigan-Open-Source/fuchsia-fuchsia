@@ -6,6 +6,11 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["driver_entry.cc"],
+    visibility = ["//src/graphics/drivers/msd-vsi-vip:__pkg__"],
+)
+
 fx_cc_library(
     name = "src",
     srcs = [

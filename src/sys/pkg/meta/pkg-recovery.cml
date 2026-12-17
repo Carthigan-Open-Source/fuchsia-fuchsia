@@ -137,7 +137,10 @@
             to: "#pkg-cache",
         },
         {
-            config: "fuchsia.pkgcache.UseDriverBlobPaging",
+            config: [
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+                "fuchsia.pkgcache.UseDriverBlobPaging",
+            ],
             from: "parent",
             to: "#pkg-cache",
             availability: "optional",
@@ -146,7 +149,6 @@
             config: [
                 "fuchsia.fshost.StartupProfilingSeconds",
                 "fuchsia.pkgcache.BlobDownloadResumptionAttemptsLimit",
-                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
                 "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
             ],
             from: "void",
@@ -170,8 +172,13 @@
             to: "#system-updater",
         },
         {
+            config: "fuchsia.system-updater.ConcurrentBlobFetches",
+            from: "parent",
+            to: "#system-updater",
+            availability: "optional",
+        },
+        {
             config: [
-                "fuchsia.system-updater.ConcurrentBlobFetches",
                 "fuchsia.system-updater.ConcurrentPackageResolves",
                 "fuchsia.system-updater.ExcessiveUpdateDurationSeconds",
             ],

@@ -134,6 +134,50 @@ pub async fn find_matching_ssh_keys(
     let http_port: u16 = ctx
         .get(AUTHORIZED_KEYS_HTTP_PORT_QUERY)
         .user_message("Unable to load authorized_keys port from config")?;
+    if ctx.is_strict() {
+        let (pub_files, priv_files) = strict_ssh_key_files(ctx)?;
+        let mut searched_paths = Vec::new();
+        for path in pub_files.iter().chain(&priv_files) {
+            if !searched_paths.contains(path) {
+                searched_paths.push(path.clone());
+            }
+        }
+        let (local_keys, io_errors) = find_ssh_keys_in_files(&pub_files, &priv_files);
+        let local_keys = local_keys.into_hashset();
+        if local_keys.is_empty() {
+            let searched = searched_paths
+                .iter()
+                .map(|d| format!("{}", d.display()))
+                .collect::<Vec<_>>()
+                .join("\n-- ");
+            if io_errors.is_empty() {
+                fho::return_user_error!(
+                    "Unable to locate local SSH keys from any of the configured files:\n-- {searched}"
+                );
+            }
+            let io_error_details = io_errors
+                .into_iter()
+                .map(|(path, err)| format!("{}: {err}", path.display()))
+                .collect::<Vec<_>>()
+                .join("\n-- ");
+            fho::return_user_error!(
+                "Unable to locate local SSH keys from any of the configured files:\n-- {searched}\n\nEncountered errors while reading files:\n-- {io_error_details}"
+            );
+        }
+        return Ok(MatchingKeysInfo {
+            keys: find_matching_ssh_keys_impl_with_strict(
+                searched_paths.clone(),
+                local_keys,
+                addr,
+                http_port,
+                true,
+            )
+            .await?,
+            dirs_searched: searched_paths,
+            io_errors,
+        });
+    }
+
     let local_ssh_dirs = local_ssh_key_dirs(ctx)?;
     let (local_keys, io_errors) = get_ssh_public_keys(&local_ssh_dirs)?;
     Ok(MatchingKeysInfo {
@@ -147,9 +191,19 @@ pub async fn find_matching_ssh_keys(
 // Helper method to make testing easier.
 async fn find_matching_ssh_keys_impl(
     local_ssh_dirs: Vec<PathBuf>,
+    local_keys: HashSet<SshKey>,
+    addr: std::net::SocketAddr,
+    port: u16,
+) -> fho::Result<HashSet<SshKey>> {
+    find_matching_ssh_keys_impl_with_strict(local_ssh_dirs, local_keys, addr, port, false).await
+}
+
+async fn find_matching_ssh_keys_impl_with_strict(
+    local_ssh_dirs: Vec<PathBuf>,
     mut local_keys: HashSet<SshKey>,
     addr: std::net::SocketAddr,
     port: u16,
+    strict: bool,
 ) -> fho::Result<HashSet<SshKey>> {
     let device_authorized_keys = query_device_authorized_keys(addr, port).await?;
     let mut found_keys = HashSet::new();
@@ -170,8 +224,19 @@ async fn find_matching_ssh_keys_impl(
             .map(|key| format!("{key}"))
             .collect::<Vec<_>>()
             .join("\n-- ");
-        let ssh_agent_info = ssh_agent_keys_message(&local_keys);
         let non_agent_keys_msg = local_non_agent_keys_message(&local_ssh_dirs, &local_keys);
+        if strict {
+            fho::return_user_error!(
+                "None of the following device SSH public keys matched any configured local ssh keys:\n-- {}\n\n{}
+
+You may need to reflash the device or check your configured SSH keys. Please consult
+https://fuchsia.dev/fuchsia-src/development/tools/ffx/workflows/create-ssh-keys-for-devices
+for more details",
+                device_keys,
+                non_agent_keys_msg,
+            );
+        }
+        let ssh_agent_info = ssh_agent_keys_message(&local_keys);
         fho::return_user_error!(
             "None of the following device SSH public keys matched any local ssh keys:\n-- {}\n\n{}\n\n{}
 
@@ -248,6 +313,41 @@ fn fuchsia_ssh_key_dir() -> Option<PathBuf> {
     Some(PathBuf::from(env::var("FUCHSIA_DIR").ok()?).join(".ssh"))
 }
 
+fn push_parent_key_dir(dirs: &mut HashSet<PathBuf>, mut path: PathBuf) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    path.pop();
+    if path.as_os_str().is_empty() {
+        dirs.insert(PathBuf::from("."));
+    } else {
+        dirs.insert(path);
+    }
+}
+
+fn read_configured_key_paths(ctx: &EnvironmentContext, key: &str) -> fho::Result<Vec<PathBuf>> {
+    match ctx.get::<Vec<PathBuf>, _>(key) {
+        Ok(paths) => Ok(paths.into_iter().filter(|p| !p.as_os_str().is_empty()).collect()),
+        Err(
+            ConfigError::KeyNotFound | ConfigError::NoValueSet(_) | ConfigError::BadValue { .. },
+        ) => Ok(Vec::new()),
+        Err(err) => Err(err).with_user_message(|| format!("Could not load {key} from config")),
+    }
+}
+
+fn strict_ssh_key_files(ctx: &EnvironmentContext) -> fho::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let pub_files = read_configured_key_paths(ctx, SSH_PUB_KEY)?;
+    let priv_files = read_configured_key_paths(ctx, SSH_PRIVATE_KEY)?;
+    if pub_files.is_empty() && priv_files.is_empty() {
+        fho::return_user_error!(
+            "No SSH key files configured in strict mode. Configure {} or {}.",
+            SSH_PUB_KEY,
+            SSH_PRIVATE_KEY
+        );
+    }
+    Ok((pub_files, priv_files))
+}
+
 fn local_ssh_key_dirs(ctx: &EnvironmentContext) -> fho::Result<Vec<PathBuf>> {
     let mut dirs = HashSet::from([
         // Regular SSH directory on *nix systems.
@@ -257,20 +357,49 @@ fn local_ssh_key_dirs(ctx: &EnvironmentContext) -> fho::Result<Vec<PathBuf>> {
     if let Some(fuchsia_dir) = fuchsia_ssh_key_dir() {
         dirs.insert(fuchsia_dir);
     }
-    let mut configured_dirs = ctx
+    let configured_pub = ctx
         .get::<Vec<PathBuf>, _>(SSH_PUB_KEY)
         .user_message("Could not load ssh.pub file from config")?;
     // For certain setups no public key will be set, only the private key location.
-    configured_dirs.extend(
-        ctx.get::<Vec<PathBuf>, _>(SSH_PRIVATE_KEY)
-            .user_message("Could not load ssh.priv file from config")?,
-    );
+    let configured_priv = ctx
+        .get::<Vec<PathBuf>, _>(SSH_PRIVATE_KEY)
+        .user_message("Could not load ssh.priv file from config")?;
     // Look for the directory for each entry, not the file.
-    for d in configured_dirs.iter_mut() {
-        d.pop();
+    for path in configured_pub.into_iter().chain(configured_priv) {
+        push_parent_key_dir(&mut dirs, path);
     }
-    dirs.extend(configured_dirs);
     Ok(dirs.into_iter().collect())
+}
+
+fn parse_public_key_file(content: String, source_file: &PathBuf) -> Vec<SshKey> {
+    content
+        .lines()
+        .filter_map(|line| auth_keys_filter_map(SshKeySource::File(source_file.clone()), line))
+        .collect()
+}
+
+fn parse_private_key_file(content: String, source_file: &PathBuf) -> Vec<SshKey> {
+    match read_public_key_from_private_string(content) {
+        Ok((key_type, headless_key)) => {
+            // This header is padding zeroes, then 0xb and "ssh-ed25519". The above function
+            // returns the public key with no header included.
+            let mut key = vec![
+                0x00, 0x00, 0x00, 0x0b, 0x73, 0x73, 0x68, 0x2d, 0x65, 0x64, 0x32, 0x35, 0x35, 0x31,
+                0x39, 0x00, 0x00, 0x00, 0x20,
+            ];
+            key.extend(headless_key);
+            vec![SshKey {
+                key_type,
+                key,
+                comment: None,
+                sources: [SshKeySource::File(source_file.clone())].into_iter().collect(),
+            }]
+        }
+        Err(e) => {
+            log::debug!("Unable to read SSH file {}: {e}", source_file.display());
+            Vec::new()
+        }
+    }
 }
 
 fn find_keys_in_dirs(
@@ -307,6 +436,32 @@ fn find_keys_in_dirs(
     (keys, io_errors)
 }
 
+fn find_ssh_keys_in_files(pub_files: &[PathBuf], priv_files: &[PathBuf]) -> (SshKeySet, IoErrors) {
+    let mut keys = SshKeySet::new();
+    let mut io_errors = IoErrors::new();
+    for path in pub_files {
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                for key in parse_public_key_file(content, path) {
+                    keys.insert(key);
+                }
+            }
+            Err(e) => io_errors.push(path.clone(), e),
+        }
+    }
+    for path in priv_files {
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                for key in parse_private_key_file(content, path) {
+                    keys.insert(key);
+                }
+            }
+            Err(e) => io_errors.push(path.clone(), e),
+        }
+    }
+    (keys, io_errors)
+}
+
 fn find_ssh_keys_in_dirs(dirs: &Vec<PathBuf>) -> (SshKeySet, IoErrors) {
     let mut keys = SshKeySet::new();
     // Find all public keys.
@@ -316,40 +471,13 @@ fn find_ssh_keys_in_dirs(dirs: &Vec<PathBuf>) -> (SshKeySet, IoErrors) {
             path.is_file()
                 && path.extension().and_then(|s| s.to_str()).map_or(false, |ext| ext == "pub")
         },
-        |content, source_file| {
-            content
-                .lines()
-                .filter_map(|line| {
-                    auth_keys_filter_map(SshKeySource::File(source_file.clone()), line)
-                })
-                .collect()
-        },
+        parse_public_key_file,
     );
     // Find all private keys.
     let (private_keys, errs2) = find_keys_in_dirs(
         dirs,
         |path| path.is_file() && path.extension().is_none(),
-        |content, source_file| match read_public_key_from_private_string(content) {
-            Ok((key_type, headless_key)) => {
-                // This header is padding zeroes, then 0xb and "ssh-ed25519". The above function
-                // returns the public key with no header included.
-                let mut key = vec![
-                    0x00, 0x00, 0x00, 0x0b, 0x73, 0x73, 0x68, 0x2d, 0x65, 0x64, 0x32, 0x35, 0x35,
-                    0x31, 0x39, 0x00, 0x00, 0x00, 0x20,
-                ];
-                key.extend(headless_key);
-                vec![SshKey {
-                    key_type,
-                    key,
-                    comment: None,
-                    sources: [SshKeySource::File(source_file.clone())].into_iter().collect(),
-                }]
-            }
-            Err(e) => {
-                log::debug!("Unable to read SSH file {}: {e}", source_file.display());
-                Vec::new()
-            }
-        },
+        parse_private_key_file,
     );
     public_keys.into_iter().chain(private_keys.into_iter()).for_each(|k| keys.insert(k));
     (keys, errs1.into_iter().chain(errs2.into_iter()).collect::<Vec<_>>().into())
@@ -2080,5 +2208,219 @@ mod test {
         assert!(dirs.iter().any(|d| d.display().to_string() == "/expected"));
         assert!(dirs.iter().any(|d| d.display().to_string() == "/someother"));
         assert!(dirs.iter().any(|d| d.display().to_string() == "someother"));
+    }
+
+    #[fuchsia::test]
+    async fn test_strict_ssh_key_files_unconfigured_errors() {
+        let strict_ctx = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [("ssh".to_owned(), serde_json::json!({ "authorized_keys_server_port": 9797 }))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+
+        let err = strict_ssh_key_files(&strict_ctx).unwrap_err().to_string();
+        assert!(err.contains("strict mode"), "Got: {err}");
+        assert!(err.contains(SSH_PUB_KEY), "Got: {err}");
+        assert!(err.contains(SSH_PRIVATE_KEY), "Got: {err}");
+
+        let server_addr: std::net::SocketAddr = "127.0.0.1:9797".parse().unwrap();
+        let err = find_matching_ssh_keys(&strict_ctx, server_addr)
+            .await
+            .err()
+            .expect("expected strict failure without configured ssh keys")
+            .to_string();
+        assert!(err.contains("strict mode"), "Got: {err}");
+    }
+
+    #[fuchsia::test]
+    async fn test_strict_find_ssh_keys_in_files_isolated() {
+        let dir = TempDir::new().unwrap();
+        let pem_path = dir.path().join("configured.pem");
+        fs::copy("testdata/key_parsing/only_private_key/only_private", &pem_path).unwrap();
+
+        // Ambient sibling keys and an unreadable path (directory named like a .pub file) in the
+        // same directory must NOT be scanned or reported in io_errors under strict mode.
+        let ambient_pub_path = dir.path().join("ambient.pub");
+        fs::write(&ambient_pub_path, "ssh-ed25519 akeyondeviceandlocal ambient\n").unwrap();
+        fs::create_dir(dir.path().join("unrelated_dir.pub")).unwrap();
+
+        let (keys, io_errors) = find_ssh_keys_in_files(&[], &[pem_path.clone()]);
+        assert!(io_errors.is_empty(), "Unexpected io_errors: {io_errors:?}");
+        let keys = keys.into_hashset();
+        assert_eq!(keys.len(), 1);
+        let key = keys.iter().next().unwrap();
+        assert_eq!(key.sources, HashSet::from([SshKeySource::File(pem_path.clone())]));
+
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        fs::write(
+            fake_home.join(".ssh/id_ed25519.pub"),
+            "ssh-ed25519 akeyondeviceandlocal home_ambient\n",
+        )
+        .unwrap();
+
+        const DEVICE_KEYS: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH5Tm3xmV3LGi0pNDiovSVpsoLEZiNSFMJN2wxnj8DnN configured\n\
+                                   ssh-ed25519 akeyondeviceandlocal ambient\n";
+        let server_addr = start_test_server(hyper::StatusCode::OK, DEVICE_KEYS);
+
+        let strict_ctx = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [(
+                "ssh".to_owned(),
+                serde_json::json!({
+                    "priv": [pem_path],
+                    "authorized_keys_server_port": server_addr.port(),
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+
+        let info = find_matching_ssh_keys(&strict_ctx, server_addr).await.unwrap();
+        assert!(info.io_errors.is_empty(), "Unexpected io_errors: {:?}", info.io_errors);
+        assert_eq!(info.dirs_searched, vec![pem_path.clone()]);
+        assert_eq!(info.keys.len(), 1);
+        assert_eq!(
+            info.keys.iter().next().unwrap().sources,
+            HashSet::from([SshKeySource::File(pem_path)])
+        );
+
+        // If the device only serves the ambient key (not the configured .pem key), strict mode
+        // must fail without mentioning ssh-agent.
+        const AMBIENT_ONLY_KEYS: &str = "ssh-ed25519 akeyondeviceandlocal ambient\n";
+        let ambient_server = start_test_server(hyper::StatusCode::OK, AMBIENT_ONLY_KEYS);
+        let strict_ctx_ambient = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [(
+                "ssh".to_owned(),
+                serde_json::json!({
+                    "priv": [dir.path().join("configured.pem")],
+                    "authorized_keys_server_port": ambient_server.port(),
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let err = find_matching_ssh_keys(&strict_ctx_ambient, ambient_server)
+            .await
+            .err()
+            .expect("expected mismatch against unconfigured ambient key")
+            .to_string();
+        assert!(!err.contains("ssh-agent"), "Strict mismatch must not mention ssh-agent: {err}");
+    }
+
+    #[test]
+    fn test_bare_relative_ssh_key_paths() {
+        let mut dirs = HashSet::new();
+        push_parent_key_dir(&mut dirs, PathBuf::from(""));
+        push_parent_key_dir(&mut dirs, PathBuf::from("fuchsia_ed25519"));
+        push_parent_key_dir(&mut dirs, PathBuf::from("subdir/fuchsia_ed25519"));
+        assert!(!dirs.contains(&PathBuf::from("")));
+        assert!(dirs.contains(&PathBuf::from(".")));
+        assert!(dirs.contains(&PathBuf::from("subdir")));
+
+        let strict_ctx = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [(
+                "ssh".to_owned(),
+                serde_json::json!({
+                    "priv": ["fuchsia_ed25519", ""],
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let (pub_files, priv_files) = strict_ssh_key_files(&strict_ctx).unwrap();
+        assert!(pub_files.is_empty());
+        assert_eq!(priv_files, vec![PathBuf::from("fuchsia_ed25519")]);
+    }
+
+    #[fuchsia::test]
+    async fn test_strict_find_matching_ssh_keys_reports_io_errors_when_no_keys_found() {
+        let dir = TempDir::new().unwrap();
+        let missing_path = dir.path().join("does_not_exist");
+        let dir_path = dir.path().join("a_directory");
+        fs::create_dir(&dir_path).unwrap();
+        let server_addr: std::net::SocketAddr = "127.0.0.1:9797".parse().unwrap();
+
+        let strict_ctx = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [(
+                "ssh".to_owned(),
+                serde_json::json!({
+                    "priv": [missing_path, dir_path],
+                    "authorized_keys_server_port": 9797,
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+
+        let err = find_matching_ssh_keys(&strict_ctx, server_addr)
+            .await
+            .err()
+            .expect("expected strict failure for unreadable key files")
+            .to_string();
+        assert!(err.contains("Unable to locate local SSH keys"), "Got: {err}");
+        assert!(err.contains("Encountered errors while reading files"), "Got: {err}");
+        assert!(err.contains("does_not_exist"), "Got: {err}");
+        assert!(err.contains("a_directory"), "Got: {err}");
+
+        let empty_file = dir.path().join("empty.pub");
+        fs::write(&empty_file, "# no valid ed25519 keys here\n").unwrap();
+        let strict_ctx_empty = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [(
+                "ssh".to_owned(),
+                serde_json::json!({
+                    "pub": [empty_file],
+                    "authorized_keys_server_port": 9797,
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let err = find_matching_ssh_keys(&strict_ctx_empty, server_addr)
+            .await
+            .err()
+            .expect("expected strict failure for file with no valid ed25519 keys")
+            .to_string();
+        assert!(err.contains("Unable to locate local SSH keys"), "Got: {err}");
+        assert!(!err.contains("Encountered errors while reading files"), "Got: {err}");
+    }
+
+    #[fuchsia::test]
+    async fn test_strict_ssh_key_files_single_string_and_invalid_config_errors() {
+        let single_ctx = ffx_config::EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            [("ssh".to_owned(), serde_json::json!({ "priv": "/path/to/key" }))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let (pub_files, priv_files) = strict_ssh_key_files(&single_ctx).unwrap();
+        assert!(pub_files.is_empty());
+        assert_eq!(priv_files, vec![PathBuf::from("/path/to/key")]);
+
+        for invalid_priv in [serde_json::json!(123), serde_json::json!(["/a", 123, "/b"])] {
+            let invalid_ctx = ffx_config::EnvironmentContext::strict(
+                ffx_config::environment::ExecutableKind::Test,
+                [("ssh".to_owned(), serde_json::json!({ "priv": invalid_priv }))]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+            let err = format!("{:#}", strict_ssh_key_files(&invalid_ctx).unwrap_err());
+            assert!(err.contains(SSH_PRIVATE_KEY), "Got: {err}");
+            assert!(err.contains("Conversion"), "Got: {err}");
+            assert!(!err.contains("No SSH key files configured in strict mode"), "Got: {err}");
+        }
     }
 }

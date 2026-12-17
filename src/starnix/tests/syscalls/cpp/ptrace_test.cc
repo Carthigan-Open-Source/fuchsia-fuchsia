@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <poll.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/uio.h>
 #include <sys/user.h>
@@ -1816,6 +1818,145 @@ TEST(PtraceTest, ZombieTraceeNotTracedAfterParentTracerExitsAndReparentsIt) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// Returns the total user and system CPU time in `usage`, in microseconds.
+int64_t TotalCpuTimeMicros(const struct rusage &usage) {
+  auto micros = [](const struct timeval &tv) {
+    return (static_cast<int64_t>(tv.tv_sec) * 1'000'000) + static_cast<int64_t>(tv.tv_usec);
+  };
+  return micros(usage.ru_utime) + micros(usage.ru_stime);
+}
+
+// Tests that a subreaper tracer that becomes the real parent of a traced leader's zombie (after
+// the original parent exits) reports the zombie's exit status and CPU time, and accumulates that
+// CPU time into its children's resource usage when reaping it.
+TEST(PtraceTest, SubreaperTracerReapsReparentedTracedLeaderWithCpuTime) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([] {
+    pid_t grandchild_pid = -1;
+    // Declared before `subreaper_helper` so this runs after `parent_pid` is killed and reaped,
+    // once `grandchild_pid` has reparented here.
+    auto cleanup_grandchild = fit::defer([&grandchild_pid] {
+      if (grandchild_pid > 0) {
+        kill(grandchild_pid, SIGKILL);
+        int status = 0;
+        while (HANDLE_EINTR(waitpid(grandchild_pid, &status, 0)) > 0) {
+        }
+      }
+    });
+
+    // `subreaper_helper` configures this process as a child subreaper so the traced grandchild
+    // reparents here when its parent exits.
+    test_helper::ForkHelper subreaper_helper;
+    subreaper_helper.OnlyWaitForForkedChildren();
+    subreaper_helper.KillChildrenOnDestroy();
+
+    test_helper::ScopedPipe grandchild_pid_pipe;
+    test_helper::Rendezvous attached = test_helper::MakeRendezvous();
+    test_helper::Rendezvous parent_may_exit = test_helper::MakeRendezvous();
+
+    constexpr int kGrandchildExitStatus = 7;
+    pid_t parent_pid = subreaper_helper.RunInForkedProcess(
+        [&grandchild_pid_pipe, &attached_poker = attached.poker,
+         &parent_may_exit_poker = parent_may_exit.poker,
+         attached_holder = std::move(attached.holder),
+         parent_may_exit_holder = std::move(parent_may_exit.holder)] mutable {
+          grandchild_pid_pipe.ReadSide().reset();
+          attached_poker = {};
+          parent_may_exit_poker = {};
+          // Fork directly instead of using ForkHelper so the grandchild is not automatically
+          // reaped when this parent exits.
+          pid_t grandchild_pid = fork();
+          ASSERT_THAT(grandchild_pid, SyscallSucceeds());
+          if (grandchild_pid == 0) {
+            // Allow the subreaper (a non-parent) to trace this process.
+            ASSERT_THAT(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0), SyscallSucceeds());
+            pid_t self = getpid();
+            ASSERT_THAT(
+                HANDLE_EINTR(write(grandchild_pid_pipe.WriteSide().get(), &self, sizeof(self))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(self))));
+            grandchild_pid_pipe.WriteSide().reset();
+            attached_holder.hold();
+            if (testing::Test::HasFailure()) {
+              return;
+            }
+
+            // Burn some CPU so the zombie carries non-zero CPU time.
+            struct timespec cpu_time = {};
+            do {
+              ASSERT_THAT(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_time), SyscallSucceeds());
+            } while (cpu_time.tv_sec == 0 && cpu_time.tv_nsec < 20'000'000);
+            _exit(kGrandchildExitStatus);
+          }
+          grandchild_pid_pipe.WriteSide().reset();
+          // Exit without reaping the grandchild once the subreaper has observed its exit, so the
+          // grandchild's deferred zombie notification reparents to the subreaper.
+          parent_may_exit_holder.hold();
+        });
+
+    grandchild_pid_pipe.WriteSide().reset();
+    ASSERT_THAT(HANDLE_EINTR(read(grandchild_pid_pipe.ReadSide().get(), &grandchild_pid,
+                                  sizeof(grandchild_pid))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(grandchild_pid))));
+
+    // Attach to the grandchild and let it run to completion.
+    ASSERT_THAT(ptrace(PTRACE_ATTACH, grandchild_pid, nullptr, nullptr), SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(waitpid(grandchild_pid, &status, 0), SyscallSucceedsWithValue(grandchild_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+    ASSERT_THAT(ptrace(PTRACE_CONT, grandchild_pid, nullptr, nullptr), SyscallSucceeds());
+    attached.poker.poke();
+
+    // Observe the grandchild's exit as its tracer without reaping it.
+    siginfo_t siginfo = {};
+    ASSERT_THAT(waitid(P_PID, grandchild_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+    ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+    ASSERT_EQ(siginfo.si_status, kGrandchildExitStatus);
+
+    // Let the parent exit and wait for it without reaping it, so the grandchild has been
+    // reparented to this subreaper.
+    parent_may_exit.poker.poke();
+    siginfo = {};
+    ASSERT_THAT(waitid(P_PID, parent_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+    ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+
+    struct rusage before = {};
+    ASSERT_THAT(getrusage(RUSAGE_CHILDREN, &before), SyscallSucceeds());
+
+    // Peeking reports the grandchild's exit status and CPU time without accumulating it.
+    siginfo = {};
+    struct rusage peek_usage = {};
+    ASSERT_THAT(
+        syscall(SYS_waitid, P_PID, grandchild_pid, &siginfo, WEXITED | WNOWAIT, &peek_usage),
+        SyscallSucceeds());
+    ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+    ASSERT_EQ(siginfo.si_status, kGrandchildExitStatus);
+    EXPECT_GT(TotalCpuTimeMicros(peek_usage), 0);
+    struct rusage after_peek = {};
+    ASSERT_THAT(getrusage(RUSAGE_CHILDREN, &after_peek), SyscallSucceeds());
+    EXPECT_EQ(TotalCpuTimeMicros(after_peek), TotalCpuTimeMicros(before));
+
+    // Reaping reports the same exit status and CPU time and accumulates it.
+    struct rusage reap_usage = {};
+    ASSERT_THAT(wait4(grandchild_pid, &status, 0, &reap_usage),
+                SyscallSucceedsWithValue(grandchild_pid));
+    cleanup_grandchild.cancel();
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kGrandchildExitStatus)
+        << "status " << status;
+    EXPECT_GT(TotalCpuTimeMicros(reap_usage), 0);
+    struct rusage after_reap = {};
+    ASSERT_THAT(getrusage(RUSAGE_CHILDREN, &after_reap), SyscallSucceeds());
+    EXPECT_GT(TotalCpuTimeMicros(after_reap), TotalCpuTimeMicros(before));
+
+    // The grandchild is fully reaped.
+    ASSERT_THAT(wait4(grandchild_pid, &status, WNOHANG, nullptr), SyscallFailsWithErrno(ECHILD));
+
+    ASSERT_TRUE(subreaper_helper.WaitForChild(parent_pid).determined_result);
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(PtraceTest, PtraceAttachesToParentThread) {
   test_helper::ForkHelper helper;
   helper.OnlyWaitForForkedChildren();
@@ -2311,8 +2452,7 @@ TEST(PtraceTest, UndefinedInstructionSignal) {
     // Execute a generic undefined instruction on RISC-V (0x00000000 is always illegal)
     asm volatile(".word 0x00000000");
 #else
-    // Fallback or skip
-    GTEST_SKIP() << "Unsupported architecture";
+#error "Unsupported architecture"
 #endif
     _exit(1);  // Should not be reached
   });

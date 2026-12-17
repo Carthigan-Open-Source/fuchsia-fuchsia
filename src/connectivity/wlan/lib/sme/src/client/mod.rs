@@ -64,6 +64,13 @@ mod internal {
         pub security_support: fidl_common::SecuritySupport,
         pub power_manager: Arc<dyn wlan_power_manager::SyncPowerManager>,
         pub last_mic_failure_time: Option<zx::BootInstant>,
+        pub tkip_countermeasures_until: Option<zx::BootInstant>,
+    }
+
+    impl Context {
+        pub fn tkip_countermeasures_active(&self) -> bool {
+            self.tkip_countermeasures_until.is_some_and(|until| self.timer.boot_now() < until)
+        }
     }
 }
 
@@ -93,12 +100,18 @@ impl ClientConfig {
         bss_description: BssDescription,
         device_info: &fidl_mlme::DeviceInfo,
         security_support: &fidl_common::SecuritySupport,
+        tkip_countermeasures_active: bool,
     ) -> ScanResult {
-        ScanResult {
-            compatibility: self.bss_compatibility(&bss_description, device_info, security_support),
-            timestamp,
-            bss_description,
+        let mut compatibility =
+            self.bss_compatibility(&bss_description, device_info, security_support);
+        if tkip_countermeasures_active {
+            compatibility = protection::restrict_for_tkip_countermeasures(
+                &bss_description,
+                security_support,
+                compatibility,
+            );
         }
+        ScanResult { compatibility, timestamp, bss_description }
     }
 
     /// Gets the compatible modes of operation of the BSS with respect to driver and hardware
@@ -692,6 +705,7 @@ impl ClientSme {
                     security_support,
                     power_manager,
                     last_mic_failure_time: None,
+                    tkip_countermeasures_until: None,
                 },
             },
             MlmeSink::new(mlme_sink),
@@ -766,6 +780,17 @@ impl ClientSme {
                 return connect_txn_stream;
             }
         };
+        if self.context.tkip_countermeasures_active()
+            && !protection.allowed_during_tkip_countermeasures()
+        {
+            warn!(
+                "Rejecting connect request to {} ({}) while TKIP countermeasures are active",
+                bss_description.ssid, bss_description.bssid
+            );
+            connect_txn_sink
+                .send_connect_result(SelectNetworkFailure::IncompatibleConnectRequest.into(), None);
+            return connect_txn_stream;
+        }
         let cmd = ConnectCommand {
             bss: Box::new(bss_description),
             connect_txn_sink,
@@ -1003,6 +1028,8 @@ impl super::Station for ClientSme {
 
                         match scan_end.result_code {
                             fidl_mlme::ScanResultCode::Success => {
+                                let tkip_countermeasures_active =
+                                    self.context.tkip_countermeasures_active();
                                 let scan_result_list: Vec<ScanResult> = scan_end
                                     .bss_description_list
                                     .into_iter()
@@ -1013,6 +1040,7 @@ impl super::Station for ClientSme {
                                             bss_description,
                                             &self.context.device_info,
                                             &self.context.security_support,
+                                            tkip_countermeasures_active,
                                         )
                                     })
                                     .collect();
@@ -1039,8 +1067,8 @@ impl super::Station for ClientSme {
                     wake_lease,
                     &self.context.inspect,
                     &self.cfg,
-                    &self.context.device_info,
                     &self.context.security_support,
+                    self.context.tkip_countermeasures_active(),
                 );
             }
             fidl_mlme::MlmeEvent::OnScheduledScanStoppedByFirmware { txn_id } => {
@@ -1383,6 +1411,7 @@ mod tests {
             bss_description.clone(),
             &device_info,
             &fake_security_support(),
+            false,
         );
 
         assert_eq!(
@@ -1413,6 +1442,7 @@ mod tests {
             bss_description.clone(),
             &device_info,
             &fake_security_support(),
+            false,
         );
 
         assert_eq!(
@@ -1440,6 +1470,7 @@ mod tests {
             bss_description.clone(),
             &device_info,
             &fake_security_support(),
+            false,
         );
         assert_eq!(
             scan_result,
@@ -1474,6 +1505,7 @@ mod tests {
             bss_description.clone(),
             &device_info,
             &fake_security_support(),
+            false,
         );
         assert_eq!(
             scan_result,
@@ -1483,6 +1515,118 @@ mod tests {
                 bss_description,
             }
         );
+    }
+
+    #[test_case(
+        fake_bss_description!(Wpa1),
+        Err(Incompatible::from_description("TKIP countermeasures active"));
+        "wpa1_tkip"
+    )]
+    #[test_case(
+        fake_bss_description!(Wpa2TkipOnly),
+        Err(Incompatible::from_description("TKIP countermeasures active"));
+        "wpa2_tkip_only"
+    )]
+    #[test_case(
+        fake_bss_description!(Wpa2TkipCcmp),
+        Err(Incompatible::from_description("TKIP countermeasures active"));
+        "wpa2_tkip_group"
+    )]
+    #[test_case(
+        fake_bss_description!(Wpa2),
+        Compatible::expect_ok([SecurityDescriptor::WPA2_PERSONAL]);
+        "wpa2_ccmp"
+    )]
+    #[test_case(
+        fake_bss_description!(OpenOweTransition),
+        Compatible::expect_ok([SecurityDescriptor::OWE]);
+        "open_owe_transition"
+    )]
+    fn restrict_scan_compatibility_for_tkip_countermeasures(
+        bss: BssDescription,
+        expected: Compatibility,
+    ) {
+        let cfg = ClientConfig::from_config(Config::default().with_wpa1(), true, true);
+        let device_info = test_utils::fake_device_info(*CLIENT_ADDR);
+        let security_support = fake_security_support();
+        let compatibility = cfg.bss_compatibility(&bss, &device_info, &security_support);
+        assert!(compatibility.is_ok());
+        assert_eq!(
+            protection::restrict_for_tkip_countermeasures(&bss, &security_support, compatibility),
+            expected,
+        );
+    }
+
+    #[test_case(
+        fake_fidl_bss_description!(Open, ssid: Ssid::try_from("foo").unwrap()),
+        authentication_open(),
+        false;
+        "open"
+    )]
+    #[test_case(
+        fake_fidl_bss_description!(Wpa2TkipOnly, ssid: Ssid::try_from("foo").unwrap()),
+        authentication_wpa2_personal_passphrase(),
+        false;
+        "tkip_tkip"
+    )]
+    #[test_case(
+        fake_fidl_bss_description!(Wpa2TkipCcmp, ssid: Ssid::try_from("foo").unwrap()),
+        authentication_wpa2_personal_passphrase(),
+        false;
+        "ccmp_tkip_group"
+    )]
+    #[test_case(
+        fake_fidl_bss_description!(Wpa2, ssid: Ssid::try_from("foo").unwrap()),
+        authentication_wpa2_personal_passphrase(),
+        true;
+        "ccmp"
+    )]
+    fn connect_during_tkip_countermeasures(
+        bss_description: fidl_ieee80211::BssDescription,
+        authentication: fidl_internal::Authentication,
+        expect_allowed: bool,
+    ) {
+        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_nanos(0));
+        let std::task::Poll::Ready((mut sme, mut mlme_stream, _time_stream)) =
+            exec.run_until_stalled(&mut std::pin::pin!(create_sme()))
+        else {
+            panic!("create_sme stalled");
+        };
+        sme.context.tkip_countermeasures_until =
+            Some(zx::BootInstant::from_nanos(0) + zx::BootDuration::from_seconds(60));
+        let ssid = Ssid::try_from("foo").unwrap();
+
+        let mut connect_txn_stream = sme.on_connect_command(connect_req(
+            ssid.clone(),
+            bss_description.clone(),
+            authentication.clone(),
+        ));
+        if expect_allowed {
+            assert_eq!(ClientSmeStatus::Connecting(ssid), sme.status());
+            assert_matches!(mlme_stream.try_recv(), Ok(MlmeRequest::Connect(..)));
+            return;
+        }
+
+        assert_eq!(ClientSmeStatus::Idle, sme.status());
+        assert_no_connect(&mut mlme_stream);
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result,
+                is_reconnect: false,
+                wake_lease: None,
+            }) => {
+                assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
+            }
+        );
+
+        // Once 60s of boot time (including suspend) elapse, the same connect request is allowed.
+        exec.set_fake_boot_to_mono_offset(zx::BootDuration::from_seconds(60));
+        let _connect_txn_stream =
+            sme.on_connect_command(connect_req(ssid.clone(), bss_description, authentication));
+        assert_eq!(ClientSmeStatus::Connecting(ssid), sme.status());
+        assert_matches!(mlme_stream.try_recv(), Ok(MlmeRequest::Connect(..)));
     }
 
     #[test_case(EstablishRsnaFailureReason::RsnaResponseTimeout(

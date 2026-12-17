@@ -36,6 +36,7 @@ if (is_fuchsia) {
   rustc_library("bt-map") {
     sources = [
       "src/lib.rs",
+      "src/packets/bmessage.rs",
       "src/packets/event_report.rs",
       "src/packets/messages_listing.rs",
       "src/packets/mod.rs",
@@ -57,6 +58,7 @@ if (is_fuchsia) {
       "//third_party/rust_crates:chrono",
       "//third_party/rust_crates:hex",
       "//third_party/rust_crates:log",
+      "//third_party/rust_crates:nom",
       "//third_party/rust_crates:thiserror",
       "//third_party/rust_crates:xml",
     ]
@@ -66,6 +68,7 @@ if (is_fuchsia) {
   rustc_test("bt-map_test") {
     sources = [
       "src/lib.rs",
+      "src/packets/bmessage.rs",
       "src/packets/event_report.rs",
       "src/packets/messages_listing.rs",
       "src/packets/mod.rs",
@@ -81,6 +84,7 @@ if (is_fuchsia) {
              "//third_party/rust_crates:chrono",
              "//third_party/rust_crates:hex",
              "//third_party/rust_crates:log",
+             "//third_party/rust_crates:nom",
              "//third_party/rust_crates:thiserror",
              "//third_party/rust_crates:xml",
            ] + [ "//src/lib/fuchsia" ]
@@ -96,10 +100,7 @@ resource("test-files") {
     "test/bad_sample_event_report_v1_0_1.xml",
     "test/bad_sample_event_report_v1_0_2.xml",
     "test/bad_sample_event_report_v1_1.xml",
-    "test/bad_sample_messages_listing_v1_0_1.xml",
     "test/bad_sample_messages_listing_v1_0_2.xml",
-    "test/bad_sample_messages_listing_v1_1_1.xml",
-    "test/bad_sample_messages_listing_v1_1_2.xml",
     "test/sample_event_report_v1_0.xml",
     "test/sample_event_report_v1_1.xml",
     "test/sample_event_report_v1_2.xml",

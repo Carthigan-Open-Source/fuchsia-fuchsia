@@ -822,70 +822,78 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         &self,
         page_range: MarkDirtyRange<T>,
     ) -> Result<u64, zx::Status> {
-        // Hold an OpenedNode to outlive the lock. When the last OpenedNode is dropped it will call
-        // `needs_flush()` which will take the inner lock, which is already held for the duration of
-        // this method.
-        let _opened_node = page_range.file().dup();
-
-        let mut inner = self.inner.lock();
-        if inner.read_only {
-            // Enable-verity has already been called on this file.
-            page_range.report_failure(zx::Status::BAD_STATE);
-            return Err(zx::Status::BAD_STATE);
-        }
-        let page_size = page_size();
-        let mut new_dirty_pages = DirtyPages::default();
-        self.handle.with_overwrite_ranges(|ranges| {
-            if let Some(ranges) = ranges {
-                for subrange in ranges.overlap(page_range.range()) {
-                    // Check the overwrite ranges we have recorded for this file. We only add to the
-                    // reservation if the range is not one of our overwrite ranges, since overwrite
-                    // ranges are already allocated.
-                    match subrange {
-                        RangeType::Cow(range) => {
-                            new_dirty_pages.reserved += page_count(range, page_size);
-                        }
-                        RangeType::Overwrite(range) => {
-                            new_dirty_pages.unreserved += page_count(range, page_size);
+        // Dropping `OpenedNode` acquires `FxFile::state` (and when the last open count drops, calls
+        // `needs_flush()` which locks `self.inner`), so `_opened_node` must be dropped after
+        // `self.inner` is unlocked.
+        let (result, _opened_node) = {
+            let mut inner = self.inner.lock();
+            if inner.read_only {
+                // Enable-verity has already been called on this file.
+                drop(inner);
+                page_range.report_failure(zx::Status::BAD_STATE);
+                return Err(zx::Status::BAD_STATE);
+            }
+            let page_size = page_size();
+            let mut new_dirty_pages = DirtyPages::default();
+            self.handle.with_overwrite_ranges(|ranges| {
+                if let Some(ranges) = ranges {
+                    for subrange in ranges.overlap(page_range.range()) {
+                        // Check the overwrite ranges we have recorded for this file. We only add to
+                        // the reservation if the range is not one of our overwrite ranges, since
+                        // overwrite ranges are already allocated.
+                        match subrange {
+                            RangeType::Cow(range) => {
+                                new_dirty_pages.reserved += page_count(range, page_size);
+                            }
+                            RangeType::Overwrite(range) => {
+                                new_dirty_pages.unreserved += page_count(range, page_size);
+                            }
                         }
                     }
                 }
-            }
-        });
-        let mut new_inner = Inner {
-            spare: if new_dirty_pages.reserved == 0 { inner.spare } else { SPARE_SIZE },
-            ..*inner
-        };
-        new_inner.dirty_pages += new_dirty_pages;
-        let previous_reservation = inner.reservation(page_size);
-        let new_reservation = new_inner.reservation(page_size);
-        let reservation_delta = new_reservation - previous_reservation;
-        // The reserved amount will never decrease but might be the same.
-        let new_reservation = if reservation_delta > 0 {
-            match self.allocator().reserve(Some(self.store().store_object_id()), reservation_delta)
-            {
-                Some(reservation) => Some(reservation),
-                None => {
-                    page_range.report_failure(zx::Status::NO_SPACE);
-                    return Err(zx::Status::NO_SPACE);
+            });
+            let mut new_inner = Inner {
+                spare: if new_dirty_pages.reserved == 0 { inner.spare } else { SPARE_SIZE },
+                ..*inner
+            };
+            new_inner.dirty_pages += new_dirty_pages;
+            let previous_reservation = inner.reservation(page_size);
+            let new_reservation = new_inner.reservation(page_size);
+            let reservation_delta = new_reservation - previous_reservation;
+            // The reserved amount will never decrease but might be the same.
+            let new_reservation = if reservation_delta > 0 {
+                match self
+                    .allocator()
+                    .reserve(Some(self.store().store_object_id()), reservation_delta)
+                {
+                    Some(reservation) => Some(reservation),
+                    None => {
+                        drop(inner);
+                        page_range.report_failure(zx::Status::NO_SPACE);
+                        return Err(zx::Status::NO_SPACE);
+                    }
                 }
+            } else {
+                None
+            };
+            let byte_count = page_range.len();
+            let (res, opened_node) = page_range.dirty_pages();
+            if let Err(status) = res {
+                (Err(status), opened_node)
+            } else {
+                // Commit all the changes.
+                *inner = new_inner;
+                if let Some(reservation) = new_reservation {
+                    // `PagedObjectHandle` doesn't hold onto a `Reservation` object for tracking
+                    // reservations. The amount of space reserved by a `PagedObjectHandle` should
+                    // always be derivable from `Inner`.
+                    reservation.forget();
+                }
+                self.dirty_bytes.fetch_add(byte_count, Ordering::Relaxed);
+                (Ok(inner.dirty_pages.total() * page_size), opened_node)
             }
-        } else {
-            None
         };
-        let byte_count = page_range.len();
-        page_range.dirty_pages()?;
-
-        // Commit all the changes.
-        *inner = new_inner;
-        if let Some(reservation) = new_reservation {
-            // `PagedObjectHandle` doesn't hold onto a `Reservation` object for tracking
-            // reservations. The amount of space reserved by a `PagedObjectHandle` should
-            // always be derivable from `Inner`.
-            reservation.forget();
-        }
-        self.dirty_bytes.fetch_add(byte_count, Ordering::Relaxed);
-        Ok(inner.dirty_pages.total() * page_size)
+        result
     }
 
     /// Queries the VMO to see if it was modified since the last time this function was called.

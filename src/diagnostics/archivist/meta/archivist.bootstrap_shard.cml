@@ -12,6 +12,7 @@
         {
             config: [
                 "fuchsia.diagnostics.AllowSerialLogs",
+                "fuchsia.diagnostics.AllowUnfilteredPipelines",
                 "fuchsia.diagnostics.BindServices",
                 "fuchsia.diagnostics.ComponentInitialInterests",
                 "fuchsia.diagnostics.DenySerialLogs",

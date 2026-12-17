@@ -105,6 +105,7 @@
         },
         {
             config: [
+                "fuchsia.display.EnableCapture",
                 "fuchsia.display.FallbackHorizontalSizeMm",
                 "fuchsia.display.FallbackVerticalSizeMm",
                 "fuchsia.driver.devicetree.EnabledNodes",

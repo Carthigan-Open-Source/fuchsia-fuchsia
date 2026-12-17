@@ -435,17 +435,19 @@ class NoOpEventHandler final : public fidl::WireSyncEventHandler<fhbt::HciTransp
 class TestEnvironment : fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
-    // Add our package data dir
-    auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
-    zx_status_t status =
-        fdio_open3("/pkg/data/", static_cast<uint64_t>(fuchsia_io::wire::kPermReadable),
-                   server.TakeChannel().release());
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
-    zx::result result = to_driver_vfs.AddDirectoryAt(std::move(client), "pkg", "data");
-    if (result.is_error()) {
-      return result.take_error();
+    if (serve_power_config_) {
+      // Add our package data dir
+      auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+      zx_status_t status =
+          fdio_open3("/pkg/data/", static_cast<uint64_t>(fuchsia_io::wire::kPermReadable),
+                     server.TakeChannel().release());
+      if (status != ZX_OK) {
+        return zx::error(status);
+      }
+      zx::result result = to_driver_vfs.AddDirectoryAt(std::move(client), "pkg", "data");
+      if (result.is_error()) {
+        return result.take_error();
+      }
     }
 
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
@@ -462,17 +464,21 @@ class TestEnvironment : fdf_testing::Environment {
 
     // Add the services that the fake parent driver exposes to the incoming directory of the driver
     // under test.
-    result = to_driver_vfs.AddService<fuchsia_hardware_serialimpl::Service>(
+    zx::result result = to_driver_vfs.AddService<fuchsia_hardware_serialimpl::Service>(
         transport_device_.GetSerialInstanceHandler());
     EXPECT_TRUE(result.is_ok());
 
-    EXPECT_EQ(fake_power_broker_.Serve(to_driver_vfs).status_value(), ZX_OK);
+    if (serve_power_broker_) {
+      EXPECT_EQ(fake_power_broker_.Serve(to_driver_vfs).status_value(), ZX_OK);
+    }
 
     // Serve (fake) power_token_provider.
-    result = to_driver_vfs.AddService<fuchsia_hardware_power::PowerTokenService>(
-        std::move(fake_power_token_provider_.GetInstanceHandler()), "default");
-    if (result.is_error()) {
-      return result.take_error();
+    if (serve_power_token_) {
+      result = to_driver_vfs.AddService<fuchsia_hardware_power::PowerTokenService>(
+          std::move(fake_power_token_provider_.GetInstanceHandler()), "default");
+      if (result.is_error()) {
+        return result.take_error();
+      }
     }
 
     result = to_driver_vfs.AddService<fhbt::HciService>(transport_device_.GetHciInstanceHandler());
@@ -509,6 +515,10 @@ class TestEnvironment : fdf_testing::Environment {
     return ZX_OK;
   }
 
+  void SetServePowerConfig(bool serve) { serve_power_config_ = serve; }
+  void SetServePowerBroker(bool serve) { serve_power_broker_ = serve; }
+  void SetServePowerToken(bool serve) { serve_power_token_ = serve; }
+
   FakePowerBroker& fake_power_broker() { return fake_power_broker_; }
 
   FakeTransportDevice transport_device_;
@@ -520,6 +530,9 @@ class TestEnvironment : fdf_testing::Environment {
       mac_address_metadata_server_;
   FakePowerBroker fake_power_broker_;
   FakePowerTokenProvider fake_power_token_provider_;
+  bool serve_power_config_ = true;
+  bool serve_power_broker_ = true;
+  bool serve_power_token_ = true;
   std::optional<fuchsia_boot_metadata::MacAddressMetadata> mac_address_;
 };
 
@@ -635,6 +648,31 @@ class BtHciBroadcomTest : public ::gtest::TestLoopFixture {
   uint64_t GetCoreDumpCount() { return GetInspectCount("core_dump_count"); }
 
   uint64_t GetRootInflammationCount() { return GetInspectCount("root_inflammation_count"); }
+
+  void ExpectStartsWithoutPowerManagement() {
+    enable_suspend_ = true;
+    SetFirmware();
+    SetMacAddressMetadata();
+    ASSERT_EQ(StartDriver().status_value(), ZX_OK);
+    OpenVendor();
+    OpenHciTransportClient();
+
+    fidl::Arena arena;
+    auto result = hci_transport_client()->Send(
+        fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+    ASSERT_EQ(result.status(), ZX_OK);
+    NoOpEventHandler event_handler;
+    ASSERT_TRUE(hci_transport_client().HandleOneEvent(event_handler).ok());
+    // Flush the driver dispatcher so NoteActivity's AssertLevel tasks run before checking state.
+    driver_test().RunInDriverContext([](BtHciBroadcom& driver) {
+      EXPECT_FALSE(driver.has_level_lease_for_testing());
+      EXPECT_FALSE(driver.is_drop_task_pending_for_testing());
+    });
+    driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+      EXPECT_FALSE(env.fake_power_broker().lease_power_level().has_value());
+      EXPECT_EQ(env.fake_power_broker().lease_attempts(), 0u);
+    });
+  }
 
  private:
   fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test_;
@@ -1526,6 +1564,24 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityReacquiresLeaseWhenPeerClo
   });
   EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
       [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+}
+
+TEST_F(BtHciBroadcomTest, InitPowerManagementMissingTokenContinuesWithoutPowerManagement) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.SetServePowerToken(false); });
+  ExpectStartsWithoutPowerManagement();
+}
+
+TEST_F(BtHciBroadcomTest, InitPowerManagementMissingTopologyContinuesWithoutPowerManagement) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.SetServePowerBroker(false); });
+  ExpectStartsWithoutPowerManagement();
+}
+
+TEST_F(BtHciBroadcomTest, InitPowerManagementMissingConfigContinuesWithoutPowerManagement) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.SetServePowerConfig(false); });
+  ExpectStartsWithoutPowerManagement();
 }
 
 }  // namespace

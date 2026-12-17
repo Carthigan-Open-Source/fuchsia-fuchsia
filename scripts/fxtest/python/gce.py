@@ -496,7 +496,11 @@ def is_gce_tunnel_supervisor_pid(pid: int) -> bool:
         )
     except Exception:
         return False
-    return result.returncode == 0 and _TUNNEL_SUPERVISOR_MARKER in result.stdout
+    else:
+        return (
+            result.returncode == 0
+            and _TUNNEL_SUPERVISOR_MARKER in result.stdout
+        )
 
 
 def _iter_instance_json_dicts(

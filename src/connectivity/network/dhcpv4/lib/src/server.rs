@@ -4,7 +4,10 @@
 
 use crate::configuration::ServerParameters;
 use crate::protocol::identifier::ClientIdentifier;
-use crate::protocol::{DhcpOption, Message, MessageType, OpCode, OptionCode, ProtocolError};
+use crate::protocol::{
+    AtMostBytes, DhcpOption, Message, MessageType, OpCode, OptionCode, ProtocolError,
+    U8_MAX_AS_USIZE,
+};
 
 #[cfg(target_os = "fuchsia")]
 use crate::protocol::{FidlCompatible, FromFidlExt, IntoFidlExt};
@@ -737,7 +740,7 @@ impl<DS: DataStore, TS: SystemTimeSource> Server<DS, TS> {
         let options = vec![
             DhcpOption::DhcpMessageType(MessageType::DHCPNAK),
             DhcpOption::ServerIdentifier(self.get_server_ip(&req)?),
-            DhcpOption::Message(format!("{}", reason)),
+            DhcpOption::Message(reason.to_message()),
         ];
         let mut nak = Message {
             op: OpCode::BOOTREPLY,
@@ -1515,6 +1518,15 @@ enum NakReason {
     DifferentSubnets,
 }
 
+impl NakReason {
+    fn to_message(&self) -> AtMostBytes<{ U8_MAX_AS_USIZE }, String> {
+        let mut msg = format!("{self}");
+        msg.truncate(msg.floor_char_boundary(U8_MAX_AS_USIZE));
+        // The message fits because it is truncated to at most U8_MAX_AS_USIZE bytes.
+        msg.try_into().expect("truncated message fits in u8::MAX bytes")
+    }
+}
+
 impl std::fmt::Display for NakReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1540,7 +1552,7 @@ pub mod tests {
     use crate::configuration::{LeaseLength, ManagedAddresses, SubnetMask};
     use crate::protocol::{
         DhcpOption, FidlCompatible as _, IntoFidlExt as _, Message, MessageType, OpCode,
-        OptionCode, ProtocolError,
+        OptionCode, ProtocolError, U8_MAX_AS_USIZE,
     };
     use crate::server::{
         AddressPool, AddressPoolError, ClientIdentifier, ClientState, DataStore, LeaseRecord,
@@ -1978,7 +1990,7 @@ pub mod tests {
         reason: NakReason,
     ) -> Message {
         let mut nak = new_server_message(MessageType::DHCPNAK, req, server);
-        nak.options.push(DhcpOption::Message(format!("{}", reason)));
+        nak.options.push(DhcpOption::Message(reason.to_message()));
         nak
     }
 
@@ -2715,6 +2727,59 @@ pub mod tests {
         );
         assert!(!server.records.contains_key(&client_id));
         assert!(!server.pool.addr_is_allocated(requested_ip));
+    }
+
+    // Regression test for https://fxbug.dev/587976737: a DHCPREQUEST with a
+    // long unknown client identifier yields a serializable DHCPNAK whose
+    // message option is truncated to fit in a single length octet.
+    #[test]
+    fn dispatch_with_long_unknown_client_id_returns_serializable_nak() {
+        let mut server = new_test_minimal_server();
+        let requested_ip = random_ipv4_generator();
+        let mut req = new_test_request_selecting_state(&server, requested_ip);
+        req.options.push(DhcpOption::ClientIdentifier(
+            vec![0x41; 100].try_into().expect("valid client identifier"),
+        ));
+
+        let client_id = ClientIdentifier::from(&req);
+        let expected_nak = new_test_nak(
+            &req,
+            &server,
+            NakReason::ClientValidationFailure(ServerError::UnknownClientId(client_id)),
+        );
+        let nak = assert_matches!(
+            server.dispatch(req),
+            Ok(ServerAction::SendResponse(nak, ResponseTarget::Broadcast)) => nak
+        );
+        assert_eq!(nak, expected_nak);
+        let nak_msg = nak
+            .options
+            .iter()
+            .find_map(|opt| match opt {
+                DhcpOption::Message(msg) => Some(msg),
+                _ => None,
+            })
+            .expect("DHCPNAK should contain a Message option");
+        assert_eq!(nak_msg.len(), U8_MAX_AS_USIZE);
+        let expected_prefix =
+            "requested ip is not assigned to client: unknown client identifier: id:";
+        assert_eq!(nak_msg.get(..expected_prefix.len()), Some(expected_prefix));
+        let serialized = nak.serialize();
+        assert_eq!(Message::from_buffer(&serialized), Ok(expected_nak));
+    }
+
+    // Regression test for https://fxbug.dev/587976737: string options keep
+    // their flat JSON representation and reject oversized values on
+    // deserialization.
+    #[test]
+    fn dhcp_option_string_serde_preserves_format_and_enforces_max_len() {
+        let opt = DhcpOption::HostName("testhost".to_owned().try_into().unwrap());
+        let json = serde_json::to_string(&opt).expect("serialize HostName");
+        assert_eq!(json, r#"{"HostName":"testhost"}"#);
+        assert_eq!(serde_json::from_str::<DhcpOption>(&json).unwrap(), opt);
+
+        let oversized_json = format!(r#"{{"HostName":"{}"}}"#, "a".repeat(U8_MAX_AS_USIZE + 1));
+        assert_matches!(serde_json::from_str::<DhcpOption>(&oversized_json), Err(_));
     }
 
     #[test]

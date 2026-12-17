@@ -33,7 +33,6 @@
 #include <vm/vm_page_list.h>
 
 class VmMapping;
-class VmObjectPaged;
 class VmAspace;
 class VmObject;
 
@@ -72,14 +71,14 @@ using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
 zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
 }
 
-// Common VMO base class privately inherited (at offset 0, non-virtually) by C++ `VmObjectPaged`
-// and embedded at offset 0 by the Rust `VmObjectPhysical`
-// (`//zircon/kernel/vm/vm_object_physical.rs`); public methods dispatch on `is_paged()`.
+// Common VMO base class embedded at offset 0 by the Rust `VmObjectPaged`
+// (`//zircon/kernel/vm/vm_object_paged.rs`) and `VmObjectPhysical`
+// (`//zircon/kernel/vm/vm_object_physical.rs`).
 //
-// Invariant: every `VmObject` is the offset-0 private base subobject of a live `VmObjectPaged` if
-// `is_paged()`, and the offset-0 embedded base subobject of a live Rust `VmObjectPhysical`
-// otherwise. `FromVmObject()`, `fbl_recycle()`, and the Rust downcasts rely on this. Both are
-// allocated, constructed and destroyed in Rust, so the C++ constructor and destructor are deleted.
+// Invariant: every `VmObject` is the offset-0 embedded base subobject of a live Rust
+// `VmObjectPaged` if `kPaged` is set in `options_`, and of a live Rust `VmObjectPhysical`
+// otherwise. `fbl_recycle()` and the Rust downcasts rely on this. Both are allocated, constructed,
+// and destroyed in Rust, so the C++ constructor and destructor are deleted.
 //
 // Can be created without mapping and used as a container of data, or mappable
 // into an address space via the Rust VmAddressRegion::create_vm_mapping
@@ -97,10 +96,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // public API
   Lock<CriticalMutex>* lock() const;
 
-  // Returns true if the object is backed by RAM and this object can be cast to a VmObjectPaged, if
-  // false this is a VmObjectPhysical.
-  bool is_paged() const { return options_ & kPaged; }
-
   using AttributionCounts = struct vm::AttributionCounts;
 
   bool is_child_observer_valid() const;
@@ -112,9 +107,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns a user ID associated with this VMO, or zero.
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
   uint64_t user_id() const;
-
-  // Returns the maximum possible size of a VMO.
-  static size_t max_size() { return MAX_SIZE; }
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
@@ -207,7 +199,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // every `RefPtr<VmObject>` release site.
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
-  friend class VmObjectPaged;
   // The Rust `VmObject` mirrors this layout (see vm_object_layout.h).
   friend struct VmObjectLayout;
 
@@ -270,30 +261,5 @@ class VmObject : public fbl::ContainableBaseClasses<
 };
 
 static_assert(!ktl::is_polymorphic_v<VmObject>, "VmObject must not have a vtable");
-
-namespace internal {
-template <typename T>
-struct VmObjectTypeTag;
-template <>
-struct VmObjectTypeTag<VmObjectPaged> {
-  static constexpr bool PAGED = true;
-};
-}  // namespace internal
-
-template <typename T>
-inline T* DownCastVmObject(VmObject* vmo) {
-  if (vmo && likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
-    return T::FromVmObject(vmo);
-  }
-  return nullptr;
-}
-
-template <typename T>
-inline const T* DownCastVmObject(const VmObject* vmo) {
-  if (vmo && likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
-    return T::FromVmObject(vmo);
-  }
-  return nullptr;
-}
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_H_

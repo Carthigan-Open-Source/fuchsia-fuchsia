@@ -14,12 +14,8 @@ group("drivers") {
     "drivers/usb-virtual-bus/tests/virtual-bus-tester",
     "drivers/usb-virtual-bus/tests/virtual-bus-tester-function",
     "drivers/usb-zero-function",
-    "drivers/xhci",
     "testing/usb-function-fidl-test/fake-usb-peripheral",
   ]
-  if (target_cpu == "arm64") {
-    deps += [ "drivers/aml-usb-phy:bazel_package" ]
-  }
 }
 
 group("packages") {

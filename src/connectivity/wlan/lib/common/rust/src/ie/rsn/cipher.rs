@@ -38,6 +38,8 @@ pub const CIPHER_CCMP_128: Cipher = Cipher::new_dot11(CCMP_128);
 pub const CIPHER_BIP_CMAC_128: Cipher = Cipher::new_dot11(BIP_CMAC_128);
 pub const CIPHER_GCMP_256: Cipher = Cipher::new_dot11(GCMP_256);
 pub const CIPHER_BIP_CMAC_256: Cipher = Cipher::new_dot11(BIP_CMAC_256);
+pub const CIPHER_CCMP_256: Cipher = Cipher::new_dot11(CCMP_256);
+pub const CIPHER_GCMP_128: Cipher = Cipher::new_dot11(GCMP_128);
 
 #[derive(PartialOrd, PartialEq, Eq, Clone, Copy, Hash)]
 pub struct Cipher {

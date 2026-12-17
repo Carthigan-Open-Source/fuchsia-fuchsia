@@ -10,6 +10,7 @@ use zerocopy::FromZeros as _;
 pub use android_bootloader_message::android_bootloader_message_t as BootloaderMessageRaw;
 
 const REASON_PREFIX: &str = "--reason=";
+const LOCALE_PREFIX: &str = "--locale=";
 
 /// Processed bootloader message.
 #[derive(Debug, Clone, Default)]
@@ -27,7 +28,7 @@ impl BootloaderMessage {
 
     /// Returns an iterator over all arguments specified in the bootloader message's recovery field.
     /// Arguments are assumed to use a newline character (`\n`) as a delimiter.
-    fn recovery_args(&self) -> impl Iterator<Item = &str> {
+    fn recovery_args(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.recovery.split('\n').map(|arg| arg.trim()).filter(|arg| !arg.is_empty())
     }
 
@@ -35,11 +36,20 @@ impl BootloaderMessage {
         self.recovery_args().find_map(|arg| arg.strip_prefix(REASON_PREFIX))
     }
 
+    /// Returns the last `--locale=` argument if non-empty, matching Android recovery's parser.
+    pub fn locale(&self) -> Option<&str> {
+        self.recovery_args()
+            .rev()
+            .find_map(|arg| arg.strip_prefix(LOCALE_PREFIX))
+            .filter(|locale| !locale.is_empty())
+    }
+
     pub fn handle_recovery_actions(&self, handler: &mut impl RecoveryActionHandler) {
         let reason = self.reason();
         let mut has_extra_args = false;
         for arg in self.recovery_args() {
-            if arg == "recovery" || arg.starts_with(REASON_PREFIX) {
+            if arg == "recovery" || arg.starts_with(REASON_PREFIX) || arg.starts_with(LOCALE_PREFIX)
+            {
                 continue;
             }
             has_extra_args = true;
@@ -258,15 +268,25 @@ mod tests {
         assert!(handler.wipe_data_called);
         assert_eq!(handler.fastboot_count, 0);
 
-        let msg_with_non_action_arg = BootloaderMessage {
+        let msg_with_locale = BootloaderMessage {
             command: "boot-fastboot".to_string(),
             recovery: "recovery\n--locale=en-US\n".to_string(),
             ..Default::default()
         };
         let mut handler = MockHandler::default();
+        msg_with_locale.handle_recovery_actions(&mut handler);
+        assert_eq!(handler.fastboot_count, 1);
+        assert!(handler.other_calls.is_empty());
+
+        let msg_with_non_action_arg = BootloaderMessage {
+            command: "boot-fastboot".to_string(),
+            recovery: "recovery\n--unknown_arg\n".to_string(),
+            ..Default::default()
+        };
+        let mut handler = MockHandler::default();
         msg_with_non_action_arg.handle_recovery_actions(&mut handler);
         assert_eq!(handler.fastboot_count, 0);
-        assert_eq!(handler.other_calls, [("--locale=en-US".to_string(), None)]);
+        assert_eq!(handler.other_calls, [("--unknown_arg".to_string(), None)]);
 
         let msg_with_fastboot_arg = BootloaderMessage {
             command: "boot-fastboot".to_string(),
@@ -276,6 +296,37 @@ mod tests {
         let mut handler = MockHandler::default();
         msg_with_fastboot_arg.handle_recovery_actions(&mut handler);
         assert_eq!(handler.fastboot_count, 1);
+    }
+
+    #[test]
+    fn test_locale() {
+        let msg = BootloaderMessage::with_args("recovery\n--wipe_data\n--locale=zh-Hant-TW\n");
+        assert_eq!(msg.locale(), Some("zh-Hant-TW"));
+        let mut handler = MockHandler::default();
+        msg.handle_recovery_actions(&mut handler);
+        assert!(handler.wipe_data_called);
+        assert!(handler.other_calls.is_empty());
+
+        let empty_locale = BootloaderMessage::with_args("recovery\n--locale=\n");
+        assert_eq!(empty_locale.locale(), None);
+        let mut handler = MockHandler::default();
+        empty_locale.handle_recovery_actions(&mut handler);
+        assert!(handler.other_calls.is_empty());
+
+        let shadowed_locale =
+            BootloaderMessage::with_args("recovery\n--locale=\n--locale=ja-JP\n--wipe_data\n");
+        assert_eq!(shadowed_locale.locale(), Some("ja-JP"));
+
+        let trailing_empty =
+            BootloaderMessage::with_args("recovery\n--locale=ja-JP\n--locale=\n--wipe_data\n");
+        assert_eq!(trailing_empty.locale(), None);
+
+        let last_wins =
+            BootloaderMessage::with_args("recovery\n--locale=en-US\n--locale=ja-JP\n--wipe_data\n");
+        assert_eq!(last_wins.locale(), Some("ja-JP"));
+
+        let no_locale = BootloaderMessage::with_args("recovery\n--wipe_data\n");
+        assert_eq!(no_locale.locale(), None);
     }
 
     #[test]

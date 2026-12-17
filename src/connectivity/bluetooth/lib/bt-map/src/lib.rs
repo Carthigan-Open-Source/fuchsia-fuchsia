@@ -4,6 +4,7 @@
 
 use bitflags::bitflags;
 use bt_obex::ObexError;
+use bt_obex::operation::ResponseCode;
 use fidl_fuchsia_bluetooth_map as fidl_bt_map;
 use objects::ObexObjectError;
 use packet_encoding::{codable_as_bitmask, decodable_enum};
@@ -62,16 +63,35 @@ impl Error {
 impl From<&Error> for fidl_bt_map::Error {
     fn from(value: &Error) -> Self {
         match value {
-            &Error::Obex(_) => fidl_bt_map::Error::Unavailable,
-            &Error::InvalidMessageType => fidl_bt_map::Error::Unknown,
-            &Error::InvalidSdp(_) => fidl_bt_map::Error::Unavailable,
-            &Error::NotGoepInteroperable => fidl_bt_map::Error::Unavailable,
-            &Error::InvalidParameters => fidl_bt_map::Error::BadRequest,
-            &Error::MasInstanceDoesNotExist(_) => fidl_bt_map::Error::NotFound,
-            &Error::NotSupported => fidl_bt_map::Error::NotSupported,
-            &Error::InvalidMnsState => fidl_bt_map::Error::BadRequest,
-            &Error::MasUnavailable => fidl_bt_map::Error::Unavailable,
-            &Error::Other(_) => fidl_bt_map::Error::Unknown,
+            Error::Obex(ObexError::PeerDisconnected) => fidl_bt_map::Error::PeerDisconnected,
+            Error::Obex(ObexError::NotImplemented { .. })
+            | Error::Obex(ObexError::PeerRejected {
+                response: ResponseCode::NotImplemented, ..
+            }) => fidl_bt_map::Error::NotImplemented,
+            Error::Obex(ObexError::PeerRejected { response: ResponseCode::NotFound, .. }) => {
+                fidl_bt_map::Error::NotFound
+            }
+            Error::Obex(ObexError::PeerRejected {
+                response:
+                    ResponseCode::BadRequest
+                    | ResponseCode::PreconditionFailed
+                    | ResponseCode::NotAcceptable,
+                ..
+            }) => fidl_bt_map::Error::BadRequest,
+            Error::Obex(ObexError::PeerRejected {
+                response: ResponseCode::Unauthorized | ResponseCode::Forbidden,
+                ..
+            }) => fidl_bt_map::Error::Unauthorized,
+            Error::Obex(_) => fidl_bt_map::Error::Unavailable,
+            Error::InvalidMessageType => fidl_bt_map::Error::Unknown,
+            Error::InvalidSdp(_) => fidl_bt_map::Error::Unavailable,
+            Error::NotGoepInteroperable => fidl_bt_map::Error::Unavailable,
+            Error::InvalidParameters => fidl_bt_map::Error::BadRequest,
+            Error::MasInstanceDoesNotExist(_) => fidl_bt_map::Error::NotFound,
+            Error::NotSupported => fidl_bt_map::Error::NotSupported,
+            Error::InvalidMnsState => fidl_bt_map::Error::BadRequest,
+            Error::MasUnavailable => fidl_bt_map::Error::Unavailable,
+            Error::Other(_) => fidl_bt_map::Error::Unknown,
         }
     }
 }
@@ -246,5 +266,45 @@ mod tests {
 
         let features = MapSupportedFeatures::MESSAGE_FORWARDING;
         assert!(!features.contains(MapSupportedFeatures::SUPPORTS_NOTIFICATION));
+    }
+
+    #[test]
+    fn fidl_error_from_map_error() {
+        assert_eq!(
+            fidl_bt_map::Error::from(&Error::Obex(ObexError::PeerDisconnected)),
+            fidl_bt_map::Error::PeerDisconnected
+        );
+        assert_eq!(
+            fidl_bt_map::Error::from(&Error::Obex(ObexError::not_implemented(
+                bt_obex::operation::OpCode::SetPath
+            ))),
+            fidl_bt_map::Error::NotImplemented
+        );
+        for (code, expected) in [
+            (ResponseCode::NotImplemented, fidl_bt_map::Error::NotImplemented),
+            (ResponseCode::NotFound, fidl_bt_map::Error::NotFound),
+            (ResponseCode::BadRequest, fidl_bt_map::Error::BadRequest),
+            (ResponseCode::PreconditionFailed, fidl_bt_map::Error::BadRequest),
+            (ResponseCode::NotAcceptable, fidl_bt_map::Error::BadRequest),
+            (ResponseCode::Unauthorized, fidl_bt_map::Error::Unauthorized),
+            (ResponseCode::Forbidden, fidl_bt_map::Error::Unauthorized),
+            (ResponseCode::ServiceUnavailable, fidl_bt_map::Error::Unavailable),
+        ] {
+            assert_eq!(
+                fidl_bt_map::Error::from(&Error::Obex(ObexError::peer_rejected(
+                    bt_obex::operation::OpCode::Put,
+                    code
+                ))),
+                expected
+            );
+        }
+        assert_eq!(
+            fidl_bt_map::Error::from(&Error::Obex(ObexError::other("other"))),
+            fidl_bt_map::Error::Unavailable
+        );
+        assert_eq!(
+            fidl_bt_map::Error::from(&Error::NotSupported),
+            fidl_bt_map::Error::NotSupported
+        );
     }
 }

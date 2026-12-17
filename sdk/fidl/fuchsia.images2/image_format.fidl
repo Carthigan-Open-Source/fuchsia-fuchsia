@@ -346,6 +346,15 @@ type PixelFormat = flexible enum {
     /// Compatible with VK_FORMAT_R8G8B8_UNORM.
     R8G8B8 = 118;
 
+    /// 16bpp, 1 plane, single 16-bit unsigned little-endian channel.
+    ///
+    /// When interpreted as RGB, this is Red-only (Green and Blue are
+    /// interpreted as 0), matching `R8` (as distinct from `L8`).
+    ///
+    /// Compatible with VK_FORMAT_R16_UNORM / DRM_FORMAT_R16.
+    @available(added=HEAD)
+    R16 = 121;
+
     /// A client is explicitly indicating that the client does not care which
     /// pixel format is chosen / used.  When setting this value, the client must
     /// not set `pixel_format_modifier`.

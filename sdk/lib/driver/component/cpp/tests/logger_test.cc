@@ -9,7 +9,16 @@
 #include <lib/async-loop/default.h>
 #include <lib/driver/component/cpp/tests/test_base.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/driver/logging/cpp/structured_logger.h>
 #include <lib/fidl/cpp/binding.h>
+#include <lib/zx/thread.h>
+#include <lib/zx/time.h>
+
+#include <atomic>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -259,6 +268,176 @@ TEST(LoggerTest, LogVeryLongMessage) {
     message.pop_back();
   }
   EXPECT_TRUE(message.ends_with("..."));
+}
+
+// A driver instance clears or replaces the global logger and then destroys the logger it took
+// out, while other instances colocated with it may be in the middle of a logging call on their
+// own threads. SetGlobalInstance must not return while such a call still holds the old logger,
+// and callers that start on the new logger must not block or starve SetGlobalInstance.
+TEST(LoggerTest, SetGlobalInstanceWaitsForLoggingInProgress) {
+  ASSERT_FALSE(fdf::Logger::HasGlobalInstance());
+  fdf::Logger first;
+  fdf::Logger second;
+  fdf::Logger::SetGlobalInstance(&first);
+
+  // Stands for a logging call that is in progress on this thread.
+  std::optional<fdf_internal::GlobalLoggerRef> in_progress;
+  in_progress.emplace();
+  EXPECT_EQ(&**in_progress, &first);
+
+  zx::thread replacer_thread;
+  zx_status_t dup_status = ZX_ERR_INTERNAL;
+  std::atomic<bool> replaced = false;
+  std::thread replacer([&] {
+    dup_status = zx::thread::self()->duplicate(ZX_RIGHT_INSPECT, &replacer_thread);
+    fdf::Logger::SetGlobalInstance(&second);
+    replaced = true;
+  });
+
+  // The new logger is visible straight away, so logging calls that start now use it.
+  while (fdf::Logger::GlobalInstance() != &second) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(dup_status, ZX_OK);
+
+  // Keep a ref on the new logger alive across `in_progress.reset()` and `replacer.join()` to
+  // verify that callers on the new epoch do not block or starve `SetGlobalInstance`.
+  std::optional<fdf_internal::GlobalLoggerRef> later;
+  later.emplace();
+  EXPECT_EQ(&**later, &second);
+
+  // Verify `replacer` actually blocks in `wait_cv` while `in_progress` is held.
+  zx_info_thread_t info = {};
+  for (;;) {
+    ASSERT_EQ(replacer_thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr),
+              ZX_OK);
+    ASSERT_NE(info.state, ZX_THREAD_STATE_DEAD);
+    ASSERT_FALSE(replaced.load());
+    if (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) {
+      break;
+    }
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+
+  in_progress.reset();
+  replacer.join();
+
+  later.reset();
+  fdf::Logger::SetGlobalInstance(nullptr);
+}
+
+// Concurrent logging on multiple threads must not starve repeated `SetGlobalInstance` swaps,
+// and destroying each replaced logger immediately must not cause use-after-free.
+TEST(LoggerTest, SetGlobalInstanceConcurrentLoggingAndSwaps) {
+  ASSERT_FALSE(fdf::Logger::HasGlobalInstance());
+  auto current = std::make_unique<fdf::Logger>();
+  fdf::Logger::SetGlobalInstance(current.get());
+
+  constexpr int kNumReaders = 4;
+  std::atomic<int> ready = 0;
+  std::atomic<bool> stop = false;
+  std::vector<std::thread> readers;
+  readers.reserve(kNumReaders);
+  for (int i = 0; i < kNumReaders; ++i) {
+    readers.emplace_back([&] {
+      ready.fetch_add(1, std::memory_order_release);
+      while (!stop.load(std::memory_order_relaxed)) {
+        fdf_internal::GlobalLoggerRef ref;
+        EXPECT_EQ(ref->GetSeverity(), FUCHSIA_LOG_FATAL);
+      }
+    });
+  }
+
+  while (ready.load(std::memory_order_acquire) < kNumReaders) {
+    std::this_thread::yield();
+  }
+
+  for (int i = 0; i < 200; ++i) {
+    auto next = std::make_unique<fdf::Logger>();
+    fdf::Logger::SetGlobalInstance(next.get());
+    // Destroy the previous logger immediately so sanitizers catch any premature return.
+    current = std::move(next);
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& reader : readers) {
+    reader.join();
+  }
+
+  fdf::Logger::SetGlobalInstance(nullptr);
+}
+
+// Argument expressions passed to `FDF_LOG`, `FDF_SLOG`, and `fdf::info` are evaluated before
+// acquiring `GlobalLoggerRef`, so calling `SetGlobalInstance` while evaluating an argument does
+// not deadlock on the same thread and routes the log record to the post-swap sink.
+TEST(LoggerTest, SetGlobalInstanceInLogArgumentDoesNotDeadlock) {
+  ASSERT_FALSE(fdf::Logger::HasGlobalInstance());
+  async::Loop loop{&kAsyncLoopConfigNoAttachToCurrentThread};
+  fdf::Namespace ns;
+
+  auto first_endpoints = fidl::Endpoints<fuchsia_logger::LogSink>::Create();
+  fuchsia_logging::FakeLogSink first_sink(FUCHSIA_LOG_INFO, std::move(first_endpoints.server));
+  auto first = fdf::Logger::Create2(ns, loop.dispatcher(), "first", FUCHSIA_LOG_INFO,
+                                    std::move(first_endpoints.client));
+  ASSERT_FALSE(first->IsNoOp());
+
+  auto second_endpoints = fidl::Endpoints<fuchsia_logger::LogSink>::Create();
+  fuchsia_logging::FakeLogSink second_sink(FUCHSIA_LOG_INFO, std::move(second_endpoints.server));
+  auto second = fdf::Logger::Create2(ns, loop.dispatcher(), "second", FUCHSIA_LOG_INFO,
+                                     std::move(second_endpoints.client));
+  ASSERT_FALSE(second->IsNoOp());
+
+  fdf::Logger::SetGlobalInstance(first.get());
+
+  FDF_LOG(INFO, "val=%d", [&] {
+    fdf::Logger::SetGlobalInstance(second.get());
+    return 1;
+  }());
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), second.get());
+  {
+    auto data = second_sink.ReadLogsData();
+    ASSERT_TRUE(data);
+    EXPECT_EQ(data->message(), "val=1");
+  }
+  EXPECT_FALSE(first_sink.WaitForRecord(zx::time::infinite_past()));
+
+  struct Bitfields {
+    uint32_t field : 4;
+  };
+  Bitfields bits{.field = 7};
+  FDF_SLOG(INFO, "msg",
+           KV("k",
+              [&] {
+                fdf::Logger::SetGlobalInstance(first.get());
+                return 2;
+              }()),
+           KV("bf", bits.field));
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), first.get());
+  {
+    auto data = first_sink.ReadLogsData();
+    ASSERT_TRUE(data);
+    EXPECT_EQ(data->message(), "msg");
+    ASSERT_EQ(data->keys().size(), 2u);
+    EXPECT_EQ(data->keys()[0].name(), "k");
+    EXPECT_EQ(data->keys()[0].Get<inspect::IntPropertyValue>().value(), 2);
+    EXPECT_EQ(data->keys()[1].name(), "bf");
+    EXPECT_EQ(data->keys()[1].Get<inspect::UintPropertyValue>().value(), 7u);
+  }
+  EXPECT_FALSE(second_sink.WaitForRecord(zx::time::infinite_past()));
+
+  fdf::info("val={}", [&] {
+    fdf::Logger::SetGlobalInstance(second.get());
+    return 3;
+  }());
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), second.get());
+  {
+    auto data = second_sink.ReadLogsData();
+    ASSERT_TRUE(data);
+    EXPECT_EQ(data->message(), "val=3");
+  }
+  EXPECT_FALSE(first_sink.WaitForRecord(zx::time::infinite_past()));
+
+  fdf::Logger::SetGlobalInstance(nullptr);
 }
 
 }  // namespace

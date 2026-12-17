@@ -26,6 +26,7 @@
 ##                              - qemu
 ##                              - rust
 ##                              - rust-bindgen
+##                              - crubit
 ##   <package>:<target>       Download `<package>` from a specific build or
 ##                            builder. `<target>` can be:
 ##                              - A LUCI / Milo build URL (e.g.
@@ -41,7 +42,7 @@
 ##
 ## Examples:
 ##   fx download-cas-packages rust
-##   fx download-cas-packages clang gcc llvm qemu rust rust-bindgen
+##   fx download-cas-packages clang gcc llvm qemu rust rust-bindgen crubit
 ##   fx download-cas-packages \
 ##     clang:https://ci.chromium.org/ui/p/fuchsia/builders/toolchain.ci/clang-linux-x64/b8666747240201415809/overview \
 ##     qemu:https://ci.chromium.org/ui/p/fuchsia/builders/ci/qemu-linux-x64/b8666747240201415809/overview \
@@ -50,7 +51,7 @@
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/../lib/vars.sh || exit $?
 
-readonly SUPPORTED_PACKAGES_MSG="arm-trusted-firmware-qemu-bios, clang, crosvm, edk2, fastboot, gcc, llvm, qemu, rust, or rust-bindgen"
+readonly SUPPORTED_PACKAGES_MSG="arm-trusted-firmware-qemu-bios, clang, crosvm, edk2, fastboot, gcc, llvm, qemu, rust, rust-bindgen, crubit"
 
 function usage {
   fx-command-help
@@ -125,7 +126,7 @@ function default_bucket_for_package {
     crosvm|edk2|qemu)
       echo "fuchsia/ci"
       ;;
-    llvm|rust-bindgen)
+    llvm|rust-bindgen|crubit)
       echo "fuchsia/prod"
       ;;
     *)
@@ -167,6 +168,9 @@ function default_builder_for_package {
       ;;
     rust-bindgen)
       echo "fuchsia/prod/rust-bindgen-${HOST_PLATFORM}"
+      ;;
+    crubit)
+      echo "fuchsia/prod/crubit-${HOST_PLATFORM}"
       ;;
     *)
       echo "Error: Unknown package '${package}'. Must be one of: ${SUPPORTED_PACKAGES_MSG}." >&2
@@ -235,6 +239,14 @@ function extract_cas_digest_from_build {
         // empty
       '
       ;;
+    crubit)
+      printf '%s\n' "${build_details}" | "${JQ_TOOL}" -r '
+        .input.properties["$fuchsia/checkout"].crubit.cas_digest
+        // .output.properties.isolated
+        // .output.properties.cas_digest
+        // empty
+      '
+      ;;
   esac
 }
 
@@ -262,7 +274,7 @@ for spec in "$@"; do
   esac
 
   case "${package}" in
-    arm-trusted-firmware-qemu-bios|clang|crosvm|edk2|fastboot|gcc|llvm|qemu|rust|rust-bindgen)
+    arm-trusted-firmware-qemu-bios|clang|crosvm|edk2|fastboot|gcc|llvm|qemu|rust|rust-bindgen|crubit)
       ;;
     *)
       echo "Error: Invalid package '${package}' in argument '${spec}'. Must be one of: ${SUPPORTED_PACKAGES_MSG}." >&2
@@ -388,6 +400,9 @@ for spec in "$@"; do
       ;;
     rust-bindgen)
       GN_ARGS_SUGGESTIONS+=('  rust_bindgen_prefix = "//local/rust-bindgen"')
+      ;;
+    crubit)
+      GN_ARGS_SUGGESTIONS+=('  crubit_prefix = "//local/crubit"')
       ;;
   esac
 done

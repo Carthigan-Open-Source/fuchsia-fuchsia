@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import typing
 import unittest
 import unittest.mock as mock
 import warnings
@@ -5725,7 +5726,10 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             )
             self_app._end_execution_request_event.set()
             assert orig_generate is not None
-            return await orig_generate(self_app)
+            return typing.cast(
+                dict[str, test_list_file.TestListEntry],
+                await orig_generate(self_app),
+            )
 
         flags = args.parse_args(
             [
@@ -5898,7 +5902,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             tempfile.TemporaryDirectory, instance=True
         )
         mock_tempdir.name = name
-        return mock_tempdir
+        return typing.cast(mock.MagicMock, mock_tempdir)
 
     async def test_gce_backend_reuses_active_device_and_binds_loopback_serve(
         self,

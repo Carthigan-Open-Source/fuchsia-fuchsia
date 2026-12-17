@@ -84,6 +84,13 @@ set -euo pipefail
 #      `cc_test_executable` adds unless `disable_lto = false`; use
 #      `fx_cc_test_binary` (or set the config with `build_flags` on the
 #      `fx_cc_binary`).
+#      A GN Starnix Linux wrapper (`starnix_linux_executable`,
+#      `starnix_linux_rustc_binary`, `starnix_linux_loadable_module`) may become
+#      the bazel2gn-generated `linux_resource()` paired with its same-package
+#      Linux binary target (`executable` / `cc_test_executable` /
+#      `loadable_module` / `rustc_binary`), provided `starnix_linux_executable`
+#      preserves `exclude_toolchain_tags = [ "instrumented" ]` via
+#      `disable_instrumentation = True`.
 # - If the GN target is gone (BUILD.gn deleted in a full removal, or the target
 #   removed) and BUILD.bazel defines a cc_library or fx_cc_library of the same
 #   name, its `alwayslink` must match the GN type:
@@ -1683,6 +1690,68 @@ def is_prebuilt_collision_forwarding_group(
     return True
 
 
+# GN Starnix wrapper templates that pair a target-Linux binary with a resource
+# installation, mapped by `bazel2gn` to `linux_resource()` plus a companion
+# binary target in `if (is_linux && !is_host)`.
+STARNIX_LINUX_WRAPPER_BIN_TEMPLATES = {
+    "starnix_linux_executable": {"executable", "cc_test_executable", "loadable_module"},
+    "starnix_linux_rustc_binary": {"rustc_binary"},
+    "starnix_linux_loadable_module": {"loadable_module"},
+}
+
+
+# Check whether a pre-migration Starnix Linux wrapper target (such as
+# `starnix_linux_executable`) was converted to a bazel2gn-generated
+# `linux_resource()` paired with a same-package Linux binary target.
+# Returns `("ok", src_bin)`, `("missing_disable_instrumentation", src_bin)`, or
+# `(None, None)` when the target is not a valid Starnix `linux_resource` split.
+def check_starnix_linux_resource_conversion(
+    after_gn, pkg, name, old_types, new_types, new_map, bazel_names
+):
+    if (
+        not after_gn
+        or new_types != {"linux_resource"}
+        or name not in bazel_names
+        or len(old_types) != 1
+    ):
+        return None, None
+    old_tmpl = next(iter(old_types))
+    allowed_bin_tmpls = STARNIX_LINUX_WRAPPER_BIN_TEMPLATES.get(old_tmpl)
+    if not allowed_bin_tmpls:
+        return None, None
+    m_sent = BAZEL2GN_SENTINEL_RE.search(after_gn)
+    if not m_sent:
+        return None, None
+    below_raw = "#" + after_gn[m_sent.end() :]
+    below_types = gn_types(below_raw)
+    if below_types.get(name, (set(), 0))[0] != {"linux_resource"}:
+        return None, None
+    res_body = gn_target_body(below_raw, "linux_resource", name)
+    if not res_body:
+        return None, None
+    src_m = re.search(r'(?<![\w.])src\s*=\s*"([^"]+)"', res_body)
+    if not src_m:
+        return None, None
+    src_bin = resolve_same_pkg_gn_target(src_m.group(1), pkg)
+    if not src_bin or src_bin == name or src_bin not in new_map:
+        return None, None
+    bin_types = new_map[src_bin][0]
+    if not bin_types or not (bin_types <= allowed_bin_tmpls):
+        return None, None
+    if old_tmpl == "starnix_linux_executable":
+        excl_vals = set()
+        for bin_tmpl in sorted(bin_types):
+            bin_body = gn_target_body(after_gn, bin_tmpl, src_bin) or ""
+            for grp in re.findall(
+                r"(?<![\w.])exclude_toolchain_tags\s*\+?=\s*\[([^\]]*)\]",
+                bin_body,
+            ):
+                excl_vals.update(re.findall(r'"([^"]+)"', grp))
+        if "instrumented" not in excl_vals:
+            return "missing_disable_instrumentation", src_bin
+    return "ok", src_bin
+
+
 findings = []
 for pkg in sorted(candidate_dirs):
     gn_rel, bazel_rel = f"{pkg}/BUILD.gn", f"{pkg}/BUILD.bazel"
@@ -2023,6 +2092,29 @@ for pkg in sorted(candidate_dirs):
             is_prebuilt_collision_forwarding = is_prebuilt_collision_forwarding_group(
                 before, after, pkg, orig_name, name, old_types, new_types, prebuilt_names
             )
+            # Accept a GN Starnix Linux wrapper template (e.g.
+            # `starnix_linux_executable`) converted to a bazel2gn-generated
+            # `linux_resource()` paired with its same-package Linux binary target.
+            starnix_res_status, starnix_src_bin = (
+                check_starnix_linux_resource_conversion(
+                    after, pkg, name, old_types, new_types, new, bazel_names
+                )
+            )
+            is_starnix_linux_resource_conversion = starnix_res_status is not None
+            if starnix_res_status == "missing_disable_instrumentation":
+                _emit(
+                    findings,
+                    "starnix_linux_executable_missing_disable_instrumentation",
+                    "ERROR",
+                    gn_rel,
+                    line,
+                    f"`{label}` was GN `starnix_linux_executable`, which implicitly adds\n"
+                    '`exclude_toolchain_tags += [ "instrumented" ]` on its Linux binary,\n'
+                    f'but its converted binary `:{starnix_src_bin}` lacks `"instrumented"`\n'
+                    "in `exclude_toolchain_tags`.",
+                    f'Add `disable_instrumentation = True` to `{starnix_src_bin}` in\n'
+                    f"`{bazel_rel}` and run `fx bazel2gn -d {pkg}`.",
+                )
             if new_types != old_types and not (
                 is_cc_test_executable_conversion
                 or is_test_to_cc_test_executable
@@ -2039,6 +2131,7 @@ for pkg in sorted(candidate_dirs):
                 or is_header_only_source_set
                 or is_sourceless_umbrella_group
                 or is_prebuilt_collision_forwarding
+                or is_starnix_linux_resource_conversion
             ):
                 findings.append(
                     type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types)

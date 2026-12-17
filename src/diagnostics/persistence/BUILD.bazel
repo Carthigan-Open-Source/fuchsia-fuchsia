@@ -54,7 +54,12 @@ fuchsia_structured_config_rust_lib(
 
 rustc_library(
     name = "lib",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/cache.rs",
+        "src/lib.rs",
+        "src/provider.rs",
+        "src/snapshot.rs",
+    ],
     crate_name = "persistence",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",

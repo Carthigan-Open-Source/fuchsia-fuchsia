@@ -969,6 +969,7 @@ mod tests {
 
                         match register_notification_command.event_id() {
                             NotificationEventId::EventPlaybackPosChanged => {
+                                assert_eq!(register_notification_command.playback_interval(), 1);
                                 position_changed_events += 1;
 
                                 let intirm_response = PlaybackPosChangedNotificationResponse::new(

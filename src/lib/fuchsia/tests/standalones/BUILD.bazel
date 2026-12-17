@@ -1,0 +1,317 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load(":standalone_test.bzl", "standalone_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+_FUCHSIA_ANYHOW_DEPS = select({
+    "@platforms//os:fuchsia": [
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+    "//conditions:default": [],
+})
+
+_INSTRUMENTATION_DEPS = select({
+    "@platforms//os:fuchsia": [
+        "//src/lib/diagnostics/fuchsia-async-inspect",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+    "//conditions:default": [],
+})
+
+_TRACING_DEPS = select({
+    "@platforms//os:fuchsia": [
+        "//src/lib/trace/rust:trace-provider",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+    "//conditions:default": [],
+})
+
+rustc_library(
+    name = "src_lib_fuchsia_testing",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    deps = [
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+standalone_test(
+    name = "async_component_with_thread_role",
+    type = "binary",
+)
+
+standalone_test(
+    name = "async_multithreaded_component_with_thread_role",
+    type = "binary",
+)
+
+standalone_test(
+    name = "component_with_const_thread_role",
+    type = "binary",
+)
+
+standalone_test(
+    name = "component_with_empty_logging_tags",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "component_with_logging_tags",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "component_with_minimum_severity",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "component_with_single_logging_tag",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_allow_stalls_test_with_result",
+    type = "test",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_allow_stalls_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_async_component_test_with_argument_and_result",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_async_component_test_with_argument",
+    type = "binary",
+)
+
+standalone_test(
+    name = "empty_async_component_test_with_result",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_async_component_test",
+    type = "binary",
+)
+
+standalone_test(
+    name = "empty_async_multithreaded_component_test_with_argument_and_result",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_async_multithreaded_component_test_with_argument",
+    type = "binary",
+)
+
+standalone_test(
+    name = "empty_async_multithreaded_component_test_with_result",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_async_multithreaded_component_test",
+    type = "binary",
+)
+
+standalone_test(
+    name = "empty_async_test_with_result",
+    type = "test",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_async_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_component_test_with_argument_and_result",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_component_test_with_argument",
+    type = "binary",
+)
+
+standalone_test(
+    name = "empty_component_test_with_result",
+    type = "binary",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_component_test",
+    type = "binary",
+)
+
+standalone_test(
+    name = "empty_multithreaded_test_with_result",
+    type = "test",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_multithreaded_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_not_allow_stalls_test_with_result",
+    type = "test",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_not_allow_stalls_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_with_add_test_attr",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_with_empty_logging_tags",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_with_logging",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_with_logging_tags",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_with_minimum_severity",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_with_result",
+    type = "test",
+    deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+standalone_test(
+    name = "empty_test_with_single_logging_tag",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_without_add_test_attr_with_explicit_test_attr_after",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_without_add_test_attr_with_explicit_test_attr_before",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_without_add_test_attr",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_test_without_logging",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_very_allow_stalls_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "empty_very_singlethreaded_allow_stalls_test",
+    type = "test",
+)
+
+standalone_test(
+    name = "should_panic_tests_do_not_trigger_lsan_on_panic",
+    type = "test",
+)
+
+standalone_test(
+    name = "sync_component_with_thread_role",
+    type = "binary",
+)
+
+standalone_test(
+    name = "instrumentation_default",
+    type = "binary",
+    deps = _INSTRUMENTATION_DEPS,
+)
+
+standalone_test(
+    name = "instrumentation_disabled",
+    type = "binary",
+    deps = _FUCHSIA_ANYHOW_DEPS,
+)
+
+standalone_test(
+    name = "instrumentation_multithreaded_default",
+    type = "binary",
+    deps = _INSTRUMENTATION_DEPS,
+)
+
+standalone_test(
+    name = "empty_test_with_explicit_unit",
+    type = "test",
+)
+
+standalone_test(
+    name = "logging_false_with_exit_code",
+    type = "binary",
+)
+
+standalone_test(
+    name = "tracing_default",
+    type = "binary",
+    deps = _TRACING_DEPS,
+)
+
+standalone_test(
+    name = "tracing_disabled",
+    type = "binary",
+    deps = _FUCHSIA_ANYHOW_DEPS,
+)
+
+standalone_test(
+    name = "tracing_wait_for_init",
+    type = "binary",
+    deps = _TRACING_DEPS,
+)

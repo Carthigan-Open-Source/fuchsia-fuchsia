@@ -28,7 +28,6 @@ from honeydew import (
     transports,
 )
 from honeydew.affordances import affordance as affordance_module
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports import transport as transport_module
 from honeydew.utils import properties
@@ -49,9 +48,7 @@ from honeydew.utils import properties
 #   2. In honeydew (fxr/): consolidate `<Name>Using<Impl>` back into `<name>.py`
 #      as concrete `class <Name>` and remove `<name>.<Name>` from
 #      `_CROSS_REPO_ABCS` below.
-_CROSS_REPO_ABCS: set[type[abc.ABC]] = {
-    usb_power_hub.UsbPowerHub,
-}
+_CROSS_REPO_ABCS: set[type[abc.ABC]] = set()
 
 # Honeydew library modules mapped to the exact `mobly.*` targets they may
 # import. Honeydew library code must remain test-framework agnostic:

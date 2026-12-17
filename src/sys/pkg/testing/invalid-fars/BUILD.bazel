@@ -23,7 +23,6 @@ rustc_binary(
 
 compiled_action(
     name = "generate-invalid-fars",
-    # LINT.IfChange(outs)
     outs = [
         "content-chunk-not-tightly-packed.far",
         "content-chunk-not-zero-padded.far",
@@ -60,7 +59,6 @@ compiled_action(
         "two-directory-names-index-entries.far",
         "zero-length-name.far",
     ],
-    # LINT.ThenChange(BUILD.gn:outs)
     args = [
         "--output-dir",
         "$(RULEDIR)",
@@ -69,12 +67,48 @@ compiled_action(
     visibility = ["//src/sys/pkg/lib/far/go:__pkg__"],  # @bazel2gn:skip
 )
 
-# The GN equivalent is the hand-written `resource("resource")` in BUILD.gn.
-# @bazel2gn:skip
+# List the individual output files instead of `:generate-invalid-fars` because
+# `bazel2gn` only expands a `:<compiled_action>` label in `srcs` when the
+# action has a single output.
 fuchsia_package_resource_group(
     name = "resource",
     testonly = True,
-    srcs = [":generate-invalid-fars"],
+    srcs = [
+        "content-chunk-not-tightly-packed.far",
+        "content-chunk-not-zero-padded.far",
+        "content-chunk-offset-past-end-of-file.far",
+        "content-chunk-overlap.far",
+        "content-chunk-starts-early.far",
+        "content-chunk-starts-late.far",
+        "directory-chunk-length-not-a-multiple-of-32-bytes.far",
+        "directory-chunk-not-tightly-packed.far",
+        "directory-entries-not-sorted.far",
+        "directory-entries-with-same-name.far",
+        "directory-names-chunk-before-directory-chunk.far",
+        "directory-names-chunk-length-not-a-multiple-of-8-bytes.far",
+        "directory-names-chunk-not-tightly-packed.far",
+        "directory-names-chunk-overlaps-directory-chunk.far",
+        "directory-names-index-entry-before-directory-index-entry.far",
+        "duplicate-index-entries-of-unknown-type.far",
+        "index-entries-length-not-a-multiple-of-24-bytes.far",
+        "invalid-magic-bytes.far",
+        "name-with-dot-dot-segment.far",
+        "name-with-dot-segment.far",
+        "name-with-empty-segment.far",
+        "name-with-leading-slash.far",
+        "name-with-null-character.far",
+        "name-with-trailing-slash.far",
+        "no-directory-index-entry.far",
+        "no-directory-names-index-entry.far",
+        "no-index-entries.far",
+        "path-data-length-too-large.far",
+        "path-data-offset-too-large.far",
+        "second-content-chunk-starts-early.far",
+        "second-content-chunk-starts-late.far",
+        "two-directory-index-entries.far",
+        "two-directory-names-index-entries.far",
+        "zero-length-name.far",
+    ],
     basename_only = True,
     dest = "data/invalid-fars",
     visibility = [

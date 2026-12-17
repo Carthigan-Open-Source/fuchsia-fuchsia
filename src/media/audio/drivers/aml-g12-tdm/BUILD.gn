@@ -5,7 +5,6 @@
 assert(target_cpu == "arm64", "The aml-g12-tdm driver is only valid on arm64.")
 
 import("//build/bazel/bazel_fuchsia_test_package.gni")
-import("//build/bazel/drivers/bazel_driver_package.gni")
 import("//build/drivers.gni")
 
 # TDM driver.
@@ -22,21 +21,7 @@ fuchsia_driver_package("aml-g12-tdm-dai-package") {
   driver_components = [ ":aml-g12-tdm-dai" ]
 }
 
-# Composite driver (DFv2).
-bazel_driver_package("aml-g12-composite-bazel-package") {
-  bazel_target = "//src/media/audio/drivers/aml-g12-tdm:aml-g12-composite"
-  package_name = "aml-g12-composite"
-  inputs = [
-    "aml-tdm-config-device.cc",
-    "aml-tdm-config-device.h",
-    "composite.cc",
-    "composite.h",
-    "composite-server.cc",
-    "composite-server.h",
-    "meta/aml-g12-composite.dml",
-  ]
-}
-
+# Composite driver (DFv2) tests.
 bazel_fuchsia_test_package("aml-g12-composite-test") {
   bazel_target = ":aml-g12-composite-test-package"
   test_component_names = [ "aml-g12-composite-test-bin" ]

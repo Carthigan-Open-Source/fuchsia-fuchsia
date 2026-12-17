@@ -431,16 +431,16 @@ pub trait VmObjectInterface: sealed::Sealed {
 
     /// Indicates start of writeback for the range `[offset, offset + len)`. Any `Dirty` pages in
     /// the range are transitioned to `AwaitingClean`, in preparation for transition to `Clean`
-    /// when the writeback is done (See `VmCowPages::DirtyState` for details of these states).
-    /// `offset` and `len` must be page aligned. `is_zero_range` specifies whether the caller
-    /// intends to write back the specified range as zeros.
+    /// when the writeback is done (See `vm_cow_pages::pager::DirtyState` for details of these
+    /// states). `offset` and `len` must be page aligned. `is_zero_range` specifies whether the
+    /// caller intends to write back the specified range as zeros.
     fn writeback_begin(&self, _offset: u64, _len: u64, _is_zero_range: bool) -> Result<(), Status> {
         Err(Status::NOT_SUPPORTED)
     }
 
     /// Indicates end of writeback for the range `[offset, offset + len)`. Any `AwaitingClean`
-    /// pages in the range are transitioned to `Clean` (See `VmCowPages::DirtyState` for details of
-    /// these states). `offset` and `len` must be page aligned.
+    /// pages in the range are transitioned to `Clean` (See `vm_cow_pages::pager::DirtyState` for
+    /// details of these states). `offset` and `len` must be page aligned.
     fn writeback_end(&self, _offset: u64, _len: u64) -> Result<(), Status> {
         Err(Status::NOT_SUPPORTED)
     }
@@ -1562,12 +1562,12 @@ pub struct VmObject {
 // )
 
 /// Compile-time helper returning the size of a struct field's exact declared type.
-pub(super) const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
+const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
     size_of::<T>()
 }
 
 /// Compile-time helper returning the alignment of a struct field's exact declared type.
-pub(super) const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
+const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
     align_of::<T>()
 }
 
@@ -1751,7 +1751,7 @@ unsafe impl Send for VmObject {}
 // - Concurrent `RefPtr::from_ref`, `Clone`, and `Drop` operations across threads synchronize via
 //   `ref_count`'s atomic counter, ensuring `VmObject::recycle` runs only after the final strong
 //   reference is released. Non-owning list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages`
-//   `paged_ref_`/`reference_list_`) may still form shared borrows concurrently after
+//   `paged_ref`/`reference_list`) may still form shared borrows concurrently after
 //   `ref_count == 0` until `destroy_deferred` unlinks under those locks; they only read immutable
 //   fields or access synchronized interior-mutable fields (`UnsafeCell`/atomics), never mutating
 //   immutable fields or calling `AddRef`.
@@ -1812,8 +1812,9 @@ type VmObjectForEachCallback =
 ///   (`VmObjectAllVmosLockClass`) or any lock ordered after it.
 /// - `cb` is a valid, non-null `extern "C"` function pointer safe to invoke zero or more times
 ///   with `(vmo, ctx)` while `ALL_VMOS.lock` is held, where `vmo` is a non-null, aligned pointer
-///   carrying full enclosing allocation provenance to a live `VmObject` valid for the duration of
-///   the `cb` call.
+///   derived from `&VmObject` (carrying provenance for `VmObject` only; Rust downcasts such as
+///   `rust_vm_object_as_paged` re-derive enclosing subtype provenance from its exposed address)
+///   and valid for the duration of the `cb` call.
 /// - `cb` does not acquire a strong `RefPtr` (`AddRef`) on any yielded VMO (a dying VMO waiting on
 ///   `ALL_VMOS.lock` may have a zero reference count, where release-build `AddRef` causes
 ///   double-free or use-after-free), and does not drop any upgraded `RefPtr<VmObject>` before
@@ -1833,17 +1834,15 @@ unsafe extern "C" fn rust_vm_object_for_each(
     ctx: *mut c_void,
 ) -> zx_types::zx_status_t {
     let invoke = |vmo: &VmObject| {
-        // SAFETY: Per `# Safety`, `cb` is a valid callback safe to call with
-        // `(vmo.as_raw(), ctx)` while `ALL_VMOS.lock` is held, does not call `AddRef` or drop an
+        // SAFETY: Per `# Safety`, `cb` is a valid callback safe to call with a `&VmObject`-derived
+        // pointer and `ctx` while `ALL_VMOS.lock` is held, does not call `AddRef` or drop an
         // upgraded `RefPtr<VmObject>`, does not re-enter `ALL_VMOS.lock` or mutate `AllVmosList`
         // or any VMO's `global_list_node`, does not write `canary_`/`options_`/padding or perform
         // unsynchronized mutations on `vmo` or its enclosing subtype, does not retain or destroy
-        // `vmo`, and does not unwind across FFI. `vmo.as_raw()` recovers the full enclosing
-        // `VmObjectPaged` / `VmObjectPhysical` allocation provenance exposed at construction
-        // (needed because C++ callbacks may downcast via `DownCastVmObject` / `FromVmObject`), and
-        // `vmo` remains live and pinned with all fields intact for the entire callback invocation
-        // because `ALL_VMOS.lock` prevents removal or teardown.
-        let status = unsafe { cb(vmo.as_raw(), ctx) };
+        // `vmo`, and does not unwind across FFI. `vmo` remains live and pinned with all fields
+        // intact for the entire callback invocation because `ALL_VMOS.lock` prevents removal or
+        // teardown, and `VmObject` has the same layout and alignment as `bindings::VmObject`.
+        let status = unsafe { cb(core::ptr::from_ref(vmo).cast_mut().cast(), ctx) };
         Status::ok(status)
     };
     // SAFETY: Per `# Safety`, `ALL_VMOS` has been initialized (after `LK_INIT_LEVEL_EARLIEST`);
@@ -1925,18 +1924,6 @@ impl VmObject {
         Ok(rounded)
     }
 
-    /// Domain-specific conversion: returns a raw pointer for `VmObject` carrying the full
-    /// enclosing `VmObjectPaged` / `VmObjectPhysical` allocation provenance.
-    #[inline]
-    pub fn as_raw(&self) -> *mut bindings::VmObject {
-        // Recover the full enclosing allocation provenance exposed at `VmObjectPaged` /
-        // `VmObjectPhysical` construction. `&VmObject` only has provenance over
-        // `size_of::<VmObject>()` bytes, whereas C++ `VmObject` methods (such as
-        // `DownCastVmObject`) downcast `this` via `FromVmObject()` and access bytes beyond
-        // `size_of::<VmObject>()`.
-        core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
-    }
-
     /// Domain-specific conversion: constructs a `RefPtr` from an exported pointer.
     ///
     /// Returns `None` if `ptr` is null, or `Some(RefPtr<VmObject>)` adopting the caller's owned
@@ -1983,10 +1970,9 @@ impl VmObject {
 
     /// Pure pointer type cast from `*mut VmObject` to `*mut bindings::VmObject`.
     ///
-    /// This does **not** widen provenance. Do not use it to export a `&VmObject` or
-    /// `RefPtr<VmObject>` to C++ (use [`VmObject::as_raw`] or [`VmObject::into_raw`] instead).
-    /// Only use it on raw pointers that already carry full enclosing allocation provenance or are
-    /// immediately passed to [`VmObject::from_raw`].
+    /// This does **not** widen provenance. Do not use it to export a `RefPtr<VmObject>` to C++
+    /// (use [`VmObject::into_raw`] instead). Only use it on raw pointers that already carry full
+    /// enclosing allocation provenance or are immediately passed to [`VmObject::from_raw`].
     #[inline]
     pub fn cast_raw(ptr: *mut VmObject) -> *mut bindings::VmObject {
         ptr.cast()
@@ -1998,7 +1984,7 @@ impl VmObject {
     /// # Safety-usable invariant
     ///
     /// The return value is immutable for the lifetime of `self`. It is `true` if and only if
-    /// `self` is the offset-0 private base subobject of a live `VmObjectPaged`, and `false` if and
+    /// `self` is the offset-0 embedded base subobject of a live `VmObjectPaged`, and `false` if and
     /// only if `self` is the offset-0 embedded base subobject of a live `VmObjectPhysical`.
     #[inline]
     pub fn is_paged(&self) -> bool {
@@ -2030,7 +2016,7 @@ impl VmObject {
         // `size_of::<VmObject>()`.
         let paged = core::ptr::with_exposed_provenance_mut::<VmObjectPaged>(raw.addr());
         // SAFETY: `is_paged()` is true, so by the `VmObject` invariants `raw` is non-null,
-        // properly aligned for `VmObjectPaged`, and points to the offset-0 private base subobject
+        // properly aligned for `VmObjectPaged`, and points to the offset-0 embedded base subobject
         // of a live `VmObjectPaged` whose full allocation provenance was exposed at construction.
         // `RefPtr::into_raw` transferred ownership of the shared reference count without dropping
         // it, and `VmObjectPaged::recycle` forwards to `VmObject::recycle` (enqueuing the same
@@ -2046,7 +2032,7 @@ impl VmObject {
                 core::ptr::from_ref(self).addr(),
             );
             // SAFETY: `self.is_paged()` is true, so by the `VmObject` invariants `ptr` is
-            // non-null, properly aligned for `VmObjectPaged`, and points to the offset-0 private
+            // non-null, properly aligned for `VmObjectPaged`, and points to the offset-0 embedded
             // base subobject of a live `VmObjectPaged` valid for the lifetime of `self`, whose
             // full enclosing allocation provenance was exposed at construction. Every field of
             // `VmObject` and `VmObjectPaged` mutated while live uses interior mutability

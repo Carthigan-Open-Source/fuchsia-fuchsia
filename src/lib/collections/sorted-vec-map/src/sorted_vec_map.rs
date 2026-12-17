@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::cautious_capacity;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -375,10 +376,9 @@ where
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let mut builder = match map.size_hint() {
-                    Some(hint) => SortedVecMapBuilder::with_capacity(hint),
-                    None => SortedVecMapBuilder::new(),
-                };
+                let mut builder = SortedVecMapBuilder::with_capacity(cautious_capacity::<(K, V)>(
+                    map.size_hint(),
+                ));
                 while let Some(entry) = map.next_entry()? {
                     builder.insert(entry.0, entry.1);
                 }
@@ -506,9 +506,15 @@ fn sort_and_dedup<K: Ord, V>(vec: &mut Vec<(K, V)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_PREALLOC_BYTES;
+    use serde::Deserialize as _;
+    use serde::de::value::{Error as SerdeValueError, MapAccessDeserializer};
+    use serde::de::{DeserializeSeed, Error as _, IntoDeserializer, MapAccess};
     use std::collections::BTreeMap;
     use std::ops::Bound;
     use test_case::test_case;
+
+    const LARGE_ELEMENT_PADDING_BYTES: usize = 16 * 1024;
 
     #[test_case(0 => 0; "empty_map")]
     #[test_case(10 => 10; "with_some_capacity")]
@@ -573,6 +579,140 @@ mod tests {
 
         let map_entries: Vec<(i32, i32)> = map.into_iter().collect();
         assert_eq!(map_entries, deserialized.vec);
+    }
+
+    struct HintMapAccess<K, V> {
+        hint: Option<usize>,
+        entries: std::vec::IntoIter<(K, V)>,
+        next_value: Option<V>,
+        fail_after_entries: bool,
+    }
+
+    impl<'de, K, V> MapAccess<'de> for HintMapAccess<K, V>
+    where
+        K: IntoDeserializer<'de, SerdeValueError>,
+        V: IntoDeserializer<'de, SerdeValueError>,
+    {
+        type Error = SerdeValueError;
+
+        fn next_key_seed<Seed>(&mut self, seed: Seed) -> Result<Option<Seed::Value>, Self::Error>
+        where
+            Seed: DeserializeSeed<'de>,
+        {
+            match self.entries.next() {
+                Some((key, value)) => {
+                    self.next_value = Some(value);
+                    seed.deserialize(key.into_deserializer()).map(Some)
+                }
+                None if self.fail_after_entries => {
+                    Err(SerdeValueError::custom("unexpected end of map"))
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn next_value_seed<Seed>(&mut self, seed: Seed) -> Result<Seed::Value, Self::Error>
+        where
+            Seed: DeserializeSeed<'de>,
+        {
+            let value =
+                self.next_value.take().ok_or_else(|| SerdeValueError::custom("missing value"))?;
+            seed.deserialize(value.into_deserializer())
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.hint
+        }
+    }
+
+    #[test_case(Some(usize::MAX), vec![], vec![]; "oversized_hint_empty")]
+    #[test_case(Some(usize::MAX), vec![(3, 30), (1, 10), (2, 20)], vec![(1, 10), (2, 20), (3, 30)]; "oversized_hint_with_entries")]
+    #[test_case(Some(16), vec![], vec![]; "normal_hint_empty")]
+    #[test_case(Some(0), vec![], vec![]; "zero_hint_empty")]
+    #[test_case(None, vec![], vec![]; "none_hint_empty")]
+    #[test_case(Some(0), vec![(3, 30), (1, 10), (2, 20)], vec![(1, 10), (2, 20), (3, 30)]; "zero_hint_with_entries")]
+    #[test_case(None, vec![(2, 20), (1, 10)], vec![(1, 10), (2, 20)]; "none_hint_with_entries")]
+    fn test_deserialize_size_hint_capped(
+        hint: Option<usize>,
+        entries: Vec<(i32, i32)>,
+        expected: Vec<(i32, i32)>,
+    ) {
+        let deserializer = MapAccessDeserializer::new(HintMapAccess {
+            hint,
+            entries: entries.into_iter(),
+            next_value: None,
+            fail_after_entries: false,
+        });
+        let map = SortedVecMap::<i32, i32>::deserialize(deserializer).unwrap();
+        assert_eq!(map.vec, expected);
+        let expected_capacity = cautious_capacity::<(i32, i32)>(hint);
+        if expected.is_empty() {
+            assert_eq!(map.capacity(), expected_capacity);
+        } else {
+            assert!(map.capacity() >= expected_capacity);
+            assert!(map.capacity() <= MAX_PREALLOC_BYTES / std::mem::size_of::<(i32, i32)>());
+        }
+    }
+
+    #[derive(Debug)]
+    struct LargeValue {
+        id: i32,
+        _padding: [u8; LARGE_ELEMENT_PADDING_BYTES],
+    }
+
+    impl<'de> serde::Deserialize<'de> for LargeValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let id = i32::deserialize(deserializer)?;
+            Ok(Self { id, _padding: [0; LARGE_ELEMENT_PADDING_BYTES] })
+        }
+    }
+
+    #[test]
+    fn test_deserialize_grows_past_prealloc_cap() {
+        let initial_capacity = cautious_capacity::<(i32, LargeValue)>(Some(usize::MAX));
+        assert!(initial_capacity > 0);
+        let entry_count = initial_capacity + 2;
+        let entries: Vec<(i32, i32)> =
+            (0..entry_count as i32).rev().map(|index| (index, index * 10)).collect();
+        let deserializer = MapAccessDeserializer::new(HintMapAccess {
+            hint: Some(usize::MAX),
+            entries: entries.into_iter(),
+            next_value: None,
+            fail_after_entries: false,
+        });
+        let map = SortedVecMap::<i32, LargeValue>::deserialize(deserializer).unwrap();
+        assert_eq!(map.len(), entry_count);
+        assert!(map.capacity() >= entry_count);
+        assert!(map.capacity() * std::mem::size_of::<(i32, LargeValue)>() > MAX_PREALLOC_BYTES);
+        for index in 0..entry_count as i32 {
+            assert_eq!(map.get(&index).map(|value| value.id), Some(index * 10));
+        }
+    }
+
+    #[test]
+    fn test_deserialize_oversized_hint_error_does_not_panic() {
+        let deserializer = MapAccessDeserializer::new(HintMapAccess::<i32, i32> {
+            hint: Some(usize::MAX),
+            entries: Vec::new().into_iter(),
+            next_value: None,
+            fail_after_entries: true,
+        });
+        assert!(SortedVecMap::<i32, i32>::deserialize(deserializer).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_oversized_hint_zst() {
+        let deserializer = MapAccessDeserializer::new(HintMapAccess {
+            hint: Some(usize::MAX),
+            entries: vec![((), ())].into_iter(),
+            next_value: None,
+            fail_after_entries: false,
+        });
+        let map = SortedVecMap::<(), ()>::deserialize(deserializer).unwrap();
+        assert_eq!(map.vec, vec![((), ())]);
     }
 
     #[derive(Debug, Clone, Eq)]

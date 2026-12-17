@@ -30,7 +30,10 @@
             to: "#pkg-cache",
         },
         {
-            config: [ "fuchsia.fshost.StartupProfilingSeconds" ],
+            config: [
+                "fuchsia.fshost.StartupProfilingSeconds",
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+            ],
             from: "parent",
             to: "#pkg-cache",
             availability: "optional",
@@ -38,7 +41,6 @@
         {
             config: [
                 "fuchsia.pkgcache.BlobDownloadResumptionAttemptsLimit",
-                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
                 "fuchsia.pkgcache.BlobNetworkBodyTimeoutSeconds",
                 "fuchsia.pkgcache.BlobNetworkHeaderTimeoutSeconds",
             ],

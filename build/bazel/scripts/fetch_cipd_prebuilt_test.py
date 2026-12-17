@@ -6,6 +6,7 @@
 """Unit-tests for fetch_cipd_prebuilt.py."""
 
 import contextlib
+import errno
 import io
 import os
 import pwd
@@ -14,6 +15,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import types
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
@@ -1053,6 +1055,157 @@ chmod 0555 "$target_dir"
         self.assertNotIn(
             "No LUCI credentials were configured", stderr_with_auth.getvalue()
         )
+
+    def test_is_casfs_path_matches_device_id(self) -> None:
+        real_dev = os.stat(self.root).st_dev
+        dev_str = f"{os.major(real_dev)}:{os.minor(real_dev)}"
+        other_dev_str = f"{os.major(real_dev) + 1}:{os.minor(real_dev)}"
+        mountinfo = self.root / "mountinfo"
+
+        mountinfo.write_text(
+            f"34 28 {other_dev_str} / /dev/shm rw - tmpfs tmpfs rw\n"
+            f"255 33 {dev_str} / /ws/my - space rw,relatime - casfs none rw\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            fetch_cipd_prebuilt, "_MOUNTINFO_PATH", mountinfo
+        ):
+            self.assertTrue(fetch_cipd_prebuilt._is_casfs_path(self.root))
+
+        mountinfo.write_text(
+            f"29 1 {dev_str} / / rw - ext4 /dev/sda1 rw\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            fetch_cipd_prebuilt, "_MOUNTINFO_PATH", mountinfo
+        ):
+            self.assertFalse(fetch_cipd_prebuilt._is_casfs_path(self.root))
+
+        missing_mountinfo = self.root / "missing_mountinfo"
+        with mock.patch.object(
+            fetch_cipd_prebuilt, "_MOUNTINFO_PATH", missing_mountinfo
+        ):
+            self.assertFalse(fetch_cipd_prebuilt._is_casfs_path(self.root))
+
+    def test_select_stage_parent_uses_tempdir_only_when_casfs(self) -> None:
+        output_parent = self.root / "out"
+        output_parent.mkdir(parents=True, exist_ok=True)
+        temp_root = self.root / "local_tmp"
+        temp_root.mkdir(parents=True, exist_ok=True)
+
+        def _only_output_parent(path: Path) -> bool:
+            return path == output_parent
+
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                side_effect=_only_output_parent,
+            ),
+            mock.patch.object(
+                tempfile, "gettempdir", return_value=str(temp_root)
+            ),
+            mock.patch.object(
+                shutil,
+                "disk_usage",
+                return_value=types.SimpleNamespace(free=90 * 1024**3),
+            ),
+        ):
+            self.assertEqual(
+                fetch_cipd_prebuilt._select_stage_parent(output_parent),
+                temp_root,
+            )
+
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                return_value=True,
+            ),
+            mock.patch.object(
+                tempfile, "gettempdir", return_value=str(temp_root)
+            ),
+        ):
+            self.assertEqual(
+                fetch_cipd_prebuilt._select_stage_parent(output_parent),
+                output_parent,
+            )
+
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                side_effect=_only_output_parent,
+            ),
+            mock.patch.object(
+                tempfile, "gettempdir", return_value=str(temp_root)
+            ),
+            mock.patch.object(
+                shutil,
+                "disk_usage",
+                return_value=types.SimpleNamespace(free=1 * 1024**3),
+            ),
+        ):
+            self.assertEqual(
+                fetch_cipd_prebuilt._select_stage_parent(output_parent),
+                output_parent,
+            )
+
+    def test_directory_output_falls_back_to_copy_on_exdev_and_custom_stage(
+        self,
+    ) -> None:
+        fixture_root = self.root / "fixtures"
+        prebuilt_rel = Path("prebuilt") / "foo" / "bin"
+        prebuilt_dir = fixture_root / prebuilt_rel
+        prebuilt_dir.mkdir(parents=True, exist_ok=True)
+        (prebuilt_dir / "tool").write_text("tool-bin")
+        (prebuilt_dir / "tool-sub").write_text("sub-bin")
+        (prebuilt_dir / "tool-link").symlink_to("tool")
+        (prebuilt_dir / ".jiri_cache_hash").write_text("hash")
+        self._write_fake_jiri(fixture_root=fixture_root)
+
+        alt_stage_parent = self.root / "alt_stage"
+        alt_stage_parent.mkdir(parents=True, exist_ok=True)
+        out_dir = self.root / "bazel-out" / "bin"
+
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_select_stage_parent",
+                autospec=True,
+                return_value=alt_stage_parent,
+            ),
+            mock.patch.object(
+                os,
+                "link",
+                side_effect=OSError(errno.EXDEV, "Invalid cross-device link"),
+            ) as mock_link,
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    str(prebuilt_rel),
+                    "--output-dir",
+                    str(out_dir),
+                ],
+                {},
+            )
+
+        self.assertEqual(rc, 0)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertEqual(Path(recorded[2]).parent, alt_stage_parent)
+        self.assertFalse(Path(recorded[2]).exists())
+        # EXDEV on the first file should disable further os.link attempts.
+        self.assertEqual(mock_link.call_count, 1)
+        self.assertEqual((out_dir / "tool").read_text(), "tool-bin")
+        self.assertEqual((out_dir / "tool-sub").read_text(), "sub-bin")
+        self.assertTrue((out_dir / "tool-link").is_symlink())
+        self.assertFalse((out_dir / ".jiri_cache_hash").exists())
 
 
 if __name__ == "__main__":

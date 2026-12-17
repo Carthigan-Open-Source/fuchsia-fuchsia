@@ -646,13 +646,18 @@ pub enum DhcpOption {
     ResourceLocationServer(
         AtLeast<1, AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, Vec<Ipv4Addr>>>,
     ),
-    HostName(String),
+    #[serde(with = "size_constrained::serde_string")]
+    HostName(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     BootFileSize(u16),
-    MeritDumpFile(String),
-    DomainName(String),
+    #[serde(with = "size_constrained::serde_string")]
+    MeritDumpFile(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
+    #[serde(with = "size_constrained::serde_string")]
+    DomainName(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     SwapServer(Ipv4Addr),
-    RootPath(String),
-    ExtensionsPath(String),
+    #[serde(with = "size_constrained::serde_string")]
+    RootPath(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
+    #[serde(with = "size_constrained::serde_string")]
+    ExtensionsPath(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     IpForwarding(bool),
     NonLocalSourceRouting(bool),
     // Policy Filter must have at least **2** elements and has an 8-bit length field:
@@ -682,7 +687,8 @@ pub enum DhcpOption {
     TcpDefaultTtl(NonZeroU8),
     TcpKeepaliveInterval(u32),
     TcpKeepaliveGarbage(bool),
-    NetworkInformationServiceDomain(String),
+    #[serde(with = "size_constrained::serde_string")]
+    NetworkInformationServiceDomain(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     // Network Information Servers must have at least 1 element and has an 8-bit length field:
     // https://datatracker.ietf.org/doc/html/rfc2132#section-8.2
     NetworkInformationServers(
@@ -709,7 +715,8 @@ pub enum DhcpOption {
         AtLeast<1, AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, Vec<Ipv4Addr>>>,
     ),
     NetBiosOverTcpipNodeType(NodeType),
-    NetBiosOverTcpipScope(String),
+    #[serde(with = "size_constrained::serde_string")]
+    NetBiosOverTcpipScope(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     // X Window System Font Server must have at least 1 element and has an 8-bit length field:
     // https://datatracker.ietf.org/doc/html/rfc2132#section-8.9
     XWindowSystemFontServer(
@@ -720,7 +727,8 @@ pub enum DhcpOption {
     XWindowSystemDisplayManager(
         AtLeast<1, AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, Vec<Ipv4Addr>>>,
     ),
-    NetworkInformationServicePlusDomain(String),
+    #[serde(with = "size_constrained::serde_string")]
+    NetworkInformationServicePlusDomain(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     // Network Information Service+ Servers must have at least 1 element and has an 8-bit length field:
     // https://datatracker.ietf.org/doc/html/rfc2132#section-8.12
     NetworkInformationServicePlusServers(
@@ -762,8 +770,10 @@ pub enum DhcpOption {
     RequestedIpAddress(Ipv4Addr),
     IpAddressLeaseTime(u32),
     OptionOverload(Overload),
-    TftpServerName(String),
-    BootfileName(String),
+    #[serde(with = "size_constrained::serde_string")]
+    TftpServerName(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
+    #[serde(with = "size_constrained::serde_string")]
+    BootfileName(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     DhcpMessageType(MessageType),
     ServerIdentifier(Ipv4Addr),
     // Parameter Request List must have at least 1 element and has an 8-bit length field:
@@ -794,7 +804,8 @@ pub enum DhcpOption {
     /// [RFC 3629 section 1]: https://datatracker.ietf.org/doc/html/rfc3629#section-1
     /// [RFC 854]: https://datatracker.ietf.org/doc/html/rfc854
     /// [RFC 698]: https://datatracker.ietf.org/doc/html/rfc698
-    Message(String),
+    #[serde(with = "size_constrained::serde_string")]
+    Message(AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>),
     MaxDhcpMessageSize(u16),
     RenewalTimeValue(u32),
     RebindingTimeValue(u32),
@@ -1314,7 +1325,11 @@ fn serialize_addresses(code: OptionCode, addrs: &[Ipv4Addr], buf: &mut Vec<u8>) 
     }
 }
 
-fn serialize_string(code: OptionCode, string: &str, buf: &mut Vec<u8>) {
+fn serialize_string(
+    code: OptionCode,
+    string: &AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>,
+    buf: &mut Vec<u8>,
+) {
     let size = string.len();
     buf.push(code.into());
     buf.push(u8::try_from(size).expect("size did not fit in u8"));
@@ -1473,15 +1488,19 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
             DhcpOption::ResourceLocationServer(v) => {
                 Ok(fidl_fuchsia_net_dhcp::Option_::ResourceLocationServer(Vec::from(v).into_fidl()))
             }
-            DhcpOption::HostName(v) => Ok(fidl_fuchsia_net_dhcp::Option_::HostName(v)),
+            DhcpOption::HostName(v) => Ok(fidl_fuchsia_net_dhcp::Option_::HostName(v.into())),
             DhcpOption::BootFileSize(v) => Ok(fidl_fuchsia_net_dhcp::Option_::BootFileSize(v)),
-            DhcpOption::MeritDumpFile(v) => Ok(fidl_fuchsia_net_dhcp::Option_::MeritDumpFile(v)),
-            DhcpOption::DomainName(v) => Ok(fidl_fuchsia_net_dhcp::Option_::DomainName(v)),
+            DhcpOption::MeritDumpFile(v) => {
+                Ok(fidl_fuchsia_net_dhcp::Option_::MeritDumpFile(v.into()))
+            }
+            DhcpOption::DomainName(v) => Ok(fidl_fuchsia_net_dhcp::Option_::DomainName(v.into())),
             DhcpOption::SwapServer(v) => {
                 Ok(fidl_fuchsia_net_dhcp::Option_::SwapServer(v.into_fidl()))
             }
-            DhcpOption::RootPath(v) => Ok(fidl_fuchsia_net_dhcp::Option_::RootPath(v)),
-            DhcpOption::ExtensionsPath(v) => Ok(fidl_fuchsia_net_dhcp::Option_::ExtensionsPath(v)),
+            DhcpOption::RootPath(v) => Ok(fidl_fuchsia_net_dhcp::Option_::RootPath(v.into())),
+            DhcpOption::ExtensionsPath(v) => {
+                Ok(fidl_fuchsia_net_dhcp::Option_::ExtensionsPath(v.into()))
+            }
             DhcpOption::IpForwarding(v) => Ok(fidl_fuchsia_net_dhcp::Option_::IpForwarding(v)),
             DhcpOption::NonLocalSourceRouting(v) => {
                 Ok(fidl_fuchsia_net_dhcp::Option_::NonLocalSourceRouting(v))
@@ -1540,7 +1559,7 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                 Ok(fidl_fuchsia_net_dhcp::Option_::TcpKeepaliveGarbage(v))
             }
             DhcpOption::NetworkInformationServiceDomain(v) => {
-                Ok(fidl_fuchsia_net_dhcp::Option_::NetworkInformationServiceDomain(v))
+                Ok(fidl_fuchsia_net_dhcp::Option_::NetworkInformationServiceDomain(v.into()))
             }
             DhcpOption::NetworkInformationServers(v) => Ok(
                 fidl_fuchsia_net_dhcp::Option_::NetworkInformationServers(Vec::from(v).into_fidl()),
@@ -1567,7 +1586,7 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                 Ok(fidl_fuchsia_net_dhcp::Option_::NetbiosOverTcpipNodeType(v.into_fidl()))
             }
             DhcpOption::NetBiosOverTcpipScope(v) => {
-                Ok(fidl_fuchsia_net_dhcp::Option_::NetbiosOverTcpipScope(v))
+                Ok(fidl_fuchsia_net_dhcp::Option_::NetbiosOverTcpipScope(v.into()))
             }
             DhcpOption::XWindowSystemFontServer(v) => Ok(
                 fidl_fuchsia_net_dhcp::Option_::XWindowSystemFontServer(Vec::from(v).into_fidl()),
@@ -1578,7 +1597,7 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                 ))
             }
             DhcpOption::NetworkInformationServicePlusDomain(v) => {
-                Ok(fidl_fuchsia_net_dhcp::Option_::NetworkInformationServicePlusDomain(v))
+                Ok(fidl_fuchsia_net_dhcp::Option_::NetworkInformationServicePlusDomain(v.into()))
             }
             DhcpOption::NetworkInformationServicePlusServers(v) => {
                 Ok(fidl_fuchsia_net_dhcp::Option_::NetworkInformationServicePlusServers(
@@ -1619,8 +1638,12 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
             DhcpOption::OptionOverload(v) => {
                 Ok(fidl_fuchsia_net_dhcp::Option_::OptionOverload(v.into_fidl()))
             }
-            DhcpOption::TftpServerName(v) => Ok(fidl_fuchsia_net_dhcp::Option_::TftpServerName(v)),
-            DhcpOption::BootfileName(v) => Ok(fidl_fuchsia_net_dhcp::Option_::BootfileName(v)),
+            DhcpOption::TftpServerName(v) => {
+                Ok(fidl_fuchsia_net_dhcp::Option_::TftpServerName(v.into()))
+            }
+            DhcpOption::BootfileName(v) => {
+                Ok(fidl_fuchsia_net_dhcp::Option_::BootfileName(v.into()))
+            }
             DhcpOption::DhcpMessageType(_) => Err(ProtocolError::InvalidFidlOption(self)),
             DhcpOption::ServerIdentifier(_) => Err(ProtocolError::InvalidFidlOption(self)),
             DhcpOption::ParameterRequestList(_) => Err(ProtocolError::InvalidFidlOption(self)),
@@ -1640,6 +1663,13 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
     }
 
     fn try_from_fidl(v: fidl_fuchsia_net_dhcp::Option_) -> Result<Self, Self::FromError> {
+        let try_from_fidl_string = |s: String| {
+            s.try_into().map_err(
+                |(size_constrained::Error::SizeConstraintViolated, s): (_, String)| {
+                    ProtocolError::InvalidBufferLength(s.len())
+                },
+            )
+        };
         match v {
             fidl_fuchsia_net_dhcp::Option_::SubnetMask(v) => {
                 let addr = Ipv4Addr::from_fidl(v);
@@ -1726,15 +1756,25 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                     )?
                 }))
             }
-            fidl_fuchsia_net_dhcp::Option_::HostName(v) => Ok(DhcpOption::HostName(v)),
+            fidl_fuchsia_net_dhcp::Option_::HostName(v) => {
+                Ok(DhcpOption::HostName(try_from_fidl_string(v)?))
+            }
             fidl_fuchsia_net_dhcp::Option_::BootFileSize(v) => Ok(DhcpOption::BootFileSize(v)),
-            fidl_fuchsia_net_dhcp::Option_::MeritDumpFile(v) => Ok(DhcpOption::MeritDumpFile(v)),
-            fidl_fuchsia_net_dhcp::Option_::DomainName(v) => Ok(DhcpOption::DomainName(v)),
+            fidl_fuchsia_net_dhcp::Option_::MeritDumpFile(v) => {
+                Ok(DhcpOption::MeritDumpFile(try_from_fidl_string(v)?))
+            }
+            fidl_fuchsia_net_dhcp::Option_::DomainName(v) => {
+                Ok(DhcpOption::DomainName(try_from_fidl_string(v)?))
+            }
             fidl_fuchsia_net_dhcp::Option_::SwapServer(v) => {
                 Ok(DhcpOption::SwapServer(Ipv4Addr::from_fidl(v)))
             }
-            fidl_fuchsia_net_dhcp::Option_::RootPath(v) => Ok(DhcpOption::RootPath(v)),
-            fidl_fuchsia_net_dhcp::Option_::ExtensionsPath(v) => Ok(DhcpOption::ExtensionsPath(v)),
+            fidl_fuchsia_net_dhcp::Option_::RootPath(v) => {
+                Ok(DhcpOption::RootPath(try_from_fidl_string(v)?))
+            }
+            fidl_fuchsia_net_dhcp::Option_::ExtensionsPath(v) => {
+                Ok(DhcpOption::ExtensionsPath(try_from_fidl_string(v)?))
+            }
             fidl_fuchsia_net_dhcp::Option_::IpForwarding(v) => Ok(DhcpOption::IpForwarding(v)),
             fidl_fuchsia_net_dhcp::Option_::NonLocalSourceRouting(v) => {
                 Ok(DhcpOption::NonLocalSourceRouting(v))
@@ -1814,7 +1854,7 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                 Ok(DhcpOption::TcpKeepaliveGarbage(v))
             }
             fidl_fuchsia_net_dhcp::Option_::NetworkInformationServiceDomain(v) => {
-                Ok(DhcpOption::NetworkInformationServiceDomain(v))
+                Ok(DhcpOption::NetworkInformationServiceDomain(try_from_fidl_string(v)?))
             }
             fidl_fuchsia_net_dhcp::Option_::NetworkInformationServers(v) => {
                 Ok(DhcpOption::NetworkInformationServers({
@@ -1874,7 +1914,7 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                 Ok(DhcpOption::NetBiosOverTcpipNodeType(NodeType::try_from_fidl(v)?))
             }
             fidl_fuchsia_net_dhcp::Option_::NetbiosOverTcpipScope(v) => {
-                Ok(DhcpOption::NetBiosOverTcpipScope(v))
+                Ok(DhcpOption::NetBiosOverTcpipScope(try_from_fidl_string(v)?))
             }
             fidl_fuchsia_net_dhcp::Option_::XWindowSystemFontServer(v) => {
                 Ok(DhcpOption::XWindowSystemFontServer({
@@ -1899,7 +1939,7 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
                 }))
             }
             fidl_fuchsia_net_dhcp::Option_::NetworkInformationServicePlusDomain(v) => {
-                Ok(DhcpOption::NetworkInformationServicePlusDomain(v))
+                Ok(DhcpOption::NetworkInformationServicePlusDomain(try_from_fidl_string(v)?))
             }
             fidl_fuchsia_net_dhcp::Option_::NetworkInformationServicePlusServers(v) => {
                 Ok(DhcpOption::NetworkInformationServicePlusServers({
@@ -2002,8 +2042,12 @@ impl FidlCompatible<fidl_fuchsia_net_dhcp::Option_> for DhcpOption {
             fidl_fuchsia_net_dhcp::Option_::OptionOverload(v) => {
                 Ok(DhcpOption::OptionOverload(Overload::from_fidl(v)))
             }
-            fidl_fuchsia_net_dhcp::Option_::TftpServerName(v) => Ok(DhcpOption::TftpServerName(v)),
-            fidl_fuchsia_net_dhcp::Option_::BootfileName(v) => Ok(DhcpOption::BootfileName(v)),
+            fidl_fuchsia_net_dhcp::Option_::TftpServerName(v) => {
+                Ok(DhcpOption::TftpServerName(try_from_fidl_string(v)?))
+            }
+            fidl_fuchsia_net_dhcp::Option_::BootfileName(v) => {
+                Ok(DhcpOption::BootfileName(try_from_fidl_string(v)?))
+            }
             fidl_fuchsia_net_dhcp::Option_::MaxDhcpMessageSize(v) => {
                 Ok(DhcpOption::MaxDhcpMessageSize(v))
             }
@@ -2262,13 +2306,19 @@ fn get_byte(bytes: &[u8]) -> Result<u8, InvalidBufferLengthError> {
 }
 
 // Converts input byte slice into a nonempty utf8 string.
-fn bytes_to_nonempty_str(bytes: &[u8]) -> Result<String, ProtocolError> {
+fn bytes_to_nonempty_str(
+    bytes: &[u8],
+) -> Result<AtMostBytes<{ size_constrained::U8_MAX_AS_USIZE }, String>, ProtocolError> {
     // Spec states that strings should not be null terminated, yet receivers
     // should be prepared to trim trailing nulls.
     // See https://datatracker.ietf.org/doc/html/rfc2132#section-2
-    std::str::from_utf8(nonempty(bytes)?.into())
-        .map_err(|e| ProtocolError::Utf8(e.valid_up_to()))
-        .map(|string| string.trim_end_matches(ASCII_NULL).to_owned())
+    let string = std::str::from_utf8(nonempty(bytes)?.into())
+        .map_err(|e| ProtocolError::Utf8(e.valid_up_to()))?
+        .trim_end_matches(ASCII_NULL)
+        .to_owned();
+    string.try_into().map_err(|(size_constrained::Error::SizeConstraintViolated, _)| {
+        ProtocolError::InvalidBufferLength(bytes.len())
+    })
 }
 
 // Converts input byte slice into an Ipv4Addr.
@@ -2507,12 +2557,12 @@ mod tests {
         let ascii_str = String::from("Hello World");
         let null_terminated_str = format!("{}{}", ascii_str, ASCII_NULL);
         let msg = Message {
-            options: vec![DhcpOption::MeritDumpFile(null_terminated_str)],
+            options: vec![DhcpOption::MeritDumpFile(null_terminated_str.try_into().unwrap())],
             ..new_test_msg()
         };
         let Message { options: parsed_options, .. } = Message::from_buffer(&msg.serialize())
             .expect("Parsing serialized message should succeed.");
-        assert_eq!(parsed_options, vec![DhcpOption::MeritDumpFile(ascii_str)]);
+        assert_eq!(parsed_options, vec![DhcpOption::MeritDumpFile(ascii_str.try_into().unwrap())]);
     }
 
     #[test]
@@ -2883,5 +2933,59 @@ mod tests {
         let mut buf = Vec::new();
         trunc_string_to_n_and_push(&string, 3, &mut buf);
         assert_eq!(&buf[..], &[b'a', b'b', 0]);
+    }
+
+    // Regression test for https://fxbug.dev/587976737.
+    #[test]
+    fn max_length_string_option_round_trips_and_oversized_buffer_is_rejected() {
+        let msg = || Message {
+            options: vec![DhcpOption::Message(
+                "a".repeat(size_constrained::U8_MAX_AS_USIZE).try_into().unwrap(),
+            )],
+            ..new_test_msg()
+        };
+        assert_eq!(Message::from_buffer(&msg().serialize()), Ok(msg()));
+
+        let oversized = vec![b'a'; size_constrained::U8_MAX_AS_USIZE + 1];
+        assert_eq!(
+            DhcpOption::from_raw_parts(OptionCode::HostName, &oversized),
+            Err(ProtocolError::InvalidBufferLength(oversized.len()))
+        );
+    }
+
+    // Regression test for https://fxbug.dev/587976737.
+    #[cfg(target_os = "fuchsia")]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::HostName; "host_name")]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::MeritDumpFile; "merit_dump_file")]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::DomainName; "domain_name")]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::RootPath; "root_path")]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::ExtensionsPath; "extensions_path")]
+    #[test_case(
+        fidl_fuchsia_net_dhcp::Option_::NetworkInformationServiceDomain;
+        "network_information_service_domain"
+    )]
+    #[test_case(
+        fidl_fuchsia_net_dhcp::Option_::NetbiosOverTcpipScope;
+        "netbios_over_tcpip_scope"
+    )]
+    #[test_case(
+        fidl_fuchsia_net_dhcp::Option_::NetworkInformationServicePlusDomain;
+        "network_information_service_plus_domain"
+    )]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::TftpServerName; "tftp_server_name")]
+    #[test_case(fidl_fuchsia_net_dhcp::Option_::BootfileName; "bootfile_name")]
+    fn try_from_fidl_validates_string_option_length(
+        make_fidl_option: fn(String) -> fidl_fuchsia_net_dhcp::Option_,
+    ) {
+        let max_len = "a".repeat(size_constrained::U8_MAX_AS_USIZE);
+        let opt = DhcpOption::try_from_fidl(make_fidl_option(max_len.clone()))
+            .expect("255-byte string option should be accepted");
+        assert_eq!(opt.try_into_fidl(), Ok(make_fidl_option(max_len)));
+
+        let too_long = "a".repeat(size_constrained::U8_MAX_AS_USIZE + 1);
+        assert_eq!(
+            DhcpOption::try_from_fidl(make_fidl_option(too_long)),
+            Err(ProtocolError::InvalidBufferLength(size_constrained::U8_MAX_AS_USIZE + 1))
+        );
     }
 }

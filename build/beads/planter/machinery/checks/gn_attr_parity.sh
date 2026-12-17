@@ -26,7 +26,13 @@
 # For every changed package, each GN target at $PLANTER_CHANGE_BASE carrying one of these
 # attributes (directly, or through `forward_variables_from(<scope>, ...)` of a scope defined in the
 # same BUILD.gn) must still exist in the package's BUILD.gn with the same values
-# (gn_only_attr_dropped, error).
+# (gn_only_attr_dropped, error), unless the target is no longer compiled in GN (e.g. Case 1
+# BUILD.gn deletion or a `bazel_fuchsia_package` / `bazel_host_tool` cutover) and its migrated
+# BUILD.bazel target (or wrapped binary under `linux_resource` / `fx_packaged_binary`) satisfies
+# the attribute in Bazel (`disable_syslog_backend` is GN-only because Bazel binaries have no
+# implicit syslog backend dependency; `configs -=` maps to `disable_build_flags`;
+# `exclude_toolchain_tags` maps to `disable_instrumentation` / `exclude_toolchain_tags` /
+# `linux_resource`; toolchain-qualified `assert_no_deps` maps to `assert_no_deps*` tags).
 #
 # Exception (template semantics, see build/rust/rustc_library.gni): rustc_library and
 # rustc_staticlib forward exclude_toolchain_tags only to their with_unit_tests test
@@ -1529,6 +1535,78 @@ GN_BIN_TEMPLATES = (
 )
 
 
+_NON_FUCHSIA_CONJUNCTS = frozenset(
+    {
+        "is_host",
+        "!is_fuchsia",
+        "is_linux",
+        "is_mac",
+        "is_win",
+        "is_android",
+        "is_fidl_toolchain",
+        'current_os=="linux"',
+        'current_os=="mac"',
+        'current_os=="win"',
+        'current_os!="fuchsia"',
+        "current_toolchain==host_toolchain",
+        "current_toolchain==target_linux_toolchain",
+        "current_toolchain!=default_toolchain",
+    }
+)
+
+
+# Split a boolean expression string on top-level `sep` (`"||"` or `"&&"`), ignoring
+# separators inside parenthesized sub-expressions.
+def _split_top_level_bool(expr, sep):
+    parts = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    sep_len = len(sep)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and expr[i : i + sep_len] == sep:
+            parts.append(expr[start:i])
+            i += sep_len
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:])
+    return parts
+
+
+# Return True when a GN `if (...)` condition cannot hold in the default Fuchsia toolchain
+# (e.g. `is_host`, `is_linux`, `is_linux && !is_host`, `current_os == "linux"`, etc.).
+def _cond_excludes_fuchsia(raw_cond):
+    norm = _normalize_platform_cond(raw_cond)
+    if norm == "is_host":
+        return True
+    if norm in ("is_fuchsia", "else", ""):
+        return False
+    compact = _strip_outer_parens(re.sub(r"\s+", "", raw_cond or ""))
+    if not compact:
+        return False
+    or_parts = _split_top_level_bool(compact, "||")
+    if len(or_parts) > 1:
+        return all(_cond_excludes_fuchsia(p) for p in or_parts)
+    and_parts = _split_top_level_bool(compact, "&&")
+    for part in and_parts:
+        p = _strip_outer_parens(part)
+        if p in _NON_FUCHSIA_CONJUNCTS or _normalize_platform_cond(p) == "is_host":
+            return True
+        if p.startswith("!(") and p.endswith(")"):
+            if _strip_outer_parens(p[1:]) == "is_fuchsia":
+                return True
+        if p != compact and "||" in p and _cond_excludes_fuchsia(p):
+            return True
+    return False
+
+
 # Parse GN target invocations with enclosing `if (...)` / `else` platform state.
 def _iter_gn_target_invocations_with_platform(text):
     if not text:
@@ -1538,8 +1616,8 @@ def _iter_gn_target_invocations_with_platform(text):
         re.sub(r'("(?:\\.|[^"\\])*")|#.*$', lambda m: m.group(1) or "", ln)
         for ln in text.splitlines()
     )
-    file_is_host_only = bool(
-        re.search(r"(?m)^\s*assert\(\s*(?:is_host|!\s*is_fuchsia)\b", cleaned)
+    file_is_non_fuchsia = bool(
+        re.search(r"(?m)^\s*assert\(\s*(?:is_host|is_linux|!\s*is_fuchsia)\b", cleaned)
     )
     stack = []
     invocations = []
@@ -1565,22 +1643,24 @@ def _iter_gn_target_invocations_with_platform(text):
             if tmpl in NOT_TARGETS:
                 stack.append(("other", ""))
                 continue
-            is_host_only = file_is_host_only or any(
-                item[0] == "if" and item[1] == "is_host" for item in stack
+            is_non_fuchsia = file_is_non_fuchsia or any(
+                item[0] == "if" and _cond_excludes_fuchsia(item[1]) for item in stack
             )
-            stack.append(("target", tmpl, tname, line, m.end(), is_host_only))
+            stack.append(("target", tmpl, tname, line, m.end(), is_non_fuchsia))
         elif tok == "{":
             stack.append(("other", ""))
         elif tok == "}" and stack:
             top = stack.pop()
             if top[0] == "target":
-                _, tmpl, tname, tline, bstart, is_host_only = top
+                _, tmpl, tname, tline, bstart, is_non_fuchsia = top
                 body = cleaned[bstart : m.start()]
                 if tmpl in local_templates:
                     body = local_templates[tmpl] + "\n" + body
-                if re.search(r"\bassert\(\s*(?:is_host|!\s*is_fuchsia)\b", body):
-                    is_host_only = True
-                invocations.append((tmpl, tname, tline, body, is_host_only))
+                if re.search(
+                    r"\bassert\(\s*(?:is_host|is_linux|!\s*is_fuchsia)\b", body
+                ):
+                    is_non_fuchsia = True
+                invocations.append((tmpl, tname, tline, body, is_non_fuchsia))
     return invocations
 
 
@@ -2667,10 +2747,19 @@ def is_host_tool_exclude_tags_exempt(
     matched_bt=None,
     top_vars=None,
     bazel_lines=None,
+    wrapped_bt=None,
 ):
     bz_tags, has_bz_skip = bazel_target_exclude_toolchain_tags(
         matched_bt, top_vars or {}, bazel_lines
     )
+    if matched_bt and matched_bt[0] == "linux_resource":
+        # linux_resource transitions to linux_starnix_* with instrumentation features disabled.
+        bz_tags.add("instrumented")
+    if wrapped_bt:
+        w_tags, _ = bazel_target_exclude_toolchain_tags(
+            wrapped_bt, top_vars or {}, bazel_lines
+        )
+        bz_tags |= w_tags
     non_generated_gn = (
         after is None
         or cur is None
@@ -2729,6 +2818,129 @@ def is_host_tool_exclude_tags_exempt(
     return True
 
 
+# Resolve a same-package GN target name referenced by `linux_resource` `src = "..."`.
+def _resolve_linux_resource_src_target(body, pkg):
+    cleaned = re.sub(r"#[^\n]*", "", body or "")
+    m = re.search(r'(?<![\w.])src\s*=\s*"([^"]+)"', cleaned)
+    if not m:
+        return None
+    raw = m.group(1).split("(", 1)[0].strip()
+    if raw.startswith(":"):
+        return raw[1:]
+    if pkg and raw.startswith(f"//{pkg}:"):
+        return raw[len(f"//{pkg}:") :]
+    if pkg and raw == f"//{pkg}":
+        return os.path.basename(pkg)
+    return None
+
+
+# Resolve a same-package inner binary target wrapped by `linux_resource(src = ...)`
+# or `fx_packaged_binary(binary = ...)`.
+def _resolve_bazel_wrapped_target(bt, pkg, bazel_targets, top_vars):
+    if not bt or not bazel_targets:
+        return None, None
+    bt_rule, _, _, bt_kws = bt
+    if bt_rule == "linux_resource":
+        ref_attr = "src"
+    elif bt_rule == "fx_packaged_binary":
+        ref_attr = "binary"
+    else:
+        return None, None
+    for raw_lbl in eval_starlark(bt_kws.get(ref_attr), top_vars):
+        if not isinstance(raw_lbl, str):
+            continue
+        lbl = raw_lbl[1:] if raw_lbl.startswith("@//") else raw_lbl
+        ref_pkg, ref_name = resolve_bazel_target_ref(pkg, lbl)
+        if ref_pkg == pkg and ref_name and ref_name in bazel_targets:
+            return ref_name, bazel_targets[ref_name]
+    return None, None
+
+
+# Normalize a GN or Bazel label for parity comparisons (strip leading `@` and GN
+# toolchain suffixes, expand same-package `:target` and implicit `//a/b` labels,
+# and map third_party/rust_crates/vendor: to third_party/rust_crates:).
+def _normalize_gn_bazel_label(label, pkg):
+    s = (label or "").strip()
+    if not s:
+        return ""
+    if s.startswith("@//"):
+        s = s[1:]
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+    if s.startswith(":"):
+        s = f"//{pkg}{s}" if pkg else s
+    elif s.startswith("//"):
+        body = s[2:].strip("/")
+        if ":" not in body and body:
+            s = f"//{body}:{os.path.basename(body)}"
+    if s.startswith("//third_party/rust_crates/vendor:"):
+        s = "//third_party/rust_crates:" + s[len("//third_party/rust_crates/vendor:") :]
+    return s
+
+
+GN_NON_COMPILED_BRIDGE_TEMPLATES = {
+    "bazel_host_tool",
+    "bazel_py_host_tool",
+    "bazel_ffx_tool",
+    "bazel_fuchsia_package",
+    "bazel_test_suite",
+    "group",
+}
+
+
+# Return True when the migrated target is no longer compiled in GN (Case 1 BUILD.gn
+# deletion, or a Bazel package/host-tool cutover where neither the original target
+# nor its matched/wrapped Bazel counterpart remains as a compiled GN target).
+def _target_not_built_in_gn(cur, after, new_targets, matched_bt_name, wrapped_bt_name):
+    if after is None:
+        return True
+    if cur is not None and cur[0] not in GN_NON_COMPILED_BRIDGE_TEMPLATES:
+        return False
+    for cand_name in (matched_bt_name, wrapped_bt_name):
+        if cand_name and cand_name in new_targets:
+            if new_targets[cand_name][0] not in GN_NON_COMPILED_BRIDGE_TEMPLATES:
+                return False
+    return True
+
+
+# Check whether a GN-only attribute on a target no longer compiled in GN is already
+# satisfied on its migrated BUILD.bazel target (or wrapped inner binary).
+def _gn_only_attr_satisfied_in_bazel(
+    attr, missing, pkg, matched_bt, wrapped_bt, top_vars
+):
+    if matched_bt is None:
+        return False
+    # Bazel binaries do not receive an implicit syslog backend dependency
+    # (fx_cc_binary.disable_syslog_backend is unused in Bazel, for GN conversion only).
+    if attr == "disable_syslog_backend":
+        return True
+    candidates = [bt for bt in (matched_bt, wrapped_bt) if bt is not None]
+    if attr == "configs -=":
+        carried = set()
+        for _, _, _, bt_kws in candidates:
+            for raw_val in eval_starlark(bt_kws.get("disable_build_flags"), top_vars):
+                if isinstance(raw_val, str):
+                    norm = _normalize_gn_bazel_label(raw_val, pkg)
+                    if norm:
+                        carried.add(norm)
+        return all(_normalize_gn_bazel_label(m, pkg) in carried for m in missing)
+    if attr == "assert_no_deps":
+        carried = set()
+        for _, _, _, bt_kws in candidates:
+            for tag in eval_starlark(bt_kws.get("tags"), top_vars):
+                if not isinstance(tag, str):
+                    continue
+                if tag.startswith(
+                    ("assert_no_deps=", "assert_no_deps_current_toolchain=")
+                ):
+                    lbl = tag.split("=", 1)[1].strip()
+                    norm = _normalize_gn_bazel_label(lbl, pkg)
+                    if norm:
+                        carried.add(norm)
+        return all(_normalize_gn_bazel_label(m, pkg) in carried for m in missing)
+    return False
+
+
 findings = []
 for pkg in sorted(d for d in dirs if d):
     findings.extend(check_undeclared_cc_local_headers(pkg))
@@ -2767,6 +2979,13 @@ for pkg in sorted(d for d in dirs if d):
             continue
         cur = new_targets.get(name)
         new_attrs = gn_only_attrs(cur[2], after) if cur else {}
+        if cur is not None and cur[0] == "linux_resource":
+            src_bin_name = _resolve_linux_resource_src_target(cur[2], pkg)
+            if src_bin_name and src_bin_name in new_targets:
+                for attr_k, attr_vals in gn_only_attrs(
+                    new_targets[src_bin_name][2], after
+                ).items():
+                    new_attrs.setdefault(attr_k, set()).update(attr_vals)
         gn_top_for_match = (
             parse_gn_top_attrs(body, before_top_lists)
             if before_top_lists
@@ -2776,6 +2995,9 @@ for pkg in sorted(d for d in dirs if d):
             name, gn_top_for_match, before_targets, bazel_targets, top_vars
         )
         matched_bt_rule = matched_bt[0] if matched_bt else None
+        wrapped_bt_name, wrapped_bt = _resolve_bazel_wrapped_target(
+            matched_bt, pkg, bazel_targets, top_vars
+        )
         if (
             cur is None
             and matched_bt_name
@@ -2789,6 +3011,9 @@ for pkg in sorted(d for d in dirs if d):
         ):
             cur = new_targets[matched_bt_name]
             new_attrs = gn_only_attrs(cur[2], after)
+        not_built_in_gn = _target_not_built_in_gn(
+            cur, after, new_targets, matched_bt_name, wrapped_bt_name
+        )
         lost = []
         for attr, vals in sorted(old_attrs.items()):
             missing = vals - new_attrs.get(attr, set())
@@ -2818,6 +3043,16 @@ for pkg in sorted(d for d in dirs if d):
                     matched_bt,
                     top_vars,
                     bazel_lines,
+                    wrapped_bt=wrapped_bt,
+                )
+            ):
+                continue
+            if (
+                missing
+                and not_built_in_gn
+                and matched_bt is not None
+                and _gn_only_attr_satisfied_in_bazel(
+                    attr, missing, pkg, matched_bt, wrapped_bt, top_vars
                 )
             ):
                 continue
@@ -2855,7 +3090,8 @@ for pkg in sorted(d for d in dirs if d):
                 "`assert_no_deps=<label>` tags (with `# @bazel2gn:path_overwrite:<gn_label>($current_toolchain)` "
                 "for toolchain-qualified labels), and on `fx_cc_binary` / `fx_cc_shared_library` / "
                 "`fuchsia_cc_dso` `disable_instrumentation = True` "
-                "(`exclude_toolchain_tags = [ \"instrumented\" ]`) / `disable_build_flags` (`configs -=`). "
+                "(`exclude_toolchain_tags = [ \"instrumented\" ]`) / `disable_build_flags` (`configs -=`) / "
+                "`disable_syslog_backend = True`. "
                 "Only when bazel2gn has no dedicated form for that rule/value (e.g. `configs -=`, "
                 "non-`instrumented` tags on unsupported rules, or `rustc_library` with raw-attribute "
                 "`with_unit_tests`), stack `# @bazel2gn:raw_attribute:<GN line>` "

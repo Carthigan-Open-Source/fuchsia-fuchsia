@@ -63,9 +63,6 @@ over FDomain/RCS:
 * Assigns virtual subnet addresses (`10.0.2.15/24` and/or `fd00:f0c5:1a::2/64`)
   and installs channel-bound subnet and default routes (`0.0.0.0/0` and/or
   `::/0`) matching the host's routable address families.
-* Best-effort saves existing target DNS servers, points target DNS at the
-  virtual gateway (`10.0.2.2:53` and/or `[fd00:f0c5:1a::1]:53`), and restores
-  saved servers on graceful teardown.
 * Optionally preempts online `fnp*` interfaces that lack a default route (without
   touching the active `ffx` transport interface) and restores them on graceful
   teardown.
@@ -189,7 +186,7 @@ targets:
 * **src/transport.rs**: `FrameTransport` trait and pipelined `TunFidlTransport`
   over FDomain `fuchsia.net.tun`.
 * **src/target_setup.rs**: Target TUN creation, interface/address/route
-  provisioning, `LookupAdmin` save/restore, and unrouted `fnp*` preemption.
+  provisioning, and unrouted `fnp*` preemption.
 * **src/egress_policy.rs**: `IpCidr`, JSON policy loader, DNS/NAT64 checks, and
   `netstack3_filter` routine compiler.
 * **src/host_netstack.rs**: `HostNetstack` facade over unmodified

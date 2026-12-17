@@ -963,16 +963,11 @@ impl DwSpiDeviceInner {
                 warn!("Spurious interrupt {:#02x}", isr.to_raw());
             }
 
-            // The controller may still be draining the TX FIFO and filling the RX FIFO while we're
-            // handling this interrupt. Reading TX words first prevents us from accidentally
-            // overflowing the RX FIFO due to the RX count increasing after we've read it.
             let tx_words = self.mmio.txflr().read().txtfl() as usize;
             let rx_words = self.mmio.rxflr().read().rxtfl() as usize;
 
             assert!(tx_words <= fifo_depth);
-            // Fill the TX FIFO up to its depth - 1. If a byte is already in the TX shift register,
-            // filling up to the maximum could cause an RX FIFO overflow.
-            let tx_free = (fifo_depth - tx_words).saturating_sub(1);
+            let tx_free = fifo_depth - tx_words;
 
             debug!("  RX words {rx_words}, TX words {tx_words} (free {tx_free})");
 
@@ -999,8 +994,16 @@ impl DwSpiDeviceInner {
                 rxftlr
             });
 
+            // Never let total in-flight bytes (`rx_remaining - tx_remaining`) exceed `fifo_depth`,
+            // so delayed interrupt delivery on multi-FIFO transfers cannot overflow the RX FIFO.
+            let in_flight = rx_remaining.saturating_sub(tx_remaining);
+            let rx_safe_free = fifo_depth.saturating_sub(in_flight);
+            let tx_limit = std::cmp::min(tx_free, rx_safe_free);
+
+            debug!("  In-flight {in_flight}, RX-safe free {rx_safe_free}, TX limit {tx_limit}");
+
             // Next fill the TX FIFO.
-            let transfer_size = std::cmp::min(tx_remaining, tx_free);
+            let transfer_size = std::cmp::min(tx_remaining, tx_limit);
             for i in 0..transfer_size {
                 let data = if txdata.len() > 0 { txdata[i] } else { 0xFF };
                 self.mmio.dr0_mut().write(registers::Dr0::from_raw(data as u32));
@@ -1012,9 +1015,12 @@ impl DwSpiDeviceInner {
             }
 
             // Enable/disable FIFO threshold interrupts depending on how many bytes we have left to
-            // transmit/receive.
+            // transmit/receive. Mask TXEIM when the in-flight limit is reached so a level-triggered
+            // TXEIS cannot remain asserted across interrupt acks while waiting for RX to drain;
+            // RXFIM remains armed to wake us.
+            let in_flight = rx_remaining.saturating_sub(tx_remaining);
             self.mmio.imr_mut().update(|imr| {
-                imr.set_txeim(tx_remaining > 0);
+                imr.set_txeim(tx_remaining > 0 && in_flight < fifo_depth);
                 imr.set_rxfim(rx_remaining > 0);
                 debug!("  New IMR: {:#02x}", imr.to_raw());
             });

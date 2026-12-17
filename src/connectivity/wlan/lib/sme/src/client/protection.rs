@@ -8,10 +8,12 @@ use anyhow::{Error, format_err};
 use fidl_fuchsia_wlan_common as fidl_common;
 use fidl_fuchsia_wlan_mlme::DeviceInfo;
 use wlan_common::bss::BssDescription;
+use wlan_common::ie::rsn::cipher::{self, Cipher};
 use wlan_common::ie::rsn::rsne;
 use wlan_common::ie::{self};
+use wlan_common::scan::{Compatibility, Compatible, Incompatible};
 use wlan_common::security::wep::{self, WepKey};
-use wlan_common::security::{SecurityAuthenticator, wpa};
+use wlan_common::security::{SecurityAuthenticator, SecurityDescriptor, wpa};
 use wlan_rsn::auth::psk::ToPsk;
 use wlan_rsn::auth::{self};
 use wlan_rsn::nonce::NonceReader;
@@ -41,6 +43,66 @@ impl Protection {
 
         Some(rsna.supplicant.get_auth_method())
     }
+
+    /// IEEE 802.11-2020 12.5.2.4.1: during TKIP countermeasures, allow only networks using
+    /// CCMP/GCMP for both pairwise and group data ciphers (no TKIP, open, or WEP).
+    pub(crate) fn allowed_during_tkip_countermeasures(&self) -> bool {
+        match self {
+            Self::Open | Self::Wep(_) => false,
+            Self::LegacyWpa(rsna) | Self::Rsna(rsna) => {
+                is_ccmp_or_gcmp(&rsna.negotiated_protection.pairwise)
+                    && is_ccmp_or_gcmp(&rsna.negotiated_protection.group_data)
+            }
+        }
+    }
+}
+
+fn is_ccmp_or_gcmp(cipher: &Cipher) -> bool {
+    cipher.has_known_usage()
+        && matches!(
+            cipher.suite_type,
+            cipher::CCMP_128 | cipher::CCMP_256 | cipher::GCMP_128 | cipher::GCMP_256
+        )
+}
+
+/// IEEE 802.11-2020 12.5.2.4.1: restricts a scan result's compatibility during TKIP countermeasures
+/// to protocols that negotiate CCMP/GCMP for both pairwise and group data ciphers.
+pub(crate) fn restrict_for_tkip_countermeasures(
+    bss: &BssDescription,
+    security_support: &fidl_common::SecuritySupport,
+    compatibility: Compatibility,
+) -> Compatibility {
+    let Ok(compatible) = compatibility else {
+        return compatibility;
+    };
+    let wpa2_uses_ccmp_or_gcmp = || {
+        bss.rsne().is_some_and(|rsne_bytes| {
+            rsne::from_bytes(rsne_bytes).is_ok_and(|(_, a_rsne)| {
+                a_rsne.derive_wpa2_s_rsne(security_support).is_ok_and(|s_rsne| {
+                    s_rsne.group_data_cipher_suite.as_ref().is_some_and(is_ccmp_or_gcmp)
+                        && s_rsne.pairwise_cipher_suites.first().is_some_and(is_ccmp_or_gcmp)
+                })
+            })
+        })
+    };
+    let wpa1_uses_ccmp_or_gcmp = || {
+        bss.wpa_ie().is_ok_and(|a_wpa| {
+            let s_wpa = crate::client::wpa::construct_s_wpa(&a_wpa);
+            is_ccmp_or_gcmp(&s_wpa.multicast_cipher)
+                && s_wpa.unicast_cipher_list.first().is_some_and(is_ccmp_or_gcmp)
+        })
+    };
+    let kept =
+        compatible.mutual_security_protocols().iter().copied().filter(|protocol| match protocol {
+            SecurityDescriptor::Owe | SecurityDescriptor::Wpa(wpa::WpaDescriptor::Wpa3 { .. }) => {
+                true
+            }
+            SecurityDescriptor::Wpa(wpa::WpaDescriptor::Wpa2 { .. }) => wpa2_uses_ccmp_or_gcmp(),
+            SecurityDescriptor::Wpa(wpa::WpaDescriptor::Wpa1 { .. }) => wpa1_uses_ccmp_or_gcmp(),
+            SecurityDescriptor::Open | SecurityDescriptor::Wep => false,
+        });
+    Compatible::try_from_features(kept)
+        .ok_or_else(|| Incompatible::from_description("TKIP countermeasures active"))
 }
 
 #[derive(Debug)]

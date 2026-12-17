@@ -24,6 +24,8 @@ using LoadObjectRequestTraits = fidl::TypeTraits<fuchsia_ldsvc::wire::LoaderLoad
 using LoadObjectResponseTraits = fidl::TypeTraits<fuchsia_ldsvc::wire::LoaderLoadObjectResponse>;
 using ConfigRequestTraits = fidl::TypeTraits<fuchsia_ldsvc::wire::LoaderConfigRequest>;
 using ConfigResponseTraits = fidl::TypeTraits<fuchsia_ldsvc::wire::LoaderConfigResponse>;
+using CloneRequestTraits = fidl::TypeTraits<fuchsia_ldsvc::wire::LoaderCloneRequest>;
+using CloneResponseTraits = fidl::TypeTraits<fuchsia_ldsvc::wire::LoaderCloneResponse>;
 
 static_assert(LoadObjectRequestTraits::kMaxOutOfLine == ConfigRequestTraits::kMaxOutOfLine);
 constexpr size_t kMaxStringSize = LoadObjectRequestTraits::kMaxOutOfLine;
@@ -49,6 +51,15 @@ static_assert(sizeof(RequestFixed) ==
 static_assert(sizeof(RequestFixed) ==
               FIDL_ALIGN(sizeof(fidl_message_header_t) + ConfigRequestTraits::kPrimarySize));
 
+struct CloneRequestFixed {
+  fidl_message_header_t header;
+  alignas(FIDL_ALIGNMENT) zx_handle_t loader;
+};
+static_assert(sizeof(CloneRequestFixed) ==
+              FIDL_ALIGN(sizeof(fidl_message_header_t) + CloneRequestTraits::kPrimarySize));
+static_assert(CloneRequestTraits::kMaxOutOfLine == 0);
+static_assert(CloneRequestTraits::kMaxNumHandles == 1);
+
 struct ReplyFixed {
   fidl_message_header_t header;
   zx_status_t rv;
@@ -58,10 +69,14 @@ static_assert(sizeof(ReplyFixed) ==
               FIDL_ALIGN(sizeof(fidl_message_header_t) + LoadObjectResponseTraits::kPrimarySize));
 static_assert(sizeof(ReplyFixed) ==
               FIDL_ALIGN(sizeof(fidl_message_header_t) + ConfigResponseTraits::kPrimarySize));
+static_assert(sizeof(ReplyFixed) ==
+              FIDL_ALIGN(sizeof(fidl_message_header_t) + CloneResponseTraits::kPrimarySize));
 static_assert(LoadObjectResponseTraits::kMaxOutOfLine == 0);
 static_assert(ConfigResponseTraits::kMaxOutOfLine == 0);
+static_assert(CloneResponseTraits::kMaxOutOfLine == 0);
 static_assert(LoadObjectResponseTraits::kMaxNumHandles == 1);
 static_assert(ConfigResponseTraits::kMaxNumHandles == 0);
+static_assert(CloneResponseTraits::kMaxNumHandles == 0);
 
 bool ValidateLoadObjectReply(const ReplyFixed& reply, uint32_t bytes, uint32_t handles,
                              zx_obj_type_t handle_type) {
@@ -239,6 +254,57 @@ zx::result<zx::result<zx::vmo>> LoaderServiceObjectCall(  //
     return zx::error{ZX_ERR_INVALID_ARGS};
   }
   return Request{fuchsia_ldsvc::Loader::LoadObject::kOrdinal, name, 0}.Call(channel->borrow());
+}
+
+zx::result<zx::result<zx::channel>> LoaderServiceClone(zx::unowned_channel channel) {
+  if (!channel->is_valid()) [[unlikely]] {
+    return zx::error{ZX_ERR_BAD_HANDLE};
+  }
+  zx::channel client, server;
+  if (zx_status_t status = zx::channel::create(0, &client, &server); status != ZX_OK) [[unlikely]] {
+    return zx::error{status};
+  }
+
+  CloneRequestFixed req{};
+  fidl_init_txn_header(&req.header, 0, fuchsia_ldsvc::Loader::Clone::kOrdinal, 0);
+  req.loader = FIDL_HANDLE_PRESENT;
+
+  zx_handle_disposition_t wr_handle = {
+      .operation = ZX_HANDLE_OP_MOVE,
+      .handle = server.release(),
+      .type = ZX_OBJ_TYPE_CHANNEL,
+      .rights = ZX_RIGHT_SAME_RIGHTS,
+      .result = ZX_OK,
+  };
+  ReplyFixed reply{};
+  zx_channel_call_etc_args_t args = {
+      .wr_bytes = &req,
+      .wr_handles = &wr_handle,
+      .rd_bytes = &reply,
+      .rd_handles = nullptr,
+      .wr_num_bytes = sizeof(req),
+      .wr_num_handles = 1,
+      .rd_num_bytes = sizeof(reply),
+      .rd_num_handles = 0,
+  };
+  uint32_t bytes = 0;
+  uint32_t handles = 0;
+  zx_status_t status = channel->call_etc(0, zx::time::infinite(), &args, &bytes, &handles);
+  if (status == ZX_ERR_BUFFER_TOO_SMALL) [[unlikely]] {
+    return zx::error{ZX_ERR_IO_INVALID};
+  }
+  if (status != ZX_OK) [[unlikely]] {
+    return zx::error{status};
+  }
+  if (bytes != sizeof(reply) || handles != 0 || fidl_validate_txn_header(&reply.header) != ZX_OK ||
+      reply.header.ordinal != fuchsia_ldsvc::Loader::Clone::kOrdinal) [[unlikely]] {
+    return zx::error{ZX_ERR_IO_INVALID};
+  }
+  if (reply.rv != ZX_OK) {
+    // Transport and encoding OK, return error from the service.
+    return zx::ok(zx::error{reply.rv});
+  }
+  return zx::ok(zx::ok(std::move(client)));
 }
 
 zx::result<std::pair<uint8_t, zx::result<zx::vmo>>> LoaderServiceObjectReply(zx::channel& channel) {

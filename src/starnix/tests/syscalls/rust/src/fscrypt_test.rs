@@ -2732,4 +2732,185 @@ mod fscrypt_test {
         assert_eq!(set_encryption_policy(&ro_dir, identifier), -1);
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EROFS));
     }
+
+    struct EncryptedTestDir {
+        root_dir: std::fs::File,
+        dir_path: PathBuf,
+        raw_key: Vec<u8>,
+        identifier: [u8; 16],
+        key_installed: bool,
+    }
+
+    impl EncryptedTestDir {
+        fn new(root_path: &str, name: &str) -> Self {
+            let root_dir = std::fs::File::open(root_path).expect("open root_path failed");
+            let dir_path = PathBuf::from(root_path).join(name);
+            let _ = std::fs::remove_dir_all(&dir_path);
+            std::fs::create_dir_all(&dir_path).expect("create_dir_all failed");
+
+            let (ret, arg_vec) = add_encryption_key(&root_dir);
+            assert_eq!(ret, 0, "add encryption key failed: {:?}", std::io::Error::last_os_error());
+            let (arg_struct, raw_key) = fscrypt_add_key_arg::read_from_prefix(&arg_vec).unwrap();
+            // SAFETY: `add_encryption_key` sets `key_spec.type_` to
+            // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+            let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+
+            let dir = std::fs::File::open(&dir_path).expect("open encrypted dir failed");
+            assert_eq!(
+                set_encryption_policy(&dir, identifier),
+                0,
+                "set_encryption_policy failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            drop(dir);
+
+            Self { root_dir, dir_path, raw_key: raw_key.to_vec(), identifier, key_installed: true }
+        }
+
+        fn lock_without_drop_caches(&mut self) {
+            assert_eq!(
+                remove_encryption_key(&self.root_dir, self.identifier),
+                0,
+                "remove_encryption_key failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            self.key_installed = false;
+        }
+
+        fn lock_and_drop_caches(&mut self) {
+            self.lock_without_drop_caches();
+            // Work around https://fxbug.dev/358420498 (not required on Linux, where
+            // FS_IOC_REMOVE_ENCRYPTION_KEY evicts cached keys immediately): dropping caches forces
+            // Fxfs to evict its cached unwrapped keys so it enters locked mode immediately rather
+            // than waiting for background key cache expiration. Note that this also purges
+            // Starnix's dcache (including any negative dentries cached prior to this call).
+            std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+        }
+
+        fn unlock(&mut self) {
+            let (ret, _) = add_encryption_key_with_key_bytes(&self.root_dir, &self.raw_key);
+            assert_eq!(
+                ret,
+                0,
+                "re-add encryption key failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            self.key_installed = true;
+        }
+    }
+
+    impl Drop for EncryptedTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir_path);
+            if self.key_installed {
+                let _ = remove_encryption_key(&self.root_dir, self.identifier);
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn negative_cache_locked_plaintext_lookup_visible_after_unlock() {
+        let Some(root_path) = get_root_path() else { return };
+        let mut env = EncryptedTestDir::new(&root_path, "neg_cache_locked_plaintext_dir");
+
+        let file_path = env.dir_path.join("secret.txt");
+        std::fs::write(&file_path, "payload").expect("write secret.txt failed");
+
+        // Lock and clear Fxfs's cached key *before* the locked-phase lookups. Because
+        // `drop_caches` is not called again after those lookups, succeeding after unlock proves
+        // the locked-phase `ENOENT` did not seed a Starnix negative entry under `"secret.txt"`.
+        env.lock_and_drop_caches();
+        for _ in 0..2 {
+            assert_eq!(
+                std::fs::metadata(&file_path)
+                    .expect_err("plaintext lookup while locked must fail with ENOENT")
+                    .kind(),
+                ErrorKind::NotFound,
+            );
+        }
+
+        env.unlock();
+        assert_eq!(
+            std::fs::read_to_string(&file_path)
+                .expect("plaintext file must be visible immediately after unlock"),
+            "payload",
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn negative_cache_unlocked_miss_across_lock_unlock_and_create() {
+        let Some(root_path) = get_root_path() else { return };
+        let mut env = EncryptedTestDir::new(&root_path, "neg_cache_miss_lock_unlock_create_dir");
+
+        // 1. Direct miss -> create -> stat while unlocked proves create invalidates a cached
+        // negative entry in an unlocked encrypted directory.
+        let direct_path = env.dir_path.join("created_direct.txt");
+        assert_eq!(std::fs::metadata(&direct_path).unwrap_err().kind(), ErrorKind::NotFound);
+        std::fs::write(&direct_path, "direct").expect("create over cached negative failed");
+        assert_eq!(std::fs::read_to_string(&direct_path).unwrap(), "direct");
+
+        // 2. Miss while unlocked, bare Starnix lock/unlock (no `drop_caches`, so any Starnix
+        // negative cached before lock is exercised across REMOVE/ADD), create, and stat.
+        let bare_cycle_path = env.dir_path.join("created_after_bare_cycle.txt");
+        assert_eq!(std::fs::metadata(&bare_cycle_path).unwrap_err().kind(), ErrorKind::NotFound);
+        env.lock_without_drop_caches();
+        env.unlock();
+        std::fs::write(&bare_cycle_path, "bare_cycle").expect("create after bare cycle failed");
+        assert_eq!(std::fs::read_to_string(&bare_cycle_path).unwrap(), "bare_cycle");
+
+        // 3. Miss while unlocked, full Fxfs lock via `drop_caches` (which also purges Starnix
+        // negatives cached prior to lock), locked miss (proving locked lookup does not seed a
+        // negative), unlock, create, and stat.
+        let full_cycle_path = env.dir_path.join("created_after_full_cycle.txt");
+        assert_eq!(std::fs::metadata(&full_cycle_path).unwrap_err().kind(), ErrorKind::NotFound);
+        env.lock_and_drop_caches();
+        assert_eq!(std::fs::metadata(&full_cycle_path).unwrap_err().kind(), ErrorKind::NotFound);
+        env.unlock();
+        std::fs::write(&full_cycle_path, "full_cycle").expect("create after full cycle failed");
+        assert_eq!(std::fs::read_to_string(&full_cycle_path).unwrap(), "full_cycle");
+    }
+
+    #[test]
+    #[serial]
+    fn negative_cache_locked_nokey_unlink_does_not_hide_same_plaintext_name() {
+        let Some(root_path) = get_root_path() else { return };
+        let mut env = EncryptedTestDir::new(&root_path, "neg_cache_nokey_unlink_dir");
+
+        let original_path = env.dir_path.join("original.txt");
+        std::fs::write(&original_path, "before").expect("write original.txt failed");
+
+        // Lock and drop caches so Fxfs enters locked mode and learn the exact ciphertext no-key
+        // name `N` of `original.txt`.
+        env.lock_and_drop_caches();
+        let mut entries = std::fs::read_dir(&env.dir_path).expect("read_dir while locked failed");
+        let nokey_entry = entries.next().expect("expected one encrypted entry").unwrap();
+        assert!(entries.next().is_none(), "expected single entry");
+        let nokey_name = nokey_entry.file_name();
+        assert_ne!(nokey_name, OsString::from("original.txt"));
+
+        // Unlock and create a second plaintext file literally named `N` so that `N` is an
+        // existing plaintext entry after unlock.
+        env.unlock();
+        let literal_plaintext_path = env.dir_path.join(&nokey_name);
+        std::fs::write(&literal_plaintext_path, "literal_nokey_plaintext")
+            .expect("create plaintext file literally named like no-key string failed");
+
+        // Lock and drop caches again *before* unlinking `dir/N` in locked mode (which resolves
+        // and unlinks `original.txt` by its no-key name). Because `drop_caches` is not called
+        // after `remove_file`, reading the existing plaintext file `dir/N` immediately after
+        // unlock fails with ENOENT if the locked no-key unlink wrongly seeded a negative under `N`.
+        env.lock_and_drop_caches();
+        std::fs::remove_file(&literal_plaintext_path).expect("unlink by no-key name failed");
+
+        env.unlock();
+        assert_eq!(std::fs::metadata(&original_path).unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read_to_string(&literal_plaintext_path).expect(
+                "existing plaintext file literally named N must remain visible after unlock"
+            ),
+            "literal_nokey_plaintext",
+        );
+    }
 }

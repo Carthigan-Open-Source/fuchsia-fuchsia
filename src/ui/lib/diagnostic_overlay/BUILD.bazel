@@ -36,6 +36,7 @@ cml_shard(
         "//src/ui/lib/debug_telemetry:meta/client.shard",
     ],
     shard = "meta/client.shard.cml",
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 expect_includes(
@@ -61,6 +62,7 @@ rustc_library(
     link_deps = ["//src/lib/vulkan"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//vendor/google:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust",

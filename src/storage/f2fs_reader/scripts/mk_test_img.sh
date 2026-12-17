@@ -37,7 +37,7 @@ trap cleanup EXIT
 
 # Build empty image.
 dd if=/dev/zero bs=4096 count=65536 of=/tmp/f2fs.img
-mkfs.f2fs -f -O encrypt,verity -l testimage /tmp/f2fs.img
+mkfs.f2fs -f -O encrypt,verity,extra_attr,project_quota -l testimage /tmp/f2fs.img
 
 # Sets a NUL-terminated security.selinux xattr (matching Android/SELinux on-disk encoding).
 set_selinux_xattr() {
@@ -50,7 +50,7 @@ set_selinux_xattr() {
 
 # Mount and populate.
 mkdir -p ${MOUNT_PATH}
-mount -o loop -t f2fs /tmp/f2fs.img ${MOUNT_PATH}
+mount -o loop,prjquota -t f2fs /tmp/f2fs.img ${MOUNT_PATH}
 
 # Root directory xattrs: inline security.selinux + security.sehash + >256B user xattr.
 set_selinux_xattr "${MOUNT_PATH}" "u:object_r:system_data_root_file:s0"
@@ -69,6 +69,10 @@ ln -s "${LONG_SYMLINK_TARGET}" ${REGULAR_PATH}/long_symlink
 ln ${REGULAR_PATH}/regular ${REGULAR_PATH}/hardlink
 touch ${REGULAR_PATH}/chowned
 chown 999:999 ${REGULAR_PATH}/chowned
+echo "projected" > ${REGULAR_PATH}/projected
+chattr -p 123 ${REGULAR_PATH}/projected
+mkdir ${REGULAR_PATH}/projected_dir
+chattr -p 456 ${REGULAR_PATH}/projected_dir
 
 # Unencrypted directory, file, and symlink SELinux / sehash / >256B xattrs.
 # Note: ${REGULAR_PATH}/chowned is intentionally left without xattrs for negative verify() tests.
@@ -253,7 +257,7 @@ done
 
 # A short symlink whose target is stored in a data block rather than inline.
 umount ${MOUNT_PATH}
-mount -o loop,noinline_data -t f2fs /tmp/f2fs.img ${MOUNT_PATH}
+mount -o loop,noinline_data,prjquota -t f2fs /tmp/f2fs.img ${MOUNT_PATH}
 ln -s regular ${REGULAR_PATH}/noinline_symlink
 
 # Create orphan files (files unlinked while held open by a process)

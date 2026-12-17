@@ -1,0 +1,122 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "rust-driver-dml",
+    dml = "meta/rust-driver.dml",
+    driver_name = "power_rust_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "rust.bindbc",
+    dml = ":rust-driver-dml",
+    deps = ["//examples/drivers/bind/bindlib:gizmo.example"],
+)
+
+rust_driver(
+    name = "driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "power_rust_driver",
+    deps = [
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/power/rust",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "component",
+    dml = ":rust-driver-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "power_rust_driver",
+    components = [":component"],
+)
+
+rustc_test(
+    name = "realm-test",
+    srcs = ["realm_test.rs"],
+    crate_name = "power_rust_driver_realm_test",
+    crate_root = "realm_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_component(
+    name = "realm-test-component",
+    binary = ":realm-test",
+    component_name = "power-rust-driver-realm-test",
+)
+
+# TODO(https://fxbug.dev/552000162) Re-enable after tests are based on power
+# elements instead of `fuchsia.power.system/SuspendBlocker`.
+# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Bazel-only
+# constants that bazel2gn cannot translate.
+# @bazel2gn:skip
+fx_package(
+    name = "realm-test-pkg",
+    package_name = "power-rust-driver-realm-test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        # The driver
+        ":component",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [
+        # Test component
+        ":realm-test-component",
+    ],
+)
+
+fx_test(
+    name = "realm-test-pkg_test",
+    # TODO(https://fxbug.dev/552000162) Re-enable after tests are based on power
+    # elements instead of `fuchsia.power.system/SuspendBlocker`.
+    build_only = True,
+    # There's expected error logs that happen due to races in driver enumeration.
+    max_log_severity = "ERROR",
+    package = ":realm-test-pkg",
+    tags = ["manual"],
+)

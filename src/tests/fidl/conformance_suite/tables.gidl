@@ -437,7 +437,6 @@ encode_success("TableFieldUnknownOutOfLineDropped") {
 // Tests decode of a value in a table that can be represented inline in the
 // envelope but is incorrectly using the out of line representation.
 decode_failure("TableOutOfLineEnvelopeWhenInlineRequired") {
-    bindings_denylist = [rust_next],
     type = TableFieldInlinedStruct,
     bytes = {
         v2 = [
@@ -455,7 +454,6 @@ decode_failure("TableOutOfLineEnvelopeWhenInlineRequired") {
 // Tests decode of a value in a table that can be represented out of line in
 // the envelope but is incorrectly using the inline representation.
 decode_failure("TableInlineEnvelopeWhenOutOfLineRequired") {
-    bindings_denylist = [rust_next],
     type = TableFieldOutOfLineStruct,
     bytes = {
         v2 = [

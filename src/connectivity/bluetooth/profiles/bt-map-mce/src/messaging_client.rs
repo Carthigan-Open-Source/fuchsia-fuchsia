@@ -286,14 +286,14 @@ async fn process_mns_signals(
     while let Some(signal) = mns_signal_receiver.next().await {
         match signal {
             SessionSignal::UnregisterNotifications => {
-                if let Err(instances) = accessor
+                if let Err(errs) = accessor
                     .register_notifications(
                         accessor.mns_session.mas_instances().keys().copied().collect(),
                         false,
                     )
                     .await
                 {
-                    warn!(instances:?; "Failed to unregister notifications");
+                    warn!(errs:?; "Failed to unregister notifications");
                 }
             }
             SessionSignal::Terminate => {
@@ -379,7 +379,7 @@ impl Accessor {
         &self,
         mas_instance_ids: Vec<u8>,
         notification_on: bool,
-    ) -> Result<(), Vec<u8>> {
+    ) -> Result<(), Vec<(u8, Error)>> {
         let mut need_registration = vec![];
         {
             let mas_instances = self.mas_instances.lock();
@@ -392,8 +392,8 @@ impl Accessor {
 
         let mut failed = vec![];
         for instance in need_registration {
-            if let Err(_e) = instance.set_register_notification(notification_on).await {
-                failed.push(instance.id());
+            if let Err(e) = instance.set_register_notification(notification_on).await {
+                failed.push((instance.id(), e));
             }
         }
 
@@ -483,10 +483,15 @@ impl Accessor {
                 // Turn on notifications for the first MAS instance in the list to initiate
                 // the connection procedure as outlined in MAP v1.4.2 Section 4.5.
                 let first_instance_id = instance_ids[0];
-                if let Err(e) = self.register_notifications(vec![first_instance_id], true).await {
-                    warn!(e:?, peer_id:%; "Failed to register notifications for MAS {first_instance_id}");
+                if let Err(errs) = self.register_notifications(vec![first_instance_id], true).await
+                {
+                    warn!(errs:?, peer_id:%; "Failed to register notifications for MAS {first_instance_id}");
+                    let fidl_err = errs
+                        .first()
+                        .map(|(_, e)| fidl_fuchsia_bluetooth_map::Error::from(e))
+                        .unwrap_or(fidl_fuchsia_bluetooth_map::Error::Unknown);
                     let _ = responder
-                        .send(Err(fidl_fuchsia_bluetooth_map::Error::Unknown))
+                        .send(Err(fidl_err))
                         .inspect_err(|e| warn!(e:%; "Failed to send FIDL response"));
                     return;
                 }
@@ -574,10 +579,11 @@ mod tests {
     // Creates a `MessagingClient` for test purposes. Returned messaging
     // client is connected to a single MAS instance from a remote peer.
     #[track_caller]
-    fn test_messaging_client(
+    fn test_messaging_client_with_features(
         exec: &mut fasync::TestExecutor,
         initial_obex_connect_success: bool,
         transport: Transport,
+        features: MapSupportedFeatures,
     ) -> (TestProfileServer, MessagingClient, Channel, MessagingClientProxy) {
         let (profile_proxy, mut profile_server) = TestProfileServer::create_endpoints();
 
@@ -595,8 +601,7 @@ mod tests {
                         psm: Some(0x1),
                         ..Default::default()
                     }),
-                    MapSupportedFeatures::NOTIFICATION
-                        | MapSupportedFeatures::NOTIFICATION_REGISTRATION,
+                    features,
                 ),
             );
             let mut connect_fut = pin!(connect_fut);
@@ -631,6 +636,20 @@ mod tests {
 
         messaging_client.set_fidl_stream(msg_client_request_stream).expect("should succeed");
         (profile_server, messaging_client, remote, msg_client_proxy)
+    }
+
+    #[track_caller]
+    fn test_messaging_client(
+        exec: &mut fasync::TestExecutor,
+        initial_obex_connect_success: bool,
+        transport: Transport,
+    ) -> (TestProfileServer, MessagingClient, Channel, MessagingClientProxy) {
+        test_messaging_client_with_features(
+            exec,
+            initial_obex_connect_success,
+            transport,
+            MapSupportedFeatures::NOTIFICATION | MapSupportedFeatures::NOTIFICATION_REGISTRATION,
+        )
     }
 
     // Fakes an incoming MNS connection from remote peer.
@@ -955,5 +974,95 @@ mod tests {
             .expect("ready")
             .expect("fidl success")
             .expect("result success");
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_unsupported_returns_not_supported(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, _remote_mas, messaging_client_proxy) =
+            test_messaging_client_with_features(
+                &mut exec,
+                true,
+                transport,
+                MapSupportedFeatures::BROWSING,
+            );
+
+        let watch_req_fut = messaging_client_proxy.watch_accessor();
+        let mut watch_req_fut = pin!(watch_req_fut);
+
+        let AccessorTasks { fidl_task, .. } = expect_stream_item(&mut exec, &mut messaging_client);
+        let response = exec
+            .run_until_stalled(&mut watch_req_fut)
+            .expect("should have received response")
+            .expect("should be ok")
+            .expect("should have response");
+
+        let accessor_proxy = response.accessor.expect("should exist").into_proxy();
+        let accessor_fut = pin!(fidl_task);
+
+        let (relayer_client, _relayer_request_stream) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let request_fut = accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(vec![TEST_MAS_INSTANCE_ID]),
+                server: Some(relayer_client),
+                ..Default::default()
+            },
+        );
+        let (request_res, _accessor_fut) = run_while(&mut exec, accessor_fut, request_fut);
+        assert_eq!(
+            request_res.expect("fidl ok"),
+            Err(fidl_fuchsia_bluetooth_map::Error::NotSupported)
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_obex_forbidden_returns_unauthorized(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, mut remote_mas, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+
+        let watch_req_fut = messaging_client_proxy.watch_accessor();
+        let mut watch_req_fut = pin!(watch_req_fut);
+
+        let AccessorTasks { fidl_task, .. } = expect_stream_item(&mut exec, &mut messaging_client);
+        let response = exec
+            .run_until_stalled(&mut watch_req_fut)
+            .expect("should have received response")
+            .expect("should be ok")
+            .expect("should have response");
+
+        let accessor_proxy = response.accessor.expect("should exist").into_proxy();
+        let mut accessor_fut = pin!(fidl_task);
+
+        let (relayer_client, _relayer_request_stream) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let request_fut = accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(vec![TEST_MAS_INSTANCE_ID]),
+                server: Some(relayer_client),
+                ..Default::default()
+            },
+        );
+        let mut request_fut = pin!(request_fut);
+        exec.run_until_stalled(&mut request_fut).expect_pending("waiting for MAS PUT");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        let request_raw = expect_stream_item(&mut exec, &mut remote_mas).expect("PUT ON");
+        let request = RequestPacket::decode(&request_raw[..]).expect("can decode");
+        assert_eq!(request.code(), &OpCode::PutFinal);
+
+        let forbidden = ResponsePacket::new(ResponseCode::Forbidden, vec![], HeaderSet::new());
+        send_packet(&mut exec, &mut remote_mas, forbidden);
+
+        let (request_res, _accessor_fut) = run_while(&mut exec, accessor_fut, request_fut);
+        assert_eq!(
+            request_res.expect("fidl ok"),
+            Err(fidl_fuchsia_bluetooth_map::Error::Unauthorized)
+        );
     }
 }

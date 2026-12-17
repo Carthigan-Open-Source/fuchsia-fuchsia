@@ -670,6 +670,85 @@ def test_bazel_lint_framework_descendant_trigger_globs():
             ],
         )
 
+def test_bazel_lint_framework_sibling_trigger_globs():
+    for enforcement, expected_level in (
+        ("all", "error"),
+        ("unchanged_lines_warning_only", "warning"),
+    ):
+        check = _make_bazel_lint_check(
+            _FRAMEWORK_TEST_CHECK_NAME,
+            applies_to_globs = ["BUILD.bazel"],
+            sibling_trigger_globs = ["BUILD.gn"],
+            enforcement = enforcement,
+        )
+        res = testing.run(
+            check,
+            files = {
+                "BUILD.gn": testing.file(action = "D"),
+                "BUILD.bazel": testing.file(
+                    content = _FRAMEWORK_TEST_VIOLATION,
+                    affected = False,
+                ),
+                "src/foo/BUILD.gn": testing.file(action = "D"),
+                "src/foo/BUILD.bazel": testing.file(
+                    content = _FRAMEWORK_TEST_VIOLATION,
+                    affected = False,
+                ),
+                "src/foo/sub/BUILD.bazel": testing.file(
+                    content = _FRAMEWORK_TEST_VIOLATION,
+                    affected = False,
+                ),
+                "src/untouched/BUILD.gn": testing.file(
+                    content = 'group("tests") {}\n',
+                    affected = False,
+                ),
+                "src/untouched/BUILD.bazel": testing.file(
+                    content = _FRAMEWORK_TEST_VIOLATION,
+                    affected = False,
+                ),
+            },
+            exec_mocks = [
+                testing.exec_mock(
+                    cmd = [
+                        testing.any_args,
+                        "--check",
+                        _FRAMEWORK_TEST_CHECK_NAME,
+                        "--root",
+                        testing.root,
+                        "--json",
+                        "BUILD.bazel",
+                        "src/foo/BUILD.bazel",
+                    ],
+                    retcode = 42,
+                    stdout = json.encode([
+                        {
+                            "filepath": "BUILD.bazel",
+                            "level": "error",
+                            "line": 1,
+                            "col": 1,
+                            "end_col": 10,
+                            "message": "Root BUILD.gn finding.",
+                        },
+                        {
+                            "filepath": "src/foo/BUILD.bazel",
+                            "level": "error",
+                            "line": 1,
+                            "col": 1,
+                            "end_col": 10,
+                            "message": "Sibling BUILD.gn finding.",
+                        },
+                    ]),
+                ),
+            ],
+        )
+        asserts.eq(
+            [(f.filepath, f.level, f.line) for f in res.findings],
+            [
+                ("BUILD.bazel", expected_level, 1),
+                ("src/foo/BUILD.bazel", expected_level, 1),
+            ],
+        )
+
 def _make_zircon_public_bazel(hdrs):
     lines = ['    "%s",' % h for h in hdrs]
     return (

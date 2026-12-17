@@ -201,7 +201,7 @@ assembly_input_bundle(
 # standalone, regardless of build-type.
 
 _BOOTSTRAP_AIB_BOOTSTRAP_PKGS = [
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
+    "//src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
     "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",

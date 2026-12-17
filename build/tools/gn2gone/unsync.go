@@ -7,6 +7,8 @@ package gn2gone
 import (
 	"bufio"
 	"context"
+	_ "embed"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -353,29 +355,48 @@ func generatedHeader(root, relPath string) string {
 
 var gnMentionRE = regexp.MustCompile(`(?:\bGN\b|BUILD\.gn|\bbazel2gn\b)`)
 
+//go:embed gn_only_bazel_attrs.json
+var gnOnlyBazelAttrsJSON []byte
+
+type gnOnlyBazelRuleSpec struct {
+	Loads []string `json:"loads"`
+	Attrs []string `json:"attrs"`
+}
+
+var gnOnlyBazelAttrs = mustLoadGNOnlyBazelAttrs()
+
+func mustLoadGNOnlyBazelAttrs() map[string]map[string]bool {
+	var raw map[string]gnOnlyBazelRuleSpec
+	if err := json.Unmarshal(gnOnlyBazelAttrsJSON, &raw); err != nil {
+		panic(fmt.Sprintf("parsing embedded gn_only_bazel_attrs.json: %v", err))
+	}
+	if len(raw) == 0 {
+		panic("embedded gn_only_bazel_attrs.json is empty")
+	}
+	out := make(map[string]map[string]bool, len(raw))
+	for rule, spec := range raw {
+		attrs := make(map[string]bool, len(spec.Attrs))
+		for _, attr := range spec.Attrs {
+			attrs[attr] = true
+		}
+		out[rule] = attrs
+	}
+	return out
+}
+
 // isGNOnlyBazelAttr reports whether `attr` on top-level Bazel rule/macro
 // `kind` exists solely for bazel2gn conversion (`doc = "Unused in Bazel, for
 // GN conversion only."` or `Ignored in Bazel` in //build/bazel/rules).
+//
+// Loaded from gn_only_bazel_attrs.json, which is shared with the
+// `bazel_migration_unused_bazel2gn_metadata` shac lint check in
+// //scripts/shac/bazel_lint/checks/migration_unused_bazel2gn_metadata.py.
+// Note that wrappers that remove or actively use an inherited attribute (such
+// as `rustc_fuzzer(output_name)`, `cc_fuzzer(gn_output_name)`,
+// `icu_executable(gn_output_name)`, `cc_driver(public_configs)`, and
+// `vulkan_executable(configs)`) omit it from the JSON table.
 func isGNOnlyBazelAttr(kind, attr string) bool {
-	switch kind {
-	case "fx_cc_binary", "fx_cc_test_binary", "cc_binary_host_tool", "idk_cc_binary_host_tool", "host_cc_test":
-		return attr == "gn_output_name" || attr == "public_configs" || attr == "disable_syslog_backend"
-	case "fx_cc_library", "fx_cc_shared_library", "fx_cc_shared_library_zx", "fx_cc_source_library_zx", "fx_cc_static_library_zx":
-		return attr == "configs" || attr == "public_configs"
-	case "fidl_library":
-		return attr == "additional_cpp_configs" || attr == "non_fidl_deps"
-	case "rustc_library", "rustc_dylib":
-		return attr == "output_name"
-	case "rustc_staticlib":
-		return attr == "output_name" || attr == "gn_quiet_clippy" || attr == "gn_disable_rustdoc"
-	}
-	if strings.HasPrefix(kind, "idk_cc_shared_library") || strings.HasPrefix(kind, "idk_cc_static_library") {
-		return attr == "friend" || attr == "public_configs" || attr == "configs" || attr == "ldflags" || attr == "inputs"
-	}
-	if strings.HasPrefix(kind, "idk_cc_source_library") {
-		return attr == "build_as_static" || attr == "friend" || attr == "public_configs" || attr == "configs"
-	}
-	return false
+	return gnOnlyBazelAttrs[kind][attr]
 }
 
 func bazelTargetLabel(kind, name string) string {

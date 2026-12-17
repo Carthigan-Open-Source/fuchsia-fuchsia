@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -82,6 +82,9 @@ from honeydew.auxiliary_devices.power_switch import (
 )
 from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub as usb_power_hub_interface,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub_using_cable_breaker,
 )
 from honeydew.transports.fastboot import fastboot
 from honeydew.transports.ffx import errors as ffx_errors
@@ -901,9 +904,56 @@ class FuchsiaDevice(
             fuchsia_controller=self.fuchsia_controller,
         )
 
+    def _get_cable_breaker_usb_power_hub_config(
+        self,
+    ) -> tuple[bool, int | None]:
+        """Returns `(use_cable_breaker, reconnect_duration_sec)` from config.
+
+        Returns:
+            Tuple `(use_cable_breaker, reconnect_duration_sec)` where:
+            - `use_cable_breaker`: Whether to use `UsbPowerHubUsingCableBreaker`
+              instead of configuring an external `UsbPowerHub` via `from_config()`.
+            - `reconnect_duration_sec`: Optional positive duration in seconds
+              used to schedule auto-reconnect via
+              `usb-cli cable-breaker --duration <N>s` when serial is unavailable
+              and FFX fallback is used (`None` if omitted or `use_cable_breaker`
+              is False).
+
+        Raises:
+            UsbPowerHubError: If `use_cable_breaker` is not a bool.
+        """
+        if not isinstance(self._config, Mapping):
+            return False, None
+        aux_devices = self._config.get("auxiliary_devices")
+        if not isinstance(aux_devices, Mapping):
+            return False, None
+        usb_power_hub_cfg = aux_devices.get("usb_power_hub")
+        if not isinstance(usb_power_hub_cfg, Mapping):
+            return False, None
+        use_cable_breaker = usb_power_hub_cfg.get("use_cable_breaker")
+        if use_cable_breaker is None:
+            return False, None
+        if not isinstance(use_cable_breaker, bool):
+            raise usb_power_hub_interface.UsbPowerHubError(
+                "Invalid 'auxiliary_devices.usb_power_hub.use_cable_breaker' "
+                f"config: expected a bool, got {type(use_cable_breaker).__name__}."
+            )
+        if not use_cable_breaker:
+            return False, None
+
+        # Defer reconnect_duration_sec validation to UsbPowerHubUsingCableBreaker
+        # so all duration checks (type and > 0) live in one place.
+        return True, usb_power_hub_cfg.get("reconnect_duration_sec")
+
     @properties.Affordance
     def usb(self) -> usb_affordance.USB:
         """Returns a USB affordance object.
+
+        Uses `UsbPowerHubUsingCableBreaker` when
+        `honeydew_config["auxiliary_devices"]["usb_power_hub"]["use_cable_breaker"]`
+        is True (over serial when `serial_socket` is configured, or falling back
+        to FFX with `reconnect_duration_sec` otherwise), or resolves the hub via
+        `UsbPowerHub.from_config()`.
 
         Returns:
             usb.USB object
@@ -911,9 +961,24 @@ class FuchsiaDevice(
         serial: serial_transport.Serial | None = (
             self.serial if self._device_info.serial_socket is not None else None
         )
-        power_hub = usb_power_hub_interface.UsbPowerHub.from_config(
-            device_config=self._config,
-        )
+        power_hub: usb_power_hub_interface.UsbPowerHub | None
+        (
+            use_cable_breaker,
+            reconnect_duration_sec,
+        ) = self._get_cable_breaker_usb_power_hub_config()
+        if use_cable_breaker:
+            power_hub = (
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker(
+                    device_name=self.device_name,
+                    serial=serial,
+                    ffx=self.ffx,
+                    reconnect_duration_sec=reconnect_duration_sec,
+                )
+            )
+        else:
+            power_hub = usb_power_hub_interface.UsbPowerHub.from_config(
+                device_config=self._config,
+            )
         return usb_affordance.USB(
             device_name=self.device_name,
             ffx=self.ffx,
@@ -982,7 +1047,12 @@ class FuchsiaDevice(
                 self.usb.get_diagnostic_info()
             except errors.NotSupportedError:
                 pass
-            except usb_errors.UsbError as usb_err:
+            except (
+                usb_errors.UsbError,
+                # Accessing lazy `self.usb` initializes the power hub; don't let
+                # a hub/cable-breaker config error mask HealthCheckError.
+                usb_power_hub_interface.UsbPowerHubError,
+            ) as usb_err:
                 _LOGGER.warning("%s", usb_err)
             err_msg: str = self._format_health_check_error(err)
             _LOGGER.warning("%s", err_msg)

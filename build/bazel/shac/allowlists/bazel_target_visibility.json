@@ -567,8 +567,7 @@
         {
             "path": "src/devices/block/drivers/aml-sdmmc/BUILD.bazel",
             "targets": [
-                "aml-sdmmc",
-                "aml-sdmmc-no-banjo"
+                "aml-sdmmc"
             ],
             "bug": "https://fxbug.dev/570203009"
         },

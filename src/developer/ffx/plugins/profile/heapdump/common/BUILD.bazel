@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "ffx_profile_heapdump_common",
+    srcs = [
+        "src/lib.rs",
+        "src/pprof.rs",
+        "src/realm_query.rs",
+    ],
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/plugins/profile/heapdump:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",
+        "//sdk/fidl/fuchsia.memory.heapdump.client:fuchsia.memory.heapdump.client_rust_fdomain",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust_fdomain",
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/errors:lib",
+        "//src/developer/ffx/lib/rcs:lib",
+        "//src/developer/ffx/lib/symbolize",
+        "//src/lib/fdomain/client",
+        "//src/memory/heapdump/lib/heapdump_snapshot:heapdump_snapshot_fdomain",
+        "//src/memory/lib/pprof",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/component_debug:component_debug_fdomain",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:flate2",
+        "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:prost",
+    ],
+)
+
+host_rustc_test(
+    name = "ffx_profile_heapdump_common_test",
+    crate = ":ffx_profile_heapdump_common",
+    # Needed so bazel2gn emits output_name = "ffx_profile_heapdump_common_lib_test" in BUILD.gn.
+    crate_name = "ffx_profile_heapdump_common_lib_test",
+    deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:maplit",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)

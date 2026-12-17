@@ -193,8 +193,20 @@ mod test {
     use ffx_fastboot_interface::fastboot_proxy::FastbootProxy;
     use tempfile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream as TokioTcpStream};
     use tokio::sync::mpsc;
+
+    /// Reserves an ephemeral loopback TCP port without calling `listen(2)`.
+    ///
+    /// Keeping the returned `TcpSocket` alive prevents concurrent tests in the same
+    /// process from reusing the port while ensuring `connect()` fails immediately
+    /// with `ECONNREFUSED`.
+    fn reserve_closed_addr() -> (TcpSocket, SocketAddr) {
+        let socket = TcpSocket::new_v4().expect("create closed tcp socket");
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind closed tcp socket");
+        let addr = socket.local_addr().expect("closed local addr");
+        (socket, addr)
+    }
 
     async fn read_fastboot_cmd(stream: &mut TokioTcpStream) -> Option<Vec<u8>> {
         let mut hdr = [0u8; 8];
@@ -322,12 +334,9 @@ mod test {
         let dir = tempfile::tempdir().expect("tempdir");
         let devices_path = dir.path().join("devices");
 
-        // Bind new_listener before dropping old_listener so the OS cannot reuse old_addr.
-        let old_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind old listener");
-        let old_addr = old_listener.local_addr().expect("old local addr");
+        let (_closed_socket, old_addr) = reserve_closed_addr();
         let new_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind new listener");
         let new_addr = new_listener.local_addr().expect("new local addr");
-        drop(old_listener);
         std::fs::write(&devices_path, format!("tcp:{new_addr}\n")).expect("write devices");
 
         let server_task = tokio::spawn(serve_fastboot_target(new_listener, "test"));
@@ -384,12 +393,9 @@ mod test {
         let dir = tempfile::tempdir().expect("tempdir");
         let devices_path = dir.path().join("devices");
 
-        // Bind new_listener before dropping old_listener so the OS cannot reuse old_addr.
-        let old_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind old listener");
-        let old_addr = old_listener.local_addr().expect("old local addr");
+        let (_closed_socket, old_addr) = reserve_closed_addr();
         let new_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind new listener");
         let new_addr = new_listener.local_addr().expect("new local addr");
-        drop(old_listener);
         std::fs::write(&devices_path, format!("tcp:{new_addr}\n")).expect("write devices");
 
         let server_task = tokio::spawn(serve_serialno_probes(new_listener));
@@ -426,12 +432,9 @@ mod test {
         let dir = tempfile::tempdir().expect("tempdir");
         let devices_path = dir.path().join("devices");
 
-        // Bind new_listener before dropping old_listener so the OS cannot reuse old_addr.
-        let old_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind old listener");
-        let old_addr = old_listener.local_addr().expect("old local addr");
+        let (_closed_socket, old_addr) = reserve_closed_addr();
         let new_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind new listener");
         let new_addr = new_listener.local_addr().expect("new local addr");
-        drop(old_listener);
         std::fs::write(&devices_path, format!("tcp:{new_addr}\n")).expect("write devices");
 
         let server_task = tokio::spawn(serve_serialno_probes(new_listener));
@@ -558,9 +561,7 @@ mod test {
 
         let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target listener");
         let target_addr = target_listener.local_addr().expect("target local addr");
-        let stale_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stale listener");
-        let stale_addr = stale_listener.local_addr().expect("stale local addr");
-        drop(stale_listener);
+        let (_stale_socket, stale_addr) = reserve_closed_addr();
 
         std::fs::write(&devices_path, format!("tcp:{stale_addr}\n")).expect("write devices");
 

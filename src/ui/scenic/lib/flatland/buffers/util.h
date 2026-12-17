@@ -9,6 +9,10 @@
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <cstdint>
+#include <optional>
+
+#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/buffers/buffer_collection.h"
 
 namespace flatland {
@@ -105,6 +109,94 @@ void MapHostPointer(const fuchsia_sysmem2::BufferCollectionInfo& collection_info
 void MapHostPointer(const zx::vmo& vmo, HostPointerAccessMode host_pointer_access_mode,
                     std::function<void(uint8_t* mapped_ptr, uint32_t num_bytes)> callback,
                     uint64_t vmo_bytes = 0);
+
+// Compact plain-data snapshot of the validated buffer and image format constraints from an
+// allocated `fuchsia_sysmem2::BufferCollectionInfo`. Holds zero handles and precomputes row stride
+// bytes per pixel once at allocation time so per-image validation performs pure in-memory
+// arithmetic. Only constructible via `ExtractValidatedSysmemImageConstraints()`, which enforces
+// all invariants (non-zero divisors, positive buffer sizes, and supported pixel format/modifier).
+class ValidatedSysmemImageConstraints {
+ public:
+  uint32_t buffer_count() const { return fields_.buffer_count; }
+  uint64_t size_bytes() const { return fields_.size_bytes; }
+  uint64_t raw_vmo_size() const { return fields_.raw_vmo_size; }
+  fuchsia_images2::PixelFormat pixel_format() const { return fields_.pixel_format; }
+  fuchsia_images2::PixelFormatModifier pixel_format_modifier() const {
+    return fields_.pixel_format_modifier;
+  }
+  uint32_t stride_bytes_per_width_pixel() const { return fields_.stride_bytes_per_width_pixel; }
+  uint32_t min_width() const { return fields_.min_width; }
+  uint32_t min_height() const { return fields_.min_height; }
+  uint32_t max_width() const { return fields_.max_width; }
+  uint32_t max_height() const { return fields_.max_height; }
+  uint32_t size_alignment_width() const { return fields_.size_alignment_width; }
+  uint32_t size_alignment_height() const { return fields_.size_alignment_height; }
+  uint64_t max_width_times_height() const { return fields_.max_width_times_height; }
+  uint32_t min_bytes_per_row() const { return fields_.min_bytes_per_row; }
+  uint32_t max_bytes_per_row() const { return fields_.max_bytes_per_row; }
+  uint32_t bytes_per_row_divisor() const { return fields_.bytes_per_row_divisor; }
+
+ private:
+  struct Fields {
+    uint32_t buffer_count = 0;
+    uint64_t size_bytes = 0;
+    uint64_t raw_vmo_size = 0;
+    fuchsia_images2::PixelFormat pixel_format = fuchsia_images2::PixelFormat::kInvalid;
+    fuchsia_images2::PixelFormatModifier pixel_format_modifier =
+        fuchsia_images2::PixelFormatModifier::kLinear;
+    uint32_t stride_bytes_per_width_pixel = 0;
+    uint32_t min_width = 0;
+    uint32_t min_height = 0;
+    uint32_t max_width = 0;
+    uint32_t max_height = 0;
+    uint32_t size_alignment_width = 1;
+    uint32_t size_alignment_height = 1;
+    uint64_t max_width_times_height = 0;
+    uint32_t min_bytes_per_row = 0;
+    uint32_t max_bytes_per_row = 0;
+    uint32_t bytes_per_row_divisor = 1;
+  };
+
+  explicit ValidatedSysmemImageConstraints(Fields fields) : fields_(fields) {}
+
+  friend std::optional<ValidatedSysmemImageConstraints> ExtractValidatedSysmemImageConstraints(
+      const fuchsia_sysmem2::BufferCollectionInfo& sysmem_info);
+
+  Fields fields_;
+};
+
+enum class ImageConstraintViolation : uint8_t {
+  kZeroDimensions,
+  kVmoIndexOutOfBounds,
+  kDimensionsOutOfRange,
+  kDimensionsUnaligned,
+  kAreaExceedsMax,
+  kRowBytesOverflow,
+  kRowAlignmentOverflow,
+  kRowBytesExceedsMax,
+  kImageSizeExceedsBufferSize,
+};
+
+// Validates that `sysmem_info` has non-empty buffers, all required buffer/image format constraint
+// fields, and a supported pixel format/modifier, and extracts a compact
+// `ValidatedSysmemImageConstraints` snapshot. `sysmem_info` must come from Sysmem2, whose
+// constraint sanitizer folds `ImageFormatRowBytesMinDivisor()` into `bytes_per_row_divisor`.
+// Logs an `FX_LOGS(ERROR)` and returns `std::nullopt` if `sysmem_info` is invalid or its pixel
+// format/modifier is unsupported.
+std::optional<ValidatedSysmemImageConstraints> ExtractValidatedSysmemImageConstraints(
+    const fuchsia_sysmem2::BufferCollectionInfo& sysmem_info);
+
+// Validates `metadata` (`vmo_index`, `width`, and `height`) against `constraints` using pure
+// non-logging arithmetic (safe to call while holding locks). Returns `std::nullopt` if compatible,
+// or the first violated constraint.
+std::optional<ImageConstraintViolation> ValidateImageMetadataAgainstConstraints(
+    const allocation::ImageMetadata& metadata, const ValidatedSysmemImageConstraints& constraints);
+
+// Logs an `FX_LOGS(WARNING)` message describing `violation` for `metadata` and `constraints`.
+// Intended to be called outside any mutex after `ValidateImageMetadataAgainstConstraints()` fails.
+void LogImageConstraintViolation(ImageConstraintViolation violation,
+                                 const allocation::ImageMetadata& metadata,
+                                 const ValidatedSysmemImageConstraints& constraints);
 
 }  // namespace flatland
 

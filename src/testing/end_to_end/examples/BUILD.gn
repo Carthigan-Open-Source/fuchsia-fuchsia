@@ -11,7 +11,6 @@ group("examples") {
     ":bazel_emulator_tests",
     "exoneration_failing_test($host_toolchain)",
     "fidl_hello_world_test($host_toolchain)",
-    "hello_world_test($host_toolchain)",
     "multi_device_test($host_toolchain)",
     "openwrt_ap_test($host_toolchain)",
     "power_cycle_test($host_toolchain)",
@@ -33,7 +32,6 @@ group("emulator_tests") {
   public_deps = [
     ":bazel_emulator_tests",
     "fidl_hello_world_test($host_toolchain)",
-    "hello_world_test($host_toolchain)",
     "test_cases_example($host_toolchain)",
   ]
 }
@@ -42,5 +40,8 @@ group("emulator_tests") {
 # //src/testing:bazel_tests, so that they're only included where GN Mobly E2E
 # tests are, through //src/testing:e2e_tests.
 bazel_test_suite("bazel_emulator_tests") {
-  tests = [ "//src/testing/end_to_end/examples/data_resource_access_test:data_resource_access_test" ]
+  tests = [
+    "//src/testing/end_to_end/examples/data_resource_access_test:data_resource_access_test",
+    "//src/testing/end_to_end/examples/hello_world_test:hello_world_test",
+  ]
 }

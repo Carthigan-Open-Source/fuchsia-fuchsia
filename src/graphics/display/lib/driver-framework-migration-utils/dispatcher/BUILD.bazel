@@ -86,3 +86,29 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_test_binary(
+    name = "driver-runtime-backed-dispatcher-tests-bin",
+    srcs = ["driver-runtime-backed-dispatcher-test.cc"],
+    gn_output_name = "driver-runtime-backed-dispatcher-tests",
+    deps = [
+        ":driver-runtime-backed-dispatcher",
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/graphics/display/lib/driver-framework-migration-utils/dispatcher/testing:dfv2-driver-with-dispatcher",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "driver-runtime-backed-dispatcher-tests",
+    unit_tests = [":driver-runtime-backed-dispatcher-tests-bin"],
+)

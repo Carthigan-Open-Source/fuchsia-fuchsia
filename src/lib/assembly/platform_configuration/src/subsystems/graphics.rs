@@ -206,6 +206,15 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
 
         builder.set_config_capability("fuchsia.virtcon.ScrollbackRows", Config::new_void())?;
 
+        // Display capture is only needed for integration tests on `eng` builds.
+        // Disabling it on `user` and `userdebug` builds reduces the hardware
+        // DMA exfiltration surface on boards without an IOMMU.
+        let enable_capture = *context.build_type == BuildType::Eng;
+        builder.set_config_capability(
+            "fuchsia.display.EnableCapture",
+            Config::new_bool(enable_capture),
+        )?;
+
         let fallback_horizontal_size_mm =
             context.board_config.platform.graphics.display.fallback_horizontal_size_mm.unwrap_or(0);
         builder.set_config_capability(
@@ -257,6 +266,37 @@ mod tests {
         .unwrap();
         let config = builder.build();
         assert_eq!(config.bundles, ["display_drivers_base".to_string()].into());
+    }
+
+    // Security regression guard (https://fxbug.dev/520582239): hardware display
+    // capture exposes an unisolated DMA read surface on boards without an IOMMU,
+    // so it must remain disabled on `user` and `userdebug` builds while staying
+    // enabled on `eng` builds for integration tests.
+    #[test]
+    fn test_display_capture_disabled_on_non_eng_builds() {
+        for (build_type, expected) in
+            [(BuildType::Eng, true), (BuildType::UserDebug, false), (BuildType::User, false)]
+        {
+            let context = ConfigurationContext {
+                feature_set_level: &FeatureSetLevel::Standard,
+                build_type: &build_type,
+                ..ConfigurationContext::default_for_tests()
+            };
+            let config = GraphicsConfig::default();
+            let mut builder = ConfigurationBuilderImpl::default();
+            GraphicsSubsystemConfig::define_configuration(
+                &context,
+                &(&config, &PlatformUiConfig { enabled: true, ..Default::default() }),
+                &mut builder,
+            )
+            .unwrap();
+            let config = builder.build();
+            assert_eq!(
+                config.configuration_capabilities.get("fuchsia.display.EnableCapture"),
+                Some(&Config::new_bool(expected)),
+                "unexpected EnableCapture value for {build_type:?}"
+            );
+        }
     }
 
     #[test]

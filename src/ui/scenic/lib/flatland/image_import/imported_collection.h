@@ -9,15 +9,16 @@
 #define SRC_UI_SCENIC_LIB_FLATLAND_IMAGE_IMPORT_IMPORTED_COLLECTION_H_
 
 #include <fidl/fuchsia.hardware.display.types/cpp/wire.h>
-#include <fidl/fuchsia.math/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "src/ui/scenic/lib/allocation/id.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 
 namespace flatland {
 
@@ -64,16 +65,10 @@ class ImportedCollection final {
   // Valid once `state()` is `kDisplayCapable`.
   uint32_t tiling_type() const;
 
-  // Valid once `state()` leaves `kRegistered` for `kDisplayCapable` or `kGpuOnly`. The size of each
-  // buffer's VMO (see `VmoBytesPerBuffer()`), which bounds the memory a GPU image may bind.
+  // Valid once `state()` leaves `kRegistered` for `kDisplayCapable` or `kGpuOnly`. Sysmem's
+  // `buffer_settings.raw_vmo_size` (which equals `zx_vmo_get_size()` and includes any driver
+  // `pad_*` padding), bounding the device memory a GPU image may bind.
   uint64_t per_buffer_bytes() const;
-
-  // Returns the size of each buffer VMO in a sysmem collection whose `buffer_settings.size_bytes`
-  // is `sysmem_size_bytes`: the most memory an image in that buffer may bind. Sysmem VMOs are whole
-  // pages and `vmo_usable_start` is always 0, so this is `sysmem_size_bytes` rounded up to the page
-  // size. Vulkan's memory requirements for a small image can exceed `size_bytes` (e.g. 256 bytes
-  // for a 1x1 RGBA image whose `size_bytes` is 64) while still fitting in the VMO.
-  static uint64_t VmoBytesPerBuffer(uint64_t sysmem_size_bytes);
 
   // Returns the renderer's per-collection slot. Valid from main-thread
   // registration (`kRegistered`, `kDisplayCapable`, `kGpuOnly`, or `kFailed`
@@ -104,10 +99,9 @@ class ImportedCollection final {
 
   // Written on main before `state_` leaves `kRegistered` with release ordering.
   uint32_t tiling_type_ = fuchsia_hardware_display_types::wire::kImageTilingTypeLinear;
-  uint32_t buffer_count_ = 0;
-  uint64_t per_buffer_bytes_ = 0;
-  fuchsia_math::SizeU min_size_{0, 0};
-  fuchsia_math::SizeU max_size_{UINT32_MAX, UINT32_MAX};
+  // Compact plain-data snapshot of allocated sysmem constraints extracted at allocation reply
+  // (zero handles and zero heap allocations; DESIGN.md#ownership).
+  std::optional<ValidatedSysmemImageConstraints> image_constraints_;
   std::unique_ptr<GpuCollection> gpu_collection_;
 
   // Claimed once by whichever thread runs the collection's first GPU import so

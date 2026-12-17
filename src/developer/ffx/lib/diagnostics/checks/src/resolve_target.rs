@@ -9,20 +9,24 @@ use ffx_config::EnvironmentContext;
 use ffx_diagnostics::{Check, CheckFut, Notifier};
 use ffx_diagnostics_analytics::ResultExt;
 use ffx_diagnostics_formatting::{AsDiagnosticMessage, TargetInfoQueryExt};
+use ffx_target::{RegistryError, TargetInfo};
 use futures::stream::StreamExt;
 use safe_string::TermSafe;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use termio::Colors;
 
 #[derive(thiserror::Error, Debug)]
 enum ResolveTargetError {
     #[error("Unable to find any matching devices")]
     NoMatchingDevices,
+    #[error("No registered targets in '{}' matched query", path.display())]
+    NoMatchingRegisteredTargets { path: PathBuf },
     #[error(
         "Too many targets. You may need to be more specific in the device you are checking. Found: {targets:?}"
     )]
     TooManyMatchingTargets { targets: Vec<TargetHandle> },
+    #[error("Failed to load registered targets")]
+    Registry(#[from] RegistryError),
 }
 
 pub struct ResolveTarget<'a, N, R = SingleTargetResolver> {
@@ -40,7 +44,7 @@ where
     }
 }
 
-// Filters base query discovery sources according to enabled connectivity settings.
+// Filters base query discovery sources according to enabled connectivity settings and strict mode.
 fn sources_from_query(query: &TargetInfoQuery, ctx: &EnvironmentContext) -> DiscoverySources {
     let sources = match query {
         TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::First | TargetInfoQuery::Id(_) => {
@@ -61,7 +65,24 @@ fn sources_from_query(query: &TargetInfoQuery, ctx: &EnvironmentContext) -> Disc
         }
         TargetInfoQuery::Uart(_) => DiscoverySources::UART,
     };
-    ffx_target::TransportConfig::from_context(ctx).filter_discovery_sources(sources, query)
+    let mut sources =
+        ffx_target::TransportConfig::from_context(ctx).filter_discovery_sources(sources, query);
+    if ctx.is_strict() {
+        sources.remove(DiscoverySources::MANUAL);
+        if ctx.get::<Vec<PathBuf>, _>(ffx_config::keys::EMU_INSTANCE_ROOT_DIR).is_err() {
+            sources.remove(DiscoverySources::EMULATOR);
+        }
+        if ctx.get::<PathBuf, _>(ffx_config::keys::FASTBOOT_FILE_PATH).is_err() {
+            sources.remove(DiscoverySources::FASTBOOT_FILE);
+        }
+        if ctx.get::<PathBuf, _>(ffx_config::keys::GCE_INSTANCE_ROOT_DIR).is_err() {
+            sources.remove(DiscoverySources::GCE);
+        }
+        if ffx_target::uart_driver_socket_dir(ctx).is_none() {
+            sources.remove(DiscoverySources::UART);
+        }
+    }
+    sources
 }
 
 fn notify_for_discovery_sources<N>(
@@ -83,10 +104,26 @@ where
             ffx_config::keys::NETWORK_ENABLED
         ))?;
     }
-    if sources.contains(DiscoverySources::USB_VSOCK)
-        && let Ok(path) = ctx.get::<PathBuf, _>(usb_driver_api::CONFIG_USB_SOCKET_PATH)
-    {
-        notifier.info(format!("Checking USB VSOCK driver socket at {}", path.display()))?;
+    if sources.contains(DiscoverySources::USB_VSOCK) {
+        match ctx.get::<PathBuf, _>(usb_driver_api::CONFIG_USB_SOCKET_PATH) {
+            Ok(path) if !path.as_os_str().is_empty() => {
+                notifier.info(format!("Checking USB VSOCK driver socket at {}", path.display()))?;
+            }
+            Err(err) if !crate::is_missing_or_strict_ignored_config_err(&err) => {
+                notifier.warn(format!(
+                    "Failed to read USB driver socket path ({}): {err}",
+                    usb_driver_api::CONFIG_USB_SOCKET_PATH,
+                ))?;
+            }
+            Ok(_) | Err(_) if ctx.is_strict() => {
+                notifier.warn(format!(
+                    "USB driver socket path ({}) is not set in strict mode. Pass '-c {}=<path>' to enable USB discovery.",
+                    usb_driver_api::CONFIG_USB_SOCKET_PATH,
+                    usb_driver_api::CONFIG_USB_SOCKET_PATH
+                ))?;
+            }
+            Ok(_) | Err(_) => {}
+        }
     }
     if sources.contains(DiscoverySources::EMULATOR)
         && let Ok(emu_instance_roots) =
@@ -139,6 +176,15 @@ where
         input: &Self::Input,
         notifier: &mut Self::Notifier,
     ) -> anyhow::Result<()> {
+        if self.ctx.is_strict()
+            && let Some(addr) = input.get_target_addr()
+        {
+            return notifier.info(format!(
+                "Using explicit target address \"{}\" in strict mode...",
+                TermSafe::from_str_escaped(&addr.optional_port_str())
+            ));
+        }
+
         let sources = sources_from_query(input, self.ctx);
         let sources_string = if sources.is_empty() {
             "no enabled discovery sources".to_owned()
@@ -164,7 +210,7 @@ where
         output: &Self::Output,
         notifier: &mut Self::Notifier,
     ) -> anyhow::Result<()> {
-        let colors = Colors::current();
+        let colors = crate::colors_for_context(self.ctx);
         let state_str = ffx_diagnostics_formatting::format_target_state(&output.state);
         if let Some(name) = &output.node_name {
             let safe_name = TermSafe::from_str_escaped(name);
@@ -183,8 +229,63 @@ where
         notifier: &'a mut Self::Notifier,
     ) -> CheckFut<'a, Self::Output> {
         Box::pin(async move {
-            let colors = Colors::current();
+            let colors = crate::colors_for_context(self.ctx);
+
+            if self.ctx.is_strict()
+                && let Some(addr) = input.get_target_addr()
+            {
+                return Ok(TargetHandle {
+                    node_name: None,
+                    state: TargetState::Product { addrs: vec![addr], serial: None },
+                    manual: true,
+                });
+            }
+
             let sources = sources_from_query(&input, self.ctx);
+
+            if self.ctx.is_strict() {
+                match ffx_target::registered_targets(self.ctx) {
+                    Ok(Some((path, infos))) => {
+                        notifier
+                            .info(format!("Checking registered targets at {}", path.display()))?;
+                        let mut targets: Vec<TargetHandle> = infos
+                            .into_iter()
+                            .filter(|ti| ti.match_query(&input))
+                            .filter_map(TargetInfo::into_product_target_handle)
+                            .collect();
+                        if targets.is_empty() {
+                            ffx_diagnostics_analytics::mark_point_of_failure(
+                                ffx_target::analytics::PointOfFailure::NoMatchingTargets {
+                                    query: Some(input.to_analytics_tag()),
+                                    discovery_sources: sources,
+                                },
+                            )
+                            .await;
+                            return Err(
+                                ResolveTargetError::NoMatchingRegisteredTargets { path }.into()
+                            );
+                        }
+                        if targets.len() > 1 {
+                            ffx_diagnostics_analytics::mark_point_of_failure(
+                                ffx_target::analytics::PointOfFailure::TooManyMatchingTargets {
+                                    query: Some(input.to_analytics_tag()),
+                                    discovery_sources: sources,
+                                },
+                            )
+                            .await;
+                            return Err(
+                                ResolveTargetError::TooManyMatchingTargets { targets }.into()
+                            );
+                        }
+                        return Ok(targets.pop().unwrap());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        notifier.warn(format!("Failed to load registered targets: {err}"))?;
+                        return Err(ResolveTargetError::Registry(err).into());
+                    }
+                }
+            }
 
             notify_for_discovery_sources(self.ctx, sources, notifier)?;
             let mut targets = if sources.is_empty() {
@@ -270,6 +371,8 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use addr::TargetAddr;
+    use ffx_config::environment::ExecutableKind;
     use futures::channel::mpsc::UnboundedSender;
     use std::sync::{Arc, Mutex};
 
@@ -491,5 +594,155 @@ mod test {
         assert!(!sources.contains(DiscoverySources::USB_VSOCK));
         assert!(!sources.contains(DiscoverySources::USB_FASTBOOT));
         assert!(sources.contains(DiscoverySources::MDNS));
+
+        let strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        let strict_sources =
+            sources_from_query(&TargetInfoQuery::Id("SER123".to_string()), &strict_ctx);
+        assert_eq!(
+            strict_sources,
+            DiscoverySources::MDNS | DiscoverySources::USB_FASTBOOT | DiscoverySources::USB_VSOCK
+        );
+
+        let strict_no_net_map =
+            [("connectivity".to_owned(), serde_json::json!({ "enable_network": false }))]
+                .into_iter()
+                .collect();
+        let strict_no_net_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, strict_no_net_map).unwrap();
+        let strict_no_net_sources =
+            sources_from_query(&TargetInfoQuery::Id("SER123".to_string()), &strict_no_net_ctx);
+        assert_eq!(
+            strict_no_net_sources,
+            DiscoverySources::USB_FASTBOOT | DiscoverySources::USB_VSOCK
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_resolve_target_strict_explicit_usb_skips_discovery() {
+        let _guard = MOCK_HANDLES_LOCK.lock().await;
+        // Put unrelated handles into MockResolver to verify active discovery is NOT called.
+        {
+            *MOCK_HANDLES.lock().unwrap() = vec![
+                TargetHandle {
+                    node_name: Some("other-1".to_string()),
+                    state: TargetState::Unknown,
+                    manual: false,
+                },
+                TargetHandle {
+                    node_name: Some("other-2".to_string()),
+                    state: TargetState::Unknown,
+                    manual: false,
+                },
+            ];
+        }
+        let strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        let check = ResolveTarget::<_, MockResolver>::new(&strict_ctx);
+        let (handle, _) =
+            check.check_with_notifier(TargetInfoQuery::Usb(7), &mut notifier).await.unwrap();
+        assert_eq!(
+            handle,
+            TargetHandle {
+                node_name: None,
+                state: TargetState::Product { addrs: vec![TargetAddr::UsbCtx(7)], serial: None },
+                manual: true,
+            }
+        );
+        let output: String = notifier.into();
+        assert!(output.contains("Using explicit target address \"usb:cid:7\" in strict mode"));
+        assert!(!output.contains('\x1b'));
+    }
+
+    #[fuchsia::test]
+    async fn test_resolve_target_strict_registered_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared_dir = dir.path().join("shared");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        let targets_path = shared_dir.join("targets.json");
+        std::fs::write(&targets_path, r#"[{"id":"SER123","address":"usb:cid:7"}]"#).unwrap();
+
+        let config_map =
+            [("shared_data".to_owned(), serde_json::json!(shared_dir))].into_iter().collect();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        let check = ResolveTarget::<_, MockResolver>::new(&strict_ctx);
+        let (handle, _) = check
+            .check_with_notifier(TargetInfoQuery::Id("SER123".to_string()), &mut notifier)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle,
+            TargetHandle {
+                node_name: None,
+                state: TargetState::Product {
+                    addrs: vec![TargetAddr::UsbCtx(7)],
+                    serial: Some("SER123".to_string()),
+                },
+                manual: false,
+            }
+        );
+        let output: String = notifier.into();
+        assert!(output.contains("Checking registered targets at"));
+
+        // Non-matching query must fail authoritatively without falling back to MockResolver.
+        let mut err_notifier = ffx_diagnostics::StringNotifier::new();
+        let err_check = ResolveTarget::<_, MockResolver>::new(&strict_ctx);
+        let err = err_check
+            .check_with_notifier(TargetInfoQuery::Id("MISSING".to_string()), &mut err_notifier)
+            .await
+            .expect_err("expected authoritative failure from targets.json");
+        assert!(err.to_string().contains("No registered targets"), "Got: {err}");
+
+        // Duplicate matching entries in targets.json must fail as ambiguous instead of merging.
+        std::fs::write(
+            &targets_path,
+            r#"[{"id":"SER123","address":"usb:cid:7"},{"id":"SER123","address":"192.168.1.50:22"}]"#,
+        )
+        .unwrap();
+        let mut dup_notifier = ffx_diagnostics::StringNotifier::new();
+        let dup_check = ResolveTarget::<_, MockResolver>::new(&strict_ctx);
+        let dup_err = dup_check
+            .check_with_notifier(TargetInfoQuery::Id("SER123".to_string()), &mut dup_notifier)
+            .await
+            .expect_err("expected duplicate registered targets to be ambiguous");
+        assert!(dup_err.to_string().contains("Too many targets"), "Got: {dup_err}");
+    }
+
+    #[fuchsia::test]
+    async fn test_notify_for_discovery_sources_strict_usb_socket_path() {
+        for config_map in [
+            ffx_config::ConfigMap::new(),
+            [("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": "" }))]
+                .into_iter()
+                .collect(),
+        ] {
+            let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+            let mut notifier = ffx_diagnostics::StringNotifier::new();
+            notify_for_discovery_sources(&strict_ctx, DiscoverySources::USB_VSOCK, &mut notifier)
+                .unwrap();
+            let output: String = notifier.into();
+            assert!(output.contains("is not set in strict mode"), "Got: {output}");
+        }
+
+        let invalid_config_map =
+            [("connectivity".to_owned(), serde_json::json!({ "usb_socket_path": 123 }))]
+                .into_iter()
+                .collect();
+        let invalid_strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, invalid_config_map).unwrap();
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        notify_for_discovery_sources(
+            &invalid_strict_ctx,
+            DiscoverySources::USB_VSOCK,
+            &mut notifier,
+        )
+        .unwrap();
+        let output: String = notifier.into();
+        assert!(output.contains("Failed to read USB driver socket path"), "Got: {output}");
+        assert!(output.contains("Conversion"), "Got: {output}");
+        assert!(!output.contains("is not set in strict mode"), "Got: {output}");
     }
 }

@@ -11,13 +11,22 @@
 #include <lib/trace/event.h>
 #include <lib/zx/time.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
 #include <optional>
 #include <queue>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "src/lib/fxl/macros.h"
 #include "src/lib/fxl/memory/weak_ptr.h"
 #include "src/ui/scenic/lib/scheduling/frame_predictor.h"
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
+#include "src/ui/scenic/lib/scheduling/frame_scheduling_policy.h"
 #include "src/ui/scenic/lib/scheduling/frame_stats.h"
 #include "src/ui/scenic/lib/scheduling/vsync_timing.h"
 
@@ -34,6 +43,12 @@ using RenderScheduledFrame =
     fit::function<void(uint64_t frame_number, zx::time presentation_time, FramePresentedCallback)>;
 using NotifyExpectedPresentCallback =
     fit::function<void(zx::time expected_present_time, zx::duration frame_interval)>;
+
+// Selects the display-mode scheduling policy used by `DefaultFrameScheduler`.
+enum class SchedulingMode : uint8_t {
+  kFixedRate,
+  kVrr,
+};
 
 // TODOs can be found in the frame scheduler epic: https://fxbug.dev/42098599. Any new bugs filed
 // concerning the frame scheduler should be added to it as well.
@@ -52,11 +67,17 @@ class DefaultFrameScheduler final : public FrameScheduler {
                                  metrics::Metrics* metrics_logger = nullptr);
   ~DefaultFrameScheduler();
 
-  // Set the renderer and session updaters to be used. Can only be called once.
-  // `session_updaters` will be called in this order for every event.
+  // Set the renderer, session updaters, and display scheduling mode to be used. Can only be called
+  // once.
+  // - `vsync_timing`: must be non-null (enforced by `FX_CHECK`).
+  // - `scheduling_mode`: selects fixed-rate (`kFixedRate`) vs. VRR (`kVrr`) frame scheduling.
+  //   `kFixedRate` ignores `vsync_timing->min_frame_interval()` and never invokes
+  //   `notify_expected_present`.
+  // - `notify_expected_present`: optional callback invoked for forwarded VRR cadence hints; may be
+  //   null if the display does not consume expected-present hints.
   void Initialize(std::shared_ptr<const VsyncTiming> vsync_timing, UpdateSessions update_sessions,
                   OnCpuWorkDone on_cpu_work_done, OnFramePresented on_frame_presented,
-                  RenderScheduledFrame render_scheduled_frame,
+                  RenderScheduledFrame render_scheduled_frame, SchedulingMode scheduling_mode,
                   NotifyExpectedPresentCallback notify_expected_present = nullptr);
 
   // `FrameScheduler`
@@ -72,6 +93,8 @@ class DefaultFrameScheduler final : public FrameScheduler {
                                 bool squashable, bool schedule_asap) override;
 
   // `FrameScheduler`
+  // Calls before `Initialize()`, or outside `SchedulingMode::kVrr` with `schedule_asap`, are
+  // dropped.
   void NotifyExpectedPresent(SessionId session_id, zx::time expected_present_time,
                              zx::duration frame_interval, bool schedule_asap) override;
 
@@ -99,11 +122,14 @@ class DefaultFrameScheduler final : public FrameScheduler {
   void HandleFramePresented(uint64_t frame_number, zx::time render_start_time,
                             zx::time target_presentation_time, const Timestamps& timestamps);
 
-  // Requests a new frame to be drawn, which schedules the next wake up time for rendering. If we've
-  // already scheduled a wake up time, it checks if it needs rescheduling and deals with it
-  // appropriately.
-  // If `schedule_asp` is given, immediately starts the render.
-  void RequestFrame(zx::time requested_presentation_time, bool schedule_asap);
+  // Requests a new frame to be drawn for `candidates`, which schedules the next wake up time for
+  // rendering. If we've already scheduled a wake up time, it checks if it needs rescheduling and
+  // replaces it if the new `(wakeup_time, target_presentation_time)` is earlier.
+  void RequestFrame(const WakeupCandidates& candidates);
+
+  // Collects the earliest ready `schedule_asap` and predicted requests across all updatable
+  // sessions in `pending_present_requests_`.
+  WakeupCandidates CollectPendingWakeupCandidates() const;
 
   // Check if there are pending updates across updatable sessions, and if so request a frame for
   // whichever session's next update requires the earliest wakeup.
@@ -113,21 +139,6 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // not happen.  For example, the swapchain might apply back-pressure if we can't hit our target
   // frame rate. Or, the frame before this one has yet to finish rendering. Etc.
   void MaybeRenderFrame(async_dispatcher_t*, async::TaskBase*, zx_status_t);
-
-  // Computes the target presentation time for the requested presentation time, and a wake-up time
-  // that is early enough to start rendering in order to hit the target presentation time. These
-  // times are guaranteed to be in the future.
-  std::pair<zx::time, zx::time> ComputePresentationAndWakeupTimesForTargetTime(
-      const zx::time& requested_presentation_time, bool schedule_asap) const;
-
-  // Returns the latest known presented or in-flight target presentation time (`zx::time(0)` before
-  // any frame has been presented or launched).
-  zx::time LastOrInFlightPresentTime() const;
-
-  // Cancels any pending frame wakeup whose target VSync now violates `min_frame_interval` after a
-  // late presentation. Reads `last_actual_presentation_time_` without re-posting, so callers must
-  // reset `in_flight_target_presentation_time_` first and re-request all pending wakeup reasons.
-  void CancelPendingWakeupIfViolatesMinFrameInterval();
 
   struct ApplyUpdatesResult {
     bool needs_render = false;
@@ -190,6 +201,19 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // Map of all presents to their latched presentation time.
   std::map<SchedulingIdPair, std::optional<zx::time>> presents_;
 
+  // State for a frame whose updates were latched while a previous frame was still in flight
+  // (or before the first frame has ever rendered).
+  struct DeferredRender {
+    // Minimum `requested_presentation_time` across `schedule_asap` updates latched while deferred.
+    std::optional<zx::time> min_asap_requested_time;
+
+    void AddAsap(zx::time requested_time) {
+      min_asap_requested_time = min_asap_requested_time.has_value()
+                                    ? std::min(*min_asap_requested_time, requested_time)
+                                    : requested_time;
+    }
+  };
+
   // References.
   async_dispatcher_t* const dispatcher_;
   std::shared_ptr<const VsyncTiming> vsync_timing_ = nullptr;
@@ -203,22 +227,20 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // Frame number is 1-based so that `last_presented_frame_number_` can remain unsigned.
   uint64_t frame_number_ = 1;
   uint64_t last_presented_frame_number_ = 0;
-  bool last_frame_is_presented_ = false;
-  // Minimum `requested_presentation_time` across `schedule_asap` updates latched while the
-  // previous frame was still in flight. Invariant: `!latched_asap_requested_time_.has_value() ||
-  // !last_frame_is_presented_`. Cleared once those latched updates start rendering.
-  std::optional<zx::time> latched_asap_requested_time_;
+  // Non-empty when a frame still needs to be rendered. Starts active before frame 1 so the first
+  // frame renders on initial wakeup even if no session updates remain (preserving the prior
+  // `last_frame_is_presented_ = false` startup behavior), and is also set whenever
+  // `MaybeRenderFrame()` defers due to the one-frame-in-flight limit. Cleared once a render starts.
+  std::optional<DeferredRender> deferred_render_{DeferredRender{}};
   std::deque<zx::time> outstanding_latch_points_;
   bool render_continuously_ = false;
   // Set by `ForceRenderFrame()`; cleared when the forced frame starts rendering.
   bool force_render_next_frame_ = false;
   zx::time wakeup_time_;
   zx::time next_target_presentation_time_;
-  // Updated by `MaybeRenderFrame()` and `HandleFramePresented()`, and read by
-  // `LastOrInFlightPresentTime()` to enforce `min_frame_interval`.
-  zx::time last_actual_presentation_time_ = zx::time(0);
-  std::optional<zx::time> in_flight_target_presentation_time_;
-  const std::unique_ptr<FramePredictor> frame_predictor_;
+  // Moved into `scheduling_policy_` when `Initialize()` selects fixed-rate vs. VRR scheduling.
+  std::unique_ptr<FramePredictor> frame_predictor_;
+  std::unique_ptr<FrameSchedulingPolicy> scheduling_policy_;
 
   // The async task that wakes up to start rendering.
   async::TaskMethod<DefaultFrameScheduler, &DefaultFrameScheduler::MaybeRenderFrame>

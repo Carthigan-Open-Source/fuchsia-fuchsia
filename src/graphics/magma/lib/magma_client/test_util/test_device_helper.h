@@ -114,7 +114,7 @@ class TestDeviceBase {
 
     bool found_device = false;
     // Loop until a new device with the correct specs is found.
-    auto deadline_time = zx::clock::get_monotonic() + zx::sec(5);
+    auto deadline_time = zx::clock::get_monotonic() + zx::sec(30);
     while (!found_device && zx::clock::get_monotonic() < deadline_time) {
       for (const char* path : kMagmaServicePaths) {
         if (!std::filesystem::exists(path)) {
@@ -144,6 +144,7 @@ class TestDeviceBase {
       }
       zx::nanosleep(zx::deadline_after(zx::msec(10)));
     }
+    EXPECT_TRUE(found_device) << "Timed out waiting for restarted driver " << driver_url;
   }
 #endif
 

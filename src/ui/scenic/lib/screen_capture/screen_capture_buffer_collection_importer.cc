@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 
 namespace {
 
@@ -219,10 +220,7 @@ void ScreenCaptureBufferCollectionImporter::ReleaseBufferCollection(
     buffer_collection_sync_clients_.erase(collection_id);
   };
 
-  if (buffer_collection_buffer_counts_.find(collection_id) !=
-      buffer_collection_buffer_counts_.end()) {
-    buffer_collection_buffer_counts_.erase(collection_id);
-  };
+  buffer_collection_constraints_.erase(collection_id);
 
   renderer_->ReleaseBufferCollection(collection_id, usage);
 }
@@ -258,18 +256,24 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
     return fpromise::make_error_promise();
   }
 
-  const std::optional<uint32_t> buffer_count =
-      GetBufferCollectionBufferCount(metadata.collection_id);
-
-  if (buffer_count == std::nullopt) {
-    FX_LOGS(WARNING) << __func__ << " failed, buffer_count invalid";
+  const flatland::ValidatedSysmemImageConstraints* constraints =
+      GetBufferCollectionConstraints(metadata.collection_id);
+  if (!constraints) {
+    FX_LOGS(WARNING) << __func__ << " failed, buffer_collection_constraints invalid";
     return fpromise::make_error_promise();
   }
 
-  if (metadata.vmo_index >= buffer_count.value()) {
-    FX_LOGS(WARNING) << __func__ << " failed, vmo_index " << metadata.vmo_index << " is invalid";
+  // Reject metadata that does not fit the allocated buffers here rather than through a failed
+  // render target import below, which would trigger the readback fallback and allocate a fallback
+  // render target collection of the client-provided size.
+  if (const auto violation =
+          flatland::ValidateImageMetadataAgainstConstraints(metadata, *constraints);
+      violation.has_value()) {
+    flatland::LogImageConstraintViolation(*violation, metadata, *constraints);
     return fpromise::make_error_promise();
   }
+
+  const uint32_t buffer_count = constraints->buffer_count();
 
   return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget)
       .and_then([this, metadata]() -> fpromise::promise<> {
@@ -284,7 +288,7 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
         // was called, so we need to set the client buffer as a readback buffer.
         return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kReadback);
       })
-      .or_else([this, metadata, buffer_count = buffer_count.value()]() -> fpromise::promise<> {
+      .or_else([this, metadata, buffer_count]() -> fpromise::promise<> {
         // Render target allocation failed, so we need to set the client buffer as a readback
         // buffer. Reset the imported buffer collections, reallocate a render target buffer and
         // re-import.
@@ -315,20 +319,22 @@ void ScreenCaptureBufferCollectionImporter::ReleaseBufferImage(allocation::Globa
   renderer_->ReleaseBufferImage(image_id);
 }
 
-std::optional<BufferCount> ScreenCaptureBufferCollectionImporter::GetBufferCollectionBufferCount(
+const flatland::ValidatedSysmemImageConstraints*
+ScreenCaptureBufferCollectionImporter::GetBufferCollectionConstraints(
     allocation::GlobalBufferCollectionId collection_id) {
-  // If the collection info has not been retrieved before, poll CheckAllBuffersAllocated()
-  // (returning std::nullopt when unallocated), wait for the allocation info, and populate the
-  // map while removing |collection_id| from |buffer_collection_sync_clients_|.
-  if (auto it = buffer_collection_buffer_counts_.find(collection_id);
-      it != buffer_collection_buffer_counts_.end()) {
-    return it->second;
+  // If the constraints have not been extracted before, poll `CheckAllBuffersAllocated()`
+  // (returning `nullptr` when unallocated), wait for the allocation info, and populate
+  // `buffer_collection_constraints_` while removing `collection_id` from
+  // `buffer_collection_sync_clients_`.
+  if (auto it = buffer_collection_constraints_.find(collection_id);
+      it != buffer_collection_constraints_.end()) {
+    return &it->second;
   }
 
   auto it = buffer_collection_sync_clients_.find(collection_id);
   if (it == buffer_collection_sync_clients_.end()) {
     FX_LOGS(WARNING) << "Collection with id " << collection_id << " does not exist.";
-    return std::nullopt;
+    return nullptr;
   }
   auto& buffer_collection = it->second;
 
@@ -336,30 +342,47 @@ std::optional<BufferCount> ScreenCaptureBufferCollectionImporter::GetBufferColle
   if (check_allocated_result.is_error()) {
     FX_LOGS(WARNING) << __func__ << " failed, no buffers allocated - "
                      << check_allocated_result.error_value().FormatDescription();
-    return std::nullopt;
+    return nullptr;
   }
 
   auto wait_result = buffer_collection->WaitForAllBuffersAllocated();
   if (wait_result.is_error()) {
     FX_LOGS(WARNING) << __func__ << " failed, waiting on no buffers allocated - "
                      << wait_result.error_value().FormatDescription();
-    return std::nullopt;
+    return nullptr;
   }
-  if (!wait_result->buffer_collection_info().has_value() ||
-      !wait_result->buffer_collection_info()->buffers().has_value()) {
-    FX_LOGS(WARNING) << __func__ << " failed, missing buffer_collection_info or buffers";
-    return std::nullopt;
+  if (!wait_result->buffer_collection_info().has_value()) {
+    FX_LOGS(WARNING) << __func__ << " failed, missing buffer_collection_info";
+    return nullptr;
   }
 
-  const size_t buffer_count = wait_result->buffer_collection_info()->buffers()->size();
   if (auto release_result = buffer_collection->Release(); release_result.is_error()) {
     FX_LOGS(WARNING) << __func__ << " failed to release buffer collection: "
                      << release_result.error_value().FormatDescription();
   }
   buffer_collection_sync_clients_.erase(it);
 
-  buffer_collection_buffer_counts_[collection_id] = buffer_count;
-  return buffer_count;
+  // Extract plain-data constraints without retaining `BufferCollectionInfo`, so every `vmo` and
+  // `close_weak_asap` handle in `wait_result` closes immediately on return.
+  auto constraints =
+      flatland::ExtractValidatedSysmemImageConstraints(*wait_result->buffer_collection_info());
+  if (!constraints.has_value()) {
+    return nullptr;
+  }
+
+  auto [constraints_it, _] =
+      buffer_collection_constraints_.try_emplace(collection_id, *constraints);
+  return &constraints_it->second;
+}
+
+std::optional<BufferCount> ScreenCaptureBufferCollectionImporter::GetBufferCollectionBufferCount(
+    allocation::GlobalBufferCollectionId collection_id) {
+  const flatland::ValidatedSysmemImageConstraints* constraints =
+      GetBufferCollectionConstraints(collection_id);
+  if (!constraints) {
+    return std::nullopt;
+  }
+  return constraints->buffer_count();
 }
 
 fpromise::promise<> ScreenCaptureBufferCollectionImporter::ResetRenderTargetsForReadback(

@@ -73,6 +73,7 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//src/storage/fxfs/platform:__pkg__",
+        "//src/storage/fxfs/remote_volume:__pkg__",
         "//src/storage/fxfs/tools:__pkg__",
     ],
     deps = [

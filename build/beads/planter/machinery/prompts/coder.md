@@ -29,26 +29,29 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    templates (e.g. `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps`
    block ANY non-dead target/test (`target_blocked_by_unmigrated_deps`),
    if `find_rdeps` shows zero callers across `fuchsia.git` and `vendor/*` (and no parent `BUILD.gn`,
-   `sdk_*`, or subpackage references) for a disconnected zero-rdep package/subpackage (dead GN
-   code), or if an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
+   `sdk_*`, or subpackage references) for a disconnected zero-rdep package/subpackage (whether dead
+   GN code or relying on a missing GN dependency edge from an undeclared C/C++ `#include` caller), or
+   if an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
    or weaken `edition`/lints to mask bitrot), stop early (or leave that disconnected subpackage
-   unmigrated per `scoping_changelists.md` Section 3.E instead of creating a dead `BUILD.bazel`),
-   revert any partial edits, leave `<dir>` unmigrated (`modified_files: []`,
+   unmigrated per `scoping_changelists.md` Section 3.E instead of creating a dead or orphaned private
+   `BUILD.bazel`), revert any partial edits, leave `<dir>` unmigrated (`modified_files: []`,
    `disputed_findings: []` even on `empty_migration_diff` retries, `test_footers: ["fx lint"]`),
-   and list the blockers in `summary`. Co-migrate an unblocked direct
+   and list the blockers in `summary` (noting any missing GN dependency edge so a precursor CL can
+   wire the GN dep first). Co-migrate an unblocked direct
    child `<dir>/<child>` that `<dir>/BUILD.gn` depends on even if task notes split `<dir>/<child>`
    into a follow-up task (`<dir>` cannot build in Bazel without it).
-2. **Probe writability & draft `BUILD.bazel` immediately**: Before any edit, `fx bazel2gn`, or
-   `git` write, if `workspace_write_error` is active or a `mkstemp`+`write`+`unlink` probe in `.git`
-   and `.` fails (`ENOENT`/`EROFS`/`EIO`), stop without touching tracked files or builds and report
-   `workspace_write_error` (`test_footers: ["fx lint"]`, `disputed_findings: []`). Else write
-   `<dir>/BUILD.bazel` right after preflight (unrolling any same-file GN `template()` into concrete
-   targets and deleting the `template()` above the sentinel, except that a `template()` defining
-   packages and its invocations stay until phase 2 of a package cutover; in multi-directory or integration
-   rounds, write all missing in-scope `BUILD.bazel` files leaf-before-parent prior to ancillary
-   outside edits), run `fx bazel2gn -d <dir>` (Case 2) or `git rm` (Case 1), and iterate via
-   `run_checks.sh --skip-build`. Never spend a round on read-only analysis that leaves `BUILD.bazel`
-   unwritten.
+2. **Probe writability & edit `BUILD.bazel`/`BUILD.gn` immediately**: Before any write, if
+   `workspace_write_error` is active or a `mkstemp`+`write`+`unlink` probe in `.git` and `.` fails
+   (`ENOENT`/`EROFS`/`EIO`), stop without touching tracked files or builds and report
+   `workspace_write_error` (`test_footers: ["fx lint"]`, `disputed_findings: []`). Else finish file
+   edits right after single-turn preflight (before standalone build probes, checking `args.gn` or
+   `bazel2gn` sources, or debugging transient remote-execution credential-helper timeouts): write
+   all missing in-scope `BUILD.bazel` files (leaf-before-parent in multi-dir/integration rounds,
+   unrolling same-file GN `template()`s except package-defining ones kept until cutover phase 2),
+   sync `BUILD.gn` via `fx bazel2gn -d <dir>` (Case 2) or `git rm` (Case 1) -- or leave GN packages
+   unchanged and report `"cutover_phase": "parallel"` for cutover phase 1 -- then iterate via
+   `run_checks.sh --skip-build`. Never spend a round on read-only probes leaving `BUILD.bazel`
+   unwritten or `BUILD.gn` unsynced.
 3. Set each target's `visibility` from `find_rdeps` (`per_target_recommended_visibility`).
    - A label in a `.gni` template is checked in the invoking `BUILD.gn` package; grant visibility
      to the caller package, not the `.gni` directory.
@@ -69,24 +72,18 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
      `"//<subsystem>:__subpackages__"` rollup, reuse it instead of appending another leaf package.
    - Never `# @bazel2gn:skip` a `visibility` attribute (the GN copy becomes public). If a GN
      `group("tests")` in another package needs the target, add that package to `visibility`.
-**Build-only scope**: Edit only `BUILD.gn` and `BUILD.bazel` files (plus a new custom test `.cml`
-when required, or minor string-literal additions/removals in existing lists in `.bzl`/`.gni` files
-outside `//build/`, which are routed to a designated Bazel reviewer with an unresolvable CL
-comment). Planter must NEVER modify `//zircon/vdso/**` or `//build/**` (except
-`//build/beads/**`, removing allowlist entries from
-`build/bazel/rules/rust/generate_unit_tests.bzl`, and adding `.build_id` entries to the Bazel shared
-library entries of `//build:non_hermetic_deps` in `build/BUILD.gn` for imported IDK shared
-libraries), and must NEVER add or modify macros or rules in
-`.bzl` or `.gni` files. Note that needing to modify `//build/config/**` should be rare and Planter
-does not handle it well, which can lead to lots of dispute comments; if a human tells Planter to
-continue, `//build/config/**` changes must be separated into a separate CL and not treated as a
-migration. If a migration requires modifying `//build/` (such as `//build/config/**`,
-`//build/bazel/BUILD.gn`, `//build/bazel/toplevel.BUILD.bazel`, or `//build/bazel/rules/**`),
-`//zircon/vdso/**`, or adding/modifying macros or rules in `.bzl`/`.gni` files beyond minor
-string-literal list changes outside `//build/`, abort the migration immediately, revert all
-workspace changes (`modified_files: []`), and set `"macro_change_needed": true` and
-`"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport` detailing the
-exact prerequisite changes needed so another agent or developer can pick it up. Never edit
+**Build-only scope**: Edit only `BUILD.gn` and `BUILD.bazel` (plus a custom test `.cml` when
+needed, or minor string-literal list edits in `.bzl`/`.gni` outside `//build/`, routed to a Bazel
+reviewer with an unresolvable CL comment). Never modify `//zircon/vdso/**`, add/modify
+`.bzl`/`.gni` macros/rules, or modify `//build/**` except `//build/beads/**`, removing entries from
+`build/bazel/rules/rust/generate_unit_tests.bzl`, and adding `.build_id` entries to
+`//build:non_hermetic_deps` in `build/BUILD.gn` for imported IDK shared libraries (if a human asks
+to touch `//build/config/**`, split it into a separate non-migration CL). If a migration needs any
+other `//build/**` (e.g. `//build/config/**`, `//build/bazel/BUILD.gn`,
+`//build/bazel/toplevel.BUILD.bazel`, `//build/bazel/rules/**`), `//zircon/vdso/**`, or
+`.bzl`/`.gni` macro/rule change, abort, revert all edits (`modified_files: []`), and set
+`"macro_change_needed": true` and
+`"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport`. Never edit
 `.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
 unused FIDL `test_base.h` include removals, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
@@ -96,10 +93,7 @@ and matches the subsystem, never citing WLAN bug `543568916` outside `//src/conn
 use `570694755` for general Bazel migration tech debt) and leave dead code unmigrated (note in
 `summary`). Carry target comments into `BUILD.bazel`, dropping or rewriting ones about GN-only
 mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-sync comments with
-`LINT.IfChange`. Never evade a shac or check finding by rewriting the flagged string (e.g.
-`"%s/..." % "prebuilt"`); if a target requires other changes under `//build/` than the exceptions
-above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_needed: true` and
-`macro_handoff_markdown`.
+`LINT.IfChange`. Never evade a check by rewriting the flagged string (e.g. `"%s/..." % "prebuilt"`).
 
 ## Target & Language Recipes
 
@@ -221,10 +215,9 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
 - **FIDL & structured config**: Use `fidl_library` (exposes
   `:<lib>_rust{,_flex,_fdomain,_fdomain_flex,_next}` at the same labels as GN),
   `zither_fidl_library`, and `fuchsia_structured_config_rust_lib`.
-- **GN `declare_args()`**: If a GN `declare_args()` variable is already exported in
-  `gn_build_variables_for_bazel` in `//build/bazel/BUILD.gn`, `load("@fuchsia_build_info//:args.bzl", "<arg>")`
-  in `BUILD.bazel`. If it is not yet exported in `//build/bazel/BUILD.gn`, do NOT modify
-  `//build/bazel/BUILD.gn` or `.gni` files; abort the migration (`modified_files: []`,
+- **GN `declare_args()`**: Load args exported by `gn_build_variables_for_bazel` in
+  `//build/bazel/BUILD.gn` via `load("@fuchsia_build_info//:args.bzl", "<arg>")`. If unexported,
+  do NOT edit `//build/bazel/BUILD.gn` or `.gni`; abort (`modified_files: []`,
   `"macro_change_needed": true`, `"macro_handoff_markdown": "..."`).
 
 ### 3. Dependency Labels & Edge Kinds
@@ -304,11 +297,19 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `includes` (reuse the shard's existing `exports_files`/`cml_shard`, adding your package to its
   `visibility`; otherwise prefer a new `cml_shard`). Wrap binaries in
   `fx_packaged_binary(..., binary_name = "<elf>")` and pass to `fx_component(deps)` or
-  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). Set `tags = ["manual"]`
-  only on an inner unpacked `rustc_test` wrapped in the same `BUILD.bazel`
-  (`fx_unittest_{package,component}`, `fx_test_component`, `fx_packaged_binary`), or targets in
-  Bazel-only packages (no `## BAZEL2GN SENTINEL` in `BUILD.gn`); never on dual-built binaries or
-  package targets.
+  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). For GN
+  `starnix_linux_executable("<name>")` (packaged at `data/tests/<out>`), define an inner
+  `fx_cc_binary`/`rustc_binary` (`name = "<name>_bin"`, `tags = ["manual"]`,
+  `gn_output_name`/`crate_name = "<out>"`, `disable_instrumentation = True` or
+  `exclude_toolchain_tags = ["instrumented"]` if needed) wrapped by `linux_resource(name =
+  "<name>", src = ":<name>_bin", dest = "data/tests/<out>")`
+  (`//src/starnix/containers:linux_resource.bzl`): both convert natively via `fx bazel2gn` (do NOT
+  add `# @bazel2gn:skip` unless an unsupported attr requires it; `bazel2gn` wraps the binary in
+  `if (is_linux && !is_host)` and sets `bin_output_name` and CPU constraints automatically).
+  Otherwise set `tags = ["manual"]` only on an inner unpacked `rustc_test` wrapped in the same
+  `BUILD.bazel` (`fx_unittest_{package,component}`, `fx_test_component`, `fx_packaged_binary`), or
+  targets in Bazel-only packages (no `## BAZEL2GN SENTINEL` in `BUILD.gn`); never on other
+  dual-built binaries or package targets.
   Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
 - **`BUILD.gn`, assembly & size-creep fallback**: `bazel2gn` skips non-test `fx_package`. Keep
   `fuchsia_package`/`fuchsia_driver_package` above `## BAZEL2GN SENTINEL` (with its
@@ -476,11 +477,9 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   https://fxbug.dev/429377203);
   never partially migrate `<dir>` (`target_blocked_by_unmigrated_deps`; see Workflow step 1, and
   report any unavoidable local exception in `disputed_findings`).
-- For `//third_party/rust_crates` Bazel failures, never hand-edit the generated
-  `vendor/*/BUILD.bazel` files (`fx update-rustc-third-party` regenerates them) and never modify
-  `//build/bazel/update-rustc-third-party/**`. If a migration requires updating
-  `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl`, abort the migration with
-  `"macro_change_needed": true` and `"macro_handoff_markdown": "..."`.
+- For `//third_party/rust_crates` failures, never hand-edit generated `vendor/*/BUILD.bazel` files
+  or `//build/bazel/update-rustc-third-party/**`; if `crate_annotation_overwrites.bzl` needs an
+  update, abort with `"macro_change_needed": true` and `"macro_handoff_markdown": "..."`.
 
 ## Verification, `Test:` Footers & `CoderReport`
 1. Never leave `## BAZEL2GN SENTINEL` unsynced (`fx bazel2gn -d <dir>`). Run `run_checks.sh --skip-build`

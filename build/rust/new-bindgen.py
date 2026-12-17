@@ -188,6 +188,12 @@ class Bindgen:
             raise ValueError("clang_resource_dir is required")
         args += ["-resource-dir", self.args.clang_resource_dir]
 
+        if not self.args.clang_install_dir:
+            raise ValueError("clang_install_dir is required")
+        # Set InstalledDir explicitly so libclang does not default it to "" and
+        # probe host /../lib/gcc directories despite --sysroot.
+        args += ["-ccc-install-dir", self.args.clang_install_dir]
+
         if self.args.fuchsia_api_level:
             args += [f"-D__Fuchsia_API_level__={self.args.fuchsia_api_level}"]
 
@@ -325,6 +331,12 @@ def main() -> int:
         required=True,
         type=os.path.abspath,
         help="Path to clang resource directory",
+    )
+    parser.add_argument(
+        "--clang-install-dir",
+        required=True,
+        type=os.path.abspath,
+        help="Path to clang installation bin directory",
     )
 
     # Bindgen configuration options (previously in JSON config)

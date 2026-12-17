@@ -5,6 +5,9 @@
 #include <lib/async-testing/test_loop.h>
 #include <lib/async/default.h>
 
+#include <limits>
+#include <utility>
+
 #include <fuzzer/FuzzedDataProvider.h>
 #include <gtest/gtest.h>
 
@@ -34,48 +37,72 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size) {
   zx::duration constant_prediction_offset = zx::msec(fuzzed_data.ConsumeIntegral<zx_time_t>());
   zx::time schedule_present_time = zx::time(fuzzed_data.ConsumeIntegral<zx_time_t>());
 
+  const bool is_vrr = fuzzed_data.ConsumeBool();
   // Set up DefaultFrameScheduler.
   auto vsync_timing = std::make_shared<VsyncTiming>();
   vsync_timing->set_vsync_interval(vsync_interval);
   vsync_timing->set_last_vsync_time(last_vsync_time);
+  if (is_vrr) {
+    vsync_timing->set_min_vsync_multiple(fuzzed_data.ConsumeIntegralInRange<int64_t>(1, 16));
+  }
 
   DefaultFrameScheduler frame_scheduler(
       std::make_unique<ConstantFramePredictor>(constant_prediction_offset));
 
-  uint32_t update_sessions_count = 0;
-  uint32_t on_cpu_work_done_count = 0;
-  uint32_t on_frame_presented_count = 0;
-  uint32_t render_scheduled_frame_count = 0;
+  FramePresentedCallback pending_present_cb;
   frame_scheduler.Initialize(
       vsync_timing,
-      /*update_sessions*/
-      [&update_sessions_count](auto& sessions_to_update, auto trace_id) {
-        update_sessions_count++;
+      /*update_sessions=*/[](auto&, auto) {},
+      /*on_cpu_work_done=*/[] {},
+      /*on_frame_presented=*/[](const auto&, auto) {},
+      /*render_scheduled_frame=*/
+      [&pending_present_cb](auto frame_number, auto presentation_time,
+                            FramePresentedCallback callback) {
+        pending_present_cb = std::move(callback);
       },
-      /*on_cpu_work_done*/
-      [&on_cpu_work_done_count] { on_cpu_work_done_count++; },
-      /*on_frame_presented*/
-      [&on_frame_presented_count](auto latched_times, auto present_times) {
-        on_frame_presented_count++;
-      },
-      /*render_scheduled_frame*/
-      [&render_scheduled_frame_count](auto frame_number, auto presentation_time, auto callback) {
-        render_scheduled_frame_count++;
-      });
+      is_vrr ? SchedulingMode::kVrr : SchedulingMode::kFixedRate);
 
-  const bool squashable = fuzzed_data.ConsumeIntegral<bool>();
-  const bool schedule_asap = fuzzed_data.ConsumeIntegral<bool>();
+  const bool squashable = fuzzed_data.ConsumeBool();
+  const bool schedule_asap = fuzzed_data.ConsumeBool();
+  const zx::time second_present_time = zx::time(fuzzed_data.ConsumeIntegral<zx_time_t>());
+  const bool second_squashable = fuzzed_data.ConsumeBool();
+  const bool second_schedule_asap = fuzzed_data.ConsumeBool();
+  const bool drop_frame = fuzzed_data.ConsumeBool();
+  const zx::duration present_delay = zx::msec(fuzzed_data.ConsumeIntegralInRange<int64_t>(0, 100));
+  const zx::duration prediction_span =
+      zx::duration(fuzzed_data.ConsumeIntegralInRange<zx_duration_t>(
+          0, std::numeric_limits<zx_duration_t>::max()));
 
   const SessionId client_id = 5;
   frame_scheduler.ScheduleUpdateForSession(schedule_present_time, {client_id, 1}, squashable,
                                            schedule_asap);
 
-  test_loop.RunUntilIdle();
+  if (const auto next = frame_scheduler.next_wakeup();
+      next.has_value() && *next >= test_loop.Now() && *next < zx::time::infinite()) {
+    test_loop.RunUntil(*next);
+  } else {
+    test_loop.RunUntilIdle();
+  }
 
-  EXPECT_EQ(update_sessions_count, 1u);
-  EXPECT_EQ(on_cpu_work_done_count, 1u);
-  EXPECT_EQ(on_frame_presented_count, 1u);
-  EXPECT_EQ(render_scheduled_frame_count, 1u);
+  // Schedule a second update and query future presentation infos while the first frame may be in
+  // flight, exercising VRR `min_vsync_multiple` constraints.
+  frame_scheduler.ScheduleUpdateForSession(second_present_time,
+                                           {.session_id = client_id, .present_id = 2},
+                                           second_squashable, second_schedule_asap);
+  (void)frame_scheduler.GetFuturePresentationInfos(prediction_span);
+
+  if (pending_present_cb) {
+    if (test_loop.Now() <= zx::time::infinite() - present_delay) {
+      test_loop.RunFor(present_delay);
+    }
+    const zx::time present_time = drop_frame ? kTimeDropped : test_loop.Now();
+    auto cb = std::move(pending_present_cb);
+    pending_present_cb = nullptr;
+    cb(Timestamps{.render_done_time = present_time, .actual_presentation_time = present_time});
+    (void)frame_scheduler.GetFuturePresentationInfos(prediction_span);
+    test_loop.RunUntilIdle();
+  }
+
   return 0;
 }
 

@@ -4,7 +4,10 @@
 
 group("tests") {
   testonly = true
-  deps = [ ":scene-provider-tests" ]
+  deps = [
+    ":scene-provider-death-tests",
+    ":scene-provider-tests",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -80,25 +83,40 @@ fuchsia_component("scene-provider") {
   deps = [ ":bin" ]
 }
 if (is_fuchsia) {
-  cc_test_executable("scene_provider_unittest") {
-    sources = [ "scene_provider_unittest.cc" ]
-    deps = [
+  static_library("test_fixture") {
+    testonly = true
+    sources = [ "scene_provider_test_fixture.cc" ]
+    public = [ "scene_provider_test_fixture.h" ]
+    public_deps = [
       ":lib",
       "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
-      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
-      "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
       "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
       "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/component/outgoing/cpp",
-      "//src/lib/fxl/test:gtest_main",
       "//src/lib/testing/loop_fixture",
       "//third_party/googletest:gtest",
       "//zircon/system/ulib/sync:sync-cpp",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  cc_test_executable("scene_provider_unittest") {
+    sources = [ "scene_provider_unittest.cc" ]
+    deps = [
+      ":test_fixture",
+      "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+      "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
+      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+      "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+      "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+      "//src/lib/fxl/test:gtest_main",
+      "//third_party/googletest:gtest",
       "//zircon/system/ulib/zx",
     ]
     testonly = true
@@ -113,6 +131,31 @@ fuchsia_unittest_package("scene-provider-tests") {
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
+    }
+  }
+}
+if (is_fuchsia) {
+  cc_test_executable("scene_provider_death_unittest") {
+    sources = [ "scene_provider_death_unittest.cc" ]
+    deps = [
+      ":test_fixture",
+      "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
+      "//src/lib/fxl/test:gtest_main",
+      "//third_party/googletest:gtest",
+    ]
+    deps += [ "//src/sys/test_runners/gtest:death_test" ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+fuchsia_unittest_package("scene-provider-death-tests") {
+  package_name = "scene-provider-death-tests-gn"
+  component_name = "scene-provider-death-tests"
+  deps = [ ":scene_provider_death_unittest" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "FATAL"
     }
   }
 }

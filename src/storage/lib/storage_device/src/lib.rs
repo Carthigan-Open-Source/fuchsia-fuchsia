@@ -47,6 +47,10 @@ pub trait Device: Send + Sync {
     /// Allocates a transfer buffer of at least `size` bytes for doing I/O with the device.
     /// The actual size of the buffer will be rounded up to a block-aligned size.
     /// Blocks until enough capacity is available in the buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` exceeds the device's maximum single transfer buffer allocation size.
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_>;
 
     /// Cleans up any transfer buffers that are no longer in use.

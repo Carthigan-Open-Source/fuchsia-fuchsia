@@ -123,7 +123,12 @@ async fn main() {
         eprintln!("usb-cli error: {:?}", e);
         std::process::exit(1);
     }
+    // LINT.IfChange(usb_cli_done_token)
     println!("[usb-cli:DONE]");
+    // LINT.ThenChange(
+    //     //src/testing/end_to_end/honeydew/honeydew/affordances/usb/usb.py:usb_cli_done_token,
+    //     //src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_cable_breaker.py:usb_cli_done_token
+    // )
 }
 
 fn connect_protocol_any<P: DiscoverableProtocolMarker>() -> Result<P::Proxy, Error> {
@@ -367,6 +372,7 @@ async fn execute_cable_breaker(
         anyhow::bail!("Cannot specify --wait without --duration");
     }
 
+    // LINT.IfChange(usb_cli_breaking_banner)
     let duration_nanos = if let Some(nanos) = args.duration {
         if nanos <= 0 {
             anyhow::bail!("Duration must be greater than 0");
@@ -382,6 +388,7 @@ async fn execute_cable_breaker(
         println!("Breaking Type-C cable connection (opening CC1/CC2)...");
         0
     };
+    // LINT.ThenChange(//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_cable_breaker.py:usb_cli_breaking_banner)
 
     config_client
         .disconnect_cable(duration_nanos, args.wait)

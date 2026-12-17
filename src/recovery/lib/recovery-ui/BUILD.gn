@@ -58,7 +58,6 @@ rustc_library("recovery-ui") {
   visibility = [
     ":*",
     "//src/recovery/lib:*",
-    "//src/recovery/progress-ui:*",
     "//src/recovery/system/*",
   ]
   deps = [

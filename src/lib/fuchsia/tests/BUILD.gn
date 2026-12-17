@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     ":fuchsia_host_logging_test($host_toolchain)",
     "log_return_value:tests",
-    "standalones:tests",
   ]
 }
 

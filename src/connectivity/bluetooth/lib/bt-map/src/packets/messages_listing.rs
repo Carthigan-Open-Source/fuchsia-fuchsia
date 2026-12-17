@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use chrono::DateTime;
+use log::warn;
 use objects::{Builder, ObexObjectError as Error, Parser};
 use std::collections::HashSet;
 use std::fmt;
@@ -64,7 +64,6 @@ const RECIPIENT_NAME_ATTR: &str = "recipient_name";
 const RECIPIENT_ADDRESSING_ATTR: &str = "recipient_addressing";
 const TYPE_ATTR: &str = "type";
 
-// Must have one of these attributes.
 const SIZE_ATTR: &str = "size";
 const TEXT_ATTR: &str = "text";
 const RECEPTION_STATUS_ATTR: &str = "reception_status";
@@ -241,10 +240,10 @@ impl PartialEq for AttributeV1_0 {
 
 impl Eq for AttributeV1_0 {}
 
-impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
-    type Error = Error;
-
-    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
+impl AttributeV1_0 {
+    /// Parses a known Messages-Listing v1.0 XML attribute, returning `Ok(None)` for unrecognized
+    /// attribute names.
+    fn from_xml_attribute(src: &OwnedAttribute) -> Result<Option<Self>, Error> {
         let attr_name = src.name.local_name.as_str();
         let attribute = match attr_name {
             HANDLE_ATTR => Self::Handle(parse_handle(&src.value)?),
@@ -285,21 +284,9 @@ impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
             SENT_ATTR => Self::Sent(str_to_bool(&src.value)?),
             PROTECTED_ATTR => Self::Protected(str_to_bool(&src.value)?),
             RECEPTION_STATUS_ATTR => Self::ReceiptionStatus(str::parse(src.value.as_str())?),
-            val => return Err(Error::invalid_data(val)),
+            _ => return Ok(None),
         };
-        Ok(attribute)
-    }
-}
-
-impl AttributeV1_0 {
-    // Validate the attribute against the message listing version.
-    fn validate(&self) -> Result<(), Error> {
-        if let Self::RecipientAddressing(v) = self {
-            if v.len() == 0 {
-                return Err(Error::MissingData(RECIPIENT_ADDRESSING_ATTR.to_string()));
-            }
-        }
-        Ok(())
+        Ok(Some(attribute))
     }
 
     fn xml_attribute_name(&self) -> &'static str {
@@ -345,57 +332,13 @@ impl AttributeV1_0 {
             Self::AttachmentSize(v) => v.to_string(),
         }
     }
+}
 
-    fn validate_all(attrs: &HashSet<AttributeV1_0>) -> Result<(), Error> {
-        // See MAP v1.4.2 section 3.1.6.1 for details.
-        // We are checking if the attribute types exist at all in the hashset, so
-        // the values are irrelevant.
-        let required_attrs = vec![
-            AttributeV1_0::Handle(0),
-            AttributeV1_0::Subject(String::new()),
-            AttributeV1_0::Datetime(MapTimestamp::Local(
-                DateTime::from_timestamp(0, 0).unwrap().naive_utc(),
-            )),
-            AttributeV1_0::RecipientAddressing(Vec::new()),
-            AttributeV1_0::Type(MessageType::Email),
-        ];
-        for a in &required_attrs {
-            if !attrs.contains(&a) {
-                return Err(Error::MissingData(a.xml_attribute_name().to_string()));
-            }
-        }
+impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
+    type Error = Error;
 
-        // At least one of these types shall be supported by the MSE.
-        let required_oneof: HashSet<AttributeV1_0> = HashSet::from([
-            AttributeV1_0::Size(0),
-            AttributeV1_0::Text(false),
-            AttributeV1_0::ReceiptionStatus(ReceptionStatus::Complete),
-            AttributeV1_0::AttachmentSize(0),
-            AttributeV1_0::Priority(false),
-            AttributeV1_0::Read(false),
-            AttributeV1_0::Sent(false),
-            AttributeV1_0::Protected(false),
-        ]);
-        if attrs.intersection(&required_oneof).next().is_none() {
-            return Err(Error::MissingData(format!(
-                "should have one of {:?}",
-                vec![
-                    SIZE_ATTR,
-                    TEXT_ATTR,
-                    RECEPTION_STATUS_ATTR,
-                    ATTACHMENT_SIZE_ATTR,
-                    PRIORITY_ATTR,
-                    READ_ATTR,
-                    SENT_ATTR,
-                    PROTECTED_ATTR,
-                ]
-            )));
-        }
-
-        for a in attrs {
-            a.validate()?;
-        }
-        Ok(())
+    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
+        Self::from_xml_attribute(src)?.ok_or_else(|| Error::invalid_data(&src.name.local_name))
     }
 }
 
@@ -426,36 +369,34 @@ impl PartialEq for AttributeV1_1 {
 
 impl Eq for AttributeV1_1 {}
 
-impl TryFrom<&OwnedAttribute> for AttributeV1_1 {
-    type Error = Error;
-
-    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
-        let attr_name = src.name.local_name.as_str();
-        // See MAP v1.4.2 section 3.1.6.1 Messages-Listing Object.
-        match attr_name {
-            DELIVERY_STATUS_ATTR => Ok(Self::DeliveryStatus(str::parse(src.value.as_str())?)),
+impl AttributeV1_1 {
+    /// Parses a known Messages-Listing v1.1 XML attribute, returning `Ok(None)` for unrecognized
+    /// attribute names.
+    fn from_xml_attribute(src: &OwnedAttribute) -> Result<Option<Self>, Error> {
+        // See MAP v1.4.2 section 3.1.6.2 Messages-Listing Object.
+        let attr = match src.name.local_name.as_str() {
+            DELIVERY_STATUS_ATTR => Self::DeliveryStatus(str::parse(src.value.as_str())?),
             CONVERSATION_ID_ATTR => {
                 let id = hex::decode(src.value.as_str()).map_err(|e| Error::invalid_data(e))?;
                 if id.len() != 16 {
                     return Err(Error::invalid_data(&src.value));
                 }
                 let bytes: &[u8; 16] = id[..].try_into().unwrap();
-                Ok(Self::ConversationId(u128::from_be_bytes(*bytes)))
+                Self::ConversationId(u128::from_be_bytes(*bytes))
             }
-            CONVERSATION_NAME_ATTR => Ok(Self::ConversationName(src.value.to_string())),
-            DIRECTION_ATTR => Ok(Self::Direction(str::parse(src.value.as_str())?)),
+            CONVERSATION_NAME_ATTR => Self::ConversationName(src.value.to_string()),
+            DIRECTION_ATTR => Self::Direction(str::parse(src.value.as_str())?),
             ATTACHMENT_MIME_TYPES_ATTR => {
                 // Mime type shall be separated by comma.
                 let mut mime_types = Vec::new();
                 src.value.split(",").for_each(|t| mime_types.push(t.to_string()));
-                Ok(Self::AttachmentMimeTypes(mime_types))
+                Self::AttachmentMimeTypes(mime_types)
             }
-            val => Err(Error::invalid_data(val)),
-        }
+            _ => return Ok(None),
+        };
+        Ok(Some(attr))
     }
-}
 
-impl AttributeV1_1 {
     fn xml_attribute_name(&self) -> &'static str {
         match self {
             Self::DeliveryStatus(_) => DELIVERY_STATUS_ATTR,
@@ -475,64 +416,106 @@ impl AttributeV1_1 {
             Self::AttachmentMimeTypes(vals) => vals.join(","),
         }
     }
+}
 
-    fn validate_all(attrs: &HashSet<AttributeV1_1>) -> Result<(), Error> {
-        // See MAP v1.4.2 section 3.1.6.2 for details.
-        let required_attrs: HashSet<AttributeV1_1> = HashSet::from([
-            AttributeV1_1::ConversationId(0),
-            AttributeV1_1::Direction(Direction::Incoming),
-        ]);
-        for a in required_attrs {
-            if !attrs.contains(&a) {
-                return Err(Error::MissingData(a.xml_attribute_name().to_string()));
-            }
-        }
-        Ok(())
+impl TryFrom<&OwnedAttribute> for AttributeV1_1 {
+    type Error = Error;
+
+    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
+        Self::from_xml_attribute(src)?.ok_or_else(|| Error::invalid_data(&src.name.local_name))
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Message {
-    V1_0 { attrs: HashSet<AttributeV1_0> },
-    V1_1 { attrs_v1_0: HashSet<AttributeV1_0>, attrs_v1_1: HashSet<AttributeV1_1> },
+pub struct Message {
+    version: MessagesListingVersion,
+    attrs_v1_0: HashSet<AttributeV1_0>,
+    attrs_v1_1: HashSet<AttributeV1_1>,
 }
 
 impl Message {
-    /// Creates a new v1.0 message.
-    fn v1_0(attrs: HashSet<AttributeV1_0>) -> Self {
-        Self::V1_0 { attrs }
-    }
-
-    /// Creates a new v1.1 message.
-    fn v1_1(attrs_v1_0: HashSet<AttributeV1_0>, attrs_v1_1: HashSet<AttributeV1_1>) -> Self {
-        Self::V1_1 { attrs_v1_0, attrs_v1_1 }
-    }
-
-    fn version(&self) -> MessagesListingVersion {
-        match self {
-            Message::V1_0 { .. } => MessagesListingVersion::V1_0,
-            Message::V1_1 { .. } => MessagesListingVersion::V1_1,
+    /// Creates a new v1.0 message with the required `handle` attribute.
+    pub fn v1_0(handle: u64) -> Self {
+        Self {
+            version: MessagesListingVersion::V1_0,
+            attrs_v1_0: HashSet::from([AttributeV1_0::Handle(handle)]),
+            attrs_v1_1: HashSet::new(),
         }
+    }
+
+    /// Creates a new v1.1 message with the required `handle` attribute.
+    pub fn v1_1(handle: u64) -> Self {
+        Self {
+            version: MessagesListingVersion::V1_1,
+            attrs_v1_0: HashSet::from([AttributeV1_0::Handle(handle)]),
+            attrs_v1_1: HashSet::new(),
+        }
+    }
+
+    /// Returns the listing format version of this message.
+    pub fn version(&self) -> MessagesListingVersion {
+        self.version
+    }
+
+    /// Returns the handle of this message.
+    pub fn handle(&self) -> u64 {
+        self.attrs_v1_0
+            .get(&AttributeV1_0::Handle(0))
+            .and_then(|a| match a {
+                AttributeV1_0::Handle(h) => Some(*h),
+                _ => None,
+            })
+            .expect("Message always contains a handle attribute")
+    }
+
+    /// Returns an iterator over the v1.0 attributes of this message.
+    pub fn v1_0_attributes(&self) -> impl Iterator<Item = &AttributeV1_0> {
+        self.attrs_v1_0.iter()
+    }
+
+    /// Returns an iterator over the v1.1 attributes of this message.
+    pub fn v1_1_attributes(&self) -> impl Iterator<Item = &AttributeV1_1> {
+        self.attrs_v1_1.iter()
+    }
+
+    /// Adds a v1.0 attribute to this message, returning an error if the attribute is disallowed
+    /// for the message version or already present.
+    pub fn try_add_v1_0_attribute(&mut self, attr: AttributeV1_0) -> Result<(), Error> {
+        if self.version == MessagesListingVersion::V1_0
+            && matches!(attr, AttributeV1_0::Type(MessageType::Im))
+        {
+            return Err(Error::invalid_data(MessageType::Im));
+        }
+        if self.attrs_v1_0.contains(&attr) {
+            return Err(Error::DuplicateData(attr.xml_attribute_name().to_string()));
+        }
+        let _ = self.attrs_v1_0.insert(attr);
+        Ok(())
+    }
+
+    /// Adds a v1.1 attribute to this message, returning an error if this is a v1.0 message or the
+    /// attribute is already present.
+    pub fn try_add_v1_1_attribute(&mut self, attr: AttributeV1_1) -> Result<(), Error> {
+        if self.version != MessagesListingVersion::V1_1 {
+            return Err(Error::invalid_data(self.version));
+        }
+        if self.attrs_v1_1.contains(&attr) {
+            return Err(Error::DuplicateData(attr.xml_attribute_name().to_string()));
+        }
+        let _ = self.attrs_v1_1.insert(attr);
+        Ok(())
     }
 
     fn write<W: std::io::Write>(&self, writer: &mut EventWriter<W>) -> Result<(), Error> {
         let mut builder = XmlWriteEvent::start_element(MESSAGE_ELEM);
-        let mut attributes: Vec<(&str, String)> = Vec::new();
-        match self {
-            Message::V1_0 { attrs } => {
-                attrs.iter().for_each(|a| {
-                    attributes.push((a.xml_attribute_name(), a.xml_attribute_value()))
-                });
-            }
-            Message::V1_1 { attrs_v1_0, attrs_v1_1 } => {
-                attrs_v1_0.iter().for_each(|a| {
-                    attributes.push((a.xml_attribute_name(), a.xml_attribute_value()))
-                });
-                attrs_v1_1.iter().for_each(|a| {
-                    attributes.push((a.xml_attribute_name(), a.xml_attribute_value()))
-                });
-            }
-        };
+        let attributes: Vec<(&str, String)> = self
+            .attrs_v1_0
+            .iter()
+            .map(|a| (a.xml_attribute_name(), a.xml_attribute_value()))
+            .chain(
+                self.attrs_v1_1.iter().map(|a| (a.xml_attribute_name(), a.xml_attribute_value())),
+            )
+            .collect();
         for a in &attributes {
             builder = builder.attr(a.0, a.1.as_str());
         }
@@ -541,23 +524,40 @@ impl Message {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        match self {
-            Message::V1_0 { attrs } => {
-                AttributeV1_0::validate_all(attrs)?;
-                match attrs.get(&AttributeV1_0::Type(MessageType::Im)).unwrap() {
-                    AttributeV1_0::Type(t) => {
-                        if *t == MessageType::Im {
-                            return Err(Error::invalid_data(t));
-                        }
-                    }
-                    _ => unreachable!(),
-                };
+        // Per MAP v1.4.2 Sections 3.1.6.1 and 5.5.4.4, ParameterMask may suppress DTD-required
+        // attributes other than `handle`.
+        if self.version == MessagesListingVersion::V1_0 {
+            if let Some(AttributeV1_0::Type(MessageType::Im)) =
+                self.attrs_v1_0.get(&AttributeV1_0::Type(MessageType::Im))
+            {
+                return Err(Error::invalid_data(MessageType::Im));
             }
-            Message::V1_1 { attrs_v1_0, attrs_v1_1 } => {
-                AttributeV1_0::validate_all(attrs_v1_0)?;
-                AttributeV1_1::validate_all(attrs_v1_1)?;
+            if !self.attrs_v1_1.is_empty() {
+                return Err(Error::invalid_data(self.version));
             }
-        };
+        }
+        if !self.attrs_v1_0.contains(&AttributeV1_0::Handle(0)) {
+            return Err(Error::MissingData(HANDLE_ATTR.to_string()));
+        }
+        Ok(())
+    }
+
+    fn insert_parsed_attr<'a, T: Eq + Hash>(
+        set: &mut HashSet<T>,
+        seen_attrs: &mut HashSet<&'a str>,
+        attr_name: &'a str,
+        parsed: Result<T, Error>,
+    ) -> Result<(), Error> {
+        if !seen_attrs.insert(attr_name) {
+            return Err(Error::DuplicateData(attr_name.to_string()));
+        }
+        match parsed {
+            Ok(attr) => {
+                let _ = set.insert(attr);
+            }
+            Err(e) if attr_name == HANDLE_ATTR => return Err(e),
+            Err(_) => warn!(attr = attr_name; "Ignoring unparsable MessagesListing attribute"),
+        }
         Ok(())
     }
 }
@@ -571,25 +571,26 @@ impl TryFrom<(XmlEvent, MessagesListingVersion)> for Message {
         if name.local_name.as_str() != MESSAGE_ELEM {
             return Err(Error::invalid_data(&name.local_name));
         }
+        let mut seen_attrs: HashSet<&str> = HashSet::new();
         let mut attrs_v1_0 = HashSet::new();
         let mut attrs_v1_1 = HashSet::new();
-        attributes.iter().try_for_each(|a| {
-            let new_insert = match AttributeV1_0::try_from(a) {
-                Ok(attr) => attrs_v1_0.insert(attr),
-                Err(e) => match src.1 {
-                    MessagesListingVersion::V1_0 => return Err(e),
-                    MessagesListingVersion::V1_1 => attrs_v1_1.insert(AttributeV1_1::try_from(a)?),
-                },
-            };
-            if !new_insert {
-                return Err(Error::DuplicateData(a.name.local_name.to_string()));
+
+        // Per MAP v1.4.2 Section 3.1.6, gracefully skip unknown attributes and unparsable
+        // optional attribute values.
+        for a in attributes {
+            let attr_name = a.name.local_name.as_str();
+            if let Some(parsed) = AttributeV1_0::from_xml_attribute(a).transpose() {
+                Self::insert_parsed_attr(&mut attrs_v1_0, &mut seen_attrs, attr_name, parsed)?;
+            } else if src.1 == MessagesListingVersion::V1_1 {
+                if let Some(parsed) = AttributeV1_1::from_xml_attribute(a).transpose() {
+                    Self::insert_parsed_attr(&mut attrs_v1_1, &mut seen_attrs, attr_name, parsed)?;
+                }
             }
-            Ok(())
-        })?;
-        Ok(match src.1 {
-            MessagesListingVersion::V1_0 => Message::v1_0(attrs_v1_0),
-            MessagesListingVersion::V1_1 => Message::v1_1(attrs_v1_0, attrs_v1_1),
-        })
+        }
+
+        let msg = Message { version: src.1, attrs_v1_0, attrs_v1_1 };
+        msg.validate()?;
+        Ok(msg)
     }
 }
 
@@ -606,12 +607,38 @@ pub struct MessagesListing {
 }
 
 impl MessagesListing {
-    fn new(version: MessagesListingVersion) -> MessagesListing {
+    /// Creates an empty messages listing with the given format version.
+    pub fn new(version: MessagesListingVersion) -> MessagesListing {
         MessagesListing { version, messages: Vec::new() }
     }
 
-    // Given the XML StartElement, checks whether or not it is a valid folder
-    // listing element.
+    /// Returns the format version of this messages listing.
+    pub fn version(&self) -> MessagesListingVersion {
+        self.version
+    }
+
+    /// Returns the messages contained in this listing.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    fn validate_message(&self, message: &Message) -> Result<(), Error> {
+        message.validate()?;
+        if message.version() != self.version {
+            return Err(Error::invalid_data(message.version()));
+        }
+        Ok(())
+    }
+
+    /// Adds a message to this listing after validating it and verifying its version matches.
+    pub fn try_add_message(&mut self, message: Message) -> Result<(), Error> {
+        self.validate_message(&message)?;
+        self.messages.push(message);
+        Ok(())
+    }
+
+    // Given the XML StartElement, checks whether or not it is a valid
+    // `MAP-msg-listing` element.
     fn validate_messages_listing_element(
         element: XmlEvent,
     ) -> Result<MessagesListingVersion, Error> {
@@ -654,7 +681,7 @@ impl Parser for MessagesListing {
             Err(e) => return Err(Error::ReadXml(e)),
         };
 
-        // Process start of folder listing element.
+        // Process start of messages listing element.
         let mut xml_event = reader.next()?;
         while matches!(xml_event, XmlEvent::Doctype { .. } | XmlEvent::Comment(_)) {
             xml_event = reader.next()?;
@@ -668,11 +695,14 @@ impl Parser for MessagesListing {
         let mut finished_document = false;
         let mut finished_messages_listing = false;
         while !finished_document {
-            // Could be either end of folder listing element,
+            // Could be a `msg` element or the end of `MAP-msg-listing`.
             let e = reader.next()?;
             let invalid_elem_err = Err(Error::InvalidData(format!("{:?}", e)));
             match e {
                 XmlEvent::StartElement { ref name, .. } => {
+                    if !matches!(prev.last(), Some(ParsedXmlEvent::MessagesListingElement)) {
+                        return invalid_elem_err;
+                    }
                     match name.local_name.as_str() {
                         MESSAGE_ELEM => prev.push(ParsedXmlEvent::MessageElement(
                             (e, messages_listing.version).try_into()?,
@@ -697,7 +727,6 @@ impl Parser for MessagesListing {
                             let ParsedXmlEvent::MessageElement(m) = parsed_elem else {
                                 return Err(Error::MissingData(format!("closing {MESSAGE_ELEM}")));
                             };
-                            let _ = m.validate()?;
                             messages_listing.messages.push(m);
                         }
                         _ => return invalid_elem_err,
@@ -727,6 +756,9 @@ impl Builder for MessagesListing {
 
     /// Builds self into raw bytes of the specific Document Type.
     fn build<W: std::io::Write>(&self, buf: W) -> Result<(), Self::Error> {
+        // Validate each message against the listing version before writing.
+        self.messages.iter().try_for_each(|m| self.validate_message(m))?;
+
         let mut w = EmitterConfig::new()
             .write_document_declaration(true)
             .perform_indent(true)
@@ -737,19 +769,6 @@ impl Builder for MessagesListing {
         let messages_listing = XmlWriteEvent::start_element(MESSAGES_LISTING_ELEM)
             .attr(VERSION_ATTR, version.as_str());
         w.write(messages_listing)?;
-
-        // Validate each message before writing it and ensure that all the messages have the same version.
-        if self.messages.len() > 0 {
-            let mut prev_version = self.messages[0].version();
-            self.messages.iter().try_for_each(|m| {
-                m.validate()?;
-                if m.version() != prev_version {
-                    return Err(Error::invalid_data(m.version()));
-                }
-                prev_version = m.version();
-                Ok(())
-            })?;
-        }
 
         // Write each msg element.
         self.messages.iter().try_for_each(|m| m.write(&mut w))?;
@@ -765,6 +784,29 @@ mod tests {
     use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
     use std::fs;
     use std::io::Cursor;
+
+    fn make_v1_0_message(handle: u64, attrs: impl IntoIterator<Item = AttributeV1_0>) -> Message {
+        let mut msg = Message::v1_0(handle);
+        for attr in attrs {
+            msg.try_add_v1_0_attribute(attr).expect("valid v1.0 attr");
+        }
+        msg
+    }
+
+    fn make_v1_1_message(
+        handle: u64,
+        attrs_v1_0: impl IntoIterator<Item = AttributeV1_0>,
+        attrs_v1_1: impl IntoIterator<Item = AttributeV1_1>,
+    ) -> Message {
+        let mut msg = Message::v1_1(handle);
+        for attr in attrs_v1_0 {
+            msg.try_add_v1_0_attribute(attr).expect("valid v1.0 attr");
+        }
+        for attr in attrs_v1_1 {
+            msg.try_add_v1_1_attribute(attr).expect("valid v1.1 attr");
+        }
+        msg
+    }
 
     #[fuchsia::test]
     fn safe_truncate_string() {
@@ -807,89 +849,97 @@ mod tests {
         assert_eq!(messages_listing.messages.len(), 4);
         assert_eq!(
             messages_listing.messages[0],
-            Message::v1_0(HashSet::from([
-                AttributeV1_0::Handle(0x20000100001u64),
-                AttributeV1_0::Subject("Hello".to_string()),
-                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
-                    NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
-                    NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                ))),
-                AttributeV1_0::SenderName("Jamie".to_string()),
-                AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
-                AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
-                AttributeV1_0::Type(MessageType::SmsGsm),
-                AttributeV1_0::Size(256u64),
-                AttributeV1_0::AttachmentSize(0u64),
-                AttributeV1_0::Priority(false),
-                AttributeV1_0::Read(true),
-                AttributeV1_0::Sent(false),
-                AttributeV1_0::Protected(false),
-            ]))
+            make_v1_0_message(
+                0x20000100001u64,
+                [
+                    AttributeV1_0::Subject("Hello".to_string()),
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
+                        NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
+                        NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
+                    ))),
+                    AttributeV1_0::SenderName("Jamie".to_string()),
+                    AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
+                    AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
+                    AttributeV1_0::Type(MessageType::SmsGsm),
+                    AttributeV1_0::Size(256u64),
+                    AttributeV1_0::AttachmentSize(0u64),
+                    AttributeV1_0::Priority(false),
+                    AttributeV1_0::Read(true),
+                    AttributeV1_0::Sent(false),
+                    AttributeV1_0::Protected(false),
+                ]
+            )
         );
         assert_eq!(
             messages_listing.messages[1],
-            Message::v1_0(HashSet::from([
-                AttributeV1_0::Handle(0x20000100002u64),
-                AttributeV1_0::Subject("Guten Tag".to_string()),
-                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
-                    NaiveDate::from_ymd_opt(2007, 12, 14).unwrap(),
-                    NaiveTime::from_hms_opt(09, 22, 00).unwrap(),
-                ))),
-                AttributeV1_0::SenderName("Dmitri".to_string()),
-                AttributeV1_0::SenderAddressing("8765432109".to_string()),
-                AttributeV1_0::RecipientAddressing(vec!["+49-9012-345678".to_string()]),
-                AttributeV1_0::Type(MessageType::SmsGsm),
-                AttributeV1_0::Size(512u64),
-                AttributeV1_0::AttachmentSize(3000u64),
-                AttributeV1_0::Priority(false),
-                AttributeV1_0::Read(false),
-                AttributeV1_0::Sent(true),
-                AttributeV1_0::Protected(false),
-            ]))
+            make_v1_0_message(
+                0x20000100002u64,
+                [
+                    AttributeV1_0::Subject("Guten Tag".to_string()),
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
+                        NaiveDate::from_ymd_opt(2007, 12, 14).unwrap(),
+                        NaiveTime::from_hms_opt(09, 22, 00).unwrap(),
+                    ))),
+                    AttributeV1_0::SenderName("Dmitri".to_string()),
+                    AttributeV1_0::SenderAddressing("8765432109".to_string()),
+                    AttributeV1_0::RecipientAddressing(vec!["+49-9012-345678".to_string()]),
+                    AttributeV1_0::Type(MessageType::SmsGsm),
+                    AttributeV1_0::Size(512u64),
+                    AttributeV1_0::AttachmentSize(3000u64),
+                    AttributeV1_0::Priority(false),
+                    AttributeV1_0::Read(false),
+                    AttributeV1_0::Sent(true),
+                    AttributeV1_0::Protected(false),
+                ]
+            )
         );
         assert_eq!(
             messages_listing.messages[2],
-            Message::v1_0(HashSet::from([
-                AttributeV1_0::Handle(0x20000100003u64),
-                AttributeV1_0::Subject("Ohayougozaimasu".to_string()),
-                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
-                    NaiveDate::from_ymd_opt(2007, 12, 15).unwrap(),
-                    NaiveTime::from_hms_opt(13, 43, 26).unwrap(),
-                ))),
-                AttributeV1_0::SenderName("Andy".to_string()),
-                AttributeV1_0::SenderAddressing("+49-7654-321098".to_string()),
-                AttributeV1_0::RecipientAddressing(vec!["+49-89-01234567".to_string()]),
-                AttributeV1_0::Type(MessageType::SmsGsm),
-                AttributeV1_0::Size(256u64),
-                AttributeV1_0::AttachmentSize(0u64),
-                AttributeV1_0::Priority(false),
-                AttributeV1_0::Read(true),
-                AttributeV1_0::Sent(false),
-                AttributeV1_0::Protected(false),
-            ]))
+            make_v1_0_message(
+                0x20000100003u64,
+                [
+                    AttributeV1_0::Subject("Ohayougozaimasu".to_string()),
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
+                        NaiveDate::from_ymd_opt(2007, 12, 15).unwrap(),
+                        NaiveTime::from_hms_opt(13, 43, 26).unwrap(),
+                    ))),
+                    AttributeV1_0::SenderName("Andy".to_string()),
+                    AttributeV1_0::SenderAddressing("+49-7654-321098".to_string()),
+                    AttributeV1_0::RecipientAddressing(vec!["+49-89-01234567".to_string()]),
+                    AttributeV1_0::Type(MessageType::SmsGsm),
+                    AttributeV1_0::Size(256u64),
+                    AttributeV1_0::AttachmentSize(0u64),
+                    AttributeV1_0::Priority(false),
+                    AttributeV1_0::Read(true),
+                    AttributeV1_0::Sent(false),
+                    AttributeV1_0::Protected(false),
+                ]
+            )
         );
         assert_eq!(
             messages_listing.messages[3],
-            Message::v1_0(HashSet::from([
-                AttributeV1_0::Handle(0x20000100000u64),
-                AttributeV1_0::Subject("Bonjour".to_string()),
-                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
-                    NaiveDate::from_ymd_opt(2007, 12, 15).unwrap(),
-                    NaiveTime::from_hms_opt(17, 12, 04).unwrap(),
-                ))),
-                AttributeV1_0::SenderName("Marc".to_string()),
-                AttributeV1_0::SenderAddressing("marc@carworkinggroup.bluetooth".to_string()),
-                AttributeV1_0::RecipientAddressing(vec![
-                    "burch@carworkinggroup.bluetoot7".to_string()
-                ]),
-                AttributeV1_0::Type(MessageType::Email),
-                AttributeV1_0::Size(1032u64),
-                AttributeV1_0::AttachmentSize(0u64),
-                AttributeV1_0::Priority(true),
-                AttributeV1_0::Read(true),
-                AttributeV1_0::Sent(false),
-                AttributeV1_0::Protected(true),
-            ]))
+            make_v1_0_message(
+                0x20000100000u64,
+                [
+                    AttributeV1_0::Subject("Bonjour".to_string()),
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
+                        NaiveDate::from_ymd_opt(2007, 12, 15).unwrap(),
+                        NaiveTime::from_hms_opt(17, 12, 04).unwrap(),
+                    ))),
+                    AttributeV1_0::SenderName("Marc".to_string()),
+                    AttributeV1_0::SenderAddressing("marc@carworkinggroup.bluetooth".to_string()),
+                    AttributeV1_0::RecipientAddressing(vec![
+                        "burch@carworkinggroup.bluetoot7".to_string()
+                    ]),
+                    AttributeV1_0::Type(MessageType::Email),
+                    AttributeV1_0::Size(1032u64),
+                    AttributeV1_0::AttachmentSize(0u64),
+                    AttributeV1_0::Priority(true),
+                    AttributeV1_0::Read(true),
+                    AttributeV1_0::Sent(false),
+                    AttributeV1_0::Protected(true),
+                ]
+            )
         );
 
         const V1_1_TEST_FILE: &str = "/pkg/data/sample_messages_listing_v1_1_2.xml";
@@ -899,9 +949,9 @@ mod tests {
         assert_eq!(messages_listing.messages.len(), 2);
         assert_eq!(
             messages_listing.messages[0],
-            Message::v1_1(
-                HashSet::from([
-                    AttributeV1_0::Handle(0x20000100001u64),
+            make_v1_1_message(
+                0x20000100001u64,
+                [
                     AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
                     AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
@@ -917,18 +967,18 @@ mod tests {
                     AttributeV1_0::Read(false),
                     AttributeV1_0::Sent(false),
                     AttributeV1_0::Protected(false),
-                ]),
-                HashSet::from([
+                ],
+                [
                     AttributeV1_1::ConversationId(0xE1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4),
                     AttributeV1_1::Direction(Direction::Incoming),
-                ]),
+                ],
             )
         );
         assert_eq!(
             messages_listing.messages[1],
-            Message::v1_1(
-                HashSet::from([
-                    AttributeV1_0::Handle(0x20000100002u64),
+            make_v1_1_message(
+                0x20000100002u64,
+                [
                     AttributeV1_0::Subject("What’s the progress Max?".to_string()),
                     AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2014, 07, 05).unwrap(),
@@ -944,25 +994,20 @@ mod tests {
                     AttributeV1_0::Read(true),
                     AttributeV1_0::Sent(true),
                     AttributeV1_0::Protected(false),
-                ]),
-                HashSet::from([
+                ],
+                [
                     AttributeV1_1::ConversationId(0xE1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4),
                     AttributeV1_1::Direction(Direction::Incoming),
                     AttributeV1_1::AttachmentMimeTypes(vec!["video/mpeg".to_string()]),
-                ]),
+                ],
             )
         );
     }
 
     #[fuchsia::test]
     fn parse_messages_listing_fail() {
-        let bad_sample_xml_files = vec![
-            "/pkg/data/bad_sample.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_0_1.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_0_2.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_1_1.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_1_2.xml",
-        ];
+        let bad_sample_xml_files =
+            vec!["/pkg/data/bad_sample.xml", "/pkg/data/bad_sample_messages_listing_v1_0_2.xml"];
 
         bad_sample_xml_files.iter().for_each(|f| {
             let bytes = fs::read(f).expect("should be ok");
@@ -996,80 +1041,11 @@ mod tests {
     #[fuchsia::test]
     fn build_messages_listing_success() {
         // v1.0.
-        let messages_listing = MessagesListing {
-            version: MessagesListingVersion::V1_0,
-            messages: vec![Message::v1_0(HashSet::from([
-                AttributeV1_0::Handle(0x20000100001u64),
-                AttributeV1_0::Subject("Hello".to_string()),
-                AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
-                    NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
-                    NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                ))),
-                AttributeV1_0::SenderName("Jamie".to_string()),
-                AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
-                AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
-                AttributeV1_0::Type(MessageType::SmsGsm),
-                AttributeV1_0::Size(256u64),
-                AttributeV1_0::AttachmentSize(0u64),
-                AttributeV1_0::Priority(false),
-                AttributeV1_0::Read(true),
-                AttributeV1_0::Sent(false),
-                AttributeV1_0::Protected(false),
-            ]))],
-        };
-        let mut buf = Vec::new();
-        assert_eq!(messages_listing.mime_type(), "application/xml");
-        messages_listing.build(&mut buf).expect("should have succeeded");
-        assert_eq!(
-            messages_listing,
-            MessagesListing::parse(Cursor::new(buf)).expect("should be valid xml")
-        );
-
-        // v1.1.
-        let messages_listing = MessagesListing {
-            version: MessagesListingVersion::V1_1,
-            messages: vec![Message::v1_1(
-                HashSet::from([
-                    AttributeV1_0::Handle(0x20000100001u64),
-                    AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
-                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
-                        NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
-                        NaiveTime::from_hms_opt(09, 50, 00).unwrap(),
-                    ))),
-                    AttributeV1_0::SenderName("Max".to_string()),
-                    AttributeV1_0::SenderAddressing("4924689753@s.whateverapp.net".to_string()),
-                    AttributeV1_0::RecipientAddressing(vec!["".to_string()]),
-                    AttributeV1_0::Type(MessageType::Im),
-                    AttributeV1_0::Size(256u64),
-                    AttributeV1_0::AttachmentSize(0u64),
-                    AttributeV1_0::Priority(false),
-                    AttributeV1_0::Read(false),
-                    AttributeV1_0::Sent(false),
-                    AttributeV1_0::Protected(false),
-                ]),
-                HashSet::from([
-                    AttributeV1_1::ConversationId(0xE1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4),
-                    AttributeV1_1::Direction(Direction::Incoming),
-                ]),
-            )],
-        };
-        let mut buf = Vec::new();
-        assert_eq!(messages_listing.mime_type(), "application/xml");
-        messages_listing.build(&mut buf).expect("should be ok");
-        assert_eq!(
-            messages_listing,
-            MessagesListing::parse(Cursor::new(buf)).expect("should be ok")
-        );
-    }
-
-    #[fuchsia::test]
-    fn build_messages_listing_fail() {
-        // Inconsistent message versions.
-        let messages_listing = MessagesListing {
-            version: MessagesListingVersion::V1_0,
-            messages: vec![
-                Message::v1_0(HashSet::from([
-                    AttributeV1_0::Handle(0x20000100001u64),
+        let mut messages_listing = MessagesListing::new(MessagesListingVersion::V1_0);
+        messages_listing
+            .try_add_message(make_v1_0_message(
+                0x20000100001u64,
+                [
                     AttributeV1_0::Subject("Hello".to_string()),
                     AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
@@ -1085,10 +1061,83 @@ mod tests {
                     AttributeV1_0::Read(true),
                     AttributeV1_0::Sent(false),
                     AttributeV1_0::Protected(false),
-                ])),
-                Message::v1_1(
-                    HashSet::from([
-                        AttributeV1_0::Handle(0x20000100001u64),
+                ],
+            ))
+            .expect("valid v1.0 message");
+        let mut buf = Vec::new();
+        assert_eq!(messages_listing.mime_type(), "application/xml");
+        messages_listing.build(&mut buf).expect("should have succeeded");
+        assert_eq!(
+            messages_listing,
+            MessagesListing::parse(Cursor::new(buf)).expect("should be valid xml")
+        );
+
+        // v1.1.
+        let mut messages_listing = MessagesListing::new(MessagesListingVersion::V1_1);
+        messages_listing
+            .try_add_message(make_v1_1_message(
+                0x20000100001u64,
+                [
+                    AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
+                    AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
+                        NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
+                        NaiveTime::from_hms_opt(09, 50, 00).unwrap(),
+                    ))),
+                    AttributeV1_0::SenderName("Max".to_string()),
+                    AttributeV1_0::SenderAddressing("4924689753@s.whateverapp.net".to_string()),
+                    AttributeV1_0::RecipientAddressing(vec!["".to_string()]),
+                    AttributeV1_0::Type(MessageType::Im),
+                    AttributeV1_0::Size(256u64),
+                    AttributeV1_0::AttachmentSize(0u64),
+                    AttributeV1_0::Priority(false),
+                    AttributeV1_0::Read(false),
+                    AttributeV1_0::Sent(false),
+                    AttributeV1_0::Protected(false),
+                ],
+                [
+                    AttributeV1_1::ConversationId(0xE1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4),
+                    AttributeV1_1::Direction(Direction::Incoming),
+                ],
+            ))
+            .expect("valid v1.1 message");
+        let mut buf = Vec::new();
+        assert_eq!(messages_listing.mime_type(), "application/xml");
+        messages_listing.build(&mut buf).expect("should be ok");
+        assert_eq!(
+            messages_listing,
+            MessagesListing::parse(Cursor::new(buf)).expect("should be ok")
+        );
+    }
+
+    #[fuchsia::test]
+    fn build_messages_listing_fail() {
+        // Inconsistent message versions.
+        let messages_listing = MessagesListing {
+            version: MessagesListingVersion::V1_0,
+            messages: vec![
+                make_v1_0_message(
+                    0x20000100001u64,
+                    [
+                        AttributeV1_0::Subject("Hello".to_string()),
+                        AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
+                            NaiveDate::from_ymd_opt(2007, 12, 13).unwrap(),
+                            NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
+                        ))),
+                        AttributeV1_0::SenderName("Jamie".to_string()),
+                        AttributeV1_0::SenderAddressing("+1-987-6543210".to_string()),
+                        AttributeV1_0::RecipientAddressing(vec!["+1-0123-456789".to_string()]),
+                        AttributeV1_0::Type(MessageType::SmsGsm),
+                        AttributeV1_0::Size(256u64),
+                        AttributeV1_0::AttachmentSize(0u64),
+                        AttributeV1_0::Priority(false),
+                        AttributeV1_0::Read(true),
+                        AttributeV1_0::Sent(false),
+                        AttributeV1_0::Protected(false),
+                    ],
+                ),
+                make_v1_1_message(
+                    0x20000100001u64,
+                    [
                         AttributeV1_0::Subject("Welcome Clara Nicole".to_string()),
                         AttributeV1_0::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                             NaiveDate::from_ymd_opt(2014, 07, 06).unwrap(),
@@ -1104,11 +1153,11 @@ mod tests {
                         AttributeV1_0::Read(false),
                         AttributeV1_0::Sent(false),
                         AttributeV1_0::Protected(false),
-                    ]),
-                    HashSet::from([
+                    ],
+                    [
                         AttributeV1_1::ConversationId(0xE1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4),
                         AttributeV1_1::Direction(Direction::Incoming),
-                    ]),
+                    ],
                 ),
             ],
         };
@@ -1128,11 +1177,12 @@ mod tests {
         </MAP-msg-listing>"#;
         let v1_1_listing =
             MessagesListing::parse(Cursor::new(v1_1_xml)).expect("valid v1.1 listing");
-        let Message::V1_1 { attrs_v1_0, .. } = &v1_1_listing.messages[0] else {
-            panic!("expected v1.1 message");
-        };
+        let v1_1_msg = &v1_1_listing.messages()[0];
+        assert_eq!(v1_1_msg.version(), MessagesListingVersion::V1_1);
         assert!(
-            attrs_v1_0.iter().any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected))
+            v1_1_msg
+                .v1_0_attributes()
+                .any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected))
         );
         let mut v1_1_buf = Vec::new();
         v1_1_listing.build(&mut v1_1_buf).expect("v1.1 build should succeed");
@@ -1149,10 +1199,13 @@ mod tests {
         </MAP-msg-listing>"#;
         let v1_0_listing =
             MessagesListing::parse(Cursor::new(v1_0_xml)).expect("valid v1.0 listing");
-        let Message::V1_0 { attrs } = &v1_0_listing.messages[0] else {
-            panic!("expected v1.0 message");
-        };
-        assert!(attrs.iter().any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected)));
+        let v1_0_msg = &v1_0_listing.messages()[0];
+        assert_eq!(v1_0_msg.version(), MessagesListingVersion::V1_0);
+        assert!(
+            v1_0_msg
+                .v1_0_attributes()
+                .any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected))
+        );
         let mut v1_0_buf = Vec::new();
         v1_0_listing.build(&mut v1_0_buf).expect("v1.0 build should succeed");
         assert!(
@@ -1174,12 +1227,11 @@ mod tests {
         let listing = MessagesListing::parse(Cursor::new(xml)).expect("valid listing");
         assert_eq!(listing.messages.len(), 2);
 
-        let extract_datetime = |msg: &Message| match msg {
-            Message::V1_1 { attrs_v1_0, .. } => attrs_v1_0.iter().find_map(|a| match a {
+        let extract_datetime = |msg: &Message| {
+            msg.v1_0_attributes().find_map(|a| match a {
                 AttributeV1_0::Datetime(dt) => Some(*dt),
                 _ => None,
-            }),
-            _ => None,
+            })
         };
 
         let expected_first = MapTimestamp::Offset(
@@ -1217,20 +1269,255 @@ mod tests {
         </MAP-msg-listing>"#;
         let v1_0_listing =
             MessagesListing::parse(Cursor::new(v1_0_xml)).expect("valid v1.0 listing");
-        let Message::V1_0 { attrs } = &v1_0_listing.messages[0] else {
-            panic!("expected v1.0 message");
-        };
+        let msg = &v1_0_listing.messages()[0];
+        assert_eq!(msg.version(), MessagesListingVersion::V1_0);
         assert!(
-            attrs.iter().any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected_first))
+            msg.v1_0_attributes()
+                .any(|a| matches!(a, AttributeV1_0::Datetime(dt) if *dt == expected_first))
         );
         let mut v1_0_buf = Vec::new();
         v1_0_listing.build(&mut v1_0_buf).expect("v1.0 build should succeed");
         assert!(String::from_utf8(v1_0_buf).unwrap().contains("datetime=\"20140706T095000+0530\""));
+    }
 
-        let invalid_dt_xml = r#"<MAP-msg-listing version="1.0">
-            <msg handle="1" subject="A" datetime="20140706T095000Z" recipient_addressing="+123" type="SMS_GSM" size="10"/>
+    #[test]
+    fn parse_parameter_mask_filtered_messages() {
+        let v1_0_handle_only =
+            r#"<MAP-msg-listing version="1.0"><msg handle="1"/></MAP-msg-listing>"#;
+        let parsed = MessagesListing::parse(Cursor::new(v1_0_handle_only))
+            .expect("handle-only v1.0 listing should succeed");
+        assert_eq!(parsed.messages().len(), 1);
+        let msg = &parsed.messages()[0];
+        assert_eq!(msg.version(), MessagesListingVersion::V1_0);
+        assert_eq!(msg.handle(), 1);
+        assert_eq!(msg.v1_0_attributes().count(), 1);
+        assert_eq!(msg.v1_1_attributes().count(), 0);
+
+        let v1_1_missing_direction = r#"<MAP-msg-listing version="1.1">
+            <msg handle="20000100001" subject="A" datetime="20140706T095000" recipient_addressing="" type="IM" size="256" conversation_id="E1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4"/>
         </MAP-msg-listing>"#;
-        let _ = MessagesListing::parse(Cursor::new(invalid_dt_xml))
-            .expect_err("invalid datetime should fail");
+        let parsed = MessagesListing::parse(Cursor::new(v1_1_missing_direction))
+            .expect("ParameterMask-filtered v1.1 listing should succeed");
+        assert_eq!(parsed.messages().len(), 1);
+    }
+
+    #[test]
+    fn parse_ignores_unknown_attributes_and_unparsable_optional_values() {
+        let v1_0_xml = r#"<MAP-msg-listing version="1.0">
+            <msg handle="1" thisisrandom="ignored" direction="outgoing" datetime="20140706T095000Z" size="not_a_num" type="UNKNOWN"/>
+        </MAP-msg-listing>"#;
+        let parsed_v1_0 = MessagesListing::parse(Cursor::new(v1_0_xml))
+            .expect("unknown and unparsable optional attrs should be ignored in v1.0");
+        let msg_v1_0 = &parsed_v1_0.messages()[0];
+        assert_eq!(msg_v1_0.version(), MessagesListingVersion::V1_0);
+        assert_eq!(msg_v1_0.handle(), 1);
+        assert_eq!(msg_v1_0.v1_0_attributes().count(), 1);
+
+        let v1_1_xml = r#"<MAP-msg-listing version="1.1">
+            <msg handle="2" subject="Ok" unknown_attr="ignored" datetime="bad" conversation_id="short" direction="sideways"/>
+        </MAP-msg-listing>"#;
+        let parsed_v1_1 = MessagesListing::parse(Cursor::new(v1_1_xml))
+            .expect("unknown and unparsable optional attrs should be ignored in v1.1");
+        let msg_v1_1 = &parsed_v1_1.messages()[0];
+        assert_eq!(msg_v1_1.version(), MessagesListingVersion::V1_1);
+        assert_eq!(msg_v1_1.handle(), 2);
+        assert_eq!(msg_v1_1.v1_0_attributes().count(), 2);
+        assert!(msg_v1_1.v1_0_attributes().any(|a| matches!(a, AttributeV1_0::Handle(2))));
+        assert!(
+            msg_v1_1.v1_0_attributes().any(|a| matches!(a, AttributeV1_0::Subject(s) if s == "Ok"))
+        );
+        assert_eq!(msg_v1_1.v1_1_attributes().count(), 0);
+
+        let unknown = OwnedAttribute::new(xml::name::OwnedName::local("unknown"), "v".to_string());
+        let _ = AttributeV1_0::try_from(&unknown).expect_err("TryFrom rejects unknown v1.0 attr");
+        let _ = AttributeV1_1::try_from(&unknown).expect_err("TryFrom rejects unknown v1.1 attr");
+    }
+
+    #[test]
+    fn parse_rejects_nested_and_trailing_elements_and_duplicate_attrs() {
+        let nested_xml = r#"<MAP-msg-listing version="1.0"><msg handle="1"><msg handle="2"/></msg></MAP-msg-listing>"#;
+        assert!(matches!(
+            MessagesListing::parse(Cursor::new(nested_xml)),
+            Err(Error::InvalidData(_))
+        ));
+
+        let trailing_xml = r#"<MAP-msg-listing version="1.0"><msg handle="1"/></MAP-msg-listing><msg handle="2"/>"#;
+        let _ = MessagesListing::parse(Cursor::new(trailing_xml))
+            .expect_err("trailing element after closing tag should fail");
+
+        let make_msg_event = |attrs: Vec<(&str, &str)>| XmlEvent::StartElement {
+            name: xml::name::OwnedName::local(MESSAGE_ELEM),
+            attributes: attrs
+                .into_iter()
+                .map(|(k, v)| OwnedAttribute::new(xml::name::OwnedName::local(k), v.to_string()))
+                .collect(),
+            namespace: xml::namespace::Namespace::empty(),
+        };
+
+        let dup_v1_0 =
+            make_msg_event(vec![(HANDLE_ATTR, "1"), (SIZE_ATTR, "bad"), (SIZE_ATTR, "10")]);
+        assert!(matches!(
+            Message::try_from((dup_v1_0, MessagesListingVersion::V1_0)),
+            Err(Error::DuplicateData(ref attr)) if attr == SIZE_ATTR
+        ));
+
+        let dup_v1_1 = make_msg_event(vec![
+            (HANDLE_ATTR, "1"),
+            (DIRECTION_ATTR, "bad"),
+            (DIRECTION_ATTR, "incoming"),
+        ]);
+        assert!(matches!(
+            Message::try_from((dup_v1_1, MessagesListingVersion::V1_1)),
+            Err(Error::DuplicateData(ref attr)) if attr == DIRECTION_ATTR
+        ));
+    }
+
+    #[test]
+    fn validate_and_build_version_checks() {
+        let v1_0_im =
+            r#"<MAP-msg-listing version="1.0"><msg handle="1" type="IM"/></MAP-msg-listing>"#;
+        let _ = MessagesListing::parse(Cursor::new(v1_0_im))
+            .expect_err("type=IM must be rejected in v1.0");
+
+        let built_v1_0_im = MessagesListing {
+            version: MessagesListingVersion::V1_0,
+            messages: vec![Message {
+                version: MessagesListingVersion::V1_0,
+                attrs_v1_0: HashSet::from([
+                    AttributeV1_0::Handle(1),
+                    AttributeV1_0::Type(MessageType::Im),
+                ]),
+                attrs_v1_1: HashSet::new(),
+            }],
+        };
+        let mut buf = Vec::new();
+        let _ = built_v1_0_im.build(&mut buf).expect_err("v1.0 build must reject type=IM");
+        assert!(buf.is_empty());
+
+        let mismatched_v1_0 = MessagesListing {
+            version: MessagesListingVersion::V1_0,
+            messages: vec![make_v1_1_message(
+                1,
+                [],
+                [AttributeV1_1::Direction(Direction::Incoming)],
+            )],
+        };
+        let _ = mismatched_v1_0.build(&mut buf).expect_err("v1.0 listing must reject v1.1 message");
+        assert!(buf.is_empty());
+
+        let mismatched_v1_1 = MessagesListing {
+            version: MessagesListingVersion::V1_1,
+            messages: vec![Message::v1_0(1)],
+        };
+        let _ = mismatched_v1_1.build(&mut buf).expect_err("v1.1 listing must reject v1.0 message");
+        assert!(buf.is_empty());
+
+        // Unparsable `handle` must fail parsing rather than being ignored.
+        let bad_handle =
+            r#"<MAP-msg-listing version="1.0"><msg handle="not_hex"/></MAP-msg-listing>"#;
+        let _ = MessagesListing::parse(Cursor::new(bad_handle))
+            .expect_err("unparsable handle must be rejected");
+
+        // Missing `handle` must fail parsing in v1.1 and building with MissingData.
+        let missing_v1_1_handle =
+            r#"<MAP-msg-listing version="1.1"><msg subject="No handle"/></MAP-msg-listing>"#;
+        assert!(matches!(
+            MessagesListing::parse(Cursor::new(missing_v1_1_handle)),
+            Err(Error::MissingData(ref attr)) if attr == HANDLE_ATTR
+        ));
+
+        let missing_build_handle = MessagesListing {
+            version: MessagesListingVersion::V1_1,
+            messages: vec![Message {
+                version: MessagesListingVersion::V1_1,
+                attrs_v1_0: HashSet::from([AttributeV1_0::Subject("No handle".to_string())]),
+                attrs_v1_1: HashSet::new(),
+            }],
+        };
+        assert!(matches!(
+            missing_build_handle.build(&mut buf),
+            Err(Error::MissingData(ref attr)) if attr == HANDLE_ATTR
+        ));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn public_message_and_listing_api() {
+        // Test Message::v1_0 construction and attribute insertion/validation.
+        let mut msg_v1_0 = Message::v1_0(0x10);
+        assert_eq!(msg_v1_0.version(), MessagesListingVersion::V1_0);
+        assert_eq!(msg_v1_0.handle(), 0x10);
+
+        msg_v1_0
+            .try_add_v1_0_attribute(AttributeV1_0::Subject("Original".to_string()))
+            .expect("first subject should succeed");
+        assert!(matches!(
+            msg_v1_0.try_add_v1_0_attribute(AttributeV1_0::Subject("Duplicate".to_string())),
+            Err(Error::DuplicateData(ref attr)) if attr == SUBJECT_ATTR
+        ));
+        // Existing subject must not be overwritten on duplicate rejection.
+        assert!(
+            msg_v1_0
+                .v1_0_attributes()
+                .any(|a| matches!(a, AttributeV1_0::Subject(s) if s == "Original"))
+        );
+        // Handle was already added at construction, so adding another handle must fail without
+        // overwriting the existing handle.
+        assert!(matches!(
+            msg_v1_0.try_add_v1_0_attribute(AttributeV1_0::Handle(0x20)),
+            Err(Error::DuplicateData(ref attr)) if attr == HANDLE_ATTR
+        ));
+        assert_eq!(msg_v1_0.handle(), 0x10);
+
+        let _ = msg_v1_0
+            .try_add_v1_0_attribute(AttributeV1_0::Type(MessageType::Im))
+            .expect_err("v1.0 message must reject MessageType::Im");
+        let _ = msg_v1_0
+            .try_add_v1_1_attribute(AttributeV1_1::Direction(Direction::Incoming))
+            .expect_err("v1.0 message must reject v1.1 attributes");
+
+        // Test Message::v1_1 construction, attribute insertion, and MessagesListing builder API.
+        let mut msg_v1_1 = Message::v1_1(0x20);
+        assert_eq!(msg_v1_1.version(), MessagesListingVersion::V1_1);
+        assert_eq!(msg_v1_1.handle(), 0x20);
+        msg_v1_1
+            .try_add_v1_0_attribute(AttributeV1_0::Type(MessageType::Im))
+            .expect("v1.1 message allows MessageType::Im");
+        msg_v1_1
+            .try_add_v1_1_attribute(AttributeV1_1::Direction(Direction::Outgoing))
+            .expect("first direction should succeed");
+        assert!(matches!(
+            msg_v1_1.try_add_v1_1_attribute(AttributeV1_1::Direction(Direction::Incoming)),
+            Err(Error::DuplicateData(ref attr)) if attr == DIRECTION_ATTR
+        ));
+        assert!(
+            msg_v1_1
+                .v1_1_attributes()
+                .any(|a| matches!(a, AttributeV1_1::Direction(Direction::Outgoing)))
+        );
+
+        let mut listing = MessagesListing::new(MessagesListingVersion::V1_1);
+        assert_eq!(listing.version(), MessagesListingVersion::V1_1);
+        assert!(listing.messages().is_empty());
+        let _ =
+            listing.try_add_message(msg_v1_0).expect_err("v1.1 listing must reject v1.0 message");
+        listing.try_add_message(msg_v1_1).expect("v1.1 message should succeed");
+        assert_eq!(listing.messages().len(), 1);
+
+        let mut buf = Vec::new();
+        listing.build(&mut buf).expect("build should succeed");
+        let reparsed = MessagesListing::parse(Cursor::new(buf)).expect("reparse should succeed");
+        assert_eq!(reparsed.version(), MessagesListingVersion::V1_1);
+        assert_eq!(reparsed.messages().len(), 1);
+        let parsed_msg = &reparsed.messages()[0];
+        assert_eq!(parsed_msg.handle(), 0x20);
+        assert!(
+            parsed_msg.v1_0_attributes().any(|a| matches!(a, AttributeV1_0::Type(MessageType::Im)))
+        );
+        assert!(
+            parsed_msg
+                .v1_1_attributes()
+                .any(|a| matches!(a, AttributeV1_1::Direction(Direction::Outgoing)))
+        );
     }
 }

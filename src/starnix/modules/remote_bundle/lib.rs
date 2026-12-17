@@ -1095,8 +1095,6 @@ mod test {
         let invalid_name_deserializes = Metadata::deserialize(&invalid_name_bytes).is_ok();
         let invalid_name_proxy = serve_bundle_dir(&scope, invalid_name_bytes);
 
-        // `ext4_metadata::Metadata::deserialize` does not enforce `NAME_MAX`, so an entry name
-        // exceeding `NAME_MAX` bytes always mounts and directly exercises `readdir` validation.
         let overlong_name = "a".repeat(NAME_MAX as usize + 1);
         let overlong_name_bytes = encode_raw_metadata(&[
             RawNode::new(
@@ -1106,6 +1104,7 @@ mod test {
             ),
             RawNode::new(3, RawNodeInfo::File, S_IFREG | 0o644),
         ]);
+        let overlong_name_deserializes = Metadata::deserialize(&overlong_name_bytes).is_ok();
         let overlong_name_proxy = serve_bundle_dir(&scope, overlong_name_bytes);
 
         spawn_kernel_and_run(async move |current_task| {
@@ -1146,41 +1145,28 @@ mod test {
                 );
             }
 
-            let invalid_name_mount = RemoteBundle::new_fs_in_base(
-                kernel,
-                &invalid_name_proxy,
-                options(),
-                fio::PERM_READABLE,
-            );
-            if invalid_name_deserializes {
-                let fs = invalid_name_mount
-                    .expect("mount should succeed when Metadata::deserialize accepts input");
-                let ns = Namespace::new(fs);
-                let root = ns.root();
-                let opened_root =
-                    root.open(current_task, OpenFlags::RDONLY).expect("open root failed");
-                let mut sink = TestDirentSink::new();
-                assert_eq!(opened_root.readdir(current_task, &mut sink), Err(errno!(EIO)));
-            } else {
-                let err = invalid_name_mount.err().expect("expected deserialization error");
-                assert!(
-                    err.chain().any(|cause| cause.is::<MetadataError>()),
-                    "expected MetadataError for invalid entry name, got: {err:#}"
-                );
+            for (case_name, deserializes, proxy) in [
+                ("invalid entry name", invalid_name_deserializes, &invalid_name_proxy),
+                ("overlong entry name", overlong_name_deserializes, &overlong_name_proxy),
+            ] {
+                let mount =
+                    RemoteBundle::new_fs_in_base(kernel, proxy, options(), fio::PERM_READABLE);
+                if deserializes {
+                    let fs = mount
+                        .expect("mount should succeed when Metadata::deserialize accepts input");
+                    let ns = Namespace::new(fs);
+                    let opened_root =
+                        ns.root().open(current_task, OpenFlags::RDONLY).expect("open root failed");
+                    let mut sink = TestDirentSink::new();
+                    assert_eq!(opened_root.readdir(current_task, &mut sink), Err(errno!(EIO)));
+                } else {
+                    let err = mount.err().expect("expected deserialization error");
+                    assert!(
+                        err.chain().any(|cause| cause.is::<MetadataError>()),
+                        "expected MetadataError for {case_name}, got: {err:#}"
+                    );
+                }
             }
-
-            let overlong_fs = RemoteBundle::new_fs_in_base(
-                kernel,
-                &overlong_name_proxy,
-                options(),
-                fio::PERM_READABLE,
-            )
-            .expect("overlong entry name bundle should mount");
-            let overlong_ns = Namespace::new(overlong_fs);
-            let overlong_root =
-                overlong_ns.root().open(current_task, OpenFlags::RDONLY).expect("open root failed");
-            let mut overlong_sink = TestDirentSink::new();
-            assert_eq!(overlong_root.readdir(current_task, &mut overlong_sink), Err(errno!(EIO)));
         })
         .await;
 

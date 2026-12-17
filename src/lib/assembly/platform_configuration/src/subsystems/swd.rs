@@ -22,6 +22,10 @@ const CUP_PUBLIC_KEY_MAX_SIZE: u32 = 512;
 // Value of fuchsia.pkgcache.PostCommitGcEarliestBootSeconds that disables post-commit garbage
 // collection in pkg-cache, which treats any negative value as disabled.
 const POST_COMMIT_GC_DISABLED: i32 = -1;
+// Extra concurrency headroom for system-updater's ConcurrentBlobFetches above pkg-cache's
+// BlobFetchConcurrencyLimit so pkg-cache's fetch queue stays fed across IPC/presence checks,
+// image staging, and recovery blob verification (matches the 2 vs. 5 component defaults).
+const SYSTEM_UPDATER_CONCURRENT_BLOB_FETCHES_HEADROOM: u16 = 3;
 
 /// SWD Configuration implementation detail which clarifies different subsystem behavior, derived
 /// from the PolicyLabels
@@ -149,6 +153,36 @@ impl DefineSubsystemConfiguration<(&SwdConfig, &VolumeConfig)> for SwdSubsystemC
             "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
             Config::new(ConfigValueType::Int32, post_commit_gc_earliest_boot_seconds.into()),
         )?;
+
+        if let Some(limit) = subsystem_config.blob_fetch_concurrency_limit {
+            context.ensure_feature_set_level(
+                &[FeatureSetLevel::Standard, FeatureSetLevel::Utility],
+                "Blob fetch concurrency limit",
+            )?;
+            builder.set_config_capability(
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+                Config::new(ConfigValueType::Uint16, limit.get().into()),
+            )?;
+            builder.set_config_capability(
+                "fuchsia.system-updater.ConcurrentBlobFetches",
+                Config::new(
+                    ConfigValueType::Uint16,
+                    limit
+                        .get()
+                        .saturating_add(SYSTEM_UPDATER_CONCURRENT_BLOB_FETCHES_HEADROOM)
+                        .into(),
+                ),
+            )?;
+        } else {
+            builder.set_config_capability(
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+                Config::new_void(),
+            )?;
+            builder.set_config_capability(
+                "fuchsia.system-updater.ConcurrentBlobFetches",
+                Config::new_void(),
+            )?;
+        }
 
         let delivery_blob_type =
             subsystem_config.delivery_blob_type.unwrap_or(DEFAULT_DELIVERY_BLOB_TYPE);
@@ -434,6 +468,8 @@ mod tests {
     use super::*;
     use crate::subsystems::ConfigurationBuilderImpl;
     use assembly_config_schema::platform_settings::swd_config::CupPublicKey;
+    use std::num::NonZeroU16;
+    use test_case::test_case;
 
     #[test]
     fn test_swd_config_default_from_build_type_eng() {
@@ -1085,5 +1121,96 @@ mod tests {
                 "unexpected null_update_committer for {level:?}"
             );
         }
+    }
+
+    #[test_case(FeatureSetLevel::Standard)]
+    #[test_case(FeatureSetLevel::Utility)]
+    fn test_blob_fetch_concurrency_limit_config(feature_set_level: FeatureSetLevel) {
+        // Guards that `system-updater` gets +3 headroom above `pkg-cache`'s limit on both
+        // supported feature set levels so `pkg-cache`'s fetch queue stays fed.
+        let tempdir = tempfile::tempdir().unwrap();
+        let gendir = Utf8PathBuf::from_path_buf(tempdir.path().to_path_buf()).unwrap();
+        let context = ConfigurationContext {
+            feature_set_level: &feature_set_level,
+            gendir,
+            ..ConfigurationContext::default_for_tests()
+        };
+        let config =
+            SwdConfig { blob_fetch_concurrency_limit: NonZeroU16::new(8), ..Default::default() };
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        SwdSubsystemConfig::define_configuration(
+            &context,
+            &(&config, &VolumeConfig::Fxfs),
+            &mut builder,
+        )
+        .unwrap();
+        let completed = builder.build();
+        assert_eq!(
+            completed.configuration_capabilities.get("fuchsia.pkgcache.BlobFetchConcurrencyLimit"),
+            Some(&Config::new(ConfigValueType::Uint16, 8u16.into())),
+        );
+        assert_eq!(
+            completed
+                .configuration_capabilities
+                .get("fuchsia.system-updater.ConcurrentBlobFetches"),
+            Some(&Config::new(ConfigValueType::Uint16, 11u16.into())),
+        );
+    }
+
+    #[test]
+    fn test_blob_fetch_concurrency_limit_config_saturates() {
+        // Guards that adding `system-updater` headroom saturates at `u16::MAX` rather than
+        // overflowing when a product sets the maximum possible limit.
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Utility,
+            ..ConfigurationContext::default_for_tests()
+        };
+        let max_config = SwdConfig {
+            blob_fetch_concurrency_limit: NonZeroU16::new(u16::MAX),
+            ..Default::default()
+        };
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        SwdSubsystemConfig::define_configuration(
+            &context,
+            &(&max_config, &VolumeConfig::Fxfs),
+            &mut builder,
+        )
+        .unwrap();
+        let completed = builder.build();
+        assert_eq!(
+            completed.configuration_capabilities.get("fuchsia.pkgcache.BlobFetchConcurrencyLimit"),
+            Some(&Config::new(ConfigValueType::Uint16, u16::MAX.into())),
+        );
+        assert_eq!(
+            completed
+                .configuration_capabilities
+                .get("fuchsia.system-updater.ConcurrentBlobFetches"),
+            Some(&Config::new(ConfigValueType::Uint16, u16::MAX.into())),
+        );
+    }
+
+    #[test_case(FeatureSetLevel::Bootstrap)]
+    #[test_case(FeatureSetLevel::Embeddable)]
+    fn test_blob_fetch_concurrency_limit_config_disallowed_feature_set_levels(
+        feature_set_level: FeatureSetLevel,
+    ) {
+        // Guards that configuring blob fetch concurrency fails assembly on feature set levels
+        // without the SWD components rather than silently accepting an ineffective setting.
+        let context = ConfigurationContext {
+            feature_set_level: &feature_set_level,
+            build_type: &BuildType::Eng,
+            ..ConfigurationContext::default_for_tests()
+        };
+        let config =
+            SwdConfig { blob_fetch_concurrency_limit: NonZeroU16::new(8), ..Default::default() };
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        assert!(
+            SwdSubsystemConfig::define_configuration(
+                &context,
+                &(&config, &VolumeConfig::Fxfs),
+                &mut builder,
+            )
+            .is_err()
+        );
     }
 }

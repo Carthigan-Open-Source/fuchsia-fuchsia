@@ -95,55 +95,18 @@ async fn test_stats_returns_default_values() -> Result<()> {
     Ok(())
 }
 
+// The deprecated GetPowerElements still replies (with an empty table) rather than closing the
+// channel. That no token is handed out is enforced by the FIDL schema.
 #[fuchsia::test]
-async fn test_activity_governor_returns_expected_power_elements() -> Result<()> {
+async fn test_activity_governor_returns_no_power_element_tokens() -> Result<()> {
     let (realm, _) = create_realm().await?;
     let suspend_device = realm.connect_to_protocol::<tsc::DeviceMarker>().await?;
     set_up_default_suspender(&suspend_device).await;
 
     let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
-    let power_elements = activity_governor.get_power_elements().await?;
-
-    let aa_element = power_elements.application_activity.unwrap();
-    let aa_assertive_token = aa_element.assertive_dependency_token.unwrap();
-    assert!(!aa_assertive_token.is_invalid());
+    let fsystem::PowerElements { .. } = activity_governor.get_power_elements().await?;
 
     Ok(())
-}
-
-async fn create_suspend_topology(
-    realm: &RealmProxyClient,
-) -> Result<(fbroker::TopologyProxy, Arc<PowerElementContext>)> {
-    let topology = realm.connect_to_protocol::<fbroker::TopologyMarker>().await?;
-    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
-    let power_elements = activity_governor.get_power_elements().await?;
-    let aa_token = power_elements.application_activity.unwrap().assertive_dependency_token.unwrap();
-
-    let (element_runner_client, element_runner) =
-        create_endpoints::<fbroker::ElementRunnerMarker>();
-    let suspend_controller = Arc::new(
-        PowerElementContext::builder(
-            &topology,
-            "suspend_controller",
-            &[0, 1],
-            element_runner_client,
-        )
-        .dependencies(vec![fbroker::LevelDependency {
-            dependent_level: Some(1),
-            requires_token: Some(aa_token),
-            requires_level_by_preference: Some(vec![1]),
-            ..Default::default()
-        }])
-        .build()
-        .await?,
-    );
-    let sc_context = suspend_controller.clone();
-    fasync::Task::local(async move {
-        sc_context.run(element_runner, None /* inspect_node */, None /* update_fn */).await;
-    })
-    .detach();
-
-    Ok((topology, suspend_controller))
 }
 
 /// Acquires a lease on `controller` at `level` over an already-connected
@@ -286,8 +249,8 @@ async fn test_activity_governor_increments_suspend_success_on_application_activi
     assert_eq!(None, current_stats.last_time_in_suspend);
     assert_eq!(Some(0), current_stats.total_time_in_suspend);
 
-    let (topology, suspend_controller) = create_suspend_topology(&realm).await?;
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
     let boot_control = realm.connect_to_protocol::<fsystem::BootControlMarker>().await?;
     let () = boot_control.set_boot_complete().await.expect("SetBootComplete should have succeeded");
 
@@ -321,10 +284,20 @@ async fn test_activity_governor_increments_suspend_success_on_application_activi
                 "1": {
                     ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
+                "2": {
+                    ref fobs::WAKE_LEASE_CREATED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
+                "3": {
+                    ref fobs::WAKE_LEASE_SATISFIED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
                  "fuchsia.inspect.Stats": contains {},
             },
             "suspend_events_stats": contains {},
-            ref fobs::WAKE_LEASES_NODE: contains { active_count: 0u64 },
+            ref fobs::WAKE_LEASES_NODE: contains { active_count: 1u64 },
             config: {
                 use_suspender: true,
                 wait_for_suspending_token: false,
@@ -371,7 +344,9 @@ async fn test_activity_governor_increments_suspend_success_on_application_activi
         .unwrap();
 
     // Take a lease to prevent the system from suspending again before we can check Inspect.
-    let keep_awake_lease = lease(&topology, &suspend_controller, 1).await?;
+    // Reuse the connection: the request must reach SAG within its 100 ms Suspending hold window,
+    // and opening a new connection adds routing latency.
+    let keep_awake_lease = activity_governor.take_application_activity_lease("test_lease").await?;
 
     let current_stats = stats.watch().await?;
     assert_eq!(Some(1), current_stats.success_count);
@@ -420,42 +395,39 @@ async fn test_activity_governor_increments_suspend_success_on_application_activi
                 ref fobs::SUSPEND_LAST_DURATION: 1u64,
             },
             ref fobs::SUSPEND_EVENTS_NODE: contains {
-                "2": {
-                    ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
-                 },
-                "3": {
-                    ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
-                 },
                 "4": {
-                    ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_DROPPED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
                 },
                 "5": {
-                    ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
-                },
-                "6": {
-                    ref fobs::SUSPEND_RESUMED_AT: AnyProperty,
-                    ref fobs::SUSPEND_LAST_TIMESTAMP: AnyProperty,
-                    ref fobs::SUSPEND_CUMULATIVE_DURATION: AnyProperty,
-                },
-                "7": {
-                    ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty,
-                },
-                "8": {
-                    ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty,
-                 },
-                "9": {
-                    ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
-                 },
-                "10": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "11": {
+                "6": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "12": {
+                "7": {
                     ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
                 },
-                "13": {
+                "8": {
+                    ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
+                },
+                // Events 9 to 14 are checked below.
+                "15": {
+                    ref fobs::WAKE_LEASE_DROPPED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 1u64,
+                },
+                "16": {
+                    ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
+                 },
+                "17": {
+                    ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
+                 },
+                "18": {
+                    ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
+                },
+                "19": {
                     ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
                 },
                 "fuchsia.inspect.Stats": contains {},
@@ -477,6 +449,37 @@ async fn test_activity_governor_increments_suspend_success_on_application_activi
             },
             "fuchsia.inspect.Stats": contains {},
         }
+    );
+
+    // SAG handles the request for `keep_awake_lease` while it resumes, so the events of the
+    // resume and the events of the lease can interleave.
+    assert_suspend_events_interleave(
+        &get_diagnostics_hierarchy_for(&activity_governor_moniker).await?,
+        9,
+        vec![
+            vec![
+                tree_assertion!(event: {
+                    ref fobs::SUSPEND_RESUMED_AT: AnyProperty,
+                    ref fobs::SUSPEND_LAST_TIMESTAMP: AnyProperty,
+                    ref fobs::SUSPEND_CUMULATIVE_DURATION: AnyProperty,
+                }),
+                tree_assertion!(event: { ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty }),
+                tree_assertion!(event: { ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty }),
+                tree_assertion!(event: { ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty }),
+            ],
+            vec![
+                tree_assertion!(event: {
+                    ref fobs::WAKE_LEASE_CREATED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 1u64,
+                }),
+                tree_assertion!(event: {
+                    ref fobs::WAKE_LEASE_SATISFIED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 1u64,
+                }),
+            ],
+        ],
     );
 
     // Suspend again and check if the success counter increments.
@@ -524,30 +527,30 @@ async fn test_activity_governor_increments_suspend_success_on_application_activi
                 ref fobs::SUSPEND_LAST_DURATION: 1u64,
             },
             ref fobs::SUSPEND_EVENTS_NODE: contains {
-                "14": {
+                "20": {
                     ref fobs::SUSPEND_RESUMED_AT: AnyProperty,
                     ref fobs::SUSPEND_LAST_TIMESTAMP: 3u64,
                     ref fobs::SUSPEND_CUMULATIVE_DURATION: 5u64,
                 },
-                "15": {
+                "21": {
                     ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty,
                 },
-                "16": {
+                "22": {
                     ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "17": {
+                "23": {
                     ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "18": {
+                "24": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "19": {
+                "25": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "20": {
+                "26": {
                     ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
                 },
-                "21": {
+                "27": {
                     ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
                 },
                 "fuchsia.inspect.Stats": contains {},
@@ -592,8 +595,8 @@ async fn test_activity_governor_increments_fail_count_on_suspend_error() -> Resu
         .unwrap()
         .unwrap();
 
-    let (topology, suspend_controller) = create_suspend_topology(&realm).await?;
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
     let boot_control = realm.connect_to_protocol::<fsystem::BootControlMarker>().await?;
     let () = boot_control.set_boot_complete().await.expect("SetBootComplete should have succeeded");
 
@@ -627,10 +630,20 @@ async fn test_activity_governor_increments_fail_count_on_suspend_error() -> Resu
                 "1": {
                     ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
+                "2": {
+                    ref fobs::WAKE_LEASE_CREATED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
+                "3": {
+                    ref fobs::WAKE_LEASE_SATISFIED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
                  "fuchsia.inspect.Stats": contains {},
             },
             "suspend_events_stats": contains {},
-            ref fobs::WAKE_LEASES_NODE: contains { active_count: 0u64 },
+            ref fobs::WAKE_LEASES_NODE: contains { active_count: 1u64 },
             config: {
                 use_suspender: true,
                 wait_for_suspending_token: false,
@@ -678,40 +691,45 @@ async fn test_activity_governor_increments_fail_count_on_suspend_error() -> Resu
                 ref fobs::SUSPEND_LAST_DURATION: -1i64,
             },
             ref fobs::SUSPEND_EVENTS_NODE: contains {
-                "2": {
-                    ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
-                 },
-                "3": {
-                    ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
-                 },
                 "4": {
-                    ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_DROPPED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
                 },
                 "5": {
-                    ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
-                },
-                "6": {
-                    ref fobs::SUSPEND_FAILED_AT: AnyProperty,
-                },
-                "7": {
-                    ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty,
-                },
-                "8": {
-                    ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty,
-                 },
-                "9": {
-                    ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
-                 },
-                "10": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "11": {
+                "6": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "12": {
+                "7": {
                     ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
                 },
+                "8": {
+                    ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
+                },
+                "9": {
+                    ref fobs::SUSPEND_FAILED_AT: AnyProperty,
+                },
+                "10": {
+                    ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty,
+                },
+                "11": {
+                    ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty,
+                 },
+                "12": {
+                    ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
+                 },
                 "13": {
+                    ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
+                 },
+                "14": {
+                    ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
+                 },
+                "15": {
+                    ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
+                },
+                "16": {
                     ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
                 },
                 "fuchsia.inspect.Stats": contains {},
@@ -756,8 +774,8 @@ async fn test_activity_governor_suspends_successfully_after_failure() -> Result<
         .unwrap()
         .unwrap();
 
-    let (topology, suspend_controller) = create_suspend_topology(&realm).await?;
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
     let boot_control = realm.connect_to_protocol::<fsystem::BootControlMarker>().await?;
     let () = boot_control.set_boot_complete().await.expect("SetBootComplete should have succeeded");
 
@@ -791,10 +809,20 @@ async fn test_activity_governor_suspends_successfully_after_failure() -> Result<
                 "1": {
                     ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
+                "2": {
+                    ref fobs::WAKE_LEASE_CREATED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
+                "3": {
+                    ref fobs::WAKE_LEASE_SATISFIED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
                 "fuchsia.inspect.Stats": contains {},
             },
             "suspend_events_stats": contains {},
-            ref fobs::WAKE_LEASES_NODE: contains { active_count: 0u64 },
+            ref fobs::WAKE_LEASES_NODE: contains { active_count: 1u64 },
             config: {
                 use_suspender: true,
                 wait_for_suspending_token: false,
@@ -842,40 +870,45 @@ async fn test_activity_governor_suspends_successfully_after_failure() -> Result<
                 ref fobs::SUSPEND_LAST_DURATION: -1i64,
             },
             ref fobs::SUSPEND_EVENTS_NODE: contains {
-                "2": {
+                "4": {
+                    ref fobs::WAKE_LEASE_DROPPED_AT: AnyProperty,
+                    ref fobs::WAKE_LEASE_ITEM_NAME: "test_lease",
+                    ref fobs::WAKE_LEASE_ITEM_ID: 0u64,
+                },
+                "5": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "3": {
+                "6": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "4": {
+                "7": {
                     ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
                  },
-                "5": {
+                "8": {
                    ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
                 },
-                "6": {
+                "9": {
                     ref fobs::SUSPEND_FAILED_AT: AnyProperty,
                 },
-                "7": {
+                "10": {
                     ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty,
                 },
-                "8": {
+                "11": {
                     ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "9": {
+                "12": {
                     ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "10": {
+                "13": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "11": {
+                "14": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "12": {
+                "15": {
                     ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
                 },
-                "13": {
+                "16": {
                     ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
                 },
                 "fuchsia.inspect.Stats": contains {},
@@ -936,30 +969,30 @@ async fn test_activity_governor_suspends_successfully_after_failure() -> Result<
                 ref fobs::SUSPEND_LAST_DURATION: 1u64,
             },
             ref fobs::SUSPEND_EVENTS_NODE: contains {
-                "14": {
+                "17": {
                     ref fobs::SUSPEND_RESUMED_AT: AnyProperty,
                     ref fobs::SUSPEND_LAST_TIMESTAMP: 2u64,
                     ref fobs::SUSPEND_CUMULATIVE_DURATION: 2u64,
                 },
-                "15": {
+                "18": {
                     ref fobs::SUSPEND_LOCK_DROPPED_AT: AnyProperty,
                 },
-                "16": {
+                "19": {
                     ref fobs::RESUME_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "17": {
+                "20": {
                     ref fobs::RESUME_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "18": {
+                "21": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_START_AT: AnyProperty,
                  },
-                "19": {
+                "22": {
                     ref fobs::SUSPEND_CALLBACK_PHASE_END_AT: AnyProperty,
                  },
-                "20": {
+                "23": {
                     ref fobs::SUSPEND_LOCK_ACQUIRED_AT: AnyProperty,
                 },
-                "21": {
+                "24": {
                    ref fobs::SUSPEND_ATTEMPTED_AT: AnyProperty,
                 },
                 "fuchsia.inspect.Stats": contains {},
@@ -1345,7 +1378,7 @@ async fn test_element_info_provider() -> Result<()> {
         .unwrap()
         .unwrap();
 
-    let (topology, suspend_controller) = create_suspend_topology(&realm).await?;
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
 
     let element_info_provider = realm
         .connect_to_service_instance::<fbroker::ElementInfoProviderServiceMarker>(
@@ -1453,7 +1486,7 @@ async fn test_element_info_provider() -> Result<()> {
 
     // Trigger "boot complete" logic.
     let boot_control = realm.connect_to_protocol::<fsystem::BootControlMarker>().await?;
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
 
     assert_eq!(aa_status.watch_power_level().await?.unwrap(), 1);
     let () = boot_control.set_boot_complete().await.expect("SetBootComplete should have succeeded");
@@ -1481,7 +1514,7 @@ async fn test_element_info_provider() -> Result<()> {
         .unwrap();
 
     // Raise Execution State to Active then drop to trigger a suspend.
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
     assert_eq!(es_status.watch_power_level().await?.unwrap(), 2);
     drop(suspend_lease);
 
@@ -1504,7 +1537,7 @@ async fn test_element_info_provider() -> Result<()> {
         .unwrap();
 
     // Raise Execution State to Active then drop to trigger a suspend.
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
     assert_eq!(es_status.watch_power_level().await?.unwrap(), 2);
     drop(suspend_lease);
 
@@ -2108,6 +2141,34 @@ async fn get_diagnostics_hierarchy_for(moniker: &str) -> Result<DiagnosticsHiera
         .ok_or_else(|| anyhow::anyhow!("expected one inspect hierarchy"))
         .unwrap();
     Ok(inspect)
+}
+
+/// Asserts that the events in SAG's suspend event log, starting at index `first`, match
+/// `sequences`, with each sequence in order. Events of different sequences may interleave.
+///
+/// Each assertion is for a node named `event`.
+fn assert_suspend_events_interleave(
+    inspect: &DiagnosticsHierarchy,
+    first: usize,
+    sequences: Vec<Vec<TreeAssertion>>,
+) {
+    let count: usize = sequences.iter().map(Vec::len).sum();
+    let mut remaining: Vec<&[TreeAssertion]> = sequences.iter().map(Vec::as_slice).collect();
+    for index in first..first + count {
+        let node = inspect
+            .get_child_by_path(&[fobs::SUSPEND_EVENTS_NODE, &index.to_string()])
+            .unwrap_or_else(|| panic!("suspend event {index} not found"));
+        // Events are named by their index, which depends on how the sequences interleave.
+        let event =
+            DiagnosticsHierarchy::new("event", node.properties.clone(), node.children.clone());
+        let sequence = remaining
+            .iter_mut()
+            .find(|sequence| {
+                sequence.first().is_some_and(|assertion| assertion.run(&event).is_ok())
+            })
+            .unwrap_or_else(|| panic!("unexpected suspend event {index}: {node:?}"));
+        *sequence = &sequence[1..];
+    }
 }
 
 // Ratio is in per-ten-thousands, valid values are [0, 10000].
@@ -4461,8 +4522,7 @@ async fn test_activity_governor_reports_on_suspend_blocker_stall(
         .await?
         .map_err(|e| anyhow::anyhow!("Register failed: {:?}", e))?;
 
-    let (topology, suspend_controller) = create_suspend_topology(&realm).await?;
-    let suspend_lease = lease(&topology, &suspend_controller, 1).await?;
+    let suspend_lease = activity_governor.take_application_activity_lease("test_lease").await?;
 
     let (terminal_client, mut terminal_stream) =
         fidl::endpoints::create_request_stream::<fstatecontrol::TerminalStateWatcherMarker>();
@@ -5006,8 +5066,16 @@ async fn test_activity_governor_application_activity_lease_before_sag_creation()
     let (cpu_driver_controller, _cpu_driver_power_level, _cpu_driver_task) =
         create_cpu_driver_topology(&realm).await.unwrap();
 
-    // Issue a take_application_activity_lease to ActivityGovernorRequestFrontend
-    let app_lease = activity_governor.take_application_activity_lease("early_app_lease").await?;
+    // Issue a take_application_activity_lease to ActivityGovernorRequestFrontend. It is not
+    // answered until SAG is created.
+    let mut app_lease = activity_governor.take_application_activity_lease("early_app_lease");
+    // Synchronize on the same channel with a request that is answered at once. When its reply
+    // arrives, the lease request has been handled, so an early answer would be seen.
+    assert_eq!(
+        activity_governor.register_suspend_blocker(Default::default()).await?,
+        Err(fsystem::RegisterSuspendBlockerError::InvalidArgs)
+    );
+    assert!((&mut app_lease).now_or_never().is_none());
 
     // Call add_execution_state_dependency to trigger create_sag.
     cpu_element_manager
@@ -5022,12 +5090,20 @@ async fn test_activity_governor_application_activity_lease_before_sag_creation()
         .unwrap()
         .unwrap();
 
+    // SAG replies once the lease is satisfied.
+    let app_lease = app_lease.await?;
     let server_token_koid = &app_lease.basic_info().unwrap().related_koid.raw_koid().to_string();
 
-    // Verify the inspect now contains the application activity lease once dependencies are satisfied
+    // Verify the lease is already satisfied and Application Activity is Active when SAG replies.
     block_until_inspect_matches!(
+        1,
         activity_governor_moniker,
         root: contains {
+            power_elements: contains {
+                application_activity: {
+                    power_level: 1u64,
+                },
+            },
             ref fobs::WAKE_LEASES_NODE: {
                 active_count: 1u64,
                 oldest_active: {
@@ -5044,6 +5120,104 @@ async fn test_activity_governor_application_activity_lease_before_sag_creation()
             }
         }
     );
+
+    Ok(())
+}
+
+// An Application Activity lease that is requested before SAG is created is not satisfied until an
+// Application Activity dependency that was also requested early is in place and satisfied.
+#[fuchsia::test]
+async fn test_activity_governor_early_application_activity_lease_waits_for_early_dependency()
+-> Result<()> {
+    let (realm, _activity_governor_moniker) = create_realm_ext(ftest::RealmOptions {
+        wait_for_suspending_token: Some(true),
+        ..Default::default()
+    })
+    .await?;
+    let suspend_device = realm.connect_to_protocol::<tsc::DeviceMarker>().await?;
+    set_up_default_suspender(&suspend_device).await;
+
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
+    let execution_state_manager =
+        realm.connect_to_protocol::<fsystem::ExecutionStateManagerMarker>().await?;
+    let cpu_element_manager =
+        realm.connect_to_protocol::<fsystem::CpuElementManagerMarker>().await?;
+    let (cpu_driver_controller, _cpu_driver_power_level, _cpu_driver_task) =
+        create_cpu_driver_topology(&realm).await.unwrap();
+
+    let topology = realm.connect_to_protocol::<fbroker::TopologyMarker>().await?;
+    let (element_runner_client, element_runner_server) =
+        create_endpoints::<fbroker::ElementRunnerMarker>();
+    let mut element_runner_stream = element_runner_server.into_stream();
+    let test_element =
+        PowerElementContext::builder(&topology, "test_element", &[0, 1], element_runner_client)
+            .build()
+            .await?;
+
+    // Request the dependency and then the lease before SAG is created.
+    let dependency = execution_state_manager.add_application_activity_dependency(
+        fsystem::ExecutionStateManagerAddApplicationActivityDependencyRequest {
+            dependency_token: Some(test_element.assertive_dependency_token().unwrap()),
+            power_level: Some(1),
+            ..Default::default()
+        },
+    );
+    let mut app_lease = activity_governor.take_application_activity_lease("early_app_lease");
+
+    // Synchronize on both channels with requests that are answered at once. When their replies
+    // arrive, the dependency and the lease have both been accumulated.
+    assert_eq!(
+        execution_state_manager
+            .add_application_activity_dependency(
+                fsystem::ExecutionStateManagerAddApplicationActivityDependencyRequest::default(),
+            )
+            .await?,
+        Err(fsystem::AddApplicationActivityDependencyError::Invalid)
+    );
+    assert_eq!(
+        activity_governor.register_suspend_blocker(Default::default()).await?,
+        Err(fsystem::RegisterSuspendBlockerError::InvalidArgs)
+    );
+    assert!((&mut app_lease).now_or_never().is_none());
+
+    // Call add_execution_state_dependency to trigger create_sag.
+    cpu_element_manager
+        .add_execution_state_dependency(
+            fsystem::CpuElementManagerAddExecutionStateDependencyRequest {
+                dependency_token: Some(cpu_driver_controller.assertive_dependency_token().unwrap()),
+                power_level: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The lease needs the test element at level 1. Hold that transition.
+    let set_level_responder = loop {
+        let (level, responder) = element_runner_stream
+            .next()
+            .await
+            .expect("element runner channel closed")?
+            .into_set_level()
+            .expect("unexpected element runner request");
+        if level == 1 {
+            break responder;
+        }
+        responder.send()?;
+    };
+
+    // Synchronize on the lease's channel. A reply to the lease request would arrive first.
+    assert_eq!(
+        activity_governor.register_suspend_blocker(Default::default()).await?,
+        Err(fsystem::RegisterSuspendBlockerError::InvalidArgs)
+    );
+    assert!((&mut app_lease).now_or_never().is_none());
+
+    // SAG replies once the test element reaches level 1.
+    set_level_responder.send()?;
+    let _app_lease = app_lease.await?;
+    dependency.await?.unwrap();
 
     Ok(())
 }
@@ -5127,8 +5301,6 @@ async fn test_no_suspend_loop_files_report() -> Result<()> {
 
     let suspend_device = realm.connect_to_protocol::<tsc::DeviceMarker>().await?;
     set_up_default_suspender(&suspend_device).await;
-
-    let (_topology, _suspend_controller) = create_suspend_topology(&realm).await?;
 
     let element_info_provider = realm
         .connect_to_service_instance::<fbroker::ElementInfoProviderServiceMarker>(
@@ -6305,8 +6477,8 @@ async fn test_post_resume_boost_hold_and_early_resuspend_cancellation() -> Resul
     let stats = realm.connect_to_protocol::<fsuspend::StatsMarker>().await?;
     let _ = stats.watch().await?;
 
-    let (topology, suspend_controller) = create_suspend_topology(&realm).await?;
-    let initial_lease = lease(&topology, &suspend_controller, 1).await?;
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
+    let initial_lease = activity_governor.take_application_activity_lease("test_lease").await?;
 
     {
         let boot_control = realm.connect_to_protocol::<fsystem::BootControlMarker>().await?;
@@ -6369,7 +6541,7 @@ async fn test_post_resume_boost_hold_and_early_resuspend_cancellation() -> Resul
         .await?
         .expect("resume failed");
 
-    let keep_awake_lease = lease(&topology, &suspend_controller, 1).await?;
+    let keep_awake_lease = activity_governor.take_application_activity_lease("test_lease").await?;
     let current_stats = stats.watch().await?;
     assert_eq!(Some(1), current_stats.success_count);
 
@@ -6463,7 +6635,8 @@ async fn test_post_resume_boost_hold_and_early_resuspend_cancellation() -> Resul
         .await?
         .expect("resume failed");
 
-    let keep_awake_lease_2 = lease(&topology, &suspend_controller, 1).await?;
+    let keep_awake_lease_2 =
+        activity_governor.take_application_activity_lease("test_lease").await?;
     let current_stats = stats.watch().await?;
     assert_eq!(Some(2), current_stats.success_count);
 

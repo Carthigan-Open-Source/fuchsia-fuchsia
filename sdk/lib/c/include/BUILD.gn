@@ -612,7 +612,7 @@ foreach(version, header_test_stdcxx) {
 
         # The <zircon/*.h> headers (and their transitive dependencies on
         # syscall headers) don't need to support C++ < 17.
-        if (version != "03" && version >= 17) {
+        if (type(version) == "integer" && version >= 17) {
           sources += header_test_zircon_cxx_sources
           deps += header_test_zircon_cxx_deps
         }

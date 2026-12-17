@@ -121,6 +121,10 @@ pub enum KernelArg {
     /// of rebooting.
     HaltOnPanic(bool),
 
+    /// If true, the kernel uses the Arm Activity Monitors Unit counters. Not
+    /// allowed in user images.
+    Arm64EnableAmu(bool),
+
     /// When a CPU has run only deadline threads for longer than this threshold (in milliseconds)
     /// while fair threads were queued on it, the lockup detector reports a fair starvation
     /// episode.
@@ -328,6 +332,7 @@ impl KernelArg {
                 ("kernel.oom.experimental_expand_memory_stall", b.to_string())
             }
             Self::HaltOnPanic(b) => ("kernel.halt-on-panic", b.to_string()),
+            Self::Arm64EnableAmu(b) => ("kernel.arm64.enable-amu", b.to_string()),
             Self::LockupDetectorFairStarvationThresholdMs(i) => {
                 ("kernel.lockup-detector.fair-starvation-threshold-ms", i.to_string())
             }
@@ -395,6 +400,7 @@ impl KernelArg {
             | Self::OomEvictWithMinTarget(_)
             | Self::OomExperimentalExpandMemoryStall(_)
             | Self::HaltOnPanic(_)
+            | Self::Arm64EnableAmu(_)
             | Self::LockupDetectorFairStarvationException(_)
             | Self::PageScannerStartAtBoot(_)
             | Self::PhysVerbose(_)
@@ -487,6 +493,7 @@ impl AddToImage for KernelArg {
             | Self::HeapMaxSizeMib(_)
             | Self::JitterentropyEntropyPer1000Bytes(_) => true,
             Self::OomExperimentalExpandMemoryStall(_)
+            | Self::Arm64EnableAmu(_)
             | Self::UserpagerOvertimeTimeoutSeconds(_)
             | Self::PersistentDlogTargetSize(_) => false,
         }
