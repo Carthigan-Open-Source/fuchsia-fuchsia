@@ -207,8 +207,10 @@ impl TaskMutableState {
         self.no_new_privs = true;
     }
 
+    /// Returns the current timer slack as a non-negative Zircon duration, saturating values above
+    /// `i64::MAX` while preserving the raw `u64` in `timerslack_ns`.
     pub fn get_timerslack<T: zx::Timeline>(&self) -> zx::Duration<T> {
-        zx::Duration::from_nanos(self.timerslack_ns as i64)
+        zx::Duration::from_nanos(i64::try_from(self.timerslack_ns).unwrap_or(i64::MAX))
     }
 
     /// Sets the current timerslack of the task to `ns`.
@@ -2682,5 +2684,42 @@ mod test {
         let later_lock = LockDepMutex::<(), starnix_sync::IntervalTimerState>::new(());
         let _guard = later_lock.lock();
         let _ = system_task.thread_group().is_any_signal_allowed_by_mask(SigSet::default());
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_timerslack_saturates_to_i64_max() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mut state = current_task.write();
+            let default_slack = state.default_timerslack_ns;
+
+            state.timerslack_ns = 0;
+            assert_eq!(
+                state.get_timerslack::<zx::MonotonicTimeline>(),
+                zx::MonotonicDuration::ZERO
+            );
+            assert_eq!(state.get_timerslack::<zx::BootTimeline>(), zx::BootDuration::ZERO);
+
+            for (raw_ns, expected_ns) in [
+                (123_456u64, 123_456i64),
+                (i64::MAX as u64, i64::MAX),
+                (1u64 << 63, i64::MAX),
+                (u64::MAX, i64::MAX),
+            ] {
+                state.set_timerslack_ns(raw_ns);
+                assert_eq!(state.timerslack_ns, raw_ns);
+                assert_eq!(
+                    state.get_timerslack::<zx::MonotonicTimeline>(),
+                    zx::MonotonicDuration::from_nanos(expected_ns),
+                );
+                assert_eq!(
+                    state.get_timerslack::<zx::BootTimeline>(),
+                    zx::BootDuration::from_nanos(expected_ns),
+                );
+            }
+
+            state.set_timerslack_ns(0);
+            assert_eq!(state.timerslack_ns, default_slack);
+        })
+        .await;
     }
 }

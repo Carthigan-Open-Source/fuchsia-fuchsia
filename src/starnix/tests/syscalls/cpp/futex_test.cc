@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -1586,5 +1587,96 @@ INSTANTIATE_TEST_SUITE_P(
         GetRobustListTestCase{.same_user = false, .has_cap = true, .expected_result = fit::ok()},
         GetRobustListTestCase{
             .same_user = false, .has_cap = false, .expected_result = fit::error(EPERM)}));
+
+// `prctl(PR_SET_TIMERSLACK)` takes an `unsigned long` argument, so timer slack values >= 2^63 can
+// only be passed on 64-bit LP64 targets.
+#ifdef __LP64__
+TEST(FutexTest, WaitBitsetWithLargeTimerSlack) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_NICE);
+    pid_t pid = getpid();
+
+    struct Case {
+      int wait_op;
+      int wake_op;
+      clockid_t clock_id;
+    };
+    constexpr Case kCases[] = {
+        {
+            .wait_op = FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
+            .wake_op = FUTEX_WAKE_BITSET,
+            .clock_id = CLOCK_REALTIME,
+        },
+        {
+            .wait_op = FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME,
+            .wake_op = FUTEX_WAKE_BITSET_PRIVATE,
+            .clock_id = CLOCK_REALTIME,
+        },
+        {
+            .wait_op = FUTEX_WAIT_BITSET,
+            .wake_op = FUTEX_WAKE_BITSET,
+            .clock_id = CLOCK_MONOTONIC,
+        },
+    };
+    constexpr uint64_t kSlacks[] = {UINT64_C(1) << 63U, UINT64_MAX};
+
+    for (uint64_t slack : kSlacks) {
+      for (bool via_procfs : {false, true}) {
+        for (const Case &tc : kCases) {
+          std::atomic<uint32_t> futex_word{0};
+          std::atomic<bool> ready{false};
+          std::atomic<bool> done{false};
+
+          // Spawn the waker while the main thread still has its default timer slack so
+          // WaitForTaskState's usleep() polling stays bounded.
+          std::thread waker([&] {
+            while (!ready.load(std::memory_order_acquire) &&
+                   !done.load(std::memory_order_acquire)) {
+              sched_yield();
+            }
+            if (done.load(std::memory_order_acquire)) {
+              return;
+            }
+            EXPECT_TRUE(test_helper::WaitForTaskState(pid, pid, [&](std::string_view state) {
+              return state == "S" || done.load(std::memory_order_acquire);
+            }));
+            futex_word.store(1, std::memory_order_release);
+            SAFE_SYSCALL(syscall(SYS_futex, &futex_word, tc.wake_op, 1, nullptr, nullptr,
+                                 FUTEX_BITSET_MATCH_ANY));
+          });
+          auto cleanup = fit::defer([&] {
+            done.store(true, std::memory_order_release);
+            if (waker.joinable()) {
+              waker.join();
+            }
+            syscall(SYS_prctl, PR_SET_TIMERSLACK, 0, 0, 0, 0);
+          });
+
+          if (!test_helper::SetSelfTimerSlack(slack, via_procfs)) {
+            break;
+          }
+
+          struct timespec deadline = {};
+          ASSERT_THAT(clock_gettime(tc.clock_id, &deadline), SyscallSucceeds());
+          deadline.tv_sec += 60;
+
+          // Mismatched value returns EAGAIN before arming the timer.
+          EXPECT_THAT(syscall(SYS_futex, &futex_word, tc.wait_op, 1, &deadline, nullptr,
+                              FUTEX_BITSET_MATCH_ANY),
+                      SyscallFailsWithErrno(EAGAIN));
+
+          // Matching value with a future deadline arms the timer with the task's timer slack.
+          ready.store(true, std::memory_order_release);
+          EXPECT_THAT(syscall(SYS_futex, &futex_word, tc.wait_op, 0, &deadline, nullptr,
+                              FUTEX_BITSET_MATCH_ANY),
+                      SyscallSucceeds());
+        }
+      }
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+#endif  // defined(__LP64__)
 
 }  // anonymous namespace

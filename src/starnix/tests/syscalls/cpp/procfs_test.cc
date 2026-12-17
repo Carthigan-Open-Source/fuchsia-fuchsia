@@ -2162,6 +2162,82 @@ TEST_F(ProcTaskDirTest, TimerslackNsSelf) {
   EXPECT_EQ(read_contents, initial_contents);
 }
 
+#ifdef __LP64__
+TEST_F(ProcTaskDirTest, TimerslackNsLargeValues) {
+  const std::string timerslack_path = proc_path() + "/self/timerslack_ns";
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_NICE);
+
+    std::string initial_contents;
+    ASSERT_TRUE(files::ReadFileToString(timerslack_path, &initial_contents));
+
+    bool proc_writable = true;
+    {
+      fbl::unique_fd fd(open(timerslack_path.c_str(), O_RDWR));
+      if (!fd.is_valid()) {
+        if (errno == EROFS) {
+          proc_writable = false;
+        } else {
+          FAIL() << "Failed to open " << timerslack_path << " for writing: " << strerror(errno);
+        }
+      }
+    }
+
+    constexpr uint64_t kSignBit = UINT64_C(1) << 63U;
+    constexpr uint64_t kValues[] = {kSignBit, UINT64_MAX};
+    for (uint64_t value : kValues) {
+      std::string value_str = std::to_string(value);
+      std::string expected_contents = value_str + "\n";
+      std::string read_contents;
+
+      if (proc_writable) {
+        ASSERT_TRUE(files::WriteFile(timerslack_path, value_str));
+        ASSERT_TRUE(files::ReadFileToString(timerslack_path, &read_contents));
+        EXPECT_EQ(read_contents, expected_contents);
+
+        if (value == kSignBit) {
+          // Raw PR_GET_TIMERSLACK returns the unsigned value directly; values in [-4095, -1]
+          // (such as UINT64_MAX) are interpreted by libc as -errno, so check UINT64_MAX via procfs.
+          int64_t got = syscall(SYS_prctl, PR_GET_TIMERSLACK, 0, 0, 0, 0);
+          EXPECT_EQ(static_cast<uint64_t>(got), value);
+        }
+
+        ASSERT_TRUE(files::WriteFile(timerslack_path, "0"));
+        ASSERT_TRUE(files::ReadFileToString(timerslack_path, &read_contents));
+        EXPECT_EQ(read_contents, initial_contents);
+      }
+
+      ASSERT_THAT(syscall(SYS_prctl, PR_SET_TIMERSLACK, static_cast<unsigned long>(value), 0, 0, 0),
+                  SyscallSucceeds());
+      ASSERT_TRUE(files::ReadFileToString(timerslack_path, &read_contents));
+      EXPECT_EQ(read_contents, expected_contents);
+      if (value == kSignBit) {
+        int64_t got = syscall(SYS_prctl, PR_GET_TIMERSLACK, 0, 0, 0, 0);
+        EXPECT_EQ(static_cast<uint64_t>(got), value);
+      }
+
+      // A child created via fork inherits the current timer slack as both current and default.
+      test_helper::ForkHelper child_helper;
+      child_helper.RunInForkedProcess([&] {
+        std::string child_contents;
+        ASSERT_TRUE(files::ReadFileToString(timerslack_path, &child_contents));
+        EXPECT_EQ(child_contents, expected_contents);
+        ASSERT_THAT(syscall(SYS_prctl, PR_SET_TIMERSLACK, 0, 0, 0, 0), SyscallSucceeds());
+        ASSERT_TRUE(files::ReadFileToString(timerslack_path, &child_contents));
+        EXPECT_EQ(child_contents, expected_contents);
+      });
+      EXPECT_TRUE(child_helper.WaitForChildren());
+
+      ASSERT_THAT(syscall(SYS_prctl, PR_SET_TIMERSLACK, 0, 0, 0, 0), SyscallSucceeds());
+      ASSERT_TRUE(files::ReadFileToString(timerslack_path, &read_contents));
+      EXPECT_EQ(read_contents, initial_contents);
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+#endif  // defined(__LP64__)
+
 TEST_F(ProcTaskDirTest, TimerslackNsOtherNoAccess) {
   pid_t parent_pid = getpid();
 

@@ -311,7 +311,7 @@ fn clock_nanosleep_boot_with_deadline(
         .wake_on_zircon_signals(&timer, zx::Signals::TIMER_SIGNALED, signal_handler)
         .expect("wait can only fail in OOM conditions");
     let timer_slack = current_task.read().get_timerslack();
-    timer.set(deadline, timer_slack).expect("timer set cannot fail with valid handles and slack");
+    timer.set(deadline, timer_slack).map_err(|status| from_status_like_fdio!(status))?;
     match waiter.wait(current_task) {
         Err(err) if err == EINTR && is_absolute => error!(ERESTARTNOHAND),
         Err(err) if err == EINTR => {

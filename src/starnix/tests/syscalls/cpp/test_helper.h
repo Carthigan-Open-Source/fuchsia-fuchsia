@@ -999,6 +999,12 @@ class [[nodiscard]] ScopedUmask {
   mode_t prev_;
 };
 
+// Sets the calling thread's timer slack via `prctl(PR_SET_TIMERSLACK)` when `via_procfs` is false,
+// or by writing `/proc/self/timerslack_ns` (which targets the calling thread only when called from
+// the thread-group leader) when `via_procfs` is true. Returns false if `/proc/self/timerslack_ns`
+// cannot be opened because `/proc` is read-only (`EROFS`) or on failure.
+bool SetSelfTimerSlack(uint64_t value, bool via_procfs);
+
 }  // namespace test_helper
 
 #endif  // SRC_STARNIX_TESTS_SYSCALLS_CPP_TEST_HELPER_H_
