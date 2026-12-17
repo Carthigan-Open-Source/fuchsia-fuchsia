@@ -148,7 +148,7 @@ class TestSocketServer(fc_test.TestingServer):
 
 
 class EndToEnd(unittest.IsolatedAsyncioTestCase):
-    def _get_default_config(self) -> typing.Dict[str, str]:
+    def _get_default_config(self) -> dict[str, str]:
         return {}
 
     def _get_isolate_dir(self) -> IsolateDir:
@@ -671,7 +671,7 @@ ctx_strict.close()
         self.assertEqual(ctx.config_get_string("some.nested.key"), "nested_val")
 
     def test_config_get_dict_nested(self) -> None:
-        config: typing.Dict[str, typing.Any] = self._get_default_config()
+        config: dict[str, typing.Any] = self._get_default_config()
         config["some"] = {"dict": {"nested": "dict_val"}}
         ctx = Context(config=config)
         self.addCleanup(ctx.close)

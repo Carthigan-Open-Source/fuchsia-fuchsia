@@ -4,9 +4,9 @@
 
 import itertools
 import json
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, List, Optional
 
 from dataclasses_json_lite import Undefined, dataclass_json
 
@@ -24,14 +24,14 @@ class Blob:
 class Package:
     name: str
     manifest: str
-    blobs: List[Blob]
+    blobs: list[Blob]
 
 
 @dataclass_json(undefined=Undefined.RAISE)
 @dataclass
 class Packages:
-    base: List[Package]
-    cache: List[Package]
+    base: list[Package]
+    cache: list[Package]
 
 
 @dataclass_json(undefined=Undefined.RAISE)
@@ -47,8 +47,8 @@ class Image:
     type: str
     name: str
     path: str
-    contents: Optional[Contents] = None
-    signed: Optional[bool] = None
+    contents: Contents | None = None
+    signed: bool | None = None
 
 
 def all_blobs(images: Iterable[Image]) -> Iterator[Blob]:
@@ -62,7 +62,7 @@ def all_blobs(images: Iterable[Image]) -> Iterator[Blob]:
                 yield from package.blobs
 
 
-def parse(path: Path) -> List[Image]:
+def parse(path: Path) -> list[Image]:
     """Parses `images.json`."""
     with open(path) as f:
         return [

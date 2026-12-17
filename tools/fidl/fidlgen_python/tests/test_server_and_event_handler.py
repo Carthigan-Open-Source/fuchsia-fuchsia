@@ -275,7 +275,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_target_iterator(self) -> None:
         ctx = Context()
         (reader_client_channel, reader_server_channel) = ctx.channel_create()
-        target_list: typing.List[typing.Any] = []
+        target_list: list[typing.Any] = []
         server = TargetCollectionReaderImpl(reader_server_channel, target_list)
         (tc_client_channel, tc_server_channel) = ctx.channel_create()
         target_collection_server = TargetCollectionImpl(tc_server_channel)

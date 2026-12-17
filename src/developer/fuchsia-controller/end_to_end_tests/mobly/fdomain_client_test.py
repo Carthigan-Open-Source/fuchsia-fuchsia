@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from typing import List
 
 import fuchsia_async_extension
 from mobly import asserts, test_runner
@@ -13,7 +12,7 @@ from fidl import AsyncChannel
 
 class FuchsiaControllerTests(fuchsia_async_extension.AsyncBaseTestClass):
     async def setup_class(self) -> None:
-        self.fuchsia_devices: List[
+        self.fuchsia_devices: list[
             fuchsia_device.FuchsiaDevice
         ] = await self.register_controller(fuchsia_device)
         self.device = self.fuchsia_devices[0]

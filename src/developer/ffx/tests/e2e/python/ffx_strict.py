@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, List, Optional, Text, Tuple
+from typing import Any, Text
 
 import ffxtestcase
 from mobly import asserts, test_runner
@@ -39,7 +39,7 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
         await super().setup_class()
         self.dut_ssh_address = self.dut.ffx.get_target_address()
         self.dut_name = self.dut.ffx.get_target_name()
-        self.ssh_private_key: Optional[str] = None
+        self.ssh_private_key: str | None = None
 
     # Look up and store the user's private key
     def _get_ssh_private_key(self) -> None:
@@ -56,7 +56,7 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
             self.run_ffx(["config", "get", "-s", "first", "ssh.priv"])
         )
         ssh_priv = ""
-        if isinstance(ssh_priv_output, List):
+        if isinstance(ssh_priv_output, list):
             ssh_priv = ssh_priv_output[0].strip().replace('"', "")
         elif isinstance(ssh_priv_output, Text):
             ssh_priv = ssh_priv_output.strip().replace('"', "")
@@ -64,9 +64,9 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
         self.ssh_private_key = ssh_priv
 
     # Build the default configs passed to strict invocations of ffx
-    def _build_strict_configs(self) -> List[str]:
+    def _build_strict_configs(self) -> list[str]:
         environ = os.environ
-        configs: List[str] = []
+        configs: list[str] = []
         # Get output directory
         out_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
         caller_frame = inspect.currentframe()
@@ -104,21 +104,21 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
             configs.append(f"shared_data={environ['FUCHSIA_TEST_OUTDIR']}/ffx")
         return configs
 
-    def _format_strict_config_args(self, configs: List[str]) -> List[str]:
+    def _format_strict_config_args(self, configs: list[str]) -> list[str]:
         # Return as list of args: ["-c", "key1=val1", "-c", "key2=val2", ...]
-        args: List[str] = []
+        args: list[str] = []
         for config in configs:
             args.extend(["-c", config])
         return args
 
     # Build the default config arguments passed to strict invocations of ffx
-    def _build_strict_config_args(self) -> List[str]:
+    def _build_strict_config_args(self) -> list[str]:
         return self._format_strict_config_args(self._build_strict_configs())
 
     # Run ffx --strict <cmd> with the specified configs, and
     # optionally with a target
     def _run_strict_ffx_with_configs(
-        self, cmd: List[str], config_args: List[str], target: Optional[str]
+        self, cmd: list[str], config_args: list[str], target: str | None
     ) -> Any:
         all_args = [
             "--strict",
@@ -135,11 +135,11 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
 
     def _run_strict_ffx_unchecked_with_format(
         self,
-        cmd: List[str],
-        target: Optional[str],
+        cmd: list[str],
+        target: str | None,
         format: str,
-        config_args: Optional[List[str]] = None,
-    ) -> Tuple[int, str, str]:
+        config_args: list[str] | None = None,
+    ) -> tuple[int, str, str]:
         if config_args is None:
             config_args = self._build_strict_config_args()
         all_args = [
@@ -158,19 +158,17 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
 
     def _run_strict_ffx_unchecked(
         self,
-        cmd: List[str],
-        target: Optional[str] = None,
-        config_args: Optional[List[str]] = None,
-    ) -> Tuple[int, str, str]:
+        cmd: list[str],
+        target: str | None = None,
+        config_args: list[str] | None = None,
+    ) -> tuple[int, str, str]:
         return self._run_strict_ffx_unchecked_with_format(
             cmd, target, "json", config_args=config_args
         )
 
     # Run ffx --strict <cmd> with the default configs, and
     # optionally with a target
-    def _run_strict_ffx(
-        self, cmd: List[str], target: Optional[str] = None
-    ) -> Any:
+    def _run_strict_ffx(self, cmd: list[str], target: str | None = None) -> Any:
         return self._run_strict_ffx_with_configs(
             cmd, self._build_strict_config_args(), target
         )

@@ -8,7 +8,7 @@ import logging
 import struct
 from collections.abc import Coroutine
 from inspect import getframeinfo, stack
-from typing import Any, Dict, Set, Type, TypeVar, overload
+from typing import Any, TypeVar, overload
 
 import fuchsia_controller_py as fc
 
@@ -62,8 +62,8 @@ class FidlClient(metaclass=FidlMeta):
             self._channel_waker: HandleWaker = GlobalHandleWaker()
         else:
             self._channel_waker = channel_waker
-        self.pending_txids: Set[TXID_Type] = set({})
-        self.staged_messages: Dict[TXID_Type, asyncio.Queue[FidlMessage]] = {}
+        self.pending_txids: set[TXID_Type] = set({})
+        self.staged_messages: dict[TXID_Type, asyncio.Queue[FidlMessage]] = {}
         self.epitaph_received: EpitaphError | None = None
         self.epitaph_event = asyncio.Event()
         caller = getframeinfo(stack()[1][0])
@@ -106,7 +106,7 @@ class FidlClient(metaclass=FidlMeta):
         self,
         txid: TXID_Type,
         msg: FidlMessage,
-        response_cls: Type[T] | None,
+        response_cls: type[T] | None,
         expected_ordinal: int | None = None,
     ) -> T | None:
         self._clean_staging(txid)
@@ -191,7 +191,7 @@ class FidlClient(metaclass=FidlMeta):
     async def _read_and_decode(
         self,
         txid: int,
-        response_cls: Type[T] | None,
+        response_cls: type[T] | None,
         expected_ordinal: int | None = None,
     ) -> T | FidlMessage | None:
         ...
@@ -199,7 +199,7 @@ class FidlClient(metaclass=FidlMeta):
     async def _read_and_decode(
         self,
         txid: int,
-        response_cls: Type[T] | None = None,
+        response_cls: type[T] | None = None,
         expected_ordinal: int | None = None,
     ) -> T | FidlMessage | None:
         if txid not in self.staged_messages:
@@ -313,7 +313,7 @@ class FidlClient(metaclass=FidlMeta):
         ordinal: int,
         library: str,
         msg_obj: Encodable | None,
-        response_cls: Type[T],
+        response_cls: type[T],
     ) -> Coroutine[Any, Any, T]:
         ...
 
@@ -335,7 +335,7 @@ class FidlClient(metaclass=FidlMeta):
         ordinal: int,
         library: str,
         msg_obj: Encodable | None,
-        response_cls: Type[T] | None = None,
+        response_cls: type[T] | None = None,
     ) -> Coroutine[Any, Any, T | None]:
         """Sends a two-way asynchronous FIDL request.
 
@@ -397,7 +397,7 @@ class EventHandlerBase(
     """Base object for doing FIDL client event handling."""
 
     client: FidlClient
-    method_map: Dict[int, Any]
+    method_map: dict[int, Any]
 
     def __init__(self, client: FidlClient) -> None:
         self.client = client

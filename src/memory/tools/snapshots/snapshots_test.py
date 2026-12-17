@@ -6,7 +6,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from typing import List
 
 import debug_json
 import smaps
@@ -175,7 +174,7 @@ class SmapsTest(unittest.TestCase):
             self.assertEqual(pair.fuchsia.isfuchsia, True)
             self.assertEqual(pair.fuchsia.koid_by_pid, {321: 123})
             self.assertEqual(pair.fuchsia.pid_by_koid, {123: 321})
-            self.assertTrue(isinstance(pair.fuchsia.images_json, List))
+            self.assertTrue(isinstance(pair.fuchsia.images_json, list))
             self.assertEqual(
                 pair.fuchsia.blob_file_by_vmo_name, {"blob-merkle78": {"p1"}}
             )

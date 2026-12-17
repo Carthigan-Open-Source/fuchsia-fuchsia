@@ -13,7 +13,7 @@ import errno
 import logging
 import os
 import threading
-from typing import Callable
+from collections.abc import Callable
 
 import zero_function
 from mobly import asserts, test_runner

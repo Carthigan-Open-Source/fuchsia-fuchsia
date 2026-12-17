@@ -12,10 +12,10 @@ import pathlib
 import stat
 import statistics
 import subprocess
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from importlib.resources import as_file, files
-from typing import Any, Callable
+from typing import Any
 
 import fuchsia_base_test
 import test_data

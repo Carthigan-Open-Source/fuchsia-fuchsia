@@ -38,7 +38,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 _REFLECTION_CLI = "/google/bin/releases/gemini-agents-reflection/reflection_cli"
 _DEFAULT_SHARED_TELEMETRY_PATH = (
@@ -100,7 +100,7 @@ def format_concise_model(model_id: str, model_version: str) -> str:
 
 def query_session_telemetry(
     conversation_id: str,
-) -> Tuple[str, str, str, str]:
+) -> tuple[str, str, str, str]:
     """Resolves (trajectory_id, model, model_id, model_version) for a session."""
     trajectory_id = ""
     model_id = ""
@@ -204,7 +204,7 @@ def query_session_telemetry(
     return trajectory_id, concise_model, model_id, model_version
 
 
-def upsert_jsonl_record(jsonl_path: Path, record: Dict[str, Any]) -> bool:
+def upsert_jsonl_record(jsonl_path: Path, record: dict[str, Any]) -> bool:
     """Appends or updates a telemetry record in a JSONL file."""
     try:
         jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -270,7 +270,7 @@ def normalize_verification_mode(raw_mode: str) -> str:
     return val
 
 
-def _read_frontmatter_header(path: Optional[Path]) -> str:
+def _read_frontmatter_header(path: Path | None) -> str:
     """Reads up to 4 KiB of YAML frontmatter from an artifact file if it exists."""
     if path is None or not path.is_file():
         return ""
@@ -294,7 +294,7 @@ def _extract_fm_str(header: str, key: str) -> str:
     return "" if "pending" in val.lower() else val
 
 
-def _extract_fm_int(header: str, key: str) -> Optional[int]:
+def _extract_fm_int(header: str, key: str) -> int | None:
     if not header:
         return None
     m = re.search(rf"(?m)^{re.escape(key)}\s*:\s*(\d+)\s*$", header)
@@ -302,10 +302,10 @@ def _extract_fm_int(header: str, key: str) -> Optional[int]:
 
 
 def _resolve_artifact_path(
-    explicit_path: Optional[Path],
+    explicit_path: Path | None,
     conversation_id: str,
     default_name: str,
-) -> Optional[Path]:
+) -> Path | None:
     if explicit_path is not None:
         return explicit_path
     if conversation_id:
@@ -315,9 +315,9 @@ def _resolve_artifact_path(
 
 def read_spec_frontmatter_fields(
     conversation_id: str,
-    spec_path: Optional[Path] = None,
-    devlog_path: Optional[Path] = None,
-) -> Tuple[str, str, Optional[int]]:
+    spec_path: Path | None = None,
+    devlog_path: Path | None = None,
+) -> tuple[str, str, int | None]:
     """Reads (verification_mode, adversarial_review, adversarial_review_rounds) from bug_spec.md / bug_devlog.md."""
     resolved_spec = _resolve_artifact_path(
         spec_path, conversation_id, "bug_spec.md"
@@ -347,9 +347,9 @@ def read_spec_frontmatter_fields(
 
 def read_recon_spec_frontmatter_fields(
     conversation_id: str,
-    spec_path: Optional[Path] = None,
-    devlog_path: Optional[Path] = None,
-) -> Dict[str, Any]:
+    spec_path: Path | None = None,
+    devlog_path: Path | None = None,
+) -> dict[str, Any]:
     """Reads recon metadata and optional claim counts from recon_spec.md / recon_devlog.md."""
     resolved_spec = _resolve_artifact_path(
         spec_path, conversation_id, "recon_spec.md"
@@ -360,7 +360,7 @@ def read_recon_spec_frontmatter_fields(
     spec_hdr = _read_frontmatter_header(resolved_spec)
     devlog_hdr = _read_frontmatter_header(resolved_devlog)
 
-    fields: Dict[str, Any] = {}
+    fields: dict[str, Any] = {}
     for key in (
         "system_id",
         "campaign_id",
@@ -458,7 +458,7 @@ def is_fx_metrics_enabled(fuchsia_dir: Path) -> bool:
     return False
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Log AutoDA skill invocation telemetry (Signal B)."
     )
@@ -603,7 +603,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception:  # pylint: disable=broad-except
         user = "unknown"
 
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "timestamp": (
             datetime.datetime.now(datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"

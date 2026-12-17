@@ -9,7 +9,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, FrozenSet, Protocol
+from typing import Any, Protocol
 
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as honeydew_power_switch,
@@ -921,7 +921,7 @@ def setup_ap(
     n_capabilities: list[Any] | None = None,
     ac_capabilities: list[Any] | None = None,
     vht_bandwidth: int | None = None,
-    wnm_features: FrozenSet[hostapd_constants.WnmFeature] = frozenset(),
+    wnm_features: frozenset[hostapd_constants.WnmFeature] = frozenset(),
     setup_bridge: bool = False,
     is_ipv6_enabled: bool = False,
     is_nat_enabled: bool = True,

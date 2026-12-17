@@ -42,7 +42,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from typing import Dict, Iterator, List, Optional
+from collections.abc import Iterator
 
 # A regexp to capture GUIDs as reported by `sgdisk`.
 # Example: 4B7A23A5-E9D1-456A-BACB-78B23D855324.
@@ -102,7 +102,7 @@ def gen_disk_image(source_gpt: str, image_size_mib: int) -> Iterator[str]:
 # which is not guaranteed to be stable. If it becomes unreliable we may either
 # need to bring a fixed version of sgdisk into //prebuilts, or just implement
 # GPT handling ourselves.
-def get_partitions(disk_file: str) -> List[Partition]:
+def get_partitions(disk_file: str) -> list[Partition]:
     """Returns a list of all Partitions."""
     # Find all the partition indices first.
     # Output looks like:
@@ -173,8 +173,8 @@ def get_partitions(disk_file: str) -> List[Partition]:
 def get_partition(
     disk_file: str,
     *,
-    part_name: Optional[str] = None,
-    index: Optional[int] = None,
+    part_name: str | None = None,
+    index: int | None = None,
 ) -> Partition:
     """Returns a single Partition keyed by name and/or index.
 
@@ -212,9 +212,9 @@ def save_gpt(
     disk_path: pathlib.Path,
     block_size: int,
     *,
-    mbr_path: Optional[pathlib.Path] = None,
-    primary_path: Optional[pathlib.Path] = None,
-    backup_path: Optional[pathlib.Path] = None,
+    mbr_path: pathlib.Path | None = None,
+    primary_path: pathlib.Path | None = None,
+    backup_path: pathlib.Path | None = None,
 ):
     """Extracts and saves the GPT sections from a given disk image.
 
@@ -323,7 +323,7 @@ def gpt_rename_part(
     new_part(disk_image, orig_part.index, new_partition)
 
 
-def create_gpt(spec: Dict, out_dir: pathlib.Path):
+def create_gpt(spec: dict, out_dir: pathlib.Path):
     """Creates a GPT from the given specification.
 
     See the file docstring for a description of the spec.

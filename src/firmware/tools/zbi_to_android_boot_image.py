@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Sequence
+from collections.abc import Sequence
 
 DEFAULT_BOOTLOADER_FILE_NAME = "fuchsia.zbi"
 

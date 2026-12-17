@@ -417,7 +417,7 @@ def dim(input: str, style: bool = True) -> str:
 def duration_progress(
     name: str,
     duration: datetime.timedelta,
-    width: typing.Union[int, None] = None,
+    width: int | None = None,
     style: bool = True,
 ) -> str:
     """Create a pretty duration bar.
@@ -461,7 +461,7 @@ def duration_progress(
 def status_progress(
     label: str,
     proportion: float,
-    width: typing.Union[int, None] = None,
+    width: int | None = None,
     style: bool = True,
 ) -> str:
     """Create a pretty status progress bar.

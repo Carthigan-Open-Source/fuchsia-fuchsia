@@ -6,7 +6,8 @@
 
 import json
 import os
-from typing import Any, Sequence, overload
+from collections.abc import Sequence
+from typing import Any, overload
 
 from plugins import SectionResult
 from tp_shell import PerfettoTraceProcessor

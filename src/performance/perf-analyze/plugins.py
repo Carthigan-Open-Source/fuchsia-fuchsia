@@ -6,8 +6,9 @@
 
 import argparse
 import io
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, NoReturn, Protocol, Sequence, runtime_checkable
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
 
 class PluginArgumentError(Exception):

@@ -7,7 +7,7 @@
 import json
 import logging
 import re
-from typing import Any, List, Optional
+from typing import Any
 
 import ffxtestcase
 from mobly import asserts, test_runner
@@ -33,9 +33,7 @@ class FfxDirectTest(ffxtestcase.FfxTestCase):
         self.dut_ssh_address = self.dut.ffx.get_target_address()
 
     # Run the ffx command with the --direct arg, and parse the results
-    def _run_ffx_direct(
-        self, cmd: List[str], target: Optional[str] = None
-    ) -> Any:
+    def _run_ffx_direct(self, cmd: list[str], target: str | None = None) -> Any:
         all_args = [
             "--direct",
             "--machine",

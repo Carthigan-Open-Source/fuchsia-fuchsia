@@ -16,7 +16,7 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 DEFAULT_REPO = "https://fuchsia-review.googlesource.com/fuchsia"
 
@@ -90,7 +90,7 @@ def parse_args() -> Any:
     return parser.parse_args()
 
 
-def run_and_get_stdout(cmd: List[str]) -> str:
+def run_and_get_stdout(cmd: list[str]) -> str:
     """
     Run the given command and return its stdout.
     """
@@ -139,8 +139,8 @@ class Splitter:
         return f"refs/changes/{cl_last_digits:02d}/{self.cl}/{self.patch}"
 
     def maybe_run(
-        self, cmd: List[str], input: Any = None, must_succeed: bool = True
-    ) -> Optional[subprocess.CompletedProcess]:
+        self, cmd: list[str], input: Any = None, must_succeed: bool = True
+    ) -> subprocess.CompletedProcess | None:
         """
         If self.dry_run, just print the command, otherwise run it.
         """
@@ -151,7 +151,7 @@ class Splitter:
             cmd, stdout=subprocess.PIPE, input=input, check=must_succeed
         )
 
-    def create_commit(self, tags: List[str], files: List[Path]):
+    def create_commit(self, tags: list[str], files: list[Path]):
         tags_str = "".join([f"[{tag}]" for tag in tags])
         commit_subject = f"{tags_str} {self.subject}"
         branch = f"{self.topic}-{'-'.join(tags)}-{get_stable_hash([str(f) for f in files])}"
@@ -203,7 +203,7 @@ class Splitter:
         self.maybe_run(["git", "--no-pager", "checkout", "JIRI_HEAD"])
 
 
-def get_cl_tags(files: List[Path]) -> List[str]:
+def get_cl_tags(files: list[Path]) -> list[str]:
     """
     Come up with descriptive tags given a list of files changed.
 
@@ -269,7 +269,7 @@ def main() -> int:
     args = parse_args()
     splitter = Splitter(args.dry_run, args.repo, args.cl, args.patch)
 
-    file_groups: Dict[Path, List[Path]] = {}
+    file_groups: dict[Path, list[Path]] = {}
     for file in splitter.paths_changed:
         if file.parent not in file_groups:
             file_groups[file.parent] = []
@@ -299,8 +299,8 @@ def main() -> int:
                 if not line.startswith("#")
             ]
 
-    change_lists: List[List[Path]] = []
-    current_change: List[Path] = []
+    change_lists: list[list[Path]] = []
+    current_change: list[Path] = []
     for line in lines:
         if line == "":
             if len(current_change) > 0:

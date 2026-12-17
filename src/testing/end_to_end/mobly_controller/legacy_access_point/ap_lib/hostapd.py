@@ -7,10 +7,11 @@ import itertools
 import logging
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from subprocess import CalledProcessError
-from typing import Any, Iterable
+from typing import Any
 
 from honeydew.typing.custom_types import MacAddress
 from legacy_access_point.ap_lib import hostapd_constants

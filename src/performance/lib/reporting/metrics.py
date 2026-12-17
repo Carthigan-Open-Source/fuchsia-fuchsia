@@ -17,6 +17,7 @@ import json
 import logging
 import pathlib
 from collections.abc import (
+    Callable,
     Collection,
     Mapping,
     MutableMapping,
@@ -25,7 +26,6 @@ from collections.abc import (
 )
 from typing import (
     Any,
-    Callable,
     NotRequired,
     ReadOnly,
     Self,

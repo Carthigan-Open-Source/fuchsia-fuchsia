@@ -10,8 +10,7 @@ and frequency scaling, async executor overhead, binder IPC chatter, and suspend/
 lease blockers.
 """
 
-from collections.abc import Set
-from typing import Sequence
+from collections.abc import Sequence, Set
 
 from plugins import (
     AnalyzePlugin,

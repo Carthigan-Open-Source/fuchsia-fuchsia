@@ -21,8 +21,8 @@ import typing
 import unittest
 import unittest.mock as mock
 import warnings
-from collections.abc import Awaitable, Sequence
-from typing import Any, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 import args
 import async_utils.command as command

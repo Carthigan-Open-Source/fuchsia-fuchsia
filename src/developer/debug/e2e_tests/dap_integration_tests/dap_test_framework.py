@@ -10,15 +10,10 @@ import signal
 import sys
 import tempfile
 import unittest
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import (
     Any,
-    Awaitable,
-    Callable,
-    Coroutine,
-    Dict,
-    List,
-    Optional,
 )
 
 import portpicker
@@ -54,9 +49,9 @@ class RequestFuture:
         self.command = command
         self.request_seq = request_seq
         self.fut = asyncio.get_running_loop().create_future()
-        self.expectations: List[Dict[str, Any]] = []
+        self.expectations: list[dict[str, Any]] = []
 
-    def expect(self, partial_check: Dict[str, Any]) -> RequestFuture:
+    def expect(self, partial_check: dict[str, Any]) -> RequestFuture:
         """Registers a partial check on the response."""
         self.expectations.append(partial_check)
         return self
@@ -79,7 +74,7 @@ class RequestFuture:
         if not self.fut.done():
             self.fut.set_exception(exc)
 
-    def cancel(self, msg: Optional[str] = None) -> bool:
+    def cancel(self, msg: str | None = None) -> bool:
         return self.fut.cancel(msg)
 
     def cancelled(self) -> bool:
@@ -93,23 +88,23 @@ class EventFuture:
         self,
         framework: DapTestFramework,
         event_name: str,
-        timeout: Optional[float] = None,
+        timeout: float | None = None,
     ) -> None:
         self.framework = framework
         self.event_name = event_name
         self.timeout = timeout
         self.fut: asyncio.Future[
-            Dict[str, Any]
+            dict[str, Any]
         ] = asyncio.get_running_loop().create_future()
-        self.checks: List[Dict[str, Any]] = []
+        self.checks: list[dict[str, Any]] = []
 
-    def expect(self, partial_check: Dict[str, Any]) -> EventFuture:
+    def expect(self, partial_check: dict[str, Any]) -> EventFuture:
         """Registers a partial check on the event in O(1) time."""
         self.checks.append(partial_check)
         return self
 
     def __await__(self) -> Any:
-        async def _wait() -> Dict[str, Any]:
+        async def _wait() -> dict[str, Any]:
             # Check if expectations are already satisfied by past history
             self.framework._check_event_expectations_against_history()
 
@@ -127,7 +122,7 @@ class EventFuture:
 
 
 SentCallback = Callable[
-    [asyncio.StreamWriter, Dict[str, Any]], Coroutine[Any, Any, None]
+    [asyncio.StreamWriter, dict[str, Any]], Coroutine[Any, Any, None]
 ]
 
 
@@ -181,26 +176,26 @@ class DapTestFramework:
 
     def __init__(self) -> None:
         self.client = ZxdbDapClient()
-        self._split_requests: Dict[int, float] = {}
-        self._sent_callbacks: Dict[int, SentCallback] = {}
+        self._split_requests: dict[int, float] = {}
+        self._sent_callbacks: dict[int, SentCallback] = {}
         self._original_write = self.client._write_message
         setattr(self.client, "_write_message", self._patched_write_message)
-        self.event_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
-        self.traffic_history: List[Dict[str, Any]] = []
-        self.unmatched_events: List[Dict[str, Any]] = []
-        self._event_processor_task: Optional[asyncio.Task[None]] = None
+        self.event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.traffic_history: list[dict[str, Any]] = []
+        self.unmatched_events: list[dict[str, Any]] = []
+        self._event_processor_task: asyncio.Task[None] | None = None
         self.request_timeout: float = 5.0
         self._request_tasks: set[asyncio.Task[Any]] = set()
-        self.proc: Optional[AsyncCommand] = None
-        self._server_log_task: Optional[asyncio.Task[None]] = None
-        self._writer: Optional[asyncio.StreamWriter] = None
-        self.pending_futures: List[RequestFuture] = []
-        self.event_expectations: List[EventFuture] = []
+        self.proc: AsyncCommand | None = None
+        self._server_log_task: asyncio.Task[None] | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self.pending_futures: list[RequestFuture] = []
+        self.event_expectations: list[EventFuture] = []
         self.initialized = False
         self.disconnected = False
-        self.return_code: Optional[int] = None
-        self._isolate_dir: Optional[tempfile.TemporaryDirectory[str]] = None
-        self._server_logs: List[str] = []
+        self.return_code: int | None = None
+        self._isolate_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._server_logs: list[str] = []
 
     async def start_server(self, port: int) -> None:
         """Starts the DAP server via FfxCmd and waits for it to be ready."""
@@ -319,7 +314,7 @@ class DapTestFramework:
     def _send_wrapper(
         self,
         command: str,
-        arguments: Optional[DapBaseModel] = None,
+        arguments: DapBaseModel | None = None,
     ) -> RequestFuture:
         """Writes a DAP request directly to the socket and returns a RequestFuture.
 
@@ -355,7 +350,7 @@ class DapTestFramework:
         return req_fut
 
     def on_event(
-        self, event_name: str, timeout: Optional[float] = 120.0
+        self, event_name: str, timeout: float | None = 120.0
     ) -> EventFuture:
         """Returns an EventFuture to track expectations on events."""
         event_fut = EventFuture(self, event_name, timeout=timeout)
@@ -447,8 +442,8 @@ class DapTestFramework:
 
     def _verify_partial(
         self,
-        data: Dict[str, Any],
-        check: Dict[str, Any],
+        data: dict[str, Any],
+        check: dict[str, Any],
         raise_error: bool = True,
     ) -> bool:
         """Verifies that data matches partial check recursively."""
@@ -475,8 +470,8 @@ class DapTestFramework:
 
     def _verify_list_partial(
         self,
-        data_list: List[Any],
-        check_list: List[Any],
+        data_list: list[Any],
+        check_list: list[Any],
         raise_error: bool = True,
     ) -> bool:
         """Verifies that each item in check_list partially matches an item in data_list."""
@@ -509,7 +504,7 @@ class DapTestFramework:
         return True
 
     def evaluate_and_compare(
-        self, golden_file: str, ignore_list: Optional[List[str]] = None
+        self, golden_file: str, ignore_list: list[str] | None = None
     ) -> None:
         """Compares history against golden file."""
         history = self._get_clean_history(ignore_list)
@@ -522,7 +517,7 @@ class DapTestFramework:
             )
 
     def evaluate_and_save(
-        self, golden_file: str, ignore_list: Optional[List[str]] = None
+        self, golden_file: str, ignore_list: list[str] | None = None
     ) -> None:
         """Saves history as golden file."""
         history = self._get_clean_history(ignore_list)
@@ -533,8 +528,8 @@ class DapTestFramework:
             json.dump(history, f, indent=2)
 
     def _get_clean_history(
-        self, ignore_list: Optional[List[str]] = None
-    ) -> List[Dict[str, Any]]:
+        self, ignore_list: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Strips volatile fields from history."""
         clean_history = []
         for msg in self.traffic_history:
@@ -556,7 +551,7 @@ class DapTestFramework:
         parts = path.split(".")
         self._recursive_strip_path(data, parts)
 
-    def _recursive_strip_path(self, data: Any, parts: List[str]) -> None:
+    def _recursive_strip_path(self, data: Any, parts: list[str]) -> None:
         if not parts:
             return
 
@@ -607,7 +602,7 @@ class DapTestFramework:
         return self._send_wrapper("variables", args)
 
     def disconnect(
-        self, args: Optional[DisconnectArguments] = None
+        self, args: DisconnectArguments | None = None
     ) -> RequestFuture:
         self.disconnected = True
         if args is None:
@@ -817,7 +812,7 @@ class DapTestFramework:
             self._server_logs.append(f"Error reading server log: {e}\n")
             raise
 
-    def dump_server_logs(self, test_id: Optional[str] = None) -> None:
+    def dump_server_logs(self, test_id: str | None = None) -> None:
         """Dumps captured DAP server stdout/stderr logs to host output."""
         if not self._server_logs:
             return
@@ -831,7 +826,7 @@ class DapTestFramework:
             print(line, end="", flush=True)
         print("---------------------------------\n", flush=True)
 
-    def dump_traffic_history(self, test_id: Optional[str] = None) -> None:
+    def dump_traffic_history(self, test_id: str | None = None) -> None:
         """Dumps all recorded DAP traffic (requests, responses, events) to host output."""
         if not self.traffic_history:
             return
@@ -848,7 +843,7 @@ class DapTestFramework:
         print("-------------------------------------------\n", flush=True)
 
     async def flush_and_dump_traffic_history(
-        self, test_id: Optional[str] = None, drain_timeout: float = 1.0
+        self, test_id: str | None = None, drain_timeout: float = 1.0
     ) -> None:
         """Briefly awaits pending background request coroutines before dumping traffic history."""
         pending_tasks = [t for t in self._request_tasks if not t.done()]
@@ -862,16 +857,16 @@ class DapTestCase(unittest.IsolatedAsyncioTestCase):
     """Base class for DAP integration tests, handling server lifecycle fixtures."""
 
     auto_initialize: bool = True
-    require_build_type: Optional[List[str]] = None
+    require_build_type: list[str] | None = None
 
-    def _get_build_type_map(self) -> Dict[str, str]:
+    def _get_build_type_map(self) -> dict[str, str]:
         """Returns build settings in key,value pair.
         raw_build_type example:
         optimize=size:target_cpu=arm64:is_lto=false:is_thinlto=false:is_asan=false:is_coverage=false
         """
         raw_build_type = os.environ.get("DAP_E2E_TESTS_BUILD_TYPE", "")
 
-        result: Dict[str, str] = {}
+        result: dict[str, str] = {}
         for item in raw_build_type.split(":"):
             if "=" in item:
                 k, v = item.split("=", 1)
@@ -1015,7 +1010,7 @@ class DapTestCase(unittest.IsolatedAsyncioTestCase):
         self.framework.split_request(seq, delay)
 
     def disconnect(
-        self, args: Optional[DisconnectArguments] = None
+        self, args: DisconnectArguments | None = None
     ) -> RequestFuture:
         return self.framework.disconnect(args)
 
@@ -1030,17 +1025,17 @@ class DapTestCase(unittest.IsolatedAsyncioTestCase):
         self.framework.set_sent_callback(seq, callback)
 
     def on_event(
-        self, event_name: str, timeout: Optional[float] = 120.0
+        self, event_name: str, timeout: float | None = 120.0
     ) -> EventFuture:
         return self.framework.on_event(event_name, timeout=timeout)
 
     def evaluate_and_compare(
-        self, golden_file: str, ignore_list: Optional[List[str]] = None
+        self, golden_file: str, ignore_list: list[str] | None = None
     ) -> None:
         self.framework.evaluate_and_compare(golden_file, ignore_list)
 
     def evaluate_and_save(
-        self, golden_file: str, ignore_list: Optional[List[str]] = None
+        self, golden_file: str, ignore_list: list[str] | None = None
     ) -> None:
         self.framework.evaluate_and_save(golden_file, ignore_list)
 

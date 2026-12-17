@@ -4,7 +4,7 @@
 import asyncio
 import struct
 import unittest
-from typing import Any, Dict
+from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import fidl_fuchsia_developer_ffx as ffx
@@ -15,7 +15,7 @@ from fuchsia_controller_py import Channel, FcTransportStatus
 
 class MockWaker(HandleWaker):
     def __init__(self) -> None:
-        self.queues: Dict[int, asyncio.Queue[int]] = {}
+        self.queues: dict[int, asyncio.Queue[int]] = {}
 
     def _register(self, h: Any, *, name: str) -> None:
         h_id = h.as_int()

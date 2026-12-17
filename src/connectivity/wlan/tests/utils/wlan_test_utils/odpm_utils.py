@@ -9,7 +9,7 @@ import logging
 import os
 import pathlib
 import weakref
-from typing import AsyncGenerator
+from collections.abc import AsyncGenerator
 
 from honeydew.affordances.tracing import tracing as tracing_affordance
 from honeydew.transports.ffx import ffx as ffx_transport

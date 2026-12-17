@@ -10,8 +10,8 @@ import random
 import tempfile
 import unittest
 import unittest.mock as mock
-from collections.abc import Collection
-from typing import Any, Callable
+from collections.abc import Callable, Collection
+from typing import Any
 
 import perf_publish.publish as publish
 

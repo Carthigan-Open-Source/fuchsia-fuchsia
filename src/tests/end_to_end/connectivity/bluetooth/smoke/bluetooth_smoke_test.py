@@ -5,7 +5,6 @@
 """Bluetooth Smoke Test"""
 import asyncio
 import logging
-from typing import List, Tuple
 
 import fuchsia_base_test
 from mobly import test_runner
@@ -20,7 +19,7 @@ class MultipleFuchsiaDevicesNotFound(Exception):
 class BluetoothSmokeTest(fuchsia_base_test.FuchsiaBaseTest):
     async def pre_run(self) -> None:
         """Mobly method used to generate the test cases at run time."""
-        test_arg_tuple_list: List[Tuple[int]] = []
+        test_arg_tuple_list: list[tuple[int]] = []
 
         for iteration in range(1, int(self.user_params["num_iterations"]) + 1):
             test_arg_tuple_list.append((iteration,))

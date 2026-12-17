@@ -16,8 +16,8 @@ import subprocess
 import sys
 import threading
 import types
-from collections.abc import Iterator, Mapping, Sequence
-from typing import Callable, TextIO
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import TextIO
 
 import builder
 import locator

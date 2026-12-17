@@ -14,7 +14,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from typing import Any, Callable, Dict, List
+from collections.abc import Callable
+from typing import Any
 
 SUCCESS_RE = re.compile("TEST SUCCESS$", re.MULTILINE)
 
@@ -42,7 +43,7 @@ def verify_x86_64_elf(path: pathlib.Path, package_path: str) -> None:
 
 def build_initrd(
     work_dir: pathlib.Path,
-    files: Dict[str, pathlib.Path],
+    files: dict[str, pathlib.Path],
 ) -> pathlib.Path:
     """Builds an initrd containing the provided files.
 
@@ -90,7 +91,7 @@ def get_output_dir() -> pathlib.Path:
     return pathlib.Path.cwd()
 
 
-def get_test_names() -> List[str]:
+def get_test_names() -> list[str]:
     """Returns the list of test names."""
     test_list_path = (
         get_output_dir()
@@ -101,7 +102,7 @@ def get_test_names() -> List[str]:
 
 def collect_initrd_mapping(
     output_dir: pathlib.Path,
-) -> Dict[str, pathlib.Path]:
+) -> dict[str, pathlib.Path]:
     """Returns the mapping of files to include in the distribution."""
     files_map_path = (
         output_dir

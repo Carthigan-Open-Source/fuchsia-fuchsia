@@ -5,7 +5,8 @@
 import ipaddress
 import re
 import subprocess
-from typing import Iterator, Literal
+from collections.abc import Iterator
+from typing import Literal
 
 from libs import errors
 from libs.commands.command import LinuxCommand

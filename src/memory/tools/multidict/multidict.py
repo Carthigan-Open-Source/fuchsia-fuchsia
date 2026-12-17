@@ -3,12 +3,13 @@
 # found in the LICENSE file.
 
 import collections
-from typing import Any, Dict, Iterable, Tuple
+from collections.abc import Iterable
+from typing import Any
 
 
 def multidict(
-    k_v_generator: Iterable[Tuple[Any, Any]], value_container: type = list
-) -> Dict[Any, Any]:
+    k_v_generator: Iterable[tuple[Any, Any]], value_container: type = list
+) -> dict[Any, Any]:
     """Builds a dictionary from (key, value) pairs.
 
     The returned dictionary uses either a list or a set to hold the
@@ -19,7 +20,7 @@ def multidict(
     # `list.append` are function and not Callable which looks
     # incorrect.
     add: Any = set.add if value_container is set else list.append
-    result: Dict[Any, Any] = collections.defaultdict(value_container)
+    result: dict[Any, Any] = collections.defaultdict(value_container)
     for k, v in k_v_generator:
         add(result[k], v)
     return result

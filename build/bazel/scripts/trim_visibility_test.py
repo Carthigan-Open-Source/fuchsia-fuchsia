@@ -10,7 +10,7 @@ $ fx test //build/bazel/scripts:trim_visibility_test
 
 import textwrap
 import unittest
-from typing import Sequence
+from collections.abc import Sequence
 
 from trim_visibility import (
     PRIVATE,

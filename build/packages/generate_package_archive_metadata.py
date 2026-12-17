@@ -8,8 +8,8 @@ For use in the template //build/packages:exported_fuchsia_package_archive."""
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 
 def parse_args() -> argparse.Namespace:

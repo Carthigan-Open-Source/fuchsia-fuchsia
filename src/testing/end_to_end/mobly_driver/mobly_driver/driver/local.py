@@ -7,7 +7,7 @@ import os
 import time
 from copy import deepcopy
 from datetime import timedelta
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, cast
 
 import yaml
 from mobly import keys
@@ -33,15 +33,15 @@ class LocalDriver(base.BaseDriver):
         self,
         honeydew_config: dict[str, Any],
         multi_device: bool = False,
-        output_path: Optional[str] = None,
-        config_path: Optional[str] = None,
-        params_path: Optional[str] = None,
-        ssh_path: Optional[str] = None,
-        target_address_type: Optional[str] = None,
-        ap_ip: Optional[str] = None,
-        ap_ssh_port: Optional[int] = None,
-        ap_ssh_key: Optional[str] = None,
-        ssh_key: Optional[str] = None,
+        output_path: str | None = None,
+        config_path: str | None = None,
+        params_path: str | None = None,
+        ssh_path: str | None = None,
+        target_address_type: str | None = None,
+        ap_ip: str | None = None,
+        ap_ssh_port: int | None = None,
+        ap_ssh_key: str | None = None,
+        ssh_key: str | None = None,
     ) -> None:
         """Initializes the instance.
 
@@ -83,7 +83,7 @@ class LocalDriver(base.BaseDriver):
         self._ap_ssh_key = ap_ssh_key
         self._ssh_key = ssh_key
 
-        self._target_address_type: Optional[str] = target_address_type or None
+        self._target_address_type: str | None = target_address_type or None
 
         if (
             self._target_address_type
@@ -94,7 +94,7 @@ class LocalDriver(base.BaseDriver):
                 f"{self._target_address_type}"
             )
 
-    def _get_test_targets(self) -> List[api_ffx.TargetInfo]:
+    def _get_test_targets(self) -> list[api_ffx.TargetInfo]:
         """Returns Fuchsia targets to use in Mobly test.
 
         * If multi-device test, return all discovered target(s).
@@ -154,7 +154,7 @@ class LocalDriver(base.BaseDriver):
         )
         return test_targets
 
-    def _get_address_config(self, target: api_ffx.TargetInfo) -> Dict[str, str]:
+    def _get_address_config(self, target: api_ffx.TargetInfo) -> dict[str, str]:
         """Returns the Mobly config entry for the target's address.
 
         Uses the target's IP address when `target_address_type` is "ip" or unset
@@ -196,7 +196,7 @@ class LocalDriver(base.BaseDriver):
           common.DriverException if device discovery command fails or no devices
             detected.
         """
-        mobly_controllers: List[Dict[str, Any]] = []
+        mobly_controllers: list[dict[str, Any]] = []
         honeydew_config = deepcopy(self._honeydew_config)
 
         usb_socket_path = os.getenv("FUCHSIA_TEST_FFX_USB_SOCKET_PATH")
@@ -295,7 +295,7 @@ class LocalDriver(base.BaseDriver):
             are not valid YAML documents.
           common.DriverException if Mobly config generation fails.
         """
-        config: Dict[str, Any] = {}
+        config: dict[str, Any] = {}
         if self._config_path is None:
             print("Generating Mobly config from environment...")
             print("(To override, provide path to YAML via `config_yaml_path`)")
@@ -346,6 +346,6 @@ class LocalDriver(base.BaseDriver):
         self,
         *args: Any,
         timed_out: bool = False,
-        test_timeout: Optional[timedelta] = None,
+        test_timeout: timedelta | None = None,
     ) -> None:
         pass

@@ -10,7 +10,8 @@ import argparse
 import enum
 import re
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Callable
+from typing import Any
 
 import ansi
 import gerrit_util
@@ -50,7 +51,7 @@ class ChangeStatus(enum.Enum):
             ChangeStatus.MERGED: ansi.gray,
         }[self]
 
-    def submit_error_description(self) -> Optional[str]:
+    def submit_error_description(self) -> str | None:
         # Return an explanation of why this CL cannot be submitted.
         return {
             ChangeStatus.UNKNOWN: "unknown error",
@@ -73,9 +74,9 @@ class Change:
     def from_json(cls, json: Any) -> Change:
         return Change(json["change_id"], json=json)
 
-    def labels(self) -> Dict[str, Any]:
+    def labels(self) -> dict[str, Any]:
         labels = self.json.get("labels", {})
-        assert isinstance(labels, Dict)
+        assert isinstance(labels, dict)
         return labels
 
     def cq_votes(self) -> int:
@@ -129,7 +130,7 @@ class GerritServer:
         """Create a connection to the server."""
         self.host = host
 
-    def query(self, query: List[Tuple[str, str]]) -> List[Change]:
+    def query(self, query: list[tuple[str, str]]) -> list[Change]:
         """Query a Gerrit server for changes matching query terms.
 
         Args:
@@ -147,7 +148,7 @@ class GerritServer:
             )
         ]
 
-    def fetch_change(self, id: str) -> Optional[Change]:
+    def fetch_change(self, id: str) -> Change | None:
         """Fetch information about the CL with the given Gerrit ID."""
         result = self.query([("change", id)])
         if len(result) == 1:
@@ -162,7 +163,7 @@ class GerritServer:
             self.host, id, labels={"Commit-Queue": state}, notify=False
         )
 
-    def get_change_dependencies(self, id: str) -> List[str]:
+    def get_change_dependencies(self, id: str) -> list[str]:
         """Get a list of IDs that are dependencies of the given change."""
         # Get related change sets. This includes both children and parent changes.
         json: Any = gerrit_util.GetRelatedChanges(self.host, id)
@@ -170,7 +171,7 @@ class GerritServer:
         # Changes are given in topological order, from newest to oldest.
         #
         # Search through the changes until we see ourselves. Any later changes are dependencies.
-        dependencies: List[str] = []
+        dependencies: list[str] = []
         seen_self = False
         for change in json.get("changes", []):
             # Ignore children of ourselves.
@@ -202,7 +203,7 @@ def shorten(s: str, max_len: int = 60) -> str:
     return s[: max_len - 3] + "..."
 
 
-def print_changes(results: List[Change]) -> None:
+def print_changes(results: list[Change]) -> None:
     """Display a list of results in a table."""
     print()
     print("%20s  %-10s  %-65s" % ("Status", "CL Number", "Subject"))
@@ -227,7 +228,7 @@ class SubmitError(Exception):
 
 
 def ensure_changes_submittable(
-    changes: List[Change],
+    changes: list[Change],
     abort_on_unresolved_comments: bool = True,
 ) -> None:
     """Ensure that the given list of changes are submittable."""
@@ -247,7 +248,7 @@ def ensure_changes_submittable(
 def submit_changes(
     clock: util.Clock,
     server: GerritServer,
-    changes: List[Change],
+    changes: list[Change],
     num_retries: int = 0,
 ) -> bool:
     # Strip out merged changes.

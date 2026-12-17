@@ -6,8 +6,8 @@ import dataclasses
 import enum
 import inspect
 import logging
-from collections.abc import Callable
-from typing import Awaitable, TypeVar
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
 from fuchsia_base_test import FuchsiaBaseTest
 

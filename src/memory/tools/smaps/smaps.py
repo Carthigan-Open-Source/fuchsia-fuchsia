@@ -16,7 +16,6 @@ Example usage:
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
 
 
 @dataclass
@@ -27,11 +26,11 @@ class SmapEntry:
     offset: str
     dev: str
     inode: str
-    pathname: Optional[str] = None
+    pathname: str | None = None
     # Add smap fields below as needed with the same case as in smaps output.
-    Size: Optional[int] = None
-    Rss: Optional[int] = None
-    Pss: Optional[int] = None
+    Size: int | None = None
+    Rss: int | None = None
+    Pss: int | None = None
 
 
 HEADER_RE = re.compile(
@@ -47,10 +46,10 @@ ATTR_RE = re.compile(
 )
 
 
-def parse(smaps_path: Path) -> List[SmapEntry]:
+def parse(smaps_path: Path) -> list[SmapEntry]:
     """Reads /proc/*/smaps file into dataclasses."""
     entries = []
-    entry: Optional[SmapEntry] = None
+    entry: SmapEntry | None = None
     with open(smaps_path) as f:
         for line_no, line in enumerate(f, start=1):
             line = line.strip()

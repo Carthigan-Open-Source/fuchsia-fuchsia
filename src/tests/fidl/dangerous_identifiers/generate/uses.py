@@ -4,15 +4,16 @@
 
 __all__ = ["USES"]
 
-from typing import IO, Callable, List
+from collections.abc import Callable
+from typing import IO
 
 from common import ScopedIdentifier, Use
 
 # Define places that identifiers may appear in a FIDL library:
-USES: List[Use] = []
+USES: list[Use] = []
 
 
-def use(func: Callable[[IO[str], List[ScopedIdentifier]], None]):
+def use(func: Callable[[IO[str], list[ScopedIdentifier]], None]):
     USES.append(Use(func.__name__.replace("_", "."), (func,)))
 
 
@@ -21,14 +22,14 @@ def use(func: Callable[[IO[str], List[ScopedIdentifier]], None]):
 
 
 @use
-def constants(f: IO[str], idents: List[ScopedIdentifier]):
+def constants(f: IO[str], idents: list[ScopedIdentifier]):
     for ident in idents:
         f.write(ident.decl_attributes)
         f.write(f"const {ident} uint32 = 1;\n")
 
 
 @use
-def using(f: IO[str], idents: List[ScopedIdentifier]):
+def using(f: IO[str], idents: list[ScopedIdentifier]):
     for ident in idents:
         # TODO(https://fxbug.dev/42160762): Having a declaration with same same name as what is
         # aliased causes a cycle.
@@ -47,7 +48,7 @@ def using(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def enums(f: IO[str], idents: List[ScopedIdentifier]):
+def enums(f: IO[str], idents: list[ScopedIdentifier]):
     # enums with every dangerous name
     for ident in idents:
         f.write(ident.decl_attributes)
@@ -62,7 +63,7 @@ def enums(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def struct_types(f: IO[str], idents: List[ScopedIdentifier]):
+def struct_types(f: IO[str], idents: list[ScopedIdentifier]):
     # structs with every dangerous name
     f.write("alias membertype = uint32;\n")
     for ident in idents:
@@ -79,7 +80,7 @@ def struct_types(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def struct_names(f: IO[str], idents: List[ScopedIdentifier]):
+def struct_names(f: IO[str], idents: list[ScopedIdentifier]):
     # a struct with every dangerous name as the field name
     f.write("type DangerousMembers = struct {\n")
     for ident in idents:
@@ -89,7 +90,7 @@ def struct_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def union_names(f: IO[str], idents: List[ScopedIdentifier]):
+def union_names(f: IO[str], idents: list[ScopedIdentifier]):
     # unions with every dangerous name
     f.write("type membertype = struct {};\n")
     for ident in idents:
@@ -104,7 +105,7 @@ def union_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def union_types(f: IO[str], idents: List[ScopedIdentifier]):
+def union_types(f: IO[str], idents: list[ScopedIdentifier]):
     # a union with every dangerous name as the field name
     f.write("type DangerousMembers = strict union {\n")
     for i, ident in enumerate(idents):
@@ -113,7 +114,7 @@ def union_types(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def table_names(f: IO[str], idents: List[ScopedIdentifier]):
+def table_names(f: IO[str], idents: list[ScopedIdentifier]):
     # tables with every dangerous name
     f.write("alias membertype = uint32;\n")
     for ident in idents:
@@ -129,7 +130,7 @@ def table_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def table_fields(f: IO[str], idents: List[ScopedIdentifier]):
+def table_fields(f: IO[str], idents: list[ScopedIdentifier]):
     # a table with every dangerous name as the field name
     f.write("type DangerousMembers = table {\n")
     for i, ident in enumerate(idents):
@@ -139,7 +140,7 @@ def table_fields(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def protocol_names(f: IO[str], idents: List[ScopedIdentifier]):
+def protocol_names(f: IO[str], idents: list[ScopedIdentifier]):
     # a protocols with every dangerous name
     for ident in idents:
         f.write(ident.decl_attributes)
@@ -147,7 +148,7 @@ def protocol_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def method_names(f: IO[str], idents: List[ScopedIdentifier]):
+def method_names(f: IO[str], idents: list[ScopedIdentifier]):
     # a protocol with every dangerous name as a method name
     f.write("closed protocol DangerousMethods {\n")
     for ident in idents:
@@ -157,7 +158,7 @@ def method_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def event_names(f: IO[str], idents: List[ScopedIdentifier]):
+def event_names(f: IO[str], idents: list[ScopedIdentifier]):
     # a protocol with every dangerous name as an event name
     f.write("closed protocol DangerousEvents {\n")
     for ident in idents:
@@ -167,7 +168,7 @@ def event_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def method_request_arguments(f: IO[str], idents: List[ScopedIdentifier]):
+def method_request_arguments(f: IO[str], idents: list[ScopedIdentifier]):
     # a protocol with every dangerous name as a request argument
     f.write("alias argtype = uint32;\n")
     f.write("closed protocol DangerousRequestArguments {\n")
@@ -178,7 +179,7 @@ def method_request_arguments(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def method_response_arguments(f: IO[str], idents: List[ScopedIdentifier]):
+def method_response_arguments(f: IO[str], idents: list[ScopedIdentifier]):
     # a protocol with every dangerous name as a response argument
     f.write("alias argtype = uint32;\n")
     f.write("closed protocol DangerousResponseArguments {\n")
@@ -189,7 +190,7 @@ def method_response_arguments(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def method_event_arguments(f: IO[str], idents: List[ScopedIdentifier]):
+def method_event_arguments(f: IO[str], idents: list[ScopedIdentifier]):
     # a protocol with every dangerous name as a event argument
     f.write("alias argtype = uint32;\n")
     f.write("closed protocol DangerousResponseArguments {\n")
@@ -200,7 +201,7 @@ def method_event_arguments(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def service_names(f: IO[str], idents: List[ScopedIdentifier]):
+def service_names(f: IO[str], idents: list[ScopedIdentifier]):
     # a service with every dangerous name
     f.write("closed protocol SampleProtocol { strict Method(); };\n")
     for ident in idents:
@@ -209,7 +210,7 @@ def service_names(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def service_member_types(f: IO[str], idents: List[ScopedIdentifier]):
+def service_member_types(f: IO[str], idents: list[ScopedIdentifier]):
     # protocols with every dangerous name
     for ident in idents:
         f.write(ident.decl_attributes)
@@ -225,7 +226,7 @@ def service_member_types(f: IO[str], idents: List[ScopedIdentifier]):
 
 
 @use
-def service_member_names(f: IO[str], idents: List[ScopedIdentifier]):
+def service_member_names(f: IO[str], idents: list[ScopedIdentifier]):
     # a service with every dangerous name as the member name
     f.write("closed protocol SampleProtocol { strict Method(); };\n")
     f.write("service DangerousServiceMemberNames {\n")

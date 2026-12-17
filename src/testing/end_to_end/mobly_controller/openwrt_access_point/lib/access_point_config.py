@@ -8,7 +8,7 @@ import enum
 import random
 import re
 import string
-from typing import Literal, Optional, Protocol, TypeAlias
+from typing import Literal, Protocol, TypeAlias
 
 import fidl_fuchsia_wlan_internal as f_wlan_internal
 import fidl_fuchsia_wlan_policy as f_wlan_policy
@@ -278,7 +278,7 @@ class HtMode:
     """802.11n (HT) implementation, handling optional extension channels."""
 
     bw: Literal[20, 40]
-    extension: Optional[Literal["+", "-"]] = None
+    extension: Literal["+", "-"] | None = None
 
     def __post_init__(self) -> None:
         if self.bw == 40 and not self.extension:

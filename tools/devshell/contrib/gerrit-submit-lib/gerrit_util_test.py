@@ -7,7 +7,6 @@
 import http.server
 import threading
 import unittest
-from typing import Optional
 from unittest import mock
 
 import gerrit_util
@@ -20,7 +19,7 @@ class JsonResponder:
         self.response: bytes = response
         self.code = code
         self.got_request: bool = False
-        self.url: Optional[str] = None
+        self.url: str | None = None
 
         # Start up a simple HTTP server running on its own thread.
         self._server = http.server.HTTPServer(

@@ -6,7 +6,7 @@
 import logging
 import os
 from datetime import timedelta
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 import yaml
 from mobly import keys
@@ -91,9 +91,9 @@ class InfraDriver(base.BaseDriver):
         self,
         tb_json_path: str,
         honeydew_config: dict[str, Any],
-        output_path: Optional[str] = None,
-        params_path: Optional[str] = None,
-        ssh_path: Optional[str] = None,
+        output_path: str | None = None,
+        params_path: str | None = None,
+        ssh_path: str | None = None,
     ) -> None:
         """Initializes the instance.
 
@@ -188,7 +188,7 @@ class InfraDriver(base.BaseDriver):
         self,
         *args: Any,
         timed_out: bool = False,
-        test_timeout: Optional[timedelta] = None,
+        test_timeout: timedelta | None = None,
     ) -> None:
         """Performs any required clean up upon Mobly test completion."""
         results_path = api_mobly.get_result_path(
@@ -234,7 +234,7 @@ class InfraDriver(base.BaseDriver):
         symlink_path = api_mobly.get_latest_test_output_dir_symlink_path(
             self._output_path, self._TESTBED_NAME
         )
-        timestamp_dir: Optional[str] = None
+        timestamp_dir: str | None = None
         try:
             timestamp_dir = os.path.join(
                 os.path.dirname(symlink_path), os.readlink(symlink_path)

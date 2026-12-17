@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import time
-from typing import List
 
 
 class Clock:
@@ -17,7 +16,7 @@ class FakeClock(Clock):
     """A fake Clock implementation, for testing."""
 
     def __init__(self) -> None:
-        self.pauses: List[float] = []
+        self.pauses: list[float] = []
 
     def wait(self, seconds: float) -> None:
         self.pauses.append(seconds)

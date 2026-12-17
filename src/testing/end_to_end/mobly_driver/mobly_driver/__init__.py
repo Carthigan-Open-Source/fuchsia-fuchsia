@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import timedelta
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Any, Optional
+from typing import Any
 
 import logging_utils
 from libs.exception_utils import unroll_and_raise
@@ -149,7 +149,7 @@ def _reap_zombie_children(exclude_pid: int) -> int:
 def _kill_process_tree(
     root_pid: int,
     include_root: bool = True,
-    grace_period: Optional[timedelta] = None,
+    grace_period: timedelta | None = None,
 ) -> None:
     """Terminates all descendants of `root_pid` (and optionally to it).
 
@@ -265,9 +265,9 @@ FINAL_GRACE_PERIOD_TIMEOUT = timedelta(seconds=5)
 
 
 def _get_main_test_timeout(
-    timeout: Optional[timedelta],
-    cleanup_period: Optional[timedelta],
-) -> Optional[timedelta]:
+    timeout: timedelta | None,
+    cleanup_period: timedelta | None,
+) -> timedelta | None:
     """Calculates the main test timeout before cleanup and grace periods."""
     if timeout is not None:
         return max(
@@ -283,9 +283,9 @@ def _execute_test(
     driver: base.BaseDriver,
     python_path: str,
     test_path: str,
-    test_cases: Optional[list[str]] = None,
-    timeout: Optional[timedelta] = None,
-    cleanup_period: Optional[timedelta] = None,
+    test_cases: list[str] | None = None,
+    timeout: timedelta | None = None,
+    cleanup_period: timedelta | None = None,
     verbose: bool = False,
     hermetic: bool = False,
     list_mobly_tests: bool = False,
@@ -389,8 +389,8 @@ def _execute_test(
             previous_sigterm_handler = signal.signal(
                 signal.SIGTERM, sigterm_handler
             )
-            stop_reaper: Optional[threading.Event] = None
-            reaper_thread: Optional[threading.Thread] = None
+            stop_reaper: threading.Event | None = None
+            reaper_thread: threading.Thread | None = None
             reaped_by_thread = [0]
             reaper_started = False
             if sys.platform == "linux":
@@ -545,9 +545,9 @@ def run(
     driver: base.BaseDriver,
     python_path: str,
     test_path: str,
-    test_cases: Optional[list[str]] = None,
-    timeout: Optional[timedelta] = None,
-    cleanup_period: Optional[timedelta] = None,
+    test_cases: list[str] | None = None,
+    timeout: timedelta | None = None,
+    cleanup_period: timedelta | None = None,
     verbose: bool = False,
     hermetic: bool = False,
     list_mobly_tests: bool = False,

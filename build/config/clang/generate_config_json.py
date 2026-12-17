@@ -219,7 +219,7 @@ def get_shared_static_exts(clang_target: str) -> tuple[str, str]:
         return ".so", ".a"
 
 
-type Tree = dict[str, T.Union[str, Tree]]
+type Tree = dict[str, str | Tree]
 
 
 def store_into_dict(d: Tree, path: str, value: str) -> None:

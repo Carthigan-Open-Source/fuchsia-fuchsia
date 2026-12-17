@@ -2,7 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from typing import Collection, Literal, Mapping, TypeGuard, TypeVar, overload
+from collections.abc import Collection, Mapping
+from typing import Literal, TypeGuard, TypeVar, overload
 
 from libs import errors
 

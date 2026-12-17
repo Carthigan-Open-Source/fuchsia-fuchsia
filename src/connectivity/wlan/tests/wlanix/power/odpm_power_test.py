@@ -17,7 +17,7 @@ import asyncio
 import logging
 import struct
 from datetime import timedelta
-from typing import Any, List
+from typing import Any
 
 import fidl_fuchsia_wlan_wlanix as fidl_wlanix
 import fuchsia_wlan_base_test
@@ -147,7 +147,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await super().teardown_test()
 
     def _assert_power_budget(
-        self, metrics_results: List[Any], budget_w: float
+        self, metrics_results: list[Any], budget_w: float
     ) -> None:
         """Helper to extract mean power from ODPM results and assert against budget."""
         for r in metrics_results:

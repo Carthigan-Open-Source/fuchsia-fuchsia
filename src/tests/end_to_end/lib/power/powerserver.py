@@ -17,10 +17,9 @@ import subprocess
 import sys
 import time
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from importlib import resources
-from typing import Generator, Sequence
 
 from power import data  # type: ignore[attr-defined]
 from power import sampler

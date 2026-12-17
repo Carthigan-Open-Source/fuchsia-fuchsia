@@ -9,7 +9,6 @@ import os
 import re
 import tempfile
 from collections.abc import Sequence
-from typing import Tuple
 
 import usb_lib
 from honeydew.fuchsia_device import fuchsia_device
@@ -60,7 +59,7 @@ def _discover_service_monikers(
     return tuple(monikers)
 
 
-def _parse_getvar_line(line: str) -> Tuple[str, str] | None:
+def _parse_getvar_line(line: str) -> tuple[str, str] | None:
     """Parses a single `getvar` output line into a (name, value) tuple."""
     if "waiting for" in line or not line.strip():
         return None
@@ -106,7 +105,7 @@ class UsbFastbootTest(usb_lib.UsbPowerHubBaseTest):
             "Querying Fastboot `max-download-size` to bound bulk payload staging..."
         )
         max_dl_lines = self.dut.fastboot.run(["getvar", "max-download-size"])
-        max_dl_parsed: list[Tuple[str, str]] = [
+        max_dl_parsed: list[tuple[str, str]] = [
             res
             for line in max_dl_lines
             if (res := _parse_getvar_line(line)) is not None

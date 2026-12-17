@@ -6,7 +6,6 @@
 
 import logging
 import re
-from typing import Tuple
 
 import fuchsia_base_test
 from honeydew.transports.ffx import types as ffx_types
@@ -55,7 +54,7 @@ _GETVAR_REGEX = re.compile(
 )
 
 
-def parse_getvar(line: str) -> Tuple[str, str]:  # type: ignore[return]
+def parse_getvar(line: str) -> tuple[str, str]:  # type: ignore[return]
     """Parses a `getvar` or `getvar all` output line.
 
     Args:

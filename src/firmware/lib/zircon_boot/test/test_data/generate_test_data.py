@@ -11,7 +11,6 @@ import pathlib
 import struct
 import subprocess
 import tempfile
-from typing import List
 
 MY_DIR = os.path.dirname(__file__)
 FUCHSIA_DIR = os.environ.get("FUCHSIA_DIR")
@@ -47,7 +46,7 @@ def GetCArrayDeclaration(data: bytes, var_name: str) -> str:
 
 def GenerateTestImageCArrayDeclaration(
     ab_suffix: str, rollback_index: int = 0, rollback_index_location: int = 0
-) -> List[str]:
+) -> list[str]:
     """Generates kernel/vbmeta image for a slot and their C array declarations"""
     decls = []
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -169,7 +168,7 @@ def GenerateBinaryFileDeclaration(file_name: str, var_name: str) -> str:
         return GetCArrayDeclaration(data, var_name)
 
 
-def GenerateVariableDeclarationHeader(decls: List[str], out_file: str):
+def GenerateVariableDeclarationHeader(decls: list[str], out_file: str):
     """Writes a header file that contains all C array declarations"""
     with open(out_file, "w") as f:
         f.write(

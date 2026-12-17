@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from typing import Any, FrozenSet, TypeVar
+from typing import Any, TypeVar
 
 from legacy_access_point.ap_lib import (
     hostapd_config,
@@ -56,7 +56,7 @@ def create_ap_preset(
     n_capabilities: list[Any] | None = None,
     ac_capabilities: list[Any] | None = None,
     vht_bandwidth: int | None = None,
-    wnm_features: FrozenSet[hostapd_constants.WnmFeature] = frozenset(),
+    wnm_features: frozenset[hostapd_constants.WnmFeature] = frozenset(),
     bss_settings: list[Any] = [],
     ap_max_inactivity: int | None = None,
     country: str | None = None,
