@@ -1180,32 +1180,8 @@ impl CurrentTask {
         resolve_flags: ResolveFlags,
     ) -> Result<FileHandle, Errno> {
         let open_check = open_check.into();
-        // 64-bit kernels force the O_LARGEFILE flag to be on.
-        let mut flags = open_check.open_flags() | OpenFlags::LARGEFILE;
-        let opath = flags.contains(OpenFlags::PATH);
-        if opath {
-            // When O_PATH is specified in flags, flag bits other than O_CLOEXEC,
-            // O_DIRECTORY, and O_NOFOLLOW are ignored.
-            const ALLOWED_FLAGS: OpenFlags = OpenFlags::from_bits_truncate(
-                OpenFlags::PATH.bits()
-                    | OpenFlags::CLOEXEC.bits()
-                    | OpenFlags::DIRECTORY.bits()
-                    | OpenFlags::NOFOLLOW.bits(),
-            );
-            flags &= ALLOWED_FLAGS;
-        }
-
-        // In Linux UAPI, `O_TMPFILE` is a compound flag (`__O_TMPFILE | O_DIRECTORY`); reject bare
-        // `__O_TMPFILE` without `O_DIRECTORY`.
-        if (flags.bits() & __O_TMPFILE) != 0 && !flags.contains(OpenFlags::TMPFILE) {
-            return error!(EINVAL);
-        }
-
-        if flags.contains(OpenFlags::TMPFILE)
-            && (flags.contains(OpenFlags::CREAT) || !flags.can_write())
-        {
-            return error!(EINVAL);
-        }
+        let flags = normalize_open_flags(open_check.open_flags());
+        validate_tmpfile_flags(flags)?;
 
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
         let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
@@ -1236,17 +1212,6 @@ impl CurrentTask {
         };
         let (name, creation_status) =
             match self.resolve_open_path(&mut context, &dir, path, mode, flags) {
-                Ok((name, status)) if flags.contains(OpenFlags::TMPFILE) => {
-                    debug_assert!(matches!(status, CreationStatus::Existed));
-                    if !name.entry.node.is_dir() {
-                        return error!(ENOTDIR);
-                    }
-                    let write_guard = name.mount.try_add_writer()?;
-                    (
-                        name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?,
-                        CreationStatus::Created(write_guard),
-                    )
-                }
                 Ok(resolved) => resolved,
                 Err(e) => {
                     let mut abs_path = dir.path(&self.fs());
@@ -1256,16 +1221,80 @@ impl CurrentTask {
                 }
             };
 
+        self.open_resolved_namespace_node(
+            name,
+            open_check,
+            mode,
+            context.directory_mode,
+            creation_status,
+        )
+    }
+
+    /// Opens a previously resolved [`NamespaceNode`], creating an unnamed temporary file if
+    /// `OpenFlags::TMPFILE` is set and enforcing `O_EXCL`, node-type checks, DAC/LSM open checks,
+    /// and deferred `O_TRUNC` semantics matching [`Self::open_namespace_node_at`]. `mode` is only
+    /// used when `OpenFlags::TMPFILE` is set; non-`TMPFILE` checks inspect node type rather than
+    /// file permission bits.
+    pub(crate) fn open_resolved_namespace_node(
+        &self,
+        name: NamespaceNode,
+        open_check: impl Into<OpenAccessCheck>,
+        mode: FileMode,
+        directory_mode: DirectoryMode,
+        creation_status: CreationStatus,
+    ) -> Result<FileHandle, Errno> {
+        let open_check = open_check.into();
+        let flags = normalize_open_flags(open_check.open_flags());
+        validate_tmpfile_flags(flags)?;
+        let opath = flags.contains(OpenFlags::PATH);
+
         // Strip `O_TRUNC` before opening the node so filesystems (e.g. FUSE without
         // `FUSE_ATOMIC_O_TRUNC`, OverlayFS) do not truncate or perform metadata-only copy-up
         // before `ETXTBSY` and `security::file_open()` checks complete; truncation is performed
         // explicitly below via `truncate_after_open()`.
         let open_flags = flags - OpenFlags::TRUNC;
+
+        if flags.contains(OpenFlags::TMPFILE) {
+            if !name.entry.node.is_dir() {
+                return error!(ENOTDIR);
+            }
+            let _open_write_guard = name.mount.try_add_writer()?;
+            let tmpfile = name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?;
+            let file = tmpfile.open(self, OpenAccessCheck::skip(open_flags))?;
+            security::file_open(self, &file)?;
+            return Ok(file);
+        }
+
+        let is_created = matches!(creation_status, CreationStatus::Created(_));
+        if !is_created && flags.contains(OpenFlags::CREAT | OpenFlags::EXCL) {
+            return error!(EEXIST);
+        }
+
+        // Validate node type using lock-free helpers for both newly created and existing nodes so
+        // direct callers passing non-regular created nodes still enforce symlink/directory checks.
+        let node = &name.entry.node;
+        if !opath && node.is_lnk() {
+            return error!(ELOOP);
+        }
+        if node.is_dir() {
+            if flags.can_write()
+                || (!is_created && flags.contains(OpenFlags::CREAT))
+                || flags.contains(OpenFlags::TRUNC)
+            {
+                return error!(EISDIR);
+            }
+            if flags.contains(OpenFlags::DIRECT) {
+                return error!(EINVAL);
+            }
+        } else if directory_mode == DirectoryMode::MustBeDirectory
+            || flags.contains(OpenFlags::DIRECTORY)
+        {
+            return error!(ENOTDIR);
+        }
+
         let (open_access_check, should_truncate, _open_write_guard) = match creation_status {
             CreationStatus::Created(write_guard) => {
-                // Both `O_CREAT` (when a new node is created) and `O_TMPFILE` create a new empty
-                // regular file, so existing-node type/symlink checks, truncation, and open-time
-                // access checks do not apply:
+                // Newly created files skip open-time DAC checks and truncation:
                 // From <https://man7.org/linux/man-pages/man2/open.2.html>
                 //
                 // > Note that mode applies only to future accesses of the newly created file; the
@@ -1274,27 +1303,7 @@ impl CurrentTask {
                 (OpenAccessCheck::skip(open_flags), false, write_guard)
             }
             CreationStatus::Existed => {
-                let mode = name.entry.node.info().mode;
-
-                if !opath && nofollow && mode.is_lnk() {
-                    return error!(ELOOP);
-                }
-
-                if mode.is_dir() {
-                    if flags.can_write()
-                        || flags.contains(OpenFlags::CREAT)
-                        || flags.contains(OpenFlags::TRUNC)
-                    {
-                        return error!(EISDIR);
-                    }
-                    if flags.contains(OpenFlags::DIRECT) {
-                        return error!(EINVAL);
-                    }
-                } else if context.directory_mode == DirectoryMode::MustBeDirectory {
-                    return error!(ENOTDIR);
-                }
-
-                let should_truncate = flags.contains(OpenFlags::TRUNC) && mode.is_reg();
+                let should_truncate = flags.contains(OpenFlags::TRUNC) && node.is_reg();
                 let open_access_check = match open_check.access_check() {
                     Some(mut access_check) => {
                         if should_truncate
@@ -2771,6 +2780,38 @@ pub enum ExceptionResult {
     Signal(SignalInfo),
 }
 
+fn normalize_open_flags(flags: OpenFlags) -> OpenFlags {
+    // 64-bit kernels force the O_LARGEFILE flag to be on.
+    let mut flags = flags | OpenFlags::LARGEFILE;
+    if flags.contains(OpenFlags::PATH) {
+        // When O_PATH is specified in flags, flag bits other than O_CLOEXEC,
+        // O_DIRECTORY, and O_NOFOLLOW are ignored.
+        const ALLOWED_FLAGS: OpenFlags = OpenFlags::from_bits_truncate(
+            OpenFlags::PATH.bits()
+                | OpenFlags::CLOEXEC.bits()
+                | OpenFlags::DIRECTORY.bits()
+                | OpenFlags::NOFOLLOW.bits(),
+        );
+        flags &= ALLOWED_FLAGS;
+    }
+    flags
+}
+
+fn validate_tmpfile_flags(flags: OpenFlags) -> Result<(), Errno> {
+    // In Linux UAPI, `O_TMPFILE` is a compound flag (`__O_TMPFILE | O_DIRECTORY`); reject bare
+    // `__O_TMPFILE` without `O_DIRECTORY`.
+    if (flags.bits() & __O_TMPFILE) != 0 && !flags.contains(OpenFlags::TMPFILE) {
+        return error!(EINVAL);
+    }
+    // `O_TMPFILE` requires write access and is incompatible with `O_CREAT`.
+    if flags.contains(OpenFlags::TMPFILE)
+        && (!flags.can_write() || flags.contains(OpenFlags::CREAT))
+    {
+        return error!(EINVAL);
+    }
+    Ok(())
+}
+
 fn split_path(path: &FsStr) -> LookupVec<&FsStr> {
     path.split(|c| *c == b'/').filter(|p| !p.is_empty()).map(<&FsStr>::from).collect()
 }
@@ -2778,6 +2819,7 @@ fn split_path(path: &FsStr) -> LookupVec<&FsStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::tmpfs::TmpFs;
     use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE, ProtectionFlags};
     use crate::ptrace::{PtraceAttachType, ptrace_attach};
     use crate::signals::KernelSignal;
@@ -2785,7 +2827,8 @@ mod tests {
     use crate::task::{CgroupOps, FreezerOps};
     use crate::testing::{create_task, spawn_kernel_and_run};
     use crate::vfs::aio::AioContext;
-    use crate::vfs::new_memfd;
+    use crate::vfs::buffers::VecInputBuffer;
+    use crate::vfs::{Namespace, new_memfd};
     use assert_matches::assert_matches;
     use linux_uapi::{BPF_K, BPF_RET, SECCOMP_RET_ALLOW};
     use starnix_sync::{
@@ -3549,6 +3592,269 @@ mod tests {
             assert!(child_thread.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
 
             frozen.thaw();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_open_resolved_namespace_node() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let root = ns.root();
+
+            let (file_node, created_status) = root
+                .open_create_node(
+                    current_task,
+                    "file".into(),
+                    FileMode::IFREG | FileMode::ALLOW_ALL,
+                    DeviceId::NONE,
+                )
+                .expect("open_create_node file");
+            assert!(matches!(created_status, CreationStatus::Created(_)));
+
+            let file = current_task
+                .open_resolved_namespace_node(
+                    file_node.clone(),
+                    OpenFlags::RDWR,
+                    FileMode::default(),
+                    DirectoryMode::AllowAny,
+                    created_status,
+                )
+                .expect("open_resolved_namespace_node Created");
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+
+            let link_node =
+                root.create_symlink(current_task, "link".into(), "file".into()).expect("symlink");
+
+            for (label, node, flags, dir_mode, status, expected) in [
+                (
+                    "O_CREAT|O_EXCL on existing file",
+                    &file_node,
+                    OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::RDWR,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                    errno!(EEXIST),
+                ),
+                (
+                    "MustBeDirectory on file",
+                    &file_node,
+                    OpenFlags::RDONLY,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Existed,
+                    errno!(ENOTDIR),
+                ),
+                (
+                    "O_DIRECTORY on file",
+                    &file_node,
+                    OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                    errno!(ENOTDIR),
+                ),
+                (
+                    "created symlink without O_PATH",
+                    &link_node,
+                    OpenFlags::RDONLY,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Created(None),
+                    errno!(ELOOP),
+                ),
+                (
+                    "existing symlink without O_PATH",
+                    &link_node,
+                    OpenFlags::RDONLY,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                    errno!(ELOOP),
+                ),
+                (
+                    "O_TMPFILE|O_CREAT",
+                    &root,
+                    OpenFlags::TMPFILE | OpenFlags::CREAT | OpenFlags::RDWR,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Existed,
+                    errno!(EINVAL),
+                ),
+                (
+                    "O_TMPFILE|O_RDONLY",
+                    &root,
+                    OpenFlags::TMPFILE | OpenFlags::RDONLY,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Existed,
+                    errno!(EINVAL),
+                ),
+                (
+                    "O_TMPFILE on file",
+                    &file_node,
+                    OpenFlags::TMPFILE | OpenFlags::RDWR,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                    errno!(ENOTDIR),
+                ),
+                (
+                    "O_TMPFILE on symlink",
+                    &link_node,
+                    OpenFlags::TMPFILE | OpenFlags::RDWR,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                    errno!(ENOTDIR),
+                ),
+                (
+                    "existing dir O_RDONLY | O_CREAT",
+                    &root,
+                    OpenFlags::RDONLY | OpenFlags::CREAT,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Existed,
+                    errno!(EISDIR),
+                ),
+                (
+                    "bare __O_TMPFILE",
+                    &root,
+                    OpenFlags::from_bits_truncate(__O_TMPFILE) | OpenFlags::RDWR,
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                    errno!(EINVAL),
+                ),
+                (
+                    "created dir O_RDWR",
+                    &root,
+                    OpenFlags::RDWR,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Created(None),
+                    errno!(EISDIR),
+                ),
+                (
+                    "created dir O_TRUNC",
+                    &root,
+                    OpenFlags::RDONLY | OpenFlags::TRUNC,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Created(None),
+                    errno!(EISDIR),
+                ),
+                (
+                    "created dir O_DIRECT",
+                    &root,
+                    OpenFlags::RDONLY | OpenFlags::DIRECT,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Created(None),
+                    errno!(EINVAL),
+                ),
+            ] {
+                assert_eq!(
+                    current_task
+                        .open_resolved_namespace_node(
+                            node.clone(),
+                            flags,
+                            FileMode::IFREG | FileMode::ALLOW_ALL,
+                            dir_mode,
+                            status,
+                        )
+                        .err(),
+                    Some(expected),
+                    "{label}"
+                );
+            }
+
+            // O_PATH strips O_CREAT, O_EXCL, and O_TRUNC for direct callers, and allows symlinks.
+            let opath_file = current_task
+                .open_resolved_namespace_node(
+                    file_node.clone(),
+                    OpenFlags::PATH | OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::TRUNC,
+                    FileMode::default(),
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                )
+                .expect("O_PATH strips CREAT/EXCL/TRUNC");
+            assert_eq!(opath_file.node().info().size, 5);
+            drop(opath_file);
+            assert!(
+                current_task
+                    .open_resolved_namespace_node(
+                        link_node,
+                        OpenFlags::PATH,
+                        FileMode::default(),
+                        DirectoryMode::AllowAny,
+                        CreationStatus::Existed,
+                    )
+                    .is_ok()
+            );
+
+            let truncated = current_task
+                .open_resolved_namespace_node(
+                    file_node,
+                    OpenFlags::RDWR | OpenFlags::TRUNC,
+                    FileMode::default(),
+                    DirectoryMode::AllowAny,
+                    CreationStatus::Existed,
+                )
+                .expect("open_resolved_namespace_node Existed with TRUNC");
+            assert_eq!(truncated.node().info().size, 0);
+
+            // CreationStatus::Created skips DAC open access checks; CreationStatus::Existed enforces them.
+            for (name, flags) in
+                [("ro_file", OpenFlags::RDWR), ("ro_trunc", OpenFlags::RDONLY | OpenFlags::TRUNC)]
+            {
+                let (ro_node, ro_status) = root
+                    .open_create_node(
+                        current_task,
+                        name.into(),
+                        FileMode::IFREG | FileMode::from_bits(0o444),
+                        DeviceId::NONE,
+                    )
+                    .expect("open_create_node");
+                assert!(matches!(ro_status, CreationStatus::Created(_)));
+                current_task.override_creds(Arc::new(Credentials::with_ids(1, 1)), || {
+                    assert!(
+                        current_task
+                            .open_resolved_namespace_node(
+                                ro_node.clone(),
+                                flags,
+                                FileMode::default(),
+                                DirectoryMode::AllowAny,
+                                ro_status,
+                            )
+                            .is_ok()
+                    );
+                    assert_eq!(
+                        current_task
+                            .open_resolved_namespace_node(
+                                ro_node,
+                                flags,
+                                FileMode::default(),
+                                DirectoryMode::AllowAny,
+                                CreationStatus::Existed,
+                            )
+                            .err(),
+                        Some(errno!(EACCES))
+                    );
+                });
+            }
+
+            let tmpfile = current_task
+                .open_resolved_namespace_node(
+                    root.clone(),
+                    OpenFlags::TMPFILE | OpenFlags::RDWR,
+                    FileMode::IFREG | FileMode::ALLOW_ALL,
+                    DirectoryMode::MustBeDirectory,
+                    CreationStatus::Existed,
+                )
+                .expect("O_TMPFILE creation");
+            assert!(tmpfile.node().is_reg());
+
+            assert!(
+                current_task
+                    .open_resolved_namespace_node(
+                        root,
+                        OpenFlags::RDONLY | OpenFlags::CREAT | OpenFlags::EXCL,
+                        FileMode::default(),
+                        DirectoryMode::MustBeDirectory,
+                        CreationStatus::Created(None),
+                    )
+                    .is_ok()
+            );
+
+            std::mem::drop(ns);
         })
         .await;
     }
