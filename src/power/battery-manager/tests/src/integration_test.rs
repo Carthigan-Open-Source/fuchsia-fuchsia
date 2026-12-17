@@ -9,8 +9,9 @@ use anyhow::Result;
 use battery_manager_test_harness::{
     DEFAULT_CHARGER_MAX_CURRENT_UA, DEFAULT_CHARGER_MAX_VOLTAGE_UV, FakeCharger, FidlRouteMode,
     LeaseEvent, battery_manager_moniker, setup_realm, setup_realm_with_charger,
-    setup_realm_with_config, setup_realm_with_wake_alarms, wait_for_battery_info,
-    wait_for_inspect_match, wait_for_matching_battery_info,
+    setup_realm_with_charger_and_wake_alarms, setup_realm_with_config,
+    setup_realm_with_wake_alarms, wait_for_battery_info, wait_for_inspect_match,
+    wait_for_matching_battery_info,
 };
 use diagnostics_assertions::tree_assertion;
 use fake_governor_votes::{FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA, FAKE_GOVERNOR_OPERATING_MODE};
@@ -2097,6 +2098,534 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
     drop(resumed_wake_lease);
     assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(RESUME_LEASE_NAME.to_string())));
     assert!(alarm_rx.try_recv().is_err(), "Internal sampler must never arm WakeAlarms");
+
+    Ok(())
+}
+
+fn wait_request(
+    name: &str,
+    condition: fpower::PowerSourceCondition,
+    deadline: Option<zx::BootInstant>,
+) -> fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+    fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+        name: Some(name.to_string()),
+        condition: Some(condition),
+        deadline,
+        ..Default::default()
+    }
+}
+
+async fn advance_fake_clock(
+    fake_clock_control: &ftesting::FakeClockControlProxy,
+    duration: zx::MonotonicDuration,
+) -> Result<()> {
+    fake_clock_control
+        .advance(&ftesting::Increment::Determined(duration.into_nanos()))
+        .await?
+        .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))
+}
+
+/// Verifies the full Fxfs maintenance client lifecycle using
+/// `PowerSourceWaiter.WaitForPowerSource` with non-waking boot-clock timers:
+/// 1. Call `WaitForPowerSource("fxfs-trim", EXTERNAL_POWER, Some(deadline))` while off charger:
+///    plug/unplug before `deadline` cancels the timer and stays pending, passing `deadline` while
+///    off charger stays pending without arming `WakeAlarms`, and plugging in after `deadline`
+///    resolves immediately with a present `"fxfs-trim"` wake lease.
+/// 2. Call `WaitForPowerSource("fxfs-trim", BATTERY, None)` while holding `wake_lease` on charger:
+///    remains pending while on charger, and resolves with an absent `wake_lease` on unplug so the
+///    client can pause work and drop `wake_lease`.
+/// 3. Call `WaitForPowerSource("fxfs-trim", EXTERNAL_POWER, None)` while paused off charger:
+///    resolves with a present `wake_lease` as soon as external power is reconnected.
+/// 4. Re-register `WaitForPowerSource("fxfs-trim", EXTERNAL_POWER, Some(deadline_24h))` while on
+///    charger for the next cycle: advancing the boot clock by 24h resolves with a present
+///    `"fxfs-trim"` wake lease without arming `WakeAlarms`.
+#[fuchsia::test]
+async fn test_wait_for_power_source_lifecycle() -> Result<()> {
+    let fake_charger = FakeCharger::default_usb_charging();
+    let (alarm_tx, mut alarm_rx) = mpsc::unbounded();
+    let (realm, lease_events) = setup_realm_with_charger_and_wake_alarms(
+        FidlRouteMode::NewOnly,
+        true,
+        Some(fake_charger.clone()),
+        alarm_tx,
+    )
+    .await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
+
+    let fake_clock_control =
+        realm.root.connect_to_protocol_at_exposed_dir::<ftesting::FakeClockControlProxy>()?;
+    fake_clock_control.pause().await?;
+
+    let battery_mgr: fpower::BatteryManagerProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let waiter: fpower::PowerSourceWaiterProxy = realm.root.connect_to_protocol_at_exposed_dir()?;
+
+    let (watcher_client, mut watcher_stream) =
+        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+    battery_mgr.watch(watcher_client)?;
+
+    let (initial_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.status == Some(fpower::BatteryStatus::Ok)
+            && info.charge_source == Some(fpower::ChargeSource::Usb)
+            && info.charge_status == Some(fpower::ChargeStatus::Charging)
+    })
+    .await?;
+
+    let startup_events =
+        collect_lease_events(&mut lease_events, STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT).await?;
+    assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager_charger".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager_charger".to_string())));
+    assert!(
+        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
+    );
+
+    // Transition to off-charger before calling `WaitForPowerSource`.
+    fake_charger.set_status(fcharger::Status {
+        online: Some(false),
+        operating_mode: Some(fcharger::OperatingMode::Discharging),
+        charge_phase: Some(fcharger::ChargePhase::None),
+        ..Default::default()
+    });
+    wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_status == Some(fpower::ChargeStatus::Discharging)
+    })
+    .await?;
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("charging_block_suspension".to_string())
+    );
+
+    let t0 = initial_info.timestamp.expect("timestamp missing from initial info");
+    let deadline = zx::BootInstant::from_nanos(t0) + zx::BootDuration::from_hours(1);
+
+    // Step 1: Call `WaitForPowerSource("fxfs-trim", EXTERNAL_POWER, Some(deadline))` while off
+    // charger.
+    let mut wait_on_charger = waiter.wait_for_power_source(&wait_request(
+        "fxfs-trim",
+        fpower::PowerSourceCondition::ExternalPower,
+        Some(deadline),
+    ));
+    assert!(futures::poll!(&mut wait_on_charger).is_pending());
+
+    // Plug in for 30 minutes and unplug before `deadline`; `wait_on_charger` must remain pending
+    // and cancel its timer on unplug.
+    fake_charger.set_status(fcharger::Status {
+        online: Some(true),
+        source_type: Some(fcharger::SourceType::Usb),
+        operating_mode: Some(fcharger::OperatingMode::Charging),
+        charge_phase: Some(fcharger::ChargePhase::Fast),
+        ..Default::default()
+    });
+    wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_status == Some(fpower::ChargeStatus::Charging)
+    })
+    .await?;
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("charging_block_suspension".to_string())
+    );
+    advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_minutes(30)).await?;
+    assert!(futures::poll!(&mut wait_on_charger).is_pending());
+
+    fake_charger.set_status(fcharger::Status {
+        online: Some(false),
+        operating_mode: Some(fcharger::OperatingMode::Discharging),
+        charge_phase: Some(fcharger::ChargePhase::None),
+        ..Default::default()
+    });
+    wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_status == Some(fpower::ChargeStatus::Discharging)
+    })
+    .await?;
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("charging_block_suspension".to_string())
+    );
+
+    // Advance past `deadline` while off charger: `wait_on_charger` must remain pending until
+    // external power is connected.
+    advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_hours(1)).await?;
+    assert!(futures::poll!(&mut wait_on_charger).is_pending());
+
+    // Plug in the charger after the deadline has elapsed -> Call 1 resolves immediately with a
+    // present wake lease.
+    fake_charger.set_status(fcharger::Status {
+        online: Some(true),
+        source_type: Some(fcharger::SourceType::Usb),
+        operating_mode: Some(fcharger::OperatingMode::Charging),
+        charge_phase: Some(fcharger::ChargePhase::Fast),
+        ..Default::default()
+    });
+    wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_status == Some(fpower::ChargeStatus::Charging)
+    })
+    .await?;
+
+    let wake_lease = wait_on_charger
+        .await?
+        .map_err(|e| anyhow::anyhow!("WaitForPowerSource failed: {e:?}"))?
+        .wake_lease
+        .expect("expected attributed wake lease when on external power");
+
+    // Both `charging_block_suspension` and the attributed `"fxfs-trim"` wake lease must be
+    // acquired from SAG.
+    let plug_lease_events = collect_lease_events(&mut lease_events, 2).await?;
+    assert!(
+        plug_lease_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
+    );
+    assert!(plug_lease_events.contains(&LeaseEvent::Acquired("fxfs-trim".to_string())));
+
+    // Step 2: While holding `wake_lease` and running trim, call
+    // `WaitForPowerSource("fxfs-trim", BATTERY, None)` to wait for charger unplug.
+    let mut wait_off_charger = waiter.wait_for_power_source(&wait_request(
+        "fxfs-trim",
+        fpower::PowerSourceCondition::Battery,
+        None,
+    ));
+    assert!(futures::poll!(&mut wait_off_charger).is_pending());
+
+    // Unplugging the charger resolves `wait_off_charger` with an absent wake lease so the client
+    // can pause its background work and drop its wake lease before suspend.
+    fake_charger.set_status(fcharger::Status {
+        online: Some(false),
+        operating_mode: Some(fcharger::OperatingMode::Discharging),
+        charge_phase: Some(fcharger::ChargePhase::None),
+        ..Default::default()
+    });
+    wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_status == Some(fpower::ChargeStatus::Discharging)
+    })
+    .await?;
+
+    let unplug_resp = wait_off_charger
+        .await?
+        .map_err(|e| anyhow::anyhow!("WaitForPowerSource(BATTERY) failed: {e:?}"))?;
+    assert!(unplug_resp.wake_lease.is_none());
+
+    // Client pauses work and drops its `"fxfs-trim"` wake lease token.
+    drop(wake_lease);
+    let unplug_lease_events = collect_lease_events(&mut lease_events, 2).await?;
+    assert!(
+        unplug_lease_events.contains(&LeaseEvent::Dropped("charging_block_suspension".to_string()))
+    );
+    assert!(unplug_lease_events.contains(&LeaseEvent::Dropped("fxfs-trim".to_string())));
+
+    // Step 3: While paused off charger, client calls
+    // `WaitForPowerSource("fxfs-trim", EXTERNAL_POWER, None)` to resume as soon as external power
+    // is reconnected.
+    let mut wait_reconnect = waiter.wait_for_power_source(&wait_request(
+        "fxfs-trim",
+        fpower::PowerSourceCondition::ExternalPower,
+        None,
+    ));
+    assert!(futures::poll!(&mut wait_reconnect).is_pending());
+
+    fake_charger.set_status(fcharger::Status {
+        online: Some(true),
+        source_type: Some(fcharger::SourceType::Ac),
+        operating_mode: Some(fcharger::OperatingMode::Charging),
+        charge_phase: Some(fcharger::ChargePhase::Fast),
+        ..Default::default()
+    });
+    wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_status == Some(fpower::ChargeStatus::Charging)
+    })
+    .await?;
+
+    let wake_lease2 = wait_reconnect
+        .await?
+        .map_err(|e| anyhow::anyhow!("WaitForPowerSource reconnect failed: {e:?}"))?
+        .wake_lease
+        .expect("expected attributed wake lease on charger reconnect");
+    let reconnect_lease_events = collect_lease_events(&mut lease_events, 2).await?;
+    assert!(
+        reconnect_lease_events
+            .contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
+    );
+    assert!(reconnect_lease_events.contains(&LeaseEvent::Acquired("fxfs-trim".to_string())));
+
+    drop(wake_lease2);
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("fxfs-trim".to_string())
+    );
+
+    // Step 4: Trim finishes while still on charger -> client schedules the next 24h cycle.
+    drop(watcher_stream);
+    let now_before_cycle =
+        battery_mgr.get_battery_info().await?.timestamp.expect("timestamp missing");
+    let deadline_24h =
+        zx::BootInstant::from_nanos(now_before_cycle) + zx::BootDuration::from_hours(24);
+    let mut wait_next_cycle = waiter.wait_for_power_source(&wait_request(
+        "fxfs-trim",
+        fpower::PowerSourceCondition::ExternalPower,
+        Some(deadline_24h),
+    ));
+    assert!(futures::poll!(&mut wait_next_cycle).is_pending());
+
+    advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_hours(24)).await?;
+    let wake_lease3 = wait_next_cycle
+        .await?
+        .map_err(|e| anyhow::anyhow!("WaitForPowerSource 24h cycle failed: {e:?}"))?
+        .wake_lease
+        .expect("expected attributed wake lease at 24h deadline");
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("fxfs-trim".to_string())
+    );
+
+    drop(wake_lease3);
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("fxfs-trim".to_string())
+    );
+    assert!(alarm_rx.try_recv().is_err(), "PowerSourceWaiter must never arm WakeAlarms");
+
+    Ok(())
+}
+
+/// Verifies `PowerSourceWaiter.WaitForPowerSource` immediate completion, per-connection isolation
+/// (even when two connections reuse the same attribution name), disconnect timer cancellation,
+/// concurrent-call rejection (`WaitError.ALREADY_WAITING`), and argument validation
+/// (`WaitError.INVALID_ARGS`) over the real component boundary.
+#[fuchsia::test]
+async fn test_wait_for_power_source_multi_client_and_validation() -> Result<()> {
+    let fake_charger = FakeCharger::default_usb_charging();
+    let (alarm_tx, mut alarm_rx) = mpsc::unbounded();
+    let (realm, lease_events) = setup_realm_with_charger_and_wake_alarms(
+        FidlRouteMode::NewOnly,
+        true,
+        Some(fake_charger.clone()),
+        alarm_tx,
+    )
+    .await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
+
+    let fake_clock_control =
+        realm.root.connect_to_protocol_at_exposed_dir::<ftesting::FakeClockControlProxy>()?;
+    fake_clock_control.pause().await?;
+
+    let battery_mgr: fpower::BatteryManagerProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let waiter1: fpower::PowerSourceWaiterProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let waiter2: fpower::PowerSourceWaiterProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+
+    let (watcher_client, mut watcher_stream) =
+        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+    battery_mgr.watch(watcher_client)?;
+
+    let (initial_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.status == Some(fpower::BatteryStatus::Ok)
+            && info.charge_source == Some(fpower::ChargeSource::Usb)
+            && info.charge_status == Some(fpower::ChargeStatus::Charging)
+    })
+    .await?;
+    drop(watcher_stream);
+    let _startup_events =
+        collect_lease_events(&mut lease_events, STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT).await?;
+
+    let t0 = initial_info.timestamp.expect("timestamp missing from initial info");
+    let deadline_1h = zx::BootInstant::from_nanos(t0) + zx::BootDuration::from_hours(1);
+    let deadline_2h = zx::BootInstant::from_nanos(t0) + zx::BootDuration::from_hours(2);
+    let deadline_3h = zx::BootInstant::from_nanos(t0) + zx::BootDuration::from_hours(3);
+
+    // 1. Immediate completion: already on external power with omitted `deadline` resolves
+    //    immediately.
+    let immediate_lease = waiter1
+        .wait_for_power_source(&wait_request(
+            "fxfs-trim",
+            fpower::PowerSourceCondition::ExternalPower,
+            None,
+        ))
+        .await?
+        .map_err(|e| anyhow::anyhow!("immediate WaitForPowerSource failed: {e:?}"))?
+        .wake_lease
+        .expect("immediate WaitForPowerSource should return wake lease");
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("fxfs-trim".to_string())
+    );
+    drop(immediate_lease);
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("fxfs-trim".to_string())
+    );
+
+    // 2. Per-connection isolation + disconnect cancellation: two independent connections using the
+    //    same attribution name (`"fxfs-trim"`) wait on distinct deadlines without interfering.
+    let mut wait2 = waiter2.wait_for_power_source(&wait_request(
+        "fxfs-trim",
+        fpower::PowerSourceCondition::ExternalPower,
+        Some(deadline_2h),
+    ));
+    // Synchronize on `waiter2` before sending `wait1` so `wait2`'s `EvaluateWaiter` is queued
+    // ahead of `wait1`'s in the FIFO worker; once `wait1` completes below, `wait2`'s timer is
+    // guaranteed to have been armed before `waiter2` is dropped.
+    assert_eq!(
+        waiter2
+            .wait_for_power_source(&wait_request(
+                "fxfs-trim",
+                fpower::PowerSourceCondition::ExternalPower,
+                None,
+            ))
+            .await?,
+        Err(fpower::WaitError::AlreadyWaiting)
+    );
+    let mut wait1 = waiter1.wait_for_power_source(&wait_request(
+        "fxfs-trim",
+        fpower::PowerSourceCondition::ExternalPower,
+        Some(deadline_1h),
+    ));
+    assert!(futures::poll!(&mut wait1).is_pending());
+    assert!(futures::poll!(&mut wait2).is_pending());
+
+    advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_hours(1)).await?;
+    let lease1 = wait1
+        .await?
+        .map_err(|e| anyhow::anyhow!("wait1 failed: {e:?}"))?
+        .wake_lease
+        .expect("wait1 should resolve with wake lease");
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("fxfs-trim".to_string())
+    );
+    assert!(futures::poll!(&mut wait2).is_pending());
+
+    drop(lease1);
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("fxfs-trim".to_string())
+    );
+
+    // Closing connection 2 before its deadline cancels its software timer so no wake lease is
+    // acquired when the clock passes `deadline_2h`. This is verified causally in step 3 below:
+    // `active_wait` uses a distinct attribution name, so observing `"fxfs-trim-active"` as the
+    // next `fake_sag` lease event proves canceled `wait2` never acquired `"fxfs-trim"`.
+    drop(wait2);
+    drop(waiter2);
+    advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_hours(1)).await?;
+
+    // 3. Concurrent call on the same connection returns `WaitError.ALREADY_WAITING` without
+    //    disturbing or canceling the active wait.
+    let mut active_wait = waiter1.wait_for_power_source(&wait_request(
+        "fxfs-trim-active",
+        fpower::PowerSourceCondition::ExternalPower,
+        Some(deadline_3h),
+    ));
+    assert!(futures::poll!(&mut active_wait).is_pending());
+
+    let duplicate_res = waiter1
+        .wait_for_power_source(&wait_request(
+            "fxfs-trim-active",
+            fpower::PowerSourceCondition::ExternalPower,
+            None,
+        ))
+        .await?;
+    assert_eq!(duplicate_res, Err(fpower::WaitError::AlreadyWaiting));
+    assert!(futures::poll!(&mut active_wait).is_pending());
+
+    advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_hours(1)).await?;
+    let active_lease = active_wait
+        .await?
+        .map_err(|e| anyhow::anyhow!("active_wait failed: {e:?}"))?
+        .wake_lease
+        .expect("active_wait should still resolve after duplicate rejection");
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("fxfs-trim-active".to_string())
+    );
+    drop(active_lease);
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("fxfs-trim-active".to_string())
+    );
+
+    // 4. Argument validation returns `WaitError.INVALID_ARGS` without closing the channel.
+    let empty_name_res = waiter1
+        .wait_for_power_source(&wait_request(
+            "",
+            fpower::PowerSourceCondition::ExternalPower,
+            Some(deadline_3h),
+        ))
+        .await?;
+    assert_eq!(empty_name_res, Err(fpower::WaitError::InvalidArgs));
+
+    let missing_name_res = waiter1
+        .wait_for_power_source(&fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+            condition: Some(fpower::PowerSourceCondition::ExternalPower),
+            deadline: Some(deadline_3h),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(missing_name_res, Err(fpower::WaitError::InvalidArgs));
+
+    let missing_condition_res = waiter1
+        .wait_for_power_source(&fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+            name: Some("fxfs-trim".to_string()),
+            deadline: Some(deadline_3h),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(missing_condition_res, Err(fpower::WaitError::InvalidArgs));
+
+    let unknown_condition_res = waiter1
+        .wait_for_power_source(&fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+            name: Some("fxfs-trim".to_string()),
+            condition: Some(fpower::PowerSourceCondition::unknown()),
+            deadline: Some(deadline_3h),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(unknown_condition_res, Err(fpower::WaitError::InvalidArgs));
+
+    assert!(alarm_rx.try_recv().is_err(), "PowerSourceWaiter must never arm WakeAlarms");
+
+    Ok(())
+}
+
+/// Verifies that when system suspension is disabled (`suspend_enabled = false`),
+/// `PowerSourceWaiter.WaitForPowerSource(EXTERNAL_POWER)` succeeds with an absent `wake_lease`
+/// rather than failing with `WaitError.WAKE_LEASE_UNAVAILABLE`.
+#[fuchsia::test]
+async fn test_wait_for_power_source_suspend_disabled_returns_absent_lease() -> Result<()> {
+    let fake_charger = FakeCharger::default_usb_charging();
+    let (alarm_tx, mut alarm_rx) = mpsc::unbounded();
+    let (realm, _lease_events) = setup_realm_with_charger_and_wake_alarms(
+        FidlRouteMode::NewOnly,
+        false,
+        Some(fake_charger),
+        alarm_tx,
+    )
+    .await?;
+
+    let battery_mgr: fpower::BatteryManagerProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let waiter: fpower::PowerSourceWaiterProxy = realm.root.connect_to_protocol_at_exposed_dir()?;
+
+    let (watcher_client, mut watcher_stream) =
+        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+    battery_mgr.watch(watcher_client)?;
+    let _ = wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.status == Some(fpower::BatteryStatus::Ok)
+            && info.charge_source == Some(fpower::ChargeSource::Usb)
+    })
+    .await?;
+    drop(watcher_stream);
+
+    let resp = waiter
+        .wait_for_power_source(&wait_request(
+            "fxfs-trim",
+            fpower::PowerSourceCondition::ExternalPower,
+            None,
+        ))
+        .await?
+        .map_err(|e| anyhow::anyhow!("WaitForPowerSource failed when suspend disabled: {e:?}"))?;
+    assert!(resp.wake_lease.is_none());
+    assert!(alarm_rx.try_recv().is_err(), "PowerSourceWaiter must never arm WakeAlarms");
 
     Ok(())
 }

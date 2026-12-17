@@ -99,6 +99,17 @@ pub async fn setup_realm_with_wake_alarms(
     setup_realm_full(mode, suspend_enabled, None, None, Some(wake_alarms), suspend_blockers).await
 }
 
+/// Builds the test realm with an optional `fake_charger` and a fake `WakeAlarms` implementation
+/// routed to battery-manager.
+pub async fn setup_realm_with_charger_and_wake_alarms(
+    mode: FidlRouteMode,
+    suspend_enabled: bool,
+    fake_charger: Option<FakeCharger>,
+    wake_alarms: mpsc::UnboundedSender<WakeAlarmEvent>,
+) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
+    setup_realm_full(mode, suspend_enabled, fake_charger, None, Some(wake_alarms), None).await
+}
+
 async fn setup_realm_full(
     mode: FidlRouteMode,
     suspend_enabled: bool,
@@ -278,6 +289,7 @@ async fn setup_realm_full(
         .add_route(
             Route::new()
                 .capability(Capability::protocol::<fpower::BatteryManagerMarker>())
+                .capability(Capability::protocol::<fpower::PowerSourceWaiterMarker>())
                 .capability(Capability::protocol::<spower::BatterySimulatorMarker>())
                 .capability(Capability::protocol::<spower::GovernorDebugMarker>())
                 .from(&battery_manager)
