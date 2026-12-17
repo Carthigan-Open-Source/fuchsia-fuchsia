@@ -102,7 +102,7 @@ impl Typec for DefaultVconnTcpc {
     }
     async fn on_partner_attached(
         &self,
-        _role: PowerRole,
+        _partner: AttachInfo,
         _wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
         Ok(())

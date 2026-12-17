@@ -1766,7 +1766,8 @@ pub(crate) enum Effect {
 }
 
 /// Inspect-only telemetry: transitions update it but never branch on it.
-#[cfg_attr(test, derive(Clone, Copy))]
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Telemetry {
     /// Time of the last [`TypecState`] change.
     pub(crate) last_updated_time: zx::BootInstant,

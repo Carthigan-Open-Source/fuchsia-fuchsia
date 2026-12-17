@@ -9,7 +9,9 @@ use crate::actor::{
     TimerKind, TimerSlot,
 };
 use crate::cc::{CcStatus, CcTermination, PowerRole, RoleControl};
-use crate::port::{DebounceDirection, PortConfig, PortType, TypecConfig};
+use crate::port::{
+    AttachInfo, DebounceDirection, PortConfig, PortSnapshot, PortType, TypecConfig, TypecStatus,
+};
 use crate::power::{
     DesiredHw, HardwareState, RoleSync, RoleTarget, SourceState, Target, desired_attach_role,
 };
@@ -927,7 +929,8 @@ impl<T: Typec> PortActor<'_, T> {
             (
                 !state.runner.hw.role_sync.is_role_synced(),
                 full && state.has_unclosed_disabled_sink(),
-                full && !state.runner.hw.is_any_source_enabled() && state.runner.hw.needs_clear_attached,
+                full && !state.runner.hw.is_any_source_enabled()
+                    && state.runner.hw.needs_clear_attached,
             )
         };
         if !needs_role && !needs_sink && !needs_clear {
@@ -1452,7 +1455,8 @@ impl<T: Typec> PortActor<'_, T> {
         }
         // Let the driver restore cleared controller configuration (such as fault clears or bus
         // enables) before writing power-path or `ROLE_CONTROL` registers.
-        actor.on_port_reset(actor.wake_lease).await;
+        let is_disabled = actor.state().machine.is_disabled();
+        actor.on_port_reset(is_disabled, actor.wake_lease).await;
         // Retry for external VCONN switches unaffected by the TCPC register reset.
         let _ = actor.ensure_vconn_off().await;
         if !actor.state().runner.hw.is_source_confirmed_off() {
@@ -1890,7 +1894,8 @@ impl<T: Typec> PortActor<'_, T> {
                     }
                 }
             }
-            self.on_partner_attached(role, self.wake_lease).await
+            let partner = self.state().attach_info(role);
+            self.on_partner_attached(partner, self.wake_lease).await
         }
         .await;
         if let Err(e) = res {
@@ -2203,6 +2208,51 @@ impl PortState {
     pub(crate) fn clear_vconn_recovery_hold(&mut self) {
         debug_assert!(!self.runner.hw.is_vconn_enabled());
         self.runner.was_sourcing_vconn = false;
+    }
+
+    /// Captures the committed partner metadata for [`crate::Typec::on_partner_attached`].
+    pub(crate) fn attach_info(&self, role: PowerRole) -> AttachInfo {
+        AttachInfo {
+            role,
+            orientation: self.machine.orientation(),
+            accessory: self.machine.accessory(),
+            sink_rp_level: self.machine.sink_rp_level(),
+            vconn_enabled: self.runner.hw.is_vconn_enabled(),
+        }
+    }
+
+    /// Captures an immutable [`TypecStatus`] of the current machine and hardware state.
+    pub(crate) fn status(&self) -> TypecStatus {
+        TypecStatus {
+            state: self.machine.typec_state(),
+            orientation: self.machine.orientation(),
+            accessory: self.machine.accessory(),
+            sink_rp_level: self.machine.sink_rp_level(),
+            cc_status: self.machine.visible_cc_status(),
+            role_control: self.runner.hw.role_control,
+            port_type: self.machine.port_type,
+            vbus_source_enabled: self.runner.hw.is_source_enabled(),
+            vconn_enabled: self.runner.hw.is_vconn_enabled(),
+            vbus_discharge_armed: self.runner.hw.vbus_discharge.is_enabled(),
+            role_control_synced: self.runner.hw.role_sync.is_role_synced(),
+            detection_pending: self.is_detection_pending(),
+            active_debounce_direction: self.active_direction(),
+            busy: self.is_busy(),
+        }
+    }
+
+    /// Captures an internal [`PortSnapshot`] combining [`TypecStatus`] and Inspect telemetry.
+    pub(crate) fn snapshot(&self) -> PortSnapshot {
+        PortSnapshot {
+            status: self.status(),
+            vbus_sink_enabled: self.runner.hw.vbus_sink.is_enabled(),
+            needs_clear_attached: self.runner.hw.needs_clear_attached,
+            disabled_reason: self.machine.disabled_reason,
+            pending_timer: self.pending_timer(),
+            partner_held: self.machine.is_partner_held(),
+            partner_held_reason: self.machine.partner_held_reason(),
+            telemetry: self.machine.telemetry,
+        }
     }
 
     /// Mutates [`Self::machine`] and stamps `telemetry.last_updated_time` from the executor's boot

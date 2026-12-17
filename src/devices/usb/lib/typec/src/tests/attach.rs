@@ -1005,7 +1005,10 @@ async fn test_source_attach_configures_attached_before_vconn_and_vbus() {
         &tcpc.hw_writes(),
         &[
             &|op| {
-                *op == HwWrite::ConfigureAttached(PowerRole::Source, fconnector::Orientation::Normal)
+                *op == HwWrite::ConfigureAttached(
+                    PowerRole::Source,
+                    fconnector::Orientation::Normal,
+                )
             },
             &|op| *op == HwWrite::Vconn(Some(fconnector::Orientation::Normal)),
             &|op| *op == HwWrite::Source(true),
@@ -1171,7 +1174,10 @@ async fn test_disabled_connected_invalid_recovery_retries_across_cc_alert_disabl
     assert!(tcpc.set_enabled(false, None).await.is_ok());
     assert!(!tcpc.needs_clear_attached());
     assert!(!tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.hw_writes(), vec![HwWrite::ClearAttached, HwWrite::Role(RoleControl::FORCE_OPEN)]);
+    assert_eq!(
+        tcpc.hw_writes(),
+        vec![HwWrite::ClearAttached, HwWrite::Role(RoleControl::FORCE_OPEN)]
+    );
     let cleared_inspector = fuchsia_inspect::Inspector::default();
     tcpc.record_typec_inspect(cleared_inspector.root());
     assert_data_tree!(cleared_inspector, root: contains {
@@ -1210,7 +1216,10 @@ fn test_cold_boot_static_rp_source_attach_clears_attached_before_configure() {
         &[
             &|op| *op == HwWrite::ClearAttached,
             &|op| {
-                *op == HwWrite::ConfigureAttached(PowerRole::Source, fconnector::Orientation::Normal)
+                *op == HwWrite::ConfigureAttached(
+                    PowerRole::Source,
+                    fconnector::Orientation::Normal,
+                )
             },
             &|op| *op == HwWrite::Source(true),
         ],
@@ -1377,8 +1386,10 @@ async fn test_unoriented_debug_accessory_snk_skips_configure_attached() {
     assert!(tcpc.hw().hw_attached_configured);
     assert!(tcpc.needs_clear_attached());
     assert!(
-        tcpc.hw_writes()
-            .contains(&HwWrite::ConfigureAttached(PowerRole::Sink, fconnector::Orientation::Normal))
+        tcpc.hw_writes().contains(&HwWrite::ConfigureAttached(
+            PowerRole::Sink,
+            fconnector::Orientation::Normal
+        ))
     );
 }
 
@@ -1455,4 +1466,92 @@ fn test_cold_boot_static_rd_sink_attach_clear_attached_failure_skips_configure()
         &[&|op| *op == HwWrite::Sink(false), &|op| *op == HwWrite::ClearAttached],
     );
     h.cancel_scope();
+}
+
+/// Verifies that [`AttachInfo`] matches committed partner metadata on attach,
+/// [`Typec::on_port_reset`] receives the disabled state, and [`TypecExt::status`] tracks attached,
+/// unattached, and disabled transitions.
+#[fuchsia::test]
+async fn test_attach_info_on_port_reset_and_typec_status() {
+    let scope = fasync::Scope::new();
+    let snk_cc1_1a5 = CcStatus::new(CcPinState::SnkPower1_5, CcPinState::Open);
+    let snk_dbg = CcStatus::new(CcPinState::SnkDefault, CcPinState::SnkDefault);
+    let src_rd_ra = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        FakeTcpc::default_config().with_vconn_source(true),
+        OPEN,
+    );
+    let initial_status = tcpc.status();
+    assert_eq!(initial_status.state, TypecState::UnattachedSnk);
+    assert!(!initial_status.is_connected());
+    assert_eq!(initial_status.attached_power_role(), None);
+    assert!(!initial_status.is_disabled());
+    assert!(initial_status.role_control_synced);
+    assert!(tcpc.needs_clear_attached());
+
+    // 1. Standard Sink attach populates `role`, `orientation`, and `sink_rp_level`.
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, snk_cc1_1a5).await;
+    let mut expected_snk = AttachInfo::new(PowerRole::Sink);
+    expected_snk.orientation = Some(Orientation::Normal);
+    expected_snk.sink_rp_level = Some(RpValue::Rp1_5A);
+    assert_eq!(tcpc.hw().last_attach_info, Some(expected_snk));
+    let snk_status = tcpc.status();
+    assert_eq!(snk_status.state, TypecState::AttachedSnk);
+    assert!(snk_status.is_connected());
+    assert_eq!(snk_status.attached_power_role(), Some(PowerRole::Sink));
+    assert_eq!(snk_status.orientation, Some(Orientation::Normal));
+    assert_eq!(snk_status.sink_rp_level, Some(RpValue::Rp1_5A));
+
+    // `on_port_reset(false)` when enabled.
+    tcpc.set_vbus_present(false);
+    tcpc.set_vsafe0v(true);
+    tcpc.set_cc(OPEN);
+    tcpc.recover_from_reset(None).await.unwrap();
+    assert_eq!(tcpc.hw().last_reset_disabled, Some(false));
+    assert!(!tcpc.needs_clear_attached());
+
+    // 2. `DebugAccessory.SNK` clears `orientation` and sets `accessory`.
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, snk_dbg).await;
+    assert_eq!(
+        tcpc.hw().last_attach_info,
+        Some(AttachInfo {
+            role: PowerRole::Sink,
+            orientation: None,
+            accessory: Some(Accessory::DebugAccessorySnk),
+            sink_rp_level: Some(RpValue::Default),
+            vconn_enabled: false,
+        })
+    );
+
+    // 3. `Attached.SRC` with `SRC.Ra` reports `vconn_enabled: true`.
+    tcpc.set_vbus_present(false);
+    tcpc.set_vsafe0v(true);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    settle_cc(&tcpc, src_rd_ra).await;
+    assert_eq!(
+        tcpc.hw().last_attach_info,
+        Some(AttachInfo {
+            role: PowerRole::Source,
+            orientation: Some(Orientation::Normal),
+            accessory: None,
+            sink_rp_level: None,
+            vconn_enabled: true,
+        })
+    );
+
+    // `on_port_reset(true)` and `TypecStatus::is_disabled()` while disabled.
+    tcpc.set_enabled(false, None).await.unwrap();
+    tcpc.set_vsafe0v(true);
+    let disabled_status = tcpc.status();
+    assert_eq!(disabled_status.state, TypecState::Disabled);
+    assert!(disabled_status.is_disabled());
+    assert!(!disabled_status.is_connected());
+    tcpc.recover_from_reset(None).await.unwrap();
+    assert_eq!(tcpc.hw().last_reset_disabled, Some(true));
 }

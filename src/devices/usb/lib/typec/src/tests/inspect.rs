@@ -276,7 +276,6 @@ async fn test_port_config_and_minimal_trait_impl() {
     }
     assert!(format!("{default_port:?}").contains("TypecPort"));
     assert!(format!("{default_port:?}").contains("role_control_synced"));
-    assert!(format!("{default_port:?}").contains("needs_clear_attached: true"));
     assert!(format!("{default_port:?}").contains("detection_pending: false"));
     assert!(format!("{default_port:?}").contains("detection_retry"));
     {
@@ -415,11 +414,13 @@ async fn test_port_config_and_minimal_trait_impl() {
     minimal.handle_vbus_change(None).await.unwrap();
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_vbus_discharge_armed());
+    let minimal_status = minimal.status();
+    assert_eq!(minimal_status.state, TypecState::UnattachedSnk);
     minimal.on_sink_rp_changed(RpValue::Default, None).await;
     minimal.on_unattached().await;
     minimal.on_port_disabled(DisableReason::Requested { detached_partner: false }, None).await;
     minimal.on_port_enabling(None).await;
-    minimal.on_port_reset(None).await;
+    minimal.on_port_reset(false, None).await;
     minimal.on_vsafe0v(None).await;
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_disabled());

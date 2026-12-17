@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Inspect diagnostic recording for [`crate::TypecPort`].
+//! Inspect diagnostic recording for [`crate::port::PortSnapshot`].
 
 use crate::Orientation;
-use crate::port::{DebounceDirection, PortType, TypecPort};
+use crate::port::{DebounceDirection, PortSnapshot, PortType};
 
 const INSPECTOR_PROP_IS_CONNECTED: &str = "is_connected";
 const INSPECTOR_PROP_LAST_UPDATED_TIME_NS: &str = "last_updated_time_ns";
@@ -56,58 +56,51 @@ const fn orientation_as_str(orientation: Orientation) -> Option<&'static str> {
     }
 }
 
-/// Records `port`'s Type-C state and telemetry properties onto `node`.
-pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
-    let state = port.state.lock();
-    let machine = &state.machine;
-    let typec_state = machine.typec_state();
+/// Records `snapshot`'s Type-C state and telemetry properties onto `node`.
+pub(crate) fn record(snapshot: &PortSnapshot, node: &fuchsia_inspect::Node) {
+    let status = &snapshot.status;
+    let typec_state = status.state;
     node.record_bool(INSPECTOR_PROP_IS_CONNECTED, typec_state.is_attached());
     node.record_int(
         INSPECTOR_PROP_LAST_UPDATED_TIME_NS,
-        machine.telemetry.last_updated_time.into_nanos(),
+        snapshot.telemetry.last_updated_time.into_nanos(),
     );
-    let cc = machine.visible_cc_status();
+    let cc = status.cc_status;
     node.record_string(INSPECTOR_PROP_CC1_STATE, cc.cc1.as_str());
     node.record_string(INSPECTOR_PROP_CC2_STATE, cc.cc2.as_str());
     node.record_string(INSPECTOR_PROP_TYPEC_STATE, typec_state.as_str());
-    let direction = state.active_direction().map_or("none", DebounceDirection::as_str);
+    let direction = status.active_debounce_direction.map_or("none", DebounceDirection::as_str);
     node.record_string(INSPECTOR_PROP_ACTIVE_DEBOUNCE_DIRECTION, direction);
-    if let Some(rp) = machine.sink_rp_level() {
+    if let Some(rp) = status.sink_rp_level {
         node.record_string(INSPECTOR_PROP_SINK_RP_LEVEL, rp.as_str());
     }
     if typec_state.is_attached()
-        && let Some(orientation) = machine.orientation().and_then(orientation_as_str)
+        && let Some(orientation) = status.orientation.and_then(orientation_as_str)
     {
         node.record_string(INSPECTOR_PROP_ORIENTATION, orientation);
     }
-    node.record_string(INSPECTOR_PROP_PORT_TYPE, machine.port_type.as_str());
-    if let PortType::Drp(try_role) = machine.port_type {
+    node.record_string(INSPECTOR_PROP_PORT_TYPE, status.port_type.as_str());
+    if let PortType::Drp(try_role) = status.port_type {
         node.record_string(INSPECTOR_PROP_TRY_ROLE, try_role.as_str());
     }
-    node.record_bool(INSPECTOR_PROP_VBUS_SOURCE_ENABLED, state.runner.hw.is_source_enabled());
-    node.record_bool(INSPECTOR_PROP_VCONN_ENABLED, state.runner.hw.is_vconn_enabled());
-    node.record_bool(
-        INSPECTOR_PROP_VBUS_DISCHARGE_ARMED,
-        state.runner.hw.vbus_discharge.is_enabled(),
-    );
-    node.record_bool(INSPECTOR_PROP_VBUS_SINK_ENABLED, state.runner.hw.vbus_sink.is_enabled());
-    node.record_bool(
-        INSPECTOR_PROP_ROLE_CONTROL_SYNCED,
-        state.runner.hw.role_sync.is_role_synced(),
-    );
-    node.record_bool(INSPECTOR_PROP_NEEDS_CLEAR_ATTACHED, state.runner.hw.needs_clear_attached);
-    if let Some(reason) = machine.disabled_reason {
+    node.record_bool(INSPECTOR_PROP_VBUS_SOURCE_ENABLED, status.vbus_source_enabled);
+    node.record_bool(INSPECTOR_PROP_VCONN_ENABLED, status.vconn_enabled);
+    node.record_bool(INSPECTOR_PROP_VBUS_DISCHARGE_ARMED, status.vbus_discharge_armed);
+    node.record_bool(INSPECTOR_PROP_VBUS_SINK_ENABLED, snapshot.vbus_sink_enabled);
+    node.record_bool(INSPECTOR_PROP_ROLE_CONTROL_SYNCED, status.role_control_synced);
+    node.record_bool(INSPECTOR_PROP_NEEDS_CLEAR_ATTACHED, snapshot.needs_clear_attached);
+    if let Some(reason) = snapshot.disabled_reason {
         node.record_string(INSPECTOR_PROP_DISABLED_REASON, reason.as_str());
     }
-    match state.runner.hw.role_control {
+    match status.role_control {
         Some(rc) => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, rc.to_string()),
         None => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, "unknown"),
     }
-    node.record_string(INSPECTOR_PROP_PENDING_TIMER, state.pending_timer());
-    node.record_bool(INSPECTOR_PROP_PARTNER_HELD, machine.is_partner_held());
-    node.record_string(INSPECTOR_PROP_PARTNER_HELD_REASON, machine.partner_held_reason());
-    node.record_bool(INSPECTOR_PROP_DETECTION_PENDING, state.is_detection_pending());
-    let telemetry = &machine.telemetry;
+    node.record_string(INSPECTOR_PROP_PENDING_TIMER, snapshot.pending_timer);
+    node.record_bool(INSPECTOR_PROP_PARTNER_HELD, snapshot.partner_held);
+    node.record_string(INSPECTOR_PROP_PARTNER_HELD_REASON, snapshot.partner_held_reason);
+    node.record_bool(INSPECTOR_PROP_DETECTION_PENDING, status.detection_pending);
+    let telemetry = &snapshot.telemetry;
     for (name, count) in [
         (INSPECTOR_PROP_ATTACH_COUNT, telemetry.attach_count),
         (INSPECTOR_PROP_SOURCE_ATTACH_COUNT, telemetry.source_attach_count),

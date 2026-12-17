@@ -2,11 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Type-C port state container ([`TypecPort`]), public state enums ([`TypecState`], [`PortType`],
-//! [`DebounceDirection`]), and debounce timing configuration.
+//! Type-C port state container ([`TypecPort`]), attach metadata ([`AttachInfo`]), status
+//! snapshot ([`TypecStatus`]), public state enums ([`TypecState`], [`PortType`],
+//! [`DebounceDirection`]), and timing configuration ([`TypecConfig`]).
 
-use crate::cc::{PowerRole, RoleControl};
+use crate::cc::{Accessory, CcStatus, PowerRole, RoleControl, RpValue};
 use crate::runner::PortState;
+use crate::state::{DisabledReasonLabel, Telemetry};
+use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use std::fmt;
@@ -109,7 +112,7 @@ pub enum TypecState {
     /// `Attached.SNK`: attached to a Source as a power Sink.
     AttachedSnk,
     /// `DebugAccessory.SNK`: attached to a DTS Source (`Rp/Rp`) with Sink Debug Accessory Mode
-    /// enabled; [`crate::TypecExt::accessory`] returns
+    /// enabled; [`crate::TypecExt::accessory`] / [`AttachInfo::accessory`] return
     /// [`Some(crate::Accessory::DebugAccessorySnk)`].
     DebugAccessorySnk,
     /// `AttachWait.SRC`: debouncing a Sink's `Rd` (`tCCDebounce`) and waiting for `vSafe0V`. Also
@@ -699,4 +702,93 @@ impl TypecPort {
     pub(crate) fn debounce_gate(&self) -> &Arc<AsyncMutex<()>> {
         self.debounce_gate.get_or_init(|| Arc::new(AsyncMutex::new(())))
     }
+}
+
+/// Committed partner metadata passed to [`crate::Typec::on_partner_attached`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachInfo {
+    /// Attached power role (`PowerRole::Sink` or `PowerRole::Source`).
+    pub role: PowerRole,
+    /// Cable plug orientation, or `None` when unoriented (e.g. `DebugAccessory.SNK`).
+    pub orientation: Option<fconnector::Orientation>,
+    /// Active accessory mode (`DebugAccessorySnk` for `Rp/Rp`), or `None` for standard attach.
+    pub accessory: Option<Accessory>,
+    /// Initial Sink `Rp` advertisement, or `None` when attached as `PowerRole::Source`.
+    pub sink_rp_level: Option<RpValue>,
+    /// Whether VCONN sourcing is active (`Attached.SRC` with `SRC.Ra` when enabled).
+    pub vconn_enabled: bool,
+}
+
+impl AttachInfo {
+    /// Creates an [`AttachInfo`] for `role` with `None`/`false` optional metadata.
+    pub const fn new(role: PowerRole) -> Self {
+        Self { role, orientation: None, accessory: None, sink_rp_level: None, vconn_enabled: false }
+    }
+}
+
+/// Immutable operational status snapshot of a Type-C port.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypecStatus {
+    /// Current [`TypecState`] (including an in-flight `on_partner_attached` candidate).
+    pub state: TypecState,
+    /// Cable plug orientation, or `None` when unattached, disabled, or unoriented.
+    pub orientation: Option<fconnector::Orientation>,
+    /// Active [`Accessory`] mode, if any.
+    pub accessory: Option<Accessory>,
+    /// Committed Sink `Rp` level, or `None` unless attached as a Sink.
+    pub sink_rp_level: Option<RpValue>,
+    /// Most recent processed [`CcStatus`] (`Open` while disabled).
+    pub cc_status: CcStatus,
+    /// Last written or read `ROLE_CONTROL`, or `None` when unknown or after reset.
+    pub role_control: Option<RoleControl>,
+    /// Current [`PortType`].
+    pub port_type: PortType,
+    /// `true` while VBUS sourcing is active or a stop write failed.
+    pub vbus_source_enabled: bool,
+    /// `true` while VCONN sourcing is active or a stop write failed.
+    pub vconn_enabled: bool,
+    /// `true` if VBUS discharge is armed (or a disarm write failed).
+    pub vbus_discharge_armed: bool,
+    /// `true` unless a failed reset recovery or `set_enabled(true)` left `ROLE_CONTROL`
+    /// unsynchronized.
+    pub role_control_synced: bool,
+    /// `true` if an `Unattached` `ROLE_CONTROL` / `Look4Connection` write failed or
+    /// `!role_control_synced` while enabled.
+    pub detection_pending: bool,
+    /// Active attach or disconnect debounce direction, if any.
+    pub active_debounce_direction: Option<DebounceDirection>,
+    /// `true` if a debounce timer or async operation is currently in flight (always `true` inside
+    /// [`crate::Typec`] callbacks).
+    pub busy: bool,
+}
+
+impl TypecStatus {
+    /// Returns `true` if attached (`Attached.SNK`, `DebugAccessory.SNK`, or Source states).
+    pub const fn is_connected(&self) -> bool {
+        self.state.is_attached()
+    }
+
+    /// Returns the attached [`PowerRole`], if connected.
+    pub const fn attached_power_role(&self) -> Option<PowerRole> {
+        self.state.power_role()
+    }
+
+    /// Returns `true` if the port is `Disabled`.
+    pub const fn is_disabled(&self) -> bool {
+        matches!(self.state, TypecState::Disabled)
+    }
+}
+
+/// Internal port snapshot combining [`TypecStatus`] with Inspect-only telemetry fields.
+pub(crate) struct PortSnapshot {
+    pub(crate) status: TypecStatus,
+    pub(crate) vbus_sink_enabled: bool,
+    pub(crate) needs_clear_attached: bool,
+    pub(crate) disabled_reason: Option<DisabledReasonLabel>,
+    pub(crate) pending_timer: &'static str,
+    pub(crate) partner_held: bool,
+    pub(crate) partner_held_reason: &'static str,
+    pub(crate) telemetry: Telemetry,
 }
