@@ -112,7 +112,10 @@ fx_cc_library(
     # Fidl bindings should not introduce a dep on libasync-default.so
     tags = ["assert_no_deps=//sdk/lib/async-default"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    visibility = [
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver/tests:__pkg__",
+    ],
     deps = [
         ":handle",
         ":status",
@@ -373,7 +376,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# TODO(https://fxbug.dev/592360908): Verify whether logger_for_dfv2 should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "logger_for_dfv2",
     srcs = ["zircon_platform_logger_dfv2.cc"],

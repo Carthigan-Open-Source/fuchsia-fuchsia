@@ -2,25 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//src/graphics/lib/magma/gnbuild/magma.gni")
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma_service/sys_driver:sys_driver migrate
-source_set("command_buffer_helper_cpp") {
-  public_configs = [ "../../..:src_config" ]
-
-  public_deps = [
-    ":platform_msd_device_helper",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/graphics/magma/lib/magma/platform:device_dfv2",
-    "//src/graphics/magma/lib/magma/platform:semaphore",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma_service/sys_driver",
-  ]
-
-  sources = [ "command_buffer_helper_cpp.h" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -141,5 +122,26 @@ source_set("pci_driver_gtest") {
   visibility = [
     ":*",
     "//src/graphics/drivers/msd-intel-gen:*",
+  ]
+}
+
+source_set("command_buffer_helper_cpp") {
+  testonly = true
+  public = [ "command_buffer_helper_cpp.h" ]
+  public_configs = [ "//src/graphics/magma:src_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-intel-gen/tests/unit_tests:*",
+    "//src/graphics/magma/lib/magma_service/sys_driver/tests:*",
+  ]
+  public_deps = [
+    ":platform_msd_device_helper",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//src/graphics/magma/lib/magma/platform:device_dfv2",
+    "//src/graphics/magma/lib/magma/platform:semaphore",
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//src/graphics/magma/lib/magma_service/sys_driver",
+    "//third_party/googletest:gtest",
   ]
 }

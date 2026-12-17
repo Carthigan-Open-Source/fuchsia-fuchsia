@@ -285,6 +285,7 @@ source_set("handle") {
     ":*",
     "//src/graphics/lib/magma/src/libmagma:*",
     "//src/graphics/magma/lib/magma/test_util:*",
+    "//src/graphics/magma/lib/magma_service/sys_driver/tests:*",
     "//src/graphics/magma/tests/unit_tests:*",
   ]
   public_deps = [
@@ -486,6 +487,7 @@ source_set("port") {
     "//src/graphics/drivers/msd-arm-mali/tests/hardware:*",
     "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:*",
     "//src/graphics/drivers/msd-vsi-vip/src:*",
+    "//src/graphics/magma/lib/magma_service/sys_driver/tests:*",
     "//src/graphics/magma/tests/unit_tests:*",
   ]
   public_deps = [ ":port_header" ]
