@@ -62,6 +62,7 @@ source_set("libbase") {
   public_configs = [ ":libbase_config" ]
   visibility = [
     ":*",
+    "//build/bazel/rules/aidl/*",
     "//src/lib/android/*",
     "//src/microfuchsia/*",
     "//vendor/google/*",

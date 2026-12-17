@@ -1,0 +1,151 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/aidl:aidl.bzl", "aidl_cpp")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(binder_cflags)
+# @bazel2gn:skip
+build_flags(
+    name = "binder_cflags",
+    cflags_cc = [
+        # See https://bugs.fuchsia.dev/p/fuchsia/issues/detail?id=130665 for explanation.
+        "-fno-sanitize=alignment",
+        # IPCThreadState.cpp contains unused variables.
+        "-Wno-unused-variable",
+    ] + select({
+        "//build/bazel/platforms:is_host_os": [
+            # Parcel.cpp contains unused functions in the host build.
+            "-Wno-unused-function",
+        ],
+        "//conditions:default": [],
+    }),
+    defines = select({
+        "@platforms//os:fuchsia": ["BINDER_WITH_KERNEL_IPC"],
+        "//conditions:default": [],
+    }),
+)
+# LINT.ThenChange(BUILD.gn:binder_cflags)
+
+# @bazel2gn:raw_attribute:parcelables = _libbinder_parcelables
+# @bazel2gn:raw_attribute:interfaces = _libbinder_interfaces
+aidl_cpp(
+    name = "libbinder",
+    base = "//third_party/android/platform/frameworks/native/libs/binder/aidl",
+    # GN receives explicit file paths from `_libbinder_interfaces` above the sentinel.
+    # @bazel2gn:skip
+    interfaces = ["//:android_libbinder_interfaces"],
+    is_bootstrap = True,
+    # GN receives explicit file paths from `_libbinder_parcelables` above the sentinel.
+    # @bazel2gn:skip
+    parcelables = ["//:android_libbinder_parcelables"],
+)
+
+# @bazel2gn:raw_attribute:interfaces = _libbinder_accessor_interfaces
+aidl_cpp(
+    name = "libbinder_accessor",
+    base = "//third_party/android/platform/frameworks/native/libs/binder/aidl",
+    # GN receives explicit file paths from `_libbinder_accessor_interfaces` above the sentinel.
+    # @bazel2gn:skip
+    interfaces = ["//:android_libbinder_accessor_interfaces"],
+    is_bootstrap = True,
+)
+
+# These headers and corresponding sources are intentionally omitted and will be
+# moved out of the binder library in the future (see b/183654927 and binder's
+# Android.bp): IPermissionController.{h,cpp}, PermissionCache.{h,cpp},
+# PermissionController.{h,cpp}.
+# @bazel2gn:raw_attribute:public += _binder_public_headers
+# @bazel2gn:raw_attribute:sources = _binder_sources + filter_exclude(get_target_outputs(":libbinder_aidl") + get_target_outputs(":libbinder_accessor_aidl"), [ "*/aidl_package", "*/aidl_rust_glue_args", "*/aidl_bases" ])
+# @bazel2gn:raw_attribute:deps = [ ":libbinder", ":libbinder_accessor" ]
+# @bazel2gn:raw_attribute:configs += [ ":libbinder_accessor_include" ]
+# @bazel2gn:raw_attribute:include_dirs = [ "//third_party/android/platform/frameworks/native/libs/binder/" ]
+fx_cc_library(
+    name = "binder",
+    # GN receives explicit source paths from `_binder_sources` and generated
+    # bootstrap AIDL outputs via `get_target_outputs()` in raw_attribute above.
+    # @bazel2gn:skip
+    srcs = [
+        ":libbinder_accessor_aidl_sources",
+        ":libbinder_aidl_sources",
+        "//:android_binder_common_srcs",
+    ] + select({
+        "@platforms//os:fuchsia": ["//:android_binder_fuchsia_srcs"],
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "include/android/llndk-versioning.h",
+        "include/trusty_log.h",
+    ],
+    build_flags = [
+        "//src/lib/android:android_config_no_thread_safety_analysis",
+        ":binder_cflags",
+    ],
+    # GN receives //build/config:Wno-vla-cxx-extension via binder_config in public_configs.
+    # @bazel2gn:skip
+    copts = ["-Wno-vla-cxx-extension"],
+    # In GN, :libbinder and :libbinder_accessor are bootstrap groups added via
+    # raw_attribute, :libbinder_accessor_include is a config, and internal
+    # binder headers are provided via include_dirs.
+    # @bazel2gn:skip
+    implementation_deps = [
+        ":libbinder_accessor_include",
+        "//:android_binder_private_headers",
+    ],
+    includes = ["include"],
+    public_configs = [
+        ":binder_config",
+        ":libbinder_include",
+    ],
+    visibility = [
+        "//build/bazel/rules/aidl:__subpackages__",
+        "//src/lib/android:__subpackages__",
+        "//src/microfuchsia:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/android/core",
+        "//src/lib/android/libbase",
+        # In GN, :libbinder_include is a config in public_configs.
+        # @bazel2gn:skip
+        ":libbinder_include",
+        # Android binder headers and defines are provided to GN consumers via
+        # `binder_config` in `public_configs`.
+        # @bazel2gn:skip
+        "//:android_binder_headers",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/lib/android/bionic_compat"],
+        "//conditions:default": [],
+    }),
+    # Link all objects, like a GN source_set. bazel2gn also generates a
+    # GN source_set (instead of a static_library) for this attribute.
+    alwayslink = True,
+)
+
+# Temporary library to support the unstable Rust API bindings.
+# TODO: Once b/184872979 is resolved, this should no longer be needed.
+# @bazel2gn:raw_attribute:sources = [ "//third_party/android/platform/frameworks/native/libs/binder/libbinder_rpc_unstable.cpp" ]
+# @bazel2gn:raw_attribute:include_dirs = [ "//third_party/android/platform/frameworks/native/libs/binder/", "//third_party/android/platform/frameworks/native/libs/binder/include_rpc_unstable" ]
+fx_cc_library(
+    name = "libbinder_rpc_unstable",
+    # GN receives the explicit source path via raw_attribute above.
+    # @bazel2gn:skip
+    srcs = ["//:android_binder_rpc_unstable_cpp"],
+    implementation_deps = [
+        ":binder",
+        # In GN, private binder headers are provided via include_dirs.
+        # @bazel2gn:skip
+        "//:android_binder_private_headers",
+    ],
+    visibility = ["//src/lib/android/binder/rust/rpcbinder:__pkg__"],
+    # In GN, binder_rpc_unstable.hpp is provided via include_dirs.
+    # @bazel2gn:skip
+    deps = ["//:android_binder_rpc_unstable_headers"],
+    # Link all objects, like a GN source_set. bazel2gn also generates a
+    # GN source_set (instead of a static_library) for this attribute.
+    alwayslink = True,
+)
