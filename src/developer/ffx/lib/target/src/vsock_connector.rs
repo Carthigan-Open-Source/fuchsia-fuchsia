@@ -126,21 +126,6 @@ impl From<ConnectError> for TargetConnectionError {
     }
 }
 
-impl VSockConnector {
-    async fn connect_fdomain(&mut self) -> Result<FDomainConnection, TargetConnectionError> {
-        let conn = self.do_connect(FDOMAIN_VSOCK_PORT).await?;
-        let (output, input) = tokio::io::split(conn);
-        let output = BufReader::with_capacity(BUFFER_SIZE, output);
-        let (_sender, errors) = async_channel::unbounded();
-        Ok(FDomainConnection {
-            output: Box::new(output),
-            input: Box::new(input),
-            errors,
-            main_task: None,
-        })
-    }
-}
-
 impl TryFromEnvContext for VSockConnector {
     fn try_from_env_context<'a>(
         env: &'a EnvironmentContext,
@@ -162,7 +147,16 @@ impl TransportConnector for VSockConnector {
     const CONNECTION_TYPE: &'static str = "VSOCK";
 
     async fn connect(&mut self) -> Result<TargetConnection, TargetConnectionError> {
-        self.connect_fdomain().await.map(TargetConnection::FDomain)
+        let conn = self.do_connect(FDOMAIN_VSOCK_PORT).await?;
+        let (output, input) = tokio::io::split(conn);
+        let output = BufReader::with_capacity(BUFFER_SIZE, output);
+        let (_sender, errors) = async_channel::unbounded();
+        Ok(TargetConnection::FDomain(FDomainConnection {
+            output: Box::new(output),
+            input: Box::new(input),
+            errors,
+            main_task: None,
+        }))
     }
 }
 

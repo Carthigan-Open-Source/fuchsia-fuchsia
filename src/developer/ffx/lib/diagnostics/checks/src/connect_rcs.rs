@@ -140,7 +140,7 @@ where
             let timeout_secs = timeout.as_secs_f64();
             let rcs_fut = async {
                 let proxy = input
-                    .rcs_proxy_fdomain()
+                    .rcs_proxy()
                     .await
                     .or_else_analytics(|e| {
                         ffx_target::analytics::PointOfFailure::FailedToConnectRCS { error: e }
@@ -285,7 +285,7 @@ mod test {
 
     // Creates a local FDomain client with a namespace that only supports the remote control.
     // This remote control also only supports opening the `hwinfo`
-    fn fdomain_remote_control_server(
+    fn remote_control_server(
         handler: impl FnOnce(rcs::RemoteControlRequest) + Send + Copy + 'static,
     ) -> Arc<fdomain_client::Client> {
         fdomain_local::local_client(move |channel| {
@@ -353,7 +353,7 @@ mod test {
     #[fuchsia::test]
     async fn test_connect_remote_control_proxy_success() {
         let mut notifier = ffx_diagnostics::StringNotifier::new();
-        let conn = Connection::from_fdomain_client(fdomain_remote_control_server(handle_hwinfo));
+        let conn = Connection::from_fdomain_client(remote_control_server(handle_hwinfo));
         let res =
             ConnectRemoteControlProxy::with_transport(Duration::from_secs(1), RcsTransport::Ssh)
                 .check_with_notifier(conn, &mut notifier)
@@ -368,7 +368,7 @@ mod test {
     #[fuchsia::test]
     async fn test_connect_remote_control_proxy_failure_includes_doc_link() {
         let mut notifier = ffx_diagnostics::StringNotifier::new();
-        let conn = Connection::from_fdomain_client(fdomain_remote_control_server(|req| {
+        let conn = Connection::from_fdomain_client(remote_control_server(|req| {
             let rcs::RemoteControlRequest::ConnectCapability { responder, .. } = req else {
                 panic!("unexpected request: {req:?}");
             };

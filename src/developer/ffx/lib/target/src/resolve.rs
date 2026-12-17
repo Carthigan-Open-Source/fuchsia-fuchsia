@@ -1314,7 +1314,7 @@ impl Resolution {
         let target_spec = self.target_spec();
         let timeout_ms = context.get(CONFIG_TARGET_SSH_TIMEOUT).unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
         let answer = async {
-            let rcs_proxy = conn.rcs_proxy_fdomain().await.map_err(|e| e.to_string())?;
+            let rcs_proxy = conn.rcs_proxy().await.map_err(|e| e.to_string())?;
             let res = rcs_proxy.identify_host().await.map_err(|e| e.to_string())?;
             Ok::<_, String>((rcs_proxy, res))
         }
@@ -1324,7 +1324,7 @@ impl Resolution {
             Ok((rcs_proxy, Ok(identify))) => (rcs_proxy, identify),
             Ok((rcs_proxy, Err(e))) => {
                 log::warn!("Cannot verify that {target_spec} is '{query}': IdentifyHost: {e:?}");
-                conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+                conn.stash_rcs_proxy(rcs_proxy).await;
                 return Ok(());
             }
             // The target did not answer, so report a failed connection, which callers may retry.
@@ -1346,7 +1346,7 @@ impl Resolution {
             }
             .into());
         }
-        conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+        conn.stash_rcs_proxy(rcs_proxy).await;
         // Save `identify()` a second IdentifyHost call. `identify()` does not hold this lock
         // while it connects, so this only fails if another `identify()` is asking right now.
         if let Ok(mut cached) = self.identify_host_response.try_lock() {
@@ -1429,9 +1429,9 @@ impl Resolution {
         // await points.
         let mut identify_guard = self.identify_host_response.lock().await;
         if identify_guard.is_none() {
-            let rcs_proxy = conn.rcs_proxy_fdomain().await?;
+            let rcs_proxy = conn.rcs_proxy().await?;
             let res = rcs_proxy.identify_host().await?;
-            conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+            conn.stash_rcs_proxy(rcs_proxy).await;
             let identify = res.map_err(crate::FfxTargetCrateError::IdentifyHost)?;
             *identify_guard = Some(identify);
         }
@@ -2610,7 +2610,7 @@ pub(crate) mod test {
         assert_eq!(identity.nodename.as_deref(), Some("fuchsia-4201-0a80-0002"));
         assert_eq!(identity.serial_number.as_deref(), Some("GC-12345"));
         assert_eq!(counts.identify_calls(), 1);
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.into_channel().is_ok());
         assert_eq!(counts.opens(), 1);
     }
@@ -2686,7 +2686,7 @@ pub(crate) mod test {
         assert_eq!(counts.identify_calls(), 1);
         // Subsequent callers (such as RemoteControlProxyHolder or fuchsia-controller) reuse the
         // RCS proxy opened during identity verification with exclusive ownership.
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -2714,10 +2714,10 @@ pub(crate) mod test {
         assert_eq!(identity.serial_number.as_deref(), Some("SER123"));
         assert_eq!(counts.identify_calls(), 1);
 
-        // Subsequent `rcs_proxy_fdomain()` reuses the proxy opened by `identify()` with exclusive
+        // Subsequent `rcs_proxy()` reuses the proxy opened by `identify()` with exclusive
         // ownership.
         let conn = resolution.get_connection(&env.context).await.unwrap();
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -2740,7 +2740,7 @@ pub(crate) mod test {
         ));
 
         let conn = resolution.get_connection(&env.context).await.unwrap();
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.identify_host().await.unwrap().is_err());
         assert!(rcs.into_channel().is_ok());
         assert_eq!(counts.opens(), 1);
@@ -2766,7 +2766,7 @@ pub(crate) mod test {
         assert!(resolution.is_usable().await);
         // Even when IdentifyHost fails with a domain error, the opened RCS proxy is still handed
         // off to the next caller without opening a second one.
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.identify_host().await.unwrap().is_err());
         assert_eq!(counts.opens(), 1);
     }

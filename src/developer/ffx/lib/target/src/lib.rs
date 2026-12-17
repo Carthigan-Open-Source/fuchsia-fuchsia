@@ -45,7 +45,7 @@ pub use connection::{Connection, ConnectionError, OvernetToolboxError};
 pub use discovery::desc::{Description, FastbootInterface};
 pub use discovery::query::TargetInfoQuery;
 pub use error::FfxTargetCrateError;
-pub use fidl_pipe::{FidlPipe, create_overnet_socket};
+pub use fidl_pipe::FidlPipe;
 pub use info::TargetInfo;
 pub use list::list_targets;
 pub use registry::{
@@ -514,7 +514,7 @@ pub(crate) async fn knock_target_impl(
                 }
             })?;
             log::debug!("knock connection established");
-            let _ = conn.rcs_proxy_fdomain().await.map_err(|e| {
+            let _ = conn.rcs_proxy().await.map_err(|e| {
                 KnockError::NonCritical(KnockNonCriticalError::Custom(format!("{:?}", e)))
             })?;
         }
