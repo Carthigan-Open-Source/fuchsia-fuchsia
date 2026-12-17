@@ -82,9 +82,11 @@ rustc_library("starnix_sync") {
     "//src/lib/fuchsia-sync",
     "//src/starnix/lib/atomic_bitflags",
     "//src/starnix/lib/starnix_stack",
+    "//third_party/rust_crates:crossbeam-utils",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:scopeguard",
     "//third_party/rust_crates:smallvec",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 
@@ -124,10 +126,12 @@ rustc_test("starnix_sync_lib_test") {
     "//src/lib/fuchsia-sync",
     "//src/starnix/lib/atomic_bitflags",
     "//src/starnix/lib/starnix_stack",
+    "//third_party/rust_crates:crossbeam-utils",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:scopeguard",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:test-case",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 
