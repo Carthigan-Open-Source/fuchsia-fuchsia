@@ -1833,17 +1833,14 @@ mod tests {
         const PART_INSTANCE_GUID: [u8; 16] = [2u8; 16];
         const PART_NAME: &str = "part";
 
-        let (block_device, partitions_dir) = setup_with_options(
+        // Format the GPT into a VMO while writable, then wrap the VMO in a READONLY server to
+        // verify device flag propagation.
+        let vmo = zx::Vmo::create(16 * 512).unwrap();
+        let vmo_clone = vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0).unwrap();
+        let (_writable_device, partitions_dir) = setup_with_options(
             VmoBackedServerOptions {
-                initial_contents: InitialContents::FromCapacity(16),
+                initial_contents: InitialContents::FromVmo(vmo_clone),
                 block_size: 512,
-                info: DeviceInfo::Block(BlockInfo {
-                    max_transfer_blocks: NonZero::new(2),
-                    device_flags: BlockDeviceFlag::READONLY
-                        | BlockDeviceFlag::REMOVABLE
-                        | BlockDeviceFlag::ZSTD_DECOMPRESSION_SUPPORT,
-                    ..Default::default()
-                }),
                 ..Default::default()
             },
             vec![PartitionInfo {
@@ -1856,6 +1853,22 @@ mod tests {
             }],
         )
         .await;
+        let block_device = Arc::new(
+            VmoBackedServerOptions {
+                initial_contents: InitialContents::FromVmo(vmo),
+                block_size: 512,
+                info: DeviceInfo::Block(BlockInfo {
+                    max_transfer_blocks: NonZero::new(2),
+                    device_flags: BlockDeviceFlag::READONLY
+                        | BlockDeviceFlag::REMOVABLE
+                        | BlockDeviceFlag::ZSTD_DECOMPRESSION_SUPPORT,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .build()
+            .unwrap(),
+        );
 
         let partitions_dir_clone = partitions_dir.clone();
         let runner = GptManager::new(block_device.connect(), partitions_dir_clone)
@@ -1908,7 +1921,7 @@ mod tests {
                 initial_contents: InitialContents::FromVmo(vmo_clone),
                 block_size: 512,
                 info: DeviceInfo::Block(BlockInfo {
-                    device_flags: BlockDeviceFlag::READONLY | BlockDeviceFlag::REMOVABLE,
+                    device_flags: BlockDeviceFlag::REMOVABLE,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2925,5 +2938,54 @@ mod tests {
         assert_eq!(logical_len, 8192);
         assert_eq!(count, 2);
         assert_eq!(payload.len(), 16);
+    }
+
+    #[fuchsia::test]
+    async fn test_read_only_passthrough_session_rejected() {
+        let (block_device, partitions_dir) = setup(
+            512,
+            64,
+            vec![PartitionInfo {
+                label: super::ALL_SYSTEM_PARTITION_LABELS[0].to_string(),
+                type_guid: Guid::from_bytes([1u8; 16]),
+                instance_guid: Guid::from_bytes([1u8; 16]),
+                start_block: 4,
+                num_blocks: 4,
+                flags: 0,
+            }],
+        )
+        .await;
+
+        let runner = GptManager::new(block_device.connect(), partitions_dir)
+            .await
+            .expect("load should succeed");
+
+        let block_server = {
+            let inner = runner.inner.lock().await;
+            let server = inner.partitions.get(&0).unwrap().clone();
+            assert!(server.session_manager().interface().passthrough());
+            server
+        };
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+        let server_task = fasync::Task::spawn(async move {
+            block_server.handle_requests_read_only(stream).await.unwrap();
+        });
+
+        let (session, server_end) = fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(server_end).expect("FIDL error");
+        let err = session.get_fifo().await.expect_err("read-only passthrough session must fail");
+        assert!(
+            matches!(
+                err,
+                fidl::Error::ClientChannelClosed { epitaph, .. }
+                    if epitaph == zx::Status::NOT_SUPPORTED
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        drop(proxy);
+        server_task.await;
+        runner.shutdown().await;
     }
 }

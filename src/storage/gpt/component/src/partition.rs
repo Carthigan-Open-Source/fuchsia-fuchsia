@@ -73,6 +73,7 @@ impl Interface for PartitionBackend {
         stream: fblock::SessionRequestStream,
         offset_map: OffsetMap,
         block_size: u32,
+        read_only: bool,
     ) -> Result<(), Error> {
         if !offset_map.is_empty() {
             // For now, we don't support double-passthrough.  We could as needed for nested GPT.
@@ -86,8 +87,13 @@ impl Interface for PartitionBackend {
                     OffsetMap::empty(),
                     self.get_info().max_transfer_blocks(),
                     block_size,
+                    read_only,
                 )
                 .await;
+        }
+        if read_only {
+            let _ = stream.control_handle().shutdown_with_epitaph(zx::Status::NOT_SUPPORTED);
+            anyhow::bail!("Read-only passthrough sessions are not supported");
         }
         let (proxy, server_end) = fidl::endpoints::create_proxy::<fblock::SessionMarker>();
         self.partition.open_passthrough_session(server_end, &self.offset_map);
