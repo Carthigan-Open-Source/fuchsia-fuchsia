@@ -29,13 +29,15 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    templates (e.g. `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps`
    block ANY non-dead target/test (`target_blocked_by_unmigrated_deps`),
    if `find_rdeps` shows zero callers across `fuchsia.git` and `vendor/*` (and no parent `BUILD.gn`,
-   `sdk_*`, or subpackage references) for a disconnected zero-rdep package/subpackage (dead GN
-   code), or if an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
+   `sdk_*`, or subpackage references) for a disconnected zero-rdep package/subpackage (whether dead
+   GN code or relying on a missing GN dependency edge from an undeclared C/C++ `#include` caller), or
+   if an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
    or weaken `edition`/lints to mask bitrot), stop early (or leave that disconnected subpackage
-   unmigrated per `scoping_changelists.md` Section 3.E instead of creating a dead `BUILD.bazel`),
-   revert any partial edits, leave `<dir>` unmigrated (`modified_files: []`,
+   unmigrated per `scoping_changelists.md` Section 3.E instead of creating a dead or orphaned private
+   `BUILD.bazel`), revert any partial edits, leave `<dir>` unmigrated (`modified_files: []`,
    `disputed_findings: []` even on `empty_migration_diff` retries, `test_footers: ["fx lint"]`),
-   and list the blockers in `summary`. Co-migrate an unblocked direct
+   and list the blockers in `summary` (noting any missing GN dependency edge so a precursor CL can
+   wire the GN dep first). Co-migrate an unblocked direct
    child `<dir>/<child>` that `<dir>/BUILD.gn` depends on even if task notes split `<dir>/<child>`
    into a follow-up task (`<dir>` cannot build in Bazel without it).
 2. **Probe writability & edit `BUILD.bazel`/`BUILD.gn` immediately**: Before any write, if

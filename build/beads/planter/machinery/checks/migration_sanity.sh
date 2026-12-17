@@ -105,8 +105,12 @@ set -euo pipefail
 #     assigned target directory with BUILD.gn to define BUILD.bazel unless any convertible or
 #     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope,
 #     GN-blocked constructs, //docs/ `{% includecode %}` references to BUILD.gn, disconnected
-#     zero-caller dead code, a recorded pre-existing GN compile failure at the change base, or
+#     zero-caller dead code, an undeclared `#include` header caller missing a GN dependency edge,
+#     a recorded pre-existing GN compile failure at the change base, or
 #     residing under //zircon/kernel (which belongs to the kernel build).
+# 16. missing_gn_dependency_edge (error): rejects creating/migrating BUILD.bazel for a
+#     zero-rdep package whose C/C++ headers are `#include`d directly by live callers without
+#     a declared GN dependency edge until a precursor CL wires that GN dependency edge.
 # 16. empty_build_bazel (error): flags a newly created (or newly emptied) BUILD.bazel file that
 #     contains only metadata calls (`load`, `package`, `licenses`) in a directory without `.bzl`
 #     or workspace boundary files.
@@ -3345,14 +3349,108 @@ def _has_recorded_preexisting_gn_failure(pkg_dir):
         return False
 
 
-# Check whether an unmigrated BUILD.gn package is completely disconnected from the
-# repository build graph with zero callers and zero GN-only/test-group references.
-def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=False):
+_CC_HDR_EXTS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl")
+_CC_INCLUDE_LINE_RE = re.compile(
+    r'^[ \t]*#[ \t]*include[ \t]*([<"])([^">]+)[">]', re.M
+)
+
+
+# Find C/C++ sources/headers outside `pkg_dir` (inside live repo packages) that
+# `#include` a header from `pkg_dir` directly without a declared GN dependency edge.
+def _find_undeclared_cc_header_callers(pkg_dir, hdr_rels):
+    if not hdr_rels:
+        return []
+    hdr_set = {h.strip("/") for h in hdr_rels if h}
+    basenames = sorted({os.path.basename(h) for h in hdr_set if os.path.basename(h)})
+    if not basenames:
+        return []
+    cands = set()
+    # Chunk -e patterns to stay well below OS argv limits if a package has many headers.
+    for idx in range(0, len(basenames), 40):
+        chunk = basenames[idx : idx + 40]
+        cmd = ["-Fl", "--fixed-strings"]
+        for bn in chunk:
+            cmd.extend(["-e", bn])
+        cmd.extend(
+            [
+                "--",
+                "*.c",
+                "*.cc",
+                "*.cpp",
+                "*.cxx",
+                "*.h",
+                "*.hh",
+                "*.hpp",
+                "*.hxx",
+                "*.mm",
+            ]
+        )
+        for rel in pcl.git_grep_ws_files(
+            workdir,
+            cmd,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+            include_workdir=True,
+        ):
+            rel = rel.strip().strip("/")
+            if rel and rel != pkg_dir and not rel.startswith(pkg_dir + "/"):
+                cands.add(rel)
+    callers = []
+    for cand_rel in sorted(cands):
+        cand_abs = os.path.join(workdir, cand_rel)
+        if not os.path.isfile(cand_abs):
+            continue
+        # Confirm the including file sits inside a package with a BUILD file so
+        # orphaned unbuilt scratch files do not count as live callers, stopping
+        # before top-level umbrella BUILD files (`src/`, `tools/`, `sdk/`)
+        # unless the file sits directly inside one.
+        has_pkg_build = False
+        cur_dir = os.path.dirname(cand_rel)
+        while cur_dir and (cur_dir == os.path.dirname(cand_rel) or "/" in cur_dir):
+            if any(
+                os.path.isfile(os.path.join(workdir, cur_dir, bf))
+                for bf in ("BUILD.gn", "BUILD.bazel", "BUILD")
+            ):
+                has_pkg_build = True
+                break
+            cur_dir = os.path.dirname(cur_dir)
+        if not has_pkg_build:
+            continue
+        try:
+            with open(cand_abs, encoding="utf-8", errors="replace") as cf:
+                txt = cf.read()
+        except OSError:
+            continue
+        cand_dir = os.path.dirname(cand_rel)
+        for m in _CC_INCLUDE_LINE_RE.finditer(txt):
+            inc = m.group(2).strip()
+            if not inc:
+                continue
+            inc_norm = inc.lstrip("/")
+            if inc_norm in hdr_set or (
+                repo_prefix and f"{repo_prefix}/{inc_norm}" in hdr_set
+            ):
+                callers.append(cand_rel)
+                break
+            rel_resolved = (
+                os.path.normpath(os.path.join(cand_dir, inc))
+                .replace(os.sep, "/")
+                .lstrip("/")
+            )
+            if rel_resolved in hdr_set:
+                callers.append(cand_rel)
+                break
+    return callers
+
+
+# Classify an unmigrated BUILD.gn package with zero GN/Bazel callers as
+# `"connected"`, `"undeclared_header_callers"`, or `"dead"`.
+def _classify_disconnected_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=False):
     if not (
         os.path.isfile(os.path.join(workdir, ".gn"))
         and os.path.isdir(os.path.join(workdir, "bundles"))
     ):
-        return False
+        return "connected", []
     if (
         not pkg_dir
         or (not ignore_changed and f"{pkg_dir}/BUILD.gn" in changed)
@@ -3360,16 +3458,16 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
             ("bundles/", "products/", "boards/", "sdk/", "build/", "third_party/")
         )
     ):
-        return False
+        return "connected", []
     if gn_txt is None:
         try:
             with open(gn_abs, encoding="utf-8") as gf:
                 gn_txt = gf.read()
         except OSError:
-            return False
+            return "connected", []
     clean_gn = re.sub(r"#[^\n]*", "", gn_txt)
     if re.search(r"\b(?:sdk_[a-z0-9_]+\s*\(|sdk_category\s*=)", clean_gn):
-        return False
+        return "connected", []
     def _has_ancestor_gn_ref(pkg_d, check_base):
         parts = [p for p in pkg_d.split("/") if p]
         for idx in range(len(parts) - 1, -1, -1):
@@ -3407,17 +3505,25 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
         return False
 
     if _has_ancestor_gn_ref(pkg_dir, check_base=ignore_changed):
-        return False
+        return "connected", []
     pkg_abs = os.path.join(workdir, pkg_dir)
+    hdr_rels = []
     try:
         for root, subdirs, files in os.walk(pkg_abs):
             subdirs[:] = [sd for sd in subdirs if not sd.startswith(".")]
-            if root == pkg_abs:
-                continue
-            if "BUILD.gn" in files or "BUILD.bazel" in files or "BUILD" in files:
-                return False
+            if root != pkg_abs and (
+                "BUILD.gn" in files or "BUILD.bazel" in files or "BUILD" in files
+            ):
+                return "connected", []
+            for fn in sorted(files):
+                if fn.endswith(_CC_HDR_EXTS):
+                    hdr_rels.append(
+                        os.path.relpath(os.path.join(root, fn), workdir).replace(
+                            os.sep, "/"
+                        )
+                    )
     except OSError:
-        return False
+        return "connected", []
     if ignore_changed and change_base:
         pkg_repo_rel = pcl.to_repo_path(pkg_dir, repo_prefix)
         if pkg_repo_rel is not None:
@@ -3441,7 +3547,7 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
                 "BUILD.bazel",
                 "BUILD",
             ):
-                return False
+                return "connected", []
     try:
         import rdeps_lib as _rl
 
@@ -3542,28 +3648,33 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
             excluded_gn_only_out=excl_gn_refs,
         )
     except Exception:
-        return False
-    return (
-        not true_rdeps
-        and not gn_only_refs
-        and not excl_gn_refs
-        and not has_macro_rdeps
+        return "connected", []
+    if true_rdeps or gn_only_refs or excl_gn_refs or has_macro_rdeps:
+        return "connected", []
+    hdr_callers = _find_undeclared_cc_header_callers(pkg_dir, hdr_rels)
+    if hdr_callers:
+        return "undeclared_header_callers", hdr_callers
+    return "dead", []
+
+
+# Check whether an unmigrated BUILD.gn package is completely disconnected from the
+# repository build graph with zero callers and zero GN-only/test-group references.
+def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=False):
+    status, _ = _classify_disconnected_gn_pkg(
+        pkg_dir, gn_abs, gn_txt=gn_txt, ignore_changed=ignore_changed
     )
+    return status == "dead"
 
 
-# Classify an unmigrated target package blocked by baseline bitrot or disconnected dead code.
+# Classify an unmigrated target package blocked by baseline bitrot, missing GN dep edges,
+# or disconnected dead code.
 def _inspect_disconnected_or_bitrotted_pkg_blocker(pkg_dir, gn_abs):
     if _has_recorded_preexisting_gn_failure(pkg_dir):
-        return (
-            "failing to compile in GN at unmodified HEAD due to pre-existing "
-            "source bitrot"
-        )
-    if _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs):
-        return (
-            "disconnected from the GN/Bazel build graph with zero callers "
-            "across the tree"
-        )
-    return None
+        return "bitrot", []
+    status, callers = _classify_disconnected_gn_pkg(pkg_dir, gn_abs)
+    if status in ("dead", "undeclared_header_callers"):
+        return status, callers
+    return None, []
 
 
 _GN_REGION_MARKER_RE = re.compile(
@@ -3861,10 +3972,49 @@ for pkg_dir in sorted(candidate_dirs):
                     rem,
                 )
                 continue
-            dead_or_bitrot = _inspect_disconnected_or_bitrotted_pkg_blocker(
+            blocker_kind, hdr_callers = _inspect_disconnected_or_bitrotted_pkg_blocker(
                 pkg_dir, gn_abs
             )
-            if dead_or_bitrot:
+            if blocker_kind == "undeclared_header_callers":
+                caller_str = ", ".join(f"`{c}`" for c in hdr_callers[:4])
+                msg = (
+                    f"Assigned migration target directory '{pkg_dir}' has no "
+                    f"'{expected_bazel_rel}' because '{gn_rel}' has zero declared "
+                    "GN callers and relies on a missing GN dependency edge "
+                    f"(C/C++ header(s) from '{pkg_dir}' are `#include`d directly by "
+                    f"{caller_str} without declaring a GN dependency on '//{pkg_dir}'; "
+                    "see //build/beads/references/migration/scoping_changelists.md "
+                    "Section 3.E)."
+                )
+                rem = (
+                    f"Do not create '{expected_bazel_rel}' yet: because the consumer "
+                    "package omits the GN dependency edge, `find_rdeps` reports zero "
+                    "callers and a migrated target would land with private visibility "
+                    "and no GN/Bazel callers. Leave "
+                    f"'{pkg_dir}' unmigrated (`modified_files: []`, `disputed_findings: []`, "
+                    "and `test_footers: [\"fx lint\"]`; never dispute "
+                    "`empty_migration_diff`) and explain in `CoderReport.summary` "
+                    "that a separate precursor CL must wire the missing GN dependency "
+                    "edge in the consumer `BUILD.gn` first."
+                )
+                _emit(
+                    findings,
+                    "target_blocked_by_unmigrated_deps",
+                    "INFO",
+                    gn_rel,
+                    1,
+                    msg,
+                    rem,
+                )
+                continue
+            if blocker_kind:
+                dead_or_bitrot = (
+                    "failing to compile in GN at unmodified HEAD due to pre-existing "
+                    "source bitrot"
+                    if blocker_kind == "bitrot"
+                    else "disconnected from the GN/Bazel build graph with zero callers "
+                    "across the tree"
+                )
                 msg = (
                     f"Assigned migration target directory '{pkg_dir}' has no "
                     f"'{expected_bazel_rel}' because '{gn_rel}' is {dead_or_bitrot} "
@@ -3940,28 +4090,49 @@ for pkg_dir in sorted(candidate_dirs):
     bazel_targets = parse_bazel_targets(bazel_abs, pkg_dir)
     gn_info = parse_gn_file(gn_abs) if os.path.isfile(gn_abs) else None
     # Guard against creating a new BUILD.bazel (or dual-building) for a GN package that was
-    # completely disconnected with zero callers across fuchsia.git and vendor/* at change_base.
+    # completely disconnected with zero callers across fuchsia.git and vendor/* at change_base,
+    # or whose headers are only `#include`d via an undeclared missing GN dependency edge.
     if change_base:
         had_base_bazel = git_cat_file_exists(change_base, bazel_rel)
         if not had_base_bazel:
             base_gn_raw = git_show(change_base, gn_rel)
-            if base_gn_raw and _is_disconnected_dead_gn_pkg(
-                pkg_dir, gn_abs, gn_txt=base_gn_raw, ignore_changed=True
-            ):
-                _emit(
-                    findings,
-                    "disconnected_zero_rdep_package_migrated",
-                    "error",
-                    bazel_rel,
-                    1,
-                    f"Created '{bazel_rel}' for disconnected package '{pkg_dir}', whose base "
-                    f"'{gn_rel}' had zero callers in fuchsia.git/vendor/* and no "
-                    "parent/SDK/subpackage references (see "
-                    "//build/beads/references/migration/scoping_changelists.md Section 3.E).",
-                    "Do not migrate or dual-build disconnected zero-rdep GN packages. Revert "
-                    f"'{bazel_rel}' (and '{gn_rel}') and leave '{pkg_dir}' unmigrated so dead "
-                    "code can be deleted separately rather than ported to Bazel.",
+            if base_gn_raw:
+                pkg_status, hdr_callers = _classify_disconnected_gn_pkg(
+                    pkg_dir, gn_abs, gn_txt=base_gn_raw, ignore_changed=True
                 )
+                if pkg_status == "undeclared_header_callers":
+                    caller_str = ", ".join(f"`{c}`" for c in hdr_callers[:4])
+                    _emit(
+                        findings,
+                        "missing_gn_dependency_edge",
+                        "error",
+                        bazel_rel,
+                        1,
+                        f"Created '{bazel_rel}' for '{pkg_dir}', whose base '{gn_rel}' had "
+                        "zero declared GN callers even though its C/C++ header(s) are "
+                        f"`#include`d directly by {caller_str} (missing GN dependency edge; "
+                        "see //build/beads/references/migration/scoping_changelists.md Section 3.E).",
+                        "Do not migrate or dual-build packages with zero declared GN callers yet: "
+                        "because the consumer omits the GN dependency edge, `find_rdeps` reports "
+                        f"zero callers and leaves '{bazel_rel}' with private visibility and zero "
+                        f"build callers. Revert '{bazel_rel}' (and '{gn_rel}') and wire the missing "
+                        "GN dependency edge in the consumer `BUILD.gn` in a separate precursor CL first.",
+                    )
+                elif pkg_status == "dead":
+                    _emit(
+                        findings,
+                        "disconnected_zero_rdep_package_migrated",
+                        "error",
+                        bazel_rel,
+                        1,
+                        f"Created '{bazel_rel}' for disconnected package '{pkg_dir}', whose base "
+                        f"'{gn_rel}' had zero callers in fuchsia.git/vendor/* and no "
+                        "parent/SDK/subpackage references (see "
+                        "//build/beads/references/migration/scoping_changelists.md Section 3.E).",
+                        "Do not migrate or dual-build disconnected zero-rdep GN packages. Revert "
+                        f"'{bazel_rel}' (and '{gn_rel}') and leave '{pkg_dir}' unmigrated so dead "
+                        "code can be deleted separately rather than ported to Bazel.",
+                    )
     packaged_binaries = {
         t["binary_ref"]
         for t in bazel_targets
