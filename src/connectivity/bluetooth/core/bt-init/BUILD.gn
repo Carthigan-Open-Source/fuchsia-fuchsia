@@ -49,7 +49,10 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
   rustc_binary("bin") {
-    sources = [ "src/main.rs" ]
+    sources = [
+      "src/inspect.rs",
+      "src/main.rs",
+    ]
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
     output_name = "bt_init"
     edition = "2024"
@@ -71,6 +74,8 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
       "//sdk/rust/zx",
       "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+      "//src/lib/diagnostics/inspect/runtime/rust",
+      "//src/lib/diagnostics/inspect/rust",
       "//src/lib/fdio/rust:fdio",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia",
@@ -112,30 +117,35 @@ if (is_fuchsia) {
 }
 if (is_fuchsia) {
   rustc_test("bin_test") {
-    sources = [ "src/main.rs" ]
+    sources = [
+      "src/inspect.rs",
+      "src/main.rs",
+    ]
     edition = "2024"
     proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
     deps = [
-      ":bt_init_config",
-      "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
-      "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",
-      "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
-      "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-      "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
-      "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_rust",
-      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-      "//sdk/rust/zx",
-      "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
-      "//src/lib/fdio/rust:fdio",
-      "//src/lib/fidl/rust/fidl",
-      "//src/lib/fuchsia",
-      "//src/lib/fuchsia-async",
-      "//src/lib/fuchsia-component",
-      "//third_party/rust_crates:anyhow",
-      "//third_party/rust_crates:futures",
-      "//third_party/rust_crates:log",
-    ]
+             ":bt_init_config",
+             "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+             "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",
+             "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
+             "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+             "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+             "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
+             "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_rust",
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+             "//sdk/rust/zx",
+             "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+             "//src/lib/diagnostics/inspect/runtime/rust",
+             "//src/lib/diagnostics/inspect/rust",
+             "//src/lib/fdio/rust:fdio",
+             "//src/lib/fidl/rust/fidl",
+             "//src/lib/fuchsia",
+             "//src/lib/fuchsia-async",
+             "//src/lib/fuchsia-component",
+             "//third_party/rust_crates:anyhow",
+             "//third_party/rust_crates:futures",
+             "//third_party/rust_crates:log",
+           ] + [ "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions" ]
     source_root = "src/main.rs"
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
     output_name = "bt_init_bin_test"
@@ -146,4 +156,9 @@ fuchsia_unittest_package("tests") {
   package_name = "bt-init-unittests-gn"
   component_name = "bt-init-unittests"
   deps = [ ":bin_test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

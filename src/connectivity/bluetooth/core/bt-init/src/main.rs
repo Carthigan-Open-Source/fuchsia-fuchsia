@@ -2,12 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod inspect;
+
+use crate::inspect::{
+    BtInitInspect, ServiceRouteInspect, ServiceRoutesInspect, SnoopInspect, SnoopStatus,
+};
 use anyhow::{Context as _, Error, format_err};
 use async_trait::async_trait;
 use bt_init_config::Config;
 use fidl::endpoints::{DiscoverableProtocolMarker, Proxy};
 use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
-use fidl_fuchsia_bluetooth_snoop::SnoopMarker;
+use fidl_fuchsia_bluetooth_snoop::{SnoopMarker, SnoopProxy};
 use fidl_fuchsia_bluetooth_sys::PairingMarker;
 use fidl_fuchsia_component::{CreateChildArgs, RealmMarker, RealmProxy};
 use fidl_fuchsia_component_decl::{
@@ -18,8 +23,10 @@ use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::constants::{BT_HOST, BT_HOST_COLLECTION, BT_HOST_URL, BT_SERVICE_DIR};
 use fuchsia_component::{client, server};
+use fuchsia_inspect::Inspector;
 use futures::{StreamExt, future};
 use log::{debug, error, info, warn};
+use std::sync::Arc;
 
 const BT_GAP_CHILD_NAME: &str = "bt-gap";
 const BT_RFCOMM_CHILD_NAME: &str = "bt-rfcomm";
@@ -55,11 +62,13 @@ impl ComponentClientAdapter for ComponentClient {
 async fn open_childs_service_directory<C: ComponentClientAdapter>(
     maybe_child_name: Option<&str>,
     component_client: &mut C,
+    inspect: &ServiceRouteInspect,
 ) -> Result<fio::DirectoryProxy, Error> {
     let Some(child_name) = maybe_child_name else {
         // Use bt-gap if no child is specified.
         let dir =
             component_client.open_childs_exposed_directory(BT_GAP_CHILD_NAME.to_owned()).await?;
+        inspect.record_child(BT_GAP_CHILD_NAME);
         return Ok(dir);
     };
 
@@ -67,12 +76,98 @@ async fn open_childs_service_directory<C: ComponentClientAdapter>(
     match child_service {
         Ok(dir) => {
             debug!("successfully opened `{child_name}` service directory");
+            inspect.record_child(child_name);
             Ok(dir)
         }
         Err(e) => {
             warn!("Failed to open '{child_name}' service directory: {e:?}");
             Err(e)
         }
+    }
+}
+
+async fn monitor_snoop_connection(snoop: SnoopProxy, inspect: Arc<SnoopInspect>) {
+    let mut events = snoop.take_event_stream();
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(event) => debug!("ignoring unexpected snoop event: {event:?}"),
+            Err(fidl::Error::ClientChannelClosed { epitaph, .. }) if epitaph.is_ok() => {
+                warn!("snoop service connection closed");
+                inspect.set_status(SnoopStatus::Closed);
+                return;
+            }
+            Err(fidl::Error::ClientChannelClosed { epitaph, .. }) => {
+                warn!("snoop service connection closed with epitaph: {epitaph}");
+                inspect.set_status(SnoopStatus::Failed);
+                return;
+            }
+            Err(e) => {
+                warn!("snoop service event stream error: {e}");
+                inspect.set_status(SnoopStatus::Failed);
+                return;
+            }
+        }
+    }
+    warn!("snoop service connection closed");
+    inspect.set_status(SnoopStatus::Closed);
+}
+
+fn maybe_start_snoop<F>(
+    autostart: bool,
+    snoop_inspect: Arc<SnoopInspect>,
+    connect_fn: F,
+) -> Option<fasync::Task<()>>
+where
+    F: FnOnce() -> Result<SnoopProxy, Error>,
+{
+    if !autostart {
+        snoop_inspect.set_status(SnoopStatus::Disabled);
+        return None;
+    }
+
+    info!("starting snoop service...");
+    match connect_fn() {
+        Ok(conn) => {
+            info!("snoop service started successfully");
+            snoop_inspect.set_status(SnoopStatus::Started);
+            Some(fasync::Task::spawn(monitor_snoop_connection(conn, snoop_inspect)))
+        }
+        Err(e) => {
+            warn!("failed to start snoop service: {}", e);
+            snoop_inspect.set_status(SnoopStatus::Failed);
+            None
+        }
+    }
+}
+
+fn forward_service_request(
+    name: &str,
+    chan: zx::Channel,
+    underlying_profile_svc: &fio::DirectoryProxy,
+    underlying_pairing_svc: &fio::DirectoryProxy,
+    routes_inspect: &ServiceRoutesInspect,
+) {
+    let (directory, route_inspect) = match name {
+        ProfileMarker::PROTOCOL_NAME => {
+            (underlying_profile_svc.as_channel().as_ref(), routes_inspect.bredr_profile())
+        }
+        PairingMarker::PROTOCOL_NAME => {
+            (underlying_pairing_svc.as_channel().as_ref(), routes_inspect.sys_pairing())
+        }
+        name => {
+            error!(
+                "Received unexpected service {} when we only expect to serve [{}, {}]",
+                name,
+                ProfileMarker::PROTOCOL_NAME,
+                PairingMarker::PROTOCOL_NAME,
+            );
+            return;
+        }
+    };
+    route_inspect.record_connect();
+    if let Err(e) = fdio::service_connect_at(directory, name, chan) {
+        warn!("error passing {} handle to service: {:?}", name, e);
+        route_inspect.record_connect_error();
     }
 }
 
@@ -166,35 +261,44 @@ fn main() -> Result<(), Error> {
 
     let mut executor = fasync::LocalExecutorBuilder::new().build();
 
+    let inspector = Inspector::default();
+    let _inspect_server_task =
+        inspect_runtime::publish(&inspector, inspect_runtime::PublishOptions::default());
+    let inspect = BtInitInspect::new(inspector.root(), &cfg);
+
     // Start bt-snoop service before anything else and hold onto the connection until bt-init exits.
-    let snoop_connection;
-    if cfg.autostart_snoop {
-        info!("starting snoop service...");
-        snoop_connection = client::connect_to_protocol::<SnoopMarker>();
-        if let Err(e) = snoop_connection {
-            warn!("failed to start snoop service: {}", e);
-        } else {
-            info!("snoop service started successfully");
-        }
-    }
+    let _snoop_task = maybe_start_snoop(
+        cfg.autostart_snoop,
+        inspect.snoop(),
+        client::connect_to_protocol::<SnoopMarker>,
+    );
 
     // Watch for vendor device drivers and spawn bt-host component if any are found
     let _task = fasync::Task::spawn(async move {
         run_device_watcher().await.unwrap_or_else(|e| error!("Error watching devices: {:?}", e))
     });
 
+    let service_routes = inspect.service_routes();
     let run_bluetooth = async move {
         let mut component_client = ComponentClient;
         // Get the backing service directory of the `bt-rfcomm` and `bt-fastpair-provider` child
         // components.
         let rfcomm_child = cfg.rfcomm_enabled.then_some(BT_RFCOMM_CHILD_NAME);
-        let underlying_profile_svc =
-            open_childs_service_directory(rfcomm_child, &mut component_client).await?;
+        let underlying_profile_svc = open_childs_service_directory(
+            rfcomm_child,
+            &mut component_client,
+            service_routes.bredr_profile(),
+        )
+        .await?;
 
         let fastpair_child =
             cfg.fastpair_provider_enabled.then_some(BT_FASTPAIR_PROVIDER_CHILD_NAME);
-        let underlying_pairing_svc =
-            open_childs_service_directory(fastpair_child, &mut component_client).await?;
+        let underlying_pairing_svc = open_childs_service_directory(
+            fastpair_child,
+            &mut component_client,
+            service_routes.sys_pairing(),
+        )
+        .await?;
 
         // Expose the `bredr.Profile` and `sys.Pairing` protocols to the system.
         let mut fs = server::ServiceFs::new();
@@ -214,21 +318,13 @@ fn main() -> Result<(), Error> {
             PairingMarker::PROTOCOL_NAME
         );
         let outer_fs = fs.for_each(move |(name, chan)| {
-            let directory = match name {
-                ProfileMarker::PROTOCOL_NAME => underlying_profile_svc.as_channel().as_ref(),
-                PairingMarker::PROTOCOL_NAME => underlying_pairing_svc.as_channel().as_ref(),
-                name => {
-                    error!(
-                        "Received unexpected service {} when we only expect to serve [{}, {}]",
-                        name,
-                        ProfileMarker::PROTOCOL_NAME,
-                        PairingMarker::PROTOCOL_NAME,
-                    );
-                    return future::ready(());
-                }
-            };
-            let _ = fdio::service_connect_at(directory, name, chan)
-                .map_err(|e| warn!("error passing {} handle to service: {:?}", name, e));
+            forward_service_request(
+                name,
+                chan,
+                &underlying_profile_svc,
+                &underlying_pairing_svc,
+                &service_routes,
+            );
             future::ready(())
         });
         Ok::<(), Error>(outer_fs.await)
@@ -243,6 +339,7 @@ fn main() -> Result<(), Error> {
 mod tests {
     use super::*;
     use anyhow::format_err;
+    use diagnostics_assertions::assert_data_tree;
     use fuchsia_async::Channel as AsyncChannel;
 
     use std::collections::HashSet;
@@ -295,12 +392,17 @@ mod tests {
     #[fuchsia::test]
     async fn test_open_fastpair_provider_works() {
         let mut mock_client = MockComponentClient::new();
+        let inspector = Inspector::default();
+        let route_inspect = ServiceRouteInspect::new(inspector.root().create_child("sys_pairing"));
 
         // Directory should be connected to `bt-fastpair-provider`.
-        let child_directory =
-            open_childs_service_directory(Some(BT_FASTPAIR_PROVIDER_CHILD_NAME), &mut mock_client)
-                .await
-                .unwrap();
+        let child_directory = open_childs_service_directory(
+            Some(BT_FASTPAIR_PROVIDER_CHILD_NAME),
+            &mut mock_client,
+            &route_inspect,
+        )
+        .await
+        .unwrap();
         assert!(mock_client.bt_fastpair_provider_channel.is_some());
         assert_channels_connected(
             mock_client.bt_fastpair_provider_channel.unwrap().as_ref(),
@@ -308,17 +410,30 @@ mod tests {
         );
         // `bt-gap`s directory should not be used.
         assert!(mock_client.bt_gap_channel.is_none());
+        assert_data_tree!(inspector, root: {
+            sys_pairing: {
+                child: BT_FASTPAIR_PROVIDER_CHILD_NAME,
+                connect_count: 0u64,
+                connect_errors: 0u64,
+            },
+        });
     }
 
     #[fuchsia::test]
     async fn test_open_rfcomm_works() {
         let mut mock_client = MockComponentClient::new();
+        let inspector = Inspector::default();
+        let route_inspect =
+            ServiceRouteInspect::new(inspector.root().create_child("bredr_profile"));
 
         // If opening bt-rfcomm's directory works, the directory should be connected to bt-rfcomm.
-        let profile_svc =
-            open_childs_service_directory(Some(BT_RFCOMM_CHILD_NAME), &mut mock_client)
-                .await
-                .unwrap();
+        let profile_svc = open_childs_service_directory(
+            Some(BT_RFCOMM_CHILD_NAME),
+            &mut mock_client,
+            &route_inspect,
+        )
+        .await
+        .unwrap();
         assert!(mock_client.bt_rfcomm_channel.is_some());
         assert_channels_connected(
             mock_client.bt_rfcomm_channel.unwrap().as_ref(),
@@ -326,6 +441,13 @@ mod tests {
         );
         // `bt-gap`s directory should not be used.
         assert!(mock_client.bt_gap_channel.is_none());
+        assert_data_tree!(inspector, root: {
+            bredr_profile: {
+                child: BT_RFCOMM_CHILD_NAME,
+                connect_count: 0u64,
+                connect_errors: 0u64,
+            },
+        });
     }
 
     #[fuchsia::test]
@@ -333,25 +455,253 @@ mod tests {
         let mut mock_client = MockComponentClient::new();
         let _ = mock_client.children_to_fail_for.insert(BT_RFCOMM_CHILD_NAME.to_owned());
         let _ = mock_client.children_to_fail_for.insert(BT_FASTPAIR_PROVIDER_CHILD_NAME.to_owned());
+        let inspector = Inspector::default();
+        let rfcomm_inspect =
+            ServiceRouteInspect::new(inspector.root().create_child("bredr_profile"));
+        let fastpair_inspect =
+            ServiceRouteInspect::new(inspector.root().create_child("sys_pairing"));
+
         assert!(
-            open_childs_service_directory(Some(BT_RFCOMM_CHILD_NAME), &mut mock_client)
-                .await
-                .is_err()
+            open_childs_service_directory(
+                Some(BT_RFCOMM_CHILD_NAME),
+                &mut mock_client,
+                &rfcomm_inspect,
+            )
+            .await
+            .is_err()
         );
         assert!(
-            open_childs_service_directory(Some(BT_FASTPAIR_PROVIDER_CHILD_NAME), &mut mock_client)
-                .await
-                .is_err()
+            open_childs_service_directory(
+                Some(BT_FASTPAIR_PROVIDER_CHILD_NAME),
+                &mut mock_client,
+                &fastpair_inspect,
+            )
+            .await
+            .is_err()
         );
+        assert_data_tree!(inspector, root: {
+            bredr_profile: {
+                child: "pending",
+                connect_count: 0u64,
+                connect_errors: 0u64,
+            },
+            sys_pairing: {
+                child: "pending",
+                connect_count: 0u64,
+                connect_errors: 0u64,
+            },
+        });
     }
 
     #[fuchsia::test]
     async fn test_child_disabled_uses_bt_gap() {
         let mut mock_client = MockComponentClient::new();
-        let _ = open_childs_service_directory(None, &mut mock_client).await.unwrap();
+        let inspector = Inspector::default();
+        let route_inspect =
+            ServiceRouteInspect::new(inspector.root().create_child("bredr_profile"));
+        let _ =
+            open_childs_service_directory(None, &mut mock_client, &route_inspect).await.unwrap();
         assert!(mock_client.bt_gap_channel.is_some());
         assert!(mock_client.bt_rfcomm_channel.is_none());
         assert!(mock_client.bt_fastpair_provider_channel.is_none());
+        assert_data_tree!(inspector, root: {
+            bredr_profile: {
+                child: BT_GAP_CHILD_NAME,
+                connect_count: 0u64,
+                connect_errors: 0u64,
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_forward_service_request() {
+        let inspector = Inspector::default();
+        let routes_inspect =
+            ServiceRoutesInspect::new(inspector.root().create_child("service_routes"));
+
+        let (profile_client, _profile_server) = zx::Channel::create();
+        let profile_dir =
+            fio::DirectoryProxy::from_channel(AsyncChannel::from_channel(profile_client));
+
+        let (pairing_client, _pairing_server) = zx::Channel::create();
+        // One-way fuchsia.io/Directory.Open ignores PEER_CLOSED, so strip WRITE rights to make
+        // service_connect_at fail with ACCESS_DENIED.
+        let pairing_client = pairing_client
+            .replace_handle(zx::Rights::READ | zx::Rights::WAIT)
+            .expect("strip write right");
+        let pairing_dir =
+            fio::DirectoryProxy::from_channel(AsyncChannel::from_channel(pairing_client));
+
+        let (_req_client, req_server) = zx::Channel::create();
+        forward_service_request(
+            ProfileMarker::PROTOCOL_NAME,
+            req_server,
+            &profile_dir,
+            &pairing_dir,
+            &routes_inspect,
+        );
+
+        let (_req_client, req_server) = zx::Channel::create();
+        forward_service_request(
+            PairingMarker::PROTOCOL_NAME,
+            req_server,
+            &profile_dir,
+            &pairing_dir,
+            &routes_inspect,
+        );
+
+        // Unexpected protocol names are ignored without updating route counters.
+        let (_req_client, req_server) = zx::Channel::create();
+        forward_service_request(
+            "fuchsia.bluetooth.unexpected.Protocol",
+            req_server,
+            &profile_dir,
+            &pairing_dir,
+            &routes_inspect,
+        );
+
+        assert_data_tree!(inspector, root: {
+            service_routes: {
+                bredr_profile: {
+                    child: "pending",
+                    connect_count: 1u64,
+                    connect_errors: 0u64,
+                },
+                sys_pairing: {
+                    child: "pending",
+                    connect_count: 1u64,
+                    connect_errors: 1u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_maybe_start_snoop_disabled() {
+        let inspector = Inspector::default();
+        let cfg = Config {
+            autostart_snoop: false,
+            fastpair_provider_enabled: false,
+            rfcomm_enabled: true,
+        };
+        let inspect = BtInitInspect::new(inspector.root(), &cfg);
+
+        let task = maybe_start_snoop(false, inspect.snoop(), || {
+            panic!("connect_fn should not be called when autostart_snoop is false")
+        });
+        assert!(task.is_none());
+        assert_data_tree!(inspector, root: contains {
+            snoop: {
+                status: "disabled",
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_maybe_start_snoop_connect_error() {
+        let inspector = Inspector::default();
+        let cfg = Config {
+            autostart_snoop: true,
+            fastpair_provider_enabled: false,
+            rfcomm_enabled: true,
+        };
+        let inspect = BtInitInspect::new(inspector.root(), &cfg);
+
+        let task =
+            maybe_start_snoop(true, inspect.snoop(), || Err(format_err!("failed to open snoop")));
+        assert!(task.is_none());
+        assert_data_tree!(inspector, root: contains {
+            snoop: {
+                status: "failed",
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    fn test_maybe_start_snoop_started_and_peer_closed() {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = Inspector::default();
+        let cfg = Config {
+            autostart_snoop: true,
+            fastpair_provider_enabled: false,
+            rfcomm_enabled: true,
+        };
+        let inspect = BtInitInspect::new(inspector.root(), &cfg);
+
+        let (snoop_proxy, snoop_server) = fidl::endpoints::create_proxy::<SnoopMarker>();
+        let mut monitor_task = maybe_start_snoop(true, inspect.snoop(), || Ok(snoop_proxy))
+            .expect("monitor task should be spawned");
+
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        assert_data_tree!(@executor exec, inspector, root: contains {
+            snoop: {
+                status: "started",
+            },
+        });
+
+        drop(snoop_server);
+        assert!(exec.run_until_stalled(&mut monitor_task).is_ready());
+        assert_data_tree!(@executor exec, inspector, root: contains {
+            snoop: {
+                status: "closed",
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    fn test_maybe_start_snoop_epitaph_error_marks_failed() {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = Inspector::default();
+        let cfg = Config {
+            autostart_snoop: true,
+            fastpair_provider_enabled: false,
+            rfcomm_enabled: true,
+        };
+        let inspect = BtInitInspect::new(inspector.root(), &cfg);
+
+        let (snoop_proxy, snoop_server) = fidl::endpoints::create_proxy::<SnoopMarker>();
+        let mut monitor_task = maybe_start_snoop(true, inspect.snoop(), || Ok(snoop_proxy))
+            .expect("monitor task should be spawned");
+
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        assert_data_tree!(@executor exec, inspector, root: contains {
+            snoop: {
+                status: "started",
+            },
+        });
+
+        snoop_server.close_with_epitaph(zx::Status::NOT_FOUND).unwrap();
+        assert!(exec.run_until_stalled(&mut monitor_task).is_ready());
+        assert_data_tree!(@executor exec, inspector, root: contains {
+            snoop: {
+                status: "failed",
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    fn test_maybe_start_snoop_ok_epitaph_marks_closed() {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = Inspector::default();
+        let cfg = Config {
+            autostart_snoop: true,
+            fastpair_provider_enabled: false,
+            rfcomm_enabled: true,
+        };
+        let inspect = BtInitInspect::new(inspector.root(), &cfg);
+
+        let (snoop_proxy, snoop_server) = fidl::endpoints::create_proxy::<SnoopMarker>();
+        let mut monitor_task = maybe_start_snoop(true, inspect.snoop(), || Ok(snoop_proxy))
+            .expect("monitor task should be spawned");
+
+        assert!(exec.run_until_stalled(&mut monitor_task).is_pending());
+        snoop_server.close_with_epitaph(Ok(())).unwrap();
+        assert!(exec.run_until_stalled(&mut monitor_task).is_ready());
+        assert_data_tree!(@executor exec, inspector, root: contains {
+            snoop: {
+                status: "closed",
+            },
+        });
     }
 
     /// Handles the expected `DataCreate`, `DictionaryCreate`, and `DictionaryInsert` requests for

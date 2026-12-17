@@ -39,7 +39,10 @@ exports_files(
 
 rustc_binary(
     name = "bin",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/inspect.rs",
+        "src/main.rs",
+    ],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate_name = "bt_init",
     edition = "2024",
@@ -61,6 +64,8 @@ rustc_binary(
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/rust/zx",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fdio/rust:fdio",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
@@ -130,10 +135,14 @@ rustc_test(
     crate = ":bin",
     crate_name = "bt_init_bin_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+    ],
 )
 
 fx_unittest_package(
     name = "tests",
     package_name = "bt-init-unittests",
+    max_log_severity = "ERROR",
     unit_tests = [":bin_test"],
 )
