@@ -101,14 +101,17 @@ impl<T: RcuDroppable + Sync, A: RcuListAdapter<T>> RcuList<T, A> {
     ///
     /// # Safety
     ///
-    /// Requires external synchronization to exclude concurrent writers.
+    /// - Requires external synchronization to exclude concurrent writers.
+    /// - If elements are also linked into secondary intrusive lists, they must be unlinked from
+    ///   those lists before calling `clear`.
     pub unsafe fn clear(&self) {
         let scope = RcuReadScope::new();
-        // SAFETY: Our caller promises to exclude concurrent writers. Each node visited by
-        // `list.clear` was allocated by `alloc` (`Box::into_raw`), has been unlinked from
-        // `self.list` so it is no longer reachable by new RCU readers, has any remaining accesses
-        // limited to shared references guarded by an `RcuReadScope` entered before this call, and
-        // is reclaimed once here.
+        // SAFETY: Our caller promises to exclude concurrent writers and that no elements remain
+        // reachable through secondary intrusive lists. Each node visited by `list.clear` was
+        // allocated by `alloc` (`Box::into_raw`), has been unlinked from `self.list` so it is no
+        // longer reachable by new RCU readers through this list or any secondary list, has any
+        // remaining accesses limited to shared references guarded by an `RcuReadScope` entered
+        // before this call, and is reclaimed once here.
         unsafe {
             self.list.clear(&scope, |node| {
                 rcu_drop_box(node.as_mut_ptr());
@@ -161,10 +164,15 @@ impl<'a, T: RcuDroppable + Sync, A: RcuListAdapter<T>> RcuListCursor<'a, T, A> {
         self.cursor.advance();
     }
 
-    /// Removes the element at the current cursor position.
+    /// Unlinks the element at the current cursor position, runs `on_unlink` on it, and then
+    /// schedules the element for deferred deallocation.
     ///
-    /// After calling `remove`, the cursor will be positioned at the next element in the list.
-    /// If the cursor is at the end of the list, this is a no-op and returns a null `RcuPtrRef`.
+    /// After calling `remove_with`, the cursor will be positioned at the next element in the list.
+    /// If the cursor is at the end of the list, this is a no-op and `on_unlink` is not called.
+    ///
+    /// Use this instead of [`Self::remove`] when the node is also linked into secondary intrusive
+    /// lists (such as `RcuIntrusiveList`) so `on_unlink` can unlink the node from all secondary
+    /// lists before RCU retirement is scheduled.
     ///
     /// Concurrent readers may continue to see this entry in the list until the RCU state machine
     /// has made sufficient progress to ensure that no concurrent readers are holding read guards.
@@ -174,23 +182,55 @@ impl<'a, T: RcuDroppable + Sync, A: RcuListAdapter<T>> RcuListCursor<'a, T, A> {
     /// - Requires external synchronization to exclude concurrent writers.
     /// - The cursor's current element (if any) must still be attached to this list (not already
     ///   removed via another cursor, `clear`, or `split_off`).
-    pub unsafe fn remove(&mut self) -> RcuPtrRef<'a, T> {
+    /// - After `on_unlink` returns, the unlinked element must not remain reachable by new RCU
+    ///   readers through any secondary list or other data structure.
+    pub unsafe fn remove_with(&mut self, on_unlink: impl FnOnce(RcuPtrRef<'a, T>)) {
         // SAFETY: Our caller promises to exclude concurrent writers and that the cursor's current
         // element (if any) is still attached to this list.
         let removed = unsafe { self.cursor.remove() };
-        // SAFETY: If non-null, `removed` was allocated by `alloc` (`Box::into_raw`), was unlinked
-        // from this list above so it is no longer reachable by new RCU readers, has any remaining
-        // accesses limited to shared references guarded by an `RcuReadScope` entered before this
-        // call, and is reclaimed once here because the element was still attached before removal.
-        unsafe { rcu_drop_box(removed.as_mut_ptr()) };
-        removed
+        if !removed.is_null() {
+            on_unlink(removed);
+            // SAFETY: `removed` was allocated by `alloc` (`Box::into_raw`), was unlinked from this
+            // list above, our caller guarantees `on_unlink` made it unreachable by new RCU readers
+            // through any secondary list or other data structure, any remaining accesses are
+            // limited to shared references guarded by an `RcuReadScope` entered before this call,
+            // and it is reclaimed once here because the element was still attached before removal.
+            unsafe { rcu_drop_box(removed.as_mut_ptr()) };
+        }
+    }
+
+    /// Removes and retires the element at the current cursor position.
+    ///
+    /// After calling `remove`, the cursor will be positioned at the next element in the list.
+    /// If the cursor is at the end of the list, this is a no-op.
+    ///
+    /// Concurrent readers may continue to see this entry in the list until the RCU state machine
+    /// has made sufficient progress to ensure that no concurrent readers are holding read guards.
+    ///
+    /// If the element is also linked into secondary intrusive lists, call [`Self::remove_with`]
+    /// instead so secondary lists are unlinked before retirement is scheduled.
+    ///
+    /// # Safety
+    ///
+    /// - Requires external synchronization to exclude concurrent writers.
+    /// - The cursor's current element (if any) must still be attached to this list (not already
+    ///   removed via another cursor, `clear`, or `split_off`).
+    /// - The removed element must not remain reachable by new RCU readers through any secondary
+    ///   list or other data structure.
+    pub unsafe fn remove(&mut self) {
+        // SAFETY: Our caller promises to exclude concurrent writers, that the cursor's current
+        // element (if any) is still attached to this list, and that the removed element is not
+        // reachable through any secondary list.
+        unsafe { self.remove_with(|_| {}) };
     }
 }
 
 impl<T: RcuDroppable + Sync, A: RcuListAdapter<T>> Drop for RcuList<T, A> {
     fn drop(&mut self) {
-        // SAFETY: Exclusive `&mut self` excludes concurrent writers, and `clear` defers node
-        // reclamation until all active read scopes end.
+        // SAFETY: Exclusive `&mut self` excludes concurrent writers, any secondary intrusive list
+        // links must already be unlinked (by the `unsafe` insertion contract on
+        // `RcuIntrusiveList`), and `clear` defers node reclamation until all active read scopes
+        // end.
         unsafe { self.clear() };
     }
 }
