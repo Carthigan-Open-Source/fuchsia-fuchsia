@@ -515,14 +515,14 @@ impl Inner {
         }
     }
 
-    // Updates `ObjectManager`'s checkpoint and reservation state for `mutation`. Returns `false` if
-    // the mutation is `DeleteVolume` (which is handled entirely by `ObjectManager`).
+    // Updates `ObjectManager`'s checkpoint and reservation state for `mutation`. Returns `Ok(false)`
+    // if the mutation is `DeleteVolume` (which is handled entirely by `ObjectManager`).
     fn apply_mutation(
         &mut self,
         object_id: u64,
         mutation: &Mutation,
         context: &ApplyContext<'_, '_>,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         match mutation {
             Mutation::BeginFlush => {
                 if let Some(entry) = self.journal_checkpoints.get_mut(&object_id) {
@@ -555,13 +555,20 @@ impl Inner {
                 }
             }
             Mutation::DeleteVolume => {
+                ensure!(
+                    object_id != INVALID_OBJECT_ID
+                        && !self.is_system_store(object_id)
+                        && object_id != self.allocator_object_id,
+                    anyhow!(FxfsError::Inconsistent)
+                        .context(format!("Invalid object_id {object_id} for DeleteVolume"))
+                );
                 if let Some(store) = self.stores.remove(&object_id) {
                     store.mark_deleted();
                 }
                 self.layer_sizes.remove(&object_id);
                 self.tree_borrowed.remove(&object_id);
                 self.journal_checkpoints.remove(&object_id);
-                return false;
+                return Ok(false);
             }
             _ => {
                 if object_id != self.root_parent_store_object_id {
@@ -581,7 +588,7 @@ impl Inner {
                 }
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -624,8 +631,16 @@ impl ObjectManager {
         self.inner.read().root_parent_store_object_id
     }
 
+    /// Returns the root parent store.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before `set_root_parent_store`.
     pub fn root_parent_store(&self) -> Arc<ObjectStore> {
         let inner = self.inner.read();
+        // This won't panic once `set_root_parent_store` has been called because neither
+        // `Inner::apply_mutation` (`Mutation::DeleteVolume`) nor `forget_store` allows removing a
+        // system store from `inner.stores`.
         inner.stores.get(&inner.root_parent_store_object_id).unwrap().clone()
     }
 
@@ -643,8 +658,16 @@ impl ObjectManager {
         self.inner.read().root_store_object_id
     }
 
+    /// Returns the root store.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before `set_root_store`.
     pub fn root_store(&self) -> Arc<ObjectStore> {
         let inner = self.inner.read();
+        // This won't panic once `set_root_store` has been called because neither
+        // `Inner::apply_mutation` (`Mutation::DeleteVolume`) nor `forget_store` allows removing a
+        // system store from `inner.stores`.
         inner.stores.get(&inner.root_store_object_id).unwrap().clone()
     }
 
@@ -802,8 +825,14 @@ impl ObjectManager {
         inner.tree_borrowed.entry(store_object_id).or_default();
     }
 
+    /// Unregisters a store previously registered with `add_store`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `store_object_id` is a system store or the allocator.
     pub fn forget_store(&self, store_object_id: u64) {
         let mut inner = self.inner.write();
+        assert!(!inner.is_system_store(store_object_id));
         assert_ne!(store_object_id, inner.allocator_object_id);
         inner.stores.remove(&store_object_id);
         inner.layer_sizes.remove(&store_object_id);
@@ -835,7 +864,7 @@ impl ObjectManager {
         associated_object.map(|o| o.will_apply_mutation(&mutation, object_id, self));
         let object = {
             let mut inner = self.inner.write();
-            if !inner.apply_mutation(object_id, &mutation, context) {
+            if !inner.apply_mutation(object_id, &mutation, context)? {
                 return Ok(());
             }
             inner.journaling_object(object_id).unwrap()
@@ -877,7 +906,7 @@ impl ObjectManager {
             if let Some(&offset) = journal_offsets.get(&object_id)
                 && context.checkpoint.file_offset < offset
             {
-                self.inner.write().apply_mutation(object_id, &mutation, context);
+                self.inner.write().apply_mutation(object_id, &mutation, context)?;
                 continue;
             }
 

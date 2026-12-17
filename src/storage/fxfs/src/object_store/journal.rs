@@ -860,7 +860,8 @@ impl Journal {
         Ok(())
     }
 
-    /// Reads the latest super-block, and then replays journaled records.
+    /// Reads the latest super-block, and then replays journaled records.  On success, the root
+    /// parent store, root store, and allocator are registered with `ObjectManager`.
     #[trace]
     pub async fn replay(
         &self,
@@ -1210,12 +1211,18 @@ impl Journal {
         object_id_filter: u64,
     ) -> Result<JournaledTransactions, Error> {
         let mut transactions = Vec::new();
-        let (mut device_flushed_offset, root_parent_store_object_id, root_store_object_id) = {
+        let (
+            mut device_flushed_offset,
+            root_parent_store_object_id,
+            root_store_object_id,
+            allocator_object_id,
+        ) = {
             let super_block = &self.inner.lock().super_block_header;
             (
                 super_block.super_block_journal_file_offset,
                 super_block.root_parent_store_object_id,
                 super_block.root_store_object_id,
+                super_block.allocator_object_id,
             )
         };
         let mut current_transaction = None;
@@ -1303,6 +1310,15 @@ impl Journal {
                                 }
                             }
                             Mutation::DeleteVolume => {
+                                ensure!(
+                                    object_id != INVALID_OBJECT_ID
+                                        && object_id != root_parent_store_object_id
+                                        && object_id != root_store_object_id
+                                        && object_id != allocator_object_id,
+                                    anyhow!(FxfsError::Inconsistent).context(format!(
+                                        "Invalid object_id {object_id} for DeleteVolume"
+                                    ))
+                                );
                                 if let Some((flushed_object, _)) = &current_transaction.end_flush {
                                     if *flushed_object == object_id {
                                         bail!(anyhow!(FxfsError::Inconsistent).context(
@@ -2116,7 +2132,13 @@ impl Journal {
     /// writable; otherwise these extents stay allocated until the next compaction.  It must not
     /// be called until the current super-block is durable, i.e. the device has been flushed since
     /// it was written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before `init_empty` or `replay` registers the root parent store.
     pub fn zero_journal_before_checkpoint(&self) {
+        // This won't panic once `init_empty` or `replay` has succeeded because
+        // `set_root_parent_store` has been called and `ObjectManager` never removes system stores.
         let block_size = self.objects.root_parent_store().block_size();
         let mut inner = self.inner.lock();
         let zero_offset =
@@ -2694,7 +2716,9 @@ pub use yielder::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{JournalOptions, JournalRecord, JournalRecordV59, SuperBlockInstance};
+    use super::{
+        JournalCheckpoint, JournalOptions, JournalRecord, JournalRecordV59, SuperBlockInstance,
+    };
     use crate::checksum::Checksums;
     use crate::errors::FxfsError;
     use crate::filesystem::{
@@ -2706,11 +2730,11 @@ mod tests {
     };
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::object_record::{ObjectKey, ObjectValue};
-    use crate::object_store::transaction::{Mutation, Options, ReservationOptions};
+    use crate::object_store::transaction::{AssocObj, Mutation, Options, ReservationOptions};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        DataObjectHandle, HandleOptions, LockKey, NewChildStoreOptions, ObjectStore, StoreOptions,
-        lock_keys,
+        ApplyContext, ApplyMode, DataObjectHandle, HandleOptions, LockKey, NewChildStoreOptions,
+        ObjectStore, StoreOptions, lock_keys,
     };
     use crate::serialized_types::Version;
     use anyhow::anyhow;
@@ -6572,6 +6596,60 @@ mod tests {
             records.push(over_bincode_limit.clone());
         }
         super::fuzz_helpers::run_fuzz_journal(&records).await;
+    }
+
+    #[fuchsia::test]
+    async fn test_delete_volume_rejects_system_objects() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let objects = fs.object_manager();
+        let invalid_ids = [
+            INVALID_OBJECT_ID,
+            objects.root_parent_store_object_id(),
+            objects.root_store_object_id(),
+            objects.allocator().object_id(),
+        ];
+        // Also verify `ObjectManager::apply_mutation` directly enforces the invariant.
+        let context =
+            ApplyContext { mode: ApplyMode::Replay, checkpoint: JournalCheckpoint::default() };
+        for object_id in invalid_ids {
+            let err = objects
+                .apply_mutation(object_id, Mutation::DeleteVolume, &context, AssocObj::None)
+                .expect_err("expected ObjectManager::apply_mutation to reject DeleteVolume");
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+        }
+        let _ = objects.root_parent_store();
+        let _ = objects.root_store();
+        fs.close().await.expect("close failed");
+
+        // Verify journal replay rejects `DeleteVolume` for each invalid/system object ID.
+        for object_id in invalid_ids {
+            let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+            let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+            {
+                let mut inner = fs.journal().inner.lock();
+                inner
+                    .writer
+                    .write_record(&JournalRecord::Mutation {
+                        object_id,
+                        mutation: Mutation::DeleteVolume,
+                    })
+                    .unwrap();
+                inner.writer.write_record(&JournalRecord::Commit).unwrap();
+            }
+            fs.close().await.expect("close failed");
+            let device = fs.take_device().await;
+            device.reopen(false);
+
+            let err = FxFilesystem::open(device)
+                .await
+                .err()
+                .expect("expected DeleteVolume on system object to fail replay");
+            assert!(
+                FxfsError::Inconsistent.matches(&err),
+                "unexpected error for object_id {object_id}: {err:?}"
+            );
+        }
     }
 }
 
