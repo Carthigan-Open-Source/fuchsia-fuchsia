@@ -125,6 +125,7 @@ fuchsia_board_input_bundle_set(
         ":x64_common",
         ":main_bundle",
         "//boards/emulation/virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
         ":platform_drivers",
     ],
     version = build_info_version,

@@ -22,6 +22,7 @@ fuchsia_board_configuration(
         ":main_bundle",
         ":platform_drivers",
         ":virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
     ],
     board_name = "riscv64",
     filesystems = {

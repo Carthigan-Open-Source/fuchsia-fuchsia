@@ -2,7 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_build_info//:args.bzl", "build_info_version")
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_board_input_bundle")
+load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -12,6 +17,21 @@ fuchsia_prebuilt_board_input_bundle(
     visibility = [
         "//boards/arm64:__pkg__",
         "//boards/qemu-arm64:__pkg__",
+        "//boards/x64:__pkg__",
+        "//build/images/guest:__pkg__",
+    ],
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "virtio_platform_drivers",
+    bootfs_driver_packages = [
+        "//src/graphics/display/drivers/virtio-gpu-display:package",
+    ],
+    version = build_info_version,
+    visibility = [
+        "//boards/arm64:__pkg__",
+        "//boards/qemu-arm64:__pkg__",
+        "//boards/riscv64:__pkg__",
         "//boards/x64:__pkg__",
         "//build/images/guest:__pkg__",
     ],
