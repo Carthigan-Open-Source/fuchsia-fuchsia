@@ -917,6 +917,8 @@ def label_dir(raw, pkg):
 def rdep_build_files():
     """BUILD.gn files outside the changed directories that mention one of them."""
     patterns = [a for d in dirs for a in ("-e", f"//{d}")]
+    if not patterns:
+        return []
     rg = shutil.which("rg", path=os.environ.get("PATH", "") + os.pathsep + os.path.expanduser("~/.cargo/bin"))
     cmd = (
         [rg, "-l", "--fixed-strings", "-g", "BUILD.gn"] + patterns + ["."]
@@ -3012,23 +3014,24 @@ def unrelated_ninja_missing_source(lines, rdep_pkgs):
     ninja_errors = [l.strip() for l in lines if "ninja: error:" in l]
     if not ninja_errors or any(l.startswith("FAILED:") for l in lines):
         return None
+    changed_pkgs = {_owning_pkg_dir(f) for f in changed_set if _owning_pkg_dir(f)}
+    protected_pkgs = (set(dirs) | changed_pkgs | set(rdep_pkgs)) - {""}
     missing_srcs = []
     for err_line in ninja_errors:
         mm = NINJA_MISSING_RULE.match(err_line)
         if not mm or not mm.group(1).startswith("../"):
             return None
-        rel_src = re.sub(r"^(?:\.\./)+", "", mm.group(1)).strip("/")
+        rel_src = os.path.normpath(re.sub(r"^(?:\.\./)+", "", mm.group(1))).strip("/")
         needed_by = mm.group(2).strip("/")
         if not rel_src or os.path.exists(os.path.join(workdir, rel_src)):
             return None
-        if any(
-            rel_src == d
-            or rel_src.startswith(d + "/")
-            or f"/{d}/" in f"/{needed_by}/"
-            for d in dirs
+        if (
+            rel_src in changed_set
+            or _path_in_pkg_dirs(rel_src, protected_pkgs)
+            or _path_in_pkg_dirs(
+                _norm_ninja_artifact_path(needed_by), protected_pkgs
+            )
         ):
-            return None
-        if any(rel_src == p or rel_src.startswith(p + "/") for p in rdep_pkgs):
             return None
         if git_pathspec_lines(["diff", "--name-only", change_base], rel_src):
             return None
@@ -3039,8 +3042,9 @@ def unrelated_ninja_missing_source(lines, rdep_pkgs):
     return (
         f"Ninja failed on missing source file(s) ({' '.join(missing_srcs)}) outside the "
         "changed packages and their GN reverse dependencies (out-of-sync submodule or "
-        "subrepository in the checkout). Do not edit them; the changed packages and their "
-        "GN dependents are still verified by the remaining steps."
+        "subrepository in the checkout). Do not edit them or report this pre-existing "
+        "failure in `disputed_findings`; the changed packages and their GN dependents "
+        "are still verified by the remaining steps."
     )
 
 
@@ -3121,16 +3125,20 @@ def unrelated_regenerator_bazel_query_failure(output):
 # Check whether a native Ninja failure in `fx build` is in an unrelated GN target
 # outside the changed packages and their reverse dependencies.
 def unrelated_gn_ninja_failure(output):
-    if not bazel_dirs or any(
+    if any(
         p.endswith((".gni", ".bzl", "MODULE.bazel")) and p != "sdk/atom_lists.bzl"
         for p in changed
     ):
         return None
     if re.search(r"ERROR at //", output):
         return None
+    changed_pkgs = {_owning_pkg_dir(f) for f in changed_set if _owning_pkg_dir(f)}
+    protected_pkgs = (set(dirs) | changed_pkgs) - {""}
     for m in LOCATION.finditer(output):
-        loc_path = m.group(1).replace("../../", "", 1)
-        if any(loc_path == d or loc_path.startswith(d + "/") for d in dirs):
+        loc_path = os.path.normpath(m.group(1).replace("../../", "", 1)).strip("/")
+        if loc_path in changed_set or _path_in_pkg_dirs(
+            loc_path, protected_pkgs
+        ):
             return None
     regen_note = unrelated_regenerator_bazel_query_failure(output)
     if regen_note:
@@ -3139,6 +3147,8 @@ def unrelated_gn_ninja_failure(output):
     lines = output.splitlines()
     if any("ninja: error:" in l for l in lines):
         return unrelated_ninja_missing_source(lines, rdep_pkgs)
+    if not bazel_dirs:
+        return None
     missing_prebuilt_note = unrelated_ninja_missing_prebuilt(lines)
     if missing_prebuilt_note:
         return missing_prebuilt_note
@@ -4931,6 +4941,8 @@ def augment_build_failure_remediation(step_name, step_cmd, fail_file, base_rem):
 failed = set()
 step_findings_start = len(findings)
 gn_build_scoped = False
+ran_gn_dependents = False
+ran_bazel_step = False
 rbe_auth_failed = False
 _swap_stale_planter_args_gn()
 for name, cmd in steps:
@@ -5069,6 +5081,10 @@ for name, cmd in steps:
                 )
                 output += f"\n(timed out after {timeout}s)"
     if code == 0:
+        if name == "gn_build_dependents":
+            ran_gn_dependents = True
+        elif name in ("bazel_build_fuchsia", "bazel_build_host", "bazel_test_host"):
+            ran_bazel_step = True
         continue
     if name == "shac_check":
         output = _FX_LINT_CALLED_PROCESS_TRACEBACK.sub("", output)
@@ -5126,6 +5142,7 @@ for name, cmd in steps:
                 )
                 if own_proc.returncode == 0:
                     if name == "gn_build_dependents":
+                        ran_gn_dependents = True
                         continue
                 else:
                     cmd, code, output = own_cmd, own_proc.returncode, own_proc.stdout
@@ -5213,8 +5230,43 @@ for name, cmd in steps:
 
 _restore_swapped_args_gn()
 step_findings = findings[step_findings_start:]
+has_unverified_preexisting_gn_build = (
+    any(
+        isinstance(f, dict)
+        and f.get("category") == "preexisting_failure_gn_build"
+        for f in step_findings
+    )
+    and not ran_bazel_step
+    and not ran_gn_dependents
+)
+if has_unverified_preexisting_gn_build:
+    old_tail = "the changed packages and their GN dependents are still verified by the remaining steps."
+    new_tail = (
+        "no Bazel build steps or GN dependent targets ran locally "
+        "(only `shac_check` verified the change); rely on presubmit "
+        "or sync the checkout to verify compilation."
+    )
+    for f in step_findings:
+        if (
+            isinstance(f, dict)
+            and f.get("category") == "preexisting_failure_gn_build"
+        ):
+            msg = f.get("message") or ""
+            if old_tail in msg:
+                f["message"] = msg.replace(old_tail, new_tail)
+            elif "only `shac_check` verified the change" not in msg:
+                f["message"] = (
+                    msg
+                    + "\nNote: no Bazel build steps or GN dependent targets ran locally "
+                    "(only `shac_check` verified the change); rely on presubmit "
+                    "or sync the checkout to verify compilation."
+                )
 check_ext_repo_failed_test_footers(step_findings, locals().get("test_footer_lines", []), dirs)
-if reuse_key and not any(f.get("severity") in STEP_BLOCKING for f in step_findings):
+if (
+    reuse_key
+    and not has_unverified_preexisting_gn_build
+    and not any(f.get("severity") in STEP_BLOCKING for f in step_findings)
+):
     try:
         if _fingerprint() != reuse_key:
             raise OSError("the change was edited during the build")

@@ -728,6 +728,210 @@ class BuildVerificationTest(unittest.TestCase):
                 pre_out,
             )
 
+    def _run_ninja_missing_source(
+        self,
+        missing_rel: str,
+        needed_by: str,
+        *,
+        modify_src_build_gn: bool = False,
+        no_reuse: bool = True,
+        fx_build_script: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Runs build_verification.sh with an assembly-only removal (empty bazel_dirs)
+        where unscoped `fx build` fails on a Ninja missing-source error."""
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "builder"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            if fx_build_script is None:
+                fx_build_script = (
+                    f"  echo \"ninja: error: '../../{missing_rel}', needed by '{needed_by}', missing and no known rule to make it\"\n"
+                    "  exit 1\n"
+                )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == build ]]; then\n'
+                f"{fx_build_script}"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "bundles" / "assembly" / "bazel_inputs" / "sub").mkdir(
+                parents=True
+            )
+            (repo / "bundles" / "assembly" / "BUILD.bazel").write_text(
+                'assembly_resources_directory(name = "resources", srcs = ["@gn_targets//pkg:rev"])\n',
+                encoding="utf-8",
+            )
+            (
+                repo / "bundles" / "assembly" / "bazel_inputs" / "BUILD.gn"
+            ).write_text(
+                'group("resources") { deps = ["//bundles/assembly/bazel_inputs/sub:rev"] }\n',
+                encoding="utf-8",
+            )
+            (
+                repo
+                / "bundles"
+                / "assembly"
+                / "bazel_inputs"
+                / "sub"
+                / "BUILD.gn"
+            ).write_text('bazel_input_file("rev") {}\n', encoding="utf-8")
+            if modify_src_build_gn:
+                (repo / "src").mkdir()
+                (repo / "src" / "BUILD.gn").write_text(
+                    'group("src") { deps = [] }\n', encoding="utf-8"
+                )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "bundles" / "assembly" / "BUILD.bazel").write_text(
+                'assembly_resources_directory(name = "resources", srcs = ["//pkg:rev"])\n',
+                encoding="utf-8",
+            )
+            (
+                repo / "bundles" / "assembly" / "bazel_inputs" / "BUILD.gn"
+            ).write_text(
+                'group("resources") { deps = [] }\n',
+                encoding="utf-8",
+            )
+            (
+                repo
+                / "bundles"
+                / "assembly"
+                / "bazel_inputs"
+                / "sub"
+                / "BUILD.gn"
+            ).unlink()
+            if modify_src_build_gn:
+                (repo / "src" / "BUILD.gn").write_text(
+                    'group("src") { testonly = true\n  deps = [] }\n',
+                    encoding="utf-8",
+                )
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //bundles/assembly/bazel_inputs/sub\n\n"
+                    "Bazel-Migration-Target: //bundles/assembly/bazel_inputs/sub:rev\n"
+                    "Test: fx lint\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345682\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "bundles/assembly/bazel_inputs/sub",
+                "PLANTER_CHANGE_BASE": base_sha,
+            }
+            if no_reuse:
+                run_env["PLANTER_BUILD_NO_REUSE"] = "1"
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            if not no_reuse:
+                out2 = json.loads(
+                    subprocess.check_output(
+                        ["bash", str(script)], env=run_env, text=True
+                    )
+                )
+                return out + [{"_second_run": out2}]
+            return out
+
+    def test_unrelated_ninja_missing_source_without_bazel_dirs_is_preexisting(
+        self,
+    ) -> None:
+        out = self._run_ninja_missing_source(
+            "third_party/curl/src/lib/curl_refcount.c",
+            "host_x64/obj/third_party/curl/src/lib/libcurl.curl_refcount.c.o",
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("preexisting_failure_gn_build", cats, out)
+        self.assertNotIn("build_failure_gn_build", cats, out)
+        pre_msgs = [
+            f["message"]
+            for f in out
+            if f["category"] == "preexisting_failure_gn_build"
+        ]
+        self.assertTrue(
+            any("only `shac_check` verified the change" in m for m in pre_msgs),
+            pre_msgs,
+        )
+
+    def test_unrelated_ninja_missing_source_with_src_build_gn_modified_and_no_reuse_cache(
+        self,
+    ) -> None:
+        out = self._run_ninja_missing_source(
+            "third_party/curl/src/lib/curl_refcount.c",
+            "host_x64/obj/third_party/curl/src/lib/libcurl.curl_refcount.c.o",
+            modify_src_build_gn=True,
+            no_reuse=False,
+        )
+        first = [f for f in out if "_second_run" not in f]
+        second = out[-1]["_second_run"]
+        cats1 = {f["category"] for f in first}
+        self.assertIn("preexisting_failure_gn_build", cats1, first)
+        self.assertNotIn("build_failure_gn_build", cats1, first)
+        cats2 = {f["category"] for f in second}
+        self.assertNotIn("build_reused", cats2, second)
+        self.assertIn("preexisting_failure_gn_build", cats2, second)
+
+    def test_related_ninja_missing_source_in_changed_excluded_pkg_stays_error(
+        self,
+    ) -> None:
+        out = self._run_ninja_missing_source(
+            "bundles/assembly/bazel_inputs/missing.txt",
+            "obj/bundles/assembly/bazel_inputs/resources.stamp",
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("build_failure_gn_build", cats, out)
+        self.assertNotIn("preexisting_failure_gn_build", cats, out)
+
+    def test_non_missing_source_gn_failure_without_bazel_dirs_stays_error(
+        self,
+    ) -> None:
+        out = self._run_ninja_missing_source(
+            "",
+            "",
+            fx_build_script=(
+                "  echo '[1/2] CXX obj/other/pkg/lib.o'\n"
+                "  echo 'FAILED: [code=1] obj/other/pkg/lib.o'\n"
+                "  echo 'clang++ -I../../third_party/missing_sub/include -c ../../other/pkg/lib.cc'\n"
+                "  echo '../../other/pkg/lib.cc:1:10: fatal error: \"foo.h\" file not found'\n"
+                "  exit 1\n"
+            ),
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("build_failure_gn_build", cats, out)
+        self.assertNotIn("preexisting_failure_gn_build", cats, out)
+
 
 if __name__ == "__main__":
     unittest.main()
