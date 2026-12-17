@@ -145,8 +145,8 @@ impl DispatcherBuilder {
                 .into_ptr();
         // SAFETY: all arguments point to memory that will be available for the duration
         // of the call, except `observer`, which will be available until it is unallocated
-        // by the dispatcher exit handler.
-        Status::ok(unsafe {
+        // by the dispatcher exit handler (or reclaimed below if creation fails).
+        if let Err(e) = Status::ok(unsafe {
             fdf_dispatcher_create(
                 options,
                 name,
@@ -156,7 +156,11 @@ impl DispatcherBuilder {
                 observer,
                 &mut out_dispatcher,
             )
-        })?;
+        }) {
+            // SAFETY: `fdf_dispatcher_create` failed and did not take ownership of `observer`.
+            drop(unsafe { ShutdownObserver::from_ptr(observer) });
+            return Err(e);
+        }
         // SAFETY: `out_dispatcher` is valid by construction if `fdf_dispatcher_create` returns
         // ZX_OK.
         Ok(Dispatcher(unsafe { NonNull::new_unchecked(out_dispatcher) }))
