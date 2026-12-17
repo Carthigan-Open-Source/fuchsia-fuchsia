@@ -111,7 +111,7 @@ class TestSummary(unittest.TestCase):
             run_summary.write_to_file(target_path)
 
             self.assertTrue(os.path.exists(target_path))
-            with open(target_path, "r", encoding="utf-8") as f:
+            with open(target_path, encoding="utf-8") as f:
                 loaded = json.load(f)
             self.assertEqual(loaded["outcome"], "PASSED")
             self.assertEqual(

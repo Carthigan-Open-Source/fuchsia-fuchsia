@@ -420,7 +420,7 @@ class Action(object):
             # Writing the depfile is not required (yet), but allowed.
             allowed_writes.add(self.depfile)
             if os.path.exists(self.depfile):
-                with open(self.depfile, "r") as f:
+                with open(self.depfile) as f:
                     self.parsed_depfile = parse_depfile(f)
 
                 if writeable_depfile_inputs:
@@ -1087,7 +1087,7 @@ def main() -> int:
     # match them.
 
     raw_trace = ""
-    with open(args.trace_output, "r") as trace:
+    with open(args.trace_output) as trace:
         raw_trace = trace.read()
 
     # Parse trace file.

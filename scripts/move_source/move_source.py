@@ -511,7 +511,7 @@ def update_all_references(source, dest, dry_run):
             # On a dry run, verify that the input_file can be read
             # On a normal run, read the input, write with new references
             # to a temp file, and then swap the temp file over the input file
-            with open(filepath, "r") as input_file:
+            with open(filepath) as input_file:
                 lines = input_file.readlines()
             if not dry_run:
                 filepath_temp = filepath + ".temp"

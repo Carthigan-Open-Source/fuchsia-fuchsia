@@ -42,7 +42,7 @@ def _create_doc_from_licenses_used_json(
     """
 
     _log(f"Reading {licenses_used_path}!")
-    licenses_used_json = json.load(open(licenses_used_path, "r"))
+    licenses_used_json = json.load(open(licenses_used_path))
     if isinstance(licenses_used_json, list):
         assert len(licenses_used_json) == 1
         licenses_used_dict = licenses_used_json[0]

@@ -593,7 +593,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        with open(args.project_json, "r") as json_file:
+        with open(args.project_json) as json_file:
             project_json_raw = json.loads(json_file.read())
             project = Project(project_json_raw)
     except (IOError, json.decoder.JSONDecodeError) as err:

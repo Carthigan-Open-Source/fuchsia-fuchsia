@@ -184,7 +184,7 @@ def main(argv: Sequence[str]) -> None:
     labels: list[str] = []
 
     if args.bazel_target_infos:
-        with open(args.bazel_target_infos, "r") as f:
+        with open(args.bazel_target_infos) as f:
             bazel_target_infos = json.load(f)
             labels = sorted(
                 list(
@@ -244,7 +244,6 @@ def main(argv: Sequence[str]) -> None:
     compile_commands_path = args.build_dir / "compile_commands.json"
     with open(
         compile_commands_path,
-        "r",
     ) as f:
         compile_commands = json.load(f)
         compile_commands.extend(new_compile_commands)

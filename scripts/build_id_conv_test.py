@@ -32,7 +32,7 @@ class TestIdsTxt(unittest.TestCase):
     def test_read_and_write(self) -> None:
         input_path = os.path.join(self.test_dir, "input-ids.txt")
         output_path = os.path.join(self.test_dir, "output-ids.txt")
-        with open(input_path, mode="wt") as input_file:
+        with open(input_path, mode="w") as input_file:
             input_file.write("12345678 sofiles_dir/foo.so\n")
             input_file.write("abcdef00 sofiles_dir/bar.so\n")
 
@@ -45,7 +45,7 @@ class TestIdsTxt(unittest.TestCase):
                 os.path.relpath(output_path),
             ]
         )
-        with open(output_path, mode="rt") as output_file:
+        with open(output_path) as output_file:
             self.assertSequenceEqual(
                 output_file.readlines(),
                 [
@@ -58,7 +58,7 @@ class TestIdsTxt(unittest.TestCase):
     def test_read_with_rel_in(self) -> None:
         input_path = os.path.join(self.test_dir, "input-ids.txt")
         output_path = os.path.join(self.test_dir, "output-ids.txt")
-        with open(input_path, mode="wt") as input_file:
+        with open(input_path, mode="w") as input_file:
             input_file.write("12345678 foo.so\n")
             input_file.write("abcdef00 bar.so\n")
 
@@ -73,7 +73,7 @@ class TestIdsTxt(unittest.TestCase):
                 os.path.relpath(output_path),
             ]
         )
-        with open(output_path, mode="rt") as output_file:
+        with open(output_path) as output_file:
             self.assertSequenceEqual(
                 output_file.readlines(),
                 [
@@ -86,7 +86,7 @@ class TestIdsTxt(unittest.TestCase):
     def test_write_with_rel_out(self) -> None:
         input_path = os.path.join(self.test_dir, "input-ids.txt")
         output_path = os.path.join(self.test_dir, "output-ids.txt")
-        with open(input_path, mode="wt") as input_file:
+        with open(input_path, mode="w") as input_file:
             input_file.write("12345678 sofiles_dir/foo.so\n")
             input_file.write("abcdef00 sofiles_dir/bar.so\n")
 
@@ -101,7 +101,7 @@ class TestIdsTxt(unittest.TestCase):
                 os.path.relpath(output_path),
             ]
         )
-        with open(output_path, mode="rt") as output_file:
+        with open(output_path) as output_file:
             self.assertSequenceEqual(
                 output_file.readlines(),
                 [
@@ -121,12 +121,12 @@ class TestBuildId(unittest.TestCase):
         self.input_dir = os.path.join(self.test_dir, "input-build-id-dir")
         os.makedirs(os.path.join(self.input_dir, "12"))
         with open(
-            os.path.join(self.input_dir, "12/345678.debug"), mode="wt"
+            os.path.join(self.input_dir, "12/345678.debug"), mode="w"
         ) as symbol_file:
             symbol_file.write("foo")
         os.makedirs(os.path.join(self.input_dir, "ab"))
         with open(
-            os.path.join(self.input_dir, "ab/cdef00.debug"), mode="wt"
+            os.path.join(self.input_dir, "ab/cdef00.debug"), mode="w"
         ) as symbol_file:
             symbol_file.write("bar")
 
@@ -149,16 +149,12 @@ class TestBuildId(unittest.TestCase):
         self.assertTrue(
             os.path.isfile(os.path.join(output_dir, "12/345678.debug"))
         )
-        with open(
-            os.path.join(output_dir, "12/345678.debug"), mode="rt"
-        ) as symbol_file:
+        with open(os.path.join(output_dir, "12/345678.debug")) as symbol_file:
             self.assertEqual(symbol_file.read(), "foo")
         self.assertTrue(
             os.path.isfile(os.path.join(output_dir, "ab/cdef00.debug"))
         )
-        with open(
-            os.path.join(output_dir, "ab/cdef00.debug"), mode="rt"
-        ) as symbol_file:
+        with open(os.path.join(output_dir, "ab/cdef00.debug")) as symbol_file:
             self.assertEqual(symbol_file.read(), "bar")
 
     # Tests converting a .build-id directory into another .build-id directory containing symlinks.
@@ -192,7 +188,7 @@ class TestConversion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as test_dir:
             # Create an ids.txt file and placeholder symbols files.
             input_path = os.path.join(test_dir, "input-ids.txt")
-            with open(input_path, mode="wt") as input_file:
+            with open(input_path, mode="w") as input_file:
                 input_file.write("12345678 foo.so\n")
                 input_file.write("abcdef00 bar.so\n")
             touch(os.path.join(test_dir, "foo.so"))
@@ -232,7 +228,7 @@ class TestConversion(unittest.TestCase):
                     os.path.relpath(output_path),
                 ]
             )
-            with open(output_path, mode="rt") as output_file:
+            with open(output_path) as output_file:
                 self.assertSequenceEqual(
                     output_file.readlines(),
                     [

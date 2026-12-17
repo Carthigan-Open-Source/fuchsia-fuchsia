@@ -22,8 +22,8 @@ def main():
         usage()
         exit(-1)
     try:
-        with open(sys.argv[1], "r") as file1:
-            with open(sys.argv[2], "r") as file2:
+        with open(sys.argv[1]) as file1:
+            with open(sys.argv[2]) as file2:
                 with open(sys.argv[3], "w") as result:
                     json1 = json.load(file1)
                     json2 = json.load(file2)

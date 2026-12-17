@@ -383,7 +383,7 @@ def create_model_from_file_path(
         A Model object.
     """
 
-    with open(path, "r") as file:
+    with open(path) as file:
         return create_model_from_file(file)
 
 
@@ -448,12 +448,12 @@ def create_model_from_file_paths(
     tid_to_name: dict[int, str] = {}
     tid_to_pid: dict[int, int] = {}
 
-    with open(trace_events_path, "r") as file:
+    with open(trace_events_path) as file:
         result_events = _consume_json_for_trace_events(
             json.load(file), pid_to_name, tid_to_name
         )
 
-    with open(systrace_events_path, "r") as jsonlines_file:
+    with open(systrace_events_path) as jsonlines_file:
         scheduling_records: dict[int, list[trace_model.SchedulingRecord]] = {}
         for line in jsonlines_file:
             system_trace_event = json.loads(line)

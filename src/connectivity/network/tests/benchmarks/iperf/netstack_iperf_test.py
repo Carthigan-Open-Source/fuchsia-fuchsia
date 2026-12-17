@@ -396,7 +396,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             # We want only the last JSON object (starts with a line with
             # just an opening brace) in the client output as there may be
             # output from failed attempts to start the client.
-            with open(path, "r") as file:
+            with open(path) as file:
                 lines = file.readlines()
             found_last_object = False
             for i in range(len(lines) - 1, -1, -1):
@@ -543,7 +543,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             latency_ms=latency_ms,
         )
         for result_file in result_files:
-            with open(result_file, "r") as f:
+            with open(result_file) as f:
                 iperf_results = json.load(f)
             stats.add(iperf_results)
         return stats.results(cpu_percentages)

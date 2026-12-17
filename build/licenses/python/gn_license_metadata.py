@@ -132,7 +132,7 @@ class GnLicenseMetadataDB:
             os.path.normpath(fuchsia_source_path)
         )
 
-        with open(file_path, "r") as f:
+        with open(file_path) as f:
             output = GnLicenseMetadataDB.from_json_list(
                 json.load(f), fuchsia_source_path=absolute_fuchsia_source_path
             )

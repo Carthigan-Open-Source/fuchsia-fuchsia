@@ -116,7 +116,7 @@ def main():
 
     sys.path += [os.path.join(args.root, "third_party", "pyyaml", "lib3")]
 
-    with open(args.input, "r") as input_file:
+    with open(args.input) as input_file:
         contents = json.load(input_file)
 
     output_dir = os.path.dirname(os.path.abspath(args.output))

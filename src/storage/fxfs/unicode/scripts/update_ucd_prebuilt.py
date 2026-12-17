@@ -45,8 +45,8 @@ def main(argv):
     urllib.request.urlretrieve(
         "https://www.unicode.org/license.txt", "/tmp/LICENSE"
     )
-    open("/tmp/cipd.yaml", "wt").write(CIPD_YAML.format(version=version))
-    open("/tmp/README.fuchsia", "wt").write(README.format(version=version))
+    open("/tmp/cipd.yaml", "w").write(CIPD_YAML.format(version=version))
+    open("/tmp/README.fuchsia", "w").write(README.format(version=version))
 
 
 if __name__ == "__main__":

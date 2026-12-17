@@ -37,7 +37,7 @@ def main() -> int:
     args = parser.parse_args()
 
     contents = ""
-    with open(args.input, "r") as input_file:
+    with open(args.input) as input_file:
         try:
             contents = json.load(input_file)
         except Exception as e:

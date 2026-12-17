@@ -247,7 +247,7 @@ class PyHostTestWithLibTests(unittest.TestCase):
 
             output_path = test_outdir() / "bootfs_file_size.freeform.json"
             print("Publish freeform metrics:", output_path)
-            with open(output_path, "wt") as file:
+            with open(output_path, "w") as file:
                 json.dump(bootfs_file_size, file, indent=4)
 
             group_sizes: Dict[str, int] = {
@@ -284,7 +284,7 @@ class PyHostTestWithLibTests(unittest.TestCase):
                 test_outdir() / "bootfs_file_size.fuchsiaperf.json"
             )
             print("Publish structured metrics:", fuchsiaperf_path)
-            with open(fuchsiaperf_path, "wt") as file:
+            with open(fuchsiaperf_path, "w") as file:
                 json.dump(fuchsiaperf_data, file, indent=4)
 
             publish.publish_fuchsiaperf(

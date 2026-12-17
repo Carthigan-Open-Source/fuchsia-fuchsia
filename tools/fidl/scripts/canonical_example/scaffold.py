@@ -158,7 +158,7 @@ def apply_subs(subdir, subs, source, target):
 
             # Do substitutions on the file text as well.
             out_contents = ""
-            with open(temp_path, "r") as f:
+            with open(temp_path) as f:
                 out_contents = Template(f.read()).substitute(subs)
 
             # Count DNS occurrences.
@@ -166,7 +166,7 @@ def apply_subs(subdir, subs, source, target):
 
             # Do the actual file writes.
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            with open(out_path, "wt") as f:
+            with open(out_path, "w") as f:
                 f.write(out_contents)
 
     return dns_counts
@@ -210,7 +210,7 @@ def validate_entry_does_not_already_exist(needle, files):
     for path, identifier in files.items():
         # Find `DO_NOT_REMOVE_COMMENT` and `/DO_NOT_REMOVE_COMMENT`
         lines = []
-        with open(path, "r") as f:
+        with open(path) as f:
             lines = f.readlines()
             start, end = lines_between_dnrc_tags(lines, path, identifier)
 
@@ -349,7 +349,7 @@ def create_variant(series, variant, protocol, bug):
         / "fidl"
         / ("%s.test.fidl" % series)
     )
-    with open(baseline_fidl_file_path, "r") as f:
+    with open(baseline_fidl_file_path) as f:
         # Replace the ".baseline" library name suffix with this variant's name.
         lines = f.readlines()
         for i in range(len(lines)):
@@ -373,18 +373,18 @@ def create_variant(series, variant, protocol, bug):
         # count so the user is aware that they need to make further edits in this file.
         out_contents = "".join(lines)
         dns_counts[str(variant_fidl_file_path)] = get_dns_count(out_contents)
-        with open(variant_fidl_file_path, "wt") as f:
+        with open(variant_fidl_file_path, "w") as f:
             f.write(out_contents)
 
     # Add an entry to the root BUILD.gn file for this series.
-    with open(series_root_gn_file_path, "wt") as f:
+    with open(series_root_gn_file_path, "w") as f:
         lines, start, end = series_gn_dnrc_lines
         lines.insert(end, """    "%s:tests",\n""" % variant)
         f.write("".join(lines))
 
     # Add an entry to the root docs README.md file's example section for this series, and update the
     # dns count so the user is aware that they need to make further edits in this file.
-    with open(series_docs_readme_path, "wt") as f:
+    with open(series_docs_readme_path, "w") as f:
         lines, start, end = readme_dnrc_lines
         lines.insert(end, """<<_%s_tutorial.md>>\n\n""" % variant)
         lines.insert(
@@ -418,7 +418,7 @@ def create_new(series, protocol, bug):
     )
 
     # Update the _toc.yaml file to include an entry pointing to this canonical example series.
-    with open(DOCS_TOC_YAML_FILE, "wt") as f:
+    with open(DOCS_TOC_YAML_FILE, "w") as f:
         lines, start, end = edit_ranges[DOCS_TOC_YAML_FILE]
         lines.insert(
             end,
@@ -431,7 +431,7 @@ def create_new(series, protocol, bug):
         f.write("".join(lines))
 
     # Update the root README to include this series.
-    with open(DOCS_ROOT_README_FILE, "wt") as f:
+    with open(DOCS_ROOT_README_FILE, "w") as f:
         lines, start, end = edit_ranges[DOCS_ROOT_README_FILE]
         lines.insert(
             end,
@@ -446,7 +446,7 @@ def create_new(series, protocol, bug):
         f.write("".join(lines))
 
     # Update /examples/fidl/new/BUILD.gn to support this series.
-    with open(CODE_ROOT_BUILD_GN_FILE, "wt") as f:
+    with open(CODE_ROOT_BUILD_GN_FILE, "w") as f:
         lines, start, end = edit_ranges[CODE_ROOT_BUILD_GN_FILE]
         lines.insert(end, """    "%s:tests",\n""" % subs["series_snake_case"])
         f.write("".join(lines))
@@ -522,7 +522,7 @@ def document(name, concepts):
 
         # Add an entry to the root docs README.md file's example section for this concept, and update
         # the dns count so the user is aware that they need to make further edits in this file.
-        with open(DOCS_ROOT_README_FILE, "wt") as f:
+        with open(DOCS_ROOT_README_FILE, "w") as f:
             prefix = "<<../widgets/_"
             lines, start, end = readme_concepts_lines
             line_num = start
@@ -552,7 +552,7 @@ def document(name, concepts):
         EXAMPLE_DOCS_BASE_DIR / series / ("_%s_tutorial.md" % variant),
     ]
     for path in possible_add_doc_files:
-        with open(path, "r") as f:
+        with open(path) as f:
             path_str = str(path)
             replaced, count = re.subn(
                 REGEX_DOCUMENT_TODO, "TODO(%s):" % DNS, f.read()
@@ -561,7 +561,7 @@ def document(name, concepts):
                 dns_counts[path_str] = dns_counts[path_str] + count
             else:
                 dns_counts[path_str] = count
-            with open(path, "wt") as f:
+            with open(path, "w") as f:
                 f.write(replaced)
 
     report_success(dns_counts)
@@ -588,7 +588,7 @@ def copy_baseline_implementation(series, variant, subdir, subs):
             ext = src_path.suffix
             (comment_start, comment_end) = COMMENT_GUARDS[ext]
 
-            with open(src_path, "r") as f:
+            with open(src_path) as f:
                 contents = f.read()
 
                 # We need to do very different replacement operations depending on whether or not
@@ -652,7 +652,7 @@ def copy_baseline_implementation(series, variant, subdir, subs):
                 dns_counts[str(out_path)] = get_dns_count(contents) + (
                     1 if dns else 0
                 )
-                with open(out_path, "wt") as f:
+                with open(out_path, "w") as f:
                     f.write(contents + dns)
 
     return dns_counts
@@ -688,11 +688,11 @@ def maybe_implement_test(series, variant, subs, fresh):
         )
 
     # Update the client.cml file with a TODO telling the user to add some structured config.
-    with open(client_cml_path, "r") as f:
+    with open(client_cml_path) as f:
         content = f.read()
         dns_count = get_dns_count(content)
         dns_counts[client_cml_path] = dns_count + 1
-        with open(client_cml_path, "wt") as f:
+        with open(client_cml_path, "w") as f:
             dns = textwrap.dedent(
                 """
             // TODO(%s): Expand the structured config as necessary to set up this variant.
@@ -758,14 +758,14 @@ def implement(name, binding, protocol, series, fresh):
     )[variant_root_gn_file_path]
 
     # Add an entry to the root BUILD.gn file for this variant.
-    with open(variant_root_gn_file_path, "wt") as f:
+    with open(variant_root_gn_file_path, "w") as f:
         lines, start, end = variant_gn_dnrc_lines
         lines.insert(end, """    "%s:tests",\n""" % binding)
         f.write("".join(lines))
 
     # Update the tutorial markdown file to no longer point to the TODO.md file, and instead point it
     # at the actual client and server implementations.
-    with open(tutorial_md_file_path, "r") as f:
+    with open(tutorial_md_file_path) as f:
         replaced_client_todo = f.read().replace(
             """%s/TODO.md" region_tag="todo" """ % binding,
             """%s/client/%s" highlight="TODO(%s)" """
@@ -779,7 +779,7 @@ def implement(name, binding, protocol, series, fresh):
             1,
         )
         dns_counts[tutorial_md_file_path] = 2
-        with open(tutorial_md_file_path, "wt") as f:
+        with open(tutorial_md_file_path, "w") as f:
             f.write(replaced_both_todos)
 
     # Remove the TODO.md file.

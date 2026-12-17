@@ -27,7 +27,7 @@ def main() -> int:
 
     matcher = re.compile(r"^#pragma once", re.MULTILINE)
     for header in args.headers:
-        with open(header, "r") as header_file:
+        with open(header) as header_file:
             if matcher.search(header_file.read()):
                 print(f"Error: pragma disallowed in SDK: {header}")
                 has_errors = True

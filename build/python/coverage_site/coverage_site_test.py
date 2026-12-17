@@ -28,7 +28,7 @@ def _read_merged_pycov(cov_dir: str) -> dict[str, dict[str, set[int]]]:
     merged: dict[str, dict[str, set[int]]] = {}
     for name in os.listdir(cov_dir):
         if name.startswith("pycov_") and name.endswith(".json"):
-            with open(os.path.join(cov_dir, name), "r", encoding="utf-8") as fp:
+            with open(os.path.join(cov_dir, name), encoding="utf-8") as fp:
                 for path, info in json.load(fp)["files"].items():
                     entry = merged.setdefault(
                         path, {"executed": set(), "missing": set()}

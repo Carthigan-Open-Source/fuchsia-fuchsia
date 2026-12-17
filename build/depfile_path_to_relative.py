@@ -26,7 +26,7 @@ def main() -> int:
         return retval
 
     lines = []
-    with open(args.depfile, "r") as f:
+    with open(args.depfile) as f:
         for line in f:
             lines.append(" ".join(os.path.relpath(p) for p in line.split()))
     with open(args.depfile, "w") as f:

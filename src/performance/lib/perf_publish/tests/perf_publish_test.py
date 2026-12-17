@@ -359,7 +359,7 @@ class CatapultConverterTest(unittest.TestCase):
 
         self.assertTrue(os.path.isfile(self._expected_input_path))
 
-        with open(self._expected_input_path, "r") as f:
+        with open(self._expected_input_path) as f:
             input_data = json.load(f)
             self.assertEqual(
                 input_data,
@@ -576,7 +576,7 @@ class CatapultConverterTest(unittest.TestCase):
                 subprocess_check_call=subprocess_check_call,
             )
             converter.run()
-            with open(os.path.join(tmpdir, _EXPECTED_METRICS_FILE), "r") as f:
+            with open(os.path.join(tmpdir, _EXPECTED_METRICS_FILE)) as f:
                 contents = f.read()
                 self.assertEqual(
                     contents,
@@ -670,7 +670,7 @@ class CatapultConverterTest(unittest.TestCase):
 
     def test_converter_with_summarization_disabled(self) -> None:
         """Test case that ensures we correctly run the Converter with summarization disabled."""
-        with open(self._test_fuchsia_perf_json, "r") as f:
+        with open(self._test_fuchsia_perf_json) as f:
             input_perf_json = json.load(f)
 
         subprocess_check_call: mock.Mock = mock.Mock()
@@ -685,7 +685,7 @@ class CatapultConverterTest(unittest.TestCase):
         )
 
         self.assertTrue(os.path.isfile(self._expected_input_path))
-        with open(self._expected_input_path, "r") as f:
+        with open(self._expected_input_path) as f:
             final_perf_json = json.load(f)
         self.assertEqual(final_perf_json, input_perf_json)
 
@@ -730,7 +730,7 @@ class CatapultConverterTest(unittest.TestCase):
 
         converter.run()
 
-        with open(self._expected_input_path, "r") as f:
+        with open(self._expected_input_path) as f:
             input_data = json.load(f)
             self.assertEqual(
                 input_data,
@@ -815,7 +815,7 @@ class CatapultConverterTest(unittest.TestCase):
         )
         converter.run()
 
-        with open(self._expected_input_path, "r") as f:
+        with open(self._expected_input_path) as f:
             input_data = json.load(f)
             self.assertEqual(
                 input_data,

@@ -193,7 +193,7 @@ def write_updated_expectations(
     tests_array_name = "audit_success"
 
     try:
-        with open(expectations_file, "r") as f:
+        with open(expectations_file) as f:
             existing_data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError) as e:
         print(f"Failed to parse expectations file: {e}")

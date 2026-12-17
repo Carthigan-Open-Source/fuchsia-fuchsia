@@ -335,7 +335,7 @@ def read_meminfo(
     mem_total = 0
     mem_avail = 0
     try:
-        with open(proc_root / "meminfo", "r", encoding="utf-8") as f:
+        with open(proc_root / "meminfo", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
                     mem_total = int(line.split()[1]) * 1024
@@ -353,7 +353,7 @@ def read_cpu_jiffies(
 ) -> tuple[int, int]:
     """Returns (busy_jiffies, total_jiffies) from <proc_root>/stat."""
     try:
-        with open(proc_root / "stat", "r", encoding="utf-8") as f:
+        with open(proc_root / "stat", encoding="utf-8") as f:
             first = f.readline()
         parts = first.split()
         if len(parts) >= 9 and parts[0] == "cpu":
@@ -373,7 +373,7 @@ def read_loadavg_and_runnable(
 ) -> tuple[float, float, float, int]:
     """Returns (load1, load5, load15, runnable) from <proc_root>/loadavg."""
     try:
-        with open(proc_root / "loadavg", "r", encoding="utf-8") as f:
+        with open(proc_root / "loadavg", encoding="utf-8") as f:
             parts = f.read().split()
         load1 = float(parts[0])
         load5 = float(parts[1])
@@ -667,7 +667,7 @@ def _read_boot_time_sec(
 ) -> float | None:
     """Returns system boot timestamp (`btime`) in epoch seconds, or `None`."""
     try:
-        with open(proc_root / "stat", "r", encoding="utf-8") as f:
+        with open(proc_root / "stat", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("btime "):
                     return float(line.split()[1])
@@ -799,7 +799,7 @@ def _scan_fifo_clients(
             comm = ""
             try:
                 with open(
-                    pid_dir / "comm", "r", encoding="utf-8", errors="replace"
+                    pid_dir / "comm", encoding="utf-8", errors="replace"
                 ) as f:
                     comm = f.read().strip()
             except OSError:

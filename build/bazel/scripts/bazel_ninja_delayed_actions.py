@@ -829,7 +829,7 @@ def _execute_delayed_actions(
                 )
                 compile_commands: list[dict[str, T.Any]] = []
                 if compdb_file.exists() and compdb_file.stat().st_size > 0:
-                    with open(compdb_file, "r") as f:
+                    with open(compdb_file) as f:
                         compile_commands = json.load(f)
                 compile_commands.extend(
                     bazel_compdb_utils.compdb_for_labels(
@@ -871,7 +871,7 @@ def _execute_delayed_actions(
                     rust_project_file.exists()
                     and rust_project_file.stat().st_size > 0
                 ):
-                    with open(rust_project_file, "r") as f:
+                    with open(rust_project_file) as f:
                         base_rust_project = json.load(f)
 
                 if "sysroot" not in base_rust_project:

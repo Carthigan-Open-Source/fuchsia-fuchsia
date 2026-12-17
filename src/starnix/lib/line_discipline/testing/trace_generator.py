@@ -832,7 +832,7 @@ def main():
                 f"Could not find scenarios_list.json at {scenarios_list_path}"
             )
 
-        with open(scenarios_list_path, "r") as f:
+        with open(scenarios_list_path) as f:
             scenarios = json.load(f)
 
         logger.info(f"Found {len(scenarios)} scenarios.")
@@ -860,7 +860,7 @@ def main():
                 continue
 
             logger.info(f"Generating {name}...")
-            with open(input_path, "r") as f:
+            with open(input_path) as f:
                 scenario_data = json.load(f)
 
             # Handle list vs dict
@@ -883,7 +883,7 @@ def main():
         if not args.output:
             parser.error("--output is required for --generate-trace")
 
-        with open(args.input, "r") as f:
+        with open(args.input) as f:
             scenario = json.load(f)
 
         if isinstance(scenario, list):
@@ -922,7 +922,7 @@ def main():
                 trace_content = ""
                 if args.trace_dir:
                     trace_path = os.path.join(args.trace_dir, f"{name}.json")
-                    with open(trace_path, "r") as tf:
+                    with open(trace_path) as tf:
                         trace_content = tf.read().strip()
 
                 if not trace_content:

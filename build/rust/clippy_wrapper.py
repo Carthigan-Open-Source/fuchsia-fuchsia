@@ -163,7 +163,7 @@ def main() -> int:
         # to ensure correct dependency tracking and avoid build graph non-convergence.
         # Reading the DepFile automatically normalizes and rebases all input/output
         # paths relative to the current working directory (root_build_dir).
-        with open(args.depfile, "r") as f:
+        with open(args.depfile) as f:
             dep_file = DepFile.read_from(f)
 
         # This writes out the depfile with the now-normalized paths.

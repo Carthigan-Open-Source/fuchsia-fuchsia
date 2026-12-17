@@ -58,7 +58,7 @@ def get_test_suite_artifact_dir(
        subdir path where test suite artifact path is stored.
     """
     summary_json = os.path.join(output_root, "run_summary.json")
-    with open(summary_json, "r") as f:
+    with open(summary_json) as f:
         test_summary = json.load(f)
         test_summary = test_summary["data"]
         for suite in test_summary["suites"]:

@@ -198,7 +198,7 @@ class PackageCopier:
 
 
 def open_package(package_manifest_path: FilePath) -> PackageManifest:
-    with open(package_manifest_path, "r") as file:
+    with open(package_manifest_path) as file:
         try:
             manifest = json_load(PackageManifest, file)
         except Exception as exc:

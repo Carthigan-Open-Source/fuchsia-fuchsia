@@ -308,8 +308,8 @@ def main():
     if len(sys.argv) != 4:
         usage()
         return 2
-    with open(sys.argv[1], "r") as file:
-        with open(sys.argv[2], "r") as existing:
+    with open(sys.argv[1]) as file:
+        with open(sys.argv[2]) as existing:
             with open(sys.argv[3], "w") as dest:
                 magma = json.load(file)["magma-interface"]
                 exports = trim_exports(magma["exports"], existing)

@@ -62,7 +62,7 @@ class FxtConverter:
             OSError: If reading input or writing output fails.
             json.JSONDecodeError: If json_file contains invalid JSON.
         """
-        with open(json_file, "r", encoding="utf-8") as f:
+        with open(json_file, encoding="utf-8") as f:
             data = json.load(f)
         builder = fxt.Builder.from_json_dict(data)
         builder.write_to_file(fxt_file)

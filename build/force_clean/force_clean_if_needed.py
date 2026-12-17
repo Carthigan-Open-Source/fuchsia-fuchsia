@@ -112,7 +112,7 @@ def main() -> int:
     existing_fences_path = os.path.join(args.build_dir, ".force_clean_fences")
     if os.path.exists(existing_fences_path):
         _log("reading existing build dir's force-clean fences")
-        with open(existing_fences_path, "r") as f:
+        with open(existing_fences_path) as f:
             existing_fences = f.read()
 
     def _write_fences() -> None:

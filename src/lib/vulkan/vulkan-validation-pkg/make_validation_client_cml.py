@@ -17,7 +17,7 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    with open(args.package_manifest_file, "r") as f:
+    with open(args.package_manifest_file) as f:
         manifest = json_load(PackageManifest, f)
         try:
             test_hash = next(

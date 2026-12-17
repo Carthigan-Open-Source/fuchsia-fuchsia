@@ -183,8 +183,8 @@ class _LinuxVirtualUsbPowerHubBase(
                 continue
 
             try:
-                with open(vendor_file, "r", encoding="utf-8") as f_v, open(
-                    product_file, "r", encoding="utf-8"
+                with open(vendor_file, encoding="utf-8") as f_v, open(
+                    product_file, encoding="utf-8"
                 ) as f_p:
                     v_id = f_v.read().strip().lower()
                     p_id = f_p.read().strip().lower()
@@ -195,7 +195,7 @@ class _LinuxVirtualUsbPowerHubBase(
                 if serial:
                     if not os.path.exists(serial_file):
                         continue
-                    with open(serial_file, "r", encoding="utf-8") as f_s:
+                    with open(serial_file, encoding="utf-8") as f_s:
                         dev_serial = f_s.read().strip()
                     if dev_serial != serial:
                         continue
@@ -342,8 +342,8 @@ class LinuxVirtualUsbResetPowerHub(
             ValueError: If `busnum` or `devnum` is not an integer.
         """
         dev_dir = f"{_SYSFS_USB_DEVICES_DIR}/{self._usb_bus_id}"
-        with open(f"{dev_dir}/busnum", "r", encoding="utf-8") as f:
+        with open(f"{dev_dir}/busnum", encoding="utf-8") as f:
             busnum = int(f.read().strip())
-        with open(f"{dev_dir}/devnum", "r", encoding="utf-8") as f:
+        with open(f"{dev_dir}/devnum", encoding="utf-8") as f:
             devnum = int(f.read().strip())
         return f"/dev/bus/usb/{busnum:03d}/{devnum:03d}"

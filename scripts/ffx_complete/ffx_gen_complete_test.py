@@ -55,7 +55,7 @@ class CompletionTest(unittest.TestCase):
         )
 
         cls.rc_script_path = test_outdir() / "completion_script.sh"
-        with open(cls.rc_script_path, mode="wt") as rc_script:
+        with open(cls.rc_script_path, mode="w") as rc_script:
             root_command = json.loads(ffx_proc.stdout)
             command = ffx_gen_complete.Command.from_dict(root_command)  # type: ignore[attr-defined]
             ffx_gen_complete.print_script(command, file=rc_script)

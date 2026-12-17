@@ -528,7 +528,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
                     os.path.join(temp_dir, "results.catapult_json_disabled")
                 )
             )
-            with open(results_path, "r") as f:
+            with open(results_path) as f:
                 data = json.load(f)
             self.assertEqual(len(data), 2)
             self.assertEqual(

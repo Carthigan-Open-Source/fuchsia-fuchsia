@@ -38,7 +38,7 @@ def get_sources(
     if extra_sources:
         sources.update(extra_sources)
     for dep in dep_files:
-        with open(dep, "r") as dep_file:
+        with open(dep) as dep_file:
             for name, path in json.load(dep_file)["sources"].items():
                 sources.add(Source(name, path, dep))
 
@@ -93,7 +93,7 @@ def main() -> int:
     if args.name:
         name = args.name
     elif args.name_file:
-        with open(args.name_file, "r") as name_file:
+        with open(args.name_file) as name_file:
             name = name_file.read()
 
     build_dir = os.path.abspath(args.root_build_dir)

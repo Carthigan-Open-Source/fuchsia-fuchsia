@@ -159,7 +159,7 @@ class WorktreePool:
         if not self.registry_file.exists():
             return []
         worktrees = []
-        with open(self.registry_file, "r") as f:
+        with open(self.registry_file) as f:
             for line in f:
                 line = line.strip()
                 if line:

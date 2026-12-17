@@ -1364,7 +1364,7 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
         if os.path.isfile(stamp_path):
             if time.time() - os.path.getmtime(stamp_path) < ttl_secs:
                 return
-            with open(stamp_path, "r", encoding="utf-8") as sf:
+            with open(stamp_path, encoding="utf-8") as sf:
                 parts = sf.read().strip().split()
             if parts and (now - int(parts[0])) < ttl_secs:
                 return
@@ -1555,7 +1555,7 @@ def _collect_descendant_build_files(workdir, pkg_clean, max_depth=4):
                 descendants.add(fpath)
                 continue
             try:
-                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                with open(fpath, encoding="utf-8", errors="ignore") as f:
                     if ".." in f.read():
                         descendants.add(fpath)
             except OSError:
@@ -1961,7 +1961,7 @@ def build_file_cache(matched_files, origin_main_sources=None):
         try:
             parts = []
             if os.path.isfile(fpath):
-                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                with open(fpath, encoding="utf-8", errors="ignore") as f:
                     parts.append(f.read())
             om_info = om_map.get(fpath)
             if om_info:
@@ -2356,7 +2356,7 @@ def _raw_gni_importers(
         if imp_rel == gni_rel or is_visibility_allowlist_file(imp_rel):
             continue
         try:
-            with open(imp_abs, "r", encoding="utf-8", errors="ignore") as f:
+            with open(imp_abs, encoding="utf-8", errors="ignore") as f:
                 imp_text = re.sub(r"#[^\n]*", "", f.read())
         except OSError:
             continue
@@ -2538,7 +2538,7 @@ def get_bzl_symbolic_macro_pkgs(workdir, bzl_rel, visiting=None, cache=None):
         return frozenset()
     active.add(bzl_rel)
     try:
-        with open(os.path.join(workdir, bzl_rel), "r", encoding="utf-8") as f:
+        with open(os.path.join(workdir, bzl_rel), encoding="utf-8") as f:
             bzl_tree = ast.parse(f.read(), filename=bzl_rel)
     except Exception:
         if cache is not None:
@@ -2928,7 +2928,7 @@ def get_gn_shard_targets(workdir, pkg_path):
     if not os.path.isfile(gn_file):
         return set()
     try:
-        with open(gn_file, "r", encoding="utf-8", errors="ignore") as f:
+        with open(gn_file, encoding="utf-8", errors="ignore") as f:
             gn_clean = re.sub(r"#[^\n]*", "", f.read())
     except OSError:
         return set()
@@ -2970,7 +2970,7 @@ def compute_package_rdeps(
 
     if os.path.isfile(gn_file):
         try:
-            with open(gn_file, "r", encoding="utf-8", errors="ignore") as f:
+            with open(gn_file, encoding="utf-8", errors="ignore") as f:
                 gn_src = f.read()
             local_convertible_tmpls = set()
             for tm in re.finditer(
@@ -3193,7 +3193,6 @@ def compute_package_rdeps(
                                 if os.path.isfile(abs_c):
                                     with open(
                                         abs_c,
-                                        "r",
                                         encoding="utf-8",
                                         errors="ignore",
                                     ) as cf:
@@ -3235,9 +3234,7 @@ def compute_package_rdeps(
                 if abs_c in file_cache or not os.path.isfile(abs_c):
                     continue
                 try:
-                    with open(
-                        abs_c, "r", encoding="utf-8", errors="ignore"
-                    ) as cf:
+                    with open(abs_c, encoding="utf-8", errors="ignore") as cf:
                         raw_c = cf.read()
                     if raw_c:
                         nc = re.sub(r"#[^\n]*", "", raw_c)

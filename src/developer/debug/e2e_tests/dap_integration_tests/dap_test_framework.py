@@ -513,7 +513,7 @@ class DapTestFramework:
     ) -> None:
         """Compares history against golden file."""
         history = self._get_clean_history(ignore_list)
-        with open(golden_file, "r") as f:
+        with open(golden_file) as f:
             golden = json.load(f)
 
         if history != golden:

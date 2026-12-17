@@ -83,7 +83,7 @@ def find_fint_params(fuchsia_dir: Path) -> list[Path]:
 
 def check_config_valid(fuchsia_dir: Path, params_path: Path) -> bool:
     """Checks if the config references any non-existent vendor directories."""
-    with open(params_path, "r") as f:
+    with open(params_path) as f:
         content = f.read()
 
     # Find all //vendor/... strings

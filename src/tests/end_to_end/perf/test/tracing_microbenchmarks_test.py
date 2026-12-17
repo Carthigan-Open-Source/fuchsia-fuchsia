@@ -225,7 +225,7 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
         return results_file
 
     def _add_test_suite_suffix(self, results_file: str, suffix: str) -> None:
-        with open(results_file, "r") as f:
+        with open(results_file) as f:
             entries = json.load(f)
         for test_result in entries:
             test_result["test_suite"] += suffix

@@ -153,7 +153,7 @@ def main():
     print(f"Using build directory: {build_dir}")
     print(f"Output directory: {output_dir}")
 
-    with open(all_blobs_json, "r") as f:
+    with open(all_blobs_json) as f:
         blobs = json.load(f)
 
     targets = [0.40, 0.55, 0.70]

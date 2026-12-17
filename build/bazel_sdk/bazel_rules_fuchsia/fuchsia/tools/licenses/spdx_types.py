@@ -416,7 +416,7 @@ class SpdxDocument:
         }
 
     def from_json(spdx_json_file_path: str) -> "SpdxDocument":
-        with open(spdx_json_file_path, "r") as input_file:
+        with open(spdx_json_file_path) as input_file:
             return SpdxDocument.from_json_dict(
                 spdx_json_file_path, json.load(input_file)
             )

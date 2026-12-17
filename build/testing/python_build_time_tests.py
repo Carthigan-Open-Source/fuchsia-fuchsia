@@ -67,7 +67,7 @@ def main() -> int:
                 "--stamp is required if --library-infos is provided to use as depfile target"
             )
 
-        with open(args.library_infos, "r") as f:
+        with open(args.library_infos) as f:
             lib_infos = json.load(f)
 
         for lib_info in lib_infos:

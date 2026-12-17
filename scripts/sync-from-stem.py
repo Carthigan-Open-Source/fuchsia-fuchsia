@@ -88,7 +88,7 @@ def update_stem_history(env):
     #   hash. The reversed isn't cached, it's just reversed on load.
 
     if os.path.exists(env.stem_cache):
-        data = json.load(open(env.stem_cache, "r"))
+        data = json.load(open(env.stem_cache))
         if data["head"] == cur_head:
             # Already up to date.
             return reverse_commits(data["fuchsia_commits_for_integration"])

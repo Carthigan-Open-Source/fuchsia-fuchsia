@@ -344,7 +344,7 @@ def _find_sample_build(
     if not os.path.exists(state_file):
         raise FileNotFoundError(f"Error: State file not found at {state_file}")
 
-    with open(state_file, "r") as f:
+    with open(state_file) as f:
         state = json.load(f)
 
     filtered_dates = [

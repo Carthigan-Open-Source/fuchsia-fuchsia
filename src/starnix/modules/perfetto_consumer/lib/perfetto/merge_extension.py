@@ -391,7 +391,7 @@ def main() -> None:
         )
 
     try:
-        with open(args.input_proto, "r", encoding="utf-8") as f:
+        with open(args.input_proto, encoding="utf-8") as f:
             proto_content = f.read()
     except OSError as e:
         sys.exit(f"Error reading input proto '{args.input_proto}': {e}")
@@ -443,7 +443,7 @@ def main() -> None:
         sys.exit(f"Error: {e}")
 
     try:
-        with open(args.input_extensions, "r", encoding="utf-8") as f:
+        with open(args.input_extensions, encoding="utf-8") as f:
             ext_content = f.read()
     except OSError as e:
         sys.exit(

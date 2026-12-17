@@ -77,7 +77,7 @@ def _list_processes() -> dict[int, tuple[int, str, str]]:
         if not entry.isdigit():
             continue
         try:
-            with open(f"/proc/{entry}/stat", "r", encoding="utf-8") as f:
+            with open(f"/proc/{entry}/stat", encoding="utf-8") as f:
                 stat = f.read()
         except OSError:
             continue

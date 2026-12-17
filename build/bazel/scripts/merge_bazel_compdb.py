@@ -44,7 +44,7 @@ def main() -> int:
 
     time_profile.start("load_compdb", "Loading {}".format(args.compdb))
 
-    with open(args.compdb, "r") as f:
+    with open(args.compdb) as f:
         compdb = json.load(f)
 
     time_profile.start(
@@ -52,7 +52,7 @@ def main() -> int:
         "Loading {}".format(args.bazel_build_action_targets),
     )
 
-    with open(args.bazel_build_action_targets, "r") as f:
+    with open(args.bazel_build_action_targets) as f:
         bazel_build_action_targets = json.load(f)
 
     time_profile.start("merge_compdb", "Merging compdb")
@@ -80,7 +80,7 @@ def main() -> int:
                 )
             continue
 
-        with open(compdb_fragment_path, "r") as f:
+        with open(compdb_fragment_path) as f:
             bazel_compdb = json.load(f)
             compdb.extend(bazel_compdb)
 

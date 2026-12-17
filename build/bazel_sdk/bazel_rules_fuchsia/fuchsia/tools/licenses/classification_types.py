@@ -654,7 +654,7 @@ class LicensesClassifications:
     ) -> "LicensesClassifications":
         import os
 
-        json_output = json.load(open(identify_license_output_path, "r"))
+        json_output = json.load(open(identify_license_output_path))
 
         # Expected results from https://github.com/google/licenseclassifier/tree/main/tools/identify_license
         # have the following json layout:
@@ -710,7 +710,7 @@ class LicensesClassifications:
                 # rules (or fail standard verification if no override exists).
                 num_lines = 1
                 if os.path.exists(file_name):
-                    with open(file_name, "r") as f:
+                    with open(file_name) as f:
                         num_lines = len(f.readlines())
 
                 placeholder_snippet = IdentifiedSnippet(
@@ -773,7 +773,7 @@ class LicensesClassifications:
 
     @staticmethod
     def from_json(json_file_path: str) -> "LicensesClassifications":
-        with open(json_file_path, "r") as f:
+        with open(json_file_path) as f:
             try:
                 json_obj = json.load(f)
             except json.decoder.JSONDecodeError as e:
@@ -1229,7 +1229,7 @@ class ConditionOverrideRuleSet:
 
     @staticmethod
     def from_json(file_path: str) -> "ConditionOverrideRuleSet":
-        with open(file_path, "r") as f:
+        with open(file_path) as f:
             try:
                 json_obj = json.load(f)
             except json.decoder.JSONDecodeError as e:
