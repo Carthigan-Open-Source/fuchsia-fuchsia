@@ -61,7 +61,11 @@ impl PutOperation {
         staged_data: &mut Option<Vec<u8>>,
         is_final: bool,
     ) -> Result<Result<(), OperationRequest>, Error> {
-        let body_data = request_headers.remove_body(is_final).ok();
+        let body_data = if is_final {
+            request_headers.remove_end_of_body()
+        } else {
+            request_headers.remove_body()
+        };
         let new_data_len = body_data.as_ref().map_or(0, |d| d.len());
 
         let has_oversized_length_header = match request_headers

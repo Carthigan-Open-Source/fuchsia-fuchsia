@@ -290,6 +290,10 @@ impl TagLengthValue {
     pub fn iter(&self) -> std::slice::Iter<'_, (u8, Vec<u8>)> {
         self.0.iter()
     }
+
+    pub fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
 }
 
 impl From<Vec<TypeValue>> for TagLengthValue {

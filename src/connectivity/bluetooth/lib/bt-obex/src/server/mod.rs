@@ -964,7 +964,7 @@ mod tests {
             assert_eq!(*response.code(), ResponseCode::Ok);
             let mut headers = HeaderSet::from(response);
             assert!(headers.contains_header(&HeaderIdentifier::Description));
-            let received_body = headers.remove_body(/*final_=*/ true).expect("contains body");
+            let received_body = headers.remove_end_of_body().expect("contains body");
             assert_eq!(received_body, application_response_buf);
         };
         expect_response(&mut exec, &mut remote, expectation, OpCode::GetFinal);
