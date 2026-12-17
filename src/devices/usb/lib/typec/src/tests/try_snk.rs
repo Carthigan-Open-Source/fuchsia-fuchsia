@@ -22,11 +22,12 @@ const _: () = assert!(FINAL_CLAMPED_TICK.into_nanos() > 0);
 /// attach/exit debounce for fast setup, and `PortType::Drp(try_role)`.
 fn try_snk_harness(
     try_role: TryRole,
-    configure: impl FnOnce(TypecPort) -> TypecPort,
+    configure: impl FnOnce(TypecConfig) -> TypecConfig,
 ) -> FakeTimeHarness {
-    FakeTimeHarness::new(OPEN, |port| {
+    FakeTimeHarness::new(OPEN, |config| {
         configure(
-            port.with_port_type(PortType::Drp(try_role))
+            config
+                .with_port_type(PortType::Drp(try_role))
                 .with_sink_debug_accessory_mode(false)
                 .with_error_recovery(DEFAULT_T_ERROR_RECOVERY)
                 .with_rp_value_change(DEFAULT_T_RP_VALUE_CHANGE),
@@ -587,7 +588,7 @@ fn test_repeated_try_wait_src_discharge_timeout_holds_partner() {
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
 }
 
-/// Verifies that `TypecPort::with_drp_try` and `TypecPort::with_try_cc_debounce` govern the
+/// Verifies that `TypecConfig::with_drp_try` and `TypecConfig::with_try_cc_debounce` govern the
 /// `Try.SNK` -> `TryWait.SRC` and `TryWait.SRC` -> `Unattached.SNK` timer boundaries.
 #[fuchsia::test]
 fn test_custom_try_snk_and_try_cc_debounce_durations() {
@@ -1506,7 +1507,7 @@ fn test_try_snk_reverse_pin_live_vbus_switches_once_and_recovers_failed_write() 
 
 /// Verifies that `TryWait.SRC` rejects a toggling DRP partner (`SRC.Rd` 40ms / `Open` 40ms) under
 /// its `170ms` default debounce (`DEFAULT_TRY_WAIT_SRC_DEBOUNCE`) while attaching a steady Sink
-/// after `170ms`, and respects `TypecPort::with_try_wait_src_debounce`.
+/// after `170ms`, and respects `TypecConfig::with_try_wait_src_debounce`.
 #[fuchsia::test]
 fn test_try_wait_src_debounce_default_rejects_drp_toggling_and_custom_duration() {
     const TOGGLE_HALF_PERIOD: zx::BootDuration = zx::BootDuration::from_millis(40);

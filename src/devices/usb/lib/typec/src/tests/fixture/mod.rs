@@ -231,19 +231,46 @@ impl FakeTcpc {
         self.hw().reset_hw(role);
     }
 
+    /// Zero-debounce [`TypecConfig`] defaults used across unit tests.
+    pub(in crate::tests) const fn default_config() -> TypecConfig {
+        TypecConfig::new()
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
+            .with_role_control_settle(zx::BootDuration::ZERO)
+            .with_rp_value_change(zx::BootDuration::ZERO)
+            .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE)
+            .with_detection_retry(RecoveryConfig::DISABLED)
+            .with_sink_debug_accessory_mode(true)
+    }
+
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
-        Self::new_drp_with_port(default_test_port(scope), initial_cc)
+        Self::new_drp_with_config(scope, Self::default_config(), initial_cc)
     }
 
-    /// Creates a [`FakeTcpc`] on `port` as a [`PortType::Drp`] port, so it accepts Sink and Source
-    /// partners.
-    pub(in crate::tests) fn new_drp_with_port(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
-        Self::new_with_port_type(port.with_port_type(PortType::Drp(TryRole::None)), initial_cc)
+    /// Creates a [`FakeTcpc`] with `config` forced to [`PortType::Drp`], so it accepts Sink and
+    /// Source partners.
+    pub(in crate::tests) fn new_drp_with_config(
+        scope: &fasync::Scope,
+        config: TypecConfig,
+        initial_cc: CcStatus,
+    ) -> Arc<Self> {
+        Self::new_with_config(
+            scope,
+            config.with_port_type(PortType::Drp(TryRole::None)),
+            initial_cc,
+        )
     }
 
-    /// Creates a [`FakeTcpc`] on `port`, keeping its configured [`PortType`].
-    pub(in crate::tests) fn new_with_port_type(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
-        let initial_role = port.state.lock().machine.port_type.role_control();
+    /// Creates a [`FakeTcpc`] from `config`, keeping its configured [`PortType`].
+    pub(in crate::tests) fn new_with_config(
+        scope: &fasync::Scope,
+        config: TypecConfig,
+        initial_cc: CcStatus,
+    ) -> Arc<Self> {
+        let initial_role = config.port_type.role_control();
+        let port = TypecPort::new(scope.to_handle(), config);
         Arc::new(Self { port, shared: Arc::new(FakeTcpcHw::new(initial_cc, initial_role)) })
     }
 

@@ -666,8 +666,8 @@ async fn test_disable_from_attached_source_cuts_and_detaches_when_force_open_and
     // VBUS cut succeeds while VCONN cut and `FORCE_OPEN` fail: residual discharge arms before
     // detaching and self-disabling.
     let scope = fasync::Scope::new();
-    let port = default_test_port(&scope).with_vconn_source(true);
-    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    let config = FakeTcpc::default_config().with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_config(&scope, config, OPEN);
     tcpc.sync_initial_state(None).await.unwrap();
     settle_cc(&tcpc, SRC_RD_RA_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
@@ -715,8 +715,8 @@ async fn test_cold_boot_clear_attached_runs_before_unattached_and_disable() {
     );
 
     let scope = fasync::Scope::new();
-    let port = default_test_port(&scope).with_vconn_source(true);
-    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    let config = FakeTcpc::default_config().with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_config(&scope, config, OPEN);
     tcpc.hw().hw_attached_configured = true;
     tcpc.set_enabled(false, None).await.unwrap();
     assert!(tcpc.is_disabled());
@@ -814,8 +814,8 @@ fn test_cold_boot_try_snk_clears_attached_before_static_role_write() {
 #[fuchsia::test(logging = false)]
 async fn test_cold_boot_disable_stuck_vconn_and_force_open_failure_self_disables() {
     let scope = fasync::Scope::new();
-    let port = default_test_port(&scope).with_vconn_source(true);
-    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    let config = FakeTcpc::default_config().with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_config(&scope, config, OPEN);
 
     tcpc.hw().faults.vconn_disable = Fault::Always;
     tcpc.hw().faults.role_write = Fault::Always;
@@ -991,8 +991,8 @@ async fn test_source_attach_configures_attached_before_vconn_and_vbus() {
     const SRC_RD_RA_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
 
     let scope = fasync::Scope::new();
-    let port = default_test_port(&scope).with_vconn_source(true);
-    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    let config = FakeTcpc::default_config().with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_config(&scope, config, OPEN);
     tcpc.set_vsafe0v(true);
     tcpc.sync_initial_state(None).await.unwrap();
 

@@ -29,21 +29,6 @@ pub(in crate::tests) fn is_lease_closed(observer: &zx::EventPair) -> bool {
     }
 }
 
-/// Zero-debounce [`TypecPort`] defaults used across unit tests.
-pub(in crate::tests) fn default_test_port(scope: &fasync::Scope) -> TypecPort {
-    TypecPort::new(scope.to_handle())
-        .with_port_type(PortType::Drp(TryRole::None))
-        .with_cc_debounce(zx::BootDuration::ZERO)
-        .with_pd_debounce(zx::BootDuration::ZERO)
-        .with_error_recovery(zx::BootDuration::ZERO)
-        .with_role_control_settle(zx::BootDuration::ZERO)
-        .with_rp_value_change(zx::BootDuration::ZERO)
-        .with_vsafe0v_debounce(zx::BootDuration::ZERO)
-        .with_discharge_timeout(zx::BootDuration::INFINITE)
-        .with_detection_retry(RecoveryConfig::DISABLED)
-        .with_sink_debug_accessory_mode(true)
-}
-
 /// Fake-time test harness driving [`FakeTcpc`] and its background `Scope` tasks deterministically.
 pub(in crate::tests) struct FakeTimeHarness {
     pub(in crate::tests) tcpc: Arc<FakeTcpc>,
@@ -55,13 +40,14 @@ pub(in crate::tests) struct FakeTimeHarness {
 impl FakeTimeHarness {
     pub(in crate::tests) fn new(
         initial_cc: CcStatus,
-        configure: impl FnOnce(TypecPort) -> TypecPort,
+        configure: impl FnOnce(TypecConfig) -> TypecConfig,
     ) -> Self {
         let exec = fasync::TestExecutor::new_with_fake_time();
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
         let scope = fasync::Scope::new();
-        let port = configure(default_test_port(&scope));
-        let tcpc = FakeTcpc::new_with_port_type(port, initial_cc);
+        let config =
+            configure(FakeTcpc::default_config().with_port_type(PortType::Drp(TryRole::None)));
+        let tcpc = FakeTcpc::new_with_config(&scope, config, initial_cc);
         Self { tcpc, scope: Some(scope), exec }
     }
 
@@ -208,8 +194,11 @@ pub(in crate::tests) async fn unattached_tcpc(
     scope: &fasync::Scope,
     port_type: PortType,
 ) -> Arc<FakeTcpc> {
-    let tcpc =
-        FakeTcpc::new_with_port_type(default_test_port(scope).with_port_type(port_type), OPEN);
+    let tcpc = FakeTcpc::new_with_config(
+        scope,
+        FakeTcpc::default_config().with_port_type(port_type),
+        OPEN,
+    );
     tcpc.sync_initial_state(None).await.unwrap();
     tcpc
 }

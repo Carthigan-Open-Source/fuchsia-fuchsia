@@ -613,13 +613,16 @@ async fn test_set_port_type_sink_during_attach_wait_snk_exits_to_unattached_snk(
 async fn test_minimal_drp_default_write_role_control_marks_detection_pending() {
     let scope = fasync::Scope::new();
     let minimal_drp = Arc::new(MinimalTcpc {
-        port: TypecPort::new(scope.to_handle())
-            .with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(zx::BootDuration::ZERO)
-            .with_discharge_timeout(zx::BootDuration::INFINITE)
-            .with_detection_retry(RecoveryConfig::DISABLED)
-            .with_port_type(PortType::Drp(TryRole::None)),
+        port: TypecPort::new(
+            scope.to_handle(),
+            TypecConfig::new()
+                .with_cc_debounce(zx::BootDuration::ZERO)
+                .with_pd_debounce(zx::BootDuration::ZERO)
+                .with_error_recovery(zx::BootDuration::ZERO)
+                .with_discharge_timeout(zx::BootDuration::INFINITE)
+                .with_detection_retry(RecoveryConfig::DISABLED)
+                .with_port_type(PortType::Drp(TryRole::None)),
+        ),
         cc: Mutex::new(OPEN),
         vsafe0v: AtomicBool::new(true),
     });
@@ -660,12 +663,15 @@ async fn test_default_write_vbus_source_holds_source_attach() {
 
     let scope = fasync::Scope::new();
     let tcpc = Arc::new(DrpNoSourceTcpc {
-        port: TypecPort::new(scope.to_handle())
-            .with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO)
-            .with_error_recovery(zx::BootDuration::ZERO)
-            .with_discharge_timeout(zx::BootDuration::INFINITE)
-            .with_port_type(PortType::Drp(TryRole::None)),
+        port: TypecPort::new(
+            scope.to_handle(),
+            TypecConfig::new()
+                .with_cc_debounce(zx::BootDuration::ZERO)
+                .with_pd_debounce(zx::BootDuration::ZERO)
+                .with_error_recovery(zx::BootDuration::ZERO)
+                .with_discharge_timeout(zx::BootDuration::INFINITE)
+                .with_port_type(PortType::Drp(TryRole::None)),
+        ),
         cc: Mutex::new(OPEN),
     });
     tcpc.sync_initial_state(None).await.unwrap();
@@ -1059,8 +1065,9 @@ fn test_drp_sink_attach_commits_single_pin_rd_and_defers_drp_clear() {
 async fn test_transient_look_for_connection_failure_retries_once() {
     for port_type in [PortType::Drp(TryRole::None), PortType::Sink] {
         let scope = fasync::Scope::new();
-        let tcpc = FakeTcpc::new_with_port_type(
-            TypecPort::new(scope.to_handle())
+        let tcpc = FakeTcpc::new_with_config(
+            &scope,
+            TypecConfig::new()
                 .with_port_type(port_type)
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)

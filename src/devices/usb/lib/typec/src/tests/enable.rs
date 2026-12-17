@@ -549,8 +549,9 @@ fn test_enable_holds_cc_open_for_error_recovery() {
     let one_ms = fasync::MonotonicDuration::from_millis(1);
     let error_recovery =
         fasync::MonotonicDuration::from_nanos(DEFAULT_T_ERROR_RECOVERY.into_nanos());
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE),
@@ -1215,7 +1216,7 @@ fn test_enable_failure_preserves_vsafe0v_timer_when_discharge_armed() {
 async fn test_default_write_role_control_rejects_disable() {
     let scope = fasync::Scope::new();
     let minimal = Arc::new(MinimalTcpc {
-        port: TypecPort::new(scope.to_handle()),
+        port: TypecPort::new(scope.to_handle(), TypecConfig::new()),
         cc: Mutex::new(OPEN),
         vsafe0v: AtomicBool::new(true),
     });

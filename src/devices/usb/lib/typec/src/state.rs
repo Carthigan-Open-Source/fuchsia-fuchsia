@@ -8,7 +8,7 @@ mod sink;
 
 use self::sink::{SinkAttachSample, SinkStage};
 use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RoleControl, RpValue};
-use crate::port::{DebounceDirection, PortType, TypecState};
+use crate::port::{DebounceDirection, PortType, TypecConfig, TypecState};
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 
 /// Connection phase of [`Machine`]; projected onto [`TypecState`] by [`Machine::typec_state`].
@@ -238,18 +238,23 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
+        Self::from_config(&TypecConfig::new())
+    }
+
+    pub(crate) const fn from_config(config: &TypecConfig) -> Self {
         Self {
             cc_status: CcStatus::new(CcPinState::Open, CcPinState::Open),
             disabled_reason: None,
             phase: Phase::Unattached(PowerRole::Sink),
-            sink_debug_accessory_mode: false,
-            vconn_source: false,
-            port_type: PortType::Sink,
+            sink_debug_accessory_mode: config.sink_debug_accessory_mode,
+            vconn_source: config.vconn_source,
+            port_type: config.port_type,
             sink_attach_base: None,
             consecutive_discharge_timeouts: 0,
-            drp_try: crate::port::DEFAULT_T_DRP_TRY,
-            try_snk_cooldown: crate::port::DEFAULT_TRY_SNK_COOLDOWN,
+            drp_try: config.drp_try,
+            try_snk_cooldown: config.try_snk_cooldown,
             try_snk_state: TrySnkState::Ready,
             try_snk_sink_committed: false,
             telemetry: Telemetry::new(),

@@ -62,7 +62,7 @@ pub(crate) const DEFAULT_DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration:
 pub(crate) const DEFAULT_T_BULK_DISCHARGE: zx::BootDuration = zx::BootDuration::from_millis(275);
 
 /// Default post-`vSafe0V` debounce duration (`0ms`; configurable via
-/// [`TypecPort::with_vsafe0v_debounce`]).
+/// [`TypecConfig::with_vsafe0v_debounce`]).
 pub(crate) const DEFAULT_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::ZERO;
 
 /// Default `tDRPTry` (100ms within the 75ms - 150ms window; R2.5 Table 4-33): how long `Try.SNK`
@@ -299,7 +299,7 @@ impl DebounceDirection {
 const MAX_RECOVERY_BACKOFF_SHIFT: u32 = 16;
 
 /// Bounded exponential-backoff retry policy for automatic [`TypecPort`] recovery
-/// ([`TypecPort::with_detection_retry`]).
+/// ([`TypecConfig::with_detection_retry`]).
 ///
 /// Retries run without holding a wake lease across backoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,8 +351,7 @@ impl RecoveryConfig {
 pub(crate) const DEFAULT_DETECTION_RETRY: RecoveryConfig =
     RecoveryConfig::new(zx::BootDuration::from_millis(250), zx::BootDuration::from_seconds(1), 3);
 
-/// Timing and recovery policy of a [`TypecPort`], named after the USB Type-C R2.5 Table 4-34
-/// parameters.
+/// Timing and recovery policy of a [`TypecPort`], named after USB Type-C R2.5 Table 4-32/4-34.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PortConfig {
     /// `tCCDebounce`, before `AttachWait.* -> Attached.*`.
@@ -385,13 +384,248 @@ pub(crate) struct PortConfig {
     pub(crate) detection_retry: RecoveryConfig,
 }
 
+impl PortConfig {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cc_debounce: DEFAULT_T_CC_DEBOUNCE,
+            pd_debounce: DEFAULT_T_PD_DEBOUNCE,
+            src_disconnect: DEFAULT_T_SRC_DISCONNECT,
+            rp_value_change: DEFAULT_T_RP_VALUE_CHANGE,
+            vsafe0v_debounce: DEFAULT_VSAFE0V_DEBOUNCE,
+            error_recovery: DEFAULT_T_ERROR_RECOVERY,
+            role_control_settle: DEFAULT_ROLE_CONTROL_SETTLE,
+            discharge_timeout: DEFAULT_DISCHARGE_TIMEOUT,
+            bulk_discharge_timeout: DEFAULT_T_BULK_DISCHARGE,
+            try_cc_debounce: DEFAULT_T_TRY_CC_DEBOUNCE,
+            try_wait_src_debounce: DEFAULT_TRY_WAIT_SRC_DEBOUNCE,
+            detection_retry: DEFAULT_DETECTION_RETRY,
+        }
+    }
+}
+
+/// Configuration for a [`TypecPort`], combining USB Type-C R2.5 Table 4-32/4-33/4-34 timing,
+/// recovery backoff, initial [`PortType`], and feature flags.
+#[must_use = "TypecConfig builders return a modified copy; pass it to TypecPort::new"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypecConfig {
+    pub(crate) timing: PortConfig,
+    /// Initial [`PortType`] (`Sink` by default).
+    pub(crate) port_type: PortType,
+    /// `tDRPTry`, how long `Try.SNK` waits before checking CC and the longest `TryWait.SRC` waits
+    /// for `SRC.Rd`.
+    pub(crate) drp_try: zx::BootDuration,
+    /// Cooldown window after `TryWait.SRC` exits to `Unattached.SNK` before `Try.SNK` repeats.
+    pub(crate) try_snk_cooldown: zx::BootDuration,
+    /// Whether `Rp/Rp` Debug Accessory connects as `DebugAccessory.SNK`.
+    pub(crate) sink_debug_accessory_mode: bool,
+    /// Whether `Attached.SRC` sources VCONN when `SRC.Ra` is present.
+    pub(crate) vconn_source: bool,
+}
+
+impl TypecConfig {
+    /// Creates a new [`PortType::Sink`] [`TypecConfig`] with USB Type-C timing (`tCCDebounce`
+    /// 170ms, `tPDDebounce` 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery`
+    /// 100ms, `tDRPTry` 100ms, `tTryCCDebounce` 15ms, `TryWait.SRC` debounce 170ms), a 1ms
+    /// `ROLE_CONTROL` settle delay, a 650ms discharge bound, a 275ms bulk-discharge bound, bounded
+    /// detection retries (3 attempts: 250ms, 500ms, 1s), no `vSafe0V` debounce, a 500ms `Try.SNK`
+    /// cooldown, and `DebugAccessory.SNK` and VCONN sourcing disabled.
+    pub const fn new() -> Self {
+        Self {
+            timing: PortConfig::new(),
+            port_type: PortType::Sink,
+            drp_try: DEFAULT_T_DRP_TRY,
+            try_snk_cooldown: DEFAULT_TRY_SNK_COOLDOWN,
+            sink_debug_accessory_mode: false,
+            vconn_source: false,
+        }
+    }
+
+    /// Configures `tCCDebounce` (100ms - 200ms; defaults to 170ms).
+    ///
+    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
+    pub const fn with_cc_debounce(mut self, t_cc_debounce: zx::BootDuration) -> Self {
+        self.timing.cc_debounce = t_cc_debounce;
+        self
+    }
+
+    /// Configures `tPDDebounce` (10ms - 20ms; defaults to 20ms), used when `AttachWait.SNK` exits
+    /// on `SNK.Open` (R2.5 §4.5.2.2.4.2).
+    ///
+    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
+    pub const fn with_pd_debounce(mut self, t_pd_debounce: zx::BootDuration) -> Self {
+        self.timing.pd_debounce = t_pd_debounce;
+        self
+    }
+
+    /// Configures `tSRCDisconnect` (0ms - 20ms; defaults to 0ms), used when detaching from
+    /// `Attached.SRC` (R2.5 §4.5.2.2.9.2).
+    ///
+    /// Out-of-range durations (such as `> 20ms`) are permitted for deterministic unit testing.
+    pub const fn with_src_disconnect(mut self, t_src_disconnect: zx::BootDuration) -> Self {
+        self.timing.src_disconnect = t_src_disconnect;
+        self
+    }
+
+    /// Configures `tRpValueChange` (10ms - 20ms; defaults to 15ms), used before reporting a Sink
+    /// `Rp` change via [`crate::Typec::on_sink_rp_changed`] (R2.5 §4.5.2.3).
+    ///
+    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
+    pub const fn with_rp_value_change(mut self, t_rp_value_change: zx::BootDuration) -> Self {
+        self.timing.rp_value_change = t_rp_value_change;
+        self
+    }
+
+    /// Configures a post-`vSafe0V` debounce duration (defaults to `0ms`) applied by
+    /// [`crate::TypecExt::handle_vbus_change`] before re-verifying
+    /// [`crate::PortController::is_vbus_safe0v`], disarming VBUS discharge, and (in `Unattached`)
+    /// invoking [`crate::Typec::on_vsafe0v`].
+    ///
+    /// This is a noise filter for the `vSafe0V` comparator, not a Type-C timing parameter.
+    pub const fn with_vsafe0v_debounce(mut self, vsafe0v_debounce: zx::BootDuration) -> Self {
+        self.timing.vsafe0v_debounce = vsafe0v_debounce;
+        self
+    }
+
+    /// Configures `tErrorRecovery`: how long CC stays open in `ErrorRecovery` or after
+    /// [`crate::TypecExt::set_enabled`]`(false)` so the partner observes a detach.
+    ///
+    /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34, raised to `240ms` since
+    /// VCONN was last sourced or failed to start until the next `Unattached` or `ErrorRecovery`
+    /// settle unless `error_recovery` is `0ms`); [`TypecPort::new`] logs a warning below `25ms`.
+    /// Shorter durations (such as `0ms`) are accepted without clamping for deterministic unit
+    /// tests.
+    pub const fn with_error_recovery(mut self, error_recovery: zx::BootDuration) -> Self {
+        self.timing.error_recovery = error_recovery;
+        self
+    }
+
+    /// Configures how long `Unattached` waits before re-sampling `CC_STATUS` after changing a
+    /// static (`DRP = 0`) `ROLE_CONTROL` (defaults to 1ms to cover hardware switch + filter
+    /// settling).
+    ///
+    /// `zx::BootDuration::ZERO` disables the delay for deterministic unit testing.
+    pub const fn with_role_control_settle(mut self, role_control_settle: zx::BootDuration) -> Self {
+        self.timing.role_control_settle = role_control_settle;
+        self
+    }
+
+    /// Configures how long VBUS discharge may run without reaching `vSafe0V` (defaults to 650ms,
+    /// matching `tVBUSOFF` and `tVsafe0V` in R2.5 Table 4-32 as a safety bound). On expiry
+    /// [`TypecPort`] stops discharge; in `AttachWait.SRC` (R2.5 §4.5.2.2.8.2) or as a library
+    /// extension in `TryWait.SRC` (§4.5.2.2.13.2 defines no discharge timeout) it exits through
+    /// `ErrorRecovery` once and holds an attachable Sink partner in `AttachWait.SRC` until unplug
+    /// on a second consecutive timeout (or resets via `ErrorRecovery` if no Sink partner remains on
+    /// CC).
+    ///
+    /// `zx::BootDuration::INFINITE` disables the bound, which unit tests use to keep discharge
+    /// armed without a real-time timer.
+    pub const fn with_discharge_timeout(mut self, discharge_timeout: zx::BootDuration) -> Self {
+        self.timing.discharge_timeout = discharge_timeout;
+        self
+    }
+
+    /// Configures `tBulkDischarge` (defaults to 275ms; R2.5 Table 4-32, §4.5.2.2.8.2): how long
+    /// `AttachWait.SRC` (`Held(SupplyLost)`) waits for bulk VBUS capacitance decay before exiting
+    /// via `ErrorRecovery`. `zx::BootDuration::INFINITE` disables the timeout.
+    pub const fn with_bulk_discharge_timeout(
+        mut self,
+        bulk_discharge_timeout: zx::BootDuration,
+    ) -> Self {
+        self.timing.bulk_discharge_timeout = bulk_discharge_timeout;
+        self
+    }
+
+    /// Configures `tDRPTry` (75ms - 150ms; defaults to 100ms): how long `Try.SNK` waits before
+    /// monitoring CC, and the longest `TryWait.SRC` waits for the partner's `Rd`.
+    pub const fn with_drp_try(mut self, t_drp_try: zx::BootDuration) -> Self {
+        self.drp_try = t_drp_try;
+        self
+    }
+
+    /// Configures `tTryCCDebounce` (10ms - 20ms; defaults to 15ms): how long CC must stay stable
+    /// in `Try.SNK`, and how often `TryWait.SRC` re-samples CC while waiting for `SRC.Rd`.
+    pub const fn with_try_cc_debounce(mut self, t_try_cc_debounce: zx::BootDuration) -> Self {
+        self.timing.try_cc_debounce = t_try_cc_debounce;
+        self
+    }
+
+    /// Configures the `TryWait.SRC` `SRC.Rd` debounce duration (defaults to `170ms`, extending
+    /// R2.5 §4.5.2.2.13.2's `tTryCCDebounce` to match `tCCDebounce` so toggling DRP peers are
+    /// rejected; `TryWait.SRC` scanning ticks without `SRC.Rd` still use `tTryCCDebounce`).
+    ///
+    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
+    pub const fn with_try_wait_src_debounce(
+        mut self,
+        try_wait_src_debounce: zx::BootDuration,
+    ) -> Self {
+        self.timing.try_wait_src_debounce = try_wait_src_debounce;
+        self
+    }
+
+    /// Configures how long after `TryWait.SRC` exits to `Unattached.SNK` a re-entering
+    /// `AttachWait.SRC` skips repeating `Try.SNK` (defaults to `500ms`, ~5x max `tDRP` in R2.5
+    /// Table 4-33, without running a timer or holding a wake lease).
+    ///
+    /// Passing `zx::BootDuration::ZERO` resets `Try.SNK` on every `Unattached` entry (strict R2.5
+    /// Figure 4-17); passing `zx::BootDuration::INFINITE` keeps it suppressed across `Unattached`
+    /// until an attach completes, `AttachWait.SNK`, `ErrorRecovery`, disable, `set_port_type`, or
+    /// register reset.
+    pub const fn with_try_snk_cooldown(mut self, cooldown: zx::BootDuration) -> Self {
+        self.try_snk_cooldown = cooldown;
+        self
+    }
+
+    /// Configures bounded exponential backoff for retrying failed `Unattached` `ROLE_CONTROL` or
+    /// `Look4Connection` writes (defaults to 3 attempts: 250ms, 500ms, 1s; pass
+    /// [`RecoveryConfig::DISABLED`] to disable timer-driven retries).
+    ///
+    /// Retries run without holding a wake lease across the backoff window and without inflating
+    /// `enable_failure_count`.
+    pub const fn with_detection_retry(mut self, detection_retry: RecoveryConfig) -> Self {
+        self.timing.detection_retry = detection_retry;
+        self
+    }
+
+    /// Configures the initial [`PortType`] (defaults to [`PortType::Sink`]); change it at runtime
+    /// with [`crate::TypecExt::set_port_type`].
+    pub const fn with_port_type(mut self, port_type: PortType) -> Self {
+        self.port_type = port_type;
+        self
+    }
+
+    /// Enables or disables `DebugAccessory.SNK` for a DTS Source (`Rp/Rp`, e.g. a SuzyQ debug
+    /// cable; disabled by default).
+    pub const fn with_sink_debug_accessory_mode(mut self, enabled: bool) -> Self {
+        self.sink_debug_accessory_mode = enabled;
+        self
+    }
+
+    /// Enables or disables VCONN sourcing in `Attached.SRC` when `SRC.Ra` is present on the
+    /// inactive CC pin (disabled by default).
+    ///
+    /// Enabling this requires [`crate::PortController::write_vconn`] to be implemented.
+    pub const fn with_vconn_source(mut self, enabled: bool) -> Self {
+        self.vconn_source = enabled;
+        self
+    }
+}
+
+impl Default for TypecConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// USB Type-C Port state container embedded in a driver implementing [`crate::Typec`].
 ///
-/// Holds the synchronized [`crate::CcStatus`], [`TypecState`], debounce configuration, and
-/// runner state; all state operations are accessed via [`crate::TypecExt`].
+/// Holds the [`TypecConfig`] timing policy, actor scope, and synchronized
+/// [`crate::CcStatus`], [`TypecState`], and runner state; all state operations are accessed via
+/// [`crate::TypecExt`].
 pub struct TypecPort {
     /// Scope on which the port actor and debounce timers are spawned.
     pub(crate) scope: fasync::ScopeHandle,
+    /// Immutable timing and recovery policy; `Machine` owns `port_type`, `drp_try`,
+    /// `try_snk_cooldown`, and feature flags.
     pub(crate) config: PortConfig,
     pub(crate) state: Mutex<PortState>,
     #[cfg(test)]
@@ -429,19 +663,7 @@ impl fmt::Debug for TypecPort {
             debug.field("state", &"<locked>");
             None
         };
-        debug
-            .field("cc_debounce", &self.config.cc_debounce)
-            .field("pd_debounce", &self.config.pd_debounce)
-            .field("src_disconnect", &self.config.src_disconnect)
-            .field("rp_value_change", &self.config.rp_value_change)
-            .field("vsafe0v_debounce", &self.config.vsafe0v_debounce)
-            .field("error_recovery", &self.config.error_recovery)
-            .field("role_control_settle", &self.config.role_control_settle)
-            .field("discharge_timeout", &self.config.discharge_timeout)
-            .field("bulk_discharge_timeout", &self.config.bulk_discharge_timeout)
-            .field("try_cc_debounce", &self.config.try_cc_debounce)
-            .field("try_wait_src_debounce", &self.config.try_wait_src_debounce)
-            .field("detection_retry", &self.config.detection_retry);
+        debug.field("config", &self.config);
         if let Some(last_updated_time) = last_updated_time {
             debug.field("last_updated_time", &last_updated_time);
         }
@@ -450,35 +672,23 @@ impl fmt::Debug for TypecPort {
 }
 
 impl TypecPort {
-    /// Creates a new [`PortType::Sink`] [`TypecPort`] with USB Type-C timing (`tCCDebounce`
-    /// 170ms, `tPDDebounce` 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery`
-    /// 100ms, `tDRPTry` 100ms, `tTryCCDebounce` 15ms, `TryWait.SRC` debounce 170ms), a 650ms
-    /// discharge bound, a 275ms bulk-discharge bound, bounded detection retries (3 attempts: 250ms,
-    /// 500ms, 1s), no `vSafe0V` debounce, a 500ms `Try.SNK` cooldown, `DebugAccessory.SNK` and
-    /// VCONN sourcing disabled.
+    /// Creates a new [`TypecPort`] initialized from `config`.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
     /// in-flight actor finish), so drivers shutting down must disarm VBUS discharge, close or
     /// restore the sink path, and place hardware in a safe state directly.
-    pub fn new(scope: fasync::ScopeHandle) -> Self {
+    pub fn new(scope: fasync::ScopeHandle, config: TypecConfig) -> Self {
+        if config.timing.error_recovery < T_ERROR_RECOVERY_MIN {
+            log::warn!(
+                "Configuring tErrorRecovery ({:?}) below USB Type-C R2.5 25ms minimum",
+                config.timing.error_recovery
+            );
+        }
         Self {
             scope,
-            config: PortConfig {
-                cc_debounce: DEFAULT_T_CC_DEBOUNCE,
-                pd_debounce: DEFAULT_T_PD_DEBOUNCE,
-                src_disconnect: DEFAULT_T_SRC_DISCONNECT,
-                rp_value_change: DEFAULT_T_RP_VALUE_CHANGE,
-                vsafe0v_debounce: DEFAULT_VSAFE0V_DEBOUNCE,
-                error_recovery: DEFAULT_T_ERROR_RECOVERY,
-                role_control_settle: DEFAULT_ROLE_CONTROL_SETTLE,
-                discharge_timeout: DEFAULT_DISCHARGE_TIMEOUT,
-                bulk_discharge_timeout: DEFAULT_T_BULK_DISCHARGE,
-                try_cc_debounce: DEFAULT_T_TRY_CC_DEBOUNCE,
-                try_wait_src_debounce: DEFAULT_TRY_WAIT_SRC_DEBOUNCE,
-                detection_retry: DEFAULT_DETECTION_RETRY,
-            },
-            state: Mutex::new(PortState::new()),
+            config: config.timing,
+            state: Mutex::new(PortState::new(&config)),
             #[cfg(test)]
             debounce_gate: OnceLock::new(),
         }
@@ -488,178 +698,5 @@ impl TypecPort {
     #[cfg(test)]
     pub(crate) fn debounce_gate(&self) -> &Arc<AsyncMutex<()>> {
         self.debounce_gate.get_or_init(|| Arc::new(AsyncMutex::new(())))
-    }
-
-    /// Configures `tCCDebounce` (100ms - 200ms; defaults to 170ms).
-    ///
-    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
-    pub const fn with_cc_debounce(mut self, t_cc_debounce: zx::BootDuration) -> Self {
-        self.config.cc_debounce = t_cc_debounce;
-        self
-    }
-
-    /// Configures `tPDDebounce` (10ms - 20ms; defaults to 20ms), used when `AttachWait.SNK` exits
-    /// on `SNK.Open` (R2.5 §4.5.2.2.4.2).
-    ///
-    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
-    pub const fn with_pd_debounce(mut self, t_pd_debounce: zx::BootDuration) -> Self {
-        self.config.pd_debounce = t_pd_debounce;
-        self
-    }
-
-    /// Configures `tSRCDisconnect` (0ms - 20ms; defaults to 0ms), used when detaching from
-    /// `Attached.SRC` (R2.5 §4.5.2.2.9.2).
-    ///
-    /// Out-of-range durations (such as `> 20ms`) are permitted for deterministic unit testing.
-    pub const fn with_src_disconnect(mut self, t_src_disconnect: zx::BootDuration) -> Self {
-        self.config.src_disconnect = t_src_disconnect;
-        self
-    }
-
-    /// Configures `tRpValueChange` (10ms - 20ms; defaults to 15ms), used before reporting a Sink
-    /// `Rp` change via [`crate::Typec::on_sink_rp_changed`] (R2.5 §4.5.2.3).
-    ///
-    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
-    pub const fn with_rp_value_change(mut self, t_rp_value_change: zx::BootDuration) -> Self {
-        self.config.rp_value_change = t_rp_value_change;
-        self
-    }
-
-    /// Configures a post-`vSafe0V` debounce duration (defaults to `0ms`) applied by
-    /// [`crate::TypecExt::handle_vbus_change`] before re-verifying
-    /// [`crate::PortController::is_vbus_safe0v`], disarming VBUS discharge, and (in `Unattached`)
-    /// invoking [`crate::Typec::on_vsafe0v`].
-    ///
-    /// This is a noise filter for the `vSafe0V` comparator, not a Type-C timing parameter.
-    pub const fn with_vsafe0v_debounce(mut self, vsafe0v_debounce: zx::BootDuration) -> Self {
-        self.config.vsafe0v_debounce = vsafe0v_debounce;
-        self
-    }
-
-    /// Configures `tErrorRecovery`: how long CC stays open in `ErrorRecovery` or after
-    /// [`crate::TypecExt::set_enabled`]`(false)` so the partner observes a detach.
-    ///
-    /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34, raised to `240ms` since
-    /// VCONN was last sourced or failed to start until the next `Unattached` or `ErrorRecovery`
-    /// settle unless `error_recovery` is `0ms`), and logs a warning below `25ms`. Shorter durations
-    /// (such as `0ms`) are accepted without clamping for deterministic unit tests.
-    pub fn with_error_recovery(mut self, error_recovery: zx::BootDuration) -> Self {
-        if error_recovery < T_ERROR_RECOVERY_MIN {
-            log::warn!(
-                "Configuring tErrorRecovery ({error_recovery:?}) below USB Type-C R2.5 25ms minimum"
-            );
-        }
-        self.config.error_recovery = error_recovery;
-        self
-    }
-
-    /// Configures how long `Unattached` waits before re-sampling `CC_STATUS` after changing a
-    /// static (`DRP = 0`) `ROLE_CONTROL` (defaults to 1ms to cover hardware switch + filter
-    /// settling).
-    ///
-    /// `zx::BootDuration::ZERO` disables the delay for deterministic unit testing.
-    pub const fn with_role_control_settle(mut self, role_control_settle: zx::BootDuration) -> Self {
-        self.config.role_control_settle = role_control_settle;
-        self
-    }
-
-    /// Configures how long VBUS discharge may run without reaching `vSafe0V` (defaults to 650ms,
-    /// matching `tVBUSOFF` and `tVsafe0V` in R2.5 Table 4-32 as a safety bound). On expiry
-    /// [`TypecPort`] stops discharge; in `AttachWait.SRC` (R2.5 §4.5.2.2.8.2) or as a library
-    /// extension in `TryWait.SRC` (§4.5.2.2.13.2 defines no discharge timeout) it exits through
-    /// `ErrorRecovery` once and holds an attachable Sink partner in `AttachWait.SRC` until unplug
-    /// on a second consecutive timeout (or resets via `ErrorRecovery` if no Sink partner remains on
-    /// CC).
-    ///
-    /// `zx::BootDuration::INFINITE` disables the bound, which unit tests use to keep discharge
-    /// armed without a real-time timer.
-    pub const fn with_discharge_timeout(mut self, discharge_timeout: zx::BootDuration) -> Self {
-        self.config.discharge_timeout = discharge_timeout;
-        self
-    }
-
-    /// Configures `tBulkDischarge` (defaults to 275ms; R2.5 Table 4-32, §4.5.2.2.8.2): how long
-    /// `AttachWait.SRC` (`Held(SupplyLost)`) waits for bulk VBUS capacitance decay before exiting
-    /// via `ErrorRecovery`. `zx::BootDuration::INFINITE` disables the timeout.
-    pub const fn with_bulk_discharge_timeout(
-        mut self,
-        bulk_discharge_timeout: zx::BootDuration,
-    ) -> Self {
-        self.config.bulk_discharge_timeout = bulk_discharge_timeout;
-        self
-    }
-
-    /// Configures `tDRPTry` (75ms - 150ms; defaults to 100ms): how long `Try.SNK` waits before
-    /// monitoring CC, and the longest `TryWait.SRC` waits for the partner's `Rd`.
-    pub fn with_drp_try(self, t_drp_try: zx::BootDuration) -> Self {
-        self.state.lock().machine.drp_try = t_drp_try;
-        self
-    }
-
-    /// Configures `tTryCCDebounce` (10ms - 20ms; defaults to 15ms): how long CC must stay stable
-    /// in `Try.SNK`, and how often `TryWait.SRC` re-samples CC while waiting for `SRC.Rd`.
-    pub const fn with_try_cc_debounce(mut self, t_try_cc_debounce: zx::BootDuration) -> Self {
-        self.config.try_cc_debounce = t_try_cc_debounce;
-        self
-    }
-
-    /// Configures the `TryWait.SRC` `SRC.Rd` debounce duration (defaults to `170ms`, extending
-    /// R2.5 §4.5.2.2.13.2's `tTryCCDebounce` to match `tCCDebounce` so toggling DRP peers are
-    /// rejected; `TryWait.SRC` scanning ticks without `SRC.Rd` still use `tTryCCDebounce`).
-    ///
-    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
-    pub const fn with_try_wait_src_debounce(
-        mut self,
-        try_wait_src_debounce: zx::BootDuration,
-    ) -> Self {
-        self.config.try_wait_src_debounce = try_wait_src_debounce;
-        self
-    }
-
-    /// Configures how long after `TryWait.SRC` exits to `Unattached.SNK` a re-entering
-    /// `AttachWait.SRC` skips repeating `Try.SNK` (defaults to `500ms`, ~5x max `tDRP` in R2.5
-    /// Table 4-33, without running a timer or holding a wake lease).
-    ///
-    /// Passing `zx::BootDuration::ZERO` resets `Try.SNK` on every `Unattached` entry (strict R2.5
-    /// Figure 4-17); passing `zx::BootDuration::INFINITE` keeps it suppressed across `Unattached`
-    /// until an attach completes, `AttachWait.SNK`, `ErrorRecovery`, disable, `set_port_type`, or
-    /// register reset.
-    pub fn with_try_snk_cooldown(self, cooldown: zx::BootDuration) -> Self {
-        self.state.lock().machine.try_snk_cooldown = cooldown;
-        self
-    }
-
-    /// Configures bounded exponential backoff for retrying failed `Unattached` `ROLE_CONTROL` or
-    /// `Look4Connection` writes (defaults to 3 attempts: 250ms, 500ms, 1s; pass
-    /// [`RecoveryConfig::DISABLED`] to disable timer-driven retries).
-    ///
-    /// Retries run without holding a wake lease across the backoff window and without inflating
-    /// `enable_failure_count`.
-    pub const fn with_detection_retry(mut self, detection_retry: RecoveryConfig) -> Self {
-        self.config.detection_retry = detection_retry;
-        self
-    }
-
-    /// Configures the initial [`PortType`] (defaults to [`PortType::Sink`]); change it at runtime
-    /// with [`crate::TypecExt::set_port_type`].
-    pub fn with_port_type(self, port_type: PortType) -> Self {
-        self.state.lock().machine.port_type = port_type;
-        self
-    }
-
-    /// Enables or disables `DebugAccessory.SNK` for a DTS Source (`Rp/Rp`, e.g. a SuzyQ debug
-    /// cable; disabled by default).
-    pub fn with_sink_debug_accessory_mode(self, enabled: bool) -> Self {
-        self.state.lock().machine.sink_debug_accessory_mode = enabled;
-        self
-    }
-
-    /// Enables or disables VCONN sourcing in `Attached.SRC` when `SRC.Ra` is present on the
-    /// inactive CC pin (disabled by default).
-    ///
-    /// Enabling this requires [`crate::PortController::write_vconn`] to be implemented.
-    pub fn with_vconn_source(self, enabled: bool) -> Self {
-        self.state.lock().machine.vconn_source = enabled;
-        self
     }
 }

@@ -524,8 +524,9 @@ async fn test_on_unattached_hook_on_role_switch_and_detach() {
 
     // 2. When `Ra/Ra` enters `AttachWait.SRC` (held without `tCCDebounce` timer), `wake_lease` is
     // held across `handle_cc_status` and dropped upon completion.
-    let audio_tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let audio_tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE),

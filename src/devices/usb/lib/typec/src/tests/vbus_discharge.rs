@@ -1285,8 +1285,9 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
 #[fuchsia::test]
 async fn test_unsupported_vbus_discharge_bounds_attach_wait_src_only() {
     let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_vsafe0v_debounce(zx::BootDuration::ZERO),
         OPEN,

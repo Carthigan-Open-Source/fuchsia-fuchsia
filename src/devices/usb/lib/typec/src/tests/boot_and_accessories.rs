@@ -213,8 +213,9 @@ fn test_default_debounce_durations() {
     let snk_exit_debounce =
         fasync::MonotonicDuration::from_nanos(DEFAULT_T_PD_DEBOUNCE.into_nanos());
 
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle()).with_discharge_timeout(zx::BootDuration::INFINITE),
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new().with_discharge_timeout(zx::BootDuration::INFINITE),
         open,
     );
     assert!(tcpc.port.debounce_gate.get().is_none());
@@ -331,8 +332,9 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     let src_dbg = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
     let audio_ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
 
-    let default_tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let default_tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE),
@@ -573,8 +575,9 @@ fn test_custom_debounce_durations_select_by_phase() {
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
     let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(ATTACH)
             .with_pd_debounce(SNK_EXIT)
             .with_src_disconnect(SOURCE_DISCONNECT)

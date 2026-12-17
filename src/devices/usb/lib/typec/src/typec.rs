@@ -160,11 +160,12 @@ pub trait PortController: Send + Sync + 'static {
     /// `Attached.SRC` with `SRC.Ra` (USB Type-C R2.5 Table 4-32 Note 1, TCPCI Rev 2.0 Ver 1.3
     /// Figure 4-24). TCPCI drivers must ensure `TCPC_CONTROL.PlugOrientation` matches `orientation`
     /// (§4.4.5.1 Table 4-15) before setting `POWER_CONTROL.EnableVconn = 1` (§4.4.5.4 Table 4-19).
-    /// When [`TypecPort::with_vconn_source`]`(true)` is configured, [`TypecExt::sync_initial_state`]
-    /// and [`TypecExt::recover_from_reset`] call `write_vconn(None)` to cut any boot- or
-    /// reset-left VCONN rail (skipped when `with_vconn_source(false)` so non-VCONN ports incur no
-    /// extra bus I/O). [`TypecPort`] currently owns VCONN state across the attach lifecycle, so a
-    /// future USB PD `VCONN_Swap` / `PR_Swap` layer will need coordinated ownership.
+    /// When [`crate::TypecConfig::with_vconn_source`]`(true)` is configured,
+    /// [`TypecExt::sync_initial_state`] and [`TypecExt::recover_from_reset`] call
+    /// `write_vconn(None)` to cut any boot- or reset-left VCONN rail (skipped when
+    /// `with_vconn_source(false)` so non-VCONN ports incur no extra bus I/O). [`TypecPort`]
+    /// currently owns VCONN state across the attach lifecycle, so a future USB PD
+    /// `VCONN_Swap` / `PR_Swap` layer will need coordinated ownership.
     fn write_vconn(
         &self,
         orientation: Option<fconnector::Orientation>,
@@ -303,7 +304,7 @@ pub trait Typec: PortController {
     /// [`TypecExt::sink_rp_level`]; later changes arrive via [`Self::on_sink_rp_changed`]. For
     /// [`PowerRole::Source`], [`PortController::write_vbus_source`]`(true)` (and
     /// [`PortController::write_vconn`]`(Some(..))` for `Attached.SRC` with `SRC.Ra` when
-    /// [`TypecPort::with_vconn_source`]`(true)` is configured) has already succeeded.
+    /// [`crate::TypecConfig::with_vconn_source`]`(true)` is configured) has already succeeded.
     ///
     /// On `Err`, the port cuts any VCONN and VBUS it began sourcing, holds the partner in
     /// `AttachWait` until its CC terminations change (including across VBUS power cycles while `Rp`
@@ -346,8 +347,8 @@ pub trait Typec: PortController {
     }
 
     /// Informational notification invoked in `Unattached` (including while disabled) once an armed
-    /// VBUS discharge disarms at `vSafe0V` (after [`TypecPort::with_vsafe0v_debounce`], or when
-    /// [`TypecPort::with_discharge_timeout`] samples `vSafe0V`).
+    /// VBUS discharge disarms at `vSafe0V` (after [`crate::TypecConfig::with_vsafe0v_debounce`], or
+    /// when [`crate::TypecConfig::with_discharge_timeout`] samples `vSafe0V`).
     ///
     /// Not invoked when `Unattached` is entered already at `vSafe0V`, when
     /// [`PortController::write_vbus_discharge`] reports `Ok(false)` (unsupported), or when the
@@ -456,9 +457,9 @@ pub trait TypecExt: Typec {
     ///   `ROLE_CONTROL` sync or `Unattached` connection detection, disarms VBUS discharge if live
     ///   external VBUS arrives in `Unattached` after VBUS was already below `vVBUSPresent` (or
     ///   after a failed disarm), and if residual VBUS discharge is armed at `vSafe0V`, starts a
-    ///   [`TypecPort::with_vsafe0v_debounce`] timer (or runs immediately when `0`) that re-verifies
-    ///   `vSafe0V`, stops VBUS discharge, and invokes [`Typec::on_vsafe0v`] in `Unattached` /
-    ///   `Disabled`.
+    ///   [`crate::TypecConfig::with_vsafe0v_debounce`] timer (or runs immediately when `0`) that
+    ///   re-verifies `vSafe0V`, stops VBUS discharge, and invokes [`Typec::on_vsafe0v`] in
+    ///   `Unattached` / `Disabled`.
     fn handle_vbus_change(
         self: &Arc<Self>,
         wake_lease: Option<zx::EventPair>,
@@ -472,12 +473,12 @@ pub trait TypecExt: Typec {
     /// Synchronizes port state once during driver startup with initial hardware `CC_STATUS`, when a
     /// partner may already be attached (e.g. at cold boot). If [`Self::role_control`] is still
     /// `None`, reads `ROLE_CONTROL` via [`PortController::read_role_control`] first so
-    /// bootloader-configured terminations are adopted even if [`Self::refresh_role_control`] was not
-    /// called beforehand, calls [`PortController::write_vbus_source`]`(false)` (and
-    /// [`PortController::write_vconn`]`(None)` when [`TypecPort::with_vconn_source`]`(true)` is
-    /// configured) before sampling VBUS so any bootloader-left supply is turned off (drivers whose
-    /// bootloader sourced VBUS should cut and bleed residual voltage to `vSafe0V` first, since live
-    /// VBUS commits a Source partner immediately for dead-battery boot charging). Commits
+    /// bootloader-configured terminations are adopted even if [`Self::refresh_role_control`] was
+    /// not called beforehand, calls [`PortController::write_vbus_source`]`(false)` (and
+    /// [`PortController::write_vconn`]`(None)` when [`crate::TypecConfig::with_vconn_source`]`(true)`
+    /// is configured) before sampling VBUS so any bootloader-left supply is turned off (drivers
+    /// whose bootloader sourced VBUS should cut and bleed residual voltage to `vSafe0V` first,
+    /// since live VBUS commits a Source partner immediately for dead-battery boot charging). Commits
     /// `Attached.SNK` / `DebugAccessory.SNK` from `Unattached` or a pending `AttachWait.SNK`
     /// without `tCCDebounce` when a VBUS-supplying Source partner is present (otherwise debouncing
     /// `tCCDebounce`); a Sink partner still gets `tCCDebounce` (R2.5 §4.5.2.2.8.2); with no
@@ -778,9 +779,9 @@ pub trait TypecExt: Typec {
     /// [`Self::handle_cc_status`], [`Self::handle_vbus_change`], [`Self::set_enabled`]`(true)`,
     /// and [`Self::set_port_type`] retry automatically while unattached, and [`TypecPort`]
     /// schedules bounded exponential-backoff timer retries by default
-    /// ([`crate::TypecPort::with_detection_retry`]; 3 attempts: 250ms, 500ms, 1s). If all automatic
-    /// attempts exhaust, `is_detection_pending()` remains `true` until a later alert, attach, or
-    /// explicit [`Self::set_enabled`]`(true)` / [`Self::set_port_type`] resolves it.
+    /// ([`crate::TypecConfig::with_detection_retry`]; 3 attempts: 250ms, 500ms, 1s). If all
+    /// automatic attempts exhaust, `is_detection_pending()` remains `true` until a later alert,
+    /// attach, or explicit [`Self::set_enabled`]`(true)` / [`Self::set_port_type`] resolves it.
     fn is_detection_pending(&self) -> bool {
         self.typec().state.lock().is_detection_pending()
     }

@@ -134,8 +134,9 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
 
     let mut exec = fasync::TestExecutor::new_with_fake_time();
     let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(CC_DEBOUNCE)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_rp_value_change(RP_CHANGE)
@@ -303,8 +304,9 @@ fn test_rp_fall_chatter_and_vbus_loss_cancellation() {
     exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
     let scope = fasync::Scope::new();
     let rp_window = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
         SNK_CC1_3A0,
@@ -377,8 +379,9 @@ fn test_default_rp_value_change() {
     let scope = fasync::Scope::new();
     let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
 
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
         SNK_CC1,
@@ -419,8 +422,9 @@ fn test_rp_fall_commits_on_expiry_read_error() {
     let scope = fasync::Scope::new();
     let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
 
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
         SNK_CC1_3A0,
@@ -465,8 +469,9 @@ fn test_rp_rise_expiry_read_error_retries_once() {
     let scope = fasync::Scope::new();
     let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
 
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
         SNK_CC1,

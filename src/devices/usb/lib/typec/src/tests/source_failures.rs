@@ -14,8 +14,9 @@ const PARTIAL_HOLD_DELAY: zx::BootDuration = zx::BootDuration::from_millis(25);
 
 /// Builds a fake-time harness with zero debounce delays and `T_ERROR_RECOVERY`.
 fn hold_harness() -> FakeTimeHarness {
-    FakeTimeHarness::new(OPEN, |port| {
-        port.with_cc_debounce(zx::BootDuration::ZERO)
+    FakeTimeHarness::new(OPEN, |config| {
+        config
+            .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_error_recovery(T_ERROR_RECOVERY)
             .with_discharge_timeout(DISCHARGE_TIMEOUT)

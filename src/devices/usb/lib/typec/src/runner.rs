@@ -9,7 +9,7 @@ use crate::actor::{
     TimerKind, TimerSlot,
 };
 use crate::cc::{CcStatus, CcTermination, PowerRole, RoleControl};
-use crate::port::{DebounceDirection, PortConfig, PortType};
+use crate::port::{DebounceDirection, PortConfig, PortType, TypecConfig};
 use crate::power::{
     DesiredHw, HardwareState, RoleSync, RoleTarget, SourceState, Target, desired_attach_role,
 };
@@ -2185,8 +2185,8 @@ pub(crate) struct PortState {
 }
 
 impl PortState {
-    pub(crate) const fn new() -> Self {
-        Self { machine: Machine::new(), runner: RunnerState::new() }
+    pub(crate) const fn new(config: &TypecConfig) -> Self {
+        Self { machine: Machine::from_config(config), runner: RunnerState::new() }
     }
 
     /// Returns the `tErrorRecovery` hold duration in effect: enforces the 240 ms minimum when the

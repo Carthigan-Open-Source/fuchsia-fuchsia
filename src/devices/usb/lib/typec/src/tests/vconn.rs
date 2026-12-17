@@ -19,8 +19,9 @@ async fn unattached_vconn_tcpc(
     port_type: PortType,
     vconn_source: bool,
 ) -> Arc<FakeTcpc> {
-    let tcpc = FakeTcpc::new_with_port_type(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_with_config(
+        scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_error_recovery(zx::BootDuration::ZERO)
@@ -55,13 +56,16 @@ struct DefaultVconnTcpc {
 impl DefaultVconnTcpc {
     fn new(scope: &fasync::Scope) -> Arc<Self> {
         Arc::new(Self {
-            port: TypecPort::new(scope.to_handle())
-                .with_port_type(PortType::Drp(TryRole::None))
-                .with_vconn_source(true)
-                .with_cc_debounce(zx::BootDuration::ZERO)
-                .with_role_control_settle(zx::BootDuration::ZERO)
-                .with_vsafe0v_debounce(zx::BootDuration::ZERO)
-                .with_discharge_timeout(zx::BootDuration::INFINITE),
+            port: TypecPort::new(
+                scope.to_handle(),
+                TypecConfig::new()
+                    .with_port_type(PortType::Drp(TryRole::None))
+                    .with_vconn_source(true)
+                    .with_cc_debounce(zx::BootDuration::ZERO)
+                    .with_role_control_settle(zx::BootDuration::ZERO)
+                    .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+                    .with_discharge_timeout(zx::BootDuration::INFINITE),
+            ),
             cc: Mutex::new(OPEN),
             vbus_sourced: AtomicBool::new(false),
             vbus_enable_calls: AtomicUsize::new(0),
@@ -882,22 +886,15 @@ async fn test_sync_initial_state_cuts_boot_vconn_only_when_configured() {
     let scope = fasync::Scope::new();
 
     // 1. Default (`with_vconn_source(false)`): `sync_initial_state` does not call `write_vconn`.
-    let disabled = FakeTcpc::new_with_port_type(
-        TypecPort::new(scope.to_handle()).with_port_type(PortType::Drp(TryRole::None)),
-        OPEN,
-    );
+    let disabled = FakeTcpc::new_drp_with_config(&scope, TypecConfig::new(), OPEN);
     disabled.hw().faults.vconn_disable = Fault::Always;
     disabled.sync_initial_state(None).await.unwrap();
     assert!(disabled.vconn_writes().is_empty());
     assert!(!disabled.is_vconn_enabled());
 
     // 2. `with_vconn_source(true)`: `sync_initial_state` cuts boot VCONN before sampling CC/VBUS.
-    let enabled = FakeTcpc::new_with_port_type(
-        TypecPort::new(scope.to_handle())
-            .with_port_type(PortType::Drp(TryRole::None))
-            .with_vconn_source(true),
-        OPEN,
-    );
+    let enabled =
+        FakeTcpc::new_drp_with_config(&scope, TypecConfig::new().with_vconn_source(true), OPEN);
     enabled.sync_initial_state(None).await.unwrap();
     assert_eq!(enabled.vconn_writes(), vec![None]);
     assert_eq!(enabled.hw().hw_vconn, Some(false));
