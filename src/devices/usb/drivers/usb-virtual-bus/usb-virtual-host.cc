@@ -145,6 +145,16 @@ void UsbVirtualHost::GetMaxTransferSize(GetMaxTransferSizeRequest& request,
   completer.Reply(zx::ok(UsbHciGetMaxTransferSize(request.device_id(), request.ep_address())));
 }
 
+void UsbVirtualHost::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
+  completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
+void UsbVirtualHost::handle_unknown_method(
+    fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+    fidl::UnknownMethodCompleter::Sync& completer) {
+  fdf::warn("Unknown UsbHci method ordinal: {}", metadata.method_ordinal);
+}
+
 zx_status_t UsbVirtualHost::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
   uint8_t index = EpAddressToIndex(ep_address);
   if (index >= USB_MAX_EPS) {

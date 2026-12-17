@@ -150,6 +150,14 @@ class UsbXhci : public fdf::DriverBase2,
     ZX_DEBUG_ASSERT_MSG(false, "%s unexpected call", __func__);
     completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
   }
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override {
+    fdf::error("{} unexpected call", __func__);
+    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {
+    fdf::warn("Unknown UsbHci method ordinal: {}", metadata.method_ordinal);
+  }
 
   // USB HCI protocol implementation.
   // Control TRBs must be run on the primary interrupter. Section 4.9.4.3: secondary interrupters

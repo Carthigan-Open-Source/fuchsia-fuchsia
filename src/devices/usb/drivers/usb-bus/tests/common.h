@@ -161,6 +161,9 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   void ResetDevice(ResetDeviceRequest& request, ResetDeviceCompleter::Sync& completer) override;
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override;
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override;
 
   void SetEmptyState(bool should_return_empty) { should_return_empty_.store(should_return_empty); }
   void SetErrorState(zx_status_t error) { error_state_.store(error); }
