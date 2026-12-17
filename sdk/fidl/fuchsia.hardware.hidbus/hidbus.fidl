@@ -45,7 +45,7 @@ type HidBootProtocol = strict enum : uint8 {
 ///
 /// Chosen to be larger than the size limits for USB string descriptors
 /// (Universal Serial Bus Specification v2.0, 9.6.7 String) and Bluetooth Device
-/// Name (Bluetooth Specification v5.2, Vol 4, Part E, Section 6.23).
+/// Name (Core Spec v5.2, Vol 4, Part E, Section 6.23).
 const MAX_NAME_LENGTH uint32 = 256;
 
 /// Contains both information shared among HID protocols and specific to HID
