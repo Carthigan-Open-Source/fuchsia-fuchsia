@@ -14,6 +14,7 @@
 #include <zircon/types.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -26,6 +27,8 @@
 
 namespace display {
 
+class VsyncIntervalEstimator;
+
 // `Display` is a placeholder that provides make-believe values for screen
 // resolution, vsync interval, last vsync time, etc.
 class Display {
@@ -35,7 +38,7 @@ class Display {
           std::vector<fuchsia_images2::PixelFormat> pixel_formats,
           std::optional<fuchsia_hardware_display_types::VrrConfig> vrr_config = std::nullopt);
   Display(WireDisplayId id, uint32_t width_in_px, uint32_t height_in_px, uint32_t max_layer_count);
-  virtual ~Display() = default;
+  virtual ~Display();
 
   using VsyncCallbackId = int;
   using VsyncCallback =
@@ -96,15 +99,8 @@ class Display {
   std::shared_ptr<scheduling::VsyncTiming> vsync_timing_;
 
  private:
-  void UpdateVsyncInterval(zx::time_monotonic timestamp);
-
   VsyncCallbackId next_vsync_callback_id_ = 0;
   std::unordered_map<VsyncCallbackId, VsyncCallback> vsync_callbacks_;
-
-  // The maximum vsync interval we would ever expect on a fixed-rate or emulator display.
-  static constexpr zx::duration kMaximumVsyncInterval = zx::msec(100);
-  // 240Hz should be fast enough for anybody when clamping empirical fixed-rate deltas.
-  static constexpr zx::duration kMinimumVsyncInterval = zx::usec(/*1000000/240=*/4167);
 
   const display::DisplayId display_id_;
   const WireDisplayMode mode_;
@@ -113,6 +109,7 @@ class Display {
   const uint32_t max_layer_count_;
   const zx::duration vsync_period_;
   const std::optional<fuchsia_ui_display_singleton::VrrConfig> vrr_config_;
+  const std::unique_ptr<VsyncIntervalEstimator> vsync_interval_estimator_;
   // `device_pixel_ratio_` may be written from `FlatlandDisplay` thread and read by
   // `SingletonDisplay` service running on the main thread.
   std::atomic<glm::vec2> device_pixel_ratio_;

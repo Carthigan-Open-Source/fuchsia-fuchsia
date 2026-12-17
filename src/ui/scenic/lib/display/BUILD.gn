@@ -34,7 +34,9 @@ source_set("display") {
     "display_coordinator_listener.cc",
     "display_manager.cc",
     "display_power_manager.cc",
+    "fixed_rate_vsync_estimator.cc",
     "util.cc",
+    "vrr_vsync_estimator.cc",
     "vsync_source.cc",
     "vsync_source_manager.cc",
   ]
@@ -44,7 +46,10 @@ source_set("display") {
     "display_coordinator_listener.h",
     "display_manager.h",
     "display_power_manager.h",
+    "fixed_rate_vsync_estimator.h",
     "util.h",
+    "vrr_vsync_estimator.h",
+    "vsync_interval_estimator.h",
     "vsync_source.h",
     "vsync_source_manager.h",
   ]
