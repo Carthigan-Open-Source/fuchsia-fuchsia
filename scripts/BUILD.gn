@@ -12,6 +12,17 @@ group("scripts") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//scripts/..." ]
+
+  # Mobly E2E tests, which are included in :bazel_workbench_x64_stable_tests
+  # instead.
+  exclude_tests = [ "//scripts/lib/ffx_cmd:ffx_cmd_inspect_e2e_test" ]
+}
+
+# Included only by //src/tests/end_to_end:workbench_x64_stable_tests (blocking
+# workbench.x64 presubmit). Only add stable workbench.x64 tests here.
+bazel_test_suite("bazel_workbench_x64_stable_tests") {
+  visibility = [ "//src/tests/end_to_end:*" ]
+  tests = [ "//scripts/lib/ffx_cmd:ffx_cmd_inspect_e2e_test" ]
 }
 
 group("tests") {
