@@ -276,6 +276,36 @@ class EmptyGnTargetsTest(unittest.TestCase):
                 findings,
             )
 
+    def test_fallback_group_paired_with_non_group_target_not_flagged(self):
+        with tempfile.TemporaryDirectory() as repo:
+            parent = "src/pkg_parent/BUILD.gn"
+            leaf = "src/pkg_parent/pkg/BUILD.gn"
+            base = _init_repo(
+                repo,
+                {
+                    parent: HEADER
+                    + 'group("pkg_parent") {\n  deps = [ "pkg" ]\n}\n',
+                    leaf: HEADER
+                    + 'import("//build/components.gni")\n\n'
+                    + 'fuchsia_package("pkg") {\n  deps = [ ":bin" ]\n}\n',
+                },
+            )
+            _write_file(
+                repo,
+                leaf,
+                HEADER
+                + 'import("//build/bazel/bazel_fuchsia_package.gni")\n\n'
+                + "if (current_toolchain == default_toolchain) {\n"
+                + '  bazel_fuchsia_package("pkg") {\n'
+                + '    bazel_config = "fuchsia_platform"\n'
+                + "  }\n"
+                + "} else {\n"
+                + '  group("pkg") {\n'
+                + "  }\n"
+                + "}\n",
+            )
+            self.assertEqual(_run(repo, base, [leaf]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1709,8 +1709,8 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                         else "already covers all Bazel visibility entries"
                     )
                     emit_finding(
-                        "ifttt_gn_visibility_already_covered",
-                        "info",
+                        "unsynced_ifttt_gn_block",
+                        "error",
                         rel_bz,
                         blk["end_line"],
                         (
@@ -1719,18 +1719,22 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                             "updated Bazel `visibility`, and the paired "
                             f"`{gn_tag}` block in `{gn_rel}` (lines "
                             f"{gn_blk['start_line']}-{gn_blk['end_line']}) "
-                            f"{cov_desc}, so `{gn_rel}` does not need a "
-                            "visibility edit."
+                            "was not updated, triggering a Gerrit `If This "
+                            "Then That` (IFTTT) `Lint -1` error."
                         ),
                         (
-                            f"Keep `{gn_rel}` unchanged rather than narrowing "
-                            "its GN visibility to match the Bazel-only caller "
-                            "list, and never add a `NO_IFTTT=` line to the "
-                            "commit message or `CoderReport.summary` (only a "
-                            "human reviewer may evaluate the Gerrit IFTTT "
-                            "notice and add `NO_IFTTT=`). Note in the commit "
-                            "body that the paired GN target already allows "
-                            "the caller."
+                            f"Because `{gn_rel}` {cov_desc}, do NOT narrow "
+                            "its GN `visibility` to match Bazel's caller list. "
+                            "Instead, add or update a Bazel-visibility sync "
+                            f"comment inside `{gn_tag}` in `{gn_rel}` (lines "
+                            f"{gn_blk['start_line']}-{gn_blk['end_line']}), "
+                            "such as `# Includes //<caller>.` matching any "
+                            "existing `# Includes` comments or `# Bazel "
+                            "visibility updated; GN visibility already covers "
+                            f"it.` (and mirror it in `{rel_bz}` if `# Includes` "
+                            "comments are used), so both sides of "
+                            "`LINT.IfChange`/`LINT.ThenChange` change. Never "
+                            "add a `NO_IFTTT=` line to the commit message."
                         ),
                     )
                     continue
@@ -1885,17 +1889,21 @@ def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
                                 dep_pkg, dblk, pkg_path
                             ):
                                 ifttt_note = (
-                                    f" Note: '{dep_target}' in "
+                                    f" Because '{dep_target}' in "
                                     f"'{dep_pkg}/BUILD.bazel' is guarded by "
-                                    "`LINT.IfChange`/`LINT.ThenChange`, but "
+                                    "`LINT.IfChange`/`LINT.ThenChange`, leaving "
+                                    f"'{dep_pkg}/BUILD.gn' untouched trips "
+                                    "Gerrit's IFTTT `Lint -1` check; since "
                                     f"the paired block in '{dep_pkg}/BUILD.gn' "
                                     f"already allows '//{pkg_path}:*' "
-                                    "(unrestricted or broader GN visibility); "
-                                    f"leave '{dep_pkg}/BUILD.gn' unchanged "
-                                    "rather than narrowing it, never add "
-                                    "`NO_IFTTT=` to the commit message, and "
-                                    "note this in the commit body for human "
-                                    "review."
+                                    "(unrestricted or broader GN visibility), "
+                                    "do NOT narrow its GN `visibility`, and "
+                                    "instead add or update a Bazel-visibility "
+                                    "sync comment (such as `# Includes "
+                                    f"//{pkg_path}.`) inside the paired "
+                                    f"`LINT.IfChange` block in "
+                                    f"'{dep_pkg}/BUILD.gn' (never add "
+                                    "`NO_IFTTT=` to the commit message)."
                                 )
                             else:
                                 ifttt_note = (
@@ -2094,7 +2102,7 @@ for rel_path in sorted(candidate_files):
             func_name in (
                 "host_rustc_test", "host_test", "wrap_host_rust_test",
                 "fx_test", "fx_unittest_package", "fx_test_package",
-                "fx_test_component", "fx_unittest_component",
+                "fx_test_component", "fx_unittest_component", "fuzzer_package",
                 "rustc_test", "rust_test", "cc_test", "fx_cc_test_binary", "go_test",
                 "test_suite",
             )

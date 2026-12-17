@@ -30,6 +30,7 @@ EXCLUDED_GLOBAL_DIRS = {
 BAZEL_TEST_RULES = {
     "cc_test",
     "driver_bind_bytecode_test",
+    "fuzzer_package",
     "fx_bootfs_test",
     "fx_cc_test_binary",
     "fx_test",
@@ -54,7 +55,7 @@ BAZEL_TEST_RULES = {
 # `host_test` rule kinds, which `fx gen` discovers from `bazel_test_suite()`
 # patterns.
 DEVICE_TEST_RULES = frozenset(
-    {"fx_bootfs_test", "fx_test", "fx_unittest_package"}
+    {"fuzzer_package", "fx_bootfs_test", "fx_test", "fx_unittest_package"}
 )
 HOST_TEST_RULES = {
     "define_and_wrap_host_rust_test",
@@ -74,6 +75,7 @@ HOST_TEST_RULES = {
 # host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
 MANUAL_TAG_FORWARDING_TEST_RULES = {
     "driver_bind_bytecode_test",
+    "fuzzer_package",
     "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
@@ -858,6 +860,7 @@ def has_uncommitted_worktree_edits(workdir, target_dirs=None):
         path = to_workspace_path(raw_path, repo_prefix)
         if (
             path.startswith("third_party/bazel_vendor/")
+            or path.startswith("build/info/jiri_generated/")
             or "/__pycache__/" in path
             or path.startswith("__pycache__/")
             or path.endswith(".pyc")
@@ -5214,3 +5217,159 @@ def unrelated_gn_jiri_subproject_skew(
         f"{base_msg} Do not edit `//{primary_files[0]}` or the subproject(s); "
         "the changed packages are still verified by `shac_check` and the Bazel build steps."
     )
+
+
+# Strip Go line and block comments outside string and raw-string literals.
+_GO_COMMENT_OR_STR_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|`[^`]*`)|//[^\n]*|/\*.*?\*/',
+    re.S,
+)
+
+
+def _strip_go_comments(go_src):
+    if not go_src:
+        return ""
+
+    def _repl(match):
+        if match.group(1) is not None:
+            return match.group(1)
+        return "\n" if "\n" in match.group(0) else " "
+
+    return _GO_COMMENT_OR_STR_RE.sub(_repl, go_src)
+
+
+def _unquote_go_string(lit):
+    if len(lit) >= 2 and (
+        (lit[0] == "`" and lit[-1] == "`") or (lit[0] == '"' and lit[-1] == '"')
+    ):
+        return lit[1:-1]
+    return lit
+
+
+# Extract top-level Go string `const` bindings (`ident -> value`) from Go source text.
+def extract_go_string_consts(go_src):
+    clean = _strip_go_comments(go_src)
+    if not clean:
+        return {}
+    consts = {}
+    single_re = re.compile(
+        r'\bconst\s+([A-Za-z_]\w*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)'
+    )
+    for m in single_re.finditer(clean):
+        consts[m.group(1)] = _unquote_go_string(m.group(2))
+    block_re = re.compile(
+        r'\bconst\s*\(((?:"(?:\\.|[^"\\])*"|`[^`]*`|[^)])*)\)',
+        re.S,
+    )
+    entry_re = re.compile(
+        r'(?m)^\s*([A-Za-z_]\w*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)'
+    )
+    for bm in block_re.finditer(clean):
+        for em in entry_re.finditer(bm.group(1)):
+            consts[em.group(1)] = _unquote_go_string(em.group(2))
+    return consts
+
+
+# Parse `bazelRuleToGNTemplate` from `build/tools/bazel2gn` Go sources, resolving Go
+# string `const` identifiers declared across the `bazel2gn` package.
+def parse_bazel2gn_rule_map(go_src):
+    clean = _strip_go_comments(go_src)
+    if not clean:
+        return {}
+    consts = extract_go_string_consts(clean)
+    m = re.search(
+        r"\bvar\s+(?:bazelRuleToGNTemplate|knownRules)\s*=\s*"
+        r'map\[string\][A-Za-z0-9_]+\s*\{((?:"(?:\\.|[^"\\])*"|`[^`]*`|[^}])*)\}',
+        clean,
+        re.S,
+    )
+    if m:
+        body = m.group(1)
+    elif not re.search(r"\b(?:package|func|var)\b", clean):
+        body = clean
+    else:
+        return {}
+    entry_re = re.compile(
+        r'(?:^|[{,])\s*(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))\s*:\s*'
+        r'(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))',
+        re.M,
+    )
+    out = {}
+    for em in entry_re.finditer(body):
+        lit_key, ident_key, lit_val, ident_val = em.groups()
+        rule_name = (
+            lit_key if lit_key is not None else consts.get(ident_key, "")
+        )
+        if not rule_name or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", rule_name
+        ):
+            continue
+        if lit_val is not None:
+            gn_tmpl = lit_val
+        elif (
+            ident_val == "noGNEquivalent"
+            or consts.get(ident_val) == "__NO_GN_EQUIVALENT__"
+        ):
+            gn_tmpl = "noGNEquivalent"
+        else:
+            gn_tmpl = consts.get(ident_val, ident_val)
+        out[rule_name] = gn_tmpl
+    return out
+
+
+# Read concatenated non-test `.go` sources from `build/tools/bazel2gn` in the worktree
+# or at `git_rev` so rule maps and cross-file Go constants resolve consistently.
+def read_bazel2gn_go_sources(workdir, git_rev=None):
+    rel_dir = "build/tools/bazel2gn"
+    if git_rev:
+        try:
+            ls_out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    workdir,
+                    "ls-tree",
+                    "--name-only",
+                    git_rev,
+                    f"{rel_dir}/",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        specs = [
+            f"{git_rev}:{p.strip()}"
+            for p in ls_out.splitlines()
+            if p.strip().endswith(".go") and not p.strip().endswith("_test.go")
+        ]
+        if not specs:
+            return ""
+        try:
+            return subprocess.run(
+                ["git", "-C", workdir, "show", *specs],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    b2gn_dir = os.path.join(workdir, "build", "tools", "bazel2gn")
+    try:
+        names = sorted(os.listdir(b2gn_dir))
+    except OSError:
+        return ""
+    chunks = []
+    for fn in names:
+        if fn.endswith(".go") and not fn.endswith("_test.go"):
+            try:
+                with open(os.path.join(b2gn_dir, fn), encoding="utf-8") as gf:
+                    chunks.append(gf.read())
+            except OSError:
+                pass
+    return "\n".join(chunks)

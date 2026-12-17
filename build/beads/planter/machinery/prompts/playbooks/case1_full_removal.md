@@ -15,8 +15,10 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
   don't add a package `test_suite()`. An area GN `bazel_test_suite()` usually already covers `<dir>`
   through a recursive pattern (`"//<area>/..."`), so no wiring is needed. If an area suite exists
   but its patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or the test label to its
-  `tests`. Then delete `BUILD.gn` (`git rm <dir>/BUILD.gn`). Never keep a per-package `BUILD.gn`
-  solely for `bazel_test_suite` and `group("tests")`. If no area suite exists or you can't tell
+  `tests`. Then delete `BUILD.gn` (`git rm <dir>/BUILD.gn`), unless external/vendor GN callers
+  (e.g. `product_bundle_test_group`) still reference `//<dir>:<test>` directly (in that case,
+  keep a forwarding `bazel_test_suite("<test>") { tests = [ "//<dir>:<test>" ] }` in `BUILD.gn`).
+  Never keep a per-package `BUILD.gn` solely for `bazel_test_suite` and `group("tests")` otherwise. If no area suite exists or you can't tell
   which area owns the tests, don't create one: report it in `CoderReport.disputed_findings` and
   `summary` for the reviewer (suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do
   not know).

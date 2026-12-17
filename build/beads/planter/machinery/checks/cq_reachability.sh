@@ -308,10 +308,55 @@ def _is_referenced_by_cross_pkg_gn(pkg_dir, target_name):
     return False
 
 
+# Check whether any .gni template imported and invoked by raw_gn packages bin_name.
+def _imported_gni_packages_test_bin(
+    raw_gn, gn_dir, pkg_dir, bin_name, allow_post_sentinel=False
+):
+    if not raw_gn:
+        return False
+    m_sent = SENTINEL_RE.search(raw_gn)
+    scan_txt = (
+        raw_gn
+        if allow_post_sentinel
+        else (raw_gn[: m_sent.start()] if m_sent else raw_gn)
+    )
+    gn_clean = gn_code(scan_txt)
+    for imp in re.findall(r'\bimport\s*\(\s*"([^"]+\.gni)"\s*\)', gn_clean):
+        if imp.startswith("//"):
+            imp_rel = imp[2:].lstrip("/")
+        else:
+            imp_rel = os.path.normpath(os.path.join(gn_dir, imp)).replace("\\", "/")
+        if imp_rel.startswith(("build/", "out/")):
+            continue
+        imp_abs = os.path.join(workdir, imp_rel)
+        if not os.path.isfile(imp_abs):
+            continue
+        try:
+            with open(imp_abs, "r", encoding="utf-8") as fh:
+                gni_raw = fh.read()
+        except OSError:
+            continue
+        gni_clean = gn_code(gni_raw)
+        tmpls = re.findall(r'\btemplate\s*\(\s*"([A-Za-z0-9_.-]+)"\s*\)', gni_clean)
+        if tmpls and not any(
+            re.search(r"\b" + re.escape(t) + r"\s*\(", gn_clean) for t in tmpls
+        ):
+            continue
+        gni_dir = os.path.dirname(imp_rel).strip("/")
+        rel_from_gni = "" if gni_dir == pkg_dir else os.path.relpath(pkg_dir, gni_dir)
+        if _pre_sentinel_packages_test_bin(
+            gni_raw, pkg_dir, rel_from_gni, bin_name, allow_post_sentinel=True
+        ):
+            return True
+    return False
+
+
 # Check whether a device test binary is packaged in local GN, ancestor GN/Bazel, or cross-pkg GN/Bazel.
 def is_packaged_by_kept_gn_test_package(gn_text, pkg_dir, bin_name):
     clean_pkg = pkg_dir.strip("/")
     if _pre_sentinel_packages_test_bin(gn_text, clean_pkg, "", bin_name):
+        return True
+    if _imported_gni_packages_test_bin(gn_text, clean_pkg, clean_pkg, bin_name):
         return True
     anc = os.path.dirname(clean_pkg)
     while anc:
@@ -325,6 +370,10 @@ def is_packaged_by_kept_gn_test_package(gn_text, pkg_dir, bin_name):
             rel_sub = os.path.relpath(clean_pkg, anc)
             if _pre_sentinel_packages_test_bin(
                 anc_raw, clean_pkg, rel_sub, bin_name, allow_post_sentinel=True
+            ):
+                return True
+            if _imported_gni_packages_test_bin(
+                anc_raw, anc, clean_pkg, bin_name, allow_post_sentinel=True
             ):
                 return True
         if _cross_bazel_packages_test_bin(anc, clean_pkg, bin_name):
@@ -343,6 +392,10 @@ def is_packaged_by_kept_gn_test_package(gn_text, pkg_dir, bin_name):
                 cross_raw = ""
             if _pre_sentinel_packages_test_bin(
                 cross_raw, clean_pkg, "", bin_name, allow_post_sentinel=True
+            ):
+                return True
+            if _imported_gni_packages_test_bin(
+                cross_raw, cross_dir, clean_pkg, bin_name, allow_post_sentinel=True
             ):
                 return True
         if _cross_bazel_packages_test_bin(cross_dir, clean_pkg, bin_name):
@@ -384,6 +437,75 @@ def read_gn(rel):
     return _gn_cache[rel]
 
 
+# Blank bazel_test_suite blocks so GN label dependency checks ignore test patterns.
+def strip_bazel_test_suites(code):
+    out = list(code)
+    for m in SUITE_RE.finditer(code):
+        end = closing(code, m.end() - 1)
+        for idx in range(m.start(), min(end + 1, len(out))):
+            if out[idx] != "\n":
+                out[idx] = " "
+    return "".join(out)
+
+
+# Blank bazel_test_suite blocks, GN target/template declaration headers
+# (e.g. `group("tests") {`), non-dep allowlists, and scalar artifact-name
+# attributes so relative subdirectory checks only match real GN dependencies.
+def gn_dep_code(code):
+    if not code:
+        return ""
+    cleaned = strip_bazel_test_suites(code)
+    cleaned = re.sub(
+        r'(\b[A-Za-z_]\w*\s*\(\s*")([^"]*)("\s*\)\s*\{)',
+        lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"\b(?:visibility|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[[^\]]*\]",
+        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+        cleaned,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r'(\b(?:output_name|package_name|component_name|crate_name|'
+        r'binary_name|library_name|test_component_name|sdk_name)\s*=\s*")([^"]*)(")',
+        lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
+        cleaned,
+    )
+    return cleaned
+
+
+def gn_target_ref_re(pkg_dir, target_name, rel_from_anc=None):
+    """Regex matching a GN dependency label referencing //pkg_dir:target_name."""
+    prefixes = [f"//{pkg_dir}"]
+    if rel_from_anc:
+        prefixes.append(rel_from_anc)
+    alt = "|".join(re.escape(p) for p in prefixes)
+    pat = r'"(?:' + alt + r"):" + re.escape(target_name) + r'(?:\([^"]*\))?"'
+    if pkg_dir and target_name == os.path.basename(pkg_dir):
+        pat += r'|"(?:' + alt + r')(?:\([^"]*\))?"'
+    return re.compile(pat)
+
+
+def direct_gn_callers(pkg_dir, target_name):
+    """Return ancestor directories whose BUILD.gn references //pkg_dir:target_name."""
+    if not pkg_dir:
+        return []
+    callers = []
+    anc = os.path.dirname(pkg_dir)
+    while True:
+        anc_rel = os.path.join(anc, "BUILD.gn") if anc else "BUILD.gn"
+        anc_code = gn_dep_code(read_gn(anc_rel))
+        if anc_code:
+            rel_from_anc = os.path.relpath(pkg_dir, anc) if anc else pkg_dir
+            if gn_target_ref_re(pkg_dir, target_name, rel_from_anc).search(anc_code):
+                callers.append(anc)
+        if not anc:
+            break
+        anc = os.path.dirname(anc)
+    return sorted(set(callers))
+
+
 def gn_block(code, template, name):
     m = re.search(r"\b" + re.escape(template) + r'\(\s*"' + re.escape(name) + r'"\s*\)\s*\{', code)
     return code[m.end() : closing(code, m.end() - 1)] if m else ""
@@ -410,6 +532,8 @@ ROOT_TEST_GROUPS = {
     "non_hermetic_tests",
     "e2e_tests",
     "tests_no_e2e",
+    "functional_tests",
+    "unit_tests",
 }
 GN_TESTS_ROOT_RE = re.compile(
     r'\b(?:group|standardized_test_groups)\(\s*"tests"\s*\)'
@@ -419,17 +543,8 @@ GN_GROUP_OR_STD_TEST_GROUPS_RE = re.compile(
 )
 
 
-# Check whether a GN `bazel_test_suite` is wired into a root test group (`group("tests")`,
-# `standardized_test_groups(...)`, or a standard root group such as `host_tests`/`hermetic_tests`),
-# either directly, via intermediate local groups, or from the parent `BUILD.gn`.
-def suite_is_wired(gn_rel, suite):
-    if suite in ROOT_TEST_GROUPS:
-        return True
-    d = os.path.dirname(gn_rel)
-    code = read_gn(gn_rel)
-    parent_code = read_gn(os.path.join(os.path.dirname(d), "BUILD.gn")) if d else ""
-    if refs_from_parent(parent_code, d, suite):
-        return True
+def _local_suite_wrappers(code, d, suite):
+    """Return local target names in code that are suite or transitively include it."""
     groups = {}
     std_roots = set()
     for m in GN_GROUP_OR_STD_TEST_GROUPS_RE.finditer(code):
@@ -438,38 +553,52 @@ def suite_is_wired(gn_rel, suite):
         groups[g_name] = groups.get(g_name, "") + "\n" + body
         if tmpl == "standardized_test_groups":
             std_roots.add(g_name)
-    queue = [
-        g
-        for g in groups
-        if g in ROOT_TEST_GROUPS
-        or g in std_roots
-        or refs_from_parent(parent_code, d, g)
-    ]
-    seen = set(queue)
-    while queue:
-        body = groups[queue.pop(0)]
-        if refs_local(body, d, suite):
-            return True
-        for g in groups:
-            if g not in seen and refs_local(body, d, g):
-                seen.add(g)
-                queue.append(g)
-    return False
+    wrappers = [suite]
+    seen = {suite}
+    changed = True
+    while changed:
+        changed = False
+        for g_name, body in groups.items():
+            if g_name not in seen and any(refs_local(body, d, t) for t in wrappers):
+                seen.add(g_name)
+                wrappers.append(g_name)
+                changed = True
+    return wrappers, std_roots
+
+
+# Check whether a GN `bazel_test_suite` is wired into a root test group (`group("tests")`,
+# `standardized_test_groups(...)`, or a standard root group such as `host_tests`/`hermetic_tests`),
+# either directly, via intermediate local groups, or from an ancestor `BUILD.gn`.
+def suite_is_wired(gn_rel, suite):
+    if suite in ROOT_TEST_GROUPS:
+        return True
+    d = os.path.dirname(gn_rel)
+    wrappers, std_roots = _local_suite_wrappers(read_gn(gn_rel), d, suite)
+    if any(t in ROOT_TEST_GROUPS or t in std_roots for t in wrappers):
+        return True
+    return bool(d and any(direct_gn_callers(d, t) for t in wrappers))
 
 
 def pattern_group_is_wired(group):
     """Whether tests that a GN pattern group selects reach tests.json.
 
-    A `bazel_test_suite()` may also be wired from far away (e.g. a bundle .gni), so any
-    other GN file naming its label counts too.
+    A `bazel_test_suite()` (or a local group wrapping it) may also be wired from
+    far away (e.g. a bundle .gni or non-ancestor BUILD.gn), so any other GN file
+    referencing its label or a local wrapper group counts too.
     """
     if suite_is_wired(group.gn_file, group.name):
         return True
-    label_re = re.compile(r'"' + re.escape(group.gn_label) + r'(?:\([^"]*\))?"')
-    return any(
-        rel != group.gn_file and label_re.search(read_gn(rel))
-        for rel in _gn_files_mentioning(group.gn_dir)
-    )
+    if not group.gn_dir:
+        return False
+    wrappers, _ = _local_suite_wrappers(read_gn(group.gn_file), group.gn_dir, group.name)
+    ref_res = [gn_target_ref_re(group.gn_dir, t) for t in wrappers]
+    for rel in _gn_files_mentioning(group.gn_dir):
+        if rel == group.gn_file:
+            continue
+        dep_code = gn_dep_code(read_gn(rel))
+        if dep_code and any(r.search(dep_code) for r in ref_res):
+            return True
+    return False
 
 
 _bazel_test_rules_cache = {}
@@ -2455,23 +2584,10 @@ if squashed_prereq_info is None:
     )
 
 
-# Parse `bazelRuleToGNTemplate` from `build/tools/bazel2gn/constants.go` into `{rule: gn_tmpl}`.
+# Parse `bazelRuleToGNTemplate` from `build/tools/bazel2gn` Go sources into `{rule: gn_tmpl}`,
+# resolving Go string `const` keys declared across non-test `.go` files in `build/tools/bazel2gn`.
 def _parse_bazel2gn_rule_map(go_src):
-    if not go_src:
-        return {}
-    m = re.search(
-        r"\bvar\s+bazelRuleToGNTemplate\s*=\s*map\[string\]string\s*\{([^}]*)\}",
-        go_src,
-        re.S,
-    )
-    body = m.group(1) if m else go_src
-    out = {}
-    for rm in re.finditer(
-        r'"([A-Za-z0-9_]+)"\s*:\s*("([A-Za-z0-9_]+)"|noGNEquivalent|[A-Za-z0-9_]+)',
-        body,
-    ):
-        out[rm.group(1)] = rm.group(3) or rm.group(2)
-    return out
+    return pcl.parse_bazel2gn_rule_map(go_src)
 
 
 # Check whether a 1-based line in BUILD.bazel is preceded by a `# @bazel2gn:skip` comment.
@@ -2532,21 +2648,14 @@ def _extract_bazel_rule_calls(bazel_text, filename_hint="<BUILD.bazel>"):
 
 
 # Load the active worktree's `bazelRuleToGNTemplate` map from `build/tools/bazel2gn`
-# so unskipped rule calls in sentinel-synced BUILD.bazel files can be validated.
+# (including Go rule-name constants in sibling `.go` files) so unskipped rule calls
+# in sentinel-synced BUILD.bazel files can be validated.
 def _load_worktree_bazel2gn_rule_map():
-    for rel_go in (
-        "build/tools/bazel2gn/constants.go",
-        "build/tools/bazel2gn/known_rules.go",
-    ):
-        go_path = os.path.join(workdir, rel_go)
-        if os.path.isfile(go_path):
-            try:
-                with open(go_path, "r", encoding="utf-8") as gf:
-                    parsed = _parse_bazel2gn_rule_map(gf.read())
-                if parsed:
-                    return parsed
-            except OSError:
-                pass
+    go_src = pcl.read_bazel2gn_go_sources(workdir)
+    if go_src:
+        parsed = _parse_bazel2gn_rule_map(go_src)
+        if parsed:
+            return parsed
     return {}
 
 
@@ -2569,12 +2678,16 @@ if origin_main and head_sha and head_sha != origin_main:
             else []
         )
         if b2gn_upstream_diff:
-            base_known = git_out(
-                ["show", f"{merge_base}:build/tools/bazel2gn/constants.go"]
-            ) or git_out(["show", f"{merge_base}:build/tools/bazel2gn/known_rules.go"])
-            main_known = git_out(
-                ["show", f"{origin_main}:build/tools/bazel2gn/constants.go"]
-            ) or git_out(["show", f"{origin_main}:build/tools/bazel2gn/known_rules.go"])
+            base_known = (
+                pcl.read_bazel2gn_go_sources(workdir, git_rev=merge_base)
+                or git_out(["show", f"{merge_base}:build/tools/bazel2gn/constants.go"])
+                or git_out(["show", f"{merge_base}:build/tools/bazel2gn/known_rules.go"])
+            )
+            main_known = (
+                pcl.read_bazel2gn_go_sources(workdir, git_rev=origin_main)
+                or git_out(["show", f"{origin_main}:build/tools/bazel2gn/constants.go"])
+                or git_out(["show", f"{origin_main}:build/tools/bazel2gn/known_rules.go"])
+            )
             base_rule_map = _parse_bazel2gn_rule_map(base_known)
             main_rule_map = _parse_bazel2gn_rule_map(main_known)
             newly_supported_rules = {
@@ -5580,72 +5693,8 @@ for td in effective_target_dirs:
         except Exception:
             parent_gn_src = ""
 
-    def strip_bazel_test_suites(code):
-        out = list(code)
-        for m in SUITE_RE.finditer(code):
-            end = closing(code, m.end() - 1)
-            for idx in range(m.start(), min(end + 1, len(out))):
-                if out[idx] != "\n":
-                    out[idx] = " "
-        return "".join(out)
-
-    # Blank bazel_test_suite blocks, GN target/template declaration headers
-    # (e.g. `group("tests") {`), non-dep allowlists, and scalar artifact-name
-    # attributes so relative subdirectory checks only match real GN dependencies.
-    def gn_dep_code(code):
-        if not code:
-            return ""
-        cleaned = strip_bazel_test_suites(code)
-        cleaned = re.sub(
-            r'(\b[A-Za-z_]\w*\s*\(\s*")([^"]*)("\s*\)\s*\{)',
-            lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
-            cleaned,
-        )
-        cleaned = re.sub(
-            r"\b(?:visibility|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[[^\]]*\]",
-            lambda m: re.sub(r"[^\n]", " ", m.group(0)),
-            cleaned,
-            flags=re.DOTALL,
-        )
-        cleaned = re.sub(
-            r'(\b(?:output_name|package_name|component_name|crate_name|'
-            r'binary_name|library_name|test_component_name|sdk_name)\s*=\s*")([^"]*)(")',
-            lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
-            cleaned,
-        )
-        return cleaned
-
     def direct_gn_test_callers(pkg_dir, target_name):
-        callers = []
-        anc = os.path.dirname(pkg_dir)
-        while True:
-            anc_rel = os.path.join(anc, "BUILD.gn") if anc else "BUILD.gn"
-            anc_code = gn_dep_code(read_gn(anc_rel))
-            if anc_code:
-                rel_from_anc = os.path.relpath(pkg_dir, anc) if anc else pkg_dir
-                label_re = (
-                    r'"(?://'
-                    + re.escape(pkg_dir)
-                    + r"|"
-                    + re.escape(rel_from_anc)
-                    + r"):"
-                    + re.escape(target_name)
-                    + r'(?:\(|")'
-                )
-                if target_name == os.path.basename(pkg_dir):
-                    label_re += (
-                        r'|"(?://'
-                        + re.escape(pkg_dir)
-                        + r"|"
-                        + re.escape(rel_from_anc)
-                        + r')(?:\(|")'
-                    )
-                if re.search(label_re, anc_code):
-                    callers.append(anc)
-            if not anc:
-                break
-            anc = os.path.dirname(anc)
-        return sorted(set(callers))
+        return direct_gn_callers(pkg_dir, target_name)
 
     # Check whether group("tests") in pkg_dir/BUILD.gn is referenced by any ancestor BUILD.gn
     # or any other .gn/.gni file in the checkout.
@@ -6773,6 +6822,175 @@ for td in effective_target_dirs:
         if src and not SENTINEL_RE.search(src):
             td_base_gn_src = src
             break
+    # Check whether a per-package `bazel_test_suite("<suite_name>")` preserves a pre-existing
+    # GN test target label that external GN files still reference directly.
+    def has_external_gn_suite_caller(pkg_dir, suite_name, base_gn_src):
+        if not base_gn_src:
+            return False
+        base_clean = gn_code(base_gn_src)
+        if not re.search(
+            r'\b[A-Za-z_]\w*\(\s*"' + re.escape(suite_name) + r'"\s*\)',
+            base_clean,
+        ):
+            return False
+        pkg_base = os.path.basename(pkg_dir)
+        pattern_args = ["-e", f"{pkg_base}:{suite_name}"]
+        if suite_name == pkg_base:
+            pattern_args.extend(["-e", f"//{pkg_dir}"])
+        file_globs = ["BUILD.gn", "**/BUILD.gn", "*.gni", "**/*.gni"]
+        own_gn = f"{pkg_dir}/BUILD.gn"
+        lbl_re = r'"//' + re.escape(pkg_dir) + r":" + re.escape(suite_name) + r'(?:\(|")'
+        if suite_name == pkg_base:
+            lbl_re += r'|"//' + re.escape(pkg_dir) + r'(?:\(|")'
+        for abs_p in rl.grep_checkout_files(workdir, pattern_args, file_globs):
+            rel = os.path.relpath(abs_p, workdir).replace(os.sep, "/")
+            if rel == own_gn:
+                continue
+            try:
+                with open(abs_p, encoding="utf-8", errors="replace") as fh:
+                    ext_clean = gn_code(fh.read())
+            except OSError:
+                continue
+            if re.search(lbl_re, ext_clean):
+                return True
+        return False
+
+    # Verify that deleting BUILD.gn does not leave live references in other GN files
+    # (such as product_bundle_test_group() or downstream vendor test groups), which
+    # causes `gn gen` in CQ to fail with `Can't load input file`.
+    def check_deleted_gn_external_callers():
+        if not gn_rel or os.path.isfile(gn_full) or not td_base_gn_src:
+            return
+        base_clean = gn_code(td_base_gn_src)
+        base_targets = {
+            m_bt.group(2)
+            for m_bt in re.finditer(
+                r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', base_clean
+            )
+            if m_bt.group(1) != "template"
+        }
+        if not base_targets:
+            return
+        pkg_base = os.path.basename(td)
+        pattern_args = ["-e", f"//{td}"]
+        if pkg_base:
+            pattern_args.extend(["-e", f"{pkg_base}:"])
+        file_globs = ["BUILD.gn", "**/BUILD.gn", "*.gni", "**/*.gni"]
+        cand_rels = set()
+        for abs_p in rl.grep_checkout_files(workdir, pattern_args, file_globs):
+            rel = os.path.relpath(abs_p, workdir).replace(os.sep, "/")
+            if rel != gn_rel:
+                cand_rels.add(rel)
+        parent_dir = os.path.dirname(td)
+        parent_gn_rel = (
+            os.path.join(parent_dir, "BUILD.gn") if parent_dir else "BUILD.gn"
+        )
+        if parent_gn_rel != gn_rel and os.path.isfile(
+            os.path.join(workdir, parent_gn_rel)
+        ):
+            cand_rels.add(parent_gn_rel)
+        in_tree_hits = []
+        vendor_targets = set()
+        for rel in sorted(cand_rels):
+            if rl.is_visibility_allowlist_file(rel):
+                continue
+            try:
+                with open(
+                    os.path.join(workdir, rel), encoding="utf-8", errors="replace"
+                ) as fh:
+                    raw_ext = fh.read()
+            except OSError:
+                continue
+            ext_clean = rl.strip_non_dep_lists(gn_dep_code(gn_code(raw_ext)), True)
+            ext_dir = os.path.dirname(rel).strip("/")
+            rel_from_ext = None
+            if not ext_dir:
+                rel_from_ext = td
+            elif td.startswith(ext_dir + "/"):
+                rel_from_ext = td[len(ext_dir) + 1 :]
+            prefixes = [f"//{td}"]
+            if rel_from_ext:
+                prefixes.extend([rel_from_ext, f"./{rel_from_ext}"])
+            prefix_pat = "|".join(re.escape(p) for p in prefixes)
+            lbl_re = re.compile(
+                r'"(?:' + prefix_pat + r')(?::([A-Za-z0-9_.+/-]+))?(?:\([^"]*\))?"'
+            )
+            for m_lbl in lbl_re.finditer(ext_clean):
+                sub_t = m_lbl.group(1)
+                if not sub_t and (not pkg_base or pkg_base not in base_targets):
+                    continue
+                t_ref = sub_t or pkg_base
+                if t_ref not in base_targets:
+                    continue
+                if rl.is_any_vendor_pkg(rel):
+                    vendor_targets.add(t_ref)
+                else:
+                    ln_no = ext_clean.count("\n", 0, m_lbl.start()) + 1
+                    in_tree_hits.append((rel, t_ref, ln_no))
+        if not in_tree_hits and not vendor_targets:
+            return
+        referenced_targets = sorted({t for _, t, _ in in_tree_hits} | vendor_targets)
+        bazel_test_names = set(extract_runnable_bazel_test_names(bazel_src))
+        bazel_test_names.update(tn for tn, _, _, _ in test_targets)
+        all_are_tests = all(
+            t in bazel_test_names
+            or bool(
+                re.search(
+                    r'\b[A-Za-z0-9_]*test[A-Za-z0-9_]*\(\s*"'
+                    + re.escape(t)
+                    + r'"\s*\)\s*\{',
+                    base_clean,
+                )
+            )
+            for t in referenced_targets
+        )
+        t_list = ", ".join(f"`//{td}:{t}`" for t in referenced_targets[:4])
+        unique_in_tree = list(dict.fromkeys(r for r, _, _ in in_tree_hits))
+        if vendor_targets and not in_tree_hits:
+            caller_desc = "downstream vendor GN target(s)"
+            report_file = bazel_rel
+            report_line = 1
+        elif vendor_targets:
+            caller_desc = (
+                ", ".join(f"'{r}'" for r in unique_in_tree[:3])
+                + " and downstream vendor GN target(s)"
+            )
+            report_file = in_tree_hits[0][0]
+            report_line = in_tree_hits[0][2]
+        else:
+            caller_desc = ", ".join(f"'{r}'" for r in unique_in_tree[:4])
+            report_file = in_tree_hits[0][0]
+            report_line = in_tree_hits[0][2]
+        if all_are_tests:
+            sample_t = referenced_targets[0]
+            rem_text = (
+                f"Restore '{gn_rel}' with `import(\"//build/bazel/bazel_test_suite.gni\")` "
+                f"and a forwarding `bazel_test_suite(\"{sample_t}\") "
+                f"{{ tests = [ \"//{td}:{sample_t}\" ] }}` for any target still "
+                "referenced by external/vendor GN test groups (or update in-tree callers "
+                "to use the area `bazel_test_suite()` when no vendor callers remain)."
+            )
+        else:
+            rem_text = (
+                f"Update the in-tree GN caller(s) ({caller_desc}) to stop referencing "
+                f"'{gn_rel}', or restore '{gn_rel}' via `fx bazel2gn -d {td}` (Case 2 "
+                "dual-build) if external or vendor GN callers still depend on it."
+            )
+        findings.append({
+            "source": "cq_reachability",
+            "category": "deleted_gn_build_file_with_callers",
+            "severity": "error",
+            "file": report_file,
+            "line": report_line,
+            "message": (
+                f"'{gn_rel}' was deleted, but {caller_desc} still reference(s) "
+                f"{t_list}, causing `gn gen` in CQ to fail with `Can't load input file`."
+            ),
+            "remediation": rem_text,
+        })
+
+    check_deleted_gn_external_callers()
+
     if gn_rel:
         base_gn_suites = set(SUITE_RE.findall(gn_code(td_base_gn_src)))
         new_groups = {g.name: g for g in pcl.parse_bazel_test_pattern_groups(gn_src, gn_rel)}
@@ -6784,6 +7002,10 @@ for td in effective_target_dirs:
             # An area root with child packages may hold the area suite; only a suite
             # that selects nothing but this one package is per-package.
             if not entries or not all(selects_only_own_package(e, td) for e in entries):
+                continue
+            # Keep a same-named forwarding suite when external GN targets (such as
+            # product_bundle_test_group entries) still reference //<td >:<s_name>.
+            if has_external_gn_suite_caller(td, s_name, td_base_gn_src):
                 continue
             findings.append({
                 "source": "cq_reachability",

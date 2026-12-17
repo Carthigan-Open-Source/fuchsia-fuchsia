@@ -94,7 +94,8 @@ and matches the subsystem, never citing WLAN bug `543568916` outside `//src/conn
 use `570694755` for general Bazel migration tech debt) and leave dead code unmigrated (note in
 `summary`). Carry target comments into `BUILD.bazel`, dropping or rewriting ones about GN-only
 mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-sync comments with
-`LINT.IfChange`. Never evade a check by rewriting the flagged string (e.g. `"%s/..." % "prebuilt"`).
+`LINT.IfChange`. Never evade a shac or check finding by rewriting the flagged string (e.g.
+`"%s/..." % "prebuilt"`).
 
 ## Target & Language Recipes
 
@@ -104,12 +105,14 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   (`:fx_cc_<kind>_library_zx.bzl` for non-IDK `zx_library`); never use raw `@rules_cc` rules or
   removed `//build/bazel/rules:zx_library.bzl`.
 - Set `alwayslink = True` on `fx_cc_library` iff GN had `source_set()` (including dual-built
-  header-only `source_set()` synced below `## BAZEL2GN SENTINEL` so `bazel2gn` preserves
-  `source_set()`; omit for `static_library()` and Case 1 header-only targets), and
-  `gn_output_name = "<out>"` on `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name`
-  and `BUILD.gn` keeps it (omit in Case 1, where `fx_packaged_binary(binary_name)` names it).
-  `fx_cc_binary` links fdio by default: add `//sdk/lib/fdio` only if its sources include fdio
-  headers.
+  header-only `source_set()` synced below `## BAZEL2GN SENTINEL`; omit for
+  `static_library()` and Case 1 header-only targets), and `gn_output_name = "<out>"` on
+  `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name` and `BUILD.gn` keeps it (omit in
+  Case 1, where `fx_packaged_binary(binary_name)` names it). `fx_cc_{binary,test_binary}` and GN
+  `cc_test_executable` apply `//build/config/fuchsia:fdio_config` on Fuchsia by default: add
+  `//sdk/lib/fdio` only if sources include fdio headers, and preserve GN `configs -= fdio_config` via
+  `disable_build_flags = select({"@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+  "//conditions:default": []})` (or unbranched if Fuchsia-only).
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`** (it drops `CcInfo` headers):
@@ -138,7 +141,6 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   Guarded `if (is_host)`/`assert(is_host)` targets (including `{go,py}_binary_host_tool`, not
   `ffx_plugin`/`ffx_tool`/`idk_ffx_tool`/`{rustc,cc}_binary_host_tool`) set
   `target_compatible_with = HOST_OS_CONSTRAINTS` (`//build/bazel/platforms:constraints.bzl`).
-  Never add `@rules_cc//cc/compiler:gcc`.
 - **`copts` & `public_configs`**: Keep local `config(...)` above the sentinel, list flags in `copts`,
   and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`.
   `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`

@@ -932,6 +932,173 @@ class BuildVerificationTest(unittest.TestCase):
         self.assertIn("build_failure_gn_build", cats, out)
         self.assertNotIn("preexisting_failure_gn_build", cats, out)
 
+    def test_preexisting_all_failure_allows_passing_specific_bazel_footers(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            log_file = tmp_path / "fx-probe.log"
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "builder"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                f'echo "$@" >> "{log_file}"\n'
+                'if [[ "$1" == bazel && "$2" == build ]]; then\n'
+                '  for arg in "$@"; do\n'
+                '    if [[ "$arg" == *":all" || "$arg" == *":demo_test_pkg" ]]; then\n'
+                "      echo \"ERROR: missing input file '//third_party/external_tool:tool'\"\n"
+                "      exit 1\n"
+                "    fi\n"
+                "  done\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src" / "demo").mkdir(parents=True)
+            (repo / "src" / "demo" / "BUILD.gn").write_text(
+                'source_set("demo") {}\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "src" / "demo" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "demo", srcs = ["demo.cc"])\n'
+                'fx_cc_test_binary(name = "demo_test", srcs = ["demo_test.cc"])\n'
+                'fx_unittest_package(name = "demo_test_pkg", unit_tests = [":demo_test"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "demo" / "demo.cc").write_text(
+                "int f() { return 0; }\n", encoding="utf-8"
+            )
+            (repo / "src" / "demo" / "demo_test.cc").write_text(
+                "int main() { return 0; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            passing_msg = (
+                "[bazel_migration] //src/demo\n\n"
+                "Bazel-Migration-Target: //src/demo:demo\n"
+                "Test: fx bazel build --config=fuchsia_platform @//src/demo\n"
+                "Test: fx bazel build --config=fuchsia_platform @//src/demo:demo_test\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345682\n"
+            )
+            subprocess.run(
+                ["git", "commit", "-q", "-m", passing_msg],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src/demo",
+                "PLANTER_CHANGE_BASE": base_sha,
+            }
+            out_pass = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            cats_pass = {f["category"] for f in out_pass}
+            self.assertIn(
+                "preexisting_failure_bazel_build_fuchsia", cats_pass, out_pass
+            )
+            self.assertNotIn(
+                "test_footer_external_repo_failure", cats_pass, out_pass
+            )
+
+            # Reused build hit should skip re-probing already-verified Test: footers.
+            log_file.write_text("", encoding="utf-8")
+            out_reused = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            cats_reused = {f["category"] for f in out_reused}
+            self.assertIn("build_reused", cats_reused, out_reused)
+            self.assertNotIn(
+                "test_footer_external_repo_failure", cats_reused, out_reused
+            )
+            self.assertNotIn(
+                "bazel build", log_file.read_text(encoding="utf-8")
+            )
+
+            # A specific target that itself fails must still be flagged.
+            failing_specific_msg = (
+                "[bazel_migration] //src/demo\n\n"
+                "Bazel-Migration-Target: //src/demo:demo\n"
+                "Test: fx bazel build --config=fuchsia_platform @//src/demo:demo_test_pkg\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345682\n"
+            )
+            subprocess.run(
+                ["git", "commit", "--amend", "-q", "-m", failing_specific_msg],
+                cwd=repo,
+                check=True,
+            )
+            out_fail_specific = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            cats_fail_specific = {f["category"] for f in out_fail_specific}
+            self.assertIn(
+                "test_footer_external_repo_failure",
+                cats_fail_specific,
+                out_fail_specific,
+            )
+
+            # A wildcard :all footer must still be flagged without error.
+            failing_wildcard_msg = (
+                "[bazel_migration] //src/demo\n\n"
+                "Bazel-Migration-Target: //src/demo:demo\n"
+                "Test: fx bazel build --config=fuchsia_platform //src/demo:all\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345682\n"
+            )
+            subprocess.run(
+                ["git", "commit", "--amend", "-q", "-m", failing_wildcard_msg],
+                cwd=repo,
+                check=True,
+            )
+            out_fail_wild = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            cats_fail_wild = {f["category"] for f in out_fail_wild}
+            self.assertIn(
+                "test_footer_external_repo_failure",
+                cats_fail_wild,
+                out_fail_wild,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
     def test_jiri_skew_reused_cache_still_flags_gn_test_footer(self) -> None:
         script = _CHECKS_DIR / "build_verification.sh"
         with tempfile.TemporaryDirectory() as tmp:

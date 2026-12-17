@@ -3039,7 +3039,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 and parent_name not in pkg_base_bazel_names
             )
 
-        all_dir_targets, new_dir_targets, dir_required_bmt = [], [], []
+        all_dir_targets, new_dir_targets, added_dir_targets, dir_required_bmt = [], [], [], []
         new_dir_rules = {}
         staticlib_headers_helpers = set()
         for m in blocks:
@@ -3113,6 +3113,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             ):
                 new_dir_targets.append(lbl)
                 new_dir_rules[lbl] = rule
+                if tname not in base_bazel_names and not is_staticlib_headers_helper:
+                    added_dir_targets.append(lbl)
                 m_crate = re.search(r'^\s*crate\s*=\s*":([^"]+)"', blk, re.M)
                 is_migrated_crate_ut = bool(
                     m_crate and f"{m_crate.group(1)}_test" in base_gn_names
@@ -3132,6 +3134,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 all_dir_targets.append(tlbl)
                 if f"{tname}_test" not in base_bazel_names:
                     new_dir_targets.append(tlbl)
+                    added_dir_targets.append(tlbl)
                     if f"{tname}_test" in base_gn_names:
                         dir_required_bmt.append(tlbl)
         for tname, grule in kept_gn_targets.items():
@@ -3141,10 +3144,17 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     f'remains unmigrated as `{grule}("{tname}")` in `{d}/BUILD.gn`'
                 )
         if new_dir_targets:
-            for lbl in all_dir_targets:
-                t_short = lbl.split(":", 1)[-1]
-                if lbl not in new_dir_targets and t_short in base_bazel_names:
-                    excluded_bmt[lbl] = "already existed in `BUILD.bazel` before this commit"
+            # When a primary target directory adds no new BUILD.bazel target names (e.g.
+            # unskipping an existing `# @bazel2gn:skip` target and syncing it to BUILD.gn),
+            # Planter's post-coder commit synthesizer appends footers for all non-helper,
+            # non-skipped targets in BUILD.bazel; allow those pre-existing targets here.
+            if added_dir_targets or d not in dirs:
+                for lbl in all_dir_targets:
+                    t_short = lbl.split(":", 1)[-1]
+                    if lbl not in new_dir_targets and t_short in base_bazel_names:
+                        excluded_bmt[lbl] = (
+                            "already existed in `BUILD.bazel` before this commit"
+                        )
             migrated_targets.extend(new_dir_targets)
             if dir_required_bmt:
                 required_bmt_targets.extend(dir_required_bmt)

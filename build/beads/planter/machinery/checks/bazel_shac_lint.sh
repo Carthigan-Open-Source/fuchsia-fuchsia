@@ -24,6 +24,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, sys.argv[3])
+import planter_check_lib as pcl
+
 workdir = os.path.abspath(sys.argv[1])
 change_base = sys.argv[2].strip() or "HEAD"
 sys.path.insert(0, os.path.abspath(sys.argv[3]))
@@ -69,6 +72,17 @@ REMEDIATION_BY_RULE = {
         "filegroup() that only wraps tests) and any references to it, including\n"
         "deps from parent BUILD.gn groups; the area's bazel_test_suite() pattern\n"
         "in BUILD.gn finds the tests instead."
+    ),
+    "bazel_fuchsia_wrappers": (
+        "Replace unwrapped upstream C/C++ or Rust rules (`cc_library`, `cc_binary`,\n"
+        "`cc_shared_library`, `cc_test`, `rust_*`) on added or migrated targets with\n"
+        "Fuchsia wrappers (`fx_cc_library` or `fx_cc_{source,static}_library_zx`,\n"
+        "`fx_cc_binary`, `fx_cc_shared_library`, `rustc_*`) from `//build/bazel/rules/...`.\n"
+        "When adding a target to a pre-existing BUILD.bazel whose untouched target(s)\n"
+        "are target-allowlisted for an upstream rule, keep the existing upstream `load()`\n"
+        "for those untouched target(s) and add a separate `load()` for the Fuchsia wrapper;\n"
+        "shac suppresses the upstream `load()` finding once only allowlisted targets call\n"
+        "it. Do not edit untouched allowlisted targets or shac allowlists."
     ),
     "bazel_target_visibility": (
         "Replace \"//visibility:public\" with the visibility find_rdeps recommends\n"

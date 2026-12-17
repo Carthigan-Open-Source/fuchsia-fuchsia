@@ -21,11 +21,20 @@ emit findings to re-litigate rules owned by passing checks:
   Defer to checks on `bazel_test_suite` patterns and `tests.json` reachability. Don't ask for
   package or area `test_suite()` targets or `visibility` on tests: area `bazel_test_suite(tests =
   [...])` patterns find leaf tests directly.
-- **Test component template parity** (`gn_target_type_parity`, `migration_sanity`): When these
-  checks pass, do not reject `fuchsia_test_component` below `## BAZEL2GN SENTINEL` replacing an
-  original `testonly` `fuchsia_component` for a component listed in `fx_package(test_components = [...])`
-  (which requires `fx_test_component` in Bazel), or `fuchsia_component` replacing an original
-  `fuchsia_test_component` without `test_type` for a test helper component not in `test_components`.
+- **Test component template parity & GN-kept test packages** (`gn_target_type_parity`,
+  `migration_sanity`): When these checks pass, do not reject `fuchsia_test_component` below
+  `## BAZEL2GN SENTINEL` replacing an original `testonly` `fuchsia_component` for a component
+  listed in `fx_package(test_components = [...])` (which requires `fx_test_component` in Bazel),
+  or `fuchsia_component` replacing an original `fuchsia_test_component` without `test_type` for
+  a test helper component not in `test_components`. Likewise, do not reject `incomplete_migration`,
+  `target_completeness`, or `partial_migration` when a GN test package using `subpackages`,
+  `renameable_subpackages`, `data_deps`, or `fuchsia_fuzzer_package` (or a `testonly` GN
+  `fuchsia_package` blocked by unmigrated/GN-only resource collections) and its package-private
+  `fuchsia_test_component` / `fuchsia_component` wrappers (which
+  `migration_sanity/premature_gn_test_package_component` forbids migrating without Bazel
+  consumers) remain hand-written above `## BAZEL2GN SENTINEL` in `BUILD.gn` while the package's
+  convertible binaries, libraries, and test binaries migrate to `BUILD.bazel` and sync below the
+  sentinel.
 - **C++ test binary template & `gn_output_name` parity** (`gn_target_type_parity`,
   `gn_attr_parity`): When these checks pass, do not flag `template_parity` for a GN `test()` or
   testonly `executable()` migrated to `fx_cc_test_binary` (which `bazel2gn` emits as
@@ -102,7 +111,10 @@ emit findings to re-litigate rules owned by passing checks:
      test binary, or test package left hand-written above `## BAZEL2GN SENTINEL` in `BUILD.gn` or
      annotated with `# @bazel2gn:skip` in `BUILD.bazel` (including partial migrations that leave
      targets or tests above the sentinel due to unmigrated external dependencies; when out-of-scope
-     upstream deps block any target or test, the entire directory must remain unmigrated).
+     upstream deps block any target or test, the entire directory must remain unmigrated - except
+     for GN-kept test packages using `subpackages`, `renameable_subpackages`, `data_deps`, or
+     `fuchsia_fuzzer_package`, together with any package-private `fuchsia_test_component` /
+     `fuchsia_component` wrappers consumed solely by them, when `migration_sanity` passes).
    - Do **NOT** flag `unmatched_target` when a pre-migration GN target removed from `BUILD.gn` and
      omitted from `BUILD.bazel` is dead code with zero callers across the tree (verify with
      `find_rdeps`), especially when its `sources` and `public` headers are already compiled and
@@ -297,8 +309,11 @@ emit findings to re-litigate rules owned by passing checks:
      use `data`), accepting minimal `#[cfg(test)]`/test-file edits that replace hardcoded GN
      `../../<pkg>/...` or `current_exe()` paths with one `<dest_dir>/...` path (no `.exists()`
      fallback probing).
-     Reject (`passed=false`) partial migrations that leave standalone GN tests or test packages
-     above the sentinel due to unmigrated external dependencies.
+     Reject (`passed=false`) partial migrations that leave standalone GN tests or migratable test
+     packages above the sentinel due to unmigrated external dependencies (other than GN-kept test
+     packages using `subpackages`, `renameable_subpackages`, `data_deps`, or
+     `fuchsia_fuzzer_package`, which remain above the sentinel alongside their package-private
+     components while convertible binaries and libraries migrate).
    - **Valid `# @bazel2gn:skip` conditions on tests in Case 2**: Reject (`passed=false`)
      `# @bazel2gn:skip` on a test rule or attribute (`with_unit_tests`, `with_host_unit_tests`,
      `test_deps`) UNLESS one of these 5 conditions holds:

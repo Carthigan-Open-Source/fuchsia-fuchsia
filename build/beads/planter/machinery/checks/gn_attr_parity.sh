@@ -599,10 +599,59 @@ def _target_has_platform_restricted_dep(bz_txt, cur_pkg, target_name, cond):
     return False
 
 
+BAZEL_PACKAGE_GN_TEMPLATES = {
+    "bazel_fuchsia_package",
+    "bazel_driver_package",
+    "bazel_fuchsia_test_package",
+}
+DEFAULT_TOOLCHAIN_GN_CONDS = {
+    "current_toolchain==default_toolchain",
+    "default_toolchain==current_toolchain",
+    "current_toolchain!=default_toolchain",
+    "default_toolchain!=current_toolchain",
+    "current_toolchain==target_toolchain",
+    "target_toolchain==current_toolchain",
+    "current_toolchain!=target_toolchain",
+    "target_toolchain!=current_toolchain",
+}
+
+
+# Check whether a newly added enclosing `if (current_toolchain == default_toolchain)`
+# (or `target_toolchain` / negated `!=`) guard wraps a `bazel_fuchsia_package`,
+# `bazel_driver_package`, or `bazel_fuchsia_test_package` target (or its same-named
+# `else` fallback `group`). Unlike `fuchsia_package()` and `fuchsia_driver_package()`,
+# which internally gate on `target_toolchain`/`default_toolchain` and emit an empty
+# fallback `group(target_name)` outside it, `bazel_action()` emits no target at all
+# outside `default_toolchain`; gating the Bazel package bridge with a fallback `group`
+# preserves change-base availability across non-default variant toolchains.
+def is_bazel_package_default_toolchain_guard(
+    tname, new_info, cond, cond_line, above_after
+):
+    norm = _strip_outer_parens(re.sub(r"\s+", "", cond or ""))
+    if norm not in DEFAULT_TOOLCHAIN_GN_CONDS:
+        return False
+    if (cond, cond_line) not in new_info.get("enclosing", []):
+        return False
+    if (
+        new_info.get("tmpl") not in BAZEL_PACKAGE_GN_TEMPLATES
+        and new_info.get("tmpl") != "group"
+    ):
+        return False
+    above_code = re.sub(r"#[^\n]*", "", above_after or "")
+    pkg_pat = (
+        r"\b(?:"
+        + "|".join(sorted(BAZEL_PACKAGE_GN_TEMPLATES))
+        + r')\(\s*"'
+        + re.escape(tname)
+        + r'"\s*\)\s*\{'
+    )
+    return bool(re.search(pkg_pat, above_code))
+
+
 # Check that retained hand-written GN targets above BAZEL2GN SENTINEL and bazel2gn-synced
 # library/binary targets below BAZEL2GN SENTINEL do not silently gain new `if (...)`
 # platform/toolchain constraints that were absent at $PLANTER_CHANGE_BASE.
-def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
+def check_unrequested_gn_conditions(gn_rel, pkg, before, after, before_bz=None):
     if not before or not after:
         return []
     parts = after.split("## BAZEL2GN SENTINEL", 1)
@@ -622,6 +671,10 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 continue
             if is_bazel_test_suite_inner_guard(
                 pkg, new_info, cond, cond_line, above_after
+            ):
+                continue
+            if is_bazel_package_default_toolchain_guard(
+                tname, new_info, cond, cond_line, above_after
             ):
                 continue
             grouped.setdefault((cond, cond_line), []).append(
@@ -657,7 +710,6 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
     # targets, and reject redundant `TODO: Verify whether ... should use target_compatible_with`
     # comments when `if (is_fuchsia)` / `if (is_host)` wrapping is expected.
     if len(parts) > 1:
-        full_cond_map = parse_gn_target_conditions(after)
         bz_rel = f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel"
         bz_txt = ""
         try:
@@ -665,6 +717,23 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 bz_txt = bf.read()
         except OSError:
             pass
+        # Skip below-sentinel parity checks when neither BUILD.gn nor BUILD.bazel
+        # changed relative to the change base (e.g. an unmodified already-migrated
+        # package in a multi-directory task).
+        if before == after and before_bz is not None and before_bz == bz_txt:
+            return out_findings
+        # Targets already below BAZEL2GN SENTINEL at the change base had their
+        # enclosing `if (is_fuchsia)` / `if (is_host)` generated from
+        # `target_compatible_with` by an earlier migration, not from original
+        # hand-written GN.
+        before_parts = before.split("## BAZEL2GN SENTINEL", 1)
+        before_below_targets = set()
+        if len(before_parts) > 1:
+            before_below = (
+                before_parts[1].split("\n", 1)[1] if "\n" in before_parts[1] else ""
+            )
+            before_below_targets = set(parse_gn_target_conditions(before_below).keys())
+        full_cond_map = parse_gn_target_conditions(after)
         head_sha = (git(["rev-parse", "HEAD"]) or "").strip()
         base_sha = (git(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or "").strip()
         pair_specs = to_repo_pathspecs([bz_rel, gn_rel])
@@ -787,6 +856,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
             bz_line, bz_note_line, has_bz_note, has_false_not_gated_note = (
                 _bz_target_line_and_note(bz_txt, tname)
             )
+            had_base_false_not_gated_note = (
+                bool(before_bz) and _bz_target_line_and_note(before_bz, tname)[3]
+            )
             rep_ln = bz_line or 1
             has_msg_note = (not has_task_commit) or bool(
                 re.search(
@@ -803,7 +875,11 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 # preserve 1:1 platform parity without needing extra `# Note:` or `# TODO:`
                 # boilerplate claiming the target was unguarded in GN.
                 if cond in old_enc:
-                    if has_false_not_gated_note:
+                    if (
+                        has_false_not_gated_note
+                        and not had_base_false_not_gated_note
+                        and tname not in before_below_targets
+                    ):
                         guard_desc = (
                             "an enclosing `if (...)` platform guard"
                             if cond in old_direct_if_enc
@@ -835,7 +911,7 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 # `if (is_host)` in `BUILD.gn`) even when `python_library` or
                 # `python_binary` was not wrapped in `if (is_host)` at the change base.
                 if cond == "is_host" and new_info["tmpl"].startswith("python_"):
-                    if has_false_not_gated_note:
+                    if has_false_not_gated_note and not had_base_false_not_gated_note:
                         _emit(
                             out_findings,
                             "redundant_target_compatible_with_todo",
@@ -883,7 +959,7 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                     continue
                 has_explicit_doc = has_bz_note or (has_task_commit and has_msg_note)
                 if _target_has_platform_restricted_dep(bz_txt, pkg, tname, cond):
-                    if has_false_not_gated_note:
+                    if has_false_not_gated_note and not had_base_false_not_gated_note:
                         _emit(
                             out_findings,
                             "redundant_target_compatible_with_todo",
@@ -1386,7 +1462,18 @@ def check_testonly_breaks_non_testonly_bazel_rdeps(
 # $PLANTER_CHANGE_BASE is preserved on the generated GN target (via `crate_name` on
 # `rustc_test` or `binary_name` on `rustc_binary` in BUILD.bazel).
 def check_custom_output_or_crate_name_dropped(
-    pkg, gn_rel, bazel_rel, name, tmpl, bt_rule, bt_line, gn_top, cur, cur_top, bt_name=None
+    pkg,
+    gn_rel,
+    bazel_rel,
+    name,
+    tmpl,
+    bt_rule,
+    bt_line,
+    gn_top,
+    cur,
+    cur_top,
+    bt_name=None,
+    cur_name=None,
 ):
     if not cur or cur_top is None:
         return None
@@ -1413,6 +1500,20 @@ def check_custom_output_or_crate_name_dropped(
             + cur_top.get("crate_name", [])
         )
         if any(v.replace("-", "_") == expected.replace("-", "_") for v in cur_vals):
+            return None
+        # When a Rust test or binary is renamed in Bazel/GN to match its prior output_name,
+        # the migrated GN target name already supplies that output_name by default.
+        if (
+            not cur_vals
+            and cur_name
+            and (
+                (
+                    tmpl == "rustc_test"
+                    and cur_name.replace("-", "_") == expected.replace("-", "_")
+                )
+                or (tmpl == "rustc_binary" and cur_name == expected)
+            )
+        ):
             return None
         exp_crate = expected.replace("-", "_")
         # rules_rust names a binary's executable from binary_name, not crate_name, so crate_name
@@ -1449,6 +1550,10 @@ def check_custom_output_or_crate_name_dropped(
             return None
         cur_vals = cur_top.get("crate_name", []) + cur_top.get("name", [])
         if any(v.replace("-", "_") == expected for v in cur_vals):
+            return None
+        # When a GN library like `rustc_library("lib") { crate_name = "foo" }` is folded
+        # into `rustc_library(name = "foo")`, the migrated GN target name supplies `foo`.
+        if not cur_vals and cur_name and cur_name.replace("-", "_") == expected:
             return None
         return {
             "source": "gn_attr_parity",
@@ -2557,7 +2662,7 @@ def parse_bazel_package_targets(bazel_path, bazel_rel):
 # allowing `if (is_host)` / `else` toolchain guards required by `bazel_host_tool()` or
 # `bazel_ffx_tool()` (whose underlying `bazel_host_tool` template in
 # //build/bazel/bazel_host_tool.gni asserts `is_host`) and companion forwarding groups.
-def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
+def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after, before_bz=None):
     if not before or not after:
         return []
     above_after = after.split("## BAZEL2GN SENTINEL", 1)[0]
@@ -2566,7 +2671,9 @@ def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
     bht_pat = r'\b(?:bazel_host_tool|bazel_py_host_tool|bazel_ffx_tool)\(\s*"([^"$]+)"\s*\)'
     bht_names_after = set(re.findall(bht_pat, above_code))
     if not bht_names_after:
-        return check_unrequested_gn_conditions(gn_rel, pkg, before, after)
+        return check_unrequested_gn_conditions(
+            gn_rel, pkg, before, after, before_bz=before_bz
+        )
     bht_names_before = set(re.findall(bht_pat, before_code))
     new_bht_names = bht_names_after - bht_names_before
     after_above_targets = targets(above_after)
@@ -2606,6 +2713,10 @@ def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
                 continue
             if is_bazel_test_suite_inner_guard(
                 pkg, new_info, cond, cond_line, above_after
+            ):
+                continue
+            if is_bazel_package_default_toolchain_guard(
+                tname, new_info, cond, cond_line, above_after
             ):
                 continue
             if is_migrated_host_tool and cond in HOST_TOOLCHAIN_GN_CONDS:
@@ -2946,6 +3057,7 @@ findings = []
 for pkg in sorted(d for d in dirs if d):
     findings.extend(check_undeclared_cc_local_headers(pkg))
     gn_rel = f"{pkg}/BUILD.gn"
+    pkg_base = change_base
     before = git_show(change_base, gn_rel)
     now_path = os.path.join(workdir, gn_rel)
     after = open(now_path, encoding="utf-8").read() if os.path.isfile(now_path) else None
@@ -2960,6 +3072,7 @@ for pkg in sorted(d for d in dirs if d):
             )
         ):
             before = prev_gn
+            pkg_base = "HEAD~1"
     if not before:
         continue
     new_targets = targets(after)
@@ -2967,10 +3080,28 @@ for pkg in sorted(d for d in dirs if d):
     before_top_lists = parse_gn_top_list_vars(before)
     bazel_rel = f"{pkg}/BUILD.bazel"
     bazel_path = os.path.join(workdir, bazel_rel)
+    before_bazel_src = git(["show", f"{pkg_base}:{bazel_rel}"])
+    if (
+        before_bazel_src is not None
+        and os.path.isfile(bazel_path)
+        and head_subj.startswith(MIGRATION_SUBJECT_PREFIXES)
+    ):
+        try:
+            cur_bz_src = open(bazel_path, encoding="utf-8").read()
+        except OSError:
+            cur_bz_src = None
+        if before_bazel_src == cur_bz_src:
+            prev_bz = git(["show", f"HEAD~1:{bazel_rel}"])
+            if prev_bz is not None and prev_bz != cur_bz_src:
+                before_bazel_src = prev_bz
     bazel_tree, bazel_lines, top_vars, bazel_targets, has_bazel_test_rule = (
         parse_bazel_package_targets(bazel_path, bazel_rel)
     )
-    findings.extend(check_gn_conditions_with_host_tools(gn_rel, pkg, before, after))
+    findings.extend(
+        check_gn_conditions_with_host_tools(
+            gn_rel, pkg, before, after, before_bz=before_bazel_src
+        )
+    )
     findings.extend(check_redundant_gn_host_tool_testonly_false(gn_rel, before, after))
     for name, (tmpl, line, body) in sorted(before_targets.items()):
         if tmpl == "config":
@@ -3198,8 +3329,10 @@ for pkg in sorted(d for d in dirs if d):
                     not cur_by_name or (cur_by_name[0] != tmpl and cur_by_bt[0] == tmpl)
                 ):
                     cur = cur_by_bt
+                    cur_name = bt_name
                 else:
                     cur = cur_by_name or cur_by_bt
+                    cur_name = name if cur_by_name else bt_name
                 cur_top = parse_gn_top_attrs(cur[2], after_top_lists) if cur else None
                 dropped_name = check_custom_output_or_crate_name_dropped(
                     pkg,
@@ -3213,6 +3346,7 @@ for pkg in sorted(d for d in dirs if d):
                     cur,
                     cur_top,
                     bt_name=bt_name,
+                    cur_name=cur_name,
                 )
                 if dropped_name:
                     findings.append(dropped_name)

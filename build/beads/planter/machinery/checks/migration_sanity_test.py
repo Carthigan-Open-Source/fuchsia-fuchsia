@@ -2359,6 +2359,88 @@ class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
             self.assertEqual(len(err_hits), 1, post)
             self.assertIn("subrepos/acme/consumer/c.cc", err_hits[0]["message"])
 
+    def test_gn_target_type_parity_resolves_local_template_with_side_targets(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/pkg/BUILD.gn": HEADER
+                    + 'template("helper_comp") {\n'
+                    + '  _cml = "${target_name}_cml"\n'
+                    + "  generated_file(_cml) {\n"
+                    + '    outputs = [ "${target_gen_dir}/${target_name}.cml" ]\n'
+                    + '    contents = "{}"\n'
+                    + "  }\n"
+                    + "  fuchsia_component(target_name) {\n"
+                    + '    manifest_deps = [ ":${_cml}" ]\n'
+                    + "  }\n"
+                    + "}\n"
+                    + 'template("pkg_wrap") {\n'
+                    + '  _comp = "${target_name}_comp"\n'
+                    + "  helper_comp(_comp) {}\n"
+                    + "  fuchsia_test_package(target_name) {\n"
+                    + '    deps = [ ":${_comp}" ]\n'
+                    + "  }\n"
+                    + "}\n"
+                    + 'pkg_wrap("my_test_pkg") {}\n'
+                    + 'template("lib_with_gen") {\n'
+                    + '  action("${target_name}_gen") {}\n'
+                    + "  source_set(target_name) {\n"
+                    + '    sources = [ "a.cc" ]\n'
+                    + "  }\n"
+                    + "}\n"
+                    + 'lib_with_gen("my_lib") {}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/pkg/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                + 'fx_cc_library(name = "my_lib", srcs = ["a.cc"])\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/pkg/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'fuchsia_component("my_test_pkg_comp") {\n'
+                + '  manifest = "meta/comp.cml"\n'
+                + "}\n"
+                + 'fuchsia_test_package("my_test_pkg") {\n'
+                + '  deps = [ ":my_test_pkg_comp" ]\n'
+                + "}\n"
+                + 'static_library("my_lib") {\n'
+                + '  sources = [ "a.cc" ]\n'
+                + "}\n",
+            )
+            findings = _run_check_script(
+                "gn_target_type_parity.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                ["src/pkg/BUILD.bazel", "src/pkg/BUILD.gn"],
+            )
+            self.assertEqual(
+                [
+                    (f["category"], f["file"], f["message"].splitlines()[0])
+                    for f in findings
+                ],
+                [
+                    (
+                        "source_set_became_static_library",
+                        "src/pkg/BUILD.gn",
+                        "`//src/pkg:my_lib` was a GN `source_set()` and is now a `static_library()`. "
+                        "A static_library only links the objects that resolve undefined symbols, so "
+                        "GN dependents silently lose static initializers and other unreferenced "
+                        "objects of this library.",
+                    )
+                ],
+                findings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

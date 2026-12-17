@@ -36,6 +36,68 @@ class PlanterCheckLibTest(unittest.TestCase):
         self.assertIn("declare_args", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertEqual(pcl.NOT_TARGETS, pcl.GN_NON_TARGET_KEYWORDS)
 
+    def test_parse_bazel2gn_rule_map_resolves_go_consts(self):
+        constants_go = textwrap.dedent(
+            """\
+            package bazel2gn
+
+            const noGNEquivalent = "__NO_GN_EQUIVALENT__"
+
+            var bazelRuleToGNTemplate = map[string]string{
+            \t"fx_cc_library": "static_library",
+            \t// Constant defined in sibling Go file:
+            \tccLinkStubFromIfsFileRule: "ifs_shared_library",
+            \tinternalFxTestComponentRule: "fuchsia_test_component",
+            \t"fx_test": noGNEquivalent,
+            \tbazelOnlyCustomRule: noGNEquivalent,
+            }
+            """
+        )
+        ifs_go = textwrap.dedent(
+            """\
+            package bazel2gn
+
+            const ccLinkStubFromIfsFileRule = "cc_link_stub_from_ifs_file"
+            const (
+            \tinternalFxTestComponentRule = "$fx_test_component"
+            \tbazelOnlyCustomRule = "bazel_only_custom"
+            )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            b2gn_dir = os.path.join(tmpdir, "build", "tools", "bazel2gn")
+            os.makedirs(b2gn_dir, exist_ok=True)
+            with open(
+                os.path.join(b2gn_dir, "constants.go"), "w", encoding="utf-8"
+            ) as f:
+                f.write(constants_go)
+            with open(
+                os.path.join(b2gn_dir, "ifs_shared_library.go"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(ifs_go)
+            with open(
+                os.path.join(b2gn_dir, "ifs_shared_library_test.go"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'package bazel2gn\nconst testOnlyRule = "ignored_rule"\n'
+                )
+            combined = pcl.read_bazel2gn_go_sources(tmpdir)
+            self.assertNotIn("ignored_rule", combined)
+            rule_map = pcl.parse_bazel2gn_rule_map(combined)
+            self.assertEqual(
+                rule_map,
+                {
+                    "fx_cc_library": "static_library",
+                    "cc_link_stub_from_ifs_file": "ifs_shared_library",
+                    "fx_test": "noGNEquivalent",
+                    "bazel_only_custom": "noGNEquivalent",
+                },
+            )
+
     def test_emit_and_emit_json(self):
         findings = []
         with mock.patch.dict(os.environ, {"PLANTER_CHECK_NAME": "my_check"}):

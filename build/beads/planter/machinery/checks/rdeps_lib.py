@@ -138,6 +138,7 @@ GN_PACKAGE_TEMPLATES = {
     "fuchsia_driver_package",
 }
 BAZEL_GN_SYNCED_TEST_RULES = {
+    "fuzzer_package",
     "rustc_test",
     "host_rustc_test",
     "go_test",
@@ -2885,7 +2886,12 @@ def parse_package_bazel_targets(tree, src_lines):
                 testonly_targets.add(tname)
             if func in SHARD_RULES:
                 shard_targets.add(tname)
-            if func in ("fx_package", "fuchsia_package", "fx_unittest_package"):
+            if func in (
+                "fuzzer_package",
+                "fx_package",
+                "fuchsia_package",
+                "fx_unittest_package",
+            ):
                 package_targets.add(tname)
             if func in BAZEL_GN_SYNCED_TEST_RULES:
                 test_rule_targets.add(tname)
