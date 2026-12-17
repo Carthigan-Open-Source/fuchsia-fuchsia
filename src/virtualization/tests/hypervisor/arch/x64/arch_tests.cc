@@ -469,19 +469,31 @@ TEST(Guest, VcpuExtendedRegisters) {
   // Guest sets xmm0.
   ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
 
-  // Clear host xmm0.
-  __asm__("xorps %%xmm0, %%xmm0" ::: "xmm0");
+  // Clear host xmm0 and enter the guest directly through `EnterVcpuWithHostExtRegs` so compiler
+  // code generation and gtest helpers cannot clobber caller-saved xmm0 around `zx_vcpu_enter`.
+  // Zero xmm0 with default MXCSR (0x1f80) and x87 FCW (0x037f) keeps default host state covered
+  // alongside the non-zero host state tests below.
+  constexpr uint32_t kDefaultMxcsr = 0x1f80u;
+  constexpr uint16_t kDefaultFcw = 0x037fu;
+  const HostExtRegs host_in = {
+      .xmm0 = {0u, 0u},
+      .mxcsr = kDefaultMxcsr,
+      .fcw = kDefaultFcw,
+  };
+  HostExtRegs host_out = {};
+  zx_port_packet_t packet = {};
 
   // Guest reads xmm0 into rax:rbx.
-  ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
+  ASSERT_EQ(EnterVcpuWithHostExtRegs(test.vcpu.get(), &packet, &host_in, &host_out), ZX_OK);
+  EXPECT_EQ(packet.type, ZX_PKT_TYPE_GUEST_MEM);
+  EXPECT_EQ(packet.guest_mem.addr, static_cast<zx_gpaddr_t>(EXIT_TEST_ADDR));
+  EXPECT_EQ(packet.guest_mem.default_operand_size, 4u);
 
-  // Check that the host xmm0 is restored to zero.
-  bool xmm0_is_zero;
-  __asm__(
-      "ptest %%xmm0, %%xmm0\n"
-      "sete %0"
-      : "=q"(xmm0_is_zero));
-  EXPECT_TRUE(xmm0_is_zero);
+  // Check that host xmm0, MXCSR, and x87 FCW remain unchanged across the VM exit.
+  EXPECT_EQ(host_out.xmm0[0], host_in.xmm0[0]);
+  EXPECT_EQ(host_out.xmm0[1], host_in.xmm0[1]);
+  EXPECT_EQ(host_out.mxcsr, host_in.mxcsr);
+  EXPECT_EQ(host_out.fcw, host_in.fcw);
 
   zx_vcpu_state_t vcpu_state;
   ASSERT_EQ(test.vcpu.read_state(ZX_VCPU_STATE, &vcpu_state, sizeof(vcpu_state)), ZX_OK);
