@@ -2707,16 +2707,34 @@ async fn test_multi_fifo_transfer_respects_probed_fifo_depth() {
                     // RXFTLR must never exceed fifo_depth - 1 (63).
                     assert!(rxftlr < 64, "RXFTLR {rxftlr} exceeded 64-entry FIFO");
                     if irq_count == 1 {
-                        // First fill is capped at fifo_depth - 1 (63 bytes, last byte 62), so
-                        // TXEIM must remain unmasked for the remaining 37 TX bytes.
-                        assert_eq!(read_reg(&drv.mapping, 0x60), 62); // DR0
-                        assert_ne!(imr & 0x01, 0, "expected TXEIM set after 63-byte first fill");
+                        // First fill writes a full FIFO (64 bytes, last byte 63). With 64 bytes
+                        // in flight, TXEIM is masked until RX drains while RXFIM stays armed.
+                        assert_eq!(read_reg(&drv.mapping, 0x60), 63); // DR0
+                        assert_eq!(
+                            imr & 0x01,
+                            0,
+                            "expected TXEIM cleared at 64-byte in-flight limit"
+                        );
+                        assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
                         assert_eq!(rxftlr, 31);
                     } else if irq_count == 2 {
-                        // Second fill writes the remaining 37 TX bytes (last byte 99) and masks
-                        // TXEIM.
+                        // After draining 32 RX bytes, 32 bytes remain in flight, so the second
+                        // fill writes 32 TX bytes (last byte 95) to keep total in-flight bytes at
+                        // 64, leaving 4 TX bytes remaining and TXEIM masked.
+                        assert_eq!(read_reg(&drv.mapping, 0x60), 95); // DR0
+                        assert_eq!(
+                            imr & 0x01,
+                            0,
+                            "expected TXEIM cleared at 64-byte in-flight limit"
+                        );
+                        assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
+                        assert_eq!(rxftlr, 31);
+                    } else if irq_count == 3 {
+                        // Third fill writes the remaining 4 TX bytes (last byte 99) and keeps
+                        // TXEIM masked.
                         assert_eq!(read_reg(&drv.mapping, 0x60), 99); // DR0
                         assert_eq!(imr & 0x01, 0, "expected TXEIM cleared after final TX fill");
+                        assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
                     }
                     if rxftlr == 31 {
                         saw_rxftlr_half_fifo = true;
@@ -2757,6 +2775,148 @@ async fn test_multi_fifo_transfer_respects_probed_fifo_depth() {
     write_reg(&drv.mapping, 0x18, 0);
     drv.transfer().await;
     assert_eq!(read_reg(&drv.mapping, 0x18), 32); // TXFTLR = fifo_depth / 2
+
+    drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_multi_fifo_transfer_zero_rx_headroom_boundary() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
+    let drv = env.start().await;
+    drv.set_fifo_depth(64).await;
+
+    // Complete a small transfer first so the virtual interrupt is in NEEDACK (`irq_needs_ack =
+    // true`) and `VIRTUAL_INTERRUPT_UNTRIGGERED` stays clear until each `wait_for_interrupt()`.
+    drv.transfer().await;
+
+    // Issue a 100-byte exchange with both FIFOs empty to start.
+    let txdata: Vec<u8> = (0u8..100).collect();
+    write_reg(&drv.mapping, 0x20, 0); // TXFLR
+    write_reg(&drv.mapping, 0x24, 0); // RXFLR
+    write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+
+    let mut irq_count = 0usize;
+
+    let response = {
+        let mut exchange_future = std::pin::pin!(drv.client.exchange_vector(0, &txdata));
+        loop {
+            let untriggered = std::pin::pin!(fasync::OnSignals::new(
+                &drv.env.irq,
+                zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED,
+            ));
+            match future::select(exchange_future, untriggered).await {
+                Either::Left((res, _)) => break res,
+                Either::Right((res, rem)) => {
+                    res.expect("Failed to wait for untriggered signal");
+                    exchange_future = rem;
+                    irq_count += 1;
+
+                    let imr = read_reg(&drv.mapping, 0x2c);
+                    let rxftlr = read_reg(&drv.mapping, 0x1c);
+
+                    match irq_count {
+                        1 => {
+                            // First fill writes a full FIFO (64 bytes, last byte 63), bringing
+                            // in_flight to 64 and masking TXEIM while keeping RXFIM armed.
+                            assert_eq!(read_reg(&drv.mapping, 0x60), 63); // DR0
+                            assert_eq!(
+                                imr & 0x01,
+                                0,
+                                "expected TXEIM cleared at 64-byte in-flight limit"
+                            );
+                            assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
+                            assert_eq!(rxftlr, 31);
+
+                            // Trigger an interrupt while RXFLR stays 0 and TXFLR is 0 to exercise
+                            // the zero-headroom (`rx_safe_free == 0`) boundary.
+                            write_reg(&drv.mapping, 0x60, 0xee); // DR0 sentinel
+                            write_reg(&drv.mapping, 0x20, 0); // TXFLR
+                            write_reg(&drv.mapping, 0x24, 0); // RXFLR
+                            write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+                        }
+                        2 => {
+                            // With in_flight == 64 and RXFLR == 0, rx_safe_free is 0: no TX bytes
+                            // are written (DR0 sentinel is preserved) and TXEIM stays masked.
+                            assert_eq!(read_reg(&drv.mapping, 0x60), 0xee); // DR0 untouched
+                            assert_eq!(
+                                imr & 0x01,
+                                0,
+                                "expected TXEIM masked with zero RX headroom"
+                            );
+                            assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
+                            assert_eq!(rxftlr, 31);
+
+                            // Drain 32 RX bytes via RXFIS while TXFLR still reports 33 entries
+                            // (e.g. 1-word TXFLR CDC lag), so tx_free (31) < rx_safe_free (32).
+                            write_reg(&drv.mapping, 0x60, 0xab); // DR0 for RX drain
+                            write_reg(&drv.mapping, 0x20, 33); // TXFLR
+                            write_reg(&drv.mapping, 0x24, 32); // RXFLR
+                            write_reg(&drv.mapping, 0x30, 0x10); // ISR.RXFIS
+                        }
+                        3 => {
+                            // TX fill is limited by tx_free (31 bytes, last byte 94), leaving 63
+                            // bytes in flight (< 64), so TXEIM is re-enabled.
+                            assert_eq!(read_reg(&drv.mapping, 0x60), 94); // DR0
+                            assert_ne!(
+                                imr & 0x01,
+                                0,
+                                "expected TXEIM set while below in-flight limit"
+                            );
+                            assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
+                            assert_eq!(rxftlr, 31);
+
+                            // Keep RXFLR == 0 on the follow-up TXEIS so rx_safe_free (1) caps the
+                            // fill and brings in_flight back to 64.
+                            write_reg(&drv.mapping, 0x20, 0); // TXFLR
+                            write_reg(&drv.mapping, 0x24, 0); // RXFLR
+                            write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+                        }
+                        4 => {
+                            // Only 1 TX byte (byte 95) fits before hitting in_flight == 64; TXEIM
+                            // is masked immediately so TXEIS cannot stay asserted across ack.
+                            assert_eq!(read_reg(&drv.mapping, 0x60), 95); // DR0
+                            assert_eq!(
+                                imr & 0x01,
+                                0,
+                                "expected TXEIM cleared at 64-byte in-flight limit"
+                            );
+                            assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
+                            assert_eq!(rxftlr, 31);
+
+                            write_reg(&drv.mapping, 0x60, 0xab); // DR0 for RX drain
+                            write_reg(&drv.mapping, 0x20, 0); // TXFLR
+                            write_reg(&drv.mapping, 0x24, 32); // RXFLR
+                            write_reg(&drv.mapping, 0x30, 0x10); // ISR.RXFIS
+                        }
+                        5 => {
+                            // Draining 32 RX bytes lets the driver write the remaining 4 TX bytes
+                            // (last byte 99), leaving 36 RX bytes to drain.
+                            assert_eq!(read_reg(&drv.mapping, 0x60), 99); // DR0
+                            assert_eq!(imr & 0x01, 0, "expected TXEIM cleared after final TX fill");
+                            assert_ne!(imr & 0x10, 0, "expected RXFIM set while RX bytes remain");
+                            assert_eq!(rxftlr, 35);
+
+                            write_reg(&drv.mapping, 0x60, 0xab); // DR0 for final RX drain
+                            write_reg(&drv.mapping, 0x20, 0); // TXFLR
+                            write_reg(&drv.mapping, 0x24, 36); // RXFLR
+                            write_reg(&drv.mapping, 0x30, 0x10); // ISR.RXFIS
+                        }
+                        _ => panic!("unexpected interrupt count {irq_count}"),
+                    }
+
+                    drv.env
+                        .irq
+                        .trigger(zx::BootInstant::from_nanos(irq_count as i64 + 1))
+                        .expect("Failed to trigger follow-up IRQ");
+                }
+            }
+        }
+    };
+
+    let data = response.expect("FIDL call failed").expect("exchange_vector failed").rxdata;
+    assert_eq!(data, vec![0xab; 100]);
+    assert_eq!(irq_count, 5);
+    assert_eq!(read_reg(&drv.mapping, 0x2c), 0); // IMR masked on completion
 
     drv.stop().await;
 }
