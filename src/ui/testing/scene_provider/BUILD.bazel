@@ -80,10 +80,11 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
-fx_cc_test_binary(
-    name = "scene_provider_unittest",
-    srcs = ["scene_provider_unittest.cc"],
-    tags = ["manual"],
+fx_cc_library(
+    name = "test_fixture",
+    testonly = True,
+    srcs = ["scene_provider_test_fixture.cc"],
+    hdrs = ["scene_provider_test_fixture.h"],
     # Uses Fuchsia-only Zircon/FIDL headers and deps via :lib and //sdk/lib/component.
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -91,17 +92,33 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
-        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
-        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
         "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
         "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/outgoing/cpp",
-        "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
         "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "scene_provider_unittest",
+    srcs = ["scene_provider_unittest.cc"],
+    tags = ["manual"],
+    # Uses Fuchsia-only Zircon/FIDL headers and deps via :test_fixture.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":test_fixture",
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
+        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",
     ],
@@ -111,4 +128,25 @@ fx_unittest_package(
     name = "scene-provider-tests",
     max_log_severity = "ERROR",
     unit_tests = [":scene_provider_unittest"],
+)
+
+fx_cc_test_binary(
+    name = "scene_provider_death_unittest",
+    srcs = ["scene_provider_death_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    tags = ["manual"],
+    # Uses Fuchsia-only Zircon/FIDL headers and deps via :test_fixture.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":test_fixture",
+        "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "scene-provider-death-tests",
+    max_log_severity = "FATAL",
+    unit_tests = [":scene_provider_death_unittest"],
 )
