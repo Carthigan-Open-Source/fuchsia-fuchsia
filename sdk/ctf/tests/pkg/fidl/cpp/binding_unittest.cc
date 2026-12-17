@@ -4,6 +4,10 @@
 
 #include "lib/fidl/cpp/binding.h"
 
+#include <lib/fidl/cpp/transaction_header.h>
+#include <lib/zx/eventpair.h>
+
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -286,6 +290,61 @@ TEST(Binding, PeerClosedBeforeBindingAndBindingErrorHandlerSet) {
   EXPECT_TRUE(binding.has_error_handler());
   loop.RunUntilIdle();
   EXPECT_EQ(1, error_count);
+}
+
+class UnexpectedCallFrobinator : public test::FrobinatorImpl {
+ public:
+  void Frob(std::string value) override { ADD_FAILURE("Frob called unexpectedly"); }
+  void SendEventHandle(zx::event event) override {
+    ADD_FAILURE("SendEventHandle called unexpectedly");
+  }
+};
+
+TEST(Binding, HeaderOnlyRequestRejectedWhenPayloadExpected) {
+  UnexpectedCallFrobinator impl;
+  fidl::test::frobinator::Frobinator_Stub stub(&impl);
+  // Use an exact 16-byte heap allocation so any out-of-bounds read past the
+  // header is caught immediately under ASan.
+  auto header = std::make_unique<fidl_message_header_t>();
+  fidl::InitTxnHeader(header.get(), 0, fidl::test::frobinator::internal::kFrobinator_Frob_Ordinal,
+                      fidl::MessageDynamicFlags::kStrictMethod);
+  HLCPPIncomingMessage message(
+      BytePart(reinterpret_cast<uint8_t*>(header.get()), sizeof(*header), sizeof(*header)),
+      HandleInfoPart());
+  EXPECT_EQ(ZX_ERR_BUFFER_TOO_SMALL,
+            stub.Dispatch_(std::move(message), internal::PendingResponse()));
+}
+
+TEST(Binding, HeaderOnlyRequestWithHandleClosesHandle) {
+  fidl::test::AsyncLoopForTest loop;
+  InterfaceHandle<fidl::test::frobinator::Frobinator> handle;
+  UnexpectedCallFrobinator impl;
+  Binding<fidl::test::frobinator::Frobinator> binding(&impl, handle.NewRequest());
+
+  int error_count = 0;
+  binding.set_error_handler([&error_count, &binding](zx_status_t status) {
+    EXPECT_EQ(ZX_ERR_BUFFER_TOO_SMALL, status);
+    ++error_count;
+    EXPECT_FALSE(binding.is_bound());
+  });
+
+  zx::eventpair ep1, ep2;
+  ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &ep1, &ep2));
+  zx_handle_t raw_handle = ep1.release();
+
+  fidl_message_header_t header = {};
+  fidl::InitTxnHeader(&header, 0,
+                      fidl::test::frobinator::internal::kFrobinator_SendEventHandle_Ordinal,
+                      fidl::MessageDynamicFlags::kStrictMethod);
+  ASSERT_EQ(ZX_OK, handle.channel().write(0, &header, sizeof(header), &raw_handle, 1));
+
+  loop.RunUntilIdle();
+  EXPECT_EQ(1, error_count);
+  EXPECT_FALSE(binding.is_bound());
+
+  zx_signals_t observed = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, ep2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed));
+  EXPECT_TRUE((observed & ZX_EVENTPAIR_PEER_CLOSED) != 0);
 }
 
 }  // namespace

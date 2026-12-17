@@ -1193,16 +1193,15 @@ zx_status_t OnlyCppAndDeps_Stub::Dispatch_(
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  if (!message.has_only_header()) {
-    if (request_type == nullptr) {
-      return ZX_ERR_NOT_SUPPORTED;
-    }
+  if (request_type != nullptr) {
     const char* error_msg = nullptr;
     zx_status_t status = message.Decode(request_type, &error_msg);
     if (status != ZX_OK) {
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
+  } else if (!message.has_only_header()) {
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
   if (response.needs_response() != needs_response) {
@@ -1487,16 +1486,15 @@ zx_status_t DenyEachBinding_Stub::Dispatch_(
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  if (!message.has_only_header()) {
-    if (request_type == nullptr) {
-      return ZX_ERR_NOT_SUPPORTED;
-    }
+  if (request_type != nullptr) {
     const char* error_msg = nullptr;
     zx_status_t status = message.Decode(request_type, &error_msg);
     if (status != ZX_OK) {
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
+  } else if (!message.has_only_header()) {
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
   if (response.needs_response() != needs_response) {
@@ -1661,16 +1659,15 @@ zx_status_t Allowed_Stub::Dispatch_(
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  if (!message.has_only_header()) {
-    if (request_type == nullptr) {
-      return ZX_ERR_NOT_SUPPORTED;
-    }
+  if (request_type != nullptr) {
     const char* error_msg = nullptr;
     zx_status_t status = message.Decode(request_type, &error_msg);
     if (status != ZX_OK) {
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
+  } else if (!message.has_only_header()) {
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
   if (response.needs_response() != needs_response) {
@@ -1778,16 +1775,15 @@ zx_status_t ImportsSameNameContext_Stub::Dispatch_(
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  if (!message.has_only_header()) {
-    if (request_type == nullptr) {
-      return ZX_ERR_NOT_SUPPORTED;
-    }
+  if (request_type != nullptr) {
     const char* error_msg = nullptr;
     zx_status_t status = message.Decode(request_type, &error_msg);
     if (status != ZX_OK) {
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
+  } else if (!message.has_only_header()) {
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
   if (response.needs_response() != needs_response) {
