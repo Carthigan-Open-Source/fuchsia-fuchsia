@@ -19,6 +19,7 @@
 #include "src/developer/forensics/feedback/attachments/previous_boot_inspect.h"
 #include "src/developer/forensics/feedback/attachments/process_tree.h"
 #include "src/developer/forensics/feedback/attachments/provider.h"
+#include "src/developer/forensics/feedback/attachments/zxdump.h"
 #include "src/developer/forensics/feedback_data/inspect_data_budget.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
 #include "src/developer/forensics/utils/redact/redactor.h"
@@ -56,6 +57,7 @@ class AttachmentProviders {
   FileBackedProvider previous_boot_serial_log_;
   FileBackedProvider kernel_boot_options_;
   ProcessTree process_tree_;
+  StarnixDump starnix_dump_;
 
   std::set<std::string> allowlist_;
   AttachmentManager attachment_manager_;

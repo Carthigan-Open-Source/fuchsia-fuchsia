@@ -165,6 +165,7 @@ if (is_fuchsia) {
       "//src/developer/forensics/feedback/attachments:kernel_log",
       "//src/developer/forensics/feedback/attachments:previous_boot_inspect",
       "//src/developer/forensics/feedback/attachments:process_tree",
+      "//src/developer/forensics/feedback/attachments:zxdump",
       "//src/developer/forensics/feedback_data:inspect_budget",
       "//src/developer/forensics/utils/cobalt",
       "//src/developer/forensics/utils/redact",

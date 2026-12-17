@@ -21,10 +21,10 @@ struct ArchiveFileStats {
 };
 
 // Bundles filenames and contents into a ZIP archive using DEFLATE by default.
-// Entries in `uncompressed_files` use ZIP STORE mode instead.
+// Entries in `allowed_uncompressed_files` use ZIP STORE mode instead.
 bool Archive(const std::map<std::string, std::string>& files, fsl::SizedVmo* archive,
              std::map<std::string, ArchiveFileStats>* file_to_size_stats = nullptr,
-             const std::set<std::string>& uncompressed_files = {});
+             const std::set<std::string>& allowed_uncompressed_files = {});
 
 // Unpack a ZIP archive into a map of filenames to string content.
 bool Unpack(const fuchsia_mem::Buffer& archive, std::map<std::string, std::string>* files);

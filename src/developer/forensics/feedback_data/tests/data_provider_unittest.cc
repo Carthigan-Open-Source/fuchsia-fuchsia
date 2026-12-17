@@ -17,12 +17,14 @@
 #include <zircon/types.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
+#include <contrib/minizip/unzip.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -37,6 +39,8 @@
 #include "src/developer/forensics/testing/stubs/cobalt_logger_factory.h"
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/archive.h"
+#include "src/lib/files/file.h"
+#include "src/lib/files/scoped_temp_dir.h"
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/lib/timekeeper/test_clock.h"
 #include "src/lib/uuid/uuid.h"
@@ -80,7 +84,8 @@ class DataProviderTest : public UnitTestFixture {
       const std::set<std::string>& default_snapshot_annotations = kDefaultAnnotations,
       const feedback::AttachmentKeys& attachment_allowlist = {},
       const std::map<std::string, ErrorOrString>& startup_annotations = {},
-      const std::vector<feedback::AttachmentProvider*>& attachment_providers = {}) {
+      const std::vector<feedback::AttachmentProvider*>& attachment_providers = {},
+      const std::vector<feedback::AttachmentProvider*>& opt_in_attachment_providers = {}) {
     std::set<std::string> allowlist;
     for (const auto& [k, v] : startup_annotations) {
       allowlist.insert(k);
@@ -88,7 +93,8 @@ class DataProviderTest : public UnitTestFixture {
     annotation_manager_ =
         std::make_unique<feedback::AnnotationManager>(dispatcher(), allowlist, startup_annotations);
     attachment_manager_ = std::make_unique<feedback::AttachmentManager>(
-        dispatcher(), &clock_, attachment_allowlist, attachment_providers);
+        dispatcher(), &clock_, attachment_allowlist, attachment_providers,
+        opt_in_attachment_providers);
     data_provider_ = std::make_unique<DataProvider>(
         dispatcher(), services(), &clock_, &redactor_, default_snapshot_annotations,
         attachment_allowlist, cobalt_.get(), annotation_manager_.get(), attachment_manager_.get(),
@@ -468,6 +474,86 @@ TEST_F(DataProviderTest, GetSnapshotInternalUsesUuid) {
   EXPECT_NE(unpacked_attachments.find(kAttachmentMetadata), unpacked_attachments.end());
   EXPECT_TRUE(cpp23::contains(unpacked_attachments[kAttachmentMetadata],
                               R"("snapshot_uuid": "test-uuid")"));
+}
+
+uLong GetZipCompressionMethod(const fuchsia_mem::Buffer& archive, const std::string& filename) {
+  std::vector<uint8_t> bytes(archive.size());
+  FX_CHECK(archive.vmo().read(bytes.data(), 0, bytes.size()) == ZX_OK);
+
+  files::ScopedTempDir tmp_dir;
+  std::string archive_path;
+  FX_CHECK(tmp_dir.NewTempFile(&archive_path));
+  FX_CHECK(
+      files::WriteFile(archive_path, reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+
+  unzFile uf = unzOpen64(archive_path.c_str());
+  FX_CHECK(uf != nullptr);
+  FX_CHECK(unzLocateFile(uf, filename.c_str(), /*iCaseSensitivity=*/1) == UNZ_OK);
+
+  unz_file_info64 file_info;
+  FX_CHECK(unzGetCurrentFileInfo64(uf, &file_info, nullptr, 0, nullptr, 0, nullptr, 0) == UNZ_OK);
+  FX_CHECK(unzClose(uf) == UNZ_OK);
+  return file_info.compression_method;
+}
+
+TEST_F(DataProviderTest, GetSnapshotIncludesStarnixZxdumpWhenRequested) {
+  const std::string binary_zxdump("\x28\xb5\x2f\xfd\x00\x01\xff\xfe", 8);
+  StubAttachmentProvider zxdump_provider(kAttachmentStarnixZxdump, "timed_out");
+
+  SetUpDataProvider(kDefaultAnnotations, /*attachment_allowlist=*/{},
+                    /*startup_annotations=*/{}, /*attachment_providers=*/{},
+                    /*opt_in_attachment_providers=*/{&zxdump_provider});
+
+  zx::result endpoints = fidl::CreateEndpoints<fuchsia_feedback::DataProvider>();
+  ASSERT_TRUE(endpoints.is_ok());
+  fidl::ServerBinding<fuchsia_feedback::DataProvider> binding(
+      dispatcher(), std::move(endpoints->server), data_provider_.get(),
+      fidl::kIgnoreBindingClosure);
+  fidl::Client client(std::move(endpoints->client), dispatcher());
+
+  Snapshot snapshot;
+  fuchsia_feedback::GetSnapshotParameters params;
+  params.include_starnix_zxdump(true);
+  client->GetSnapshot(std::move(params))
+      .Then([&snapshot](fidl::Result<fuchsia_feedback::DataProvider::GetSnapshot>& result) {
+        ASSERT_TRUE(result.is_ok());
+        snapshot = std::move(result->snapshot());
+      });
+
+  RunLoopUntilIdle();
+  zxdump_provider.CompleteSuccessfully(binary_zxdump);
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(snapshot.archive().has_value());
+  // ZIP compression method 0 is STORE.
+  EXPECT_EQ(GetZipCompressionMethod(snapshot.archive()->value(), kAttachmentStarnixZxdump), 0ul);
+  EXPECT_EQ(GetZipCompressionMethod(snapshot.archive()->value(), kAttachmentMetadata),
+            static_cast<uLong>(Z_DEFLATED));
+
+  const std::map<std::string, std::string> unpacked = UnpackSnapshot(snapshot);
+  ASSERT_TRUE(unpacked.contains(kAttachmentStarnixZxdump));
+  EXPECT_EQ(unpacked.at(kAttachmentStarnixZxdump), binary_zxdump);
+
+  rapidjson::Document metadata;
+  ASSERT_FALSE(metadata.Parse(unpacked.at(kAttachmentMetadata).c_str()).HasParseError());
+  ASSERT_TRUE(metadata["files"].HasMember(kAttachmentStarnixZxdump));
+  EXPECT_STREQ(metadata["files"][kAttachmentStarnixZxdump]["state"].GetString(), "complete");
+}
+
+TEST_F(DataProviderTest, GetSnapshotOmitsStarnixZxdumpWhenNotRequested) {
+  StubAttachmentProvider zxdump_provider(kAttachmentStarnixZxdump, "unexpected");
+
+  SetUpDataProvider(kDefaultAnnotations, /*attachment_allowlist=*/{},
+                    /*startup_annotations=*/{}, /*attachment_providers=*/{},
+                    /*opt_in_attachment_providers=*/{&zxdump_provider});
+
+  const Snapshot snapshot = GetSnapshot();
+  const std::map<std::string, std::string> unpacked = UnpackSnapshot(snapshot);
+  EXPECT_FALSE(unpacked.contains(kAttachmentStarnixZxdump));
+
+  rapidjson::Document metadata;
+  ASSERT_FALSE(metadata.Parse(unpacked.at(kAttachmentMetadata).c_str()).HasParseError());
+  EXPECT_FALSE(metadata["files"].HasMember(kAttachmentStarnixZxdump));
 }
 
 }  // namespace

@@ -95,6 +95,7 @@ cc_test_executable("attachment_providers_unittest_exe") {
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:zxdump_collector",
     "//src/developer/forensics/utils:errors",
     "//src/developer/forensics/utils:inspect_node_manager",
     "//src/developer/forensics/utils:storage_size",
