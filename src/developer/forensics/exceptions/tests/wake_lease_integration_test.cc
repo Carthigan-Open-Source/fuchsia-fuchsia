@@ -34,17 +34,13 @@ using ::fuchsia_power_broker::ElementInfoProvider;
 using ::fuchsia_power_broker::ElementInfoProviderGetStatusEndpointsResponse;
 using ::fuchsia_power_broker::ElementInfoProviderService;
 using ::fuchsia_power_broker::ElementStatusEndpoint;
-using ::fuchsia_power_broker::LeaseDependency;
-using ::fuchsia_power_broker::LeaseSchema;
 using ::fuchsia_power_broker::Status;
 using ::fuchsia_power_broker::StatusWatchPowerLevelResponse;
-using ::fuchsia_power_broker::Topology;
 using ::fuchsia_power_system::ActivityGovernor;
 using ::fuchsia_power_system::ApplicationActivityLevel;
 using ::fuchsia_power_system::BootControl;
 using ::fuchsia_power_system::ExecutionStateLevel;
 using ::fuchsia_power_system::LeaseToken;
-using ::fuchsia_power_system::PowerElements;
 
 constexpr char kApplicationActivity[] = "application_activity";
 constexpr char kExecutionState[] = "execution_state";
@@ -59,10 +55,6 @@ constexpr uint8_t ToUint(const ExecutionStateLevel value) { return static_cast<u
 // result of |rexpr| to |lhs|. This function exists to check invariants.
 #define ASSIGN_OR_CHECK(lhs, rexpr) \
   ASSIGN_OR_CHECK_IMPL(RESULT_MACROS_CONCAT_NAME(result, __LINE__), lhs, rexpr)
-
-// Same as |ASSIGN_OR_CHECK|, but doesn't attempt to set the result value of |expr| to a variable.
-// Useful for checking a FIDL call that doesn't return a value but can still return an error.
-#define CHECK_RESULT(expr) CHECK_RESULT_IMPL(RESULT_MACROS_CONCAT_NAME(result, __LINE__), expr)
 
 #define ASSIGN_OR_CHECK_IMPL(result, lhs, rexpr) \
   CHECK_RESULT_IMPL(result, rexpr);              \
@@ -107,30 +99,11 @@ std::unique_ptr<WakeLease> CreateWakeLease(async_dispatcher_t* dispatcher) {
                                      std::move(sag_client_end).value());
 }
 
-// Acquires a direct lease on ApplicationActivity at kActive.
+// Takes a lease on ApplicationActivity from SAG. SAG replies once the lease is satisfied.
 zx::eventpair AcquireApplicationActivityLease() {
-  ASSIGN_OR_CHECK(PowerElements power_elements, Connect<ActivityGovernor>()->GetPowerElements());
-  FX_CHECK(power_elements.application_activity().has_value());
-  auto& application_activity = power_elements.application_activity().value();
-  FX_CHECK(application_activity.assertive_dependency_token().has_value());
-
-  zx::event aa_token = std::move(application_activity.assertive_dependency_token()).value();
-
-  zx::eventpair lease_client;
-  zx::eventpair lease_server;
-  FX_CHECK(zx::eventpair::create(0, &lease_client, &lease_server) == ZX_OK);
-
-  LeaseSchema schema;
-  schema.lease_token(std::move(lease_server));
-  schema.lease_name(kBootCompleteIndicator);
-  schema.dependencies().emplace().push_back(LeaseDependency{{
-      .requires_token = std::move(aa_token),
-      .requires_level = ToUint(ApplicationActivityLevel::kActive),
-  }});
-
-  CHECK_RESULT(Connect<Topology>()->Lease(std::move(schema)));
-
-  return lease_client;
+  ASSIGN_OR_CHECK(auto response, Connect<ActivityGovernor>()->TakeApplicationActivityLease(
+                                     {{.name = kBootCompleteIndicator}}));
+  return std::move(response.token());
 }
 
 std::vector<ElementStatusEndpoint> GetStatusEndpoints() {
@@ -172,7 +145,7 @@ uint8_t GetCurrentLevel(const SyncClient<Status>& status_client) {
 using WakeLeaseIntegrationTest = gtest::RealLoopFixture;
 
 TEST_F(WakeLeaseIntegrationTest, AcquiresLease) {
-  // Take an assertive dependency on ApplicationActivity to indicate boot complete, allowing SAG to
+  // Take a lease on ApplicationActivity from SAG to indicate boot complete, allowing SAG to
   // suspend if it deems appropriate. After we've acquired our wake lease using the WakeLease class,
   // we'll drop the lease on ApplicationActivity and check that ExecutionState was held at the
   // kSuspending level (the level that WakeLease has an assertive dependency on).

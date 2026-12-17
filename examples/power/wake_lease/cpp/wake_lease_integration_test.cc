@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fidl/fuchsia.power.broker/cpp/test_base.h>
 #include <fidl/fuchsia.power.system/cpp/test_base.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/async/dispatcher.h>
@@ -29,12 +28,7 @@ namespace {
 
 using fdf_power::testing::FakeSuspendBlocker;
 using fdf_power::testing::FidlBoundServer;
-using fuchsia_power_broker::DependencyToken;
-using fuchsia_power_broker::LeaseDependency;
-using fuchsia_power_broker::LeaseSchema;
-using fuchsia_power_broker::Topology;
 using fuchsia_power_system::ActivityGovernor;
-using fuchsia_power_system::ApplicationActivityLevel;
 using fuchsia_power_system::SuspendBlocker;
 
 class WakeLeaseIntegrationTest : public gtest::RealLoopFixture {
@@ -50,36 +44,18 @@ class WakeLeaseIntegrationTest : public gtest::RealLoopFixture {
 // TODO(b/356953708): This test is currently broken on specific environments.
 // Re-enable once fixed.
 TEST_F(WakeLeaseIntegrationTest, DISABLED_WakeLeaseBlocksSuspend) {
-  auto topology = Connect<Topology>();
   auto activity_governor = Connect<ActivityGovernor>();
 
-  // Take an assertive lease on ApplicationActivity to indicate boot completion.
+  // Take a lease on ApplicationActivity to indicate boot completion.
   // System Activity Governor waits for this signal before handling suspend or resume.
   zx::eventpair activity_lease;
   bool lease_completed = false;
-  activity_governor->GetPowerElements().Then([&](auto& result) {
-    ASSERT_OK(result);
-    ASSERT_TRUE(result->application_activity().has_value());
-    ASSERT_TRUE(result->application_activity()->assertive_dependency_token().has_value());
-    DependencyToken activity_token =
-        std::move(result->application_activity()->assertive_dependency_token().value());
-
-    zx::eventpair lease_server;
-    ASSERT_OK(zx::eventpair::create(0, &activity_lease, &lease_server));
-
-    LeaseSchema schema;
-    schema.lease_token(std::move(lease_server));
-    schema.lease_name("boot-complete-lease");
-    schema.dependencies().emplace().push_back(LeaseDependency{{
-        .requires_token = std::move(activity_token),
-        .requires_level = fidl::ToUnderlying(ApplicationActivityLevel::kActive),
-    }});
-
-    topology->Lease(std::move(schema)).Then([&](auto& lease_result) {
-      ASSERT_OK(lease_result);
-      lease_completed = true;
-    });
-  });
+  activity_governor->TakeApplicationActivityLease({{.name = "boot-complete-lease"}})
+      .Then([&](auto& result) {
+        ASSERT_OK(result);
+        activity_lease = std::move(result->token());
+        lease_completed = true;
+      });
   RunLoopUntil([&] { return lease_completed || HasFatalFailure(); });
   ASSERT_TRUE(lease_completed);
 

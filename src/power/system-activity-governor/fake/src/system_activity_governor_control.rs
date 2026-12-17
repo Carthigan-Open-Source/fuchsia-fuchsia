@@ -27,35 +27,10 @@ type NotifyFn =
 type StateHangingGet =
     HangingGet<fctrl::SystemActivityGovernorState, fctrl::StateWatchResponder, NotifyFn>;
 
-async fn lease_application_activity(
-    topology: &fbroker::TopologyProxy,
-    token: &fbroker::DependencyToken,
-) -> Result<fbroker::LeaseToken> {
-    let (client_token, server_token) = fbroker::LeaseToken::create();
-    topology
-        .lease(fbroker::LeaseSchema {
-            lease_token: Some(server_token),
-            lease_name: Some("application_activity_control".into()),
-            dependencies: Some(vec![fbroker::LeaseDependency {
-                requires_token: Some(token.duplicate_handle(zx::Rights::SAME_RIGHTS)?),
-                requires_level: Some(ApplicationActivityLevel::Active.into_primitive()),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        })
-        .await?
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-
-    Ok(client_token)
-}
-
 pub struct SystemActivityGovernorControl {
-    topology: fbroker::TopologyProxy,
-    application_activity_token: fbroker::DependencyToken,
-
     hanging_get: RefCell<StateHangingGet>,
 
-    application_activity_lease: RefCell<Option<fbroker::LeaseToken>>,
+    application_activity_lease: RefCell<Option<fsystem::LeaseToken>>,
 
     boot_complete: Rc<Mutex<bool>>,
     current_state: Rc<Mutex<fctrl::SystemActivityGovernorState>>,
@@ -67,14 +42,8 @@ pub struct SystemActivityGovernorControl {
 
 impl SystemActivityGovernorControl {
     pub async fn new() -> Rc<Self> {
-        let topology = connect_to_protocol::<fbroker::TopologyMarker>().unwrap();
         let sag_proxy = connect_to_protocol::<fsystem::ActivityGovernorMarker>().unwrap();
-        let sag_power_elements = sag_proxy.get_power_elements().await.unwrap();
-
         let boot_control_proxy = connect_to_protocol::<fsystem::BootControlMarker>().unwrap();
-
-        let application_activity_token =
-            sag_power_elements.application_activity.unwrap().assertive_dependency_token.unwrap();
 
         let boot_complete = Rc::new(Mutex::new(false));
 
@@ -167,8 +136,6 @@ impl SystemActivityGovernorControl {
         .detach();
 
         Rc::new(Self {
-            topology,
-            application_activity_token,
             hanging_get: RefCell::new(hanging_get),
             application_activity_lease: RefCell::new(None),
             boot_complete,
@@ -226,11 +193,10 @@ impl SystemActivityGovernorControl {
         match required_application_activity_level {
             ApplicationActivityLevel::Active => {
                 if self.application_activity_lease.borrow().is_none() {
-                    let lease_token = lease_application_activity(
-                        &self.topology,
-                        &self.application_activity_token,
-                    )
-                    .await?;
+                    let lease_token = self
+                        .sag_proxy
+                        .take_application_activity_lease("application_activity_control")
+                        .await?;
                     if self.required_state.lock().await.application_activity_level
                         == Some(ApplicationActivityLevel::Active)
                     {
