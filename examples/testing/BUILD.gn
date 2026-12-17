@@ -4,8 +4,5 @@
 
 group("hermetic_tests") {
   testonly = true
-  deps = [
-    "realm_proxy:tests",
-    "unittests:hermetic_tests",
-  ]
+  deps = [ "unittests:hermetic_tests" ]
 }

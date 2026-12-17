@@ -7,6 +7,7 @@ package(default_applicable_licenses = ["//:license"])
 exports_files(
     ["meta/realm_client.shard.cml"],
     visibility = [
+        "//examples/testing/realm_proxy:__pkg__",
         "//sdk/ctf/tests:__subpackages__",
         "//src/devices/tests/ctf/basic_driver:__pkg__",
         "//src/diagnostics:__subpackages__",
