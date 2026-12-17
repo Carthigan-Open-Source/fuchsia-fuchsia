@@ -20,6 +20,31 @@ const CONSOLE_PROCESS_NAME: &str = "ffx-target-shell";
 const IO_BUFFER_SIZE: usize = 8192;
 const STDIN_BUFFER_CHUNKS: usize = 4;
 const BROKEN_PIPE_EXIT_CODE: i32 = 141;
+const TRANSPORT_LOST_EXIT_CODE: i32 = 255;
+
+#[derive(Debug)]
+enum RunError {
+    TransportLost(fdomain_client::Error),
+    Fho(fho::Error),
+}
+
+impl From<fho::Error> for RunError {
+    fn from(err: fho::Error) -> Self {
+        Self::Fho(err)
+    }
+}
+
+impl RunError {
+    fn into_fho(self, stderr: &mut dyn std::io::Write) -> fho::Error {
+        match self {
+            Self::TransportLost(err) => {
+                let _ = writeln!(stderr, "{err}");
+                fho::Error::ExitWithCode(TRANSPORT_LOST_EXIT_CODE)
+            }
+            Self::Fho(err) => err,
+        }
+    }
+}
 
 #[derive(FfxTool)]
 pub struct ShellTool {
@@ -43,11 +68,18 @@ impl FfxMain for ShellTool {
             // Put the terminal into raw mode before launching the remote console so non-TTY
             // invocation errors fail cleanly without leaving a remote PTY process behind.
             let stdout = Stdout::raw().map_err(|err| fho::user_error!(err))?;
-            return run_interactive(launcher, move |client| async move {
-                socket_to_stdio::connect_fdomain_socket_to_stdio(client, stdout)
-                    .await
-                    .map_err(|err| fho::bug!(err))
-            })
+            return run_interactive(
+                launcher,
+                move |client| async move {
+                    socket_to_stdio::connect_fdomain_socket_to_stdio(client, stdout).await.map_err(
+                        |err| match fdomain_transport_error_from_chain(err.chain()) {
+                            Some(transport_err) => RunError::TransportLost(transport_err.clone()),
+                            None => RunError::Fho(fho::bug!(err)),
+                        },
+                    )
+                },
+                &mut writer,
+            )
             .await;
         }
 
@@ -58,21 +90,25 @@ impl FfxMain for ShellTool {
 async fn launch_console(
     launcher: &fconsole::LauncherProxy,
     options: fconsole::LaunchOptions,
-) -> fho::Result<i64> {
+) -> Result<i64, RunError> {
     match launcher.launch(options).await {
         Ok(Ok(return_code)) => Ok(return_code),
-        Ok(Err(err)) => Err(fho::bug!("failed to launch console: {err:?}")),
-        Err(err) => Err(fho::bug!(err)),
+        Ok(Err(err)) => Err(RunError::Fho(fho::bug!("failed to launch console: {err:?}"))),
+        Err(err) => match fdomain_transport_error_from_fidl(&err) {
+            Some(transport_err) => Err(RunError::TransportLost(transport_err.clone())),
+            None => Err(RunError::Fho(fho::bug!(err))),
+        },
     }
 }
 
 async fn run_interactive<F, Fut>(
     launcher: fconsole::LauncherProxy,
     connect_stdio: F,
+    writer: &mut SimpleWriter,
 ) -> fho::Result<()>
 where
     F: FnOnce(fdomain_client::Socket) -> Fut,
-    Fut: std::future::Future<Output = fho::Result<()>>,
+    Fut: std::future::Future<Output = Result<(), RunError>>,
 {
     let (client, server) = launcher.domain().create_stream_socket();
     // Keep the local eventpair end alive for the lifetime of the launch so disconnecting from
@@ -87,11 +123,10 @@ where
         ..Default::default()
     };
 
-    let (_exit_code, ()) =
-        futures::future::try_join(launch_console(&launcher, options), connect_stdio(client))
-            .await?;
+    let result =
+        futures::future::try_join(launch_console(&launcher, options), connect_stdio(client)).await;
     drop(local_stopper);
-    Ok(())
+    result.map(|(_exit_code, ())| ()).map_err(|err| err.into_fho(writer.stderr()))
 }
 
 async fn run_non_interactive<R>(
@@ -122,31 +157,33 @@ where
     };
 
     let writer = Mutex::new(writer);
-    let stdout_fut = copy_socket_to_writer(stdout_client, "stdout", |bytes| {
-        let mut guard = writer.lock();
-        write_and_flush(&mut **guard, bytes)
-    });
-    let stderr_fut = copy_socket_to_writer(stderr_client, "stderr", |bytes| {
-        let mut guard = writer.lock();
-        write_and_flush(guard.stderr(), bytes)
-    });
+    let result: Result<i64, RunError> = {
+        let stdout_fut = copy_socket_to_writer(stdout_client, "stdout", |bytes| {
+            let mut guard = writer.lock();
+            write_and_flush(&mut **guard, bytes)
+        });
+        let stderr_fut = copy_socket_to_writer(stderr_client, "stderr", |bytes| {
+            let mut guard = writer.lock();
+            write_and_flush(guard.stderr(), bytes)
+        });
 
-    let launch_fut = launch_console(&launcher, options);
-    let outputs_and_launch = pin!(futures::future::try_join3(launch_fut, stdout_fut, stderr_fut));
-    let stdin_fut = pin!(forward_stdin(stdin_client, stdin));
+        let launch_fut = launch_console(&launcher, options);
+        let outputs_and_launch =
+            pin!(futures::future::try_join3(launch_fut, stdout_fut, stderr_fut));
+        let stdin_fut = pin!(forward_stdin(stdin_client, stdin));
 
-    let exit_code = match futures::future::select(stdin_fut, outputs_and_launch).await {
-        Either::Left((stdin_res, outputs_and_launch)) => {
-            stdin_res?;
-            let (exit_code, (), ()) = outputs_and_launch.await?;
-            exit_code
-        }
-        Either::Right((outputs_res, _stdin_fut)) => {
-            let (exit_code, (), ()) = outputs_res?;
-            exit_code
+        match futures::future::select(stdin_fut, outputs_and_launch).await {
+            Either::Left((Ok(()), outputs_and_launch)) => {
+                outputs_and_launch.await.map(|(exit_code, (), ())| exit_code)
+            }
+            Either::Left((Err(err), _outputs_and_launch)) => Err(err),
+            Either::Right((outputs_res, _stdin_fut)) => {
+                outputs_res.map(|(exit_code, (), ())| exit_code)
+            }
         }
     };
     drop(local_stopper);
+    let exit_code = result.map_err(|err| err.into_fho(writer.into_inner().stderr()))?;
     propagate_exit_code(exit_code)
 }
 
@@ -154,13 +191,15 @@ async fn copy_socket_to_writer(
     mut socket: fdomain_client::Socket,
     stream_name: &str,
     mut write_chunk: impl FnMut(&[u8]) -> fho::Result<()>,
-) -> fho::Result<()> {
+) -> Result<(), RunError> {
     let mut buf = vec![0u8; IO_BUFFER_SIZE];
     loop {
-        let bytes_read = socket
-            .read(&mut buf)
-            .await
-            .map_err(|err| fho::bug!("reading from target {stream_name}: {err}"))?;
+        let bytes_read = socket.read(&mut buf).await.map_err(|err| {
+            match fdomain_transport_error_from_io(&err) {
+                Some(transport_err) => RunError::TransportLost(transport_err.clone()),
+                None => RunError::Fho(fho::bug!("reading from target {stream_name}: {err}")),
+            }
+        })?;
         if bytes_read == 0 {
             return Ok(());
         }
@@ -178,7 +217,7 @@ fn write_and_flush<W: std::io::Write + ?Sized>(out: &mut W, bytes: &[u8]) -> fho
 async fn forward_stdin<R>(
     stdin_client: fdomain_client::Socket,
     stdin: impl FnOnce() -> R + Send + 'static,
-) -> fho::Result<()>
+) -> Result<(), RunError>
 where
     R: std::io::Read,
 {
@@ -207,19 +246,56 @@ where
                 }
             }
         })
-        .map_err(|err| fho::bug!("spawning stdin thread: {err}"))?;
+        .map_err(|err| RunError::Fho(fho::bug!("spawning stdin thread: {err}")))?;
 
     while let Some(chunk) = stdin_recv.next().await {
         if let Err(err) = stdin_client.fdomain_write_all(&chunk).await {
             if is_peer_closed(&err) {
                 break;
             }
-            return Err(fho::bug!("writing to target stdin: {err}"));
+            if is_transport_error(&err) {
+                return Err(RunError::TransportLost(err));
+            }
+            return Err(RunError::Fho(fho::bug!("writing to target stdin: {err}")));
         }
     }
     drop(stdin_recv);
     let _ = stdin_client.close().await;
     Ok(())
+}
+
+fn is_transport_error(err: &fdomain_client::Error) -> bool {
+    matches!(err, fdomain_client::Error::Transport(_))
+}
+
+fn fdomain_transport_error_from_fidl(err: &fidl::Error) -> Option<&fdomain_client::Error> {
+    match err {
+        fidl::Error::ClientRead(fidl::TransportError::Other(inner))
+        | fidl::Error::ClientWrite(fidl::TransportError::Other(inner)) => {
+            inner.downcast_ref::<fdomain_client::Error>().filter(|err| is_transport_error(err))
+        }
+        _ => None,
+    }
+}
+
+fn fdomain_transport_error_from_io(err: &std::io::Error) -> Option<&fdomain_client::Error> {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<fdomain_client::Error>())
+        .filter(|err| is_transport_error(err))
+}
+
+fn fdomain_transport_error_from_chain<'a>(
+    mut chain: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
+) -> Option<&'a fdomain_client::Error> {
+    chain.find_map(|cause| {
+        if let Some(err) = cause.downcast_ref::<fdomain_client::Error>() {
+            return is_transport_error(err).then_some(err);
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return fdomain_transport_error_from_io(io_err);
+        }
+        None
+    })
 }
 
 fn is_peer_closed(err: &fdomain_client::Error) -> bool {
@@ -254,7 +330,70 @@ mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use ffx_writer::TestBuffers;
+    use futures::channel::oneshot;
+    use futures::{Future as _, Stream};
     use pretty_assertions::assert_eq;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    struct ClosableTransport {
+        disconnect: oneshot::Receiver<Option<std::io::Error>>,
+    }
+
+    impl fdomain_client::FDomainTransport for ClosableTransport {
+        fn poll_send_message(
+            self: Pin<&mut Self>,
+            _msg: &[u8],
+            _ctx: &mut Context<'_>,
+        ) -> Poll<Result<(), Option<std::io::Error>>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for ClosableTransport {
+        type Item = Result<Box<[u8]>, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match Pin::new(&mut self.disconnect).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(Some(err))) => Poll::Ready(Some(Err(err))),
+                Poll::Ready(Ok(None) | Err(_)) => Poll::Ready(None),
+            }
+        }
+    }
+
+    fn new_closable_client() -> (
+        Arc<fdomain_client::Client>,
+        oneshot::Sender<Option<std::io::Error>>,
+        impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let (client, client_fut) =
+            fdomain_client::Client::new(ClosableTransport { disconnect: rx });
+        (client, tx, client_fut)
+    }
+
+    async fn run_with_transport_drop<F, T>(
+        client_fut: impl std::future::Future<Output = ()>,
+        disconnect: oneshot::Sender<Option<std::io::Error>>,
+        disconnect_error: Option<std::io::Error>,
+        test_fut: F,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let client_fut = pin!(client_fut);
+        let test_fut = pin!(test_fut);
+        let trigger_and_client = pin!(async move {
+            let _ = disconnect.send(disconnect_error);
+            client_fut.await;
+        });
+        match futures::future::select(trigger_and_client, test_fut).await {
+            Either::Left(((), test_fut)) => test_fut.await,
+            Either::Right((result, _)) => result,
+        }
+    }
 
     #[fuchsia::test]
     async fn non_interactive_separates_stdout_and_stderr() {
@@ -513,14 +652,204 @@ mod tests {
                 responder.send(Ok(130)).unwrap();
             });
 
-        run_interactive(launcher, |mut sock| async move {
-            sock.fdomain_write_all(b"ping").await.unwrap();
-            let mut reply = Vec::new();
-            sock.read_to_end(&mut reply).await.unwrap();
-            assert_eq!(reply.as_slice(), b"pong");
-            Ok(())
-        })
+        let buffers = TestBuffers::default();
+        let mut writer = SimpleWriter::new_test(&buffers);
+        run_interactive(
+            launcher,
+            |mut sock| async move {
+                sock.fdomain_write_all(b"ping").await.unwrap();
+                let mut reply = Vec::new();
+                sock.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply.as_slice(), b"pong");
+                Ok(())
+            },
+            &mut writer,
+        )
         .await
         .expect("interactive run should succeed even on non-zero last exit code");
+    }
+
+    #[fuchsia::test]
+    async fn non_interactive_transport_loss_exits_with_255() {
+        let (client, disconnect, client_fut) = new_closable_client();
+        let (launcher, _server_end) = client.create_proxy::<fconsole::LauncherMarker>();
+
+        let buffers = TestBuffers::default();
+        let mut writer = SimpleWriter::new_test(&buffers);
+        let result = run_with_transport_drop(
+            client_fut,
+            disconnect,
+            None,
+            run_non_interactive(launcher, vec!["usb-cli".into()], || &[][..], &mut writer),
+        )
+        .await;
+
+        assert_matches!(result, Err(fho::Error::ExitWithCode(TRANSPORT_LOST_EXIT_CODE)));
+        assert!(buffers.into_stderr_str().contains("Connection to the device has been lost"));
+    }
+
+    #[fuchsia::test]
+    async fn non_interactive_transport_io_error_exits_with_255() {
+        let (client, disconnect, client_fut) = new_closable_client();
+        let (launcher, _server_end) = client.create_proxy::<fconsole::LauncherMarker>();
+
+        let buffers = TestBuffers::default();
+        let mut writer = SimpleWriter::new_test(&buffers);
+        let result = run_with_transport_drop(
+            client_fut,
+            disconnect,
+            Some(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "usb reset")),
+            run_non_interactive(launcher, vec!["usb-cli".into()], || &[][..], &mut writer),
+        )
+        .await;
+
+        assert_matches!(result, Err(fho::Error::ExitWithCode(TRANSPORT_LOST_EXIT_CODE)));
+        assert!(buffers.into_stderr_str().contains("usb reset"));
+    }
+
+    #[fuchsia::test]
+    async fn launch_console_transport_loss_maps_to_transport_lost() {
+        let (client, disconnect, client_fut) = new_closable_client();
+        let (launcher, _server_end) = client.create_proxy::<fconsole::LauncherMarker>();
+        let options = fconsole::LaunchOptions {
+            name: Some(CONSOLE_PROCESS_NAME.to_string()),
+            ..Default::default()
+        };
+
+        let result = run_with_transport_drop(
+            client_fut,
+            disconnect,
+            None,
+            launch_console(&launcher, options),
+        )
+        .await;
+
+        assert_matches!(
+            result,
+            Err(RunError::TransportLost(fdomain_client::Error::Transport(None)))
+        );
+    }
+
+    #[fuchsia::test]
+    async fn copy_socket_to_writer_transport_loss_maps_to_transport_lost() {
+        let (client, disconnect, client_fut) = new_closable_client();
+        let (stdout_client, _stdout_server) = client.create_stream_socket();
+
+        let result = run_with_transport_drop(
+            client_fut,
+            disconnect,
+            None,
+            copy_socket_to_writer(stdout_client, "stdout", |_| Ok(())),
+        )
+        .await;
+
+        assert_matches!(
+            result,
+            Err(RunError::TransportLost(fdomain_client::Error::Transport(None)))
+        );
+    }
+
+    #[fuchsia::test]
+    async fn forward_stdin_transport_loss_maps_to_transport_lost() {
+        let (client, disconnect, client_fut) = new_closable_client();
+        let (stdin_client, _stdin_server) = client.create_stream_socket();
+
+        let result = run_with_transport_drop(
+            client_fut,
+            disconnect,
+            None,
+            forward_stdin(stdin_client, || &b"payload"[..]),
+        )
+        .await;
+
+        assert_matches!(
+            result,
+            Err(RunError::TransportLost(fdomain_client::Error::Transport(None)))
+        );
+    }
+
+    #[fuchsia::test]
+    async fn interactive_transport_loss_exits_with_255() {
+        let (client, disconnect, client_fut) = new_closable_client();
+        let (launcher, _server_end) = client.create_proxy::<fconsole::LauncherMarker>();
+
+        let buffers = TestBuffers::default();
+        let mut writer = SimpleWriter::new_test(&buffers);
+        let result = run_with_transport_drop(
+            client_fut,
+            disconnect,
+            None,
+            run_interactive(
+                launcher,
+                |mut sock| async move {
+                    let mut buf = [0u8; 16];
+                    sock.read(&mut buf).await.map_err(
+                        |err| match fdomain_transport_error_from_io(&err) {
+                            Some(transport_err) => RunError::TransportLost(transport_err.clone()),
+                            None => RunError::Fho(fho::bug!(err)),
+                        },
+                    )?;
+                    Ok(())
+                },
+                &mut writer,
+            ),
+        )
+        .await;
+
+        assert_matches!(result, Err(fho::Error::ExitWithCode(TRANSPORT_LOST_EXIT_CODE)));
+        assert!(buffers.into_stderr_str().contains("Connection to the device has been lost"));
+    }
+
+    #[fuchsia::test]
+    async fn error_chain_detects_fdomain_transport_loss() {
+        let transport_io = std::io::Error::other(fdomain_client::Error::Transport(None));
+        let chain: Vec<&dyn std::error::Error> =
+            std::iter::successors(Some(&transport_io as &dyn std::error::Error), |err| {
+                err.source()
+            })
+            .collect();
+        assert_matches!(
+            fdomain_transport_error_from_chain(chain.into_iter()),
+            Some(fdomain_client::Error::Transport(None))
+        );
+
+        let other_io = std::io::Error::other("non-transport error");
+        let other_chain: Vec<&dyn std::error::Error> =
+            std::iter::successors(Some(&other_io as &dyn std::error::Error), |err| err.source())
+                .collect();
+        assert!(fdomain_transport_error_from_chain(other_chain.into_iter()).is_none());
+    }
+
+    #[fuchsia::test]
+    async fn non_interactive_launcher_channel_closed_is_bug_not_255() {
+        let client = fdomain_local::local_client_empty();
+        let (launcher, server_end) = client.create_proxy::<fconsole::LauncherMarker>();
+        drop(server_end);
+
+        let buffers = TestBuffers::default();
+        let mut writer = SimpleWriter::new_test(&buffers);
+        let result =
+            run_non_interactive(launcher, vec!["echo".into()], || &[][..], &mut writer).await;
+
+        assert_matches!(result, Err(fho::Error::Unexpected(_)));
+    }
+
+    #[fuchsia::test]
+    async fn write_and_flush_broken_pipe_exits_with_141() {
+        struct BrokenPipeWriter;
+
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = BrokenPipeWriter;
+        let result = write_and_flush(&mut writer, b"data");
+        assert_matches!(result, Err(fho::Error::ExitWithCode(BROKEN_PIPE_EXIT_CODE)));
     }
 }

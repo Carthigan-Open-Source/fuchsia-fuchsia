@@ -25,6 +25,7 @@ ffx_plugin(
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/fdomain/client",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-sync",
         "//src/sys/lib/socket-to-stdio",
         "//third_party/rust_crates/vendor:futures",
