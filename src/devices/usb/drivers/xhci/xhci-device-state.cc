@@ -5,6 +5,7 @@
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
 
 #include <lib/fit/defer.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/zx/result.h>
 
 #include <utility>
@@ -223,9 +224,9 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
   }
   auto restore_dcbaa = fit::defer([dcbaa, slot, previous_dcbaa] {
     dcbaa[slot] = previous_dcbaa;
-    // Order restoring dcbaa[slot] before releasing output_context_buffer and
-    // transaction_lock_.
-    DataMemoryBarrier();
+    // Complete restoring dcbaa[slot] before unpinning output_context_buffer and
+    // releasing transaction_lock_.
+    BarrierBeforeRelease();
   });
 
   // Issue an address device command for the device slot
