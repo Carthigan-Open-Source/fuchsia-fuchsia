@@ -12,6 +12,7 @@ python_library("usb_lib") {
   sources = [
     "__init__.py",
     "battery_metrics.py",
+    "cdc_ssh.py",
     "dmc_virtual_usb_hub.py",
     "driver_restart_hooks.py",
     "dwc3_irq_metrics.py",
@@ -52,6 +53,16 @@ if (is_host) {
       ":usb_lib",
       "//src/testing/end_to_end/honeydew",
       "//third_party/mobly",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
+  python_host_test("cdc_ssh_test") {
+    main_source = "cdc_ssh_test.py"
+    libraries = [
+      ":usb_lib",
+      "//src/testing/end_to_end/honeydew",
     ]
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
@@ -145,12 +156,24 @@ if (is_host) {
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
   }
+
+  python_host_test("usb_traffic_test") {
+    main_source = "usb_traffic_test.py"
+    libraries = [
+      ":usb_lib",
+      "//src/testing/end_to_end/honeydew",
+      "//third_party/mobly",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
 }
 
 group("tests") {
   testonly = true
   public_deps = [
     ":battery_metrics_test($host_toolchain)",
+    ":cdc_ssh_test($host_toolchain)",
     ":dmc_virtual_usb_hub_test($host_toolchain)",
     ":driver_restart_hooks_test($host_toolchain)",
     ":dwc3_irq_metrics_test($host_toolchain)",
@@ -160,6 +183,7 @@ group("tests") {
     ":linux_virtual_usb_hub_test($host_toolchain)",
     ":usb_cli_diag_test($host_toolchain)",
     ":usb_config_test($host_toolchain)",
+    ":usb_traffic_test($host_toolchain)",
     "testusb:tests",
     "zero_function:tests",
   ]

@@ -10,25 +10,81 @@ EP0 and one small Bulk transfer work. These helpers move megabytes over CDC
 TRB ring fails loudly.
 """
 
+import asyncio
+import concurrent.futures
 import contextlib
+import datetime
 import logging
 import os
+import subprocess
 import tempfile
 from typing import Any
 
+import fuchsia_async_extension
 from honeydew import errors as honeydew_errors
-from honeydew.transports.ffx.types import MachineFormat
+from honeydew.transports.ffx import types as ffx_types
+from honeydew.typing import custom_types
+from honeydew.utils import deadline as honeydew_deadline
 from mobly import asserts
 
-_LOGGER: logging.Logger = logging.getLogger(__name__)
+from . import cdc_ssh
+
+_LOGGER = logging.getLogger(__name__)
 
 # Timeout of every traffic command. A stuck endpoint fails rather than hangs.
-DEFAULT_COMMAND_TIMEOUT_SEC: float = 60.0
-DEFAULT_TRANSFER_SIZE_BYTES: int = 5 * 1024 * 1024
+DEFAULT_COMMAND_TIMEOUT_SEC = 60.0
+DEFAULT_TRANSFER_SIZE_BYTES = 5 * 1024 * 1024
 
 # `/tmp` is an in-memory tmpfs, so ADB transfers don't hit flash storage.
-_ADB_REMOTE_PATH: str = "/tmp/usb_traffic_check.bin"
-_ADB_ECHO_TOKEN: str = "usb_traffic_check"
+_ADB_REMOTE_PATH = "/tmp/usb_traffic_check.bin"
+_ADB_ECHO_TOKEN = "usb_traffic_check"
+_DISCOVERY_BRIDGE_GRACE_SEC = 1.0
+
+
+def _discover_cdc_endpoint_sync(
+    dut: Any,
+    *,
+    deadline: honeydew_deadline.Deadline,
+) -> cdc_ssh.CdcEndpoint:
+    """Bridge `cdc_ssh.discover_cdc_endpoint` onto `fuchsia_async_extension`."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is not None:
+        raise RuntimeError(
+            "check_cdc_traffic cannot be called synchronously from a running "
+            "event loop thread; run it via asyncio.to_thread or await "
+            "cdc_ssh.discover_cdc_endpoint directly."
+        )
+
+    loop = fuchsia_async_extension.get_loop()
+    coro = cdc_ssh.discover_cdc_endpoint(dut, deadline=deadline)
+    if loop.is_running():
+        remaining = deadline.remaining_seconds()
+        wait_timeout = (
+            max(0.0, remaining) + _DISCOVERY_BRIDGE_GRACE_SEC
+            if remaining is not None
+            else None
+        )
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return future.result(timeout=wait_timeout)
+        except concurrent.futures.TimeoutError as err:
+            future.cancel()
+            raise TimeoutError(
+                "Timed out waiting for CDC endpoint discovery on async loop"
+            ) from err
+
+    task = loop.create_task(coro)
+    try:
+        return loop.run_until_complete(task)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                loop.run_until_complete(task)
+        raise
 
 
 def check_cdc_traffic(
@@ -44,20 +100,70 @@ def check_cdc_traffic(
     endpoint is IN, so only Bulk IN endpoints can be reassigned from
     Interrupt; the SSH request exercises Bulk OUT.
 
+    When `dut.ffx.get_target_address()` is a `custom_types.UsbAddress`, FFX
+    routes over VSOCK, so this helper targets the CDC Ethernet IPv6 link-local
+    interface directly via `cdc_ssh`.
+
+    Args:
+        dut: Honeydew device object.
+        size_bytes: Exact byte payload size to pull from the DUT (at least 2).
+        timeout_sec: Total budget in seconds across discovery and SSH pull.
+        phase: Optional label prefix for assertions and logs.
+
     Raises:
+        ValueError: `size_bytes` is less than 2.
         mobly.signals.TestFailure: Fewer bytes than asked for came back.
-        honeydew.errors.HoneydewError: The SSH command failed or timed out.
+        honeydew.errors.HoneydewError: The FFX SSH command failed or timed out.
+        RuntimeError: CDC endpoint discovery failed, direct CDC SSH failed or
+            timed out, or this helper was called synchronously on a running
+            event loop thread.
+        TimeoutError: Discovery or SSH transfer exceeded `timeout_sec`.
     """
     if size_bytes < 2:
         raise ValueError(f"size_bytes must be at least 2, got {size_bytes}")
-    prefix = f"[{phase}] " if phase else ""
-    output = dut.ffx.run(
-        ["target", "ssh", f'printf "X%{size_bytes - 2}sX" ""'],
-        timeout=timeout_sec,
-        log_output=False,
-        machine=MachineFormat.RAW,
-        disable_controlmaster=True,
+    deadline = honeydew_deadline.Deadline.from_timeout(
+        datetime.timedelta(seconds=timeout_sec)
     )
+    prefix = f"[{phase}] " if phase else ""
+    remote_cmd = f'printf "X%{size_bytes - 2}sX" ""'
+    if isinstance(dut.ffx.get_target_address(), custom_types.UsbAddress):
+        endpoint = _discover_cdc_endpoint_sync(dut, deadline=deadline)
+        ssh_key_paths = cdc_ssh.resolve_ssh_key_paths(dut)
+        ssh_auth_sock = cdc_ssh.resolve_ssh_auth_sock(dut)
+        remaining = deadline.remaining_seconds()
+        if remaining is None or remaining <= 0:
+            raise TimeoutError(
+                f"Timed out after {timeout_sec}s before CDC SSH transfer"
+            )
+        try:
+            completed = cdc_ssh.run_cdc_ssh_cmd(
+                endpoint,
+                remote_cmd,
+                ssh_key_paths=ssh_key_paths,
+                ssh_auth_sock=ssh_auth_sock,
+                timeout_sec=remaining,
+                text=True,
+                check=True,
+            )
+        except subprocess.SubprocessError as err:
+            raise RuntimeError(
+                f"{prefix}Direct CDC SSH command failed: "
+                f"{cdc_ssh.format_ssh_error(err)}"
+            ) from err
+        output = completed.stdout
+    else:
+        remaining = deadline.remaining_seconds()
+        if remaining is None or remaining <= 0:
+            raise TimeoutError(
+                f"Timed out after {timeout_sec}s before FFX SSH transfer"
+            )
+        output = dut.ffx.run(
+            ["target", "ssh", remote_cmd],
+            timeout=remaining,
+            log_output=False,
+            machine=ffx_types.MachineFormat.RAW,
+            disable_controlmaster=True,
+        )
     asserts.assert_equal(
         len(output), size_bytes, f"{prefix}CDC bytes pulled over SSH"
     )
