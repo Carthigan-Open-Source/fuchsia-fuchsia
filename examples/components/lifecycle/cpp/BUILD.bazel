@@ -8,6 +8,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -27,6 +28,37 @@ fx_cc_binary(
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/syslog/cpp",
     ],
+)
+
+fx_packaged_binary(
+    name = "lifecycle_example_packaged_bin",
+    binary = ":lifecycle_example",
+    binary_name = "lifecycle_example_cpp",
+)
+
+fx_component_manifest(
+    name = "lifecycle-component_manifest",
+    component_name = "default",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/lifecycle.cml",
+)
+
+fx_component(
+    name = "lifecycle-component",
+    compiled_manifest = ":lifecycle-component_manifest",
+    deps = [":lifecycle_example_packaged_bin"],
+)
+
+# Since `//examples/components/lifecycle/README.md` includes instructions to
+# use `ffx component run` to launch one of two versions of `lifecycle`, the
+# two versions need unique package names (`lifecycle_cpp` in this case).
+fx_package(
+    name = "cpp",
+    package_name = "lifecycle_cpp",
+    components = [":lifecycle-component"],
+    visibility = ["//examples/components/lifecycle:__pkg__"],
 )
 
 fx_cc_binary(

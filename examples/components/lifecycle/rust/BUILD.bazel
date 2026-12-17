@@ -68,6 +68,7 @@ fx_package(
     name = "rust",
     package_name = "lifecycle_rust",
     components = [":lifecycle-component"],
+    visibility = ["//examples/components/lifecycle:__pkg__"],
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether lifecycle_manager should

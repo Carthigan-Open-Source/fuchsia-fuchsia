@@ -99,6 +99,7 @@ fx_package(
     name = "echo_server",
     components = [":echo_server_component"],
     visibility = [
+        "//examples/components/lifecycle:__pkg__",
         "//examples/components/routing:__subpackages__",
         "//examples/components/routing_failed:__pkg__",
         "//examples/testing/realm_proxy/testing/realm-factory:__pkg__",

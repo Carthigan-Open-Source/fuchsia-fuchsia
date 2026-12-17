@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_package(
+    name = "lifecycle-example-cpp",
+    testonly = True,
+    components = ["//examples/components/lifecycle/cpp:manager-component"],
+    renamed_subpackages = {
+        "lifecycle": "//examples/components/lifecycle/cpp",
+    },
+    subpackages = ["//examples/components/routing/cpp/echo_server"],
+)
+
+fx_package(
+    name = "lifecycle-example-rust",
+    testonly = True,
+    components = ["//examples/components/lifecycle/rust:manager-component"],
+    renamed_subpackages = {
+        "lifecycle": "//examples/components/lifecycle/rust",
+    },
+    subpackages = ["//examples/components/routing/rust/echo_server"],
+)
