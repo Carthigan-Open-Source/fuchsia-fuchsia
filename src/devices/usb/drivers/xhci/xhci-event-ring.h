@@ -18,6 +18,7 @@
 #include <fbl/auto_lock.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/mutex.h>
+#include <fbl/ref_ptr.h>
 #include <usb/usb.h>
 
 #include "src/devices/usb/drivers/xhci/xhci-context.h"
@@ -26,6 +27,8 @@
 #include "zircon/system/ulib/inspect/include/lib/inspect/cpp/vmo/types.h"
 
 namespace usb_xhci {
+
+class DeviceState;
 
 // Event Ring Segment table entry (6.5)
 struct ERSTEntry {
@@ -166,7 +169,8 @@ class EventRing {
   zx_status_t AddSegmentIfNone() __TA_REQUIRES(segment_mutex_);
   zx_status_t AddSegment(bool initialization = false) __TA_REQUIRES(segment_mutex_);
 
-  bool StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context);
+  bool StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context,
+                                       const fbl::RefPtr<DeviceState>& device_state);
 
   struct SegmentBuf : fbl::DoublyLinkedListable<std::unique_ptr<SegmentBuf>> {
     SegmentBuf(std::unique_ptr<dma_buffer::ContiguousBuffer> b, bool n)
