@@ -157,6 +157,10 @@ pub struct Config {
     #[serde(default = "startup_delay_default", deserialize_with = "deserialize_millis")]
     /// How long to wait before entering event loop.
     pub startup_delay: std::time::Duration,
+    #[serde(default)]
+    /// When running directly on the display coordinator, only create a view
+    /// for the primary (first connected) display and ignore secondary displays.
+    pub primary_display_only: bool,
 }
 
 impl Config {
@@ -182,6 +186,7 @@ impl Default for Config {
             input: true,
             needs_blending: false,
             startup_delay: Default::default(),
+            primary_display_only: false,
         }
     }
 }
