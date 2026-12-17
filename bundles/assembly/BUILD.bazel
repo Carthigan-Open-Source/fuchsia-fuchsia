@@ -203,8 +203,8 @@ assembly_input_bundle(
 _BOOTSTRAP_AIB_BOOTSTRAP_PKGS = [
     "//src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
+    "//src/sysmem/server:pkg",
 ]
 
 _BOOTSTRAP_AIB_BOOTSTRAP_SHARDS = [

@@ -1,0 +1,118 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "sysmem_server",
+    srcs = [
+        "src/allocator.rs",
+        "src/arena.rs",
+        "src/contiguous_pooled_memory_allocator.rs",
+        "src/external_memory_allocator.rs",
+        "src/koid_util.rs",
+        "src/lib.rs",
+        "src/logging.rs",
+        "src/logical_buffer_collection.rs",
+        "src/memory_allocator.rs",
+        "src/metrics.rs",
+        "src/node/collection.rs",
+        "src/node/mod.rs",
+        "src/node/orphaned.rs",
+        "src/node/tests.rs",
+        "src/node/token.rs",
+        "src/node/token_group.rs",
+        "src/node_properties.rs",
+        "src/pad_for_block_size.rs",
+        "src/protected_ranges.rs",
+        "src/region_bookkeeper.rs",
+        "src/sanitized_constraints.rs",
+        "src/snapshot_annotation.rs",
+        "src/sysmem.rs",
+        "src/table_diff.rs",
+        "src/usage_pixel_format_cost.rs",
+        "src/utils.rs",
+        "src/vmo_zeroing_pool.rs",
+    ],
+    edition = "2024",
+    visibility = ["//src/sysmem:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_rust",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/trace/rust:trace",
+        "//src/lib/trace/rust:trace-observer",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+        "//src/sysmem/metrics:metrics_rustlib",
+        "//src/sysmem/server:config_rust_lib",
+        "//src/sysmem/server:fuchsia.sysmem2.internal_rust",
+        "//src/sysmem/server/rust/protected_ranges:sysmem-protected-ranges-core",
+        "//src/sysmem/server/rust/region_bookkeeper:sysmem-region-bookkeeper-core",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//zircon/system/ulib/image-format/rust/fidl",
+        "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+    ],
+)
+
+rustc_test(
+    name = "sysmem_server_test",
+    crate = ":sysmem_server",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/driver/fake-bti/rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    binary_name = "sysmem",
+    crate_name = "sysmem",
+    edition = "2024",
+    visibility = ["//src/sysmem/server:__pkg__"],
+    deps = [
+        ":sysmem_server",
+        "//src/lib/fuchsia",
+        "//src/lib/trace/rust:trace-provider",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_unittest_package(
+    name = "sysmem-rust-unittest",
+    max_log_severity = "ERROR",
+    resources = [
+        "//src/sysmem/server:test_format_costs_arm_mali",
+        "//src/sysmem/server:test_format_costs_intel",
+        "//src/sysmem/server:test_format_costs_powervr",
+        "//src/sysmem/server:test_format_costs_video_decoder_nv12",
+    ],
+    unit_tests = [":sysmem_server_test"],
+)
