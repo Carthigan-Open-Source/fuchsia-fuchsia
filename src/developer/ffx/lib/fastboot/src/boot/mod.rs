@@ -10,9 +10,10 @@ type Result<T> = std::result::Result<T, FfxFastbootError>;
 
 use byteorder::{ByteOrder, LittleEndian};
 use ffx_fastboot_interface::fastboot_interface::{FastbootInterface, UploadProgress};
+use ffx_fastboot_plan::FlashFile;
 use std::fs::{File, metadata};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::{TempDir, tempdir};
 use tokio::sync::mpsc::Sender;
 
@@ -33,33 +34,25 @@ fn copy<R: Read, W: Write>(mut reader: BufReader<R>, writer: &mut BufWriter<W>) 
     }
 }
 
-async fn get_boot_image<F: FileResolver + Sync>(
-    file_resolver: &mut F,
-    zbi: &String,
-    vbmeta: &Option<String>,
-    temp_dir: &TempDir,
-) -> Result<(PathBuf, bool)> {
-    let zbi_path = PathBuf::from(file_resolver.get_file(zbi).await?);
-
-    let has_android_header = {
-        let mut file = File::open(&zbi_path)?;
-        let mut magic = [0u8; BOOT_SIZE];
-        match file.read_exact(&mut magic) {
-            Ok(()) => &magic == BOOT_MAGIC.as_bytes(),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
-            Err(e) => return Err(FfxFastbootError::from(e)),
-        }
-    };
-
-    if has_android_header {
-        return Ok((zbi_path, true));
+fn has_android_boot_header(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; BOOT_SIZE];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(&magic == BOOT_MAGIC.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(FfxFastbootError::from(e)),
     }
+}
 
-    match vbmeta {
-        None => Ok((zbi_path, false)),
-        Some(v) => {
+fn prepare_boot_image(
+    zbi_path: PathBuf,
+    vbmeta_path: Option<PathBuf>,
+    temp_dir: &TempDir,
+) -> Result<PathBuf> {
+    match vbmeta_path {
+        None => Ok(zbi_path),
+        Some(v_path) => {
             // if vbmeta exists, concat the two into a single boot image file
-            let v_path = file_resolver.get_file(v).await?;
             let mut path = PathBuf::new();
             path.push(temp_dir.path());
             path.push("boot_image.bin");
@@ -70,9 +63,92 @@ async fn get_boot_image<F: FileResolver + Sync>(
             outfile.flush()?;
             copy(vbmeta_file, &mut outfile)?;
             outfile.flush()?;
-            Ok((path, false))
+            Ok(path)
         }
     }
+}
+
+fn wrap_android_boot_image(boot_image: &Path, temp_dir: &TempDir) -> Result<PathBuf> {
+    let page_mask: u32 = PAGE_SIZE - 1;
+    let kernal_size: u32 = metadata(boot_image)?.len().try_into()?;
+    let kernal_actual: u32 = (kernal_size + page_mask) & (!page_mask);
+
+    let mut path = PathBuf::new();
+    path.push(temp_dir.path());
+    path.push("bootimg.bin");
+
+    let mut outfile = BufWriter::new(File::create(&path)?);
+
+    let mut header: [u8; 4096] = [0u8; 4096];
+    header[0..BOOT_SIZE].copy_from_slice(&BOOT_MAGIC.as_bytes()[..]);
+    LittleEndian::write_u32(&mut header[BOOT_SIZE..BOOT_SIZE + 4], kernal_size);
+    LittleEndian::write_u32(&mut header[BOOT_SIZE + 12..BOOT_SIZE + 16], V4_HEADER_SIZE);
+    LittleEndian::write_u32(
+        &mut header[BOOT_SIZE + 32..BOOT_SIZE + 36],
+        4, /* header version*/
+    );
+    outfile.write_all(&header)?;
+
+    let in_file = BufReader::new(File::open(boot_image)?);
+    copy(in_file, &mut outfile)?;
+
+    // Pad to page size.
+    let padding = kernal_actual - kernal_size;
+    let padding_bytes: [u8; 4096] = [0u8; 4096];
+    outfile.write_all(&padding_bytes[..padding.try_into()?])?;
+    outfile.flush()?;
+
+    Ok(path)
+}
+
+async fn stage_and_boot_path<T: FastbootInterface>(
+    messenger: Sender<UploadProgress>,
+    path: &Path,
+    fastboot_interface: &mut T,
+) -> Result<()> {
+    let path_str = path.to_str().ok_or(FfxFastbootError::NonUtf8Path)?;
+    log::debug!("Preparing to stage {path_str:?}");
+    fastboot_interface.stage(path_str, messenger).await?;
+    fastboot_interface.boot().await?;
+    Ok(())
+}
+
+pub(crate) async fn boot_files<F: FlashFile, T: FastbootInterface>(
+    messenger: Sender<UploadProgress>,
+    zbi: &F,
+    vbmeta: Option<&F>,
+    fastboot_interface: &mut T,
+) -> Result<()> {
+    let zbi_path = zbi.resolve().await?;
+    if has_android_boot_header(&zbi_path)? {
+        return stage_and_boot_path(messenger, &zbi_path, fastboot_interface).await;
+    }
+
+    let vbmeta_path = match vbmeta {
+        Some(v) => Some(v.resolve().await?),
+        None => None,
+    };
+    let temp_dir = tempdir()?;
+    let boot_image = prepare_boot_image(zbi_path, vbmeta_path, &temp_dir)?;
+    let wrapped = wrap_android_boot_image(&boot_image, &temp_dir)?;
+    stage_and_boot_path(messenger, &wrapped, fastboot_interface).await
+}
+
+async fn get_boot_image<F: FileResolver + Sync>(
+    file_resolver: &mut F,
+    zbi: &String,
+    vbmeta: &Option<String>,
+    temp_dir: &TempDir,
+) -> Result<(PathBuf, bool)> {
+    let zbi_path = PathBuf::from(file_resolver.get_file(zbi).await?);
+    if has_android_boot_header(&zbi_path)? {
+        return Ok((zbi_path, true));
+    }
+    let vbmeta_path = match vbmeta {
+        None => None,
+        Some(v) => Some(PathBuf::from(file_resolver.get_file(v).await?)),
+    };
+    Ok((prepare_boot_image(zbi_path, vbmeta_path, temp_dir)?, false))
 }
 
 pub async fn boot<F: FileResolver + Sync, T: FastbootInterface>(
@@ -85,54 +161,13 @@ pub async fn boot<F: FileResolver + Sync, T: FastbootInterface>(
     let temp_dir = tempdir()?;
     let (boot_image, has_android_header) =
         get_boot_image(file_resolver, &zbi, &vbmeta, &temp_dir).await?;
-
+    let _ = stage_file::<F, T>;
     let path = if has_android_header {
         boot_image
     } else {
-        let page_mask: u32 = PAGE_SIZE - 1;
-        let kernal_size: u32 = metadata(&boot_image)?.len().try_into()?;
-        let kernal_actual: u32 = (kernal_size + page_mask) & (!page_mask);
-
-        let mut path = PathBuf::new();
-        path.push(temp_dir.path());
-        path.push("bootimg.bin");
-
-        let mut outfile = BufWriter::new(File::create(&path)?);
-
-        let mut header: [u8; 4096] = [0u8; 4096];
-        header[0..BOOT_SIZE].copy_from_slice(&BOOT_MAGIC.as_bytes()[..]);
-        LittleEndian::write_u32(&mut header[BOOT_SIZE..BOOT_SIZE + 4], kernal_size);
-        LittleEndian::write_u32(&mut header[BOOT_SIZE + 12..BOOT_SIZE + 16], V4_HEADER_SIZE);
-        LittleEndian::write_u32(
-            &mut header[BOOT_SIZE + 32..BOOT_SIZE + 36],
-            4, /* header version*/
-        );
-        outfile.write_all(&header)?;
-
-        let in_file = BufReader::new(File::open(&boot_image)?);
-        copy(in_file, &mut outfile)?;
-
-        // Pad to page size.
-        let padding = kernal_actual - kernal_size;
-        let padding_bytes: [u8; 4096] = [0u8; 4096];
-        outfile.write_all(&padding_bytes[..padding.try_into()?])?;
-        outfile.flush()?;
-
-        path
+        wrap_android_boot_image(&boot_image, &temp_dir)?
     };
-
-    stage_file(
-        messenger,
-        file_resolver,
-        false, /* resolve */
-        path.to_str().ok_or(FfxFastbootError::NonUtf8Path)?,
-        fastboot_interface,
-    )
-    .await?;
-
-    fastboot_interface.boot().await?;
-
-    Ok(())
+    stage_and_boot_path(messenger, &path, fastboot_interface).await
 }
 
 #[cfg(test)]

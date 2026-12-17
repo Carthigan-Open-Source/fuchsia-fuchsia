@@ -41,6 +41,13 @@ pub enum FfxFastbootError {
     #[error("Flash manifest error: {0}")]
     FlashManifest(#[from] ffx_flash_manifest::FlashManifestError),
 
+    /// File resolution error from [`ffx_fastboot_plan::FileResolveError`].
+    ///
+    /// Untrusted paths and archive names are escaped with [`TermSafe::from_str_escaped`] inside
+    /// `FileResolveError`'s [`std::fmt::Display`] implementation.
+    #[error(transparent)]
+    FileResolve(#[from] ffx_fastboot_plan::FileResolveError),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -220,7 +227,12 @@ pub enum FfxFastbootError {
     #[error("Invalid archive file name")]
     InvalidArchiveFileName,
 
-    #[error("Upload prefix '{prefix}' is too large for the max command size ({max_len})")]
+    #[error(
+        "Upload prefix '{}' ({} bytes) leaves no room for data within max command size {max_len} ({} bytes available after 4-byte \"oem \" prefix)",
+        TermSafe::from_str_escaped(prefix),
+        prefix.len(),
+        max_len.saturating_sub(4)
+    )]
     InlineUploadOverflow { prefix: String, max_len: usize },
 
     // TODO(b/563409803) Add more helpful fields or discriminants to
@@ -258,6 +270,29 @@ mod tests {
         assert_eq!(
             with_products.to_string(),
             "Hardware mismatch! Trying to flash images built for 'hw-revision rev\\n1 / product [\"prod\\u{1b}[31m\"]' but found 'hw-revision rev\\r2\\u{7f} / product Some(\"other\\u{7}\")'"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_file_resolve_and_inline_upload_overflow_escape_control_characters() {
+        let resolve_err: FfxFastbootError =
+            ffx_fastboot_plan::FileResolveError::PathOutsideDirectory {
+                path: PathBuf::from("escape\x1b[31m\n"),
+                root: PathBuf::from("/root\x07"),
+            }
+            .into();
+        assert_eq!(
+            resolve_err.to_string(),
+            "File path 'escape\\u{1b}[31m\\n' is outside the allowed directory '/root\\u{7}'"
+        );
+
+        let overflow_err = FfxFastbootError::InlineUploadOverflow {
+            prefix: "cmd\x1b[31m".to_string(),
+            max_len: 10,
+        };
+        assert_eq!(
+            overflow_err.to_string(),
+            "Upload prefix 'cmd\\u{1b}[31m' (8 bytes) leaves no room for data within max command size 10 (6 bytes available after 4-byte \"oem \" prefix)"
         );
     }
 }
