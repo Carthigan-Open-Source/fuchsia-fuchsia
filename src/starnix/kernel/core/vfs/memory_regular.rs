@@ -20,7 +20,7 @@ use linux_uapi::{ASHMEM_GET_SIZE, ASHMEM_SET_SIZE};
 use memory_pinning::PinnedMapping;
 use once_cell::sync::OnceCell;
 use starnix_logging::{impossible_error, track_stub};
-use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
+use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::math::round_up_to_system_page_size;
 use starnix_uapi::errors::{EFBIG, Errno};
 use starnix_uapi::file_mode::mode;
@@ -237,7 +237,7 @@ impl MemoryRegularNode {
                 // Validate range and seals before clearing privileges so rejected calls leave
                 // privilege bits intact, releasing `write_guard_state` before calling
                 // `clear_privilege_bits` and re-checking under both locks across VMO zeroing.
-                let mut end = offset.checked_add(length).ok_or_else(|| errno!(EINVAL))? as usize;
+                let mut end = offset.checked_add(length).ok_or_else(|| errno!(EINVAL))?;
                 node.write_guard_state
                     .lock()
                     .check_no_seal(SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
@@ -251,21 +251,38 @@ impl MemoryRegularNode {
                 let state = node.write_guard_state.lock();
                 state.check_no_seal(SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
 
-                let memory_size = info.storage_size();
-                if offset as usize >= memory_size {
+                let memory_size = info.storage_size() as u64;
+                if offset >= memory_size {
                     return Ok(());
                 }
 
                 // If punching hole at the end of the file then zero all the
                 // way to the end of the VMO to avoid keeping any pages for the tail.
-                if end >= info.size {
+                if end >= info.size as u64 {
                     end = memory_size;
                 }
 
-                self.memory
-                    .op_range(zx::VmoOp::ZERO, offset, end as u64 - offset)
-                    .map_err(impossible_error)?;
-
+                if let Err(status) = self.memory.op_range(zx::VmoOp::ZERO, offset, end - offset) {
+                    if status != zx::Status::OUT_OF_RANGE {
+                        return Err(impossible_error(status));
+                    }
+                    // Holders with `zx::Rights::RESIZE` (for example via `get_memory` /
+                    // `fuchsia.io.File/GetBackingMemory`, magma VMO duplication, or
+                    // `MemoryRegularNode::from_memory`) can shrink the backing VMO outside node
+                    // locks. Re-clamp once against the live size without paying for a fast-path
+                    // `get_size()`, and return `EIO` if another shrink races.
+                    let vmo_size = self.memory.get_size();
+                    if offset >= vmo_size {
+                        return Ok(());
+                    }
+                    let clamped_end = std::cmp::min(end, vmo_size);
+                    self.memory.op_range(zx::VmoOp::ZERO, offset, clamped_end - offset).map_err(
+                        |retry_status| match retry_status {
+                            zx::Status::OUT_OF_RANGE => errno!(EIO),
+                            other => impossible_error(other),
+                        },
+                    )?;
+                }
                 Ok(())
             }
 
@@ -580,8 +597,8 @@ impl MemoryRegularFile {
                                     std::cmp::min((segment_offset + len) as u64, memory.get_size());
                                 if zero_end > zero_start {
                                     // Best-effort: `write_raw` can also fail when the VMO itself
-                                    // rejects the write (for example after `ASHMEM_SET_SIZE`
-                                    // shrinks it), in which case `write_buffered` will report the
+                                    // rejects the write (for example if the backing VMO was shrunk
+                                    // externally), in which case `write_buffered` will report the
                                     // error.
                                     let _ = memory.op_range(
                                         zx::VmoOp::ZERO,
@@ -868,20 +885,21 @@ impl FileOps for MemoryRegularFile {
 
     fn ioctl(
         &self,
-        _file: &FileObject,
+        file: &FileObject,
         _current_task: &CurrentTask,
         request: u32,
-        arg: SyscallArg,
+        _arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
+        let node = file.node();
+        if node.downcast_ops::<MemoryRegularNode>().is_none() {
+            return error!(ENOTTY);
+        }
         match request {
-            ASHMEM_GET_SIZE => {
-                track_stub!(TODO("https://fxbug.dev/389102161"), "ashmem get_size on memfd");
-                Ok(self.memory.get_size().into())
-            }
+            ASHMEM_GET_SIZE => Ok(node.info().size.into()),
             ASHMEM_SET_SIZE => {
-                track_stub!(TODO("https://fxbug.dev/389102161"), "ashmem set_size on memfd");
-                self.memory.set_size(arg.into()).map_err(|_| errno!(EINVAL))?;
-                Ok(SUCCESS)
+                // Memfd size is managed via `ftruncate` so `FsNodeInfo`, seals, and `RLIMIT_FSIZE`
+                // stay consistent with the backing VMO.
+                error!(EINVAL)
             }
             _ => error!(ENOTTY),
         }
@@ -1469,17 +1487,21 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn test_write_after_ashmem_set_size_shrink() {
+    async fn test_write_after_external_vmo_shrink() {
         spawn_kernel_and_run(async |current_task| {
             let file = new_memfd(
                 current_task,
-                b"ashmem_shrink".into(),
+                b"external_shrink".into(),
                 SealFlags::empty(),
                 OpenFlags::RDWR,
             )
             .expect("new_memfd");
             assert_eq!(file.write(current_task, &mut VecInputBuffer::new(&[1u8; 100])), Ok(100));
-            assert_eq!(file.ioctl(current_task, ASHMEM_SET_SIZE, 0u64.into()), Ok(SUCCESS));
+            file.downcast_file::<MemoryRegularFile>()
+                .expect("MemoryRegularFile")
+                .memory
+                .set_size(0)
+                .expect("set_size");
 
             let page_size = *PAGE_SIZE as usize;
             let addr = map_memory(current_task, UserAddress::default(), page_size as u64);
@@ -1488,6 +1510,75 @@ mod test {
                 .expect("buffer");
             assert_eq!(file.write_at(current_task, 0, &mut data), error!(EIO));
             assert_eq!(data.available(), page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_punch_hole_clamps_to_live_vmo_size() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let file = new_memfd(
+                current_task,
+                b"punch_hole_clamp".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            let pattern = test_pattern(2 * page_size);
+            assert_eq!(
+                file.write(current_task, &mut VecInputBuffer::new(&pattern)),
+                Ok(pattern.len())
+            );
+            let memory = file
+                .downcast_file::<MemoryRegularFile>()
+                .expect("MemoryRegularFile")
+                .memory
+                .clone();
+
+            // Shrink the backing VMO out-of-band so `memory.get_size() < info.storage_size()`.
+            memory.set_size(page_size as u64).expect("set_size");
+            assert_eq!(file.node().info().storage_size(), 2 * page_size);
+
+            // Range crossing past the live VMO size (but below `info.size`) clamps cleanly and
+            // zeroes only the live portion, leaving bytes before `offset` intact.
+            let half_page = page_size / 2;
+            file.fallocate(current_task, FallocMode::PunchHole, half_page as u64, page_size as u64)
+                .expect("punch hole across vmo end below file size");
+            let mut first_page = vec![0xffu8; page_size];
+            memory.read(&mut first_page, 0).expect("read");
+            assert_eq!(&first_page[..half_page], &pattern[..half_page]);
+            assert!(first_page[half_page..].iter().all(|&b| b == 0));
+
+            // Range extending to `info.size` also clamps to the live VMO size without panicking.
+            memory.write(&pattern[..page_size], 0).expect("write");
+            file.fallocate(current_task, FallocMode::PunchHole, 0, (2 * page_size) as u64)
+                .expect("punch hole across file end");
+            memory.read(&mut first_page, 0).expect("read");
+            assert!(first_page.iter().all(|&b| b == 0));
+
+            // Range starting at or past the live VMO size succeeds without error.
+            file.fallocate(current_task, FallocMode::PunchHole, page_size as u64, page_size as u64)
+                .expect("punch hole past end");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ashmem_ioctls_rejected_on_private_memory_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create");
+            let file = MemoryRegularFile::new_private_file(
+                current_task,
+                Arc::new(MemoryObject::from(vmo)),
+                OpenFlags::RDWR,
+                "private_memory_file",
+            );
+            assert_eq!(file.ioctl(current_task, ASHMEM_GET_SIZE, 0u64.into()), error!(ENOTTY));
+            assert_eq!(
+                file.ioctl(current_task, ASHMEM_SET_SIZE, (*PAGE_SIZE).into()),
+                error!(ENOTTY)
+            );
         })
         .await;
     }
