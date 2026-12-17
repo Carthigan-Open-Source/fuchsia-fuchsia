@@ -257,5 +257,38 @@ TEST_F(HealthInspectorTest, ReportsUnhealthyForOmittedLayersAndRecoversAfterTenC
   }
 }
 
+TEST_F(HealthInspectorTest, RecordPowerModeChangeKeepsHealthSyncedAndHonorsWakeGracePeriod) {
+  EnableStalledVsyncDisplay();
+  flatland::OmittedLayerTracker tracker;
+  HealthInspector health_inspector(display_manager_, display_power_manager_, inspector_.GetRoot(),
+                                   [&tracker] { return &tracker; });
+
+  // Stalled VSync with display on -> UNHEALTHY.
+  {
+    const std::optional<inspect::Hierarchy> health = ReadHealth();
+    ASSERT_TRUE(health.has_value());
+    EXPECT_EQ(GetString(*health, "overall_health"), "UNHEALTHY");
+  }
+
+  // Recording kOff (as DisplayRegistry does for default display) makes HealthInspector healthy.
+  display_power_manager_->RecordPowerModeChange(fuchsia_hardware_display_types::PowerMode::kOff);
+  {
+    const std::optional<inspect::Hierarchy> health = ReadHealth();
+    ASSERT_TRUE(health.has_value());
+    EXPECT_EQ(GetString(*health, "overall_health"), "NOT_UNHEALTHY");
+    EXPECT_EQ(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
+  }
+
+  // Recording kOn updates `last_power_change_time()`, observing the 2-second wake grace period so
+  // HealthInspector remains NOT_UNHEALTHY immediately after wake despite the stale last VSync.
+  display_power_manager_->RecordPowerModeChange(fuchsia_hardware_display_types::PowerMode::kOn);
+  {
+    const std::optional<inspect::Hierarchy> health = ReadHealth();
+    ASSERT_TRUE(health.has_value());
+    EXPECT_EQ(GetString(*health, "overall_health"), "NOT_UNHEALTHY");
+    EXPECT_EQ(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace scenic_impl

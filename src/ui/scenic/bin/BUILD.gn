@@ -65,6 +65,7 @@ _scenic_bin = {
     "//src/graphics/display/lib/coordinator-getter:client",
     "//src/ui/scenic:scenic_structured_config",
     "//src/ui/scenic/lib/display",
+    "//src/ui/scenic/lib/display:display_registry_service",
     "//src/ui/scenic/lib/display:singleton_display_service",
     "//src/ui/scenic/lib/flatland/engine",
     "//src/ui/scenic/lib/flatland/image_import:impl",

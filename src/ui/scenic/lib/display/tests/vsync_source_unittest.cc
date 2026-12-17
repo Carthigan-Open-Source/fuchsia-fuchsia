@@ -302,4 +302,158 @@ TEST_F(VsyncSourceTest, DisableWhileDefaultDisplayNullAllowsReEnableAfterReconne
   EXPECT_EQ(mock_handler.last_vsync_timestamp(), zx::time(555));
 }
 
+TEST_F(VsyncSourceTest, MultiDisplayPerDisplayBindingsIsolationAndRemoval) {
+  auto primary = display_manager()->default_display_shared();
+  ASSERT_NE(primary, nullptr);
+  const DisplayId kPrimaryId = primary->display_id();
+
+  const DisplayId kSecondaryId(2);
+  auto secondary =
+      std::make_shared<Display>(kSecondaryId.ToFidl(), 2152, 2076, kMaxDisplayLayersCount);
+  display_manager()->AddDisplayForTests(secondary);
+
+  // Unknown DisplayId returns ZX_ERR_NOT_FOUND and leaves NumVsyncSourcesConnected() at 0.
+  {
+    auto [c, s] = fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+    EXPECT_EQ(vsync_listener_manager()->CreateBindingForDisplay(DisplayId(999), std::move(s)),
+              ZX_ERR_NOT_FOUND);
+    EXPECT_EQ(NumVsyncSourcesConnected(), 0u);
+  }
+
+  // Bind primary and secondary per-display VsyncSource clients.
+  MockVsyncEventHandler primary_handler;
+  auto [c1, s1] = fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  ASSERT_EQ(vsync_listener_manager()->CreateBindingForDisplay(kPrimaryId, std::move(s1)), ZX_OK);
+  fidl::WireClient client1(std::move(c1), dispatcher(), &primary_handler);
+
+  MockVsyncEventHandler secondary_handler;
+  auto [c2, s2] = fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  ASSERT_EQ(vsync_listener_manager()->CreateBindingForDisplay(kSecondaryId, std::move(s2)), ZX_OK);
+  fidl::WireClient client2(std::move(c2), dispatcher(), &secondary_handler);
+  EXPECT_EQ(NumVsyncSourcesConnected(), 2u);
+
+  ASSERT_TRUE(client1->SetVsyncEnabled(true).ok());
+  ASSERT_TRUE(client2->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+
+  // Trigger VSync on primary only -> only client1 receives it; client2's GetLastVsync is
+  // ZX_ERR_UNAVAILABLE.
+  constexpr zx_time_t kPrimaryT1 = 100'000'000;
+  constexpr zx_duration_t kPrimaryPeriod = 8'333'333;
+  primary->OnVsync(zx::time_monotonic(kPrimaryT1), {});
+  primary->OnVsync(zx::time_monotonic(kPrimaryT1 + kPrimaryPeriod), {});
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(primary_handler.vsync_count(), 2);
+  EXPECT_EQ(secondary_handler.vsync_count(), 0);
+
+  bool got_c1 = false;
+  client1->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_c1 = true;
+    ASSERT_TRUE(result.ok()) << result.status_string();
+    ASSERT_TRUE(result->is_ok());
+    EXPECT_EQ(result->value()->timestamp, zx::time_monotonic(kPrimaryT1 + kPrimaryPeriod));
+    EXPECT_GT(result->value()->vsync_period, 0);
+  });
+  bool got_c2 = false;
+  client2->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_c2 = true;
+    ASSERT_TRUE(result.ok()) << result.status_string();
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_UNAVAILABLE);
+  });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(got_c1);
+  EXPECT_TRUE(got_c2);
+
+  // Trigger VSync on secondary only -> only client2 receives it and reports its own timestamp.
+  constexpr zx_time_t kSecondaryT1 = 200'000'000;
+  constexpr zx_duration_t kSecondaryPeriod = 16'666'667;
+  secondary->OnVsync(zx::time_monotonic(kSecondaryT1), {});
+  secondary->OnVsync(zx::time_monotonic(kSecondaryT1 + kSecondaryPeriod), {});
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(primary_handler.vsync_count(), 2);
+  EXPECT_EQ(secondary_handler.vsync_count(), 2);
+
+  got_c2 = false;
+  client2->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_c2 = true;
+    ASSERT_TRUE(result.ok()) << result.status_string();
+    ASSERT_TRUE(result->is_ok());
+    EXPECT_EQ(result->value()->timestamp, zx::time_monotonic(kSecondaryT1 + kSecondaryPeriod));
+  });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(got_c2);
+
+  // Disconnecting a CreateBindingForDisplay() client removes it and unregisters its callback.
+  client2 = {};
+  RunLoopUntilIdle();
+  EXPECT_EQ(NumVsyncSourcesConnected(), 1u);
+  secondary->OnVsync(zx::time_monotonic(kSecondaryT1 + 2 * kSecondaryPeriod), {});
+  RunLoopUntilIdle();
+  EXPECT_EQ(secondary_handler.vsync_count(), 2);
+
+  // Re-bind secondary and bind a singleton client; remove secondary via OnDisplayRemoved() ->
+  // closes secondary's binding without disturbing primary or singleton.
+  MockVsyncEventHandler secondary_handler2;
+  auto [c2b, s2b] = fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  ASSERT_EQ(vsync_listener_manager()->CreateBindingForDisplay(kSecondaryId, std::move(s2b)), ZX_OK);
+  fidl::WireClient client2b(std::move(c2b), dispatcher(), &secondary_handler2);
+  ASSERT_TRUE(client2b->SetVsyncEnabled(true).ok());
+
+  MockVsyncEventHandler singleton_handler;
+  auto [cs, ss] = fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(ss));
+  fidl::WireClient singleton_client(std::move(cs), dispatcher(), &singleton_handler);
+  ASSERT_TRUE(singleton_client->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+  EXPECT_EQ(NumVsyncSourcesConnected(), 3u);
+
+  display_manager()->RemoveDisplayForTests(kSecondaryId);
+  vsync_listener_manager()->OnDisplayRemoved(kSecondaryId);
+  RunLoopUntilIdle();
+  EXPECT_EQ(NumVsyncSourcesConnected(), 2u);
+
+  // Verify primary & singleton still deliver VSyncs after secondary removal.
+  primary->OnVsync(zx::time_monotonic(kPrimaryT1 + 2 * kPrimaryPeriod), {});
+  RunLoopUntilIdle();
+  EXPECT_EQ(primary_handler.vsync_count(), 3);
+  EXPECT_EQ(singleton_handler.vsync_count(), 1);
+
+  // Failover: add display 3, remove primary -> primary's per-display binding closes, display 3
+  // becomes default, singleton can disable & re-enable onto display 3 without disturbing another
+  // client bound to display 3.
+  const DisplayId kTertiaryId(3);
+  auto tertiary = std::make_shared<Display>(kTertiaryId.ToFidl(), 800, 600, kMaxDisplayLayersCount);
+  display_manager()->AddDisplayForTests(tertiary);
+
+  MockVsyncEventHandler tertiary_handler;
+  auto [c3, s3] = fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  ASSERT_EQ(vsync_listener_manager()->CreateBindingForDisplay(kTertiaryId, std::move(s3)), ZX_OK);
+  fidl::WireClient client3(std::move(c3), dispatcher(), &tertiary_handler);
+  ASSERT_TRUE(client3->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+
+  display_manager()->RemoveDisplayForTests(kPrimaryId);
+  vsync_listener_manager()->OnDisplayRemoved(kPrimaryId);
+  RunLoopUntilIdle();
+
+  // Singleton disables (unregistering from old primary, NOT removing client3's callback on
+  // tertiary) then re-enables onto promoted default (tertiary).
+  ASSERT_TRUE(singleton_client->SetVsyncEnabled(false).ok());
+  RunLoopUntilIdle();
+  tertiary->OnVsync(zx::time_monotonic(300'000'000), {});
+  RunLoopUntilIdle();
+  EXPECT_EQ(tertiary_handler.vsync_count(), 1);
+  EXPECT_EQ(singleton_handler.vsync_count(), 1);
+
+  ASSERT_TRUE(singleton_client->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+  tertiary->OnVsync(zx::time_monotonic(316'666'667), {});
+  RunLoopUntilIdle();
+  EXPECT_EQ(tertiary_handler.vsync_count(), 2);
+  EXPECT_EQ(singleton_handler.vsync_count(), 2);
+}
+
 }  // namespace display::test

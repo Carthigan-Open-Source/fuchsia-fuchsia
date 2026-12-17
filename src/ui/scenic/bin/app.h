@@ -23,6 +23,7 @@
 #include "src/ui/scenic/lib/display/color_converter.h"
 #include "src/ui/scenic/lib/display/display_manager.h"
 #include "src/ui/scenic/lib/display/display_power_manager.h"
+#include "src/ui/scenic/lib/display/display_registry_service.h"
 #include "src/ui/scenic/lib/display/singleton_display_service.h"
 #include "src/ui/scenic/lib/display/vsync_source_manager.h"
 #include "src/ui/scenic/lib/flatland/engine/display_compositor.h"
@@ -154,6 +155,7 @@ class App {
   // Its closure calls into `flatland_compositor_` and `frame_scheduler_`, so it is
   // declared after them and destroyed first.
   std::optional<display::DisplayPowerManager> display_power_manager_;
+  std::optional<display::DisplayRegistryService> display_registry_service_;
 
   display::ColorConverter color_converter_;
 

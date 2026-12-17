@@ -75,6 +75,31 @@ fx_cc_library(
     alwayslink = True,
 )
 
+fx_cc_library(
+    name = "display_registry_service",
+    srcs = [
+        "display_registry_service.cc",
+    ],
+    hdrs = [
+        "display_registry_service.h",
+    ],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/display/tests:__pkg__",
+    ],
+    deps = [
+        ":display",
+        "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+    ],
+    alwayslink = True,
+)
+
 # Temporary: put into its own source_set so that it is easy to remove all
 # dependencies at the same time.
 fx_cc_library(

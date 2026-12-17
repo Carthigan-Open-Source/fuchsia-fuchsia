@@ -88,6 +88,26 @@ source_set("display") {
   ]
 }
 
+source_set("display_registry_service") {
+  sources = [ "display_registry_service.cc" ]
+  public = [ "display_registry_service.h" ]
+  visibility = [
+    ":*",
+    "//src/ui/scenic/bin:*",
+    "//src/ui/scenic/lib/display/tests:*",
+  ]
+  public_deps = [
+    ":display",
+    "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit",
+  ]
+}
+
 source_set("singleton_display_service") {
   sources = [ "singleton_display_service.cc" ]
   public = [ "singleton_display_service.h" ]

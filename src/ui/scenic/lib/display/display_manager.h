@@ -100,6 +100,14 @@ class DisplayManager {
     UpdateDisplayOwnershipEvent();
   }
 
+  void RemoveDisplayForTests(DisplayId display_id) {
+    displays_.erase(display_id);
+    if (default_display_ && default_display_->display_id() == display_id) {
+      default_display_ = displays_.empty() ? nullptr : displays_.begin()->second;
+    }
+    UpdateDisplayOwnershipEvent();
+  }
+
  private:
   void UpdateDisplayOwnershipEvent();
   void OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,

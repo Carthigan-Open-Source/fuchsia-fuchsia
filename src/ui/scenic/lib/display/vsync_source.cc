@@ -14,11 +14,20 @@ namespace display {
 
 VsyncSource::VsyncSource(async_dispatcher_t* dispatcher, DisplayManager& display_manager,
                          fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> server_end,
-                         std::function<void(fidl::UnbindInfo unbind_info)> close_handler)
+                         std::function<void(fidl::UnbindInfo unbind_info)> close_handler,
+                         std::optional<DisplayId> target_display_id)
     : binding_(dispatcher, std::move(server_end), this, std::move(close_handler)),
-      display_manager_(display_manager) {}
+      display_manager_(display_manager),
+      target_display_id_(target_display_id) {}
 
 VsyncSource::~VsyncSource() { UpdateVsyncCallbackRegistration(false); }
+
+std::shared_ptr<Display> VsyncSource::ResolveDisplay() const {
+  if (target_display_id_.has_value()) {
+    return display_manager_.GetDisplay(*target_display_id_);
+  }
+  return display_manager_.default_display_shared();
+}
 
 void VsyncSource::SetVsyncEnabled(SetVsyncEnabledRequest& request,
                                   SetVsyncEnabledCompleter::Sync& completer) {
@@ -26,7 +35,7 @@ void VsyncSource::SetVsyncEnabled(SetVsyncEnabledRequest& request,
 }
 
 void VsyncSource::GetLastVsync(GetLastVsyncCompleter::Sync& completer) {
-  auto* display = display_manager_.default_display();
+  auto display = ResolveDisplay();
   if (!display) {
     completer.Reply(fit::error(ZX_ERR_UNAVAILABLE));
     return;
@@ -67,11 +76,9 @@ void VsyncSource::UpdateVsyncCallbackRegistration(bool enabled) {
   }
 
   if (enabled) {
-    // This would be an issue for multiple display case. Revisit when that functionality is
-    // available.
-    auto display = display_manager_.default_display_shared();
+    auto display = ResolveDisplay();
     if (!display) {
-      FX_LOGS(ERROR) << "No default display found. No vsyncs will be received.";
+      FX_LOGS(ERROR) << "No target display found. No vsyncs will be received.";
       return;
     }
     callback_id_ = display->AddVsyncCallback(fit::bind_member<&VsyncSource::OnVsync>(this));

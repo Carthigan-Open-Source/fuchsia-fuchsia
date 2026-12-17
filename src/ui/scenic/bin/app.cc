@@ -329,7 +329,7 @@ App::App(async_dispatcher_t* flatland_dispatcher, async_dispatcher_t* input_disp
        display_wait_log = std::move(display_wait_log)]() mutable {
         completer.complete_ok(display_manager_->default_display_shared());
       },
-      GetCheckConfigHeuristics(config_values_));
+      GetCheckConfigHeuristics(config_values_), config_values_.enable_multi_display());
 
   // Log a warning if Scenic is waiting for the Display Coordinator channels to be provided.
   auto dc_handles_wait_log = std::make_unique<fxl::CancelableClosure>([] {
@@ -655,6 +655,9 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
           if (multi_display_coordinator_) {
             multi_display_coordinator_->OnDisplayAdded();
           }
+          if (display_registry_service_) {
+            display_registry_service_->NotifyDisplaysChanged();
+          }
         });
     display_manager_->SetDisplayRemovedCallback([this](display::DisplayId display_id) {
       if (flatland_manager_) {
@@ -663,8 +666,26 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
       if (flatland_engine_) {
         flatland_engine_->RemoveDisplay(display_id);
       }
+      if (vsync_source_manager_) {
+        vsync_source_manager_->OnDisplayRemoved(display_id);
+      }
+      if (display_registry_service_) {
+        display_registry_service_->OnDisplayRemoved(display_id);
+      }
       if (multi_display_coordinator_) {
         multi_display_coordinator_->OnDisplayRemoved();
+      }
+      if (display_power_manager_ && flatland_compositor_ && display_manager_) {
+        if (const display::Display* new_default = display_manager_->default_display()) {
+          const bool is_dark = flatland_compositor_->IsDisplayDark(new_default->display_id());
+          const bool power_mgr_expects_vsyncs =
+              display::PowerModeGeneratesVsyncs(display_power_manager_->current_power_mode());
+          if (is_dark == power_mgr_expects_vsyncs) {
+            display_power_manager_->RecordPowerModeChange(
+                is_dark ? fuchsia_hardware_display_types::PowerMode::kOff
+                        : fuchsia_hardware_display_types::PowerMode::kOn);
+          }
+        }
       }
     });
   }
@@ -770,6 +791,39 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
                  [this](fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> request) {
                    vsync_source_manager_->CreateBinding(std::move(request));
                  }) == ZX_OK);
+  }
+
+  // TODO(https://fxbug.dev/597947271): Extend ScenicRealmFactory to cover DisplayRegistry wiring
+  // end-to-end in a Scenic integration test.
+  if (config_values_.enable_multi_display()) {
+    TRACE_DURATION("gfx", "App::InitializeServices[display_registry_service_]");
+    display_registry_service_.emplace(
+        flatland_dispatcher_, display_manager_.value(),
+        /*set_power_mode=*/
+        [this](display::DisplayId display_id, fuchsia_hardware_display_types::PowerMode mode) {
+          const zx_status_t status = SetDisplayPowerMode(display_id, mode);
+          if (status == ZX_OK && display_power_manager_ && display_manager_ &&
+              display_manager_->default_display() &&
+              display_manager_->default_display()->display_id() == display_id) {
+            display_power_manager_->RecordPowerModeChange(mode);
+          }
+          return status;
+        },
+        /*create_vsync_source=*/
+        [this](display::DisplayId display_id,
+               fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> server_end) {
+          return vsync_source_manager_->CreateBindingForDisplay(display_id, std::move(server_end));
+        },
+        /*create_flatland_display=*/
+        [this](display::DisplayId display_id,
+               fidl::ServerEnd<fuchsia_ui_composition::FlatlandDisplay> server_end) {
+          return flatland_manager_->CreateFlatlandDisplay(display_id, std::move(server_end));
+        });
+    FX_CHECK(
+        app_context_->outgoing()->AddProtocol<fuchsia_ui_composition_internal::DisplayRegistry>(
+            [this](fidl::ServerEnd<fuchsia_ui_composition_internal::DisplayRegistry> request) {
+              display_registry_service_->CreateBinding(std::move(request));
+            }) == ZX_OK);
   }
 }
 
@@ -956,7 +1010,11 @@ void App::InitializeHeartbeat(display::Display& display) {
 zx_status_t App::SetDisplayPowerMode(display::DisplayId display_id,
                                      fuchsia_hardware_display_types::PowerMode mode) {
   FX_DCHECK(multi_display_coordinator_);
-  return multi_display_coordinator_->SetDisplayPowerMode(display_id, mode);
+  const zx_status_t status = multi_display_coordinator_->SetDisplayPowerMode(display_id, mode);
+  if (status == ZX_OK && display_registry_service_) {
+    display_registry_service_->OnDisplayPowerModeChanged(display_id, mode);
+  }
+  return status;
 }
 
 void PrefetchBinary(zx_handle_t pkg_dir, const char* binary_path) {
