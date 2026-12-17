@@ -7,6 +7,7 @@
 #include <lib/zx/vmar.h>
 
 zx_status_t PhysMem::Init(zx::vmo vmo) {
+  FX_DCHECK(vmo.is_valid());
   size_t vmo_size;
   zx_status_t status = vmo.get_size(&vmo_size);
   if (status != ZX_OK) {
@@ -22,6 +23,7 @@ zx_status_t PhysMem::Init(zx::vmo vmo) {
 }
 
 zx_status_t PhysMem::Init(const std::vector<GuestMemoryRegion>& guest_mem, zx::vmo vmo) {
+  FX_DCHECK(vmo.is_valid());
   vmo_ = std::move(vmo);
 
   const GuestMemoryRegion& final_region =

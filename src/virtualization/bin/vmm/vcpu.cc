@@ -23,7 +23,10 @@ Vcpu::Vcpu(uint64_t id, Guest* guest, zx_gpaddr_t entry, zx_gpaddr_t boot_ptr)
 
 Vcpu::~Vcpu() {
   if (thread_.has_value()) {
-    vcpu_.kick();
+    // zx::vcpu::create() may have failed in Loop() before initializing vcpu_.
+    if (vcpu_.is_valid()) {
+      vcpu_.kick();
+    }
     thread_.value().join();
   }
 }
@@ -57,6 +60,7 @@ zx_status_t Vcpu::Loop(std::promise<zx_status_t> barrier) {
 
   // Create the VCPU.
   {
+    FX_DCHECK(guest_->object().is_valid());
     zx_status_t status = zx::vcpu::create(guest_->object(), 0, entry_, &vcpu_);
     if (status != ZX_OK) {
       FX_PLOGS(ERROR, status) << "Failed to create VCPU " << id_;
@@ -130,7 +134,10 @@ zx_status_t Vcpu::Loop(std::promise<zx_status_t> barrier) {
   }
 }
 
-zx_status_t Vcpu::Interrupt(uint32_t vector) { return vcpu_.interrupt(vector); }
+zx_status_t Vcpu::Interrupt(uint32_t vector) {
+  FX_DCHECK(vcpu_.is_valid());
+  return vcpu_.interrupt(vector);
+}
 
 zx_status_t Vcpu::HandleMem(const zx_packet_guest_mem_t& packet, uint64_t trap_key) {
   IoMapping* device_mapping = IoMapping::FromPortKey(trap_key);
