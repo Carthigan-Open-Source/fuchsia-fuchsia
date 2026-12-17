@@ -1261,6 +1261,7 @@ impl TestEnv {
                 wrapping_key_id,
                 ObjectType::Symlink,
                 fio::FscryptPolicyFlags::empty(),
+                fio::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .unwrap();
@@ -2283,8 +2284,11 @@ impl Crypt for CountingCrypt {
         wrapping_key_id: fxfs_crypto::WrappingKeyId,
         object_type: ObjectType,
         flags: fio::FscryptPolicyFlags,
+        filenames_mode: fio::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, fxfs_crypto::UnwrappedKey), zx::Status> {
-        self.delegate.create_key_with_id(owner, wrapping_key_id, object_type, flags).await
+        self.delegate
+            .create_key_with_id(owner, wrapping_key_id, object_type, flags, filenames_mode)
+            .await
     }
 
     async fn unwrap_key(

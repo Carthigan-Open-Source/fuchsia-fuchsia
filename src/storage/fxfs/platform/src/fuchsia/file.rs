@@ -513,6 +513,7 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
                     return Ok(Some(fio::FscryptPolicy {
                         key_identifier: Some(fxfs_key.wrapping_key_id),
                         flags: Some(fio::FscryptPolicyFlags::PAD_16),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
                         ..Default::default()
                     }));
                 }
@@ -523,6 +524,7 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
                             fio::FscryptPolicyFlags::PAD_16
                                 | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
                         ),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
                         ..Default::default()
                     }));
                 }
@@ -533,11 +535,24 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
                             fio::FscryptPolicyFlags::PAD_16
                                 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
                         ),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
+                        ..Default::default()
+                    }));
+                }
+                EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier } => {
+                    return Ok(Some(fio::FscryptPolicy {
+                        key_identifier: Some(*key_identifier),
+                        flags: Some(
+                            fio::FscryptPolicyFlags::PAD_16
+                                | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                        ),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Hctr2),
                         ..Default::default()
                     }));
                 }
                 EncryptionKey::FscryptInoLblk32Dir { .. }
-                | EncryptionKey::FscryptInoLblk64Dir { .. } => {
+                | EncryptionKey::FscryptInoLblk64Dir { .. }
+                | EncryptionKey::FscryptInoLblk64Hctr2Dir { .. } => {
                     error!("Unexpected key type for file: {:?}", key);
                     return Ok(None);
                 }

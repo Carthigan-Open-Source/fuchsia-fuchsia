@@ -56,7 +56,7 @@ use crate::object_store::graveyard::Graveyard;
 use crate::object_store::journal::{JournalCheckpoint, JournalCheckpointV32, JournaledTransaction};
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, LockKeys, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, MutationV69,
+    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, MutationV69, MutationV70,
     ObjectMutationIterator, ObjectStoreMutation, Operation, Options, ReservationOptions,
     Transaction, WriteGuard, lock_keys,
 };
@@ -1656,6 +1656,7 @@ impl ObjectStore {
                         info.wrapping_key_id,
                         ObjectType::File,
                         info.flags.into(),
+                        info.filenames_mode.into(),
                     )
                     .await?
             } else {
@@ -4300,7 +4301,7 @@ impl JournalingObject for ObjectStore {
 
 /// The plaintext serialization of the mutations for a transaction that are encrypted then wrapped
 /// in `Mutation::EncryptedObjectStore`.
-pub type EncryptedTransaction = EncryptedTransactionV69;
+pub type EncryptedTransaction = EncryptedTransactionV70;
 
 static_assertions::const_assert!(EncryptedTransaction::MAX_CHUNK_SIZE % 16 == 0);
 impl EncryptedTransaction {
@@ -4350,24 +4351,49 @@ impl EncryptedTransaction {
 // wrapped in Mutation and the version associated with it will come from some parent type above
 // Mutation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct EncryptedTransactionV70(pub Vec<MutationV70>);
+
+impl TypeFingerprint for EncryptedTransactionV70 {
+    fn fingerprint() -> String {
+        format!(
+            "struct{{MAX_CHUNK_SIZE: {}, {}}}",
+            // The MAX_CHUNK_SIZE is an important part of the format.
+            Self::MAX_CHUNK_SIZE,
+            Vec::<MutationV70>::fingerprint()
+        )
+    }
+}
+
+impl Versioned for EncryptedTransactionV70 {
+    // This can serialize much larger sizes. They will be broken up before being wrapped in
+    // EncryptedObjectStore.
+    fn max_serialized_size() -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncryptedTransactionV69(pub Vec<MutationV69>);
 
 impl TypeFingerprint for EncryptedTransactionV69 {
     fn fingerprint() -> String {
         format!(
             "struct{{MAX_CHUNK_SIZE: {}, {}}}",
-            // The MAX_CHUNK_SIZE is an important part of the format.
-            Self::MAX_CHUNK_SIZE,
+            EncryptedTransaction::MAX_CHUNK_SIZE,
             Vec::<MutationV69>::fingerprint()
         )
     }
 }
 
 impl Versioned for EncryptedTransactionV69 {
-    // This can serialize much larger sizes. They will be broken up before being wrapped in
-    // EncryptedObjectStore.
     fn max_serialized_size() -> Option<u64> {
         None
+    }
+}
+
+impl From<EncryptedTransactionV69> for EncryptedTransactionV70 {
+    fn from(old: EncryptedTransactionV69) -> Self {
+        Self(old.0.into_iter().map(Into::into).collect())
     }
 }
 
@@ -4690,8 +4716,8 @@ mod tests {
         AttributeKey, BytesAndNodes, DirTypeV54, EncryptionKeyV56, EncryptionKeysV56,
         ObjectAttributes, ObjectAttributesV49, ObjectDescriptor, ObjectItem, ObjectItemV56,
         ObjectKey, ObjectKeyData, ObjectKeyDataV54, ObjectKeyV54, ObjectKind, ObjectKindV54,
-        ObjectValue, ObjectValueV56, ObjectValueV65, ObjectValueV66, ObjectValueV68,
-        PosixAttributes, PosixOwner, Timestamp,
+        ObjectKindV62, ObjectValue, ObjectValueV56, ObjectValueV65, ObjectValueV66, ObjectValueV68,
+        ObjectValueV69, PosixAttributes, PosixOwner, Timestamp,
     };
     use crate::object_store::store_object_handle::{
         MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
@@ -6857,8 +6883,11 @@ mod tests {
             wrapping_key_id: WrappingKeyId,
             object_type: ObjectType,
             flags: fidl_fuchsia_io::FscryptPolicyFlags,
+            filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
         ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
-            self.delegate.create_key_with_id(owner, wrapping_key_id, object_type, flags).await
+            self.delegate
+                .create_key_with_id(owner, wrapping_key_id, object_type, flags, filenames_mode)
+                .await
         }
     }
 
@@ -9724,14 +9753,15 @@ mod tests {
             change_time: Timestamp::from_nanos(400),
         };
         let v65 = ObjectValueV65::Object {
-            kind: ObjectKind::File { refs: 3 },
+            kind: ObjectKindV62::File { refs: 3 },
             attributes: attrs_v49.clone(),
         };
         let v66: ObjectValueV66 = v65.into();
         let v68: ObjectValueV68 = v66.into();
-        let v69: ObjectValue = v68.into();
+        let v69: ObjectValueV69 = v68.into();
+        let v70: ObjectValue = v69.into();
         assert_eq!(
-            v69,
+            v70,
             ObjectValue::Object {
                 kind: ObjectKind::File { refs: 3 },
                 attributes: ObjectAttributes {

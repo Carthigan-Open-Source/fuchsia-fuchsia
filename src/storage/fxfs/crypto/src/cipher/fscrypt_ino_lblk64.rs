@@ -3,11 +3,18 @@
 // found in the LICENSE file.
 
 use super::{
-    BLOCK_SIZE, Cipher, MAX_FILENAME_LEN, MAX_SYMLINK_LEN, UnwrappedKey, decrypt_filename_cts,
-    encrypt_filename_cts,
+    BLOCK_SIZE, Cipher, FSCRYPT_PADDING, MAX_FILENAME_LEN, MAX_SYMLINK_LEN, UnwrappedKey,
+    decrypt_filename_cts, encrypt_filename_cts,
 };
 use anyhow::{Context, Error};
 use storage_ptr_slice::MutPtrByteSlice;
+
+#[inline(always)]
+fn ino_u32(object_id: u64) -> Result<u32, Error> {
+    u32::try_from(object_id).with_context(|| {
+        format!("IV_INO_LBLK_64 requires 32-bit inode numbers, got {object_id:#x}")
+    })
+}
 
 /// Directory and symlink cipher for `FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64`.
 ///
@@ -32,10 +39,7 @@ impl FscryptInoLblk64DirCipher {
 
     #[inline(always)]
     fn iv(object_id: u64) -> Result<[u32; 4], Error> {
-        let ino = u32::try_from(object_id).with_context(|| {
-            format!("IV_INO_LBLK_64 requires 32-bit inode numbers, got {object_id:#x}")
-        })?;
-        Ok([0, ino.to_le(), 0, 0])
+        Ok([0, ino_u32(object_id)?.to_le(), 0, 0])
     }
 }
 
@@ -80,6 +84,114 @@ impl Cipher for FscryptInoLblk64DirCipher {
     fn decrypt_symlink(&self, object_id: u64, buffer: &mut Vec<u8>) -> Result<(), Error> {
         let iv = Self::iv(object_id)?;
         decrypt_filename_cts(&self.cts_key, &iv, buffer, MAX_SYMLINK_LEN)
+    }
+
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+        None
+    }
+
+    fn hash_code_casefold(&self, filename: &str) -> u32 {
+        fscrypt::direntry::casefold_encrypt_hash_filename(filename.into(), &self.dir_hash_key)
+    }
+
+    fn supports_inline_encryption(&self) -> bool {
+        false
+    }
+
+    fn crypt_ctx(&self, _ino: u64, _attribute_id: u64, _file_offset: u64) -> Option<(u64, u8)> {
+        None
+    }
+}
+
+/// Directory and symlink cipher for `FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64` with AES-256-HCTR2.
+///
+/// Uses a 32-byte zero-padded tweak placing the unhashed 32-bit inode number in bits `32..63`
+/// of the leading little-endian 64-bit word (`lblk_num = 0`).
+#[derive(Debug)]
+pub struct FscryptInoLblk64Hctr2DirCipher {
+    hctr2: fscrypt::hctr2::Hctr2,
+    dir_hash_key: [u8; 16],
+}
+
+impl FscryptInoLblk64Hctr2DirCipher {
+    /// Creates an AES-256-HCTR2 directory cipher from a 48-byte unwrapped key
+    /// (32-byte HCTR2 key || 16-byte dirhash key).
+    ///
+    /// # Errors
+    ///
+    /// Returns `zx_status::Status::INVALID_ARGS` if `key.len() != 48`.
+    pub fn new(key: &UnwrappedKey) -> Result<Self, zx_status::Status> {
+        let (hctr2_key, rest) =
+            key.as_slice().split_first_chunk::<32>().ok_or(zx_status::Status::INVALID_ARGS)?;
+        let (dir_hash_key, []) =
+            rest.split_first_chunk::<16>().ok_or(zx_status::Status::INVALID_ARGS)?
+        else {
+            return Err(zx_status::Status::INVALID_ARGS);
+        };
+        Ok(Self { hctr2: fscrypt::hctr2::Hctr2::new(hctr2_key), dir_hash_key: *dir_hash_key })
+    }
+
+    #[inline(always)]
+    fn tweak(object_id: u64) -> Result<[u8; fscrypt::hctr2::TWEAK_SIZE], Error> {
+        let mut tweak = [0u8; fscrypt::hctr2::TWEAK_SIZE];
+        tweak[..8].copy_from_slice(&(u64::from(ino_u32(object_id)?) << 32).to_le_bytes());
+        Ok(tweak)
+    }
+}
+
+impl Cipher for FscryptInoLblk64Hctr2DirCipher {
+    fn encrypt(
+        &self,
+        _ino: u64,
+        _attribute_id: u64,
+        _device_offset: u64,
+        _file_offset: u64,
+        _buffer: MutPtrByteSlice<'_>,
+    ) -> Result<(), Error> {
+        Err(zx_status::Status::NOT_SUPPORTED).context("encrypt not supported for InoLblk64Hctr2Dir")
+    }
+
+    fn decrypt(
+        &self,
+        _ino: u64,
+        _attribute_id: u64,
+        _device_offset: u64,
+        _file_offset: u64,
+        _buffer: MutPtrByteSlice<'_>,
+    ) -> Result<(), Error> {
+        Err(zx_status::Status::NOT_SUPPORTED).context("decrypt not supported for InoLblk64Hctr2Dir")
+    }
+
+    fn encrypt_filename(&self, object_id: u64, buffer: &mut Vec<u8>) -> Result<(), Error> {
+        let tweak = Self::tweak(object_id)?;
+        fscrypt::encrypt_filename_hctr2(
+            &self.hctr2,
+            &tweak,
+            buffer,
+            FSCRYPT_PADDING,
+            MAX_FILENAME_LEN,
+        )
+    }
+
+    fn decrypt_filename(&self, object_id: u64, buffer: &mut Vec<u8>) -> Result<(), Error> {
+        let tweak = Self::tweak(object_id)?;
+        fscrypt::decrypt_filename_hctr2(&self.hctr2, &tweak, buffer, MAX_FILENAME_LEN)
+    }
+
+    fn encrypt_symlink(&self, object_id: u64, buffer: &mut Vec<u8>) -> Result<(), Error> {
+        let tweak = Self::tweak(object_id)?;
+        fscrypt::encrypt_filename_hctr2(
+            &self.hctr2,
+            &tweak,
+            buffer,
+            FSCRYPT_PADDING,
+            MAX_SYMLINK_LEN,
+        )
+    }
+
+    fn decrypt_symlink(&self, object_id: u64, buffer: &mut Vec<u8>) -> Result<(), Error> {
+        let tweak = Self::tweak(object_id)?;
+        fscrypt::decrypt_filename_hctr2(&self.hctr2, &tweak, buffer, MAX_SYMLINK_LEN)
     }
 
     fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
@@ -200,7 +312,7 @@ impl Cipher for FscryptInoLblk64FileCipher {
 mod tests {
     use super::{FscryptInoLblk64DirCipher, FscryptInoLblk64FileCipher};
     use crate::cipher::fscrypt_test_data;
-    use crate::{Cipher, UnwrappedKey};
+    use crate::{Cipher, KeyType, UnwrappedKey, key_to_cipher};
 
     #[test]
     fn test_fscrypt_ino_lblk64_file_cipher_dun() {
@@ -355,5 +467,87 @@ mod tests {
         );
         cipher.decrypt_filename(fscrypt_test_data::DIR_INODE, &mut two_block_name).unwrap();
         assert_eq!(two_block_name, b"AAAAAAAAAAAAAAAAA");
+    }
+
+    #[test]
+    fn test_fscrypt_ino_lblk64_hctr2_dir_cipher() {
+        let unwrapped = UnwrappedKey::new(
+            fscrypt::to_directory_keys_lblk64(
+                fscrypt_test_data::KEY,
+                fscrypt_test_data::UUID,
+                fscrypt_test_data::DIR_NONCE,
+                fscrypt::FilenamesMode::Aes256Hctr2,
+            )
+            .to_unwrapped_key(),
+        );
+        let cipher = key_to_cipher(&KeyType::FscryptInoLblk64Hctr2Dir, &unwrapped).unwrap();
+
+        // Known-answer vectors verified independently with HKDF-SHA512 (context=0x04, mode=0x0a),
+        // OpenSSL AES-256-ECB, and RFC 8452 POLYVAL using the 32-byte Linux `fscrypt_generate_iv`
+        // tweak layout (`(u64::from(DIR_INODE) << 32).to_le_bytes()` followed by 24 zero bytes).
+        assert_eq!(
+            &unwrapped[..32],
+            &hex::decode("d8516f7577ecbe697896d4c9106079d34722520a6cc871bdecd95d55a5ebb363")
+                .unwrap()[..]
+        );
+        let mut short_name = b"A".to_vec();
+        cipher.encrypt_filename(fscrypt_test_data::DIR_INODE, &mut short_name).unwrap();
+        assert_eq!(short_name, hex::decode("750a5c5569d8dcfdc49d6fbb336f04d2").unwrap());
+        // Distinct inode numbers and CTS mode produce distinct ciphertexts.
+        let mut other_ino = b"A".to_vec();
+        cipher.encrypt_filename(fscrypt_test_data::DIR_INODE + 1, &mut other_ino).unwrap();
+        assert_ne!(other_ino, short_name);
+        let cts_unwrapped = UnwrappedKey::new(
+            fscrypt::to_directory_keys_lblk64(
+                fscrypt_test_data::KEY,
+                fscrypt_test_data::UUID,
+                fscrypt_test_data::DIR_NONCE,
+                fscrypt::FilenamesMode::Aes256Cts,
+            )
+            .to_unwrapped_key(),
+        );
+        let mut cts_short = b"A".to_vec();
+        FscryptInoLblk64DirCipher::new(&cts_unwrapped)
+            .encrypt_filename(fscrypt_test_data::DIR_INODE, &mut cts_short)
+            .unwrap();
+        assert_ne!(cts_short, short_name);
+
+        let mut two_block_name = b"AAAAAAAAAAAAAAAAA".to_vec();
+        cipher.encrypt_filename(fscrypt_test_data::DIR_INODE, &mut two_block_name).unwrap();
+        assert_eq!(
+            two_block_name,
+            hex::decode("8b6c4720ef28e88156ff1b9c37228047fc00bea555aceb22de03ba955ff1b1a6")
+                .unwrap()
+        );
+
+        // Filenames and non-block-aligned symlink targets round-trip cleanly.
+        for name in [&b"A"[..], b"AAAAAAAAAAAAAAAAA", &[b'x'; super::MAX_FILENAME_LEN]] {
+            let mut buf = name.to_vec();
+            cipher.encrypt_filename(fscrypt_test_data::DIR_INODE, &mut buf).unwrap();
+            assert_eq!(
+                buf.len(),
+                name.len().max(16).next_multiple_of(16).min(super::MAX_FILENAME_LEN)
+            );
+            cipher.decrypt_filename(fscrypt_test_data::DIR_INODE, &mut buf).unwrap();
+            assert_eq!(buf, name);
+        }
+
+        let symlink = vec![b's'; super::MAX_SYMLINK_LEN];
+        let mut sym_buf = symlink.clone();
+        cipher.encrypt_symlink(fscrypt_test_data::DIR_INODE, &mut sym_buf).unwrap();
+        assert_eq!(sym_buf.len(), super::MAX_SYMLINK_LEN);
+        cipher.decrypt_symlink(fscrypt_test_data::DIR_INODE, &mut sym_buf).unwrap();
+        assert_eq!(sym_buf, symlink);
+
+        // Inode numbers >= 2^32 are rejected.
+        let mut too_big_ino = b"A".to_vec();
+        assert!(cipher.encrypt_filename(1 << 32, &mut too_big_ino).is_err());
+
+        // Invalid unwrapped key length is rejected.
+        assert_eq!(
+            key_to_cipher(&KeyType::FscryptInoLblk64Hctr2Dir, &UnwrappedKey::new(vec![0; 47]))
+                .unwrap_err(),
+            zx_status::Status::INVALID_ARGS
+        );
     }
 }

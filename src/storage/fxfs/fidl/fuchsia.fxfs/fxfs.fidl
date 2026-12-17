@@ -75,6 +75,18 @@ type WrappedKey = flexible union {
     ///   In: 16-byte wrapping_key_id + 48-byte wrapped key.
     ///   Out: 64-byte unwrapped key (32-byte data key || 32-byte tweak key).
     7: fxfs FxfsKey;
+
+    /// Fscrypt INO_LBLK64 directory using AES-256-HCTR2 filenames (For use with starnix only)
+    ///   In: 16-byte key_identifier + 16-byte nonce.
+    ///   Out: 32-byte hctr2_key, 16-byte dirhash.
+    8: fscrypt_ino_lblk64_hctr2_dir FscryptKeyIdentifierAndNonce;
+
+    /// Fscrypt INO_LBLK64 file in a directory using AES-256-HCTR2 filenames (For use with starnix
+    /// only). Uses the same AES-256-XTS hardware keyslot as `fscrypt_ino_lblk64_file` while
+    /// preserving the filenames mode for policy reporting.
+    ///   In: 16-byte key_identifier.
+    ///   Out: empty unwrapped_key (hardware key slot is registered via `key_token`).
+    9: fscrypt_ino_lblk64_hctr2_file FscryptKeyIdentifier;
 };
 
 @discoverable
@@ -95,15 +107,17 @@ closed protocol Crypt {
 
     /// Creates a new key wrapped with the key identified by `wrapping_key_id`.  `owner` identifies
     /// the owner of the key and must be supplied to `UnwrapKey` along with the returned
-    /// `wrapped_key`.  The `wrapping_key_id` has no meaning to Fxfs. `flags` specifies the fscrypt
-    /// policy flags (e.g. filename padding and IV/DUN derivation mode) for the encrypted directory
-    /// or file.  If the key uses hardware inline encryption, `key_token` is returned so the
-    /// filesystem can register the key with its block session.
+    /// `wrapped_key`.  The `wrapping_key_id` has no meaning to Fxfs. `flags` and `filenames_mode`
+    /// specify the fscrypt policy flags (e.g. filename padding and IV/DUN derivation mode) and
+    /// filenames encryption mode for the encrypted directory or file.  If the key uses hardware
+    /// inline encryption, `key_token` is returned so the filesystem can register the key with its
+    /// block session.
     strict CreateKeyWithId(struct {
         owner uint64;
         wrapping_key_id array<uint8, 16>;
         object_type ObjectType;
         flags fuchsia.io.FscryptPolicyFlags;
+        filenames_mode fuchsia.io.FscryptFilenamesMode;
     }) -> (resource struct {
         wrapped_key WrappedKey;
         unwrapped_key vector<uint8>:80;

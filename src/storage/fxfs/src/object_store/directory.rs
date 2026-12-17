@@ -673,6 +673,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                         info.wrapping_key_id,
                         ObjectType::Directory,
                         info.flags.into(),
+                        info.filenames_mode.into(),
                     )
                     .await?;
                 let cipher = key_to_cipher(&key, &unwrapped_key)?;
@@ -721,6 +722,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                     info.wrapping_key_id,
                     ObjectType::Directory,
                     info.flags.into(),
+                    info.filenames_mode.into(),
                 )
                 .await?;
             let mut mutation = store.txn_get_object_mutation(transaction, object_id).await?;
@@ -1128,6 +1130,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                             info.wrapping_key_id,
                             ObjectType::Symlink,
                             info.flags.into(),
+                            info.filenames_mode.into(),
                         )
                         .await?;
 

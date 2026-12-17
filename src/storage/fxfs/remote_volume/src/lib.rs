@@ -1906,6 +1906,7 @@ mod tests {
         let expected_encrypted = fio::FscryptPolicy {
             key_identifier: Some(WRAPPING_KEY_ID),
             flags: Some(fio::FscryptPolicyFlags::PAD_16),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
             ..Default::default()
         };
         let dir = root
@@ -1924,6 +1925,7 @@ mod tests {
         let expected_casefold = fio::FscryptPolicy {
             key_identifier: Some(CASEFOLD_WRAPPING_KEY_ID),
             flags: Some(CASEFOLD_FLAGS),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
             ..Default::default()
         };
         let casefold_dir = root

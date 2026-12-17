@@ -16,8 +16,8 @@ use crate::object_store::object_manager::{ObjectManager, reserved_space_from_jou
 use crate::object_store::object_record::{
     BytesAndNodes, EncryptionKey, ExtendedAttributeValue, FxfsKey, FxfsKeyV49, ObjectDescriptor,
     ObjectItem, ObjectItemV56, ObjectItemV59, ObjectItemV62, ObjectItemV63, ObjectItemV65,
-    ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue,
-    ProjectProperty,
+    ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectItemV70, ObjectKey, ObjectKeyData,
+    ObjectKind, ObjectValue, ProjectProperty,
 };
 use crate::object_store::store_object_handle::{MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE};
 use crate::object_store::{
@@ -260,14 +260,14 @@ pub trait TransactionSink: Send + Sync + 'static {
 /// transaction, these are stored as a set which allows some mutations to be deduplicated and found
 /// (and we require custom comparison functions below).  For example, we need to be able to find
 /// object size changes.
-pub type Mutation = MutationV69;
+pub type Mutation = MutationV70;
 
 #[derive(
     Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, TypeFingerprint, Versioned,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum MutationV69 {
-    ObjectStore(ObjectStoreMutationV69),
+pub enum MutationV70 {
+    ObjectStore(ObjectStoreMutationV70),
     EncryptedObjectStore(#[serde(with = "crate::zerocopy_serialization")] Box<[u8]>),
     Allocator(AllocatorMutationV32),
 
@@ -289,6 +289,23 @@ pub enum MutationV69 {
     /// streams). This can be removed once all `< V61` versions are removed; it must remain the
     /// *last* variant so that the serialized variant tags of the preceding variants do not change
     /// when it is removed.
+    #[serde(skip)]
+    #[cfg_attr(fuzz, arbitrary(skip))]
+    UpdateBorrowed(u64),
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(MutationV70)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum MutationV69 {
+    ObjectStore(ObjectStoreMutationV69),
+    EncryptedObjectStore(#[serde(with = "crate::zerocopy_serialization")] Box<[u8]>),
+    Allocator(AllocatorMutationV32),
+    BeginFlush,
+    EndFlush(u64),
+    DeleteVolume,
+    UpdateMutationsKey(UpdateMutationsKeyV49),
+    CreateInternalDir(u64),
     #[serde(skip)]
     #[cfg_attr(fuzz, arbitrary(skip))]
     UpdateBorrowed(u64),
@@ -503,13 +520,22 @@ impl Mutation {
 // We have custom comparison functions for mutations that just use the key, rather than the key and
 // value that would be used by default so that we can deduplicate and find mutations (see
 // get_object_mutation below).
-pub type ObjectStoreMutation = ObjectStoreMutationV69;
+pub type ObjectStoreMutation = ObjectStoreMutationV70;
 
 #[derive(Clone, Debug, Serialize, Deserialize, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct ObjectStoreMutationV69 {
-    pub item: ObjectItemV69,
+pub struct ObjectStoreMutationV70 {
+    pub item: ObjectItemV70,
     pub op: OperationV32,
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
+#[migrate_to_version(ObjectStoreMutationV70)]
+#[migrate_nodefault]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct ObjectStoreMutationV69 {
+    item: ObjectItemV69,
+    op: OperationV32,
 }
 
 #[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
@@ -618,7 +644,9 @@ impl ObjectStoreMutation {
                             | EncryptionKey::FscryptInoLblk32File { .. }
                             | EncryptionKey::FscryptInoLblk32Dir { .. }
                             | EncryptionKey::FscryptInoLblk64File { .. }
-                            | EncryptionKey::FscryptInoLblk64Dir { .. },
+                            | EncryptionKey::FscryptInoLblk64Dir { .. }
+                            | EncryptionKey::FscryptInoLblk64Hctr2Dir { .. }
+                            | EncryptionKey::FscryptInoLblk64Hctr2File { .. },
                         ) => true,
                         _ => false,
                     })

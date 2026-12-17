@@ -489,6 +489,7 @@ async fn update_attributes_directory_with_sufficient_rights() {
                 flags: Some(
                     fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
                 ),
+                filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
                 ..Default::default()
             }),
         ..Default::default()

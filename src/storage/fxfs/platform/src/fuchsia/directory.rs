@@ -4383,6 +4383,7 @@ mod tests {
         let expected_policy = fio::FscryptPolicy {
             key_identifier: Some(WRAPPING_KEY_ID),
             flags: Some(fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
             ..Default::default()
         };
         parent
@@ -4511,6 +4512,7 @@ mod tests {
             Some(fio::FscryptPolicy {
                 key_identifier: Some(WRAPPING_KEY_ID),
                 flags: Some(fio::FscryptPolicyFlags::empty()),
+                filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
                 ..Default::default()
             })
         );

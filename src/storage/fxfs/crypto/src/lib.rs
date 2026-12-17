@@ -28,7 +28,9 @@ pub mod ff1;
 pub use cipher::fscrypt_ino_lblk32::{
     FscryptInoLblk32FileCipher, FscryptSoftwareInoLblk32FileCipher,
 };
-pub use cipher::fscrypt_ino_lblk64::{FscryptInoLblk64DirCipher, FscryptInoLblk64FileCipher};
+pub use cipher::fscrypt_ino_lblk64::{
+    FscryptInoLblk64DirCipher, FscryptInoLblk64FileCipher, FscryptInoLblk64Hctr2DirCipher,
+};
 pub use cipher::fxfs::FxfsCipher;
 pub use cipher::{
     Cipher, CipherHolder, CipherSet, FindKeyResult, KeyType, MutPtrByteSlice, PtrByteSlice,
@@ -306,6 +308,13 @@ pub enum EncryptionKey {
     /// and uses two independent 256-bit keys (data key || tweak key, derived by the Crypt
     /// service).
     Fxfs(FxfsKey),
+    FscryptInoLblk64Hctr2Dir {
+        key_identifier: [u8; 16],
+        nonce: [u8; 16],
+    },
+    FscryptInoLblk64Hctr2File {
+        key_identifier: [u8; 16],
+    },
 }
 
 impl EncryptionKey {
@@ -318,14 +327,16 @@ impl EncryptionKey {
             EncryptionKey::FscryptInoLblk32File { key_identifier }
             | EncryptionKey::FscryptInoLblk32Dir { key_identifier, .. }
             | EncryptionKey::FscryptInoLblk64File { key_identifier }
-            | EncryptionKey::FscryptInoLblk64Dir { key_identifier, .. } => Some(*key_identifier),
+            | EncryptionKey::FscryptInoLblk64Dir { key_identifier, .. }
+            | EncryptionKey::FscryptInoLblk64Hctr2Dir { key_identifier, .. }
+            | EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier } => Some(*key_identifier),
         }
     }
 }
 
 impl<'a> arbitrary::Arbitrary<'a> for EncryptionKey {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(match u.int_in_range(0..=5)? {
+        Ok(match u.int_in_range(0..=7)? {
             0 => EncryptionKey::FscryptInoLblk32File { key_identifier: u.arbitrary()? },
             1 => EncryptionKey::FscryptInoLblk32Dir {
                 key_identifier: u.arbitrary()?,
@@ -338,6 +349,11 @@ impl<'a> arbitrary::Arbitrary<'a> for EncryptionKey {
                 nonce: u.arbitrary()?,
             },
             5 => EncryptionKey::Fxfs(u.arbitrary()?),
+            6 => EncryptionKey::FscryptInoLblk64Hctr2Dir {
+                key_identifier: u.arbitrary()?,
+                nonce: u.arbitrary()?,
+            },
+            7 => EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier: u.arbitrary()? },
             _ => unreachable!(),
         })
     }
@@ -367,6 +383,15 @@ impl From<EncryptionKey> for WrappedKey {
                     nonce,
                 })
             }
+            EncryptionKey::FscryptInoLblk64Hctr2Dir { key_identifier, nonce } => {
+                WrappedKey::FscryptInoLblk64Hctr2Dir(FscryptKeyIdentifierAndNonce {
+                    key_identifier,
+                    nonce,
+                })
+            }
+            EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier } => {
+                WrappedKey::FscryptInoLblk64Hctr2File(FscryptKeyIdentifier { key_identifier })
+            }
         }
     }
 }
@@ -381,6 +406,8 @@ impl From<&EncryptionKey> for KeyType {
             EncryptionKey::FscryptInoLblk32Dir { .. } => KeyType::FscryptInoLblk32Dir,
             EncryptionKey::FscryptInoLblk64File { .. } => KeyType::FscryptInoLblk64File,
             EncryptionKey::FscryptInoLblk64Dir { .. } => KeyType::FscryptInoLblk64Dir,
+            EncryptionKey::FscryptInoLblk64Hctr2Dir { .. } => KeyType::FscryptInoLblk64Hctr2Dir,
+            EncryptionKey::FscryptInoLblk64Hctr2File { .. } => KeyType::FscryptInoLblk64Hctr2File,
         }
     }
 }
@@ -414,6 +441,13 @@ impl TryFrom<WrappedKey> for EncryptionKey {
                 key_identifier,
                 nonce,
             }) => EncryptionKey::FscryptInoLblk64Dir { key_identifier, nonce },
+            WrappedKey::FscryptInoLblk64Hctr2Dir(FscryptKeyIdentifierAndNonce {
+                key_identifier,
+                nonce,
+            }) => EncryptionKey::FscryptInoLblk64Hctr2Dir { key_identifier, nonce },
+            WrappedKey::FscryptInoLblk64Hctr2File(FscryptKeyIdentifier { key_identifier }) => {
+                EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier }
+            }
             _ => return Err(zx::Status::NOT_SUPPORTED),
         })
     }
@@ -722,6 +756,7 @@ pub trait Crypt: Send + Sync {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status>;
 
     /// Unwraps a single key, returning a raw unwrapped key.

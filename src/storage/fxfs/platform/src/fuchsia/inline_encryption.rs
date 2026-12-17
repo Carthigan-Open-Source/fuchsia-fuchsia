@@ -13,17 +13,23 @@ mod tests {
     use fidl_fuchsia_fxfs::{CryptMarker, KeyPurpose};
     use fidl_fuchsia_hardware_inlineencryption::DeviceMarker;
     use fidl_fuchsia_io as fio;
-    use fuchsia_async::Task;
+    use fuchsia_async::{Scope, Task};
+    use fxfs::errors::FxfsError;
     use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
+    use fxfs::fsck::errors::{FsckError, FsckIssue};
+    use fxfs::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
     use fxfs::lock_keys;
     use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
-    use fxfs::object_store::directory::Directory;
-    use fxfs::object_store::transaction::{LockKey, Options};
+    use fxfs::object_store::directory::{Directory, replace_child};
+    use fxfs::object_store::transaction::{LockKey, Mutation, Options};
     use fxfs::object_store::volume::root_volume;
-    use fxfs::object_store::{HandleOptions, NewChildStoreOptions, ObjectStore, StoreOptions};
-    use fxfs_crypto::Crypt;
+    use fxfs::object_store::{
+        EncryptionKeys, FSCRYPT_KEY_ID, HandleOptions, NewChildStoreOptions, ObjectKey,
+        ObjectStore, ObjectValue, StoreOptions,
+    };
+    use fxfs_crypto::{Crypt, EncryptionKey};
     use refaults_vmo::PageFaultCounter;
-    use std::sync::{Arc, Weak};
+    use std::sync::{Arc, Mutex, Weak};
     use storage_device::DeviceHolder;
     use storage_device::block_device::BlockDevice;
     use test_vmo_backed_block_server::VmoBackedServer;
@@ -712,5 +718,279 @@ mod tests {
             .expect_err("read passed unexpectedly without barriers");
 
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_hctr2_ino_lblk64_directory_end_to_end() {
+        let mut fixture = TestFixture::new_default().await;
+        let (starnix_vol, crypt_service) = fixture.create_vol_with_starnix_crypt("starnix").await;
+        let store_id = starnix_vol.store_object_id();
+        let root_id = starnix_vol.root_directory_object_id();
+        let root_dir = Directory::open(&starnix_vol, root_id).await.expect("open root failed");
+
+        let mut transaction = fixture
+            .filesystem
+            .root_store()
+            .new_transaction(lock_keys![LockKey::object(store_id, root_id)], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let hctr2_dir =
+            root_dir.create_child_dir(&mut transaction, "hctr2").await.expect("create hctr2 dir");
+        let cts_dir =
+            root_dir.create_child_dir(&mut transaction, "cts").await.expect("create cts dir");
+        transaction.commit().await.expect("commit failed");
+
+        let raw_key = [0xcd; 32];
+        let crypt_for_add = crypt_service.clone();
+        let key_id = fuchsia_async::unblock(move || {
+            crypt_for_add.add_wrapping_key(&raw_key, 0).expect("add_wrapping_key failed")
+        })
+        .await;
+
+        let lblk64_flags =
+            fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64;
+        let hctr2_policy = fio::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(lblk64_flags),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Hctr2),
+            ..Default::default()
+        };
+        let cts_policy = fio::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(lblk64_flags),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
+            ..Default::default()
+        };
+        for (dir, policy) in [(&hctr2_dir, &hctr2_policy), (&cts_dir, &cts_policy)] {
+            let transaction = fixture
+                .filesystem
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.update_attributes(
+                transaction,
+                Some(&fio::MutableNodeAttributes {
+                    encryption_policy: Some(policy.clone()),
+                    ..Default::default()
+                }),
+                0,
+                None,
+            )
+            .await
+            .expect("update_attributes failed");
+        }
+
+        // Create child directory, regular file, and symlink inside the HCTR2 directory.
+        let mut transaction = fixture
+            .filesystem
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, hctr2_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let subdir = hctr2_dir
+            .create_child_dir(&mut transaction, "subdir")
+            .await
+            .expect("create subdir failed");
+        let file_handle = hctr2_dir
+            .create_child_file(&mut transaction, "file.txt")
+            .await
+            .expect("create file failed");
+        let symlink_id = hctr2_dir
+            .create_symlink(&mut transaction, b"some/target/path", "link")
+            .await
+            .expect("create symlink failed");
+        transaction.commit().await.expect("commit failed");
+
+        let block_size = file_handle.block_size().get() as usize;
+        let mut write_buf = file_handle.allocate_buffer(block_size).await;
+        write_buf.fill(0x5c);
+        file_handle.write_or_append(Some(0), write_buf.as_ref()).await.expect("write failed");
+
+        // Regular files inside an HCTR2 directory report Aes256Hctr2 when inline-encrypted.
+        let vol = Arc::new(
+            FxVolume::new(
+                Weak::new(),
+                starnix_vol.clone(),
+                store_id,
+                "starnix-vol".to_owned(),
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .expect("FxVolume::new failed"),
+        );
+        let fx_file = FxFile::new(
+            ObjectStore::open_object(&vol, file_handle.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed"),
+        );
+        let file_attrs = fx_file
+            .get_attributes(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
+            .await
+            .expect("get_attributes failed");
+        assert_eq!(file_attrs.mutable_attributes.encryption_policy, Some(hctr2_policy.clone()));
+
+        // Cross-mode rename between HCTR2 and CTS directories sharing a key is rejected.
+        let mut transaction = fixture
+            .filesystem
+            .root_store()
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(store_id, hctr2_dir.object_id()),
+                    LockKey::object(store_id, cts_dir.object_id()),
+                    LockKey::object(store_id, file_handle.object_id()),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert_eq!(
+            replace_child(&mut transaction, Some((&hctr2_dir, "file.txt")), (&cts_dir, "file.txt"))
+                .await
+                .expect_err("cross-mode rename must fail")
+                .downcast::<FxfsError>()
+                .expect("expected FxfsError"),
+            FxfsError::InconsistentEncryptionPolicy
+        );
+        drop(transaction);
+
+        // Reopen with a fresh RemoteCrypt connection to force key unwrap from disk.
+        let hctr2_dir_id = hctr2_dir.object_id();
+        let subdir_id = subdir.object_id();
+        let file_id = file_handle.object_id();
+        let block_server = fixture.block_server.clone();
+        drop(write_buf);
+        drop((fx_file, vol, file_handle, subdir, hctr2_dir, cts_dir, root_dir, starnix_vol));
+        fixture.take_filesystem().close().await.expect("close failed");
+
+        let device = DeviceHolder::new(
+            BlockDevice::new(
+                new_block_client(block_server.connect()).await.expect("new_block_client failed"),
+                false,
+            )
+            .await
+            .expect("BlockDevice::new failed"),
+        );
+        let fs = FxFilesystemBuilder::new()
+            .inline_crypto_enabled(true)
+            .barriers_enabled(true)
+            .open(device)
+            .await
+            .expect("reopen failed");
+        let scope = Scope::new();
+        let (crypt_client, crypt_server) = fidl::endpoints::create_endpoints::<CryptMarker>();
+        let crypt_for_serve = crypt_service.clone();
+        scope.spawn(async move {
+            let _ = crypt_for_serve.handle_connection(crypt_server.into_stream()).await;
+        });
+        let crypt = Arc::new(RemoteCrypt::new_with_device(crypt_client, fs.device()));
+        let store = root_volume(fs.clone())
+            .await
+            .expect("root_volume failed")
+            .volume(
+                "starnix",
+                StoreOptions {
+                    crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+                    ..StoreOptions::default()
+                },
+            )
+            .await
+            .expect("open volume failed");
+
+        let reopened_dir = Directory::open(&store, hctr2_dir_id).await.expect("open hctr2 dir");
+        assert_eq!(reopened_dir.dir_type().fscrypt_policy(), Some(hctr2_policy.clone()));
+        let reopened_subdir = Directory::open(&store, subdir_id).await.expect("open subdir");
+        assert_eq!(reopened_subdir.dir_type().fscrypt_policy(), Some(hctr2_policy.clone()));
+
+        assert_eq!(
+            reopened_dir.lookup("subdir").await.expect("lookup subdir").map(|(id, _, _)| id),
+            Some(subdir_id)
+        );
+        assert_eq!(
+            reopened_dir.lookup("file.txt").await.expect("lookup file").map(|(id, _, _)| id),
+            Some(file_id)
+        );
+        assert_eq!(
+            reopened_dir.lookup("link").await.expect("lookup link").map(|(id, _, _)| id),
+            Some(symlink_id)
+        );
+        assert_eq!(
+            store.read_symlink(symlink_id).await.expect("read_symlink"),
+            b"some/target/path"
+        );
+
+        let vol = Arc::new(
+            FxVolume::new(
+                Weak::new(),
+                store.clone(),
+                store_id,
+                "starnix-vol".to_owned(),
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .expect("FxVolume::new failed"),
+        );
+        let reopened_file = ObjectStore::open_object(&vol, file_id, HandleOptions::default())
+            .await
+            .expect("open_object failed");
+        let mut read_buf = reopened_file.allocate_buffer(block_size).await;
+        reopened_file.read_aligned(0, read_buf.as_mut()).await.expect("read failed");
+        assert_eq!(read_buf.to_vec(), vec![0x5c; block_size]);
+
+        // fsck accepts the valid HCTR2 directory/file/symlink layout.
+        let fsck_opts = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_with_options(fs.clone(), &fsck_opts).await.expect("fsck failed");
+        fsck_volume_with_options(&fs, &fsck_opts, store_id, Some(crypt.clone() as Arc<dyn Crypt>))
+            .await
+            .expect("fsck_volume failed");
+
+        // fsck rejects FscryptInoLblk64Hctr2Dir attached to a regular file.
+        let mut bad_keys = EncryptionKeys::default();
+        bad_keys.insert(
+            FSCRYPT_KEY_ID,
+            EncryptionKey::FscryptInoLblk64Hctr2Dir { key_identifier: key_id, nonce: [0x99; 16] },
+        );
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![LockKey::object(store_id, file_id)], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(file_id),
+                ObjectValue::Keys(bad_keys),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+
+        let issues = Arc::new(Mutex::new(Vec::new()));
+        let issues_cb = issues.clone();
+        let err_opts = FsckOptions {
+            on_error: Box::new(move |issue| issues_cb.lock().unwrap().push(issue.clone())),
+            ..Default::default()
+        };
+        let _ =
+            fsck_volume_with_options(&fs, &err_opts, store_id, Some(crypt as Arc<dyn Crypt>)).await;
+        assert!(
+            issues.lock().unwrap().iter().any(|issue| matches!(
+                issue,
+                FsckIssue::Error(FsckError::InvalidInoLblk32KeyUsage(sid, oid))
+                    if *sid == store_id && *oid == file_id
+            )),
+            "expected InvalidInoLblk32KeyUsage, got {:?}",
+            issues.lock().unwrap()
+        );
+
+        drop(read_buf);
+        drop((reopened_file, vol, reopened_subdir, reopened_dir, store));
+        fs.close().await.expect("close failed");
+        scope.cancel().await;
     }
 }

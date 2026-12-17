@@ -110,7 +110,9 @@ pub enum KeyType {
     FscryptInoLblk32Dir,
     FscryptInoLblk32File,
     FscryptInoLblk64Dir,
+    FscryptInoLblk64Hctr2Dir,
     FscryptInoLblk64File,
+    FscryptInoLblk64Hctr2File,
 }
 
 pub trait ToKeyType {
@@ -125,7 +127,11 @@ impl ToKeyType for WrappedKey {
             WrappedKey::FscryptInoLblk32Dir { .. } => Some(KeyType::FscryptInoLblk32Dir),
             WrappedKey::FscryptInoLblk32File { .. } => Some(KeyType::FscryptInoLblk32File),
             WrappedKey::FscryptInoLblk64Dir { .. } => Some(KeyType::FscryptInoLblk64Dir),
+            WrappedKey::FscryptInoLblk64Hctr2Dir { .. } => Some(KeyType::FscryptInoLblk64Hctr2Dir),
             WrappedKey::FscryptInoLblk64File { .. } => Some(KeyType::FscryptInoLblk64File),
+            WrappedKey::FscryptInoLblk64Hctr2File { .. } => {
+                Some(KeyType::FscryptInoLblk64Hctr2File)
+            }
             _ => None,
         }
     }
@@ -140,7 +146,13 @@ impl ToKeyType for EncryptionKey {
             EncryptionKey::FscryptInoLblk32Dir { .. } => Some(KeyType::FscryptInoLblk32Dir),
             EncryptionKey::FscryptInoLblk32File { .. } => Some(KeyType::FscryptInoLblk32File),
             EncryptionKey::FscryptInoLblk64Dir { .. } => Some(KeyType::FscryptInoLblk64Dir),
+            EncryptionKey::FscryptInoLblk64Hctr2Dir { .. } => {
+                Some(KeyType::FscryptInoLblk64Hctr2Dir)
+            }
             EncryptionKey::FscryptInoLblk64File { .. } => Some(KeyType::FscryptInoLblk64File),
+            EncryptionKey::FscryptInoLblk64Hctr2File { .. } => {
+                Some(KeyType::FscryptInoLblk64Hctr2File)
+            }
         }
     }
 }
@@ -173,7 +185,10 @@ pub fn key_to_cipher(
         KeyType::FscryptInoLblk64Dir => {
             Ok(Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64DirCipher::new(unwrapped_key)))
         }
-        KeyType::FscryptInoLblk64File => {
+        KeyType::FscryptInoLblk64Hctr2Dir => {
+            Ok(Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64Hctr2DirCipher::new(unwrapped_key)?))
+        }
+        KeyType::FscryptInoLblk64File | KeyType::FscryptInoLblk64Hctr2File => {
             Ok(Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64FileCipher::new(unwrapped_key)))
         }
     }
