@@ -85,7 +85,9 @@ When tasked with implementing or updating a port:
        `kalloc::Box` when `!Unpin` or stack-constrained).
      - Preserve write provenance on mutable raw pointers (`*mut T`) by deriving them from `&mut T`,
        `UnsafeCell::get()`, `addr_of_mut!`, or existing `*mut T` pointers rather than casting from
-       shared references (`&T as *const T as *mut T`).
+       shared references (`&T as *const T as *mut T`), and assume a `kalloc::Box` is
+       non-aliasing: write through `Box::as_mut_ptr`, never through `Box::as_ptr` outside an
+       `UnsafeCell`.
      - Fallible allocations (`try_new`, `fbl::AllocChecker`, `Status::NO_MEMORY`).
      - Exact memory layout, alignment, and size verification (`zr::static_assert_size_and_align!`).
      - For unported C++ `fbl::RefCounted` types with `bindgen`-generated structs (`bindings::T`),

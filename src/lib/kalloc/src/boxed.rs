@@ -122,6 +122,12 @@ unsafe fn shrink_slice<T, A: Allocator>(
 }
 
 /// A custom Box type appropriate for fallible allocation.
+///
+/// Assume a `Box` is non-aliasing (unique), as alloc's `Box` is, even though this type is a plain
+/// `NonNull` that carries no such permission. For `T: Unpin`, moving or passing a `Box` asserts
+/// unique access to its contents (`T: !Unpin` suppresses unique retags on move, as required for
+/// pinned self-referential types), and nothing may write through the pointer from [`Box::as_ptr`]
+/// except inside an `UnsafeCell`. Writers use [`Box::as_mut_ptr`].
 pub struct Box<T: ?Sized, A: Allocator = DefaultAllocator> {
     /// The pointer to the value.
     ///
@@ -170,10 +176,18 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
 
     /// Returns the raw pointer without materializing a reference to the pointee.
     ///
-    /// Because `kalloc::Box` wraps a plain `NonNull<T>` (not `Unique<T>`), copying this pointer
-    /// preserves the underlying allocation's provenance and is valid for both reads and writes,
-    /// provided callers uphold Rust's aliasing rules for any references derived from it.
-    pub fn as_ptr(this: &Self) -> *mut T {
+    /// This matches alloc's `Box::as_ptr`, whose contract is that the memory is never written
+    /// to through this pointer or any pointer derived from it, except inside an `UnsafeCell`.
+    /// Assume that contract holds here too. To mutate the contents, use [`Box::as_mut_ptr`].
+    pub fn as_ptr(this: &Self) -> *const T {
+        this.ptr.as_ptr()
+    }
+
+    /// Returns the raw pointer without materializing a reference to the pointee.
+    ///
+    /// Use this pointer to write the contents, not [`Box::as_ptr`]. Like alloc's, it is derived
+    /// from `&mut` access, so the `Box` must be assumed unique while it is in use.
+    pub fn as_mut_ptr(this: &mut Self) -> *mut T {
         this.ptr.as_ptr()
     }
 
@@ -247,6 +261,10 @@ impl<T: ?Sized> Box<T, DefaultAllocator> {
     /// Consumes the `Box`, returning a raw pointer.
     ///
     /// The memory will be leaked, and never deallocated unless reconstructed.
+    ///
+    /// `alloc::Box::into_raw` forms an intermediate `&mut` reference to the pointee, which
+    /// invalidates other pointers to it. Only `alloc`'s `_with_allocator` form uses a raw deref,
+    /// so pinned callers keeping other pointers must use [`Box::into_raw_with_allocator`] instead.
     pub fn into_raw(this: Self) -> *mut T {
         let (ptr, _) = Box::into_raw_with_allocator(this);
         ptr
@@ -255,6 +273,11 @@ impl<T: ?Sized> Box<T, DefaultAllocator> {
     /// Consumes the `Box`, returning its pointer.
     ///
     /// The memory will be leaked, and never deallocated unless reconstructed.
+    ///
+    /// `alloc::Box::into_non_null` forms an intermediate `&mut` reference to the pointee, which
+    /// invalidates other pointers to it. Only `alloc`'s `_with_allocator` form uses a raw deref,
+    /// so pinned callers keeping other pointers must use [`Box::into_non_null_with_allocator`]
+    /// instead.
     #[inline]
     #[must_use = "losing the pointer will leak memory"]
     pub fn into_non_null(this: Self) -> NonNull<T> {
@@ -590,13 +613,23 @@ impl<T, A: Allocator> Box<T, A> {
     where
         A: PinSafeAllocator,
     {
-        let mut b = Self::try_new_uninit_in(allocator).map_err(E::from_alloc_error)?;
-        // SAFETY: `b.as_mut_ptr()` points to valid, aligned, uninitialized storage for `T`, which
-        // is never moved out of the box as the box is pinned below (or is deallocated without
-        // running `T`'s destructor if `__pinned_init` returns `Err`).
-        unsafe { init.__pinned_init(b.as_mut_ptr()).map_err(E::into_error)? };
-        // SAFETY: `b` was fully initialized in place above.
-        let b = unsafe { b.assume_init() };
+        let b = Self::try_new_uninit_in(allocator).map_err(E::from_alloc_error)?;
+        let (raw, allocator) = Box::into_non_null_with_allocator(b);
+        let guard = DropGuard::new((raw, allocator), |(raw, allocator)| {
+            core::hint::cold_path();
+            // SAFETY: `raw` and `allocator` came from `Box::into_non_null_with_allocator`, and
+            // `__pinned_init` did not succeed so the pointee is `MaybeUninit<T>`.
+            drop(unsafe { Box::from_non_null_in(raw, allocator) });
+        });
+        // SAFETY: `raw` points to valid, aligned, uninitialized storage for `T`, `guard` frees it
+        // without running `T::drop` if `__pinned_init` fails or panics, and on `Ok(())` the value
+        // stays pinned in `Box::into_pin` (with `A: PinSafeAllocator`) until dropped in place.
+        unsafe { init.__pinned_init(raw.cast::<T>().as_ptr()).map_err(E::into_error)? };
+        let (raw, allocator) = DropGuard::dismiss(guard);
+        // SAFETY: `raw` and `allocator` came from `Box::into_non_null_with_allocator` (or `raw`
+        // is `NonNull::dangling()` for a ZST), `raw` is uniquely owned, and `__pinned_init`
+        // returned `Ok(())`, proving it was initialized in place as `T` above.
+        let b = unsafe { Box::from_non_null_in(raw.cast::<T>(), allocator) };
         Ok(Box::into_pin(b))
     }
 
@@ -703,7 +736,7 @@ impl<T: ?Sized, A: Allocator> Drop for Box<T, A> {
 // operations on other clones of `A`.
 unsafe impl<T: ?Sized + Send, A: Allocator + Send> Send for Box<T, A> {}
 
-// SAFETY: Shared `&Box<T, A>` references expose `&T` via `Deref` and raw `*mut T` via
+// SAFETY: Shared `&Box<T, A>` references expose `&T` via `Deref` and raw `*const T` via
 // `Box::as_ptr` (which safe code cannot dereference). `T: Sync` permits concurrent shared `&T`
 // access across threads (both shared reads and atomic or synchronized interior-mutable writes via
 // `UnsafeCell`), `A: Allocator` guarantees (by `Allocator` Clause 1) that all such cross-thread
@@ -1457,6 +1490,22 @@ mod tests {
         }
         let failing = Box::try_clone_from_slice_in(&[PanicOnClone(0)], AlwaysFailingAllocator);
         assert!(failing.is_err());
+    }
+
+    #[test]
+    fn test_box_as_mut_ptr_writes() {
+        let mut b = Box::try_new(1u32).unwrap();
+        // SAFETY: `b` is a live, unique box of one `u32`.
+        unsafe { Box::as_mut_ptr(&mut b).write(7) };
+        assert_eq!(*b, 7);
+
+        let mut s = Box::<[u32]>::try_new_default_slice(4).unwrap();
+        let p = Box::as_mut_ptr(&mut s).cast::<u32>();
+        for i in 0..4 {
+            // SAFETY: `p` points to four initialized `u32`s owned by `s`.
+            unsafe { p.add(i).write(i as u32 + 10) };
+        }
+        assert_eq!(&*s, &[10, 11, 12, 13]);
     }
 
     #[test]
