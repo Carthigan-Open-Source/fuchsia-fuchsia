@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -56,4 +57,14 @@ fx_component(
     compiled_manifest = ":component-manifest",
     visibility = ["//src/sys/time/testing/realm-proxy:__pkg__"],
     deps = [":bin_packaged_bin"],
+)
+
+# For use as a subpackage in CTF and similar tests. Kept above the sentinel
+# in the prior BUILD.gn definition, now bridged via bazel_fuchsia_package,
+# because bazel2gn does not translate fx_package.
+fx_package(
+    name = "pkg",
+    package_name = "dev_time_source",
+    testonly = True,
+    components = [":component"],
 )
