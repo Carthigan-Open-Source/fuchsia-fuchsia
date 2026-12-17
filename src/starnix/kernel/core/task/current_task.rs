@@ -2189,7 +2189,6 @@ impl CurrentTask {
                     }
 
                     pids.add_task(pid, Arc::clone(&child.task));
-
                     #[cfg(any(test, debug_assertions))]
                     {
                         // Take the lock on the thread group and its child in the correct order to
@@ -2206,7 +2205,11 @@ impl CurrentTask {
                     child.thread_group().add(Arc::clone(&child.task))?;
                     pids.attach_pgid(&child.thread_group().pgid(), child.thread_group());
                     pids.attach_sid(&sid_pid, child.thread_group());
-                    cgroup2_pid_table.inherit_cgroup(self.thread_group(), &child);
+                    cgroup2_pid_table.inherit_cgroup(
+                        &kernel.cgroups.cgroup2,
+                        self.thread_group(),
+                        &child,
+                    );
                 }
             }
             std::mem::drop(pids);
