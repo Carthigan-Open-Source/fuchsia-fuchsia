@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "time-zone-info-service-test",
+    srcs = ["src/tests.rs"],
+    crate_root = "src/tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fable:fable-lib",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "time_zone_info_service_test_packaged",
+    testonly = True,
+    binary = ":time-zone-info-service-test",
+    binary_name = "time_zone_info_service_test",
+)
+
+fx_component_manifest(
+    name = "time-zone-info-service-test-manifest",
+    testonly = True,
+    component_name = "time-zone-info-service-test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/time-zone-info-service-test.cml",
+)
+
+fx_test_component(
+    name = "time-zone-info-service-test-component",
+    compiled_manifest = ":time-zone-info-service-test-manifest",
+    deps = [":time_zone_info_service_test_packaged"],
+)
+
+fx_package(
+    name = "time-zone-info-service-test-pkg",
+    package_name = "time-zone-info-service-test",
+    components = [
+        "//src/intl/time_zone_info_service:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/intl:icudtl"],
+    test_components = [":time-zone-info-service-test-component"],
+)
+
+fx_test(
+    name = "time-zone-info-service-test-pkg_test",
+    package = ":time-zone-info-service-test-pkg",
+)
