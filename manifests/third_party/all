@@ -456,7 +456,7 @@
     <project name="scudo"
              path="third_party/scudo/src"
              remote="https://llvm.googlesource.com/scudo"
-             revision="3b0ff6d8f21ef4da9101f75fee2541792e298c9f"/>
+             revision="b2c1192a449b13bc50ad01290f6bbbc46b1219b3"/>
     <project name="gwp-asan"
              path="third_party/scudo/gwp_asan"
              remote="https://llvm.googlesource.com/gwp-asan"
