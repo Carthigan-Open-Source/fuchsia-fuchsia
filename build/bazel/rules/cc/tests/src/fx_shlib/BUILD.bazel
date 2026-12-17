@@ -49,3 +49,28 @@ fx_cc_shared_library(
         "//src/zircon/lib/zircon",
     ],
 )
+
+# Exercises `version_script` (without `exports_files` or manual
+# `additional_linker_inputs`) combined with `user_link_flags`.
+fx_cc_shared_library(
+    name = "fx_shlib_version_script",
+    srcs = [
+        "fx_shlib.cc",
+        "include/fx_shlib/internal.h",
+        "unreferenced.cc",
+    ],
+    hdrs = ["include/fx_shlib/fx_shlib.h"],
+    build_flags = [":fx_shlib_flags"],
+    defines = ["FX_SHLIB_PUBLIC_DEFINE=10"],
+    implementation_deps = ["//build/bazel/rules/cc/tests/src/mid_shlib"],
+    includes = ["include"],
+    local_defines = ["FX_SHLIB_LOCAL_DEFINE=20"],
+    user_link_flags = ["-Wl,-z,defs"],
+    version_script = "fx_shlib.ld",
+    visibility = ["//build/bazel/rules/cc/tests:__subpackages__"],
+    deps = [
+        "//build/bazel/rules/cc/tests/src/shared_lib",
+        "//build/bazel/rules/cc/tests/src/static_lib",
+        "//src/zircon/lib/zircon",
+    ],
+)

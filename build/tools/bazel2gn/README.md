@@ -124,7 +124,9 @@ maps to GN `shared_library()`. Like `fx_cc_library()`, `deps` maps to GN
 `public_deps`, `implementation_deps` maps to GN `deps`, `public_configs` maps
 to GN `public_configs`, and `build_flags` / `disable_build_flags` map to
 `configs +=` / `configs -=`. `user_link_flags` applies only to linking the `.so`
-and maps to GN `ldflags`. `bazel2gn` sets `output_name`, `output_extension`, and
+and maps to GN `ldflags`, and `version_script` maps to GN `inputs` and
+`ldflags` (`"-Wl,--version-script=" + rebase_path(<path>, root_build_dir)`).
+`bazel2gn` sets `output_name`, `output_extension`, and
 `output_prefix_override` so the GN output file name matches the Bazel one
 (`shared_lib_name`, or `lib<name>.so` by default), and fails on Bazel-only
 attributes such as `additional_linker_inputs`, `allow_use_in_gn`, and

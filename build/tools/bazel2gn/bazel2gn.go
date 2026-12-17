@@ -499,6 +499,7 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 	var name string
 	var nameExpr syntax.Expr
 	var sharedLibName syntax.Expr
+	var versionScriptArg *syntax.BinaryExpr
 	var remainingArgs []*syntax.BinaryExpr
 	var wrappingConditions []string
 	var hasWithUnitTests bool
@@ -582,6 +583,11 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if (bazelRule == "fx_cc_shared_library" || bazelRule == "fx_cc_shared_library_zx") && ident.Name == "shared_lib_name" {
 			// Converted to `output_name` by `fxCcSharedLibraryOutputNameToGN()`.
 			sharedLibName = binaryExpr.Y
+			continue
+		}
+		if (bazelRule == "fx_cc_shared_library" || bazelRule == "fx_cc_shared_library_zx") && ident.Name == "version_script" {
+			// Converted to `inputs` and `ldflags` by `fxCcSharedLibraryVersionScriptToGN()`.
+			versionScriptArg = binaryExpr
 			continue
 		}
 		if unsupportedAttrs[ident.Name] {
@@ -750,8 +756,34 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		}
 	}
 
+	var versionScriptLines []string
+	initLdflags := false
+	if versionScriptArg != nil {
+		hasUserLinkFlags := false
+		unconditionallyInitLdflags := false
+		for _, arg := range remainingArgs {
+			if arg.X.(*syntax.Ident).Name == "user_link_flags" {
+				hasUserLinkFlags = true
+				if attrUnconditionallyInitializesGNVarWithConfig(arg, bazelRule, cfg) {
+					unconditionallyInitLdflags = true
+				}
+			}
+		}
+		var err error
+		versionScriptLines, err = fxCcSharedLibraryVersionScriptToGN(bazelRule, versionScriptArg, hasUserLinkFlags, rawAttrs)
+		if err != nil {
+			return nil, err
+		}
+		if len(versionScriptLines) > 0 && hasUserLinkFlags && !unconditionallyInitLdflags {
+			initLdflags = true
+		}
+	}
+
 	if initDeps && !rawAttrsAssign(defaultExprsBefore, "deps") {
 		ret = append(ret, indent([]string{"deps = []"}, 1)...)
+	}
+	if initLdflags {
+		ret = append(ret, indent([]string{"ldflags = []"}, 1)...)
 	}
 	if len(defaultExprsBefore) > 0 {
 		ret = append(ret, indent(defaultExprsBefore, 1)...)
@@ -764,6 +796,10 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			return nil, fmt.Errorf("converting Bazel attribute to GN: %v", err)
 		}
 		ret = append(ret, indent(lines, 1)...)
+	}
+
+	if len(versionScriptLines) > 0 {
+		ret = append(ret, indent(versionScriptLines, 1)...)
 	}
 
 	if len(extraExprs) > 0 {
