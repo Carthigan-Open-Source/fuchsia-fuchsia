@@ -1,0 +1,116 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Integration test binary for sampler service.
+rustc_test(
+    name = "sampler_integration_test",
+    srcs = [
+        "lib.rs",
+        "test_topology.rs",
+        "utils.rs",
+    ],
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.metrics.test:fuchsia.metrics.test_rust",
+        "//src/diagnostics/sampler/testing/fidl:test.sampler_rust",
+        "//src/diagnostics/sampler/tests/fidl:fuchsia.mockrebootcontroller_rust",
+        "//src/diagnostics/sampler/tests/fidl:fuchsia.samplertestcontroller_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/testing/realm_client/rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "integration-bin_packaged",
+    testonly = True,
+    binary = ":sampler_integration_test",
+    binary_name = "sampler_integration_test",
+)
+
+fx_component_manifest(
+    name = "sampler-test-suite-component_manifest",
+    testonly = True,
+    component_name = "sampler-test-suite",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+        "//src/testing/realm_client:meta/realm_client.shard.cml",
+    ],
+    manifest = "meta/integration-test.cml",
+)
+
+fx_component(
+    name = "sampler-test-suite-component",
+    testonly = True,
+    compiled_manifest = ":sampler-test-suite-component_manifest",
+    deps = [":integration-bin_packaged"],
+)
+
+fx_package(
+    name = "sampler-test-suite",
+    testonly = True,
+    components = [":sampler-test-suite-component"],
+)
+
+fx_component_manifest(
+    name = "sampler-test-root_manifest",
+    testonly = True,
+    component_name = "sampler-test-root",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test-root.cml",
+)
+
+fx_test_component(
+    name = "sampler-test-root",
+    compiled_manifest = ":sampler-test-root_manifest",
+)
+
+fx_package(
+    name = "sampler-integration-tests-package",
+    package_name = "sampler-integration-tests",
+    testonly = True,
+    subpackages = [
+        ":sampler-test-suite",
+        "//src/diagnostics/sampler/testing/realm-factory",
+    ],
+    test_components = [":sampler-test-root"],
+)
+
+fx_test(
+    name = "sampler-integration-tests",
+    package = ":sampler-integration-tests-package",
+)
