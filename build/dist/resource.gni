@@ -110,7 +110,7 @@ template("resource") {
 
     # invoker.outputs can be a list or a string. If it is a string, turn
     # it into a list here.
-    if ("${_outputs}" == _outputs) {
+    if (type(_outputs) == "string") {
       _outputs = [ _outputs ]
     } else {
       assert(_outputs == [ _outputs[0] ],
