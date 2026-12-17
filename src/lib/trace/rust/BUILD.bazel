@@ -63,6 +63,7 @@ rustc_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/lib/async/rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
         "//sdk/lib/async/rust/sys",
         "//sdk/rust/zx",
         "//third_party/rust_crates/vendor:futures",
@@ -78,7 +79,6 @@ rustc_test(
     deps = [
         "//sdk/fidl/fuchsia.tracing:fuchsia.tracing_rust",
         "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
-        "//sdk/lib/async/rust/scope_dispatcher",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
