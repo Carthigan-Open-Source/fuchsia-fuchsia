@@ -1080,7 +1080,7 @@ group("intel_hda") {
 }
 
 group("audio_development_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/media/audio/services/ffxdaemon:audio_ffx_daemon" ]
+  deps = []
 }
 
 group("virtual_audio_driver") {

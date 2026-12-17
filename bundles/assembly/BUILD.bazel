@@ -4122,7 +4122,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/media/audio/services/ffxdaemon:audio_ffx_daemon",
+        "//src/media/audio/services/ffxdaemon:audio_ffx_daemon",
     ],
     core_shards = [
         "//src/media/audio/services/ffxdaemon:meta/audio_ffx_daemon.core_shard.cml",
