@@ -11,11 +11,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use assert_matches::assert_matches;
-use async_ringbuf::traits::{AsyncConsumer as _, AsyncProducer, Split as _};
 use fuchsia_async::{self as fasync, ReadableHandle as _, WritableHandle as _};
-use futures::channel::{mpsc, oneshot};
+use futures::FutureExt as _;
+use futures::channel::oneshot;
 use futures::task::AtomicWaker;
-use futures::{FutureExt as _, StreamExt as _};
 use log::{debug, warn};
 use netstack3_core::IpExt;
 use netstack3_core::socket::ShutdownType;
@@ -117,8 +116,8 @@ impl<H> TaskHalf<H> {
 /// Mutex-protected state shared between a core TCP buffer and its async I/O
 /// task.
 ///
-/// `H` is the task-owned ringbuffer half (for example, [`RingBufferCons`] for
-/// receive).
+/// `H` is the task-owned ringbuffer half ([`RingBufferCons`] for receive or
+/// [`SendBufferProducer`] for send).
 struct SharedHalfState<H> {
     half: TaskHalf<H>,
     /// Set when the core-side handle is dropped.
@@ -133,6 +132,10 @@ struct SharedHalfState<H> {
 struct SharedRingHalf<H> {
     state: CoreMutex<SharedHalfState<H>>,
     waker: AtomicWaker,
+    /// Separate waker used when the task only needs to observe `closed`
+    /// transitions (for example while idling before the deallocation timeout),
+    /// avoiding spurious wakeups from data/ACK `wake()` calls.
+    close_waker: AtomicWaker,
 }
 
 impl<H> SharedRingHalf<H> {
@@ -140,6 +143,7 @@ impl<H> SharedRingHalf<H> {
         Self {
             state: CoreMutex::new(SharedHalfState { half: TaskHalf::Unallocated, closed: false }),
             waker: AtomicWaker::new(),
+            close_waker: AtomicWaker::new(),
         }
     }
 
@@ -164,6 +168,19 @@ impl<H> SharedRingHalf<H> {
         f: impl FnOnce(&SharedHalfState<H>) -> Poll<R>,
     ) -> Poll<R> {
         self.waker.register(cx.waker());
+        f(&self.state.lock())
+    }
+
+    /// Registers `cx`'s waker only for close notifications before inspecting
+    /// the shared state, clearing any previously registered data waker so
+    /// subsequent [`Self::wake`] calls do not spuriously wake the task.
+    fn poll_closed<R>(
+        &self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&SharedHalfState<H>) -> Poll<R>,
+    ) -> Poll<R> {
+        let _: Option<std::task::Waker> = self.waker.take();
+        self.close_waker.register(cx.waker());
         f(&self.state.lock())
     }
 }
@@ -214,6 +231,7 @@ impl<H> Drop for SharedCoreHandle<H> {
             guard.closed = true;
         }
         self.0.wake();
+        self.0.close_waker.wake();
     }
 }
 
@@ -230,12 +248,27 @@ impl<H> SharedTaskHandle<H> {
         self.0.poll_state(cx, f)
     }
 
+    fn poll_closed<R>(
+        &self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&SharedHalfState<H>) -> Poll<R>,
+    ) -> Poll<R> {
+        self.0.poll_closed(cx, f)
+    }
+
     fn detach_and_stop(&self) -> Option<H> {
         let mut guard = self.0.lock();
         match std::mem::replace(&mut guard.half, TaskHalf::Stopped) {
             TaskHalf::Active(half) => Some(half),
             TaskHalf::Unallocated | TaskHalf::Stopped => None,
         }
+    }
+
+    async fn wait_closed(&self) {
+        futures::future::poll_fn(|cx| {
+            self.poll_closed(cx, |guard| if guard.closed { Poll::Ready(()) } else { Poll::Pending })
+        })
+        .await
     }
 }
 
@@ -719,12 +752,50 @@ pub(super) async fn receive_task<O: ReceiveTaskOps>(
     }
 }
 
+/// Task-owned send ringbuffer producer paired with any deferred resize target.
+///
+/// Keeping `pending_resize` alongside `prod` ensures a pending resize target
+/// only exists while a send ringbuffer is active, and lets [`send_task`] cap
+/// reads from the zircon socket until [`CoreSendBuffer::mark_read`] drains
+/// enough bytes to reallocate.
+pub(super) struct SendBufferProducer {
+    prod: RingBufferProd,
+    pending_resize: Option<usize>,
+}
+
+impl SendBufferProducer {
+    fn new(prod: RingBufferProd) -> Self {
+        Self { prod, pending_resize: None }
+    }
+
+    fn max_writable_bytes(&self) -> usize {
+        match self.pending_resize {
+            Some(target) => target.saturating_sub(self.prod.occupied_len()),
+            None => self.prod.vacant_len(),
+        }
+    }
+}
+
+/// Consumer-side handle passed into [`CoreSendBuffer::new`] and retained
+/// inside [`CoreSendBuffer`].
+///
+/// Although [`CoreSendBuffer`] holds the [`RingBufferCons`] end directly, it
+/// shares mutex-protected access to [`SendBufferProducer`] with [`send_task`]
+/// so core can install the producer on lazy allocation, swap it atomically
+/// during live resizes (or set `pending_resize` to cap writes until enough
+/// bytes drain), drop it on idle deallocation, and wake [`send_task`] as bytes
+/// are acknowledged.
+pub(super) type SendBufferCoreHandle = SharedCoreHandle<SendBufferProducer>;
+
+/// Producer-side handle passed to [`send_task`].
+pub(super) type SendBufferWriter = SharedTaskHandle<SendBufferProducer>;
+
 enum CoreSendBufferInner {
     Unallocated {
         capacity: usize,
     },
     Ready {
-        buffer: async_ringbuf::AsyncHeapCons<u8>,
+        buffer: RingBufferCons,
         pending_capacity: Option<usize>,
     },
     /// Socket is shutting down send.
@@ -736,23 +807,11 @@ enum CoreSendBufferInner {
     /// the `CoreSendBuffer` must _not_ take in any more bytes, only reading is
     /// allowed.
     ShuttingDown {
-        buffer: async_ringbuf::AsyncHeapCons<u8>,
+        buffer: RingBufferCons,
         extra: Vec<u8>,
         extra_offset: usize,
         target_capacity: usize,
     },
-}
-
-impl CoreSendBufferInner {
-    fn new_ready(capacity: usize) -> (Self, SendBufferWriter) {
-        let ring_buffer = async_ringbuf::AsyncHeapRb::new(capacity);
-        let (producer, cons) = ring_buffer.split();
-        (Self::Ready { buffer: cons, pending_capacity: None }, SendBufferWriter { producer })
-    }
-}
-
-struct SendBufferWriter {
-    producer: async_ringbuf::AsyncHeapProd<u8>,
 }
 
 impl Debug for CoreSendBufferInner {
@@ -781,130 +840,146 @@ impl Debug for CoreSendBufferInner {
 #[derive(Debug)]
 pub(crate) struct CoreSendBuffer {
     inner: CoreSendBufferInner,
-    signal_sender: TxTaskSender,
+    // Declared last so `inner` drops its ringbuffer half before the handle
+    // marks the shared state closed and wakes `send_task`.
+    shared: SendBufferCoreHandle,
 }
-
-#[derive(Debug)]
-pub(super) struct TxTaskSender(mpsc::Sender<()>);
-
-#[derive(Debug)]
-pub(super) struct TxTaskReceiver(mpsc::Receiver<()>);
-
-impl TxTaskSender {
-    pub(super) fn new() -> (Self, TxTaskReceiver) {
-        // NOTE: The signal is only used for pending capacity request, so we can
-        // live with a channel with a single buffer slot.
-        let (sender, receiver) = mpsc::channel(1);
-        (Self(sender), TxTaskReceiver(receiver))
-    }
-
-    fn signal(&mut self) {
-        let Self(sender) = self;
-        match sender.try_send(()) {
-            Ok(()) => {}
-            Err(e) if e.is_disconnected() => {
-                // Send task can have stopped while we're signaling, just allow
-                // this to happen.
-            }
-            Err(e) if e.is_full() => {
-                // The task is already notified to do work but hasn't gotten
-                // around to doing it.
-                //
-                // We're permissive here because requests for capacity updates
-                // may race with the decision to deallocate or reallocate buffer
-                // space.
-            }
-            // The API doesn't allow us to match exhaustively on all types of
-            // errors, so this is a catch for errors that are not handled by the
-            // boolean checks above.
-            Err(e) => unreachable!("unexpected error {e:?}"),
-        }
-    }
-}
-
-struct NoPendingCapacityRequestError;
 
 impl CoreSendBuffer {
-    pub(super) fn new(capacity: usize, signal_sender: TxTaskSender) -> Self {
-        Self { inner: CoreSendBufferInner::Unallocated { capacity }, signal_sender }
+    pub(super) fn new(capacity: usize, shared: SendBufferCoreHandle) -> Self {
+        Self { inner: CoreSendBufferInner::Unallocated { capacity }, shared }
     }
 
-    /// Applies a pending capacity request to the buffer.
+    /// Allocates a new buffer and installs its producer in the shared state.
     ///
-    /// Returns a new buffer if there was a pending capacity update request.
+    /// Returns `true` if a buffer is now allocated, or `false` if the writer
+    /// side was already stopped.
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is shutting down or if there is an allocated buffer
-    /// that is not fully drained.
-    fn apply_new_capacity(&mut self) -> Result<SendBufferWriter, NoPendingCapacityRequestError> {
-        let Self { inner, signal_sender: _ } = self;
-        match inner {
-            CoreSendBufferInner::ShuttingDown { .. } => {
-                panic!("apply_new_capacity: bad buffer state {inner:?}")
-            }
-            CoreSendBufferInner::Unallocated { .. } => Err(NoPendingCapacityRequestError),
-            CoreSendBufferInner::Ready { buffer, pending_capacity } => {
-                // Must not be called by the send task before waiting for the
-                // buffer to be fully drained.
-                assert!(buffer.is_empty());
-
-                let new_capacity = pending_capacity.ok_or(NoPendingCapacityRequestError)?;
-                let (new_buffer, writer) = CoreSendBufferInner::new_ready(new_capacity);
-                *inner = new_buffer;
-                Ok(writer)
-            }
-        }
-    }
-
-    /// Allocates a new buffer.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the buffer is already allocated.
-    fn allocate(&mut self) -> SendBufferWriter {
-        let Self { inner, signal_sender: _ } = self;
+    /// Panics if the buffer is already allocated or shutting down.
+    fn allocate(&mut self) -> bool {
+        let Self { inner, shared } = self;
         let capacity = match inner {
             CoreSendBufferInner::Unallocated { capacity } => *capacity,
             CoreSendBufferInner::ShuttingDown { .. } | CoreSendBufferInner::Ready { .. } => {
                 panic!("allocate: bad buffer state {self:?}")
             }
         };
-        let (new_buffer, writer) = CoreSendBufferInner::new_ready(capacity);
-        *inner = new_buffer;
-        writer
+        let (producer, cons) = new_ring_buffer(capacity);
+        {
+            let mut guard = shared.lock();
+            match &guard.half {
+                TaskHalf::Stopped => return false,
+                TaskHalf::Unallocated => {
+                    guard.half = TaskHalf::Active(SendBufferProducer::new(producer));
+                }
+                TaskHalf::Active(_) => unreachable!("send buffer already has an active producer"),
+            }
+        }
+        *inner = CoreSendBufferInner::Ready { buffer: cons, pending_capacity: None };
+        true
     }
 
-    /// Deallocates the backing memory for this buffer.
+    /// Live-resizes an allocated send ringbuffer pair to `size`, preserving all
+    /// buffered bytes.
+    ///
+    /// Returns [`ResizeOutcome::Deferred`] if a shrink cannot yet fit the
+    /// buffered bytes (`size < occupied`) and must be retried in
+    /// [`SendBuffer::mark_read`], or if the send task has already detached its
+    /// producer half (so `send_task_shutdown` preserves the target capacity if
+    /// it transitions to `ShuttingDown`). Returns [`ResizeOutcome::Applied`]
+    /// once the ringbuffer matches `size`.
+    fn try_resize(
+        shared: &SendBufferCoreHandle,
+        buffer: &mut RingBufferCons,
+        size: usize,
+    ) -> ResizeOutcome {
+        if size == buffer.capacity().get() {
+            let had_pending_resize = match &mut shared.lock().half {
+                TaskHalf::Active(producer) => producer.pending_resize.take().is_some(),
+                TaskHalf::Unallocated | TaskHalf::Stopped => false,
+            };
+            if had_pending_resize {
+                shared.wake();
+            }
+            return ResizeOutcome::Applied;
+        }
+
+        let (old_cons, old_prod, should_wake) = {
+            let mut guard = shared.lock();
+            let producer = match &mut guard.half {
+                TaskHalf::Active(producer) => producer,
+                TaskHalf::Unallocated | TaskHalf::Stopped => return ResizeOutcome::Deferred,
+            };
+            let occupied = buffer.occupied_len();
+            if size < occupied {
+                producer.pending_resize = Some(size);
+                return ResizeOutcome::Deferred;
+            }
+            let (new_prod, new_cons) =
+                realloc_ring_buffer(&producer.prod, buffer, size, /* ooo_high_water */ 0);
+            let old_cons = std::mem::replace(buffer, new_cons);
+            let old_prod = std::mem::replace(&mut producer.prod, new_prod);
+            producer.pending_resize = None;
+            (old_cons, old_prod, size > occupied)
+        };
+        // Drop old allocations outside the mutex lock.
+        drop(old_cons);
+        drop(old_prod);
+        if should_wake {
+            shared.wake();
+        }
+        ResizeOutcome::Applied
+    }
+
+    /// Deallocates the backing memory for this buffer if it is still empty.
+    ///
+    /// Returns `true` if deallocated.
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is already deallocated, shutting down, or not empty.
-    fn dealloc(&mut self) {
-        let Self { inner, signal_sender: _ } = self;
-        match inner {
+    /// Panics if the buffer is already deallocated or shutting down.
+    fn try_dealloc(&mut self) -> bool {
+        let Self { inner, shared } = self;
+        let (capacity, old_prod) = match inner {
             CoreSendBufferInner::Unallocated { .. } | CoreSendBufferInner::ShuttingDown { .. } => {
-                panic!("dealloc: bad buffer state {self:?}")
+                panic!("try_dealloc: bad buffer state {self:?}")
             }
             CoreSendBufferInner::Ready { buffer, pending_capacity } => {
-                assert!(buffer.is_empty());
+                let mut guard = shared.lock();
+                if !buffer.is_empty() {
+                    return false;
+                }
                 let capacity = pending_capacity.unwrap_or_else(|| buffer.capacity().get());
-                *inner = CoreSendBufferInner::Unallocated { capacity };
+                let old_prod = guard.half.take_active();
+                (capacity, old_prod)
             }
-        }
+        };
+        *inner = CoreSendBufferInner::Unallocated { capacity };
+        drop(old_prod);
+        true
     }
 }
 
 impl Buffer for CoreSendBuffer {
     fn limits(&self) -> BufferLimits {
-        let Self { inner, signal_sender: _ } = self;
+        let Self { inner, shared: _ } = self;
         match inner {
             CoreSendBufferInner::Unallocated { capacity } => {
                 BufferLimits { capacity: *capacity, len: 0 }
             }
-            CoreSendBufferInner::Ready { buffer, pending_capacity: _ } => {
+            CoreSendBufferInner::Ready { buffer, pending_capacity } => {
                 let len = buffer.occupied_len();
-                let capacity = buffer.capacity().get();
+                let actual_capacity = buffer.capacity().get();
+                let capacity = match pending_capacity {
+                    // Cap the reported capacity to the pending shrink target
+                    // (clamped below at `len` so `capacity >= len` always
+                    // holds) to reflect the reduced effective capacity while
+                    // draining.
+                    Some(pending) => actual_capacity.min(*pending).max(len),
+                    None => actual_capacity,
+                };
                 BufferLimits { capacity, len }
             }
             CoreSendBufferInner::ShuttingDown {
@@ -921,7 +996,7 @@ impl Buffer for CoreSendBuffer {
     }
 
     fn target_capacity(&self) -> usize {
-        let Self { inner, signal_sender: _ } = self;
+        let Self { inner, shared: _ } = self;
         match inner {
             CoreSendBufferInner::Unallocated { capacity } => *capacity,
             CoreSendBufferInner::Ready { buffer, pending_capacity } => match pending_capacity {
@@ -938,22 +1013,16 @@ impl Buffer for CoreSendBuffer {
     }
 
     fn request_capacity(&mut self, size: usize) {
-        let Self { inner, signal_sender } = self;
+        let Self { inner, shared } = self;
         match inner {
             CoreSendBufferInner::Unallocated { capacity } => {
                 *capacity = size;
             }
-            CoreSendBufferInner::Ready { buffer: _, pending_capacity } => {
-                match pending_capacity.replace(size) {
-                    None => {
-                        // Notify that we'd like to close the current ring
-                        // buffer and replace it with a different capacity. The
-                        // send task is responsible to listen for this signal
-                        // and update the capacity when ready.
-                        signal_sender.signal();
-                    }
-                    Some(_) => {}
-                }
+            CoreSendBufferInner::Ready { buffer, pending_capacity } => {
+                *pending_capacity = match Self::try_resize(shared, buffer, size) {
+                    ResizeOutcome::Applied => None,
+                    ResizeOutcome::Deferred => Some(size),
+                };
             }
             CoreSendBufferInner::ShuttingDown {
                 buffer: _,
@@ -972,11 +1041,26 @@ impl Buffer for CoreSendBuffer {
 impl SendBuffer for CoreSendBuffer {
     type Payload<'a> = FragmentedPayload<'a, 3>;
     fn mark_read(&mut self, count: usize) {
-        let Self { inner, signal_sender: _ } = self;
+        let Self { inner, shared } = self;
         match inner {
             CoreSendBufferInner::Unallocated { capacity: _ } => {}
-            CoreSendBufferInner::Ready { buffer, pending_capacity: _ } => {
-                assert_eq!(async_ringbuf::traits::Consumer::skip(buffer, count), count);
+            CoreSendBufferInner::Ready { buffer, pending_capacity } => {
+                assert_eq!(ringbuf::traits::Consumer::skip(buffer, count), count);
+                match *pending_capacity {
+                    None => {
+                        if count > 0 {
+                            shared.wake();
+                        }
+                    }
+                    Some(target) => {
+                        if buffer.occupied_len() <= target {
+                            match Self::try_resize(shared, buffer, target) {
+                                ResizeOutcome::Applied => *pending_capacity = None,
+                                ResizeOutcome::Deferred => {}
+                            }
+                        }
+                    }
+                }
             }
             CoreSendBufferInner::ShuttingDown {
                 buffer,
@@ -988,8 +1072,8 @@ impl SendBuffer for CoreSendBuffer {
                 // anything happens on this buffer. This ensures when we're
                 // reading the buffer length we're not racing with anything
                 // else.
-                assert!(buffer.is_closed());
-                let count = count - async_ringbuf::traits::Consumer::skip(buffer, count);
+                assert!(!buffer.write_is_held());
+                let count = count - ringbuf::traits::Consumer::skip(buffer, count);
                 *extra_offset += count;
                 assert!(
                     *extra_offset <= extra.len(),
@@ -1004,7 +1088,7 @@ impl SendBuffer for CoreSendBuffer {
     where
         F: FnOnce(Self::Payload<'a>) -> R,
     {
-        let Self { inner, signal_sender: _ } = self;
+        let Self { inner, shared: _ } = self;
         match inner {
             CoreSendBufferInner::Unallocated { capacity: _ } => {
                 return f(FragmentedPayload::new_empty());
@@ -1076,93 +1160,29 @@ pub(super) async fn send_task<O: SendTaskOps>(
     socket: Arc<zx::Socket>,
     mut ops: O,
     shutdown_receiver: oneshot::Receiver<oneshot::Sender<()>>,
-    TxTaskReceiver(mut tx_task_receiver): TxTaskReceiver,
+    writer: SendBufferWriter,
 ) {
     let handle = fasync::RWHandle::new(&*socket);
-    let mut cur_buffer = None;
+    let mut allocated = false;
     let send_loop = async {
         loop {
-            let buffer = match cur_buffer.as_mut() {
-                Some(b) => b,
-                None => {
-                    let next_buffer = futures::select! {
-                        b = wait_and_alloc_send_buffer(&handle, &mut ops).fuse() => b,
-                        s = tx_task_receiver.next() => {
-                            match s {
-                                Some(()) => {
-                                    // If we decided to deallocate a buffer
-                                    // while a signal was pending on the
-                                    // receiver we may have this pending signal
-                                    // here. Ignore it and loop again to
-                                    // allocate a new buffer.
-                                    continue;
-                                },
-                                None => None,
-                            }
-                        }
-                    };
-                    match next_buffer {
-                        Some(b) => cur_buffer.insert(b),
-                        None => {
-                            return;
-                        }
-                    }
-                }
-            };
-
-            futures::select! {
-                r = DriveSendBufferFut::new(&handle, &mut ops, buffer).fuse() => {
-                    match r {
-                        DriveSendBufferResult::Shutdown => {
-                            return;
-                        }
-                        DriveSendBufferResult::NoBuffer => {
-                            // Discard our current buffer and go back to the
-                            // top.
-                            cur_buffer = None;
-                            continue;
-                        }
-                    }
-                }
-                s = tx_task_receiver.next() => {
-                    match s {
-                        // Attempt a capacity update,
-                        Some(()) => (),
-                        None => {
-                            // Core has dropped the buffer, nothing else to do.
-                            return;
-                        },
-                    }
-                }
-            }
-
-            // When there's a pending buffer capacity update, wait for the
-            // network flush without polling the zircon socket anymore and then
-            // update the send buffer in the socket.
-
-            // If all the capacity is vacant, that means everything has been
-            // flushed to the network.
-            let SendBufferWriter { producer } = buffer;
-            let res = producer.wait_vacant(producer.capacity().into()).await;
-            match res {
-                Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
-                Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
-                    unreachable!("requested {requested} exceeds capacity {capacity}");
-                }
-            }
-            match ops.with_send_buffer(|b| b.apply_new_capacity()) {
-                Some(Ok(b)) => {
-                    // We got a new buffer, loop through to start polling on it.
-                    cur_buffer = Some(b);
-                }
-                Some(Err(NoPendingCapacityRequestError)) => {
-                    // Don't need to change the buffer, continue driving the
-                    // current one.
-                }
-                None => {
-                    // Core got rid of its buffer, there's nothing else for us
-                    // to do here.
+            if !allocated {
+                let did_alloc = futures::select! {
+                    alloc = wait_and_alloc_send_buffer(&handle, &mut ops).fuse() => alloc,
+                    () = writer.wait_closed().fuse() => false,
+                };
+                if !did_alloc {
                     return;
+                }
+                allocated = true;
+            }
+
+            match DriveSendBufferFut::new(&handle, &mut ops, &writer).await {
+                DriveSendBufferResult::Shutdown => {
+                    return;
+                }
+                DriveSendBufferResult::NoBuffer => {
+                    allocated = false;
                 }
             }
         }
@@ -1195,7 +1215,7 @@ pub(super) async fn send_task<O: SendTaskOps>(
     // If we get here, it means application is requesting a send shutdown so we
     // must flush everything we can from the zircon socket and make it available
     // to core before responding and exiting from the send task.
-    send_task_shutdown(socket, ops, cur_buffer);
+    send_task_shutdown(socket, ops, writer);
 
     // Notify the bindings task that shutdown has finished. This may fail if the
     // the bindings task was cancelled, e.g. when Netstack is shutting down.
@@ -1214,15 +1234,11 @@ enum DriveSendBufferResult {
 ///
 /// It is easier to reason about the necessary lifetimes via a hand-rolled
 /// future.
-///
-/// Note that this future may be interrupted and dropped at _any point_ when new
-/// capacity updates come in, so it must not yield between reading data from the
-/// socket and advancing the buffer's write pointer.
 #[pin_project(project = DriveSendBufferFutProj)]
 struct DriveSendBufferFut<'a, O> {
     handle: &'a fasync::RWHandle<&'a zx::Socket>,
     ops: &'a mut O,
-    buffer: &'a mut SendBufferWriter,
+    writer: &'a SendBufferWriter,
     last_write: fasync::MonotonicInstant,
     idle_timer_deadline: fasync::MonotonicInstant,
     #[pin]
@@ -1233,13 +1249,66 @@ impl<'a, O> DriveSendBufferFut<'a, O> {
     fn new(
         handle: &'a fasync::RWHandle<&'a zx::Socket>,
         ops: &'a mut O,
-        buffer: &'a mut SendBufferWriter,
+        writer: &'a SendBufferWriter,
     ) -> Self {
         let last_write = fasync::MonotonicInstant::now();
         let idle_timer_deadline = zx::MonotonicInstant::INFINITE.into();
         let idle_timer = fasync::Timer::new(idle_timer_deadline);
-        Self { handle, ops, buffer, last_write, idle_timer_deadline, idle_timer }
+        Self { handle, ops, writer, last_write, idle_timer_deadline, idle_timer }
     }
+}
+
+enum SocketReadOutcome {
+    Read,
+    NeedReadable,
+    BufferFull,
+    NoBuffer,
+    Shutdown,
+}
+
+fn try_read_from_socket(writer: &SendBufferWriter, socket: &zx::Socket) -> SocketReadOutcome {
+    let mut guard = writer.lock();
+    if guard.closed {
+        return SocketReadOutcome::Shutdown;
+    }
+    let producer = match &mut guard.half {
+        TaskHalf::Active(producer) => producer,
+        TaskHalf::Unallocated | TaskHalf::Stopped => return SocketReadOutcome::NoBuffer,
+    };
+    let max_writable = producer.max_writable_bytes();
+    if max_writable == 0 {
+        return SocketReadOutcome::BufferFull;
+    }
+    let prod = &mut producer.prod;
+
+    let (a, b) = prod.vacant_slices_mut();
+    let a_len = a.len().min(max_writable);
+    let b_len = b.len().min(max_writable - a_len);
+    let a = &mut a[..a_len];
+    let b = &mut b[..b_len];
+    assert_ne!(a.len(), 0);
+
+    let a_read = match socket.read_uninit(a).map_err(SocketErrorAction::from) {
+        Err(SocketErrorAction::Wait) => return SocketReadOutcome::NeedReadable,
+        Err(SocketErrorAction::Shutdown) => return SocketReadOutcome::Shutdown,
+        Ok(read) => read.len(),
+    };
+    let b_read = if a_read == a.len() && !b.is_empty() {
+        match socket.read_uninit(b).map_err(SocketErrorAction::from) {
+            Ok(read) => read.len(),
+            Err(SocketErrorAction::Wait | SocketErrorAction::Shutdown) => 0,
+        }
+    } else {
+        0
+    };
+
+    let total_read = a_read + b_read;
+    // SAFETY: slices a and b have been initialized by zircon socket reading up
+    // to the returned slice length. `prod` is exclusively held under the mutex
+    // guard.
+    unsafe { prod.advance_write_index(total_read) };
+    assert_ne!(total_read, 0);
+    SocketReadOutcome::Read
 }
 
 impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
@@ -1249,95 +1318,72 @@ impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
         let DriveSendBufferFutProj {
             handle,
             ops,
-            buffer,
+            writer,
             last_write,
             idle_timer_deadline,
             mut idle_timer,
         } = self.project();
-        let SendBufferWriter { producer: buffer } = buffer;
 
         loop {
-            // If the buffer we're looking at has been closed by
-            // core we should no longer be attempting to put more
-            // bytes into it, even if there's space available.
-            if buffer.is_closed() {
-                return Poll::Ready(DriveSendBufferResult::NoBuffer);
-            }
-
-            let poll_socket = match handle.poll_readable(cx) {
+            match handle.poll_readable(cx) {
                 Poll::Ready(r) => {
                     let _: fasync::ReadableState = r.expect("poll readable");
-                    let (a, b) = buffer.vacant_slices_mut();
-                    let avail = a.len() + b.len();
-                    // If we don't have any space to use, wait for free
-                    // space as we send segments out.
-                    if avail == 0 {
-                        // NB: The wait vacant future holds no state, it is
-                        // cheap enough to create a new future at every turn and
-                        // poll once.
-                        let res = futures::ready!(buffer.wait_vacant(1).poll_unpin(cx));
-                        match res {
-                            Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
-                            Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
-                                unreachable!("requested {requested} exceeds capacity {capacity}");
-                            }
-                        }
-                        continue;
-                    }
-
-                    assert_ne!(a.len(), 0);
-                    let res = handle.get_ref().read_uninit(a).map_err(SocketErrorAction::from);
-                    match res {
-                        Err(SocketErrorAction::Wait) => {
-                            match handle.need_readable(cx) {
-                                Poll::Ready(r) => {
-                                    // `need_readable` should not fail for
-                                    // valid sockets with the correct
-                                    // rights.
-                                    r.expect("need readable");
-                                    continue;
-                                }
-                                Poll::Pending => None,
-                            }
-                        }
-                        Err(SocketErrorAction::Shutdown) => {
+                    match try_read_from_socket(writer, handle.get_ref()) {
+                        SocketReadOutcome::Shutdown => {
                             return Poll::Ready(DriveSendBufferResult::Shutdown);
                         }
-                        Ok(a_read) => {
-                            let a_read = a_read.len();
-                            Some((a_read, a, b))
+                        SocketReadOutcome::NoBuffer => {
+                            return Poll::Ready(DriveSendBufferResult::NoBuffer);
                         }
+                        SocketReadOutcome::Read => {
+                            *last_write = fasync::MonotonicInstant::now();
+                            ops.do_send();
+                            continue;
+                        }
+                        SocketReadOutcome::BufferFull => {
+                            enum BufferWait {
+                                Shutdown,
+                                NoBuffer,
+                                Retry,
+                            }
+                            match writer.poll_state(cx, |guard| {
+                                if guard.closed {
+                                    Poll::Ready(BufferWait::Shutdown)
+                                } else {
+                                    match &guard.half {
+                                        TaskHalf::Active(producer) => {
+                                            if producer.max_writable_bytes() > 0 {
+                                                Poll::Ready(BufferWait::Retry)
+                                            } else {
+                                                Poll::Pending
+                                            }
+                                        }
+                                        TaskHalf::Unallocated | TaskHalf::Stopped => {
+                                            Poll::Ready(BufferWait::NoBuffer)
+                                        }
+                                    }
+                                }
+                            }) {
+                                Poll::Ready(BufferWait::Shutdown) => {
+                                    return Poll::Ready(DriveSendBufferResult::Shutdown);
+                                }
+                                Poll::Ready(BufferWait::NoBuffer) => {
+                                    return Poll::Ready(DriveSendBufferResult::NoBuffer);
+                                }
+                                Poll::Ready(BufferWait::Retry) => continue,
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        }
+                        SocketReadOutcome::NeedReadable => match handle.need_readable(cx) {
+                            Poll::Ready(r) => {
+                                r.expect("need readable");
+                                continue;
+                            }
+                            Poll::Pending => {}
+                        },
                     }
                 }
-                Poll::Pending => None,
-            };
-
-            if let Some((a_read, a, b)) = poll_socket {
-                let b_read = if a_read == a.len() && b.len() != 0 {
-                    // If we wrote everything into the first slice then attempt
-                    // a non-waiting read into b.
-                    match handle.get_ref().read_uninit(b).map_err(SocketErrorAction::from) {
-                        Ok(read) => read.len(),
-                        Err(SocketErrorAction::Wait) => 0,
-                        Err(SocketErrorAction::Shutdown) => {
-                            return Poll::Ready(DriveSendBufferResult::Shutdown);
-                        }
-                    }
-                } else {
-                    0
-                };
-
-                let total_read = a_read + b_read;
-                // SAFETY: slices a and b have been initialized by zircon socket
-                // reading up to the returned slice length. Buffer is
-                // exclusively owned by this function.
-                unsafe { buffer.advance_write_index(total_read) }
-
-                assert!(total_read != 0);
-                *last_write = fasync::MonotonicInstant::now();
-                ops.do_send();
-
-                continue;
+                Poll::Pending => {}
             }
 
             // If we get here our socket is idle.
@@ -1352,36 +1398,64 @@ impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
             // NB: Timer allows us to poll it without crashing even after it's
             // complete. We're avoiding a second atomic read of the timer state
             // by not using its FusedFuture implementation.
-            futures::ready!(idle_timer.as_mut().poll(cx));
+            let timer_ready = idle_timer.as_mut().poll(cx).is_ready();
 
-            // If the timer is ready, then we're idling and post the idle timer
-            // deadline.
-
-            // NB: The wait vacant future holds no state, it is cheap enough
-            // to create a new future at every turn and poll once.
-            let res = futures::ready!(buffer.wait_vacant(buffer.capacity().get()).poll_unpin(cx));
-            match res {
-                Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
-                Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
-                    unreachable!("requested {requested} exceeds capacity {capacity}");
-                }
+            // Register our waker so core dropping the send buffer (or draining
+            // it once the idle timer has fired) wakes us while idling.
+            enum IdleAction {
+                Shutdown,
+                NoBuffer,
+                Dealloc,
             }
-            // We have access to the full capacity on the writer side, we
-            // can deallocate the buffer.
-            let result = match ops.with_send_buffer(|b| b.dealloc()) {
-                Some(()) => DriveSendBufferResult::NoBuffer,
-                // Send buffer is gone, no reason to keep going.
-                None => DriveSendBufferResult::Shutdown,
+            let check_idle = |guard: &SharedHalfState<SendBufferProducer>| {
+                if guard.closed {
+                    Poll::Ready(IdleAction::Shutdown)
+                } else {
+                    match &guard.half {
+                        TaskHalf::Active(producer) => {
+                            if timer_ready && producer.prod.is_empty() {
+                                Poll::Ready(IdleAction::Dealloc)
+                            } else {
+                                Poll::Pending
+                            }
+                        }
+                        TaskHalf::Unallocated | TaskHalf::Stopped => {
+                            Poll::Ready(IdleAction::NoBuffer)
+                        }
+                    }
+                }
             };
-            return Poll::Ready(result);
+            let idle_action = if timer_ready {
+                writer.poll_state(cx, check_idle)
+            } else {
+                writer.poll_closed(cx, check_idle)
+            };
+            return match idle_action {
+                Poll::Ready(IdleAction::Shutdown) => Poll::Ready(DriveSendBufferResult::Shutdown),
+                Poll::Ready(IdleAction::NoBuffer) => Poll::Ready(DriveSendBufferResult::NoBuffer),
+                Poll::Ready(IdleAction::Dealloc) => match ops.with_send_buffer(|b| b.try_dealloc())
+                {
+                    Some(true) => Poll::Ready(DriveSendBufferResult::NoBuffer),
+                    Some(false) => continue,
+                    // Send buffer is gone, no reason to keep going.
+                    None => Poll::Ready(DriveSendBufferResult::Shutdown),
+                },
+                Poll::Pending => Poll::Pending,
+            };
         }
     }
 }
 
+/// Waits for `handle` to become readable (or peer-closed) and lazily allocates
+/// a send buffer.
+///
+/// Returns `true` if a send buffer is now allocated and ready to drive, or
+/// `false` if the zircon socket peer closed, core dropped the send buffer, or
+/// the writer side was already stopped.
 async fn wait_and_alloc_send_buffer<O: SendTaskOps>(
     handle: &fasync::RWHandle<&zx::Socket>,
     ops: &mut O,
-) -> Option<SendBufferWriter> {
+) -> bool {
     enum ReadableOrClosed {
         Readable,
         Closed,
@@ -1423,31 +1497,36 @@ async fn wait_and_alloc_send_buffer<O: SendTaskOps>(
         ReadableOrClosed::Readable => {
             // Reach into the socket and allocate a new buffer here.
             //
-            // If core has dropped its send buffer allocation is skipped and we can
-            // shutdown.
-            ops.with_send_buffer(|b| b.allocate())
+            // If core has dropped its send buffer allocation is skipped and we
+            // can shutdown.
+            ops.with_send_buffer(|b| b.allocate()).unwrap_or(false)
         }
-        ReadableOrClosed::Closed => None,
+        ReadableOrClosed::Closed => false,
     }
 }
 
 fn send_task_shutdown<O: SendTaskOps>(
     socket: Arc<zx::Socket>,
     mut ops: O,
-    mut cur_buffer: Option<SendBufferWriter>,
+    writer: SendBufferWriter,
 ) {
+    // Detach any active producer immediately so Core won't attempt to swap it
+    // while we drain the zircon socket.
+    let cur_prod = writer.detach_and_stop();
+
     // We have to look at the zircon socket to figure out how much data we need
     // to read and prealloc any necessary space.
     let zx::SocketInfo { mut rx_buf_available, .. } = socket.info().expect("zx socket get info");
     if rx_buf_available == 0 {
-        // Early exit in case of no data available.
+        // Early exit in case of no data available. Dropping `cur_prod` closes
+        // the producer half so Core can finish draining any queued bytes.
+        drop(cur_prod);
         return;
     }
-    let (mut prod, new_cons) = match cur_buffer.take() {
-        Some(SendBufferWriter { producer }) => (producer, None),
+    let (mut prod, new_cons) = match cur_prod {
+        Some(SendBufferProducer { prod, pending_resize: _ }) => (prod, None),
         None => {
-            let ring_buffer = async_ringbuf::AsyncHeapRb::new(rx_buf_available);
-            let (producer, cons) = ring_buffer.split();
+            let (producer, cons) = new_ring_buffer(rx_buf_available);
             (producer, Some(cons))
         }
     };
@@ -1887,40 +1966,31 @@ mod test {
         extra: Option<usize>,
         ack: bool,
     ) -> Result<(), TestCaseError> {
-        let ring_buffer = async_ringbuf::AsyncHeapRb::new(TEST_CAPACITY);
-        let (mut producer, mut cons) = ring_buffer.split();
+        let (mut producer, mut cons) = new_ring_buffer(TEST_CAPACITY);
         // Prime the buffer with `warm` bytes` so we exercise the ring buffer
         // split slices.
         prop_assert_eq!(producer.push_iter(std::iter::repeat(0xAA).take(warm)), warm);
-        prop_assert_eq!(async_ringbuf::traits::Consumer::skip(&mut cons, warm), warm);
+        prop_assert_eq!(ringbuf::traits::Consumer::skip(&mut cons, warm), warm);
 
         prop_assert_eq!(producer.push_slice(&TEST_PAYLOAD), TEST_PAYLOAD.len());
 
-        let (inner, producer) = match extra {
+        let (core_handle, writer) = SendBufferCoreHandle::new_pair();
+        let inner = match extra {
             Some(extra) => {
                 drop(producer);
-                (
-                    CoreSendBufferInner::ShuttingDown {
-                        buffer: cons,
-                        extra: (&TEST_PAYLOAD[..extra]).to_vec(),
-                        extra_offset: 0,
-                        target_capacity: TEST_CAPACITY,
-                    },
-                    None,
-                )
-            }
-            None => (
-                CoreSendBufferInner::Ready {
+                CoreSendBufferInner::ShuttingDown {
                     buffer: cons,
-                    // NB: arbitrary, just easier to construct than the idle
-                    // variant.
-                    pending_capacity: Some(TEST_CAPACITY),
-                },
-                Some(producer),
-            ),
+                    extra: (&TEST_PAYLOAD[..extra]).to_vec(),
+                    extra_offset: 0,
+                    target_capacity: TEST_CAPACITY,
+                }
+            }
+            None => {
+                writer.lock().half = TaskHalf::Active(SendBufferProducer::new(producer));
+                CoreSendBufferInner::Ready { buffer: cons, pending_capacity: None }
+            }
         };
-        let (signal_sender, _receiver) = TxTaskSender::new();
-        let mut buffer = CoreSendBuffer { inner, signal_sender };
+        let mut buffer = CoreSendBuffer { inner, shared: core_handle };
 
         let expect = TEST_PAYLOAD
             .into_iter()
@@ -1948,8 +2018,11 @@ mod test {
                 // NB: Producer must be dropped for the shutting down buffer
                 // case, since we don't allow any more bytes to be produced
                 // there.
-                if let Some(producer) = producer.as_ref() {
-                    prop_assert_eq!(producer.vacant_len(), read_offset);
+                match &writer.lock().half {
+                    TaskHalf::Active(producer) => {
+                        prop_assert_eq!(producer.prod.vacant_len(), read_offset);
+                    }
+                    TaskHalf::Unallocated | TaskHalf::Stopped => {}
                 }
             } else {
                 buffer_offset += did_read;
@@ -1962,17 +2035,13 @@ mod test {
     fn prop_send_task_byte_shuttling(warm: usize, seg: usize) -> Result<(), TestCaseError> {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
 
-        let (tx_task_sender, tx_task_receiver) = TxTaskSender::new();
-        let buffer = CoreSendBuffer::new(TEST_CAPACITY, tx_task_sender);
-        let buffer = Rc::new(RefCell::new(buffer));
+        let (core_handle, writer) = SendBufferCoreHandle::new_pair();
+        let buffer = CoreSendBuffer::new(TEST_CAPACITY, core_handle);
+        let buffer = Rc::new(RefCell::new(Some(buffer)));
         let (socket, task_socket) = zx::Socket::create_stream();
         let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
-        let send_task = send_task(
-            Arc::new(task_socket),
-            Rc::clone(&buffer),
-            shutdown_receiver,
-            tx_task_receiver,
-        );
+        let send_task =
+            send_task(Arc::new(task_socket), Rc::clone(&buffer), shutdown_receiver, writer);
         let mut send_task = pin!(send_task);
 
         if warm != 0 {
@@ -1980,7 +2049,8 @@ mod test {
             prop_assert_eq!(socket.write(&warm_buff), Ok(warm));
             prop_assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
             {
-                let mut buffer = buffer.borrow_mut();
+                let mut buffer_opt = buffer.borrow_mut();
+                let buffer = buffer_opt.as_mut().unwrap();
                 let inner = match &buffer.inner {
                     CoreSendBufferInner::Ready { buffer, pending_capacity: _ } => buffer,
                     s => return Err(TestCaseError::fail(format!("bad buffer state {s:?}"))),
@@ -1994,13 +2064,13 @@ mod test {
         let expect = [&TEST_PAYLOAD[..], &TEST_PAYLOAD[..]].concat();
         prop_assert_eq!(socket.write(&expect), Ok(expect.len()));
 
-        // Loop until we've accumulated `expect` in our receive
-        // buffer.
+        // Loop until we've accumulated `expect` in our send buffer.
         let mut received = vec![0u8; expect.len()];
         let mut received_offset = 0;
         while received_offset != received.len() {
             prop_assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
-            let mut buffer = buffer.borrow_mut();
+            let mut buffer_opt = buffer.borrow_mut();
+            let buffer = buffer_opt.as_mut().unwrap();
             match &buffer.inner {
                 CoreSendBufferInner::Ready { .. } => {}
                 s => return Err(TestCaseError::fail(format!("bad buffer state {s:?}"))),
@@ -2018,11 +2088,11 @@ mod test {
         }
 
         prop_assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
-        prop_assert_eq!(buffer.borrow().limits().len, 0);
+        prop_assert_eq!(buffer.borrow().as_ref().unwrap().limits().len, 0);
         prop_assert_eq!(received, expect);
 
-        // Close the signal, tx task should finish.
-        buffer.borrow_mut().signal_sender.0.disconnect();
+        // Drop the core send buffer; tx task should finish.
+        let _: CoreSendBuffer = buffer.borrow_mut().take().unwrap();
         prop_assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Ready(()));
         Ok(())
     }
@@ -2033,24 +2103,25 @@ mod test {
     ) -> Result<(), TestCaseError> {
         let mut expect = vec![];
 
-        let (signal_sender, _tx_task_receiver) = TxTaskSender::new();
-        let mut buffer = CoreSendBuffer::new(TEST_CAPACITY, signal_sender);
-        let (buffer, writer) = match before {
-            Some((warm, in_buffer)) => {
-                let mut writer = buffer.allocate();
-                prop_assert_eq!(
-                    writer.producer.push_iter(std::iter::repeat(0xAA).take(warm)),
-                    warm
-                );
-                buffer.mark_read(warm);
-
-                let in_buffer = &TEST_PAYLOAD[..in_buffer];
-                expect.extend_from_slice(in_buffer);
-                prop_assert_eq!(writer.producer.push_slice(in_buffer), in_buffer.len());
-                (buffer, Some(writer))
+        let (core_handle, writer) = SendBufferCoreHandle::new_pair();
+        let mut buffer = CoreSendBuffer::new(TEST_CAPACITY, core_handle);
+        if let Some((warm, in_buffer)) = before {
+            prop_assert!(buffer.allocate());
+            {
+                let mut guard = writer.lock();
+                let prod = &mut active_half_mut(&mut guard.half).prod;
+                prop_assert_eq!(prod.push_iter(std::iter::repeat(0xAA).take(warm)), warm);
             }
-            None => (buffer, None),
-        };
+            buffer.mark_read(warm);
+
+            let in_buffer = &TEST_PAYLOAD[..in_buffer];
+            expect.extend_from_slice(in_buffer);
+            {
+                let mut guard = writer.lock();
+                let prod = &mut active_half_mut(&mut guard.half).prod;
+                prop_assert_eq!(prod.push_slice(in_buffer), in_buffer.len());
+            }
+        }
 
         // Use a different slice for what goes into extra so alignment to
         // capacity doesn't hide problems.
@@ -2058,12 +2129,12 @@ mod test {
             TEST_PAYLOAD.into_iter().cycle().map(|x| x | 0x80).take(pending).collect::<Vec<_>>();
         expect.extend_from_slice(&pending[..]);
 
-        let buffer = Rc::new(RefCell::new(buffer));
+        let buffer = Rc::new(RefCell::new(Some(buffer)));
         let (socket, task_socket) = zx::Socket::create_stream();
         prop_assert_eq!(socket.write(&pending[..]), Ok(pending.len()));
 
         super::send_task_shutdown(Arc::new(task_socket), Rc::clone(&buffer), writer);
-        let mut buffer = Rc::try_unwrap(buffer).unwrap().into_inner();
+        let mut buffer = Rc::try_unwrap(buffer).unwrap().into_inner().unwrap();
         if !pending.is_empty() {
             let (buffer, extra) = match &buffer.inner {
                 CoreSendBufferInner::ShuttingDown {
@@ -2358,84 +2429,216 @@ mod test {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
 
         const CAP1: usize = TEST_CAPACITY;
-        const CAP2: usize = CAP1 + 1;
-        const CAP3: usize = CAP2 + 1;
-        const CAP4: usize = CAP3 + 1;
+        const CAP2: usize = CAP1 + 4;
+        const CAP3: usize = CAP2 + 4;
+        const CAP4: usize = CAP3 + 8;
+        const CAP_SHRINK: usize = TEST_CAPACITY / 2;
 
-        let (sender, tx_task_receiver) = TxTaskSender::new();
-        let buffer = CoreSendBuffer::new(CAP1, sender);
-        let buffer = Rc::new(RefCell::new(buffer));
+        let (core_handle, writer) = SendBufferCoreHandle::new_pair();
+        let buffer = CoreSendBuffer::new(CAP1, core_handle);
+        let buffer = Rc::new(RefCell::new(Some(buffer)));
         let (socket, task_socket) = zx::Socket::create_stream();
         let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
-        let send_task = send_task(
-            Arc::new(task_socket),
-            Rc::clone(&buffer),
-            shutdown_receiver,
-            tx_task_receiver,
-        );
+        let send_task =
+            send_task(Arc::new(task_socket), Rc::clone(&buffer), shutdown_receiver, writer);
         let mut send_task = pin!(send_task);
 
         assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
 
         // Buffer is still not allocated.
-        assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Unallocated { .. });
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP1 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP1);
-        buffer.borrow_mut().request_capacity(CAP2);
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP2 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP2);
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Unallocated { .. }
+        );
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: 0, capacity: CAP1 }
+        );
+        assert_eq!(buffer.borrow().as_ref().unwrap().target_capacity(), CAP1);
+        buffer.borrow_mut().as_mut().unwrap().request_capacity(CAP2);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: 0, capacity: CAP2 }
+        );
+        assert_eq!(buffer.borrow().as_ref().unwrap().target_capacity(), CAP2);
 
         assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
-        assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Unallocated { .. });
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP2 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP2);
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Unallocated { .. }
+        );
 
         // Send something to allocate the buffer.
         assert_eq!(socket.write(&TEST_PAYLOAD), Ok(TEST_PAYLOAD.len()));
         assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
-        buffer.borrow_mut().mark_read(TEST_PAYLOAD.len());
-        assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Ready { .. });
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP2 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP2);
-
-        buffer.borrow_mut().request_capacity(CAP3);
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP2 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP3);
-        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP3 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP3);
-
-        assert_eq!(socket.write(&TEST_PAYLOAD), Ok(TEST_PAYLOAD.len()));
-        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        buffer.borrow_mut().as_mut().unwrap().mark_read(TEST_PAYLOAD.len());
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Ready { .. }
+        );
         assert_eq!(
-            buffer.borrow().limits(),
-            BufferLimits { len: TEST_PAYLOAD.len(), capacity: CAP3 }
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: 0, capacity: CAP2 }
         );
 
-        buffer.borrow_mut().request_capacity(CAP4);
+        // Growing an empty buffer takes effect immediately.
+        buffer.borrow_mut().as_mut().unwrap().request_capacity(CAP3);
         assert_eq!(
-            buffer.borrow().limits(),
-            BufferLimits { len: TEST_PAYLOAD.len(), capacity: CAP3 }
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: 0, capacity: CAP3 }
         );
-        assert_eq!(buffer.borrow().target_capacity(), CAP4);
+        assert_eq!(buffer.borrow().as_ref().unwrap().target_capacity(), CAP3);
 
-        // There's still pending data in the buffer, capacity must not have
-        // changed yet.
+        // Fill the buffer completely with more data than CAP3, so send_task
+        // parks waiting for vacant space.
+        let big_payload = [&TEST_PAYLOAD[..], &TEST_PAYLOAD[..]].concat();
+        assert_eq!(socket.write(&big_payload), Ok(big_payload.len()));
         assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
         assert_eq!(
-            buffer.borrow().limits(),
-            BufferLimits { len: TEST_PAYLOAD.len(), capacity: CAP3 }
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: CAP3, capacity: CAP3 }
         );
 
-        buffer.borrow_mut().mark_read(TEST_PAYLOAD.len());
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP3 });
+        // Growing a full buffer takes effect immediately without draining,
+        // preserves existing bytes, and wakes send_task to pull remaining bytes
+        // from the zircon socket.
+        buffer.borrow_mut().as_mut().unwrap().request_capacity(CAP4);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: CAP3, capacity: CAP4 }
+        );
+        assert_eq!(buffer.borrow().as_ref().unwrap().target_capacity(), CAP4);
 
         assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
-        assert_eq!(buffer.borrow().limits(), BufferLimits { len: 0, capacity: CAP4 });
-        assert_eq!(buffer.borrow().target_capacity(), CAP4);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: big_payload.len(), capacity: CAP4 }
+        );
+        let got = buffer.borrow_mut().as_mut().unwrap().peek_with(0, |p| p.to_vec());
+        assert_eq!(got, big_payload);
 
-        // Close the signal, tx task should finish.
-        buffer.borrow_mut().signal_sender.0.disconnect();
+        // Shrinking below occupied_len defers the allocation shrink until
+        // mark_read drains enough bytes, while immediately capping `limits()`
+        // to `max(target, len)` and reporting `target_capacity`.
+        buffer.borrow_mut().as_mut().unwrap().request_capacity(CAP_SHRINK);
+        assert_eq!(buffer.borrow().as_ref().unwrap().target_capacity(), CAP_SHRINK);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: big_payload.len(), capacity: big_payload.len() }
+        );
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Ready { buffer, pending_capacity: Some(CAP_SHRINK) }
+                if buffer.capacity().get() == CAP4
+        );
+
+        // Queue extra bytes on the zircon socket while the shrink is pending.
+        // Because `occupied > CAP_SHRINK`, `max_writable_bytes` must cap reads
+        // at 0 and keep `send_task` parked even after a partial drain that
+        // stays above `CAP_SHRINK`.
+        let extra = &TEST_PAYLOAD[..CAP_SHRINK];
+        assert_eq!(socket.write(extra), Ok(extra.len()));
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: big_payload.len(), capacity: big_payload.len() }
+        );
+
+        let partial_drain = 4;
+        assert!(big_payload.len() - partial_drain > CAP_SHRINK);
+        buffer.borrow_mut().as_mut().unwrap().mark_read(partial_drain);
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits {
+                len: big_payload.len() - partial_drain,
+                capacity: big_payload.len() - partial_drain,
+            }
+        );
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Ready { buffer, pending_capacity: Some(CAP_SHRINK) }
+                if buffer.capacity().get() == CAP4
+        );
+
+        // Draining strictly below `CAP_SHRINK` applies the shrink immediately
+        // and wakes `send_task` to resume reading up to `CAP_SHRINK` bytes.
+        let kept_from_big = CAP_SHRINK - 2;
+        let to_drain = big_payload.len() - partial_drain - kept_from_big;
+        buffer.borrow_mut().as_mut().unwrap().mark_read(to_drain);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: kept_from_big, capacity: CAP_SHRINK }
+        );
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Ready { buffer, pending_capacity: None }
+                if buffer.capacity().get() == CAP_SHRINK
+        );
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: CAP_SHRINK, capacity: CAP_SHRINK }
+        );
+        let expected_after_shrink =
+            [&big_payload[big_payload.len() - kept_from_big..], &extra[..2]].concat();
+        assert_eq!(
+            buffer.borrow_mut().as_mut().unwrap().peek_with(0, |p| p.to_vec()),
+            expected_after_shrink
+        );
+
+        // Drain the rest of `extra` so the buffer is empty at `CAP_SHRINK`.
+        buffer.borrow_mut().as_mut().unwrap().mark_read(CAP_SHRINK);
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: extra.len() - 2, capacity: CAP_SHRINK }
+        );
+        assert_eq!(buffer.borrow_mut().as_mut().unwrap().peek_with(0, |p| p.to_vec()), &extra[2..]);
+        buffer.borrow_mut().as_mut().unwrap().mark_read(extra.len() - 2);
+
+        // Also verify cancelling a pending shrink wakes `send_task` to resume
+        // reading up to the current capacity.
+        let fill = &TEST_PAYLOAD[..CAP_SHRINK];
+        let more = &TEST_PAYLOAD[CAP_SHRINK..CAP_SHRINK + 4];
+        assert_eq!(socket.write(fill), Ok(fill.len()));
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: CAP_SHRINK, capacity: CAP_SHRINK }
+        );
+        buffer.borrow_mut().as_mut().unwrap().request_capacity(CAP_SHRINK / 2);
+        assert_eq!(socket.write(more), Ok(more.len()));
+        // Drain half the buffer (`occupied == CAP_SHRINK / 2 + 1 > target`) so
+        // vacant space exists in the old ringbuffer, yet `send_task` stays
+        // parked because of `pending_resize`.
+        let partial = CAP_SHRINK / 2 - 1;
+        buffer.borrow_mut().as_mut().unwrap().mark_read(partial);
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: CAP_SHRINK - partial, capacity: CAP_SHRINK - partial }
+        );
+        // Cancelling the shrink back to `CAP_SHRINK` wakes `send_task` to pull
+        // `partial` bytes from `more`.
+        buffer.borrow_mut().as_mut().unwrap().request_capacity(CAP_SHRINK);
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Ready { buffer, pending_capacity: None }
+                if buffer.capacity().get() == CAP_SHRINK
+        );
+        assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Pending);
+        assert_eq!(
+            buffer.borrow().as_ref().unwrap().limits(),
+            BufferLimits { len: CAP_SHRINK, capacity: CAP_SHRINK }
+        );
+        assert_eq!(
+            buffer.borrow_mut().as_mut().unwrap().peek_with(0, |p| p.to_vec()),
+            [&fill[partial..], &more[..partial]].concat()
+        );
+
+        // Drop the core send buffer; tx task should finish.
+        let _: CoreSendBuffer = buffer.borrow_mut().take().unwrap();
         assert_eq!(executor.run_until_stalled(&mut send_task), Poll::Ready(()));
     }
 
@@ -2443,25 +2646,31 @@ mod test {
     #[test_case(false; "ack_after_idle")]
     fn send_task_discard_on_idle(ack_before_idle: bool) {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
-        let (task_sender, task_receiver) = TxTaskSender::new();
-        let buffer = CoreSendBuffer::new(TEST_CAPACITY, task_sender);
+        let (core_handle, writer) = SendBufferCoreHandle::new_pair();
+        let buffer = CoreSendBuffer::new(TEST_CAPACITY, core_handle);
         let (socket, task_socket) = zx::Socket::create_stream();
-        let buffer = Rc::new(RefCell::new(buffer));
+        let buffer = Rc::new(RefCell::new(Some(buffer)));
         let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
         let snd_task =
-            send_task(Arc::new(task_socket), Rc::clone(&buffer), shutdown_receiver, task_receiver);
+            send_task(Arc::new(task_socket), Rc::clone(&buffer), shutdown_receiver, writer);
         let mut snd_task = pin!(snd_task);
         assert_eq!(executor.run_until_stalled(&mut snd_task), Poll::Pending);
-        assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Unallocated { .. });
+        assert_matches!(
+            &buffer.borrow().as_ref().unwrap().inner,
+            CoreSendBufferInner::Unallocated { .. }
+        );
 
-        // Do some rounds of receiving data and hitting idle to show
+        // Do some rounds of sending data and hitting idle to show
         // deallocation and reallocation.
         const ROUNDS: usize = 3;
         for round in 0..ROUNDS {
             let payload = &TEST_PAYLOAD[round * 2..round * 2 + 2];
             assert_eq!(socket.write(&payload[..1]), Ok(1));
             assert_eq!(executor.run_until_stalled(&mut snd_task), Poll::Pending);
-            assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Ready { .. });
+            assert_matches!(
+                &buffer.borrow().as_ref().unwrap().inner,
+                CoreSendBufferInner::Ready { .. }
+            );
 
             // Task should be waiting for an idle state.
             let next_wake =
@@ -2472,14 +2681,20 @@ mod test {
             // We have hit an idle timeout but we still have unacked data,
             // we can't deallocate the buffer.
             assert_eq!(executor.run_until_stalled(&mut snd_task), Poll::Pending);
-            assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Ready { .. });
+            assert_matches!(
+                &buffer.borrow().as_ref().unwrap().inner,
+                CoreSendBufferInner::Ready { .. }
+            );
             // No new idle timer is installed because of this failed attempt.
             assert_eq!(fasync::TestExecutor::next_timer(), None);
 
             // We can write more data and that'll reset the idle timer.
             assert_eq!(socket.write(&payload[1..]), Ok(1));
             assert_eq!(executor.run_until_stalled(&mut snd_task), Poll::Pending);
-            assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Ready { .. });
+            assert_matches!(
+                &buffer.borrow().as_ref().unwrap().inner,
+                CoreSendBufferInner::Ready { .. }
+            );
             let next_wake =
                 fasync::TestExecutor::next_timer().expect("should be waiting on a timer");
             assert_eq!(next_wake, executor.now() + TCP_IDLE_BUFFER_TIMEOUT);
@@ -2489,12 +2704,16 @@ mod test {
                 // Hit the idle state again before all the bytes are acked.
                 assert_eq!(executor.run_until_stalled(&mut snd_task), Poll::Pending);
                 assert_eq!(fasync::TestExecutor::next_timer(), None);
-                assert_matches!(&buffer.borrow().inner, CoreSendBufferInner::Ready { .. });
+                assert_matches!(
+                    &buffer.borrow().as_ref().unwrap().inner,
+                    CoreSendBufferInner::Ready { .. }
+                );
             }
 
             // Check the buffer contents and ack outstanding bytes.
             {
-                let mut buffer = buffer.borrow_mut();
+                let mut buffer_opt = buffer.borrow_mut();
+                let buffer = buffer_opt.as_mut().unwrap();
                 let buffer_payload = buffer.peek_with(0, |payload| payload.to_vec());
                 assert_eq!(&buffer_payload[..], payload);
                 buffer.mark_read(2);
@@ -2502,7 +2721,7 @@ mod test {
 
             assert_eq!(executor.run_until_stalled(&mut snd_task), Poll::Pending);
             let capacity = assert_matches!(
-                &buffer.borrow().inner,
+                &buffer.borrow().as_ref().unwrap().inner,
                 CoreSendBufferInner::Unallocated { capacity } => *capacity
             );
             assert_eq!(capacity, TEST_CAPACITY);
@@ -2548,10 +2767,10 @@ mod test {
         }
     }
 
-    impl SendTaskOps for Rc<RefCell<CoreSendBuffer>> {
+    impl SendTaskOps for Rc<RefCell<Option<CoreSendBuffer>>> {
         fn do_send(&mut self) {}
         fn with_send_buffer<R, F: FnOnce(&mut CoreSendBuffer) -> R>(&mut self, f: F) -> Option<R> {
-            Some(f(&mut self.borrow_mut()))
+            self.borrow_mut().as_mut().map(f)
         }
     }
 
@@ -2561,19 +2780,27 @@ mod test {
     }
 
     #[test]
-    fn unestablished_receive_core_handle_wakes_and_closes_task_on_drop() {
+    fn unestablished_core_handles_wake_and_close_tasks_on_drop() {
         let mut executor = fasync::TestExecutor::new();
         let (local, _peer) = zx::Socket::create_stream();
         let socket = Arc::new(local);
 
         let (rx_handle, rx_reader) = ReceiveBufferCoreHandle::new_pair();
-        let mut rx_task = pin!(receive_task(socket, (), rx_reader));
+        let mut rx_task = pin!(receive_task(Arc::clone(&socket), (), rx_reader));
         assert_eq!(executor.run_until_stalled(&mut rx_task), Poll::Pending);
 
-        // Dropping an unestablished handle (e.g. SynSent => Closed before
-        // `into_buffers`) must wake and terminate the receive task.
+        let (tx_handle, tx_writer) = SendBufferCoreHandle::new_pair();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let tx_ops = Rc::new(RefCell::new(None));
+        let mut tx_task = pin!(send_task(Arc::clone(&socket), tx_ops, shutdown_rx, tx_writer));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+
+        // Dropping unestablished handles (e.g. SynSent => Closed before
+        // `into_buffers`) must wake and terminate both tasks.
         drop(rx_handle);
+        drop(tx_handle);
         assert_eq!(executor.run_until_stalled(&mut rx_task), Poll::Ready(()));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Ready(()));
     }
 
     fn new_receive_buffer_and_reader(capacity: usize) -> (CoreReceiveBuffer, ReceiveBufferReader) {

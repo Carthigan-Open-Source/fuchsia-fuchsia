@@ -144,7 +144,6 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:anyhow",
     "//third_party/rust_crates/vendor:arc-swap",
     "//third_party/rust_crates/vendor:assert_matches",
-    "//third_party/rust_crates/vendor:async-ringbuf",
     "//third_party/rust_crates/vendor:bit-vec",
     "//third_party/rust_crates/vendor:bitflags",
     "//third_party/rust_crates/vendor:either",
