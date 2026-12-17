@@ -395,12 +395,13 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// includes via depfiles instead.
 	"dml_constants_library": {"includes": true},
 	// AIDL GN templates automatically read `<base>/.hash` when `version` is
-	// defined and do not accept `hash_files`, whereas Bazel requires explicit
-	// input file declarations.
-	"aidl":      {"hash_files": true},
-	"aidl_cpp":  {"hash_files": true},
-	"aidl_ndk":  {"hash_files": true},
-	"aidl_rust": {"hash_files": true},
+	// defined and rely on depfiles for `include_bases`, so they do not accept
+	// `hash_files` or `include_files`, whereas Bazel requires explicit input
+	// file declarations.
+	"aidl":      {"hash_files": true, "include_files": true},
+	"aidl_cpp":  {"hash_files": true, "include_files": true},
+	"aidl_ndk":  {"hash_files": true, "include_files": true},
+	"aidl_rust": {"hash_files": true, "include_files": true},
 	// `allow_symlink` controls whether Bazel symlinks vs. copies the file, and
 	// `is_executable = False` is the default (`validateCopyFile()` rejects
 	// non-`False` values because GN `copy()` does not `chmod +x`).

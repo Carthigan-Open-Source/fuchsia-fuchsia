@@ -1335,7 +1335,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		switch attrName {
 		case "visibility":
 			transformers = append(transformers, bazelVisibilityToGN)
-		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "expect_includes_deps":
+		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "extra_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "expect_includes_deps":
 			transformers = append(transformers, bazelDepToGN)
 		case "files":
 			if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {

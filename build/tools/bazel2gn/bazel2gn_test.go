@@ -3487,12 +3487,18 @@ aidl_ndk(
 }`,
 		},
 		{
-			name: "aidl_rust with explicit rust_crate_name",
+			name: "aidl_rust with explicit rust_crate_name, include_bases, include_files, and extra_rust_deps",
 			bazel: `load("//build/bazel/rules/aidl:aidl.bzl", "aidl_rust")
 
 aidl_rust(
     name = "my_rust_lib",
     base = "aidl",
+    extra_rust_deps = [
+        "//src/starnix/lib/custom_surface",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+    include_bases = ["extra_aidl"],
+    include_files = ["extra_aidl/android/view/Surface.aidl"],
     interfaces = ["aidl/example/IMyService.aidl"],
     rust_crate_name = "my_rust_crate",
     deps = [":base_rust"],
@@ -3500,6 +3506,13 @@ aidl_rust(
 `,
 			wantGN: `aidl_rust("my_rust_lib") {
 	base = "aidl"
+	extra_rust_deps = [
+		"//src/starnix/lib/custom_surface",
+		"//third_party/rust_crates:anyhow",
+	]
+	include_bases = [
+		"extra_aidl",
+	]
 	interfaces = [
 		"aidl/example/IMyService.aidl",
 	]
