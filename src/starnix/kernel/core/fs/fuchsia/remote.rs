@@ -2243,18 +2243,11 @@ impl<D: SyncIoDirectory> FileOps for RemoteDirectoryObject<D> {
         file: &FileObject,
         current_task: &CurrentTask,
     ) -> Result<Option<zx::NullableHandle>, Errno> {
-        // If expose a handle to a directory to a Fuchsia component, we trust that it will not
-        // modify the directory in a way that will confuse Starnix.
-        match self.0.clone_proxy().map_err(map_sync_io_client_error)? {
-            Some(proxy) => Ok(Some(proxy.into_channel().into())),
-            None => serve_file_tagged(
-                current_task,
-                file,
-                current_task.current_creds().clone(),
-                "remote_files",
-            )
-            .map(|c| Some(c.0.into_channel().into())),
-        }
+        // Proxy remote directories via the Starnix file server (matching `RemoteFileObject` and
+        // `FileOps::to_handle`) so both FIDL-backed and in-process `SyncIo` backends enforce
+        // Starnix credentials and never export writable directory rights.
+        serve_file_tagged(current_task, file, current_task.current_creds().clone(), "remote_files")
+            .map(|c| Some(c.0.into_channel().into()))
     }
 }
 
@@ -3215,7 +3208,7 @@ mod test {
         WhatToMount,
     };
     use assert_matches::assert_matches;
-    use fidl::endpoints::{ServerEnd, create_proxy, create_request_stream};
+    use fidl::endpoints::{ClientEnd, ServerEnd, create_proxy, create_request_stream};
     use fidl_fuchsia_io as fio;
     use flyweights::FlyByteStr;
     use fuchsia_async as fasync;
@@ -7481,6 +7474,113 @@ mod test {
         }
     }
 
+    async fn assert_dir_open_readable(dir_proxy: &fio::DirectoryProxy, path: &str) {
+        let (child_ro, child_ro_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+        dir_proxy
+            .open(
+                path,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                &fio::Options::default(),
+                child_ro_server.into_channel(),
+            )
+            .expect("open readable child fidl");
+        assert!(
+            child_ro
+                .get_attributes(fio::NodeAttributesQuery::MODE)
+                .await
+                .expect("child get_attributes fidl")
+                .is_ok()
+        );
+        let _ = child_ro.close().await;
+    }
+
+    async fn assert_dir_open_denied(
+        dir_proxy: &fio::DirectoryProxy,
+        path: &str,
+        flags: fio::Flags,
+    ) {
+        let (node_proxy, node_server) = fidl::endpoints::create_proxy::<fio::NodeMarker>();
+        dir_proxy
+            .open(
+                path,
+                flags | fio::Flags::FLAG_SEND_REPRESENTATION,
+                &fio::Options::default(),
+                node_server.into_channel(),
+            )
+            .expect("open disallowed child fidl");
+        let mut events = node_proxy.take_event_stream();
+        let err = events.next().await.expect("event").expect_err("expected epitaph");
+        assert!(
+            matches!(
+                err,
+                fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::ACCESS_DENIED)),
+                    ..
+                }
+            ),
+            "expected ACCESS_DENIED for open({path:?}, {flags:?}), got {err:?}"
+        );
+    }
+
+    async fn assert_dir_to_handle_is_read_only(
+        current_task: &CurrentTask,
+        dir_file: &FileObject,
+        expected_child: Option<&str>,
+    ) {
+        let unlink_name = expected_child.unwrap_or("nonexistent");
+        let handle = dir_file.to_handle(current_task).expect("to_handle failed").expect("handle");
+        let dir_proxy = ClientEnd::<fio::DirectoryMarker>::new(handle.into()).into_proxy();
+        assert!(
+            dir_proxy
+                .get_attributes(fio::NodeAttributesQuery::MODE)
+                .await
+                .expect("get_attributes fidl")
+                .is_ok()
+        );
+        if let Some(child_name) = expected_child {
+            assert!(
+                fuchsia_fs::directory::dir_contains(&dir_proxy, child_name)
+                    .await
+                    .expect("dir_contains")
+            );
+            assert_dir_open_readable(&dir_proxy, child_name).await;
+
+            for disallowed_flags in [
+                fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+            ] {
+                assert_dir_open_denied(&dir_proxy, child_name, disallowed_flags).await;
+            }
+        }
+        assert_dir_open_denied(
+            &dir_proxy,
+            "new_child",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE,
+        )
+        .await;
+        assert_eq!(
+            dir_proxy
+                .update_attributes(&fio::MutableNodeAttributes {
+                    mode: Some(0o700),
+                    ..Default::default()
+                })
+                .await
+                .expect("update_attributes fidl")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::BAD_HANDLE)
+        );
+        assert_eq!(
+            dir_proxy
+                .unlink(unlink_name, &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink fidl")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        let _ = dir_proxy.close().await;
+        drop(dir_proxy);
+    }
+
     #[::fuchsia::test]
     async fn test_remote_fs_new_with_mock_sync_io() {
         spawn_kernel_and_run(async |current_task| {
@@ -7513,11 +7613,117 @@ mod test {
             assert_eq!(stat.f_bsize as u64, 4096);
             assert_eq!(stat.f_blocks, 256); // 1024 * 1024 / 4096
 
-            // Check to_handle falls back when clone_proxy returns None
-            let handle = file.to_handle(&current_task).expect("to_handle failed");
-            assert!(handle.is_some());
+            // Check to_handle serves the directory read-only.
+            assert_dir_to_handle_is_read_only(&current_task, &file, None).await;
         })
         .await;
+    }
+
+    /// Runs `TestFixture` on a dedicated `LocalExecutor` thread so `file_server` handlers (which
+    /// run on `kernel.kthreads.ehandle()`, the test's `LocalExecutor`) cannot deadlock against
+    /// in-process Fxfs.
+    async fn start_remote_fixture(create_child: bool) -> (zx::Channel, impl FnOnce()) {
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = futures::channel::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let mut executor = fasync::LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let fixture = TestFixture::new().await;
+                if create_child {
+                    let child_proxy = fuchsia_fs::directory::open_file(
+                        fixture.root(),
+                        "child",
+                        fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MUST_CREATE,
+                    )
+                    .await
+                    .expect("create child");
+                    child_proxy.close().await.expect("close fidl").expect("close");
+                    drop(child_proxy);
+                }
+                let (server, client) = zx::Channel::create();
+                fixture.root().clone(server.into()).expect("clone failed");
+                ready_tx.send(client).expect("send root client");
+                let _ = shutdown_rx.await;
+                fixture.close().await;
+            });
+        });
+        let root_client = ready_rx.await.expect("fixture ready");
+        let close = move || {
+            let _ = shutdown_tx.send(());
+            thread.join().expect("fixture thread join");
+        };
+        (root_client, close)
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_directory_to_handle_is_read_only() {
+        let (client, close_fixture) = start_remote_fixture(false).await;
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("new_fs failed");
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+            root.create_node(
+                &current_task,
+                "child".into(),
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                DeviceId::NONE,
+            )
+            .expect("create_node child failed");
+            root.create_node(
+                &current_task,
+                "restricted".into(),
+                FileMode::IFREG | FileMode::from_bits(0o600),
+                DeviceId::NONE,
+            )
+            .expect("create_node restricted failed");
+
+            let dir_file =
+                root.open(&current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            assert_dir_to_handle_is_read_only(&current_task, &dir_file, Some("child")).await;
+
+            // Verify `to_handle` enforces the caller's Starnix credentials rather than root:
+            // under an unprivileged UID, opening the `0o644` child succeeds while opening the
+            // root-owned `0o600` child fails with `ACCESS_DENIED`.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let handle =
+                dir_file.to_handle(&current_task).expect("unprivileged to_handle").expect("handle");
+            let unpriv_proxy = ClientEnd::<fio::DirectoryMarker>::new(handle.into()).into_proxy();
+            assert_dir_open_readable(&unpriv_proxy, "child").await;
+            assert_dir_open_denied(
+                &unpriv_proxy,
+                "restricted",
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            )
+            .await;
+            let _ = unpriv_proxy.close().await;
+            drop(unpriv_proxy);
+        })
+        .await;
+
+        close_fixture();
+    }
+
+    #[::fuchsia::test]
+    async fn test_new_remote_file_rdwr_directory_to_handle_is_read_only() {
+        let (client, close_fixture) = start_remote_fixture(true).await;
+
+        spawn_kernel_and_run(async move |current_task| {
+            let dir_file = new_remote_file(&current_task, client.into(), OpenFlags::RDWR)
+                .expect("new_remote_file failed");
+            assert!(dir_file.flags().can_write());
+            assert_dir_to_handle_is_read_only(&current_task, &dir_file, Some("child")).await;
+        })
+        .await;
+
+        close_fixture();
     }
 
     #[::fuchsia::test]
