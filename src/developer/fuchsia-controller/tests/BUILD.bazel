@@ -39,9 +39,6 @@ host_py_test(
     testonly = True,
     srcs = ["e2e.py"],
     main = "e2e.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly error in
-    # e2e.py (implicit-any-empty-container) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = [
         "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
         "//src/developer/fuchsia-controller:fidl_bindings",

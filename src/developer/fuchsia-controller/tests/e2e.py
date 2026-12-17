@@ -198,11 +198,8 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         )
 
         def encode_message(obj: typing.Any) -> tuple[bytes, list[typing.Any]]:
-            if obj is not None:
-                payload, handles = obj.encode()
-            else:
-                payload, handles = b"", []
             header = struct.pack("<IHBBQ", txid, 0x02, 0x00, 0x01, ordinal)
+            payload, handles = obj.encode()
             return header + payload, handles
 
         encoded_bytes, _ = encode_message(
