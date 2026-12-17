@@ -171,6 +171,7 @@ rustc_binary(
         ":archivist-config",
         ":lib",
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
         "//sdk/rust/zx",
         "//src/diagnostics/lib/ring-buffer",
         "//src/lib/diagnostics/inspect/rust",
