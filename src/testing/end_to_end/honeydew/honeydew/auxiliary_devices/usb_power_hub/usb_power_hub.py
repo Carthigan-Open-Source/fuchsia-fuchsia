@@ -16,9 +16,6 @@ from honeydew.auxiliary_devices.usb_power_hub import (
     errors as usb_power_hub_errors,
 )
 
-# TODO(https://fxbug.dev/597478809): Remove once vendor/google migrates.
-UsbPowerHubError = usb_power_hub_errors.UsbPowerHubError
-
 
 @enum.unique
 class UsbRole(enum.StrEnum):

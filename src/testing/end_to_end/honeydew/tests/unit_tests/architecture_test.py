@@ -30,7 +30,7 @@ from honeydew import (
 from honeydew.affordances import affordance as affordance_module
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports import transport as transport_module
-from honeydew.utils import properties
+from honeydew.utils import control_flows, properties
 
 # Domain ABCs that have only 1 concrete implementation in honeydew because
 # additional concrete implementations live in vendor/google (ghoneydew).
@@ -574,10 +574,35 @@ class ArchitectureTests(unittest.TestCase):
             f"{missing_from_walk}.",
         )
 
-    def test_timeout_errors_are_honeydew_timeout_errors(self) -> None:
-        """Verifies Honeydew exceptions don't inherit OSError and timeout errors inherit HoneydewTimeoutError."""
+    def test_honeydew_exception_base_invariants(self) -> None:
+        """Verifies global Honeydew exception hierarchy and forbidden bases."""
+        # Shared category and cross-cutting bases in honeydew/errors.py.
+        self.assertTrue(issubclass(errors.TransportError, errors.HoneydewError))
+        self.assertTrue(
+            issubclass(errors.TransportConnectionError, errors.TransportError)
+        )
+        self.assertTrue(
+            issubclass(errors.AffordanceError, errors.HoneydewError)
+        )
+        self.assertTrue(
+            issubclass(errors.AuxiliaryDeviceError, errors.HoneydewError)
+        )
+        self.assertTrue(
+            issubclass(errors.HoneydewTimeoutError, errors.HoneydewError)
+        )
+
+        # Internal control-flow markers are the only public Honeydew exceptions
+        # permitted outside HoneydewError.
+        control_flow_markers = frozenset(
+            {
+                control_flows.RetriableError,
+                control_flows.RetryAbortingError,
+            }
+        )
+
         # Check every exception class, not only HoneydewError subclasses, so a
-        # new error that inherits the built-in TimeoutError directly is caught.
+        # new error that inherits Exception or built-in TimeoutError directly
+        # is caught.
         error_classes: set[type[BaseException]] = set()
         for _, module_name, _ in pkgutil.walk_packages(
             honeydew.__path__, "honeydew."
@@ -596,65 +621,231 @@ class ArchitectureTests(unittest.TestCase):
         for cls in sorted(error_classes, key=lambda c: c.__qualname__):
             name = f"{cls.__module__}.{cls.__qualname__}"
             with self.subTest(error=name):
-                # The built-in `TimeoutError` (and `ConnectionError`) are
-                # `OSError` subclasses, so an `except OSError:` block around a
-                # Honeydew call would catch and could swallow these errors.
+                # Built-in `TimeoutError` and `ConnectionError` are `OSError`
+                # subclasses, so an `except OSError:` block around a Honeydew
+                # call would catch and could swallow these errors.
                 self.assertFalse(
                     issubclass(cls, OSError),
                     f"'{name}' must not inherit from OSError (e.g. via the "
-                    "built-in TimeoutError).",
+                    "built-in TimeoutError or ConnectionError).",
                 )
+                # `HostCmdError` is reserved for `host_shell.run()` and must be
+                # translated into a domain error rather than subclassed.
+                if cls is not errors.HostCmdError:
+                    self.assertFalse(
+                        issubclass(cls, errors.HostCmdError),
+                        f"'{name}' must not inherit from HostCmdError; catch "
+                        "HostCmdError from host_shell.run() and raise a domain "
+                        "error with `from err` instead.",
+                    )
                 if cls.__name__.endswith("TimeoutError"):
                     self.assertTrue(
                         issubclass(cls, errors.HoneydewTimeoutError),
                         f"'{name}' must inherit from HoneydewTimeoutError.",
                     )
-
-    def test_transport_errors_inherit_transport_base(self) -> None:
-        """Verifies each transport's exceptions inherit one per-transport TransportError base."""
-        errors_by_transport: dict[str, set[type[BaseException]]] = defaultdict(
-            set
-        )
-        for _, module_name, _ in pkgutil.walk_packages(
-            transports.__path__, "honeydew.transports."
-        ):
-            parts = module_name.split(".")
-            if len(parts) < 4 or "tests" in parts or "fidl_servers" in parts:
-                continue
-            module = importlib.import_module(module_name)
-            for _, obj in inspect.getmembers(module, inspect.isclass):
-                if obj.__module__ == module_name and issubclass(
-                    obj, BaseException
+                if (
+                    not cls.__name__.startswith("_")
+                    and cls not in control_flow_markers
                 ):
-                    errors_by_transport[parts[2]].add(obj)
-        self.assertIn("adb", errors_by_transport)
-
-        for transport_name, error_classes in sorted(
-            errors_by_transport.items()
-        ):
-            with self.subTest(transport=transport_name):
-                # The base is the transport's only error with no other error of
-                # the same transport among its ancestors.
-                bases = [
-                    cls
-                    for cls in error_classes
-                    if not any(
-                        other is not cls and issubclass(cls, other)
-                        for other in error_classes
+                    self.assertTrue(
+                        issubclass(cls, errors.HoneydewError),
+                        f"'{name}' must inherit from HoneydewError.",
                     )
-                ]
-                names = sorted(cls.__qualname__ for cls in bases)
-                self.assertEqual(
-                    len(bases),
-                    1,
-                    f"Transport '{transport_name}' must define exactly one base "
-                    f"error that all its errors inherit; found roots {names}.",
-                )
-                self.assertTrue(
-                    issubclass(bases[0], errors.TransportError),
-                    f"'{bases[0].__qualname__}' (base error of transport "
-                    f"'{transport_name}') must inherit from TransportError.",
-                )
+
+    def test_domain_exceptions_follow_guidelines(self) -> None:
+        """Verifies transport, affordance, and auxiliary device exception layout and hierarchy."""
+        categories = (
+            (
+                "transport",
+                transports,
+                "honeydew.transports.",
+                errors.TransportError,
+            ),
+            (
+                "affordance",
+                affordances,
+                "honeydew.affordances.",
+                errors.AffordanceError,
+            ),
+            (
+                "auxiliary device",
+                auxiliary_devices,
+                "honeydew.auxiliary_devices.",
+                errors.AuxiliaryDeviceError,
+            ),
+        )
+        for category_label, pkg, prefix, category_base in categories:
+            errors_by_domain: dict[str, set[type[BaseException]]] = defaultdict(
+                set
+            )
+            impl_suffixes_by_domain: dict[str, set[str]] = defaultdict(set)
+            transport_has_check_connection: dict[str, bool] = defaultdict(bool)
+
+            for _, module_name, _ in pkgutil.walk_packages(
+                pkg.__path__, prefix
+            ):
+                parts = module_name.split(".")
+                if "tests" in parts or "fidl_servers" in parts:
+                    continue
+                module = importlib.import_module(module_name)
+                for _, obj in inspect.getmembers(module, inspect.isclass):
+                    if obj.__module__ != module_name:
+                        continue
+                    if (
+                        category_label == "transport"
+                        and len(parts) >= 4
+                        and issubclass(obj, transport_module.Transport)
+                        and obj is not transport_module.Transport
+                        and hasattr(obj, "check_connection")
+                    ):
+                        transport_has_check_connection[
+                            f"honeydew.transports.{parts[2]}"
+                        ] = True
+                    if not issubclass(obj, BaseException):
+                        if (
+                            not inspect.isabstract(obj)
+                            and not obj.__name__.startswith("_")
+                            and "Using" in obj.__name__
+                        ):
+                            impl_suffix = obj.__name__.split("Using", 1)[1]
+                            if impl_suffix:
+                                impl_suffixes_by_domain[
+                                    module_name.rsplit(".", 1)[0]
+                                ].add(impl_suffix)
+                        continue
+                    if obj.__name__.startswith("_"):
+                        # Private internal helper exceptions belong in their
+                        # implementation module (never in public `errors.py`)
+                        # and must still inherit `HoneydewError` or an internal
+                        # control-flow marker.
+                        self.assertFalse(
+                            module_name.endswith(".errors"),
+                            f"Private internal {category_label} exception "
+                            f"'{module_name}.{obj.__qualname__}' must be "
+                            "defined in its implementation module, not in "
+                            "public 'errors.py'.",
+                        )
+                        self.assertTrue(
+                            issubclass(
+                                obj,
+                                (
+                                    errors.HoneydewError,
+                                    control_flows.RetriableError,
+                                    control_flows.RetryAbortingError,
+                                ),
+                            ),
+                            f"Private internal {category_label} exception "
+                            f"'{module_name}.{obj.__qualname__}' must inherit "
+                            "from HoneydewError (or RetriableError / "
+                            "RetryAbortingError).",
+                        )
+                        continue
+
+                    # Public domain exceptions must live in `<domain>/errors.py`
+                    # (never inside implementation/config files or `utils/errors.py`).
+                    self.assertTrue(
+                        module_name.endswith(".errors")
+                        and not module_name.endswith(".utils.errors"),
+                        f"Public {category_label} exception "
+                        f"'{module_name}.{obj.__qualname__}' must be defined in "
+                        "'<domain>/errors.py' (not inside implementation, config, "
+                        "or 'utils/errors.py' modules).",
+                    )
+                    domain_pkg = module_name.rsplit(".", 1)[0]
+                    errors_by_domain[domain_pkg].add(obj)
+
+            self.assertTrue(
+                errors_by_domain,
+                f"Expected at least one {category_label} errors.py module.",
+            )
+
+            for domain_pkg, error_classes in sorted(errors_by_domain.items()):
+                with self.subTest(category=category_label, domain=domain_pkg):
+                    # The base is the domain's only error with no other error of
+                    # the same domain among its ancestors.
+                    bases = [
+                        cls
+                        for cls in error_classes
+                        if not any(
+                            other is not cls and issubclass(cls, other)
+                            for other in error_classes
+                        )
+                    ]
+                    names = sorted(cls.__qualname__ for cls in bases)
+                    self.assertEqual(
+                        len(bases),
+                        1,
+                        f"{category_label.capitalize()} '{domain_pkg}' must "
+                        "define exactly one base error that all its errors "
+                        f"inherit; found roots {names}.",
+                    )
+                    base_cls = bases[0]
+                    self.assertEqual(
+                        base_cls.__bases__,
+                        (category_base,),
+                        f"Base error '{base_cls.__qualname__}' of "
+                        f"{category_label} '{domain_pkg}' must inherit only "
+                        f"from {category_base.__qualname__}; got "
+                        f"{[b.__qualname__ for b in base_cls.__bases__]}.",
+                    )
+                    self.assertTrue(
+                        base_cls.__name__.endswith("Error")
+                        and not base_cls.__name__.startswith("Honeydew")
+                        and not base_cls.__name__.endswith("AffordanceError"),
+                        f"Base error '{base_cls.__qualname__}' of "
+                        f"{category_label} '{domain_pkg}' must be named "
+                        "'<Name>Error' without 'Honeydew' or 'Affordance' "
+                        "affixes.",
+                    )
+
+                    base_prefix = base_cls.__name__.removesuffix("Error")
+                    forbidden_impl_names = {
+                        f"{base_prefix}{suffix}Error"
+                        for suffix in impl_suffixes_by_domain[domain_pkg]
+                    }
+                    for cls in error_classes:
+                        self.assertNotIn(
+                            cls.__name__,
+                            forbidden_impl_names,
+                            f"'{cls.__module__}.{cls.__qualname__}' is a "
+                            "per-implementation exception class; raise "
+                            f"'{base_cls.__name__}' directly (with backend "
+                            "details in the message) instead of defining "
+                            "per-implementation subclasses.",
+                        )
+
+                    if category_label == "transport":
+                        conn_errors = [
+                            cls
+                            for cls in error_classes
+                            if cls.__name__.endswith("ConnectionError")
+                        ]
+                        for conn_cls in conn_errors:
+                            self.assertTrue(
+                                issubclass(
+                                    conn_cls, errors.TransportConnectionError
+                                ),
+                                f"'{conn_cls.__qualname__}' must inherit from "
+                                "TransportConnectionError.",
+                            )
+                        has_check_conn = transport_has_check_connection[
+                            domain_pkg
+                        ]
+                        if has_check_conn:
+                            self.assertTrue(
+                                conn_errors,
+                                f"Transport '{domain_pkg}' implements "
+                                "check_connection() and must define a "
+                                "<Transport>ConnectionError inheriting from "
+                                f"(TransportConnectionError, {base_cls.__name__}).",
+                            )
+                        else:
+                            self.assertFalse(
+                                conn_errors,
+                                f"Transport '{domain_pkg}' does not implement "
+                                "check_connection() and must not define unused "
+                                f"connection error(s): {[c.__name__ for c in conn_errors]}.",
+                            )
 
     def test_no_mobly_imports(self) -> None:
         """Verifies Honeydew library modules do not import mobly directly."""

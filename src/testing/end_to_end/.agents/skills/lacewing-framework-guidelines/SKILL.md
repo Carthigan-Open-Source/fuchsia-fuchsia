@@ -103,15 +103,15 @@ style, typing, and mocking checks to the global Python best-practices skill.
   transports inherit from `Affordance` (plus `AsyncLazyReady` as a mixin when
   async setup or lazy `@ensure_ready` FIDL proxy lifecycle is needed) or
   `Transport`, implement and call `self.verify_supported()` in `__init__()`
-  (raising `errors.NotSupportedError` when unsupported), derive custom
-  exceptions in `errors.py` from `errors.HoneydewError`, define `class
-  Implementation(enum.StrEnum)` in `types.py` for multi-implementation
-  affordances or transports selectable via `honeydew_config` (see
-  `hello_fuchsia/types.py`), wire non-test `.py` files into `py_library(name =
-  "honeydew_no_testonly")` in `honeydew/BUILD.bazel` and run `fx bazel2gn -d
-  src/testing/end_to_end/honeydew` to sync `BUILD.gn` (or wire them into
-  `ghoneydew` in `ghoneydew/BUILD.gn`), and wire tests into `unit_tests` /
-  `functional_tests` in `BUILD.gn`.
+  (raising `errors.NotSupportedError` when unsupported), define custom
+  exceptions in `<name>/errors.py` following the Honeydew exceptions rules
+  below, define `class Implementation(enum.StrEnum)` in `types.py` for
+  multi-implementation affordances or transports selectable via
+  `honeydew_config` (see `hello_fuchsia/types.py`), wire non-test `.py` files
+  into `py_library(name = "honeydew_no_testonly")` in `honeydew/BUILD.bazel` and
+  run `fx bazel2gn -d src/testing/end_to_end/honeydew` to sync `BUILD.gn` (or
+  wire them into `ghoneydew` in `ghoneydew/BUILD.gn`), and wire tests into
+  `unit_tests` / `functional_tests` in `BUILD.gn`.
 - **Transport runtime availability:** `Transport.__init_subclass__`
   (`honeydew/transports/transport.py`) automatically wraps every public
   sync/async instance method and property (including `PersistentProperty` and
@@ -144,6 +144,52 @@ style, typing, and mocking checks to the global Python best-practices skill.
   call, async affordance, or async device lifecycle operation). Flag newly added
   `async def` methods in Honeydew or gHoneydew that never `await` anything, or
   purely synchronous affordances needlessly inheriting from `AsyncLazyReady`.
+
+## Honeydew exceptions
+
+Follow the exception hierarchy, placement, and naming rules in
+`src/testing/end_to_end/honeydew/markdowns/contributing.md` (enforced for
+Honeydew by `architecture_test.py`) across both Honeydew and gHoneydew:
+
+- **Root and category bases:** All public Honeydew and gHoneydew exceptions
+  inherit from `errors.HoneydewError` (internal control-flow markers
+  `control_flows.RetriableError` and `control_flows.RetryAbortingError` are the
+  only exception). Each transport, affordance, and auxiliary device defines
+  exactly one base error `<Name>Error` inheriting only from its category base:
+  `errors.TransportError`, `errors.AffordanceError`, or
+  `errors.AuxiliaryDeviceError`.
+- **Single root and subclasses:** Every other public exception in that domain
+  inherits from `<Name>Error` (or a more specific subclass of `<Name>Error`).
+  - Transports implementing `check_connection()` define
+    `<Transport>ConnectionError(errors.TransportConnectionError,
+    <Transport>Error)` and raise it (or a subclass) on `check_connection()`
+    failures; do not define an unused `*ConnectionError` for transports without
+    `check_connection()`.
+  - Modules with timeout paths define `<Name>TimeoutError(<Name>Error,
+    errors.HoneydewTimeoutError)` once a timeout path raises it.
+  - Define subclasses in `<name>/errors.py` only for distinct, actionable
+    failure categories callers handle differently (timeouts, connection errors,
+    or specific state/protocol errors) -- do not create per-implementation
+    subclasses mirroring `<Name>Using<Impl>` (for example,
+    `PowerSwitchPduError`, `PowerSwitchSynaccessError`, or
+    `PowerSwitchTimekeeperError` in Honeydew or gHoneydew); raise `<Name>Error`
+    directly with backend details in the message.
+- **Location, naming, and private internal exceptions:** Define public domain
+  exceptions in `<category>/<name>/errors.py` (never in implementation/config
+  files or nested `utils/errors.py`). Name the base class `<Name>Error` without
+  redundant `Honeydew` or `Affordance` affixes (for example, `WlanError`, not
+  `HoneydewWlanError` or `HelloWorldAffordanceError`).
+  - Keep implementation-only helper exceptions inside their implementation
+    module (never in `<name>/errors.py`), prefix them with `_` (for example,
+    `_ParsePDUResponseError` or `_AbortingNotSupportedError`), inherit from
+    `errors.HoneydewError` (or `control_flows.RetriableError` /
+    `RetryAbortingError`, never `OSError` or `HostCmdError`), and catch and
+    re-raise them as `<Name>Error` with `raise ... from err` so they never
+    escape public methods.
+- **Forbidden bases:** Never inherit Honeydew exceptions from built-in `OSError`
+  (including `TimeoutError` and `ConnectionError`) or from `errors.HostCmdError`
+  (catch `HostCmdError` from `host_shell.run()` and translate it into a domain
+  error with `raise ... from err`).
 
 ## Base test, controller, and driver boundaries
 
@@ -201,3 +247,9 @@ Report findings in this section as non-blocking `suggestion`s:
 - `async def` methods that genuinely `await` async FIDL, affordance, or
   lifecycle calls, or that override an existing `async def` method on an ABC or
   base class.
+- Private `_`-prefixed internal helper exceptions inside an implementation
+  module (such as `_ParsePDUResponseError` or `_AbortingNotSupportedError`) when
+  they inherit `errors.HoneydewError` (or `RetriableError` /
+  `RetryAbortingError`) and are caught and re-raised as `<Name>Error` before
+  escaping public methods, or intentional `control_flows.RetryAbortingError`
+  mixins alongside `<Name>Error`.

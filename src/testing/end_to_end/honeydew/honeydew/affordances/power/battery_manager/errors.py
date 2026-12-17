@@ -11,10 +11,6 @@ class BatteryManagerError(errors.AffordanceError):
     """Base error raised by the battery_manager affordance."""
 
 
-# TODO(https://fxbug.dev/597478809): Remove once vendor/google migrates.
-HoneydewBatteryManagerError = BatteryManagerError
-
-
 class BatteryManagerNotFoundError(BatteryManagerError):
     """Raised when connecting to GovernorDebug on battery-manager fails."""
 

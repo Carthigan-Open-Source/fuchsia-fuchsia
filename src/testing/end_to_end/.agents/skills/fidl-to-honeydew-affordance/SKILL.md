@@ -170,11 +170,15 @@ class FooStatus:
 ### Step 3: Define custom exceptions in errors.py
 
 Create a domain-specific exception hierarchy inheriting from
-`honeydew.errors.HoneydewError`:
+`honeydew.errors.AffordanceError`:
 
-- Define a base exception for the affordance (e.g. `Honeydew<Affordance>Error`).
-- Define specific exceptions for protocol-level errors, state mismatches, device
-  not found, or transport timeouts.
+- Define a single base exception for the affordance named `<Affordance>Error`
+  (omitting redundant `Honeydew` or `Affordance` affixes) inheriting only from
+  `errors.AffordanceError`.
+- Define specific exceptions inheriting from `<Affordance>Error` for
+  protocol-level errors, state mismatches, or device not found (and
+  `<Affordance>TimeoutError(<Affordance>Error, errors.HoneydewTimeoutError)` if
+  the affordance has timeout paths).
 
 #### Generic Pattern:
 
@@ -182,16 +186,16 @@ Create a domain-specific exception hierarchy inheriting from
 from honeydew import errors
 import fidl_fuchsia_example_foo as f_foo
 
-class HoneydewFooError(errors.HoneydewError):
+class FooError(errors.AffordanceError):
     """Base exception for Foo affordance operations."""
 
-class FooRequestError(HoneydewFooError):
+class FooRequestError(FooError):
     """Raised when the Foo service returns an error code."""
     def __init__(self, method: str, error: f_foo.Error) -> None:
         super().__init__(f"{method} failed with error {error.name} ({error.value})")
         self.error = error
 
-class FooDeviceNotFoundError(HoneydewFooError):
+class FooDeviceNotFoundError(FooError):
     """Raised when the target Foo hardware or capability cannot be found."""
 ```
 
@@ -310,7 +314,7 @@ class Foo(affordance.Affordance, affordance.AsyncLazyReady):
             assert res.response is not None
             return foo_types.FooStatus.from_fidl(res.response.status)
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise foo_errors.HoneydewFooError(
+            raise foo_errors.FooError(
                 "Transport error during get_status"
             ) from err
 ```

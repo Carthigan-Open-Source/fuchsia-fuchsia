@@ -11,9 +11,6 @@ from honeydew.auxiliary_devices.power_switch import (
     errors as power_switch_errors,
 )
 
-# TODO(https://fxbug.dev/597478809): Remove once vendor/google migrates.
-PowerSwitchError = power_switch_errors.PowerSwitchError
-
 
 class PowerSwitch(abc.ABC):
     """Abstract base class for power switch hardware."""

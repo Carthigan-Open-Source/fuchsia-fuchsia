@@ -11,10 +11,6 @@ class ChargerError(errors.AffordanceError):
     """Base error raised by the charger affordance."""
 
 
-# TODO(https://fxbug.dev/597478809): Remove once vendor/google migrates.
-HoneydewChargerError = ChargerError
-
-
 class ChargerRequestError(ChargerError):
     """Raised when a charger FIDL method returns an application error."""
 
