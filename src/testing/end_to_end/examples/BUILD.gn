@@ -9,7 +9,7 @@ group("examples") {
   testonly = true
   public_deps = [
     ":bazel_emulator_tests",
-    "exoneration_failing_test($host_toolchain)",
+    ":bazel_exoneration_failing_test",
     "fidl_hello_world_test($host_toolchain)",
     "multi_device_test($host_toolchain)",
     "openwrt_ap_test($host_toolchain)",
@@ -44,4 +44,9 @@ bazel_test_suite("bazel_emulator_tests") {
     "//src/testing/end_to_end/examples/data_resource_access_test:data_resource_access_test",
     "//src/testing/end_to_end/examples/hello_world_test:hello_world_test",
   ]
+}
+
+# Intentionally failing Mobly E2E test used to verify test exoneration.
+bazel_test_suite("bazel_exoneration_failing_test") {
+  tests = [ "//src/testing/end_to_end/examples/exoneration_failing_test:exoneration_failing_test" ]
 }
