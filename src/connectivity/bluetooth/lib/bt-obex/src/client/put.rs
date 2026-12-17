@@ -7,7 +7,7 @@ use log::trace;
 
 use crate::client::SrmOperation;
 use crate::error::Error;
-use crate::header::{Header, HeaderIdentifier, HeaderSet, SingleResponseMode};
+use crate::header::{Header, HeaderIdentifier, HeaderSet, SingleResponseMode, SrmpState};
 use crate::operation::{OpCode, RequestPacket, ResponseCode};
 use crate::transport::ObexTransport;
 
@@ -47,12 +47,20 @@ pub struct PutOperation<'a> {
     /// The status of SRM for this operation. By default, SRM will be enabled if the transport
     /// supports it. However, it may be disabled if the peer requests to disable it.
     srm: SingleResponseMode,
+    /// Tracks whether the peer server requested a wait via SRMP `Wait` (0x01) in its previous
+    /// `Continue` response.
+    peer_srmp: SrmpState,
 }
 
 impl<'a> PutOperation<'a> {
     pub(crate) fn new(headers: HeaderSet, transport: &'a mut ObexTransport) -> Self {
         let srm = transport.srm_supported().into();
-        Self { transport, status: Status::NotStarted(headers), srm }
+        Self {
+            transport,
+            status: Status::NotStarted(headers),
+            srm,
+            peer_srmp: SrmpState::default(),
+        }
     }
 
     /// Returns true by checking whether the initial headers were taken
@@ -89,7 +97,8 @@ impl<'a> PutOperation<'a> {
         Ok(initial_headers)
     }
 
-    /// Returns Error if the `headers` contain non-informational OBEX Headers.
+    /// Returns Error if the `headers` contain non-informational OBEX Headers or disallowed SRMP
+    /// headers. Per GOEP v2.1.1 Section 4.6.2, SRMP headers shall not be sent in PUT requests.
     fn validate_headers(headers: &HeaderSet) -> Result<(), Error> {
         if headers.contains_header(&HeaderIdentifier::Body) {
             return Err(Error::operation(OpCode::Put, "info headers can't contain body"));
@@ -97,19 +106,39 @@ impl<'a> PutOperation<'a> {
         if headers.contains_header(&HeaderIdentifier::EndOfBody) {
             return Err(Error::operation(OpCode::Put, "info headers can't contain end of body"));
         }
+        if headers.contains_header(&HeaderIdentifier::SingleResponseModeParameters) {
+            return Err(Error::operation(OpCode::Put, "SRMP headers cannot be sent in PUT"));
+        }
+        Ok(())
+    }
+
+    /// Validates any pending initial headers before starting the operation.
+    fn validate_initial_headers(&self) -> Result<(), Error> {
+        if let Status::NotStarted(initial_headers) = &self.status {
+            Self::validate_headers(initial_headers)?;
+        }
         Ok(())
     }
 
     /// Attempts to initiate a PUT operation with the `final_` bit set.
-    /// Returns the peer response headers on success, Error otherwise.
-    async fn do_put(&mut self, final_: bool, mut headers: HeaderSet) -> Result<HeaderSet, Error> {
+    /// Returns `Some(headers)` if a peer response packet was received, or `None` when the packet
+    /// was sent unacknowledged under active SRM.
+    async fn do_put(
+        &mut self,
+        final_: bool,
+        mut headers: HeaderSet,
+    ) -> Result<Option<HeaderSet>, Error> {
         let is_started = self.is_started();
         if !is_started {
             headers = self.combine_with_initial_headers(headers)?;
         }
 
-        // SRM is considered active if this is a subsequent PUT request & the transport supports it.
-        let srm_active = is_started && self.get_srm() == SingleResponseMode::Enable;
+        // Expect a response if this is the final PUT request, the initial packet (before SRM is
+        // negotiated), SRM is disabled, or the peer requested a wait via SRMP `Wait` (0x01).
+        let expect_response = final_
+            || !is_started
+            || self.get_srm() != SingleResponseMode::Enable
+            || self.peer_srmp.is_waiting();
         let (opcode, request, expected_response_code) = if final_ {
             (OpCode::PutFinal, RequestPacket::new_put_final(headers), ResponseCode::Ok)
         } else {
@@ -121,13 +150,11 @@ impl<'a> PutOperation<'a> {
         if !is_started {
             self.set_started()?;
         }
-        // Expect a response if this is the final PUT request or if SRM is inactive, in which case
-        // every request must be responded to.
-        if final_ || !srm_active {
+        if expect_response {
             let response = self.transport.receive_response(opcode).await?;
-            response.expect_code(opcode, expected_response_code).map(Into::into)
+            response.expect_code(opcode, expected_response_code).map(|r| Some(r.into()))
         } else {
-            Ok(HeaderSet::new())
+            Ok(None)
         }
     }
 
@@ -136,29 +163,39 @@ impl<'a> PutOperation<'a> {
     /// Returns the informational headers from the peer response on success, Error otherwise.
     pub async fn delete(mut self, headers: HeaderSet) -> Result<HeaderSet, Error> {
         Self::validate_headers(&headers)?;
+        self.validate_initial_headers()?;
         // No Body or EndOfBody Headers are included in a delete request.
         // See OBEX 1.5 Section 3.4.3.6.
-        self.do_put(true, headers).await
+        Ok(self.do_put(true, headers).await?.expect("final PUT always expects a response"))
     }
 
     /// Attempts to write the `data` object to the remote OBEX server.
     /// Returns the informational headers from the peer response on success, Error otherwise.
-    /// The returned informational headers will be empty if Single Response Mode is enabled for the
-    /// operation. Only the final write request (`Self::write_final`) will potentially return a
-    /// non-empty set of headers.
+    ///
+    /// When Single Response Mode (SRM) is enabled, the returned headers are non-empty only on the
+    /// initial write response and on subsequent `Continue` responses awaited while the peer keeps
+    /// `SingleResponseModeParameters::Wait` active in consecutive responses. Once the peer omits
+    /// `SingleResponseModeParameters::Wait` (or sends an unsupported value), subsequent non-final
+    /// writes do not wait for a response and return an empty `HeaderSet`. Only the final write
+    /// request (`Self::write_final`) awaits the terminal response afterwards.
     pub async fn write(&mut self, data: &[u8], mut headers: HeaderSet) -> Result<HeaderSet, Error> {
         Self::validate_headers(&headers)?;
+        self.validate_initial_headers()?;
         let is_first_write = !self.is_started();
         if is_first_write {
             // Try to enable SRM if this is the first packet of the operation.
             self.try_enable_srm(&mut headers)?;
         }
         headers.add(Header::Body(data.to_vec()))?;
-        let response_headers = self.do_put(false, headers).await?;
-        if is_first_write {
-            self.check_response_for_srm(&response_headers);
+        if let Some(response_headers) = self.do_put(false, headers).await? {
+            if is_first_write {
+                self.check_response_for_srm(&response_headers);
+            }
+            self.peer_srmp.update_from_peer(self.get_srm(), response_headers.srmp());
+            Ok(response_headers)
+        } else {
+            Ok(HeaderSet::new())
         }
-        Ok(response_headers)
     }
 
     /// Attempts to write the final `data` object to the remote OBEX server.
@@ -172,8 +209,9 @@ impl<'a> PutOperation<'a> {
         mut headers: HeaderSet,
     ) -> Result<HeaderSet, Error> {
         Self::validate_headers(&headers)?;
+        self.validate_initial_headers()?;
         headers.add(Header::EndOfBody(data.to_vec()))?;
-        self.do_put(true, headers).await
+        Ok(self.do_put(true, headers).await?.expect("final PUT always expects a response"))
     }
 
     /// Request to terminate a multi-packet PUT request early.
@@ -217,7 +255,7 @@ mod tests {
     use fuchsia_async as fasync;
     use std::pin::pin;
 
-    use crate::header::ConnectionIdentifier;
+    use crate::header::{ConnectionIdentifier, SingleResponseModeParameters};
     use crate::operation::ResponsePacket;
     use crate::transport::test_utils::{
         expect_code, expect_request, expect_request_and_reply, new_transport,
@@ -638,5 +676,249 @@ mod tests {
         let mut write_fut = pin!(write_fut);
         let result = exec.run_until_stalled(&mut write_fut).expect("finished with error");
         assert_matches!(result, Err(Error::AlreadyExists(_)));
+    }
+
+    #[fuchsia::test]
+    fn put_operation_srmp_wait_once_and_clears() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
+
+        // First write requests SRM; peer responds with SRM Enable + SRMP Wait.
+        {
+            let put_fut = operation.write(&[1, 2], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for initial response");
+            let response_headers = HeaderSet::from_headers(vec![
+                SingleResponseMode::Enable.into(),
+                SingleResponseModeParameters::Wait.into(),
+                Header::Description("setup".into()),
+            ])
+            .unwrap();
+            let response = ResponsePacket::new_no_data(ResponseCode::Continue, response_headers);
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let received = exec
+                .run_until_stalled(&mut put_fut)
+                .expect("response received")
+                .expect("valid response");
+            assert_eq!(received.srmp(), Some(SingleResponseModeParameters::Wait));
+            assert!(received.contains_header(&HeaderIdentifier::Description));
+        }
+        assert_eq!(operation.srm, SingleResponseMode::Enable);
+        assert!(operation.peer_srmp.is_waiting());
+
+        // Second write must await a Continue response because the peer requested SRMP Wait.
+        // Peer omits SRMP this time, clearing the wait.
+        {
+            let put_fut = operation.write(&[3, 4], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for peer wait response");
+            let response = ResponsePacket::new_no_data(
+                ResponseCode::Continue,
+                HeaderSet::from_header(Header::Description("ready".into())),
+            );
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let received = exec
+                .run_until_stalled(&mut put_fut)
+                .expect("response received")
+                .expect("valid response");
+            assert!(received.contains_header(&HeaderIdentifier::Description));
+        }
+        assert!(!operation.peer_srmp.is_waiting());
+        assert_eq!(operation.peer_srmp, SrmpState::Inactive);
+
+        // Third write must proceed without waiting for a response (unacknowledged SRM).
+        {
+            let put_fut = operation.write(&[5, 6], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            let received = exec
+                .run_until_stalled(&mut put_fut)
+                .expect("ready without response")
+                .expect("success");
+            assert_eq!(received, HeaderSet::new());
+            expect_request(&mut exec, &mut remote, expect_code(OpCode::Put));
+        }
+
+        // Final write always awaits Ok.
+        let put_final_fut = operation.write_final(&[7, 8], HeaderSet::new());
+        let mut put_final_fut = pin!(put_final_fut);
+        exec.run_until_stalled(&mut put_final_fut).expect_pending("waiting for final response");
+        let response = ResponsePacket::new_no_data(ResponseCode::Ok, HeaderSet::new());
+        expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::PutFinal), response);
+        let _ = exec
+            .run_until_stalled(&mut put_final_fut)
+            .expect("response received")
+            .expect("valid response");
+    }
+
+    #[fuchsia::test]
+    fn put_operation_srmp_consecutive_waits_then_clears() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
+
+        // Initial response: SRM Enable + SRMP Wait.
+        {
+            let put_fut = operation.write(&[1], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for response");
+            let response = ResponsePacket::new_no_data(
+                ResponseCode::Continue,
+                HeaderSet::from_headers(vec![
+                    SingleResponseMode::Enable.into(),
+                    SingleResponseModeParameters::Wait.into(),
+                ])
+                .unwrap(),
+            );
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let _ = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+        }
+        assert!(operation.peer_srmp.is_waiting());
+
+        // Second response: another SRMP Wait.
+        {
+            let put_fut = operation.write(&[2], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for 2nd response");
+            let response = ResponsePacket::new_no_data(
+                ResponseCode::Continue,
+                HeaderSet::from_header(SingleResponseModeParameters::Wait.into()),
+            );
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let _ = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+        }
+        assert!(operation.peer_srmp.is_waiting());
+
+        // Third response: omits SRMP Wait.
+        {
+            let put_fut = operation.write(&[3], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for 3rd response");
+            let response = ResponsePacket::new_no_data(ResponseCode::Continue, HeaderSet::new());
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let _ = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+        }
+        assert!(!operation.peer_srmp.is_waiting());
+
+        // Fourth write succeeds unacknowledged.
+        {
+            let put_fut = operation.write(&[4], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            let received = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+            assert_eq!(received, HeaderSet::new());
+            expect_request(&mut exec, &mut remote, expect_code(OpCode::Put));
+        }
+    }
+
+    #[test_case(0x00 ; "additional_request")]
+    #[test_case(0x02 ; "additional_request_wait")]
+    #[test_case(0xff ; "reserved")]
+    #[fuchsia::test]
+    fn put_operation_unsupported_peer_srmp_is_ignored(raw_srmp: u8) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
+
+        // Peer replies with SRM Enable and an unsupported SRMP value.
+        {
+            let put_fut = operation.write(&[1, 2], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for response");
+            let response = ResponsePacket::new_no_data(
+                ResponseCode::Continue,
+                HeaderSet::from_headers(vec![
+                    SingleResponseMode::Enable.into(),
+                    SingleResponseModeParameters::Unsupported(raw_srmp).into(),
+                ])
+                .unwrap(),
+            );
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let _ = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+        }
+        assert_eq!(operation.srm, SingleResponseMode::Enable);
+        assert_eq!(operation.peer_srmp, SrmpState::Inactive);
+
+        // Next write proceeds unacknowledged since the unsupported SRMP value was ignored.
+        {
+            let put_fut = operation.write(&[3, 4], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            let received = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+            assert_eq!(received, HeaderSet::new());
+            expect_request(&mut exec, &mut remote, expect_code(OpCode::Put));
+        }
+    }
+
+    #[test_case(Some(SingleResponseMode::Disable) ; "srm_disabled")]
+    #[test_case(None ; "srm_omitted")]
+    #[fuchsia::test]
+    fn put_operation_peer_srmp_when_srm_disabled_is_ignored(peer_srm: Option<SingleResponseMode>) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
+
+        {
+            let put_fut = operation.write(&[1, 2], HeaderSet::new());
+            let mut put_fut = pin!(put_fut);
+            exec.run_until_stalled(&mut put_fut).expect_pending("waiting for response");
+            let mut response_headers =
+                HeaderSet::from_header(SingleResponseModeParameters::Wait.into());
+            if let Some(srm) = peer_srm {
+                response_headers.add(srm.into()).unwrap();
+            }
+            let response = ResponsePacket::new_no_data(ResponseCode::Continue, response_headers);
+            expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::Put), response);
+            let _ = exec.run_until_stalled(&mut put_fut).expect("ready").expect("ok");
+        }
+        assert_eq!(operation.srm, SingleResponseMode::Disable);
+        assert_eq!(operation.peer_srmp, SrmpState::Inactive);
+    }
+
+    #[fuchsia::test]
+    async fn put_with_outgoing_srmp_header_is_error() {
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let srmp_headers = HeaderSet::from_header(SingleResponseModeParameters::Wait.into());
+
+        // `write` rejects outgoing SRMP headers.
+        let mut operation = setup_put_operation(&mut transport, vec![]);
+        assert_matches!(
+            operation.write(&[1, 2], srmp_headers.clone()).await,
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+        // `write_final` rejects outgoing SRMP headers.
+        assert_matches!(
+            operation.write_final(&[1, 2], srmp_headers.clone()).await,
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+
+        // `delete` rejects outgoing SRMP headers.
+        let operation = setup_put_operation(&mut transport, vec![]);
+        assert_matches!(
+            operation.delete(srmp_headers).await,
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+
+        // Initial headers containing SRMP are also rejected on write/write_final/delete.
+        let mut operation =
+            setup_put_operation(&mut transport, vec![SingleResponseModeParameters::Wait.into()]);
+        assert_matches!(
+            operation.write(&[1, 2], HeaderSet::new()).await,
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+        assert_matches!(
+            operation.write_final(&[1, 2], HeaderSet::new()).await,
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+
+        let operation =
+            setup_put_operation(&mut transport, vec![SingleResponseModeParameters::Wait.into()]);
+        assert_matches!(
+            operation.delete(HeaderSet::new()).await,
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
     }
 }
