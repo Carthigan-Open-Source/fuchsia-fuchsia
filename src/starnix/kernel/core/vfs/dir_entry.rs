@@ -465,6 +465,18 @@ impl DirEntry {
     /// Releases `entry`, deferring destruction via `register_delayed_call` if this is the final
     /// strong reference so callers holding an `RcuReadScope` or locks at or after any `DirEntry`
     /// children lock level do not run `DirEntry::drop` inline.
+    ///
+    /// # Preconditions
+    ///
+    /// Must run on a thread that flushes its `DelayedReleaser` (usually via
+    /// `CurrentTask::trigger_delayed_releaser`) before `DelayedReleaser::finalize` or thread-local
+    /// teardown, and never after finalize or during teardown. If this is the final strong
+    /// reference:
+    /// - Violating the finalize or teardown timing panics (including finalizing with a queued
+    ///   drop).
+    /// - Exiting without flushing skips the cleanup callback and runs `DirEntry::drop` on the moved
+    ///   entry, leaving stale weak entries (its address no longer matches the original `Arc`) and
+    ///   panicking if the final `FsNode` drop queues another delayed release.
     fn drop_deferred(entry: DirEntryHandle) {
         // Hold a `Weak` across `Arc::into_inner` so `weak.as_ptr()` stays pinned to the original
         // `Arc` allocation (preventing reuse) until the deferred unlink matches it against the
@@ -1049,20 +1061,18 @@ impl DirEntry {
     ///
     /// Use this for namespace and mount checks, where mounts are keyed by `DirEntry`. Use
     /// [`Self::is_descendant_node_of`] for checks on the directory structure itself.
+    ///
+    /// Safe to call while holding an `RcuReadScope` or locks ordered at or after any `DirEntry`
+    /// children lock: if a visited ancestor loses its last strong reference during the walk, its
+    /// cleanup is deferred to this thread's `DelayedReleaser` instead of running inline.
+    ///
+    /// # Preconditions
+    ///
+    /// Must run on a thread that flushes its `DelayedReleaser` (such as a Starnix task or kernel
+    /// worker thread), before `DelayedReleaser::finalize` or thread teardown. Otherwise, a final
+    /// ancestor drop can panic or leave stale weak entries in the cache.
     pub fn is_descendant_of(self: &DirEntryHandle, other: &DirEntryHandle) -> bool {
-        if Arc::ptr_eq(self, other) {
-            return true;
-        }
-        let mut current = self.parent();
-        while let Some(entry) = current {
-            if Arc::ptr_eq(&entry, other) {
-                // We found |other|.
-                return true;
-            }
-            current = entry.parent();
-        }
-        // We reached the root of the file system.
-        false
+        self.is_descendant_matching(|entry| Arc::ptr_eq(entry, other))
     }
 
     /// Returns whether this entry is a descendant of |other|, comparing `FsNode` identity.
@@ -1071,17 +1081,32 @@ impl DirEntry {
     /// handle and a canonical plaintext handle for an encrypted directory). Rename lock ordering
     /// and cycle detection must treat such handles as the same directory, so they use this
     /// rather than [`Self::is_descendant_of`].
+    ///
+    /// Shares [`Self::is_descendant_of`]'s locking guarantees and `DelayedReleaser` preconditions,
+    /// including when matching a distinct `DirEntry` alias.
     fn is_descendant_node_of(self: &DirEntryHandle, other: &DirEntryHandle) -> bool {
-        if Arc::ptr_eq(&self.node, &other.node) {
+        self.is_descendant_matching(|entry| Arc::ptr_eq(&entry.node, &other.node))
+    }
+
+    fn is_descendant_matching(
+        self: &DirEntryHandle,
+        mut matches: impl FnMut(&DirEntryHandle) -> bool,
+    ) -> bool {
+        if matches(self) {
             return true;
         }
         let mut current = self.parent();
         while let Some(entry) = current {
-            if Arc::ptr_eq(&entry.node, &other.node) {
+            if matches(&entry) {
+                // Defer even on a match: callers comparing `FsNode` identity can match a distinct
+                // `DirEntry` alias that is not kept alive by the target handle.
+                Self::drop_deferred(entry);
                 return true;
             }
             current = entry.parent();
+            Self::drop_deferred(entry);
         }
+        // We reached the root of the file system.
         false
     }
 
@@ -3120,6 +3145,159 @@ mod tests {
                 Some(DirEntryChild::Positive(cached)) if Weak::ptr_eq(cached, &replacement_weak)
             );
             assert!(Weak::ptr_eq(&node.canonical_dir_entry.lock().entry, &replacement_weak));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_is_descendant_defers_ancestor_drop() {
+        struct Harness<'a> {
+            current_task: &'a CurrentTask,
+            fs: FileSystemHandle,
+            root: DirEntryHandle,
+        }
+
+        impl Harness<'_> {
+            fn make_dir(&self, parent: &DirEntryHandle, name: &FsStr) -> DirEntryHandle {
+                let node = SimpleDirectory::new().into_node(&self.fs, 0o755);
+                DirEntry::new_uncached(node, Some(parent.clone()), name.into())
+            }
+
+            fn make_cached_root_dir(&self, name: &FsStr) -> DirEntryHandle {
+                let entry = self.make_dir(&self.root, name);
+                let weak = Arc::downgrade(&entry);
+                self.root.write_children().insert(name, weak.clone());
+                *entry.node.canonical_dir_entry.lock() =
+                    CanonicalDirEntry { parent: Arc::downgrade(&self.root), entry: weak };
+                entry
+            }
+
+            #[track_caller]
+            fn assert_cached(&self, name: &FsStr, node: &FsNodeHandle, weak: &Weak<DirEntry>) {
+                assert_matches!(
+                    self.root.read_children().entry(name),
+                    Some(DirEntryChild::Positive(cached)) if Weak::ptr_eq(cached, weak)
+                );
+                assert!(Weak::ptr_eq(&node.canonical_dir_entry.lock().entry, weak));
+            }
+
+            #[track_caller]
+            fn assert_deferred_drop<G>(
+                &self,
+                name: &FsStr,
+                ancestor: DirEntryHandle,
+                leaf: &DirEntryHandle,
+                expected: bool,
+                guard: G,
+                mut predicate: impl FnMut(&DirEntryHandle) -> bool,
+            ) {
+                let ancestor_node = ancestor.node.clone();
+                let ancestor_weak = Arc::downgrade(&ancestor);
+                let mut external_ancestor = Some(ancestor);
+
+                let actual = leaf.is_descendant_matching(|entry| {
+                    if !Arc::ptr_eq(entry, leaf)
+                        && let Some(ancestor) = external_ancestor.take()
+                    {
+                        assert!(Arc::ptr_eq(entry, &ancestor));
+                        assert_eq!(Arc::strong_count(entry), 3);
+                        leaf.parent.update(Some(self.root.clone()));
+                        drop(ancestor);
+                        assert_eq!(Arc::strong_count(entry), 1);
+                    }
+                    predicate(entry)
+                });
+                assert_eq!(actual, expected);
+                assert!(external_ancestor.is_none());
+                assert!(ancestor_weak.upgrade().is_none());
+                drop(guard);
+
+                self.assert_cached(name, &ancestor_node, &ancestor_weak);
+                self.current_task.trigger_delayed_releaser();
+                assert!(self.root.read_children().entry(name).is_none());
+                assert!(Weak::ptr_eq(
+                    &ancestor_node.canonical_dir_entry.lock().entry,
+                    &Weak::new()
+                ));
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let root = fs.root().clone();
+            let harness = Harness { current_task, fs, root };
+
+            // Dropping the final strong reference to a visited ancestor while holding
+            // `mounts_lock` must defer unlinking instead of panicking on LockDep inversion.
+            let ancestor = harness.make_cached_root_dir("ancestor_mounts".into());
+            let leaf = harness.make_dir(&ancestor, "leaf".into());
+            let other = harness.make_dir(&harness.root, "other".into());
+            assert!(!leaf.is_descendant_of(&other));
+            harness.assert_deferred_drop(
+                "ancestor_mounts".into(),
+                ancestor,
+                &leaf,
+                /* expected = */ false,
+                current_task.kernel().mounts_lock(),
+                |entry| Arc::ptr_eq(entry, &other),
+            );
+
+            // Dropping the final strong reference to a visited ancestor while holding the parent's
+            // child write lock must defer unlinking rather than deadlocking, including when a
+            // higher ancestor matches `other`.
+            let ancestor = harness.make_cached_root_dir("ancestor_children".into());
+            let leaf = harness.make_dir(&ancestor, "leaf".into());
+            harness.assert_deferred_drop(
+                "ancestor_children".into(),
+                ancestor,
+                &leaf,
+                /* expected = */ true,
+                harness.root.write_children(),
+                |entry| Arc::ptr_eq(entry, &harness.root),
+            );
+
+            // Returning early when visiting `other` itself does not enqueue a deferred drop even if
+            // `leaf` is reparented away, because the caller's borrow of `other` keeps a strong
+            // reference alive.
+            let target = harness.make_cached_root_dir("target".into());
+            let target_weak = Arc::downgrade(&target);
+            let leaf = harness.make_dir(&target, "leaf".into());
+            let mut reparented = false;
+            let mounts_guard = current_task.kernel().mounts_lock();
+            assert!(leaf.is_descendant_matching(|entry| {
+                if !Arc::ptr_eq(entry, &leaf) && !reparented {
+                    assert!(Arc::ptr_eq(entry, &target));
+                    leaf.parent.update(Some(harness.root.clone()));
+                    assert_eq!(Arc::strong_count(entry), 2);
+                    reparented = true;
+                }
+                Arc::ptr_eq(entry, &target)
+            }));
+            assert!(reparented);
+            assert_eq!(Arc::strong_count(&target), 1);
+            drop(mounts_guard);
+            harness.assert_cached("target".into(), &target.node, &target_weak);
+
+            // Comparing `FsNode` identity (`is_descendant_node_of`) can match a distinct `DirEntry`
+            // alias that is not kept alive by `other`, so the early return must also defer dropping
+            // the final strong reference.
+            let target_alias = harness.make_cached_root_dir("target_alias".into());
+            let other_alias = DirEntry::new_uncached(
+                target_alias.node.clone(),
+                Some(harness.root.clone()),
+                "other_alias".into(),
+            );
+            assert!(!Arc::ptr_eq(&target_alias, &other_alias));
+            let leaf = harness.make_dir(&target_alias, "leaf".into());
+            assert!(leaf.is_descendant_node_of(&other_alias));
+            harness.assert_deferred_drop(
+                "target_alias".into(),
+                target_alias,
+                &leaf,
+                /* expected = */ true,
+                harness.root.write_children(),
+                |entry| Arc::ptr_eq(&entry.node, &other_alias.node),
+            );
         })
         .await;
     }
