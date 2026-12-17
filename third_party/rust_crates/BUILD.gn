@@ -3379,18 +3379,18 @@ rustc_library("ansi_term-v0_12_1") {
   applicable_licenses = [ ":ansi_term-v0_12_1.license" ]
 }
 
-license("anstyle-v1_0_14.license") {
+license("anstyle-v1_0_15.license") {
   public_package_name = "anstyle"
   license_files = [
-    "//third_party/rust_crates/vendor/anstyle-1.0.14/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/anstyle-1.0.14/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/anstyle-1.0.15/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/anstyle-1.0.15/LICENSE-MIT",
   ]
 }
 
-rustc_library("anstyle-v1_0_14") {
+rustc_library("anstyle-v1_0_15") {
   crate_name = "anstyle"
-  source_root = "//third_party/rust_crates/vendor/anstyle-1.0.14/src/lib.rs"
-  output_name = "anstyle-282280b6c808a589"
+  source_root = "//third_party/rust_crates/vendor/anstyle-1.0.15/src/lib.rs"
+  output_name = "anstyle-540b96d45e3493b1"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -3402,15 +3402,15 @@ rustc_library("anstyle-v1_0_14") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=282280b6c808a589",
-    "-Cextra-filename=-282280b6c808a589",
+    "-Cmetadata=540b96d45e3493b1",
+    "-Cextra-filename=-540b96d45e3493b1",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":anstyle-v1_0_14.license" ]
+  applicable_licenses = [ ":anstyle-v1_0_15.license" ]
 }
 
 license("anyhow-v1_0_105.license") {
@@ -6121,7 +6121,7 @@ rustc_library("clap_builder-v4_6_10") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anstyle-v1_0_14" ]
+  deps += [ ":anstyle-v1_0_15" ]
   deps += [ ":clap_lex-v1_1_2" ]
   deps += [ ":strsim-v0_11_1" ]
 
@@ -16636,7 +16636,7 @@ rustc_library("predicates-v3_1_4") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anstyle-v1_0_14" ]
+  deps += [ ":anstyle-v1_0_15" ]
   deps += [ ":predicates-core-v1_0_10" ]
 
   rustenv = []
