@@ -29,6 +29,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust_common",
         "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust_common",
         "//sdk/rust/zx-status",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
         "//third_party/rust_crates/vendor:chrono",
         "//third_party/rust_crates/vendor:serde",

@@ -5,6 +5,7 @@
 use crate::health::format_hci_version_full;
 use chrono::{DateTime, Duration, Utc};
 use diagnostics_hierarchy::{DiagnosticsHierarchy, Property};
+use safe_string::escape_json_control_chars;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -716,24 +717,6 @@ pub fn format_inspect_section_with(
     Some(out)
 }
 
-/// Encodes DEL (`U+007F`) and C1 (`U+0080..=U+009F`) control characters in already-serialized
-/// JSON text as valid RFC 8259 `\uXXXX` escape sequences so pretty-printed JSON written to
-/// a terminal remains valid JSON while preventing terminal escape injection.
-pub fn escape_json_control_chars(json: &str) -> Cow<'_, str> {
-    if !json.chars().any(|c| c == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&c)) {
-        return Cow::Borrowed(json);
-    }
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        if c == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&c) {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
-}
-
 /// Formats a raw Inspect JSON entry (from `ArchiveAccessor`) using the shared USB Inspect
 /// classifier and decoders. Returns `None` when `payload` is missing or `null` (so empty
 /// or errored snapshots do not shadow valid trees under the same moniker), and falls back
@@ -772,21 +755,7 @@ pub fn format_inspect_json_item_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn escape_ctrl(s: &str) -> Cow<'_, str> {
-        if !s.chars().any(char::is_control) {
-            return Cow::Borrowed(s);
-        }
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            if c.is_control() {
-                out.extend(c.escape_default());
-            } else {
-                out.push(c);
-            }
-        }
-        Cow::Owned(out)
-    }
+    use safe_string::TermSafe;
 
     #[test]
     fn test_compare_hierarchy_names_and_strict_total_order() {
@@ -997,7 +966,7 @@ mod tests {
                 }
             }
         });
-        let rendered = format_inspect_json_item_with(&item, anchor.utc_now, escape_ctrl)
+        let rendered = format_inspect_json_item_with(&item, anchor.utc_now, TermSafe::escape_cow)
             .expect("xhci JSON should render");
         assert!(rendered.starts_with(
             "=== USB xHCI Host Controller Diagnostics (bootstrap/boot-drivers:dev.sys.platform.00_00) ===\n"
@@ -1064,7 +1033,7 @@ mod tests {
             ],
         );
         let ctrl_out =
-            format_inspect_hierarchy_with(&control_history, 1, Some(anchor), escape_ctrl);
+            format_inspect_hierarchy_with(&control_history, 1, Some(anchor), TermSafe::escape_cow);
         assert!(ctrl_out.contains(
             "Req: GET_DESCRIPTOR (6), Val: 0x0100, Idx: 0x0000, Len: 18 -> Err(Status(1)), Transferred: 18 bytes"
         ));
@@ -1084,7 +1053,8 @@ mod tests {
                 vec![],
             )],
         );
-        let conn_out = format_inspect_hierarchy_with(&conn_history, 1, Some(anchor), escape_ctrl);
+        let conn_out =
+            format_inspect_hierarchy_with(&conn_history, 1, Some(anchor), TermSafe::escape_cow);
         assert!(conn_out.contains(r"Connection: vbus\u{1b}[31m changed to high\r\nfake"));
         assert!(!conn_out.contains('\x1b'));
 
@@ -1128,23 +1098,27 @@ mod tests {
             "moniker": "core/usb-policy",
             "payload": null
         });
-        assert_eq!(format_inspect_json_item_with(&null_item, now, escape_ctrl), None);
+        assert_eq!(format_inspect_json_item_with(&null_item, now, TermSafe::escape_cow), None);
 
         let missing_payload = serde_json::json!({ "moniker": "core/usb-policy" });
-        assert_eq!(format_inspect_json_item_with(&missing_payload, now, escape_ctrl), None);
+        assert_eq!(
+            format_inspect_json_item_with(&missing_payload, now, TermSafe::escape_cow),
+            None
+        );
 
         // Non-null malformed USB payload falls back to RFC 8259 control-char-escaped pretty JSON.
         let malformed_item = serde_json::json!({
-            "moniker": "core/usb-device-\x1b[31m",
-            "payload": "raw-string-\x7f\u{009b}"
+            "moniker": "core/usb-device-\x1b[31m\u{202e}",
+            "payload": "raw-string-\x7f\u{009b}\u{202e}"
         });
-        let fallback = format_inspect_json_item_with(&malformed_item, now, escape_ctrl)
+        let fallback = format_inspect_json_item_with(&malformed_item, now, TermSafe::escape_cow)
             .expect("malformed non-null USB payload should render fallback");
-        assert!(fallback.starts_with(r"=== Inspect: core/usb-device-\u{1b}[31m ==="));
-        assert!(fallback.contains("\\u007f\\u009b"));
-        assert!(!fallback.contains('\x1b'));
-        assert!(!fallback.contains('\x7f'));
-        assert!(!fallback.contains('\u{009b}'));
+        assert!(fallback.starts_with(r"=== Inspect: core/usb-device-\u{1b}[31m\u{202e} ==="));
+        assert!(fallback.contains("\\u007f\\u009b\\u202e"));
+        assert!(
+            !fallback.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in fallback: {fallback:?}"
+        );
 
         // Non-driver component with "usb" in its moniker and a `dwc3` child must NOT emit
         // the driver-only DWC3 banner (which would reset `usb_cli_diag.py`'s DWC3 parser).
@@ -1165,12 +1139,20 @@ mod tests {
 
     #[test]
     fn test_escape_json_control_chars_preserves_valid_json() {
-        let raw = "{\"name\":\"ok\\u001b\x7f\u{009b}é\"}";
+        let clean = "{\n  \"name\": \"ok é\"\n}";
+        assert!(matches!(escape_json_control_chars(clean), Cow::Borrowed(_)));
+
+        let raw = "{\"name\":\"ok\x1b\x7f\u{009b}\u{202e}é\"}\r\n";
         let escaped = escape_json_control_chars(raw);
-        assert!(!escaped.contains('\x7f'));
-        assert!(!escaped.contains('\u{009b}'));
-        assert!(escaped.contains("\\u007f\\u009bé"));
+        assert!(matches!(escaped, Cow::Owned(_)));
+        assert!(
+            !escaped
+                .chars()
+                .any(|c| !matches!(c, '\t' | '\n') && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in escaped JSON: {escaped:?}"
+        );
+        assert!(escaped.contains("\\u001b\\u007f\\u009b\\u202eé"));
         let parsed: serde_json::Value = serde_json::from_str(&escaped).unwrap();
-        assert_eq!(parsed["name"], "ok\u{001b}\x7f\u{009b}é");
+        assert_eq!(parsed["name"], "ok\u{001b}\x7f\u{009b}\u{202e}é");
     }
 }

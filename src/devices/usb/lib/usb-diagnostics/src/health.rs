@@ -1030,6 +1030,7 @@ pub fn enrich_report_with_inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use safe_string::TermSafe;
 
     fn single_port(cable_status: Option<&str>, data_role: Option<&str>) -> Vec<PortHealthReport> {
         if cable_status.is_none() && data_role.is_none() {
@@ -1069,21 +1070,6 @@ mod tests {
             driver_state: None,
             active_channels: None,
         }
-    }
-
-    fn escape_ctrl(s: &str) -> Cow<'_, str> {
-        if !s.chars().any(char::is_control) {
-            return Cow::Borrowed(s);
-        }
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            if c.is_control() {
-                out.extend(c.escape_default());
-            } else {
-                out.push(c);
-            }
-        }
-        Cow::Owned(out)
     }
 
     #[test]
@@ -1456,7 +1442,7 @@ mod tests {
         let report = UsbHealthReport {
             ports: vec![
                 PortHealthReport {
-                    id: Some("usb-\x1b[31mred\r\n\x7f\u{009b}é".to_string()),
+                    id: Some("usb-\x1b[31mred\r\n\x7f\u{009b}\u{202e}é".to_string()),
                     cable_status: Some("Connected".to_string()),
                     data_role: Some("Device\x1b[1m".to_string()),
                     // Unmatched controller ID so dashboard `Active Ctrl:` row is rendered.
@@ -1506,26 +1492,24 @@ mod tests {
             ],
         };
 
-        let dash = format_dashboard_with(&report, escape_ctrl);
-        assert!(!dash.contains('\x1b'));
-        assert!(!dash.contains('\r'));
-        assert!(!dash.contains('\x7f'));
-        assert!(!dash.contains('\u{009b}'));
-        assert!(!dash.contains('\x07'));
-        assert!(dash.contains("é"));
+        let dash = format_dashboard_with(&report, TermSafe::escape_cow);
+        assert!(
+            !dash.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in dash: {dash:?}"
+        );
+        assert!(dash.contains(r"usb-\u{1b}[31mred\r\n\u{7f}\u{9b}\u{202e}é"));
         assert!(dash.contains(r"Data Role:        Device\u{1b}[1m"));
         assert!(dash.contains(r"Active Ctrl:      unlinked\u{1b}]0;title\u{7}"));
         assert!(dash.contains(r"xHCI Host:        Error\u{1b}[31m\nspoof [xhci-bad]"));
         assert!(dash.contains(r"Error: Bad\u{1b}[31mdetail"));
         assert!(dash.contains(r"Online\r\nFAKE"));
 
-        let verb = format_verbose_with(&report, escape_ctrl);
-        assert!(!verb.contains('\x1b'));
-        assert!(!verb.contains('\r'));
-        assert!(!verb.contains('\x7f'));
-        assert!(!verb.contains('\u{009b}'));
-        assert!(!verb.contains('\x07'));
-        assert!(verb.contains("é"));
+        let verb = format_verbose_with(&report, TermSafe::escape_cow);
+        assert!(
+            !verb.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in verb: {verb:?}"
+        );
+        assert!(verb.contains(r"usb-\u{1b}[31mred\r\n\u{7f}\u{9b}\u{202e}é"));
         assert!(verb.contains(r"Data Role:         Device\u{1b}[1m"));
         assert!(verb.contains(r"Status:            Error\u{1b}[31m\nspoof"));
     }
