@@ -12,7 +12,6 @@ group("tests") {
   deps = [
     ":fuchsia-inspect-tests",
     ":host-inspect-tests",
-    "bench:tests",
   ]
 }
 

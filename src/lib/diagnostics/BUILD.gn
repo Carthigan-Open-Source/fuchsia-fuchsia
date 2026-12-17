@@ -15,7 +15,6 @@ group("diagnostics") {
     "log/bench:build-only",
     "reader",
     "selectors",
-    "selectors-ext",
     "selectors/bench:build-only",
   ]
 }
@@ -32,7 +31,6 @@ group("tests") {
     "log:tests",
     "reader:tests",
     "selectors:tests",
-    "selectors-ext:tests",
     "testing:tests",
   ]
 }

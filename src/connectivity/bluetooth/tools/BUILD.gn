@@ -65,7 +65,6 @@ group("tests") {
     "bt-le-peripheral:tests",
     "bt-map-mce-tool:tests",
     "bt-rootcanal:tests",
-    "bt-snoop:tests",
     "bt-snoop-cli:tests",
     "lib/pairing-delegate:pairing-delegate-unittests",
     "tests",

@@ -98,7 +98,6 @@ fx_cc_binary(
         "minimal_driver_runtime.cc",
         "minimal_driver_runtime.h",
     ],
-    gn_output_name = "network_tun",
     deps = [
         ":src",
         "//sdk/lib/async-loop:async-loop-cpp",

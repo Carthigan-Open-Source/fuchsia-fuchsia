@@ -42,7 +42,6 @@ fx_cc_binary(
     ],
 )
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "clkctl",
     srcs = ["clkctl.cc"],

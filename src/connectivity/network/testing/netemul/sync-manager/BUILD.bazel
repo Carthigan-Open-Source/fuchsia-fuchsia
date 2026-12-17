@@ -19,7 +19,6 @@ fx_cc_binary(
     name = "bin",
     testonly = True,
     srcs = ["main.cc"],
-    gn_output_name = "sync_manager",
     tags = ["manual"],
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
@@ -45,7 +44,6 @@ fx_component_manifest(
     manifest = "//src/connectivity/network/testing/netemul/sync-manager/meta:sync-manager.cml",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
     name = "component",
     testonly = True,
@@ -78,10 +76,8 @@ fx_test_component(
     name = "sync-test",
     testonly = True,
     compiled_manifest = ":sync-test_manifest",
-    # TODO(https://fxbug.dev/570694755): bazel2gn only unwraps fx_packaged_binary
-    # targets defined in the same package.
     deps = [
-        "//src/connectivity/network/testing/netemul/sync-manager/lib:sync_test_bin_packaged",  # @bazel2gn:path_overwrite://src/connectivity/network/testing/netemul/sync-manager/lib:sync_test_bin
+        "//src/connectivity/network/testing/netemul/sync-manager/lib:sync_test_bin_packaged",
     ],
 )
 

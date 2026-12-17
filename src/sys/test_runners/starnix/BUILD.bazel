@@ -73,8 +73,7 @@ rustc_binary(
         "//src/virtualization/lib/guest_interaction:fuchsia.virtualization.guest.interaction_rust",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
-        # GN uses the hyphenated target name heck-0_3; Bazel crate_universe uses heck_0_3.
-        "//third_party/rust_crates/vendor:heck_0_3",  # @bazel2gn:path_overwrite://third_party/rust_crates:heck-0_3
+        "//third_party/rust_crates/vendor:heck_0_3",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
@@ -86,20 +85,15 @@ rustc_binary(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Sets GN output_name via bazel2gn to match the original with_unit_tests binary name.
     crate_name = "starnix_test_runner_bin_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-# LINT.IfChange
-# Hand-maintained in BUILD.gn above the sentinel while GN consumers remain.
-# @bazel2gn:skip
 resource(
     name = "mount_syscall_deps",
     src = "data/mount_syscall_deps.sh",
     dest = "data/mount_syscall_deps.sh",
 )
-# LINT.ThenChange(BUILD.gn)
 
 fx_packaged_binary(
     name = "bin_packaged_bin",
@@ -143,9 +137,6 @@ fx_packaged_binary(
     binary_name = "rust_test_runner",
 )
 
-# Uses fx_packaged_binary wrapping cross-package //src/sys/test_runners/rust:bin;
-# bazel2gn does not support cross-package binary targets in fx_packaged_binary.
-# @bazel2gn:skip
 fx_component_manifest(
     name = "starnix_unit_test_runner_manifest",
     component_name = "starnix_unit_test_runner",
@@ -156,9 +147,6 @@ fx_component_manifest(
     manifest = "meta/starnix_unit_test_runner.cml",
 )
 
-# Uses fx_packaged_binary wrapping cross-package //src/sys/test_runners/rust:bin;
-# bazel2gn does not support cross-package binary targets in fx_packaged_binary.
-# @bazel2gn:skip
 fx_component(
     name = "starnix_unit_test_runner",
     compiled_manifest = ":starnix_unit_test_runner_manifest",

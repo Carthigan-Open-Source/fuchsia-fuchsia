@@ -70,7 +70,6 @@ fx_cc_library(
 fx_cc_test_binary(
     name = "mock_spinel_host_unittests",
     srcs = ["spinel_frame_unittest.cc"],
-    gn_output_name = "ot_rcp_fuchsia_mock_spinel_host_unittests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":mock-spinel-host",

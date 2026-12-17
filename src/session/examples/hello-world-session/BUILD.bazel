@@ -12,8 +12,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 package(default_applicable_licenses = ["//:license"])
 
 # [START session_binary]
-# Preserve GN output_name "hello-world-session" (hyphens are invalid in crate_name).
-# @bazel2gn:raw_attribute:output_name = "hello-world-session"
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
@@ -36,7 +34,6 @@ fx_packaged_binary(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Used by bazel2gn to preserve GN output_name.
     crate_name = "hello_world_session_bin_test",
     tags = ["manual"],
 )
