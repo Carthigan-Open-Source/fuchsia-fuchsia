@@ -1628,7 +1628,7 @@ Makes clippy targets fail to build when any "deny" lints are found
 
 **Current value (from the default):** `true`
 
-From //build/rust/config.gni:87
+From //build/rust/config.gni:92
 
 ### clippy_force_warn_all
 
@@ -1638,7 +1638,7 @@ should only be used to collect stats about clippy lints in our source tree.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:84
+From //build/rust/config.gni:89
 
 ### clippy_ignore_rustc
 
@@ -1651,7 +1651,7 @@ clippy lints, they just wont show up in ninja's stderr
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:104
+From //build/rust/config.gni:109
 
 ### clippy_warn_all
 
@@ -1660,7 +1660,7 @@ Note: setting lint levels in source takes precedence over this.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:79
+From //build/rust/config.gni:84
 
 ### cmpct_debug
 
@@ -1801,6 +1801,16 @@ From //third_party/crashpad/src/util/net/tls.gni:19
 **Current value (from the default):** `true`
 
 From //third_party/crashpad/src/util/net/tls.gni:30
+
+### crubit_prefix
+
+Sets a custom base directory for `crubit`.
+This can be used to test custom Crubit toolchains.
+When empty, the prebuilt Crubit toolchain is used.
+
+**Current value (from the default):** `""`
+
+From //build/rust/config.gni:41
 
 ### ctf_api_level
 
@@ -8233,7 +8243,7 @@ LINT.IfChange
 
 **Current value (from the default):** `"deny"`
 
-From //build/rust/config.gni:73
+From //build/rust/config.gni:78
 
 ### rust_debug_assertions
 
@@ -8258,7 +8268,7 @@ Sets the default LTO type for rustc builds.
 
 **Current value (from the default):** `""`
 
-From //build/rust/config.gni:68
+From //build/rust/config.gni:73
 
 ### rust_one_rlib_per_dir
 
@@ -8429,7 +8439,7 @@ e.g., clang_version_description = read_file("$_rustc_lib_dir/VERSION")
 
 **Current value (from the default):** `""`
 
-From //build/rust/config.gni:65
+From //build/rust/config.gni:70
 
 ### rustc_version_string
 
@@ -8442,13 +8452,13 @@ prebuilt is used.
 
 **Current value (from the default):** `"FKOr3KAGHqx4yH4QQKBDm91R57ofwyZibz8L1pViw-EC"`
 
-From //build/rust/config.gni:59
+From //build/rust/config.gni:64
 
 ### rustdoc_extern_html_root_url_base
 
 **Current value (from the default):** `"https://fuchsia-docs.firebaseapp.com/rust"`
 
-From //build/rust/config.gni:96
+From //build/rust/config.gni:101
 
 ### scheduler_extra_invariant_validation
 
@@ -9182,7 +9192,7 @@ From //src/lib/ui/carnelian/BUILD.gn:23
 **NOTE: Experimental TODO(https://fxbug.dev/42141211)**
 Use the llvm-libc implementations of string functions.
 
-**Current value (from the default):** `false`
+**Current value (from the default):** `true`
 
 From //sdk/lib/c/libc.gni:24
 
