@@ -140,7 +140,6 @@ group("functional_tests") {
       ":bazel_hello_fuchsia_functional_tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
-      "honeydew/affordances/component/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/cpu_load/tests/functional_tests:tests",
@@ -179,6 +178,7 @@ bazel_test_suite("bazel_functional_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
   ]
@@ -190,6 +190,10 @@ bazel_test_suite("bazel_hello_fuchsia_functional_tests") {
 
 # Individual wrappers so product_bundle_test_group() targets can stage or
 # promote these Bazel-migrated functional tests independently.
+bazel_test_suite("component_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests:component_test" ]
+}
+
 bazel_test_suite("usb_power_hub_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test" ]
 }
