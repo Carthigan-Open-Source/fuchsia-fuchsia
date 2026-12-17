@@ -26,7 +26,7 @@ def runtime_dep_path(filename: str) -> str:
     return os.path.join(runtime_deps_path, filename)
 
 
-def get_test_model(is_fxt: bool = False) -> trace_model.Model:
+def get_test_model() -> trace_model.Model:
     def us_tp(us: float) -> trace_time.TimePoint:
         return trace_time.TimePoint.from_epoch_delta(
             trace_time.TimeDelta.from_microseconds(us)
@@ -45,12 +45,7 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
         args={},
     )
     write_event = trace_model.DurationEvent(
-        duration=trace_time.TimeDelta.from_microseconds(90254.0)
-        if is_fxt
-        else (
-            trace_time.TimeDelta.from_microseconds(697868582.5994568)
-            - trace_time.TimeDelta.from_microseconds(697778328.2160872)
-        ),
+        duration=trace_time.TimeDelta.from_microseconds(90254.0),
         category="io",
         name="Write",
         start=trace_time.TimePoint.from_epoch_delta(
@@ -62,7 +57,7 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
     )
     async_read_write_event = trace_model.AsyncEvent(
         # Perfetto does not store the correlation ID for async events.
-        id=0 if is_fxt else 43,
+        id=0,
         duration=trace_time.TimeDelta.from_microseconds(698607461.0)
         - trace_time.TimeDelta.from_microseconds(TEST_MODEL_BEGIN_TIME_IN_US),
         category="io",
@@ -74,65 +69,52 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
         ),
         pid=7009,
         # Async events are process scoped in Perfetto.
-        tid=0 if is_fxt else 7022,
+        tid=0,
         args={},
     )
     read_event2 = trace_model.DurationEvent(
-        duration=trace_time.TimeDelta.from_microseconds(386.0)
-        if is_fxt
-        else (
-            trace_time.TimeDelta.from_microseconds(697868571.6018075)
-            - trace_time.TimeDelta.from_microseconds(697868185.3588456)
-        ),
+        duration=trace_time.TimeDelta.from_microseconds(386.0),
         category="io",
         name="Read",
         start=trace_time.TimePoint.from_epoch_delta(
-            trace_time.TimeDelta.from_microseconds(
-                697868185.358 if is_fxt else 697868185.3588456
-            )
+            trace_time.TimeDelta.from_microseconds(697868185.358)
         ),
         pid=7010,
         tid=7023,
         args={},
     )
-    # Note on flow event timestamps and names (FXT vs Legacy JSON):
-    # This is NOT a precision loss or rounding jitter issue. Rather, it reflects a difference in the underlying source records:
-    # - In legacy JSON, flow events exist as independent JSON objects with generic names (e.g., "ReadWriteFlow") and
-    #   their own explicitly offset timestamps (e.g., 697778305.5 for flow_start, 697779328.2160872 for flow_step, and
-    #   697868050.2160872 for flow_end).
-    # - In direct FXT ingestion via Perfetto, flow linkages are retrieved from Perfetto's `flow` table, referencing the
-    #   exact slice IDs where they originate or terminate. The loader constructs the `FlowEvent` by referencing the
-    #   base `Event` of the associated duration slice directly. Thus, FXT flow events inherit the exact names and start
-    #   timestamps of their bound duration slices:
-    #   - flow_start inherits from ReadSubBegin (starting at 697778305.0)
-    #   - flow_step inherits from WriteSubBegin (starting at 697778329.0)
-    #   - flow_end inherits from WriteSubEnd (starting at 697868049.0)
+    # In direct FXT ingestion via Perfetto, flow linkages come from Perfetto's
+    # `flow` table and inherit the names and start timestamps of their bound
+    # duration slices:
+    # - flow_start inherits from ReadSubBegin (starting at 697778305.0)
+    # - flow_step inherits from WriteSubBegin (starting at 697778329.0)
+    # - flow_end inherits from WriteSubEnd (starting at 697868049.0)
     flow_start = trace_model.FlowEvent(
-        id="1" if is_fxt else "0",
+        id="1",
         phase=trace_model.FlowEventPhase.START,
         category="io",
-        name="ReadSubBegin" if is_fxt else "ReadWriteFlow",
-        start=us_tp(697778305.0) if is_fxt else us_tp(697778305.5),
+        name="ReadSubBegin",
+        start=us_tp(697778305.0),
         pid=7009,
         tid=7021,
         args={},
     )
     flow_step = trace_model.FlowEvent(
-        id="1" if is_fxt else "0",
+        id="1",
         phase=trace_model.FlowEventPhase.STEP,
         category="io",
-        name="WriteSubBegin" if is_fxt else "ReadWriteFlow",
-        start=us_tp(697778329.0) if is_fxt else us_tp(697779328.2160872),
+        name="WriteSubBegin",
+        start=us_tp(697778329.0),
         pid=7009,
         tid=7022,
         args={},
     )
     flow_end = trace_model.FlowEvent(
-        id="1" if is_fxt else "0",
+        id="1",
         phase=trace_model.FlowEventPhase.END,
         category="io",
-        name="WriteSubEnd" if is_fxt else "ReadWriteFlow",
-        start=us_tp(697868049.0) if is_fxt else us_tp(697868050.2160872),
+        name="WriteSubEnd",
+        start=us_tp(697868049.0),
         pid=7009,
         tid=7022,
         args={},
@@ -180,52 +162,45 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
     )
 
     counter_event1 = trace_model.CounterEvent(
-        id=0 if is_fxt else None,
-        category="" if is_fxt else "system_metrics",
+        id=0,
+        category="",
         name="cpu_usage",
         start=us_tp(697503150.0),
         pid=7010,
-        tid=0 if is_fxt else 7023,
+        tid=0,
         args={
             "average_cpu_percentage": 0.1,
             "max_cpu_usage": 0.2,
         },
     )
     counter_event2 = trace_model.CounterEvent(
-        id=0 if is_fxt else None,
-        category="" if is_fxt else "system_metrics",
+        id=0,
+        category="",
         name="cpu_usage",
         start=us_tp(698000000.0),
         pid=7010,
-        tid=0 if is_fxt else 7023,
+        tid=0,
         args={
             "average_cpu_percentage": 0.5,
             "max_cpu_usage": 0.6,
         },
     )
     counter_event3 = trace_model.CounterEvent(
-        id=0 if is_fxt else None,
-        category="" if is_fxt else "system_metrics",
+        id=0,
+        category="",
         name="cpu_usage",
         start=us_tp(698607465.375),
         pid=7010,
-        tid=0 if is_fxt else 7023,
+        tid=0,
         args={
             "average_cpu_percentage": 0.89349317793,
             "max_cpu_usage": 0.1234,
         },
     )
-    # Testing instant events under different scopes.
-    # Note: Perfetto's Fuchsia Trace Parser tokenizer unconditionally registers all
-    # Fuchsia Instant Events onto thread tracks in the database. Consequently, under
-    # direct FXT ingestion (is_fxt == True), all fuchsia instant events are associated
-    # with their emitting thread tracks and resolve exactly to InstantEventScope.THREAD.
-    # Legacy JSON parsing still respects GLOBAL and PROCESS scoping. Scoping does
-    # not affect fuchsia metric evaluations.
+    # Perfetto's Fuchsia Trace Parser tokenizer registers all Fuchsia instant
+    # events onto thread tracks, so they resolve to InstantEventScope.THREAD.
     instant_event = trace_model.InstantEvent(
-        scope=trace_model.InstantEventScope.THREAD
-        if is_fxt
-        else trace_model.InstantEventScope.GLOBAL,
+        scope=trace_model.InstantEventScope.THREAD,
         category="log",
         name="global_instant",
         start=trace_time.TimePoint.from_epoch_delta(
@@ -237,9 +212,7 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
     )
 
     process_instant_event = trace_model.InstantEvent(
-        scope=trace_model.InstantEventScope.THREAD
-        if is_fxt
-        else trace_model.InstantEventScope.PROCESS,
+        scope=trace_model.InstantEventScope.THREAD,
         category="log",
         name="process_instant",
         start=trace_time.TimePoint.from_epoch_delta(
@@ -294,37 +267,23 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
         ],
     )
 
-    # In FXT (via Perfetto), async events and counters are process-scoped and
-    # are mapped to a pseudo-thread with TID 0. In legacy JSON, they were
-    # associated with the emitting thread (e.g. thread 7023 for counters).
+    # In Perfetto FXT ingestion, async events and counters are process-scoped
+    # and mapped to a pseudo-thread with TID 0.
     thread0_7009 = trace_model.Thread(
         tid=0,
         name="tid: 0",
-        events=[async_read_write_event] if is_fxt else [process_instant_event],
+        events=[async_read_write_event],
     )
-
-    if is_fxt:
-        thread0_7010 = trace_model.Thread(
-            tid=0,
-            name="tid: 0",
-            events=[counter_event1, counter_event2, counter_event3],
-        )
-        thread7023 = trace_model.Thread(
-            tid=7023,
-            name="tid: 7023",
-            events=[read_event2],
-        )
-    else:
-        thread7023 = trace_model.Thread(
-            tid=7023,
-            name="tid: 7023",
-            events=[
-                counter_event1,
-                read_event2,
-                counter_event2,
-                counter_event3,
-            ],
-        )
+    thread0_7010 = trace_model.Thread(
+        tid=0,
+        name="tid: 0",
+        events=[counter_event1, counter_event2, counter_event3],
+    )
+    thread7023 = trace_model.Thread(
+        tid=7023,
+        name="tid: 7023",
+        events=[read_event2],
+    )
 
     thread7022 = trace_model.Thread(
         tid=7022,
@@ -338,30 +297,16 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
             thread_instant_event,
             write_sub_end,
             flow_end,
-        ]
-        if is_fxt
-        else [
-            async_read_write_event,
-            write_event,
-            write_sub_begin,
-            flow_step,
-            instant_event,
-            process_instant_event,
-            thread_instant_event,
-            write_sub_end,
-            flow_end,
         ],
     )
 
     process7010 = trace_model.Process(
-        pid=7010, threads=[thread0_7010, thread7023] if is_fxt else [thread7023]
+        pid=7010, threads=[thread0_7010, thread7023]
     )
     process7009 = trace_model.Process(
         pid=7009,
         name="process_foo",
-        threads=[thread0_7009, thread1036, thread7021, thread7022]
-        if is_fxt
-        else [thread1036, thread7021, thread7022],
+        threads=[thread0_7009, thread1036, thread7021, thread7022],
     )
     process7011 = trace_model.Process(
         pid=7011, name="process-with-no-trace-events", threads=[thread5555]
@@ -375,12 +320,10 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
         trace_model.ContextSwitch(
             start=us_tp(697503118.9531089),
             incoming_tid=7021,
-            outgoing_tid=0 if is_fxt else 1036,
+            outgoing_tid=0,
             incoming_prio=3122,
-            outgoing_prio=None if is_fxt else 3122,
-            outgoing_state=trace_model.ThreadState.ZX_THREAD_STATE_RUNNING
-            if is_fxt
-            else trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+            outgoing_prio=None,
+            outgoing_state=trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
             args={},
         ),
         trace_model.ContextSwitch(
@@ -395,7 +338,7 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
         trace_model.Waking(
             start=us_tp(697868585),
             tid=7021,
-            prio=0 if is_fxt else 3122,
+            prio=0,
             args={},
         ),
         trace_model.ContextSwitch(
@@ -408,8 +351,8 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
             args={},
         ),
         trace_model.ContextSwitch(
-            start=us_tp(698607476.739 if is_fxt else 698607476.7395687),
-            incoming_tid=0 if is_fxt else 1036,
+            start=us_tp(698607476.739),
+            incoming_tid=0,
             outgoing_tid=7021,
             incoming_prio=-2147483648,
             outgoing_prio=3122,
@@ -420,19 +363,17 @@ def get_test_model(is_fxt: bool = False) -> trace_model.Model:
 
     scheduling_records[1] = [
         trace_model.ContextSwitch(
-            start=us_tp(697868165.358 if is_fxt else 697868165.3588456),
+            start=us_tp(697868165.358),
             incoming_tid=7023,
-            outgoing_tid=0 if is_fxt else 1037,
+            outgoing_tid=0,
             incoming_prio=3122,
-            outgoing_prio=None if is_fxt else 3122,
-            outgoing_state=trace_model.ThreadState.ZX_THREAD_STATE_RUNNING
-            if is_fxt
-            else trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+            outgoing_prio=None,
+            outgoing_state=trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
             args={},
         ),
         trace_model.ContextSwitch(
-            start=us_tp(697868586.601 if is_fxt else 697868586.6018075),
-            incoming_tid=0 if is_fxt else 1037,
+            start=us_tp(697868586.601),
+            incoming_tid=0,
             outgoing_tid=7023,
             incoming_prio=-2147483648,
             outgoing_prio=3122,

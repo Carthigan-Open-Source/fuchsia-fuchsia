@@ -1,1081 +1,1139 @@
-# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Logic to deserialize a trace Model from JSON."""
 
-import json
-import logging
-import math
+"""Logic to deserialize a trace Model from a binary FXT trace via Perfetto."""
+
+import dataclasses
+import functools
+import gc
 import os
-import pathlib
 import stat
 import subprocess
 import sys
 import types
 from collections import defaultdict
-from collections.abc import Set
+from collections.abc import Iterator, Mapping, Set
 from importlib.resources import as_file, files
-from types import MappingProxyType
-from typing import Any, NamedTuple, Self, TextIO
+from typing import Any, NamedTuple, Self, TypeVar
 
+from tp_shell import PerfettoTraceProcessor
 from trace_processing import data  # type: ignore[attr-defined]
-from trace_processing import trace_importing_fxt, trace_model, trace_time
+from trace_processing import trace_model, trace_time
 
-_LOGGER: logging.Logger = logging.getLogger("Performance")
-_JSONLINES_SUFFIX = ".systemTraceEvents.jsonlines"
-_MISSING: object = object()
-_SCALAR_ARG_TYPES: tuple[type, ...] = (int, float, str, bool, type(None))
-_MAX_SINGLE_ARG_CACHE_SIZE: int = 4096
+_T = TypeVar("_T", bound=tuple[Any, ...])
+_SCALAR_ARG_TYPES = frozenset((int, float, str, bool, type(None)))
+_MAX_SINGLE_ARG_CACHE_SIZE = 4096
 
 
-class _FlowKey:
-    """A helper struct to group flow events."""
+# TODO(https://fxbug.dev/587470364): Remove once remaining callers (such as
+# `ffx trace symbolize`) can read zstd-compressed traces directly.
+def decompress_trace_file(
+    trace_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+) -> None:
+    """Decompresses a zstd-compressed trace file, e.g. a `.fxt.zst`.
 
-    def __init__(
-        self, category: str | None, name: str | None, pid: int, id: str
-    ) -> None:
-        self.category: str | None = category
-        self.name: str | None = name
-        self.pid: int = pid  # Only used for 'local' flow ids.
-        self.id: str = id
+    Args:
+      trace_path: Path of the compressed trace file.
+      output_path: Path to write the decompressed trace to.
 
-    @classmethod
-    def from_trace_event(cls, trace_event: dict[str, Any]) -> Self:
-        category: str | None = trace_event.get("cat")
-        name: str | None = trace_event.get("name")
-        # _FlowKey is globally scoped unless specifically local.
-        pid: int = 0
-
-        # Helper to convert an object into a string.
-        def as_string_id(obj: object) -> str:
-            if isinstance(obj, str):
-                return obj
-            elif isinstance(obj, int):
-                return str(obj)
-            elif isinstance(obj, float):
-                if math.isnan(obj):
-                    raise TypeError("Got NaN double for id field value")
-                elif obj % 1.0 != 0.0:
-                    raise TypeError(
-                        f"Got float with non-zero decimal place ({obj}) for id "
-                        f"field value"
-                    )
-                else:
-                    return str(int(obj))
-            else:
-                raise TypeError(
-                    f"Got unexpected type {obj.__class__.__name__} for id "
-                    f"field value: {obj}"
-                )
-
-        id = None
-        if "id" in trace_event:
-            id = as_string_id(trace_event["id"])
-        elif "id2" in trace_event:
-            id2 = trace_event["id2"]
-            if "local" in id2:
-                pid = trace_event["pid"]
-                id = as_string_id(id2["local"])
-            elif "global" in id2:
-                id = as_string_id(id2["global"])
-        if id is None:
-            raise Exception(f"Could not find id in {trace_event}")
-
-        return cls(category, name, pid, id)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _FlowKey):
-            return False
-
-        return (
-            self.category == other.category
-            and self.name == other.name
-            and self.id == other.id
-            and self.pid == other.pid
+    Raises:
+      subprocess.CalledProcessError: The zstd process returned an error.
+    """
+    with as_file(files(data).joinpath("zstd")) as zstd:
+        zstd.chmod(zstd.stat().st_mode | stat.S_IEXEC)
+        subprocess.check_call(
+            (zstd, "-d", "-q", "-f", trace_path, "-o", output_path)
         )
 
-    def __hash__(self) -> int:
-        result = 17
-        result = 37 * result + hash(self.category)
-        result = 37 * result + hash(self.name)
-        result = 37 * result + hash(self.id)
-        result = 37 * result + hash(self.pid)
-        return result
 
+def _construct_model(
+    pid_to_name: dict[int, str],
+    tid_to_name: dict[int, str],
+    tid_to_pid: dict[int, int],
+    result_events: list[trace_model.Event],
+    scheduling_records: dict[int, list[trace_model.SchedulingRecord]],
+) -> trace_model.Model:
+    # Construct the map of Processes, including ones without trace events.
 
-class _AsyncKey:
-    """A helper struct to group async events."""
+    # Maps from PIDs to Process objects.
+    processes: dict[int, trace_model.Process] = {}
+    # Maps from Process objects to dicts that map from TIDs to Thread objects.
+    process_threads_map: dict[
+        trace_model.Process, dict[int, trace_model.Thread]
+    ] = {}
 
-    def __init__(
-        self, category: str | None, name: str | None, pid: int, id: int
-    ) -> None:
-        self.category: str | None = category
-        self.name: str | None = name
-        self.pid: int = pid
-        self.id: int = id
+    def get_process(pid: int) -> trace_model.Process:
+        if pid in processes:
+            return processes[pid]
+        process = trace_model.Process(pid=pid)
+        processes[pid] = process
+        return process
 
-    @classmethod
-    def from_trace_event(cls, trace_event: dict[str, Any]) -> Self:
-        category: str | None = trace_event.get("cat", None)
-        name: str | None = trace_event.get("name", None)
-        pid: int = trace_event["pid"]
-
-        # Helper to parse an object into an int, returning None if the object is
-        # not parseable.
-        def try_parse_int(s: str) -> int | None:
-            try:
-                return int(s, 0)  # 0 base allows guessing hex, binary, etc
-            except (TypeError, ValueError):
-                return None
-
-        id: int | None = None
-        if "id" in trace_event:
-            if isinstance(trace_event["id"], int):
-                id = trace_event["id"]
-            elif isinstance(trace_event["id"], str):
-                id = try_parse_int(trace_event["id"])
-        elif "id2" in trace_event:
-            id2 = trace_event["id2"]
-            if "local" in id2:
-                # 'local' id2 means scoped to the process.
-                if isinstance(id2["local"], int):
-                    id = id2["local"]
-                elif isinstance(id2["local"], str):
-                    id = try_parse_int(id2["local"])
-            elif "global" in id2:
-                pid = 0
-                if isinstance(id2["global"], int):
-                    id = id2["global"]
-                elif isinstance(id2["global"], str):
-                    id = try_parse_int(id2["global"])
-        if id is None:
-            raise Exception(f"Could not find id in {trace_event}")
-
-        return cls(category, name, pid, id)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _AsyncKey):
-            return False
-
-        return (
-            self.pid == other.pid
-            and self.category == other.category
-            and self.name == other.name
-            and self.id == other.id
+    def get_thread(
+        process: trace_model.Process, tid: int
+    ) -> trace_model.Thread:
+        threads_map = process_threads_map.setdefault(process, {})
+        if tid in threads_map:
+            return threads_map[tid]
+        thread = trace_model.Thread(
+            tid=tid, name=tid_to_name.get(tid, f"tid: {tid}")
         )
+        threads_map[tid] = thread
+        process.threads.append(thread)
+        return thread
 
-    def __hash__(self) -> int:
-        result = 17
-        result = 37 * result + hash(self.pid)
-        result = 37 * result + hash(self.category)
-        result = 37 * result + hash(self.name)
-        result = 37 * result + hash(self.id)
-        return result
+    for event in result_events:
+        thread = get_thread(get_process(event.pid), event.tid)
+        thread.events.append(event)
+
+    for tid, pid in tid_to_pid.items():
+        # If we don't already have the thread from the result_events loop, add it now.
+        get_thread(get_process(pid), tid)
+
+    # Construct the final Model.
+    processes_sorted_by_pid = []
+    for _, process in sorted(processes.items()):
+        process.threads.sort(key=lambda thread: thread.tid)
+        if process.pid in pid_to_name:
+            process.name = pid_to_name[process.pid]
+        processes_sorted_by_pid.append(process)
+
+    return trace_model.Model(processes_sorted_by_pid, scheduling_records)
 
 
-class PidMapping(NamedTuple):
+class _CpuRow(NamedTuple):
+    cpu: int
+
+
+class _CpuSchedRow(NamedTuple):
+    ts: int
+    dur: int
+    end_state: str
+    priority: int
+    tid: int
+    state: str
+
+
+class _ArgRow(NamedTuple):
+    arg_set_id: int | None
+    key: str
+    int_value: int | None
+    real_value: float | None
+    string_value: str | None
+
+
+class _SliceRow(NamedTuple):
+    id: int
+    parent_id: int | None
+    arg_set_id: int | None
+    ts: int
+    dur: int
+    category: str
+    name: str
+    tid: int
+    pid: int
+    is_async: int
+
+
+class _CounterRow(NamedTuple):
+    ts: int
+    value: float
+    name: str
+    pid: int
+    tid: int
+    arg_set_id: int | None
+    id: int | None
+
+
+@functools.cache
+def _parse_counter_track(track_name: str) -> tuple[str, str, int | None]:
+    """Parse a Perfetto counter track name into event name, arg key, and track ID.
+
+    Perfetto's Fuchsia importer names each counter track by joining the event
+    name, the counter argument name, and the counter ID with colons
+    ("<event_name>:<arg_key>:<counter_id>", e.g. "Rate:CPU:3"). Event names may
+    themselves contain colons (e.g. "Demand:Constant:CPU:3"), so the name is
+    split from the right. Names that don't have this form are returned whole as
+    the event name, with the argument key "value" and no track ID.
+    """
+    rparts = track_name.rsplit(":", 2)
+    if len(rparts) == 3:
+        try:
+            track_id = int(rparts[2])
+        except ValueError:
+            pass
+        else:
+            return sys.intern(rparts[0]), sys.intern(rparts[1]), track_id
+    return sys.intern(track_name), "value", None
+
+
+class _FlowRow(NamedTuple):
+    """One row of Perfetto's `flow` table: a hop from `slice_out` to `slice_in`.
+
+    A multi-hop flow A -> B -> C appears as two rows: (A, B) and (B, C), both
+    with the same `trace_id`.
+
+    `resolved_out` and `resolved_in` map `slice_out` and `slice_in` onto slices
+    that survive the importer's category/pattern filter:
+      * the slice itself, if it matches the filter;
+      * otherwise its nearest enclosing ancestor slice that matches the filter;
+      * otherwise None (no kept slice covers this endpoint).
+    Without a filter they are identical to `slice_out` and `slice_in`.
+
+    Ancestors come from Perfetto's `ancestor_slice(id)`, whose `depth` column
+    counts down from the root of the slice stack (0 = top-level slice), so
+    `ORDER BY depth DESC LIMIT 1` picks the nearest enclosing ancestor.
+    """
+
+    slice_out: int | None
+    slice_in: int | None
+    trace_id: int
+    resolved_out: int | None
+    resolved_in: int | None
+
+
+class _ProcessRow(NamedTuple):
     pid: int
     name: str
 
 
-class TidMapping(NamedTuple):
+class _ThreadRow(NamedTuple):
     tid: int
     pid: int
     name: str
 
 
-class ContextSwitchMapping(NamedTuple):
-    cpu: int
-    record: trace_model.ContextSwitch
-
-
-class WakingMapping(NamedTuple):
-    cpu: int
-    record: trace_model.Waking
-
-
-def convert_trace_file_to_json(
-    trace_path: str | os.PathLike[Any],
-    trace2json_path: str | os.PathLike[Any] | None = None,
+def create_model_using_tp_shell(
+    session: PerfettoTraceProcessor,
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
-) -> str:
-    """Converts the specified trace file to JSON.
+) -> trace_model.Model:
+    """Creates a trace model directly from an active PerfettoTraceProcessor session.
 
     Args:
-      trace_path: The path to the trace file to convert.
-      trace2json_path: The path to the trace2json executable. When unset, find
-          at a runtime_deps/trace2json location in a parent directory.
-      patterns: Regexps to match against event names. Only events that match one or more of these
-                patterns will be included in the converted trace file.
-                Pass None to include all events.
-                Pass the empty set to discard all events.
-      categories: The names of categories to include. An event will be included if it either
-                  matches one of the elements of `patterns`, OR it is in one of the categories
-                  listed here.
-                  Pass None or the empty set to defer entirely to `patterns`.
-
-    Raises:
-      subprocess.CalledProcessError: The trace2json process returned an error.
+        session: Active PerfettoTraceProcessor instance.
+        patterns: Optional regex patterns to filter events.
+        categories: Optional categories to filter events.
 
     Returns:
-      The path to the converted trace file.
+        A Model object.
     """
-    converted_path, _, _ = convert_trace_file_to_json_rusage(
-        trace_path, trace2json_path, patterns, categories
-    )
-    return str(converted_path)
+    # Import allocates millions of long-lived objects and creates no garbage
+    # cycles worth collecting, so the cyclic GC would repeatedly traverse an
+    # ever-growing heap for no benefit. Pause it for the duration of import.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        importer = _FxtImporter(session, patterns, categories)
+        processes = importer.get_pid_to_name()
+        threads = importer.get_threads()
+        events = importer.get_events()
+        scheduling = importer.get_scheduling_records()
+
+        return _construct_model(
+            processes.pid_to_name,
+            threads.tid_to_name,
+            threads.tid_to_pid,
+            events.events,
+            scheduling.records,
+        )
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
-def time_convert_trace_file_to_json(
-    trace_path: str | os.PathLike[Any],
-    trace2json_path: str | os.PathLike[Any] | None = None,
-    patterns: Set[str] | None = None,
-    categories: Set[str] | None = None,
-    split: bool = False,
-    timer_cmd: list[str] | None = None,
-) -> tuple[str, str, str]:
-    """Converts the specified trace file to JSON.
-
-    Args:
-      trace_path: The path to the trace file to convert.
-      trace2json_path: The path to the trace2json executable. When unset, find
-          at a runtime_deps/trace2json location in a parent directory.
-      patterns: Regexps to match against event names. Only events that match one or more of these
-                patterns will be included in the converted trace file.
-                Pass None to include all events.
-                Pass the empty set to discard all events.
-      categories: The names of categories to include. An event will be included if it either
-                  matches one of the elements of `patterns`, OR it is in one of the categories
-                  listed here.
-                  Pass None or the empty set to defer entirely to `patterns`.
-      split: Whether to split `systemTraceEvents` out into a separate, jsonlines-formatted, file.
-      timer_cmd: Command (e.g. `/usr/bin/time -v`) to wrap conversion process in
-
-    Raises:
-      subprocess.CalledProcessError: The trace2json process returned an error.
-
-    Returns:
-      The path to the converted trace file.
-      The path to the split-out jsonlines file, if requested, or the emoty string.
-      Output of the conversion process.
-    """
-    (
-        output_path,
-        jsonlines_path,
-        conversion_output,
-    ) = convert_trace_file_to_json_rusage(
-        trace_path, trace2json_path, patterns, categories, split
-    )
-    return (
-        str(output_path),
-        str(jsonlines_path) if jsonlines_path else "",
-        conversion_output,
-    )
-
-
-decompress_trace_file = trace_importing_fxt.decompress_trace_file
-
-
-def convert_trace_file_to_json_rusage(
+def create_model_from_trace_file_path(
     trace_path: str | os.PathLike[str],
-    trace2json_path: str | os.PathLike[str] | None = None,
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
-    split: bool = False,
-) -> tuple[os.PathLike[str], os.PathLike[str] | None, str]:
-    """Converts the specified trace file to JSON.
+) -> trace_model.Model:
+    """Creates a trace Model from the specified trace file.
+
+    A temporary PerfettoTraceProcessor session is created for the duration of
+    model creation and closed when model creation completes.
 
     Args:
-      trace_path: The path to the trace file to convert.
-      trace2json_path: The path to the trace2json executable. When unset, find
-          at a runtime_deps/trace2json location in a parent directory.
+      trace_path: The path to the trace file to import.
       patterns: Regexps to match against event names. Only events that match one or more of these
-                patterns will be included in the converted trace file.
+                patterns will be included in the imported model.
                 Pass None to include all events.
                 Pass the empty set to discard all events.
       categories: The names of categories to include. An event will be included if it either
                   matches one of the elements of `patterns`, OR it is in one of the categories
                   listed here.
                   Pass None or the empty set to defer entirely to `patterns`.
-      split: Whether to split `systemTraceEvents` out into a separate, jsonlines-formatted, file.
-
-    Raises:
-      subprocess.CalledProcessError: The trace2json process returned an error.
 
     Returns:
-      The path to the converted trace file.
-      The path to the split-out jsonlines file, if requested, or the empty string.
-      Usage stats of the conversion process.
+        A Model object.
     """
-    _LOGGER.info(f"Converting {trace_path} to json")
+    with PerfettoTraceProcessor(trace_path=str(trace_path)) as session:
+        return create_model_using_tp_shell(session, patterns, categories)
 
-    output_path = pathlib.Path(trace_path).with_suffix(".json")
-    jsonlines_path = (
-        output_path.with_suffix(_JSONLINES_SUFFIX) if split else None
-    )
 
-    with (
-        as_file(files(data).joinpath("trace2json")) as trace2json_res,
-        as_file(files(data).joinpath("process_monitor")) as process_monitor_res,
-    ):
-        if trace2json_path is None:
-            trace2json_res.chmod(trace2json_res.stat().st_mode | stat.S_IEXEC)
-            trace2json_path = trace2json_res
+@dataclasses.dataclass(frozen=True)
+class _EventFilter:
+    """Normalized event filter compiled from `(patterns, categories)` arguments.
 
-        process_monitor_res.chmod(
-            process_monitor_res.stat().st_mode | stat.S_IEXEC
+    `patterns` and `categories` have OR semantics (`trace_metrics.py`): an event
+    is kept if its name full-matches `patterns` OR its category is in
+    `categories`. Resolving the `None`, `set()`, and `r".*"` edge cases once
+    into `include_all` avoids repeating `None`-vs.-empty disambiguation across
+    slice, counter, flow, and argument queries.
+
+    TODO(b/587038888): Promote this to a public `EventFilter` type accepted by
+    `MetricsProcessor` and `trace_importing` in place of the split
+    `patterns` / `categories` arguments, so callers express "all events",
+    "no events", name patterns, and categories directly instead of via `None`,
+    `set()`, and `r".*"` sentinels.
+    """
+
+    include_all: bool
+    name_patterns: frozenset[str]
+    categories: frozenset[str]
+
+    @classmethod
+    def from_args(
+        cls,
+        patterns: Set[str] | None,
+        categories: Set[str] | None,
+    ) -> Self:
+        # Import is unfiltered in two cases:
+        # 1. Neither `patterns` nor `categories` was specified
+        #    (`patterns is None and not categories`).
+        # 2. `patterns` contains `r".*"` (e.g. `MetricsProcessor.event_patterns`
+        #    default). Under OR semantics, `r".*"` matches every event name and
+        #    subsumes any `categories` filter; clearing both avoids running a
+        #    no-op `REGEXP` or mistakenly narrowing the import to `categories`.
+        if (patterns is None and not categories) or (
+            patterns is not None and r".*" in patterns
+        ):
+            return cls(
+                include_all=True,
+                name_patterns=frozenset(),
+                categories=frozenset(),
+            )
+        return cls(
+            include_all=False,
+            name_patterns=frozenset(patterns) if patterns else frozenset(),
+            categories=frozenset(categories) if categories else frozenset(),
         )
 
-        args: list[str | os.PathLike[str]] = [
-            process_monitor_res,
-            trace2json_path,
-            f"--input-file={trace_path}",
-            f"--output-file={output_path}",
-        ]
-        if jsonlines_path:
-            args.append(f"--system-event-output-file={jsonlines_path}")
 
-        # patterns can be None, the empty set, or a set containing some patterns.
-        # If the caller specified None (or one of their patterns is ".*"), they want all events.
-        # If the caller explicitly asked for the empty set, trace2json must drop all events.
-        #   We can achieve this by using an "impossible pattern", a pattern which can't match
-        #   anything, like "[^\d\D]" which only matches if characters both are and are not digits.
-        # Otherwise, use their provided patterns as filters.
-        if patterns is None or r".*" in patterns:
-            patterns = set()
-        elif len(patterns) == 0:
-            patterns = {r"[^\d\D]"}
-        args.extend([f"--pattern={pattern}" for pattern in patterns])
+class _FxtImporter:
+    """Encapsulates Perfetto FXT ingestion session state and query parsing."""
 
-        if categories:
-            args.extend([f"--category={category}" for category in categories])
+    class _Processes(NamedTuple):
+        pid_to_name: dict[int, str]
 
-        _LOGGER.info(f"Running {args}")
-        try:
-            conversion_output = subprocess.check_output(
-                args, text=True, stderr=subprocess.STDOUT
-            )
+    class _Threads(NamedTuple):
+        tid_to_name: dict[int, str]
+        tid_to_pid: dict[int, int]
 
-        except subprocess.CalledProcessError as cpe:
-            _LOGGER.error("trace2json failed: %s", cpe.stdout)
-            raise
-        _LOGGER.debug("Output of running %s: %s", args, conversion_output)
+    class _Slices(NamedTuple):
+        events: list[trace_model.Event]
+        id_to_event: dict[int, trace_model.Event]
+        parent_map: dict[int, int]
 
-    return (output_path, jsonlines_path, conversion_output)
+    class _Counters(NamedTuple):
+        events: list[trace_model.Event]
 
+    class _Flows(NamedTuple):
+        events: list[trace_model.Event]
 
-create_model_from_trace_file_path = (
-    trace_importing_fxt.create_model_from_trace_file_path
-)
-create_model_using_tp_shell = trace_importing_fxt.create_model_using_tp_shell
+    class _SchedulingRecords(NamedTuple):
+        records: dict[int, list[trace_model.SchedulingRecord]]
 
+    class _Events(NamedTuple):
+        events: list[trace_model.Event]
 
-def create_model_from_file_path(
-    path: str | os.PathLike[Any],
-) -> trace_model.Model:
-    """Create a Model from a file path.
-
-    Args:
-        path: The path to the file.
-
-    Returns:
-        A Model object.
-    """
-
-    with open(path) as file:
-        return create_model_from_file(file)
-
-
-def create_model_from_file(file: TextIO) -> trace_model.Model:
-    """Create a Model from a file.
-
-    Args:
-        file: The file to read.
-
-    Returns:
-        A Model object.
-    """
-
-    return consume_json_to_create_model(json.load(file))
-
-
-def create_model_from_string(json_string: str) -> trace_model.Model:
-    """Create a Model from a raw JSON string of trace data.
-
-    Args:
-        json_string: The JSON string to parse.
-
-    Returns:
-        A Model object.
-    """
-
-    return consume_json_to_create_model(json.loads(json_string))
-
-
-def _validate_field_type(
-    d: dict[str, Any], field: str, ty: type | types.UnionType
-) -> None:
-    """
-    Check that a given field exists in the dictionary and has the expected type
-    """
-    if not (field in d and isinstance(d[field], ty)):
-        raise TypeError(f"Expected {d} to have field '{field}' of type '{ty}'")
-
-
-def create_model_from_file_paths(
-    trace_events_path: str | os.PathLike[Any],
-    systrace_events_path: str | os.PathLike[Any],
-) -> trace_model.Model:
-    """Create a Model from paths to split JSON trace files.
-
-    Though it's clunkier to support multiple files to represent a single trace, this approach uses
-    significantly less RAM -- especially for traces that are scheduler-record-heavy. Since the
-    scheduler records (and process and thread records) are in a separate jsonlines-formatted file,
-    the records can be loaded, ingested and discarded one by one. When the whole trace lives in a
-    single file, the ENTIRE JSON object must be loaded into memory for at least part of the
-    trace-processing time.
-
-    Args:
-        trace_events_path: Path to the Chromium-formatted JSON trace file.
-        systrace_events_path: Path to jsonlines-formatted system events file.
-
-    Returns:
-        A Model object.
-    """
-
-    pid_to_name: dict[int, str] = {}
-    tid_to_name: dict[int, str] = {}
-    tid_to_pid: dict[int, int] = {}
-
-    with open(trace_events_path) as file:
-        result_events = _consume_json_for_trace_events(
-            json.load(file), pid_to_name, tid_to_name
-        )
-
-    with open(systrace_events_path) as jsonlines_file:
-        scheduling_records: dict[int, list[trace_model.SchedulingRecord]] = {}
-        for line in jsonlines_file:
-            system_trace_event = json.loads(line)
-            _ingest_system_record(
-                system_trace_event,
-                pid_to_name,
-                tid_to_name,
-                tid_to_pid,
-                scheduling_records,
-            )
-
-    return trace_importing_fxt._construct_model(
-        pid_to_name, tid_to_name, tid_to_pid, result_events, scheduling_records
-    )
-
-
-def _consume_json_for_trace_events(
-    root_object: dict[str, Any],
-    pid_to_name: dict[int, str],
-    tid_to_name: dict[int, str],
-) -> list[trace_model.Event]:
-    """Destructively creates a list of trace events from a JSON dictionary.
-
-    Args:
-        root_object: A JSON dictionary representing the trace data. This function takes ownership of
-                     the provided JSON object.
-        pid_to_name: Map of process IDs to process names. Updated in-place.
-        tid_to_name: Map of thread IDs to thread names. Updated in-place.
-
-    Returns:
-        A Model object.
-    """
-
-    # A helper lambda to assert that expected fields in a JSON trace event are
-    # present and are of the correct type.  If any of these fields are missing
-    # or is of a different type than what is asserted here, then the JSON trace
-    # event is considered to be malformed.
-    def check_trace_event(json_trace_event: dict[str, Any]) -> None:
-        ph = json_trace_event.get("ph")
-        if type(ph) is str and ph != "M":
-            cat = json_trace_event.get("cat")
-            name = json_trace_event.get("name")
-            ts = json_trace_event.get("ts")
-            pid = json_trace_event.get("pid")
-            tid = json_trace_event.get("tid")
-            args = json_trace_event.get("args", _MISSING)
-            if (
-                type(cat) is str
-                and type(name) is str
-                and isinstance(ts, (int, float))
-                and isinstance(pid, int)
-                and isinstance(tid, (int, float))
-                and (args is _MISSING or isinstance(args, dict))
-            ):
-                return
-        _validate_field_type(json_trace_event, "ph", str)
-        if json_trace_event["ph"] != "M":
-            _validate_field_type(json_trace_event, "cat", str)
-        _validate_field_type(json_trace_event, "name", str)
-        if json_trace_event["ph"] != "M":
-            _validate_field_type(json_trace_event, "ts", float | int)
-        _validate_field_type(json_trace_event, "pid", int)
-        _validate_field_type(json_trace_event, "tid", float | int)
-        if "args" in json_trace_event:
-            _validate_field_type(json_trace_event, "args", dict)
-
-    # `DurationEvent.child_durations` and `DurationEvent.child_flows` are
-    # read-only tuples that default to the empty singleton `()` so leaf events
-    # do not allocate per-instance empty lists. Accumulate children and flows in
-    # temporary lists keyed by their parent/enclosing event and assign the
-    # frozen tuples once at the end of import.
-    children_by_parent: dict[
-        trace_model.DurationEvent, list[trace_model.DurationEvent]
-    ] = defaultdict(list)
-    flows_by_enclosing: dict[
-        trace_model.DurationEvent, list[trace_model.FlowEvent]
-    ] = defaultdict(list)
-
-    # A helper lambda to add duration events to the appropriate duration stack
-    # and do the appropriate duration/flow graph setup.  It is used for both
-    # begin/end pairs and complete events.
-    def add_to_duration_stack(
-        duration_event: trace_model.DurationEvent,
-        duration_stack: list[trace_model.DurationEvent],
+    def __init__(
+        self,
+        session: PerfettoTraceProcessor,
+        patterns: Set[str] | None = None,
+        categories: Set[str] | None = None,
     ) -> None:
-        duration_stack.append(duration_event)
-        if len(duration_stack) > 1:
-            top = duration_stack[-1]
-            top_parent = duration_stack[-2]
-            top.parent = top_parent
-            children_by_parent[top_parent].append(duration_event)
+        self.session = session
+        self._filter = _EventFilter.from_args(patterns, categories)
+        self._args_map: (
+            Mapping[int, types.MappingProxyType[str, Any]] | None
+        ) = None
+        # Bounded cache of read-only views for repeated single-entry scalar args
+        # (such as kernel:power "Rate" counter events).
+        self._single_arg_cache: dict[
+            tuple[str, type, Any], types.MappingProxyType[str, Any]
+        ] = {}
 
-    # Obtain the overall list of trace events without copying the list.
-    _validate_field_type(root_object, "traceEvents", list)
-    trace_events: list[dict[str, Any]] = root_object.pop("traceEvents")
+    def _wrap_args(
+        self, arg_dict: Mapping[str, Any]
+    ) -> types.MappingProxyType[str, Any]:
+        """Wraps `arg_dict` in a read-only view, deduplicating single scalar args."""
+        if len(arg_dict) != 1:
+            return types.MappingProxyType(arg_dict)
+        k, v = next(iter(arg_dict.items()))
+        v_type = type(v)
+        if v_type not in _SCALAR_ARG_TYPES:
+            return types.MappingProxyType(arg_dict)
+        cache_key = (k, v_type, v)
+        cached = self._single_arg_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(self._single_arg_cache) < _MAX_SINGLE_ARG_CACHE_SIZE:
+            proxy = types.MappingProxyType({sys.intern(k): v})
+            self._single_arg_cache[cache_key] = proxy
+            return proxy
+        return types.MappingProxyType(arg_dict)
 
-    # Add synthetic end events for each complete event in the trace data to
-    # assist with maintaining each thread's duration stack.  This isn't strictly
-    # necessary, however it makes the duration stack bookkeeping simpler.
-    initial_event_count = len(trace_events)
-    for i in range(initial_event_count):
-        trace_event = trace_events[i]
-        if trace_event["ph"] == "X":
-            synthetic_end_event: dict[str, Any] = trace_event.copy()
-            synthetic_end_event["ph"] = "fuchsia_synthetic_end"
-            synthetic_end_event["ts"] = trace_event["ts"] + trace_event["dur"]
-            trace_events.append(synthetic_end_event)
+    def _query_as(self, row_type: type[_T], sql: str) -> Iterator[_T]:
+        """Executes a SQL query and yields rows as instances of row_type.
 
-    # Sort the events by their timestamp.  We need to iterate through the events
-    # in sorted order to compute things such as duration stacks and flow
-    # sequences. Events without timestamps (e.g. Chrome's metadata events) are
-    # sorted to the beginning.
-    #
-    # We need to use a stable sort here, which fortunately `list.sort` is. If we
-    # use a non-stable sort, zero-length duration events of type ph='X' are not
-    # handled properly, because the 'fuchsia_synthetic_end' events can get
-    # sorted before their corresponding beginning events.
-    trace_events.sort(key=lambda x: x.get("ts", 0))
-
-    del root_object
-
-    # Maintains the current duration stack for each track.
-    duration_stacks: dict[
-        tuple[int, int], list[trace_model.DurationEvent]
-    ] = defaultdict(list)
-    # Maintains in progress async events.
-    live_async_events: dict[_AsyncKey, trace_model.AsyncEvent] = {}
-    # Maintains in progress flow sequences.
-    live_flows: dict[_FlowKey, trace_model.FlowEvent] = {}
-    # Flows with "next slide" binding that are waiting to be bound.
-    unbound_flow_events: dict[
-        tuple[int, int], list[trace_model.FlowEvent]
-    ] = defaultdict(list)
-    # Final list of events to be written into the Model.
-    result_events: list[trace_model.Event] = []
-    # Bounded cache of read-only views for repeated single-entry scalar args
-    # (such as kernel:power "Rate" counter events).
-    single_arg_cache: dict[
-        tuple[str, type, Any], MappingProxyType[str, Any]
-    ] = {}
-
-    def deduplicate_single_scalar_arg(event_dict: dict[str, Any]) -> None:
-        raw_args = event_dict.get("args")
-        if raw_args is not None and len(raw_args) == 1:
-            k, v = next(iter(raw_args.items()))
-            v_type = type(v)
-            if v_type in _SCALAR_ARG_TYPES:
-                cache_key = (k, v_type, v)
-                cached = single_arg_cache.get(cache_key)
-                if cached is not None:
-                    event_dict["args"] = cached
-                elif len(single_arg_cache) < _MAX_SINGLE_ARG_CACHE_SIZE:
-                    proxy = MappingProxyType({sys.intern(k): v})
-                    single_arg_cache[cache_key] = proxy
-                    event_dict["args"] = proxy
-
-    dropped_flow_event_counter: int = 0
-    dropped_async_event_counter: int = 0
-    # TODO(https://fxbug.dev/42117378): Support nested async events.  In the meantime, just
-    # drop them.
-    dropped_nested_async_event_counter: int = 0
-
-    # Create result events from trace events.
-    for trace_event in trace_events:
-        # Guarantees trace event will have certain fields present, so they are
-        # not checked below.
-        check_trace_event(trace_event)
-
-        phase: str = trace_event["ph"]
-        pid: int = trace_event["pid"]
-        raw_tid = trace_event["tid"]
-        tid: int = raw_tid if type(raw_tid) is int else int(raw_tid)
-        if type(raw_tid) is not int:
-            trace_event["tid"] = tid
-
-        if phase == "C":
-            deduplicate_single_scalar_arg(trace_event)
-            counter_event = trace_model.CounterEvent.consume_dict(trace_event)
-            result_events.append(counter_event)
-        elif phase in ("X", "B"):
-            deduplicate_single_scalar_arg(trace_event)
-            track_key: tuple[int, int] = (pid, tid)
-            duration_stack = duration_stacks[track_key]
-            duration_event = trace_model.DurationEvent.consume_dict(trace_event)
-            if track_key in unbound_flow_events:
-                for unbound_flow_event in unbound_flow_events[track_key]:
-                    unbound_flow_event.enclosing_duration = duration_event
-                unbound_flow_events[track_key].clear()
-            add_to_duration_stack(duration_event, duration_stack)
-            if phase == "X":
-                result_events.append(duration_event)
-        elif phase == "E":
-            duration_stack = duration_stacks[(pid, tid)]
-            if duration_stack:
-                popped_begin: trace_model.DurationEvent = duration_stack.pop()
-                # It's we drop the "Begin" or "End" part of a begin-end duration pair, or we get
-                # mismatched Begin-End pairs in general. We should attempt some form of error
-                # recovery. It's likely this is a local error due to either dropped events. The rest
-                # of the trace is likely still good.
-                if popped_begin.duration is not None:
-                    # We know that since we artificially insert the matching pairs for complete
-                    # duration events (ph == X), those must be correct and we can attempt to recover
-                    # using them. If we're attempting to match with a duration complete event (i.e.
-                    # it has a duration set already), drop this end event instead
-                    duration_stack.append(popped_begin)
-                    continue
-                popped_begin.duration = (
-                    trace_time.TimePoint.from_microseconds(trace_event["ts"])
-                    - popped_begin.start
-                )
-                if "args" in trace_event:
-                    popped_begin.args = {
-                        **popped_begin.args,
-                        **trace_event["args"],
-                    }
-                result_events.append(popped_begin)
-        elif phase == "fuchsia_synthetic_end":
-            duration_stack = duration_stacks[(pid, tid)]
-            assert duration_stack
-            popped_complete: trace_model.DurationEvent = duration_stack.pop()
-            # We know that since we artificially insert the matching pairs for complete duration
-            # there must be a matching event. If we popped a non duration complete begin event (i.e.
-            # it has no duration set yet), we must have dropped a matching end somewhere.
-            #
-            # We'll attempt to recover by popping events until we find a duration complete begin
-            # event.
-            while popped_complete.duration is None:
-                popped_complete = duration_stack.pop()
-        elif phase == "b":
-            deduplicate_single_scalar_arg(trace_event)
-            async_key: _AsyncKey = _AsyncKey.from_trace_event(trace_event)
-            async_event = trace_model.AsyncEvent.consume_dict(
-                async_key.id, trace_event
+        Validates that row_type fields match the SQL query column names.
+        """
+        cols, row_iter = self.session.query_rows(sql)
+        expected_fields = getattr(row_type, "_fields", None)
+        if expected_fields is not None and expected_fields != cols:
+            raise ValueError(
+                f"Query column mismatch for {row_type.__name__}: "
+                f"expected fields {expected_fields}, got columns {cols}"
             )
-            live_async_events[async_key] = async_event
-        elif phase == "e":
-            async_key = _AsyncKey.from_trace_event(trace_event)
-            begin_async_event: trace_model.AsyncEvent | None = (
-                live_async_events.pop(async_key, None)
-            )
-            if begin_async_event is not None:
-                begin_async_event.duration = (
-                    trace_time.TimePoint.from_microseconds(trace_event["ts"])
-                    - begin_async_event.start
+        make = getattr(row_type, "_make", row_type)
+        for raw_row in row_iter:
+            yield make(raw_row)
+
+    def get_pid_to_name(self) -> _Processes:
+        sql = (
+            "SELECT DISTINCT pid, COALESCE(name, '') AS name FROM process ORDER"
+            " BY name ASC"
+        )
+        return self._Processes(
+            {row.pid: row.name for row in self._query_as(_ProcessRow, sql)}
+        )
+
+    def get_threads(self) -> _Threads:
+        sql = """
+        SELECT
+          tid,
+          process.pid AS pid,
+          COALESCE(thread.name, '') AS name
+        FROM thread
+        JOIN process USING (upid)
+        ORDER BY name ASC
+        """
+        raw_tid_to_name: dict[int, str] = {}
+        raw_tid_to_pid: dict[int, int] = {}
+        for row in self._query_as(_ThreadRow, sql):
+            raw_tid_to_name[row.tid] = row.name
+            raw_tid_to_pid[row.tid] = row.pid
+
+        tid_to_name = {k: v for k, v in raw_tid_to_name.items() if v}
+        tid_to_pid = {k: v for k, v in raw_tid_to_pid.items() if k != v}
+        return self._Threads(tid_to_name, tid_to_pid)
+
+    def _get_args_map(self) -> Mapping[int, types.MappingProxyType[str, Any]]:
+        if self._args_map is not None:
+            return self._args_map
+
+        arg_id_filter_sql = ""
+        if not self._filter.include_all:
+            arg_id_subqueries: list[str] = []
+            slice_filter = self._slice_filter_sql("s")
+            if slice_filter not in (None, "0"):
+                arg_id_subqueries.append(
+                    "SELECT s.arg_set_id FROM slice s "
+                    f"WHERE s.arg_set_id IS NOT NULL AND ({slice_filter})"
                 )
-                if "args" in trace_event:
-                    begin_async_event.args = {
-                        **begin_async_event.args,
-                        **trace_event["args"],
-                    }
-            else:
-                dropped_async_event_counter += 1
-                continue
-            result_events.append(begin_async_event)
-        elif phase == "i" or phase == "I":
-            deduplicate_single_scalar_arg(trace_event)
-            instant_event = trace_model.InstantEvent.consume_dict(trace_event)
-            result_events.append(instant_event)
-        elif phase == "s" or phase == "t" or phase == "f":
-            binding_point: str | None = None
-            if "bp" in trace_event:
-                if trace_event["bp"] == "e":
-                    binding_point = "enclosing"
+            counter_filter = self._counter_filter_sql("ct")
+            if counter_filter not in (None, "0"):
+                arg_id_subqueries.append(
+                    "SELECT c.arg_set_id FROM counter c "
+                    "JOIN counter_track ct ON c.track_id = ct.id "
+                    f"WHERE c.arg_set_id IS NOT NULL AND ({counter_filter})"
+                )
+            if not arg_id_subqueries:
+                self._args_map = {}
+                return self._args_map
+            union_sql = " UNION ".join(arg_id_subqueries)
+            arg_id_filter_sql = f"\n          AND arg_set_id IN ({union_sql})"
+
+        # Filter out serialized binary payloads emitted by Chromium navigation
+        # (e.g. debug.params.page_state.data) which contain non-UTF-8 bytes that
+        # cause UnicodeDecodeError during protobuf deserialization (b/573890571).
+        sql = f"""
+        SELECT
+          arg_set_id,
+          key,
+          int_value,
+          real_value,
+          string_value
+        FROM args
+        WHERE key NOT LIKE 'debug.params.%.data'{arg_id_filter_sql}
+        """
+        raw_arg_sets: dict[int, dict[str, Any]] = defaultdict(dict)
+        for row in self._query_as(_ArgRow, sql):
+            if row.arg_set_id is not None:
+                val: Any
+                if row.int_value is not None:
+                    val = row.int_value
+                elif row.real_value is not None:
+                    val = row.real_value
                 else:
-                    raise TypeError(
-                        f"Found unexpected value in bp field of {trace_event}"
-                    )
-            elif phase == "s" or phase == "t":
-                binding_point = "enclosing"
-            elif phase == "f":
-                binding_point = "next"
+                    val = row.string_value or ""
+                raw_arg_sets[row.arg_set_id][sys.intern(row.key)] = val
+        # Pre-wrap each arg set in MappingProxyType once so events sharing an
+        # arg_set_id reuse the same read-only wrapper without per-event
+        # allocations.
+        self._args_map = {
+            arg_set_id: types.MappingProxyType(arg_dict)
+            for arg_set_id, arg_dict in raw_arg_sets.items()
+        }
+        return self._args_map
 
-            flow_key: _FlowKey = _FlowKey.from_trace_event(trace_event)
-            previous_flow: trace_model.FlowEvent | None = None
-            if phase == "s":
-                if flow_key in live_flows:
-                    dropped_flow_event_counter += 1
-                    continue
-            elif phase == "t" or phase == "f":
-                previous_flow = live_flows.get(flow_key, None)
-                if previous_flow is None:
-                    dropped_flow_event_counter += 1
-                    continue
+    def _slice_filter_sql(self, table_alias: str) -> str | None:
+        """Returns a SQL predicate selecting the slices this importer keeps.
 
-            track_key = (pid, tid)
-            duration_stack = duration_stacks[track_key]
-            if not duration_stack:
-                dropped_flow_event_counter += 1
-                continue
-
-            enclosing_duration: trace_model.DurationEvent | None = (
-                duration_stack[-1] if binding_point == "enclosing" else None
+        The predicate references columns of the slice table aliased as
+        `table_alias`, so the same filter can be applied to the main `slice`
+        query and to `ancestor_slice(...)` subqueries. Patterns are anchored to
+        enforce full-match semantics (`^(?:...)$`), matching `trace2json`'s
+        `RE2::FullMatch`. Returns `None` when unfiltered (`include_all=True`),
+        or `"0"` when filtering is active with no matching patterns or
+        categories.
+        """
+        if self._filter.include_all:
+            return None
+        where_clauses: list[str] = []
+        if self._filter.categories:
+            cats_joined = ", ".join(
+                f"'{c}'" for c in sorted(self._filter.categories)
             )
-            deduplicate_single_scalar_arg(trace_event)
-            flow_event = trace_model.FlowEvent.consume_dict(
-                flow_key.id, enclosing_duration, trace_event
+            where_clauses.append(
+                f"COALESCE({table_alias}.category, '') IN ({cats_joined})"
             )
-            if enclosing_duration:
-                flows_by_enclosing[enclosing_duration].append(flow_event)
-            else:
-                unbound_flow_events[track_key].append(flow_event)
+        if self._filter.name_patterns:
+            combined_pattern = "|".join(
+                f"({p})" for p in sorted(self._filter.name_patterns)
+            )
+            where_clauses.append(
+                f"{table_alias}.name REGEXP '^(?:{combined_pattern})$'"
+            )
+        return " OR ".join(where_clauses) if where_clauses else "0"
 
-            if previous_flow is not None:
-                previous_flow.next_flow = flow_event
-            flow_event.previous_flow = previous_flow
+    def _counter_filter_sql(self, table_alias: str) -> str | None:
+        """Returns a SQL predicate selecting the counter tracks this importer keeps.
 
-            if phase == "s" or phase == "t":
-                live_flows[flow_key] = flow_event
-            else:
-                live_flows.pop(flow_key)
-            result_events.append(flow_event)
-        elif phase == "n":
-            # TODO(https://fxbug.dev/42117378): Support nested async events.  In the
-            # meantime, just drop them.
-            dropped_nested_async_event_counter += 1
-        elif phase == "M":
-            # Chrome metadata events. These define process and thread names,
-            # similar to the Fuchsia systemTraceEvents.
-            if trace_event["name"] == "process_name":
-                # If trace_event contains args, those are verified to be of type
-                # dict in check_trace_event.
-                if (
-                    "args" not in trace_event
-                    or "name" not in trace_event["args"]
-                ):
-                    raise TypeError(
-                        f"{trace_event} is a process_name metadata event but "
-                        f"doesn't have a name argument"
-                    )
-                pid_to_name[pid] = trace_event["args"]["name"]
-            if trace_event["name"] == "thread_name":
-                # If trace_event contains args, those are verified to be of type
-                # dict in check_trace_event.
-                if (
-                    "args" not in trace_event
-                    or "name" not in trace_event["args"]
-                ):
-                    raise TypeError(
-                        f"{trace_event} is a thread_name metadata event but "
-                        f"doesn't have a name argument"
-                    )
-                tid_to_name[tid] = trace_event["args"]["name"]
-        elif phase in ("R", "(", ")", "O", "N", "D", "S", "T", "p", "F"):
-            # Ignore some phases that are in Chrome traces that we don't yet
-            # have use cases for.
-            #
-            # These are:
-            # * 'R' - Mark events, similar to instants created by the Navigation
-            #         Timing API
-            # * '(', ')' - Context events
-            # * 'O', 'N', 'D' - Object events
-            # * 'S', 'T', 'p', 'F' - Legacy async events
-            pass
+        Returns `None` when unfiltered (`include_all=True`), a full-match
+        (`^(?:...)$`) `REGEXP` predicate on the parsed `event_name` in
+        `"{event_name}:{arg_key}:{track_id}"` (matching `_parse_counter_track`'s
+        right-split so colon-containing names like `"Demand:Constant:CPU:3"`
+        preserve `"Demand:Constant"`, and falling back to the full name for
+        native Perfetto counters) when `name_patterns` is non-empty, or `"0"`
+        otherwise.
+
+        Note: Perfetto's Fuchsia trace parser discards FXT counter categories
+        when populating `counter_track` (all imported `CounterEvent`s have
+        `category=""`), and `MetricsProcessor.category_names` is used only for
+        slice/flow chains while counter processors always declare
+        `event_patterns`. Consequently, category-only filters return `"0"` here
+        and match no counters.
+        """
+        if self._filter.include_all:
+            return None
+        if self._filter.name_patterns:
+            combined_pattern = "|".join(
+                f"({p})" for p in sorted(self._filter.name_patterns)
+            )
+            event_name_expr = (
+                f"COALESCE(REGEXP_EXTRACT({table_alias}.name,"
+                f" '^(.*):[^:]+:-?[0-9]+$'), {table_alias}.name)"
+            )
+            return f"{event_name_expr} REGEXP '^(?:{combined_pattern})$'"
+        return "0"
+
+    def get_slices(self) -> _Slices:
+        arg_set_id_to_args = self._get_args_map()
+        filter_sql = self._slice_filter_sql("slice")
+
+        if filter_sql is None:
+            where_sql = ""
+            parent_id_expr = "slice.parent_id"
+        elif filter_sql == "0":
+            where_sql = " WHERE 0"
+            parent_id_expr = "slice.parent_id"
         else:
-            raise TypeError(
-                f"Encountered unknown phase {phase} from {trace_event}"
+            ancestor_filter_sql = self._slice_filter_sql("a")
+            where_sql = f" WHERE {filter_sql}"
+            # A kept slice's direct parent may have been filtered out. Re-parent
+            # it onto its nearest enclosing kept ancestor (see `_FlowRow` for
+            # Perfetto's `depth` convention), so the restored hierarchy only
+            # references kept slices. Zero-duration ancestors are skipped
+            # because they become InstantEvents, which cannot be parents in
+            # trace_model. If no ancestor qualifies, the slice becomes a root.
+            parent_id_expr = f"""
+            CASE
+              WHEN slice.parent_id IS NULL THEN NULL
+              ELSE (
+                SELECT a.id
+                FROM ancestor_slice(slice.id) a
+                WHERE a.dur != 0
+                  AND ({ancestor_filter_sql})
+                ORDER BY a.depth DESC
+                LIMIT 1
+              )
+            END
+            """
+
+        # Order by `slice.id` so `get_events()`'s stable sort preserves
+        # Perfetto's slice emission order when multiple slices share the same
+        # start timestamp.
+        sql = f"""
+        SELECT
+          slice.id AS id,
+          {parent_id_expr} AS parent_id,
+          slice.arg_set_id AS arg_set_id,
+          COALESCE(slice.ts, 0) AS ts,
+          COALESCE(slice.dur, 0) AS dur,
+          COALESCE(slice.category, '') AS category,
+          COALESCE(slice.name, '') AS name,
+          COALESCE(thread.tid, 0) AS tid,
+          COALESCE(process.pid, async_process.pid, 0) AS pid,
+          (thread_track.id IS NULL) AS is_async
+        FROM slice
+        LEFT JOIN track ON slice.track_id = track.id
+        LEFT JOIN thread_track ON track.id = thread_track.id
+        LEFT JOIN thread ON thread_track.utid = thread.utid
+        LEFT JOIN process_track ON track.id = process_track.id
+        LEFT JOIN process ON COALESCE(thread.upid, process_track.upid) = process.upid
+        LEFT JOIN args ON track.source_arg_set_id = args.arg_set_id AND args.key = 'upid'
+        LEFT JOIN process async_process ON args.int_value = async_process.upid
+        {where_sql}
+        ORDER BY slice.id ASC
+        """
+        slice_events: list[trace_model.Event] = []
+        slice_id_to_event: dict[int, trace_model.Event] = {}
+        slice_parent_map: dict[int, int] = {}
+
+        for row in self._query_as(_SliceRow, sql):
+            dur_ns = row.dur
+            arg_id = row.arg_set_id
+            args = (
+                arg_set_id_to_args.get(arg_id) if arg_id is not None else None
+            )
+            is_async = bool(row.is_async)
+            start = trace_time.TimePoint(row.ts)
+            tid = 0 if is_async else row.tid
+
+            event: trace_model.Event
+            if is_async:
+                event = trace_model.AsyncEvent(
+                    id=0,
+                    duration=trace_time.TimeDelta(dur_ns),
+                    category=row.category,
+                    name=row.name,
+                    start=start,
+                    pid=row.pid,
+                    tid=tid,
+                    args=args,
+                )
+            elif dur_ns == 0:
+                event = trace_model.InstantEvent(
+                    scope=trace_model.InstantEventScope.THREAD,
+                    category=row.category,
+                    name=row.name,
+                    start=start,
+                    pid=row.pid,
+                    tid=tid,
+                    args=args,
+                )
+            else:
+                event = trace_model.DurationEvent(
+                    duration=trace_time.TimeDelta(dur_ns),
+                    category=row.category,
+                    name=row.name,
+                    start=start,
+                    pid=row.pid,
+                    tid=tid,
+                    args=args,
+                )
+            slice_events.append(event)
+            slice_id = row.id
+            slice_id_to_event[slice_id] = event
+            if row.parent_id is not None:
+                slice_parent_map[slice_id] = row.parent_id
+
+        return self._Slices(slice_events, slice_id_to_event, slice_parent_map)
+
+    def get_counter_events(self) -> _Counters:
+        counter_filter = self._counter_filter_sql("counter_track")
+        where_sql = (
+            f" WHERE {counter_filter}" if counter_filter is not None else ""
+        )
+
+        sql = f"""
+        SELECT
+          counter.ts AS ts,
+          counter.value AS value,
+          counter_track.name AS name,
+          COALESCE(process.pid, 0) AS pid,
+          COALESCE(thread.tid, 0) AS tid,
+          counter.arg_set_id AS arg_set_id,
+          counter.id AS id
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        LEFT JOIN process_counter_track ON counter_track.id = process_counter_track.id
+        LEFT JOIN process ON process_counter_track.upid = process.upid
+        LEFT JOIN thread_counter_track ON counter_track.id = thread_counter_track.id
+        LEFT JOIN thread ON thread_counter_track.utid = thread.utid
+        {where_sql}
+        ORDER BY counter.ts ASC
+        """
+        arg_set_id_to_args = self._get_args_map()
+        counter_events: list[trace_model.Event] = []
+
+        # Rows are ordered by `counter.ts ASC`, so all counter samples sharing a
+        # timestamp arrive contiguously. Buffer groups only for `current_ts_ns`
+        # and flush finalized CounterEvents as soon as `ts` advances.
+        current_ts_ns: int | None = None
+        window_groups: dict[
+            tuple[int, int, str, int | None], dict[str, Any]
+        ] = {}
+
+        def flush_window(ts_ns: int) -> None:
+            start = trace_time.TimePoint(ts_ns)
+            for (pid, tid, name, track_id), args in window_groups.items():
+                counter_events.append(
+                    trace_model.CounterEvent(
+                        id=track_id if track_id is not None else 0,
+                        category="",
+                        name=name,
+                        start=start,
+                        pid=pid,
+                        tid=tid,
+                        args=self._wrap_args(args),
+                    )
+                )
+            window_groups.clear()
+
+        for row in self._query_as(_CounterRow, sql):
+            ts_ns = row.ts
+            if current_ts_ns is None:
+                current_ts_ns = ts_ns
+            elif ts_ns != current_ts_ns:
+                flush_window(current_ts_ns)
+                current_ts_ns = ts_ns
+
+            event_name, arg_key, track_id = _parse_counter_track(row.name)
+            val = float(row.value)
+            extra_args = (
+                arg_set_id_to_args.get(row.arg_set_id)
+                if row.arg_set_id is not None
+                else None
             )
 
-    # Maintaining a copy of all trace events and synthetic events is costly, so
-    # release the associated memory proactively.
-    del trace_events
+            key = (row.pid, row.tid, event_name, track_id)
+            group_args = window_groups.get(key)
+            if group_args is None:
+                group_args = dict(extra_args) if extra_args else {}
+                window_groups[key] = group_args
+            elif extra_args:
+                group_args.update(extra_args)
+            group_args[arg_key] = val
 
-    # Sort events by their start timestamp.
-    #
-    # We need a stable sort here, which fortunately `list.sort` is.  This is
-    # required to preserve the ordering of events when they share the same start
-    # timestamp. Such events are more likely to occur on systems with a low
-    # timer resolution.
-    result_events.sort(key=lambda x: x.start.to_epoch_nanoseconds())
+        if current_ts_ns is not None:
+            flush_window(current_ts_ns)
 
-    # Print warnings about anomalous conditions in the trace.
-    live_duration_events_count = sum(len(ds) for ds in duration_stacks.values())
-    if live_duration_events_count > 0:
-        _LOGGER.warning(
-            f"Warning, finished processing trace events with "
-            f"{live_duration_events_count} in progress duration events"
-        )
-    if live_async_events:
-        _LOGGER.warning(
-            f"Warning, finished processing trace events with "
-            f"{len(live_async_events)} in progress async events"
-        )
-    if live_flows:
-        _LOGGER.warning(
-            f"Warning, finished processing trace events with {len(live_flows)} "
-            f"in progress flow events"
-        )
-    if dropped_async_event_counter > 0:
-        _LOGGER.warning(
-            f"Warning, dropped {dropped_async_event_counter} async events"
-        )
-    if dropped_flow_event_counter > 0:
-        _LOGGER.warning(
-            f"Warning, dropped {dropped_flow_event_counter} flow events"
-        )
-    if dropped_nested_async_event_counter > 0:
-        _LOGGER.warning(
-            f"Warning, dropped {dropped_nested_async_event_counter} nested "
-            f"async events"
-        )
+        return self._Counters(counter_events)
 
-    for parent_event, children in children_by_parent.items():
-        parent_event.child_durations = children
-    for enclosing_event, flows in flows_by_enclosing.items():
-        enclosing_event.child_flows = flows
+    def get_flow_events(
+        self,
+        slice_id_to_event: dict[int, trace_model.Event],
+        slice_parent_map: dict[int, int],
+    ) -> _Flows:
+        if not slice_id_to_event:
+            return self._Flows([])
 
-    return result_events
+        matched_filter_sql = self._slice_filter_sql("m")
+        if matched_filter_sql is not None:
+            ancestor_filter_sql = self._slice_filter_sql("a")
 
+            # Resolves a flow endpoint column onto a kept slice (see
+            # `_FlowRow`): the endpoint itself if it matches the filter,
+            # otherwise its nearest enclosing matching ancestor, otherwise NULL.
+            def endpoint_sql(col: str) -> str:
+                return f"""
+                CASE
+                  WHEN {col} IS NULL THEN NULL
+                  WHEN EXISTS (
+                    SELECT 1 FROM slice m WHERE m.id = {col} AND ({matched_filter_sql})
+                  ) THEN {col}
+                  ELSE (
+                    SELECT a.id FROM ancestor_slice({col}) a
+                    WHERE {ancestor_filter_sql}
+                    ORDER BY a.depth DESC LIMIT 1
+                  )
+                END
+                """
 
-def consume_json_to_create_model(
-    root_object: dict[str, Any]
-) -> trace_model.Model:
-    """Destructively creates a Model from a JSON dictionary.
+            resolved_out_expr = endpoint_sql("flow.slice_out")
+            resolved_in_expr = endpoint_sql("flow.slice_in")
+        else:
+            resolved_out_expr = "flow.slice_out"
+            resolved_in_expr = "flow.slice_in"
 
-    Args:
-        root_object: A JSON dictionary representing the trace data. This function takes ownership of
-                     the provided JSON object.
+        # Hops are processed in `flow.id` order. Carrying a flow across an
+        # unkept intermediate slice (see `origin_kept_by_node` below) assumes
+        # the hop entering that slice is processed before the hop leaving it.
+        # Perfetto assigns flow ids in the order hops are parsed from the
+        # trace, which follows the flow's begin/step/end chain order.
+        sql = f"""
+        SELECT
+          flow.slice_out AS slice_out,
+          flow.slice_in AS slice_in,
+          flow.trace_id AS trace_id,
+          {resolved_out_expr} AS resolved_out,
+          {resolved_in_expr} AS resolved_in
+        FROM flow
+        WHERE flow.trace_id IS NOT NULL
+          AND (flow.slice_out IS NOT NULL OR flow.slice_in IS NOT NULL)
+        ORDER BY flow.id ASC
+        """
+        flow_events: list[trace_model.Event] = []
+        key_to_flow_event: dict[tuple[int, int], trace_model.FlowEvent] = {}
+        # Accumulate flows in temporary lists keyed by enclosing DurationEvent
+        # and assign the frozen `child_flows` tuples once at the end.
+        flows_by_enclosing: dict[
+            trace_model.DurationEvent, list[trace_model.FlowEvent]
+        ] = defaultdict(list)
+        # Maps (unresolved slice_id, flow_trace_id) to the kept slice that the
+        # flow originated from before entering that slice. A slice is
+        # unresolved when neither it nor any ancestor is kept (its resolved_*
+        # value is None). When a later hop leaves the unresolved slice, it
+        # continues the flow from this origin.
+        origin_kept_by_node: dict[tuple[int, int], int] = {}
 
+        def get_or_create_flow_event(
+            slice_id: int, flow_trace_id: int, is_out: bool
+        ) -> trace_model.FlowEvent:
+            """Retrieves or creates a FlowEvent for a (slice_id, flow_trace_id) pair.
 
-    Returns:
-        A Model object.
-    """
-    # Pull system trace events out _before_ handing ownership of root_object off
-    # to _consume_json_for_trace_events()
-    system_trace_events_list: dict[str, Any] = {}
-    if "systemTraceEvents" in root_object:
-        _validate_field_type(root_object, "systemTraceEvents", dict)
-        system_trace_events_list = root_object["systemTraceEvents"]
-        del root_object["systemTraceEvents"]
-    scheduling_records: dict[int, list[trace_model.SchedulingRecord]] = {}
+            If the event already exists, updates its phase to STEP if it acts as both
+            an incoming and outgoing node in the flow graph.
+            """
+            key = (slice_id, flow_trace_id)
+            if key in key_to_flow_event:
+                existing_flow_event = key_to_flow_event[key]
+                # Upgrade phase to STEP if an END event is encountered as outgoing.
+                if (
+                    is_out
+                    and existing_flow_event.phase
+                    == trace_model.FlowEventPhase.END
+                ):
+                    existing_flow_event.phase = trace_model.FlowEventPhase.STEP
+                return existing_flow_event
 
-    pid_to_name: dict[int, str] = {}
-    tid_to_name: dict[int, str] = {}
-    result_events = _consume_json_for_trace_events(
-        root_object, pid_to_name, tid_to_name
-    )
-    del root_object
+            base_event = slice_id_to_event[slice_id]
 
-    # Map pid -> tid because some of these subclasses (such as ContextSwitch)
-    # need to use the mapping but don't have the pid field.
-    tid_to_pid: dict[int, int] = {}
-
-    # Process system trace events.
-    if system_trace_events_list:
-        _validate_field_type(system_trace_events_list, "type", str)
-        if not system_trace_events_list["type"] == "fuchsia":
-            raise TypeError(
-                f"Expected {system_trace_events_list} to have field 'type' "
-                f"equal to value 'fuchsia'"
+            # Outgoing slices start as START; incoming slices start as END.
+            phase = (
+                trace_model.FlowEventPhase.START
+                if is_out
+                else trace_model.FlowEventPhase.END
             )
-        _validate_field_type(system_trace_events_list, "events", list)
-        for system_trace_event in system_trace_events_list["events"]:
-            _ingest_system_record(
-                system_trace_event,
-                pid_to_name,
-                tid_to_name,
-                tid_to_pid,
-                scheduling_records,
+
+            # Associate FlowEvent with its enclosing DurationEvent. If the slice is an
+            # InstantEvent (dur == 0) or AsyncEvent (unlikely), walk up the parent chain
+            # to locate the enclosing DurationEvent.
+            enclosing = None
+            if isinstance(base_event, trace_model.DurationEvent):
+                enclosing = base_event
+            else:
+                curr_id = slice_id
+                while curr_id in slice_parent_map:
+                    curr_id = slice_parent_map[curr_id]
+                    parent_event = slice_id_to_event[curr_id]
+                    if isinstance(parent_event, trace_model.DurationEvent):
+                        enclosing = parent_event
+                        break
+
+            flow_event = trace_model.FlowEvent(
+                id=str(flow_trace_id),
+                phase=phase,
+                enclosing_duration=enclosing,
+                previous_flow=None,
+                next_flow=None,
+                category=base_event.category,
+                name=base_event.name,
+                start=base_event.start,
+                pid=base_event.pid,
+                tid=base_event.tid,
+                args=base_event.args,
             )
+            if enclosing is not None:
+                flows_by_enclosing[enclosing].append(flow_event)
 
-    return trace_importing_fxt._construct_model(
-        pid_to_name, tid_to_name, tid_to_pid, result_events, scheduling_records
-    )
+            key_to_flow_event[key] = flow_event
+            flow_events.append(flow_event)
+            return flow_event
 
+        # Build FlowEvent chains between kept slices, contracting hops through
+        # unkept slices. For example, with Read and WriteSubEnd kept but
+        # ReadSubBegin, WriteSubBegin, and Write filtered out, the hops
+        #   ReadSubBegin -> WriteSubBegin -> WriteSubEnd
+        # become the single kept edge Read -> WriteSubEnd:
+        #   * Hop 1 resolves to (Read, NULL): ReadSubBegin resolves to its kept
+        #     parent Read, and WriteSubBegin has no kept slice. Record that the
+        #     flow reached WriteSubBegin from Read.
+        #   * Hop 2 resolves to (NULL, WriteSubEnd). It picks up Read from
+        #     `origin_kept_by_node` and links Read -> WriteSubEnd.
+        for row in self._query_as(_FlowRow, sql):
+            s_out = row.slice_out
+            s_in = row.slice_in
+            flow_trace_id = row.trace_id
+            resolved_out = row.resolved_out
+            resolved_in = row.resolved_in
 
-_THREAD_STATE_BY_VALUE: dict[int, trace_model.ThreadState] = {
-    s.value: s for s in trace_model.ThreadState
-}
+            # The kept slice this hop effectively starts from: its own resolved
+            # source if any, otherwise the origin carried in by an earlier hop
+            # that ended at this (unresolved) source slice.
+            if resolved_out is not None:
+                effective_out: int | None = resolved_out
+            elif s_out is not None:
+                effective_out = origin_kept_by_node.get((s_out, flow_trace_id))
+            else:
+                effective_out = None
 
+            if effective_out is not None:
+                if resolved_in is not None:
+                    # Only materialize FlowEvents when a hop connects two distinct
+                    # kept slices without forming a cycle or overwriting an existing
+                    # outgoing link. Ancestor resolution can map multiple filtered
+                    # child slices under the same kept parent to the same slice_id
+                    # (e.g., A_sub1 -> B -> A_sub2 -> C becomes A -> B -> A -> C),
+                    # which would otherwise create a cycle or second outgoing edge.
+                    existing_out = key_to_flow_event.get(
+                        (effective_out, flow_trace_id)
+                    )
+                    if (
+                        effective_out != resolved_in
+                        and (
+                            existing_out is None
+                            or existing_out.next_flow is None
+                        )
+                        and (resolved_in, flow_trace_id)
+                        not in key_to_flow_event
+                    ):
+                        flow_event_out = get_or_create_flow_event(
+                            effective_out, flow_trace_id, is_out=True
+                        )
+                        flow_event_in = get_or_create_flow_event(
+                            resolved_in, flow_trace_id, is_out=False
+                        )
+                        flow_event_out.next_flow = flow_event_in
+                        flow_event_in.previous_flow = flow_event_out
+                elif s_in is not None:
+                    # The destination has no kept slice; remember where the
+                    # flow came from so the hop leaving `s_in` can continue it.
+                    origin_kept_by_node[(s_in, flow_trace_id)] = effective_out
 
-def _ingest_system_record(
-    system_trace_event: dict[str, Any],
-    pid_to_name: dict[int, str],
-    tid_to_name: dict[int, str],
-    tid_to_pid: dict[int, int],
-    scheduling_records: dict[int, list[trace_model.SchedulingRecord]],
-) -> None:
-    system_event_type = system_trace_event.get("ph")
-    if type(system_event_type) is not str:
-        _validate_field_type(system_trace_event, "ph", str)
-        assert isinstance(system_event_type, str)
+        for enclosing_event, attached_flows in flows_by_enclosing.items():
+            enclosing_event.child_flows = attached_flows
 
-    if system_event_type == "k":
-        cpu, switch_record = _ingest_context_switch(system_trace_event)
-        scheduling_records.setdefault(cpu, []).append(switch_record)
-    elif system_event_type == "w":
-        cpu, waking_record = _ingest_waking_record(system_trace_event)
-        scheduling_records.setdefault(cpu, []).append(waking_record)
-    elif system_event_type == "t":
-        tid, pid, name = _ingest_thread_record(system_trace_event)
-        tid_to_name[tid] = name
-        tid_to_pid[tid] = pid
-    elif system_event_type == "p":
-        pid, name = _ingest_process_record(system_trace_event)
-        pid_to_name[pid] = name
-    else:
-        _LOGGER.warning(
-            f"Unknown phase {system_event_type} from {system_trace_event}"
+        return self._Flows(flow_events)
+
+    def get_scheduling_records(
+        self,
+    ) -> _SchedulingRecords:
+        cpu_sql = """
+        SELECT DISTINCT cpu
+        FROM (
+          SELECT COALESCE(s.cpu, 0) AS cpu FROM sched s
+          UNION
+          SELECT COALESCE(ts.cpu, ts.ucpu, 0) AS cpu FROM thread_state ts WHERE ts.state = 'W'
+        )
+        ORDER BY cpu ASC
+        """
+        scheduling_records: dict[
+            int, list[trace_model.SchedulingRecord]
+        ] = defaultdict(list)
+
+        END_STATE_MAP: dict[str, trace_model.ThreadState] = {
+            "R": trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
+            "S": trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+            "D": trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+            "T": trace_model.ThreadState.ZX_THREAD_STATE_SUSPENDED,
+            "Z": trace_model.ThreadState.ZX_THREAD_STATE_DYING,
+            "X": trace_model.ThreadState.ZX_THREAD_STATE_DEAD,
+        }
+        IDLE_TID = 0
+        IDLE_PRIO = trace_model.INT32_MIN
+        DEFAULT_RUNNING_STATE = END_STATE_MAP["R"]
+
+        for cpu_row in self._query_as(_CpuRow, cpu_sql):
+            cpu = cpu_row.cpu
+            records = scheduling_records[cpu]
+            last_end_ts: int | None = None
+            last_tid = IDLE_TID
+            last_prio: int | None = None
+            last_end_state = DEFAULT_RUNNING_STATE
+
+            sql = f"""
+            WITH cs AS (
+              SELECT
+                s.ts AS ts,
+                COALESCE(s.dur, 0) AS dur,
+                COALESCE(s.end_state, '') AS end_state,
+                COALESCE(s.priority, 0) AS priority,
+                COALESCE(t.tid, 0) AS tid,
+                'Running' AS state
+              FROM sched s
+              LEFT JOIN thread t ON s.utid = t.utid
+              WHERE COALESCE(s.cpu, 0) = {cpu}
+            ),
+            waking AS (
+              SELECT
+                ts.ts AS ts,
+                0 AS dur,
+                '' AS end_state,
+                0 AS priority,
+                COALESCE(t.tid, 0) AS tid,
+                'W' AS state
+              FROM thread_state ts
+              JOIN thread t ON ts.utid = t.utid
+              WHERE ts.state = 'W' AND COALESCE(ts.cpu, ts.ucpu, 0) = {cpu}
+            )
+            SELECT ts, dur, end_state, priority, tid, state
+            FROM (
+              SELECT * FROM cs
+              UNION ALL
+              SELECT * FROM waking
+              ORDER BY ts
+            )
+            """
+
+            for row in self._query_as(_CpuSchedRow, sql):
+                ts_ns = row.ts
+                timestamp = trace_time.TimePoint(ts_ns)
+
+                if (
+                    last_end_ts is not None
+                    and ts_ns > last_end_ts
+                    and last_tid != IDLE_TID
+                ):
+                    records.append(
+                        trace_model.ContextSwitch(
+                            start=trace_time.TimePoint(last_end_ts),
+                            incoming_tid=IDLE_TID,
+                            outgoing_tid=last_tid,
+                            incoming_prio=IDLE_PRIO,
+                            outgoing_prio=last_prio,
+                            outgoing_state=last_end_state,
+                        )
+                    )
+                    last_tid = IDLE_TID
+                    last_prio = IDLE_PRIO
+                    last_end_state = DEFAULT_RUNNING_STATE
+
+                if row.state == "W":
+                    records.append(
+                        trace_model.Waking(
+                            start=timestamp,
+                            tid=row.tid,
+                            prio=0,
+                        )
+                    )
+                    continue
+
+                raw_dur = row.dur
+                tid = row.tid
+                prio = row.priority
+
+                records.append(
+                    trace_model.ContextSwitch(
+                        start=timestamp,
+                        incoming_tid=tid,
+                        outgoing_tid=last_tid,
+                        incoming_prio=prio,
+                        outgoing_prio=last_prio,
+                        outgoing_state=last_end_state,
+                    )
+                )
+
+                last_end_ts = ts_ns + raw_dur if raw_dur >= 0 else None
+                last_tid = tid
+                last_prio = prio
+                last_end_state = END_STATE_MAP.get(
+                    row.end_state, DEFAULT_RUNNING_STATE
+                )
+
+            if last_end_ts is not None and last_tid != IDLE_TID:
+                records.append(
+                    trace_model.ContextSwitch(
+                        start=trace_time.TimePoint(last_end_ts),
+                        incoming_tid=IDLE_TID,
+                        outgoing_tid=last_tid,
+                        incoming_prio=IDLE_PRIO,
+                        outgoing_prio=last_prio,
+                        outgoing_state=last_end_state,
+                    )
+                )
+
+        return self._SchedulingRecords(scheduling_records)
+
+    def _restore_slice_hierarchy(
+        self,
+        slice_parent_map: dict[int, int],
+        slice_id_to_event: dict[int, trace_model.Event],
+    ) -> None:
+        """Restores parent-child relationships between DurationEvents in-place.
+
+        Perfetto's `slice` table represents slice nesting via `parent_id` foreign
+        keys. However, `trace_model.DurationEvent` objects rely on explicit object-level
+        tree relationships (`child.parent` references and `parent_event.child_durations`
+        tuples) so that metrics processors and model utilities can traverse nested duration
+        stacks and sub-events.
+
+        This method iterates over the slice parent mappings to construct those
+        bidirectional parent-child links between instanced DurationEvent objects.
+        """
+        # Accumulate child durations in temporary lists keyed by parent
+        # DurationEvent and assign the frozen `child_durations` tuples once at
+        # the end.
+        children_by_parent: dict[
+            trace_model.DurationEvent, list[trace_model.DurationEvent]
+        ] = defaultdict(list)
+        for slice_id, parent_id in slice_parent_map.items():
+            if slice_id in slice_id_to_event and parent_id in slice_id_to_event:
+                child = slice_id_to_event[slice_id]
+                parent_event = slice_id_to_event[parent_id]
+                if isinstance(child, trace_model.DurationEvent) and isinstance(
+                    parent_event, trace_model.DurationEvent
+                ):
+                    child.parent = parent_event
+                    children_by_parent[parent_event].append(child)
+
+        for parent_event, children in children_by_parent.items():
+            parent_event.child_durations = children
+
+    def get_events(self) -> _Events:
+        slices = self.get_slices()
+        counters = self.get_counter_events()
+        flows = self.get_flow_events(
+            slices.id_to_event,
+            slices.parent_map,
         )
 
+        # Extend `slices.events` in-place with flows then counters so Python's
+        # stable sort preserves Perfetto's `slice.id` emission order across all
+        # slice types (DurationEvent, InstantEvent, AsyncEvent) on timestamp
+        # ties, keeps all slices ahead of same-timestamp FlowEvents and
+        # CounterEvents, and avoids intermediate list copies.
+        result_events: list[trace_model.Event] = slices.events
+        result_events.extend(flows.events)
+        result_events.extend(counters.events)
 
-def _ingest_process_record(system_trace_event: dict[str, Any]) -> PidMapping:
-    _validate_field_type(system_trace_event, "pid", int)
-    _validate_field_type(system_trace_event, "name", str)
+        self._restore_slice_hierarchy(slices.parent_map, slices.id_to_event)
 
-    pid = system_trace_event["pid"]
-    name = system_trace_event["name"]
-    return PidMapping(pid, name)
+        del slices, flows, counters
+        result_events.sort(key=lambda e: e.start.to_epoch_nanoseconds())
 
-
-def _ingest_thread_record(system_trace_event: dict[str, Any]) -> TidMapping:
-    _validate_field_type(system_trace_event, "pid", int)
-    _validate_field_type(system_trace_event, "name", str)
-    _validate_field_type(system_trace_event, "tid", float | int)
-
-    return TidMapping(
-        int(system_trace_event["tid"]),
-        system_trace_event["pid"],
-        system_trace_event["name"],
-    )
-
-
-def _ingest_context_switch(
-    system_trace_event: dict[str, Any]
-) -> ContextSwitchMapping:
-    """Ingest a context switch record.
-
-    Context Switch Records
-
-    Contains data about when a thread was scheduled on a cpu.
-    The incoming or outgoing thread may be the idle thread, which is indicated by a
-    priority of -0x80000000.
-    """
-    ts = system_trace_event.get("ts")
-    cpu = system_trace_event.get("cpu")
-    out_rec = system_trace_event.get("out")
-    in_rec = system_trace_event.get("in")
-    if not (
-        isinstance(ts, (int, float))
-        and isinstance(cpu, int)
-        and isinstance(out_rec, dict)
-        and isinstance(in_rec, dict)
-        and isinstance(out_rec.get("tid"), int)
-        and isinstance(out_rec.get("state"), int)
-        and isinstance(in_rec.get("tid"), int)
-    ):
-        _validate_field_type(system_trace_event, "ts", float | int)
-        _validate_field_type(system_trace_event, "cpu", int)
-        _validate_field_type(system_trace_event, "out", dict)
-        _validate_field_type(system_trace_event["out"], "tid", int)
-        _validate_field_type(system_trace_event["out"], "state", int)
-        _validate_field_type(system_trace_event, "in", dict)
-        _validate_field_type(system_trace_event["in"], "tid", int)
-        assert isinstance(ts, (int, float))
-        assert isinstance(cpu, int)
-        assert isinstance(out_rec, dict)
-        assert isinstance(in_rec, dict)
-
-    in_prio = in_rec.get("prio")
-    incoming_prio = in_prio if isinstance(in_prio, int) else None
-    out_prio = out_rec.get("prio")
-    outgoing_prio = out_prio if isinstance(out_prio, int) else None
-
-    timestamp = trace_time.TimePoint.from_microseconds(ts)
-    incoming_tid: int = in_rec["tid"]
-    outgoing_tid: int = out_rec["tid"]
-    outgoing_state_raw: int = out_rec["state"]
-    outgoing_state = _THREAD_STATE_BY_VALUE.get(outgoing_state_raw)
-    if outgoing_state is None:
-        outgoing_state = trace_model.ThreadState(outgoing_state_raw)
-    args = system_trace_event.get("args")
-
-    return ContextSwitchMapping(
-        cpu,
-        trace_model.ContextSwitch(
-            start=timestamp,
-            incoming_tid=incoming_tid,
-            outgoing_tid=outgoing_tid,
-            incoming_prio=incoming_prio,
-            outgoing_prio=outgoing_prio,
-            outgoing_state=outgoing_state,
-            args=args,
-        ),
-    )
-
-
-def _ingest_waking_record(system_trace_event: dict[str, Any]) -> WakingMapping:
-    """Ingest a waking record for a thread.
-    Waking Record
-
-    Indicates that thread has woken up and is waiting to run on a given cpu. Frequent
-    and lengthy waking records can indicate high cpu contention or starving threads.
-    """
-    ts = system_trace_event.get("ts")
-    cpu = system_trace_event.get("cpu")
-    tid = system_trace_event.get("tid")
-    prio = system_trace_event.get("prio", _MISSING)
-    args = system_trace_event.get("args", _MISSING)
-    if not (
-        isinstance(ts, (int, float))
-        and isinstance(cpu, int)
-        and isinstance(tid, int)
-        and (prio is _MISSING or isinstance(prio, int))
-        and (args is _MISSING or isinstance(args, dict))
-    ):
-        _validate_field_type(system_trace_event, "ts", float | int)
-        _validate_field_type(system_trace_event, "cpu", int)
-        _validate_field_type(system_trace_event, "tid", int)
-        if "prio" in system_trace_event:
-            _validate_field_type(system_trace_event, "prio", int)
-        if "args" in system_trace_event:
-            _validate_field_type(system_trace_event, "args", dict)
-        assert isinstance(ts, (int, float))
-        assert isinstance(cpu, int)
-        assert isinstance(tid, int)
-
-    prio_val: int | None = prio if isinstance(prio, int) else None
-    args_val: dict[str, Any] | None = args if isinstance(args, dict) else None
-    timestamp = trace_time.TimePoint.from_microseconds(ts)
-    return WakingMapping(
-        cpu,
-        trace_model.Waking(
-            start=timestamp, tid=tid, prio=prio_val, args=args_val
-        ),
-    )
+        return self._Events(result_events)
