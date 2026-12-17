@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 /// Extension methods for `std::path::Path` specific to Fuchsia
 /// documentation checking.
 pub trait DocPathExt {
-    /// Returns true if this path lies within developer-facing tools
-    /// (e.g., under 'skills').
+    /// Returns true if this path is a developer-facing tool, review,
+    /// governance, or agent configuration file (e.g., under `skills/`, or
+    /// `RISK.md`, `REVIEW.md`, `REVIEW.*.md`, `AGENTS.md`, `SKILL.md`).
     fn is_ignored_doc(&self) -> bool;
 
     /// Returns true if this path represents a doc navbar.
@@ -29,8 +30,16 @@ pub trait DocPathExt {
 
 impl DocPathExt for Path {
     fn is_ignored_doc(&self) -> bool {
-        self.components()
+        if self
+            .components()
             .any(|c| matches!(c, Component::Normal(name) if name == OsStr::new("skills")))
+        {
+            return true;
+        }
+        self.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+            matches!(name, "RISK.md" | "REVIEW.md" | "AGENTS.md" | "SKILL.md")
+                || (name.starts_with("REVIEW.") && name.ends_with(".md"))
+        })
     }
 
     fn is_navbar_doc(&self) -> bool {
@@ -119,6 +128,22 @@ mod tests {
     fn test_is_ignored_doc() {
         assert!(Path::new("docs/skills/SKILL.md").is_ignored_doc());
         assert!(Path::new("vendor/google/skills/yaml/config.yaml").is_ignored_doc());
+        assert!(Path::new("docs/contribute/governance/rfcs/RISK.md").is_ignored_doc());
+        assert!(Path::new("docs/REVIEW.md").is_ignored_doc());
+        assert!(Path::new("docs/foo/REVIEW.foo.md").is_ignored_doc());
+        assert!(Path::new("docs/AGENTS.md").is_ignored_doc());
+        assert!(Path::new("docs/SKILL.md").is_ignored_doc());
+        assert!(
+            !Path::new("docs/development/languages/rust/external_crates/review.md")
+                .is_ignored_doc()
+        );
+        assert!(!Path::new("docs/contribute/governance/rfcs/risk.md").is_ignored_doc());
+        assert!(!Path::new("docs/agents.md").is_ignored_doc());
+        assert!(!Path::new("docs/skill.md").is_ignored_doc());
+        assert!(!Path::new("docs/review.foo.md").is_ignored_doc());
+        assert!(!Path::new("docs/REVIEW.foo.yaml").is_ignored_doc());
+        assert!(!Path::new("docs/RISK.yaml").is_ignored_doc());
+        assert!(!Path::new("docs/MY_RISK.md").is_ignored_doc());
         assert!(!Path::new("docs/contribute/governance.md").is_ignored_doc());
         assert!(!Path::new("docs/_toc.yaml").is_ignored_doc());
     }
