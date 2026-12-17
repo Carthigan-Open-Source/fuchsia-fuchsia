@@ -1216,6 +1216,9 @@ impl CommandQueueExcl {
         block_offset: u32,
         block_count: u32,
     ) -> Result<(), zx::Status> {
+        if !self.ext_csd.supports_trim_for_partition(partition) {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
         if block_count == 0 {
             return Ok(());
         }
@@ -1336,6 +1339,12 @@ impl ExtCsd {
         self.0[EXT_CSD_SEC_FEATURE_SUPPORT] & EXT_CSD_SEC_FEATURE_SUPPORT_SEC_GB_CL_EN > 0
     }
 
+    pub fn supports_trim_for_partition(&self, partition: EmmcPartitionId) -> bool {
+        // Write-block-granular TRIM/DISCARD is only defined for the User Data Area; on eMMC boot
+        // partitions, erase commands operate at Erase Group granularity.
+        partition == EmmcPartitionId::UserDataPartition && self.supports_trim()
+    }
+
     pub fn cache_enabled(&self) -> bool {
         self.0[EXT_CSD_CACHE_CTRL] & EXT_CSD_CACHE_EN_MASK > 0
     }
@@ -1344,9 +1353,9 @@ impl ExtCsd {
         self.0[EXT_CSD_CACHE_FLUSH_POLICY] & EXT_CSD_CACHE_FLUSH_POLICY_FIFO > 0
     }
 
-    pub fn device_flags(&self) -> fblock::DeviceFlag {
+    pub fn device_flags(&self, partition: EmmcPartitionId) -> fblock::DeviceFlag {
         let mut flags = fblock::DeviceFlag::empty();
-        if self.supports_trim() {
+        if self.supports_trim_for_partition(partition) {
             flags |= fblock::DeviceFlag::TRIM_SUPPORT;
         }
         if self.supports_barriers() {
@@ -1374,11 +1383,7 @@ impl CommandQueue {
     ) -> anyhow::Result<(Arc<Self>, BTreeMap<EmmcPartitionId, Arc<T>>)>
     where
         T: TaskStatusReceiver,
-        P: FnOnce(
-            &Weak<Self>,
-            &cqhci::CqhciHostInfo,
-            fblock::DeviceFlag,
-        ) -> BTreeMap<EmmcPartitionId, Arc<T>>,
+        P: FnOnce(&Weak<Self>, &cqhci::CqhciHostInfo, &ExtCsd) -> BTreeMap<EmmcPartitionId, Arc<T>>,
     {
         let virtual_interrupt = zx::Interrupt::create_virtual()?;
         let virtual_interrupt_clone =
@@ -1425,7 +1430,7 @@ impl CommandQueue {
         let mut partitions = BTreeMap::new();
 
         let this = Arc::new_cyclic(|weak_self| {
-            let created = create_partitions(weak_self, &host_info, ext_csd.device_flags());
+            let created = create_partitions(weak_self, &host_info, &ext_csd);
             let mut our_partitions = BTreeMap::new();
             for (id, server) in &created {
                 let block_count = partition_block_counts.get(id).copied().unwrap_or(0);
@@ -1882,12 +1887,16 @@ impl CommandQueue {
             fuchsia_trace::flow_step!("storage", "cqhci::submit_trim", trace_flow_id.get().into());
         }
         let receiver = self.get_request_completer(partition);
+        if !self.ext_csd.supports_trim_for_partition(partition) {
+            complete_request(receiver, request_id, Err(zx::Status::NOT_SUPPORTED));
+            return;
+        }
         let Ok(block_offset) = u32::try_from(block_offset) else {
-            complete_request(receiver.clone(), request_id, Err(zx::Status::INVALID_ARGS));
+            complete_request(receiver, request_id, Err(zx::Status::INVALID_ARGS));
             return;
         };
         if let Err(status) = self.ensure_request_is_in_range(partition, block_offset, block_count) {
-            complete_request(receiver.clone(), request_id, Err(status));
+            complete_request(receiver, request_id, Err(status));
             return;
         }
         debug!("submit_trim");
